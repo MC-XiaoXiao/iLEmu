@@ -10,12 +10,16 @@
 namespace ilemu {
 
 // Host compilation policy, independent of guest device, image and firmware.
-enum class JitCompilationMode : std::uint8_t { Optimized, Baseline };
+enum class JitCompilationMode : std::uint8_t { Optimized, Baseline, Tiered };
 
 [[nodiscard]] constexpr std::string_view jit_compilation_mode_name(
     JitCompilationMode mode) noexcept
 {
-    return mode == JitCompilationMode::Baseline ? "baseline" : "optimized";
+    switch (mode) {
+    case JitCompilationMode::Baseline: return "baseline";
+    case JitCompilationMode::Tiered: return "tiered";
+    default: return "optimized";
+    }
 }
 
 [[nodiscard]] constexpr std::optional<JitCompilationMode>
@@ -25,6 +29,8 @@ parse_jit_compilation_mode(std::string_view name) noexcept
         return JitCompilationMode::Optimized;
     if (name == "baseline")
         return JitCompilationMode::Baseline;
+    if (name == "tiered")
+        return JitCompilationMode::Tiered;
     return std::nullopt;
 }
 

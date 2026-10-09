@@ -15,6 +15,7 @@
 #include "guest_timing.hpp"
 #include "jit_diagnostics.hpp"
 #include "jit_policy.hpp"
+#include "jit_tiered_work.hpp"
 #include "process.hpp"
 #include "resource_policy.hpp"
 #include "runtime/live_button_scheduler.hpp"
@@ -1767,7 +1768,7 @@ void EmulatorSession::run()
                     shared_exclusive_monitor, allocate_shared_monitor_slots(),
                     jit_artifacts, shared_exclusive_address_resolver,
                     std::max<std::size_t>(1U, translation_lanes),
-        options.jit_compilation_mode);
+                    options.jit_compilation_mode);
                 child->cpus->set_jit_code_cache_size(
                     child->jit_cache_reservation->shared_slab_bytes());
                 child->cpus->set_jit_work_signal(jit_work_signal);
@@ -2555,18 +2556,25 @@ void EmulatorSession::run()
                     guest_quiet, activity.activation_pending,
                     activity.worker_active });
         };
+    JitTieredWorkScheduler jit_tiered_work_scheduler;
     const auto schedule_jit_profile_work = [&](JitWorkObservation observation,
                                                std::optional<
                                                    HostResourceController::
                                                        Clock::time_point>
                                                    host_compile_deadline,
                                                bool guest_quiet) {
-        if (!profile_background_warming_enabled)
+        const auto tiered = options.jit_compilation_mode == JitCompilationMode::Tiered;
+        if (!profile_background_warming_enabled && !tiered)
             return;
         if (!jit_work_observation_due(
                 std::chrono::steady_clock::now(), guest_quiet)) {
             return;
         }
+        if (tiered)
+            jit_tiered_work_scheduler.schedule(runtimes, host_resources,
+                observation, host_compile_deadline, jit_work_signal);
+        if (!profile_background_warming_enabled)
+            return;
         const auto transition =
             initial_runtime->kernel->foreground_transition_snapshot();
         using TransitionTerminal =
@@ -3404,6 +3412,8 @@ void EmulatorSession::run()
                 if (!precompile_finished(*runtime))
                     continue;
                 account_runtime_jit_memory(*runtime);
+                if (options.jit_compilation_mode == JitCompilationMode::Tiered)
+                    JitTieredWorkScheduler::report(output, *runtime);
                 runtime_reaper.retire_execution_resources(
                     runtime->cpus->release_execution_resources());
                 runtime->execution_reclaim_after.reset();
@@ -4400,7 +4410,8 @@ void EmulatorSession::run()
         } else if (!guest_idle_since) {
             guest_idle_since = std::chrono::steady_clock::now();
         }
-        if (ran_thread && profile_background_warming_enabled) {
+        if (ran_thread && (profile_background_warming_enabled ||
+                              options.jit_compilation_mode == JitCompilationMode::Tiered)) {
             const auto now = std::chrono::steady_clock::now();
             std::optional<HostResourceController::Clock::time_point>
                 host_compile_deadline = next_host_control_deadline();
@@ -4781,7 +4792,8 @@ void EmulatorSession::run()
                         1U, std::memory_order_relaxed);
                 }
             };
-            if (profile_background_warming_enabled) {
+            if (profile_background_warming_enabled ||
+                options.jit_compilation_mode == JitCompilationMode::Tiered) {
                 const auto now = std::chrono::steady_clock::now();
                 JitWorkObservation observation;
                 observation.memory_pressure =
@@ -5198,6 +5210,8 @@ void EmulatorSession::run()
                 std::to_string(guest_timer_overshoot_total_nanoseconds) +
                 " guest-timer-overshoot-max-ns=" +
                 std::to_string(guest_timer_overshoot_max_nanoseconds));
+    if (options.jit_compilation_mode == JitCompilationMode::Tiered)
+        JitTieredWorkScheduler::report(output, runtimes);
     output.line(
         "[precompile] loader=" + std::to_string(precompile_tasks_by_phase[0]) +
         "/" +

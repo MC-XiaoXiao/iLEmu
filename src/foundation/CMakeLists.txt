@@ -48,6 +48,7 @@ add_library(ilemu_foundation STATIC
     jit_execution_budget.cpp
     jit_page_table.cpp
     jit_translation_profile.cpp
+    jit_tiered_compiler.cpp
     jit_work_policy.cpp
     jit_work_scheduler.cpp
     macho.cpp

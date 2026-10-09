@@ -26,6 +26,7 @@
 #include "foundation/guest_exclusive_address_resolver.hpp"
 #include "foundation/jit_work_signal.hpp"
 #include "foundation/jit_compilation_mode.hpp"
+#include "foundation/jit_tiered_compilation.hpp"
 
 namespace ilemu {
 
@@ -350,6 +351,10 @@ public:
     // constructor off the interactive scheduler thread.
     void prepare_primary_execution_resource();
     [[nodiscard]] std::size_t precompile_lane_count() const noexcept;
+    [[nodiscard]] bool hot_compilation_pending() const noexcept;
+    [[nodiscard]] JitTieredCompilationStats tiered_compilation_stats() const noexcept;
+    JitPrecompileBatchResult optimize_hot_blocks(std::size_t maximum_blocks,
+        std::uint64_t budget_nanoseconds, PrecompileStopCondition stop_condition = {});
     // Publish demand-recorder changes into the simulator-wide O(1) work
     // signal without requiring the frontend to scan runtime executors.
     void set_jit_work_signal(

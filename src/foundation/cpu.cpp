@@ -49,6 +49,8 @@
 
 #include "dynarmic_ir_artifact.hpp"
 #include "jit_backend_capabilities.hpp"
+#include "jit_tiered_compiler.hpp"
+#include <mcl/scope_exit.hpp>
 #include "foundation/arm_unpredictable_instruction.hpp"
 #include "foundation/jit_artifact.hpp"
 #include "foundation/jit_code_cache_governor.hpp"
@@ -608,6 +610,20 @@ public:
     [[nodiscard]] JitCompilationMode compilation_mode() const noexcept
     {
         return compilation_mode_;
+    }
+
+    void set_tiered_compiler(std::shared_ptr<JitTieredCompiler> compiler)
+    {
+        tiered_compiler_ = std::move(compiler);
+    }
+    void set_tier_sample_location(std::uint64_t location) noexcept
+    {
+        tier_sample_location_ = location;
+    }
+    void observe_tier_sample(std::uint64_t location) noexcept
+    {
+        if (tiered_compiler_ && tiered_compiler_->observe(location) && jit_work_signal_)
+            jit_work_signal_->notify_work();
     }
 
     struct ValidatedArtifactBlock {
@@ -1367,6 +1383,9 @@ private:
             }
             performance_counters().record_jit_demand_translation(
                 process_id_, translation_nanoseconds);
+            if (tiered_compiler_ && tier_sample_location_ == location_descriptor &&
+                optimized_block)
+                tiered_compiler_->capture(*optimized_block);
             if (produced_native_template_) {
                 static_cast<void>(publish_artifact(location_descriptor,
                     translation_nanoseconds, nullptr));
@@ -1943,7 +1962,7 @@ private:
             // Keep baseline artifacts out of optimized comparison runs and
             // retain the existing optimized artifact key unchanged.
             key.codegen_options = jit_artifact_codegen_options |
-                (static_cast<std::uint64_t>(compilation_mode_) << 8U);
+                (compilation_mode_ == JitCompilationMode::Optimized ? 0U : 2U << 8U);
             key.host_isa = jit_artifact_host_isa();
             key.host_feature_mask = jit_artifact_host_feature_mask();
             key.artifact_format_version = jit_artifact_format_version;
@@ -2140,6 +2159,8 @@ private:
         }
     }
 
+    std::shared_ptr<JitTieredCompiler> tiered_compiler_;
+    std::uint64_t tier_sample_location_ { };
     JitCompilationMode compilation_mode_ { JitCompilationMode::Optimized };
     AddressSpace& memory_;
     const ArmCpuModel& cpu_model_;
@@ -2316,7 +2337,8 @@ public:
         std::shared_ptr<JitArtifactStore> artifact_store,
         std::shared_ptr<ExecutionContext> execution_context,
         std::shared_ptr<JitNativePreimportTracker> native_preimport_tracker,
-        JitCompilationMode compilation_mode = JitCompilationMode::Optimized)
+        JitCompilationMode compilation_mode = JitCompilationMode::Optimized,
+        std::shared_ptr<JitTieredCompiler> tiered_compiler = {})
         : processor_id_ { processor_id }
         , execution_slot_ { execution_slot }
         , memory_ { memory }
@@ -2333,6 +2355,7 @@ public:
             };
         }
         callbacks_->set_compilation_mode(compilation_mode);
+        callbacks_->set_tiered_compiler(std::move(tiered_compiler));
         runtime_link_cell_ = execution_context_->create_link_cell();
         execution_context_->link(runtime_link_cell_,
             static_cast<std::uint64_t>(
@@ -2448,6 +2471,7 @@ public:
         try {
             const auto entry_location =
                 single_step ? 0U : current_location_descriptor();
+            callbacks_->set_tier_sample_location(entry_location);
             bool portable_demand_provider_enabled { };
             if (!single_step && demand_artifact_enabled_ &&
                 !jit_demand_disabled() && !jit_portable_handoff_disabled() &&
@@ -2532,6 +2556,7 @@ public:
                 host_execution_budget_.observe(result.ticks_consumed, jit_elapsed);
             }
             if (entry_location != 0U && result.ticks_consumed != 0U) {
+                callbacks_->observe_tier_sample(entry_location);
                 mark_native_preimport_used(entry_location);
                 callbacks_->finish_demand_artifact(entry_location);
             }
@@ -2837,6 +2862,18 @@ public:
         record_code_cache_usage();
         return newly_emitted ? PrecompileDisposition::NativeCompiled
                              : PrecompileDisposition::SharedSlabHit;
+    }
+
+    Dynarmic::A32::Jit::BlockReplacementOutcome publish_optimized(
+        JitTieredCompiler::Job& job)
+    {
+        const std::lock_guard execution_lock { execution_mutex_ };
+        ensure_jit();
+        service_pending_shared_invalidation();
+        const auto result = jit_->ReplaceBlock(
+            *job.optimized, job.generation, job.entrypoint);
+        record_code_cache_usage();
+        return result;
     }
 
     void reset_live_state()
@@ -3239,11 +3276,8 @@ private:
             throw std::logic_error { "JIT runtime callback link is not bound" };
         }
         Dynarmic::A32::UserConfig config { callbacks_.get() };
-        // Keep state-access elimination: without it, extra register loads and
-        // stores can cost more to emit than the removed pass saves. Baseline
-        // defers constant folding and read-only-memory specialization only.
-        if (callbacks_->compilation_mode() == JitCompilationMode::Baseline)
-            config.optimizations &= ~Dynarmic::OptimizationFlag::ConstProp;
+        config.fast_compilation =
+            callbacks_->compilation_mode() != JitCompilationMode::Optimized;
         config.native_code_slab = execution_context_->native_code_slab();
         config.enable_native_code_templates = callbacks_->native_template_reuse_enabled();
         config.callbacks_link = runtime_link_cell_address_;
@@ -3636,6 +3670,9 @@ public:
         JitCompilationMode compilation_mode = JitCompilationMode::Optimized)
         : memory_ { memory }
         , execution_context_ { std::make_shared<ExecutionContext>() }
+        , tiered_compiler_ { compilation_mode == JitCompilationMode::Tiered &&
+                JitBackendCapabilities::shared_native_cache
+                ? std::make_shared<JitTieredCompiler>(execution_context_) : nullptr }
         , native_preimport_tracker_ { }
         , monitor_ { monitor }
         , cpu_model_ { cpu_model }
@@ -3657,7 +3694,7 @@ public:
         for (std::size_t slot = 0; slot < execution_slot_count; ++slot) {
             executors_.push_back(std::make_unique<JitExecutor>(
                 first_processor_id + slot, slot, memory, monitor, cpu_model,
-                artifact_store_, execution_context_, nullptr, compilation_mode));
+                artifact_store_, execution_context_, nullptr, compilation_mode, tiered_compiler_));
         }
         if (precompile_lane_count == 0U) {
             throw std::invalid_argument {
@@ -3675,7 +3712,7 @@ public:
             precompile_executors_.push_back(
                 std::make_unique<JitExecutor>(first_processor_id,
                     execution_slot_count + lane, memory_, monitor_, cpu_model_,
-                    artifact_store_, execution_context_, nullptr, compilation_mode));
+                    artifact_store_, execution_context_, nullptr, compilation_mode, tiered_compiler_));
         }
     }
 
@@ -4326,6 +4363,101 @@ public:
         }
     }
 
+    [[nodiscard]] bool hot_compilation_pending() const noexcept
+    {
+        return tiered_compiler_ && tiered_compiler_->pending();
+    }
+
+    [[nodiscard]] JitTieredCompilationStats tiered_compilation_stats() const noexcept
+    {
+        return tiered_compiler_ ? tiered_compiler_->stats() : JitTieredCompilationStats {};
+    }
+
+    JitPrecompileBatchResult optimize_hot_blocks(std::size_t maximum_blocks,
+        std::uint64_t budget_nanoseconds,
+        const CpuCluster::PrecompileStopCondition& stop_condition)
+    {
+        JitPrecompileBatchResult result;
+        if (!tiered_compiler_ || maximum_blocks == 0 || budget_nanoseconds == 0)
+            return result;
+        std::size_t lane;
+        std::uint64_t cancellation;
+        {
+            const std::lock_guard queue_lock { precompile_queue_mutex_ };
+            if (precompile_quiescing_)
+                return result;
+            const auto available = std::find(precompile_executor_busy_.begin(),
+                precompile_executor_busy_.end(), false);
+            if (available == precompile_executor_busy_.end())
+                return result;
+            lane = static_cast<std::size_t>(available - precompile_executor_busy_.begin());
+            precompile_executor_busy_[lane] = true;
+            ++active_precompile_tasks_;
+            cancellation = precompile_cancellation_generation_;
+        }
+        SCOPE_EXIT {
+            const std::lock_guard queue_lock { precompile_queue_mutex_ };
+            precompile_executor_busy_[lane] = false;
+            if (--active_precompile_tasks_ == 0)
+                precompile_idle_.notify_all();
+        };
+        const auto stopped = [&] {
+            if (stop_condition && stop_condition())
+                return true;
+            const std::lock_guard queue_lock { precompile_queue_mutex_ };
+            return precompile_cancellation_generation_ != cancellation;
+        };
+        const auto started = std::chrono::steady_clock::now();
+        const auto deadline = started + std::chrono::nanoseconds {
+            static_cast<std::chrono::nanoseconds::rep>(std::min<std::uint64_t>(
+                budget_nanoseconds, std::numeric_limits<std::int64_t>::max())) };
+        while (result.attempted < maximum_blocks && !stopped() &&
+            std::chrono::steady_clock::now() < deadline) {
+            auto job = tiered_compiler_->take();
+            if (!job)
+                break;
+            ++result.attempted;
+            if (!tiered_compiler_->optimize(*job) || stopped()) {
+                tiered_compiler_->complete(*job, JitTieredCompiler::Completion::Failed, 0);
+                ++result.failed;
+                continue;
+            }
+            if (job->unchanged) {
+                tiered_compiler_->complete(*job, JitTieredCompiler::Completion::Unchanged, 0);
+                continue;
+            }
+            const auto publication_started = std::chrono::steady_clock::now();
+            using Outcome = Dynarmic::A32::Jit::BlockReplacementOutcome;
+            auto outcome = Outcome::Unavailable;
+            try {
+                outcome = precompile_executors_[lane]->publish_optimized(*job);
+            } catch (...) {
+                // Optional compilation retains the ordinary demand fallback.
+            }
+            const auto elapsed = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - publication_started).count());
+            if (outcome == Outcome::Busy) {
+                tiered_compiler_->defer(std::move(*job));
+                ++result.deferred;
+                break;
+            }
+            tiered_compiler_->complete(*job, outcome == Outcome::Replaced
+                    ? JitTieredCompiler::Completion::Installed
+                    : outcome == Outcome::Stale ? JitTieredCompiler::Completion::Stale
+                                                : JitTieredCompiler::Completion::Failed, elapsed);
+            performance_counters().record_jit_block_compile(elapsed);
+            if (outcome == Outcome::Replaced)
+                ++result.native_compiled;
+            else
+                ++result.failed;
+        }
+        result.elapsed_nanoseconds = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - started).count());
+        return result;
+    }
+
     void quiesce_precompilation()
     {
         {
@@ -4382,6 +4514,8 @@ public:
         native_profile_scan_generation_ = current_completed_generation_locked();
         assert_queue_counter_invariants_locked();
         update_memory_peaks_locked();
+        if (tiered_compiler_)
+            tiered_compiler_->reset();
         precompile_quiescing_ = false;
     }
 
@@ -5219,6 +5353,7 @@ private:
 
     AddressSpace& memory_;
     std::shared_ptr<ExecutionContext> execution_context_;
+    std::shared_ptr<JitTieredCompiler> tiered_compiler_;
     std::shared_ptr<JitNativePreimportTracker> native_preimport_tracker_;
     Dynarmic::ExclusiveMonitor& monitor_;
     const ArmCpuModel& cpu_model_;
@@ -5742,6 +5877,24 @@ JitPrecompileBatchResult CpuCluster::precompile_pending(
     }
     return execution_pool_->precompile_pending(
         maximum_blocks, budget_nanoseconds, target, stop_condition, source);
+}
+
+bool CpuCluster::hot_compilation_pending() const noexcept
+{
+    return execution_pool_ && execution_pool_->hot_compilation_pending();
+}
+
+JitTieredCompilationStats CpuCluster::tiered_compilation_stats() const noexcept
+{
+    return execution_pool_ ? execution_pool_->tiered_compilation_stats()
+                           : JitTieredCompilationStats {};
+}
+
+JitPrecompileBatchResult CpuCluster::optimize_hot_blocks(std::size_t maximum_blocks,
+    std::uint64_t budget_nanoseconds, PrecompileStopCondition stop_condition)
+{
+    return execution_pool_ ? execution_pool_->optimize_hot_blocks(
+        maximum_blocks, budget_nanoseconds, stop_condition) : JitPrecompileBatchResult {};
 }
 
 void CpuCluster::quiesce_precompilation()

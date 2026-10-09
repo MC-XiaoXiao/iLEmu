@@ -112,7 +112,7 @@ std::string usage()
            "[--perf-summary] [--jit-observer-only] [--perf-frame-content] "
            "[--perf-cpu-phases] "
            "[--perf-jit-native-lookups] "
-           "[--jit-compile-mode optimized|baseline] "
+           "[--jit-compile-mode optimized|baseline|tiered] "
            "[--jit-profile-mode "
            "adaptive|off|record-only|load-only|idle|startup] "
            "[--jit-startup-profile] "
@@ -941,7 +941,8 @@ void smoke(const std::vector<std::string>& args, Output& output)
         std::make_shared<GuestExclusiveAddressResolver>();
     CpuCluster cluster { core_count, core_count, memory, core_count,
         default_arm_cpu_model(), shared_exclusive_monitor, 0, { },
-        shared_exclusive_address_resolver };
+        shared_exclusive_address_resolver, 1U,
+        parse_jit_compilation_mode(option(args, "--jit-compile-mode").value_or("optimized")).value() };
     cluster.set_jit_code_cache_size(jit_code_cache_size(args));
     for (std::size_t index = 0; index < cluster.size(); ++index) {
         cluster.cpu(index).registers()[0] =
@@ -1112,7 +1113,7 @@ void boot(const std::vector<std::string>& args, SessionHost& host, Output& outpu
         option(args, "--jit-compile-mode").value_or("optimized"));
     if (!compilation_mode)
         throw std::runtime_error {
-            "--jit-compile-mode must be optimized or baseline"
+            "--jit-compile-mode must be optimized, baseline or tiered"
         };
     options.jit_compilation_mode = *compilation_mode;
     options.jit_profile_mode = parse_jit_profile_mode(args);
