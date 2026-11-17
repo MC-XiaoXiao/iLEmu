@@ -259,6 +259,7 @@ public:
         process_sockets_shutdown_handler_ = std::move(handler);
     }
     void shutdown_process_sockets(std::uint32_t level);
+    void notify_thread_wakeup(std::size_t processor);
     void set_thread_wake_handler(ThreadWakeHandler handler)
     {
         thread_wake_handler_ = std::move(handler);

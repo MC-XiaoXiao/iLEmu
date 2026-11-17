@@ -72,8 +72,6 @@ bool CompatibilityKernel::dispatch_mach_thread_state_message(
     }
 
     auto& registers = cpu.registers();
-    if (!pending_mach_receives_.empty())
-        return false;
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     const auto result = thread_mig::State::try_synchronous_locked(memory_, cpu,
         *shared_state_, process_, registers, request.bits, request.local_port,

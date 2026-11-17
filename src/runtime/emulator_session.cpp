@@ -1792,7 +1792,10 @@ void EmulatorSession::run()
                     static_cast<void>(scheduler.suspend_process(pid));
             });
         runtime.kernel->set_thread_wake_handler(
-            [&scheduler](std::uint32_t pid, std::uint32_t slot) {
+            [&scheduler, &runtime_index, runtime_ptr](
+                std::uint32_t pid, std::uint32_t slot) {
+                if (pid != runtime_ptr->kernel->process().pid)
+                    runtime_index.find(pid)->kernel->notify_thread_wakeup(slot);
                 return scheduler.wake_thread(XnuThreadId { pid, slot });
             });
         runtime.kernel->set_process_sockets_shutdown_handler(

@@ -48,6 +48,11 @@ void CompatibilityKernel::dispatch_bsd_signal_mask(Cpu& cpu, std::uint32_t numbe
     const auto previous = signal_state_.mask(processor);
     const bool broadcast = registers[1] != 0 &&
                            number != darwin::syscall::pthread_sigmask;
+    std::vector<std::pair<std::size_t, std::uint32_t>> ready_before;
+    if (broadcast)
+        signal_state_.for_each_ready([&](std::size_t target) {
+            ready_before.emplace_back(target, signal_state_.ready(target));
+        });
     if (registers[1] != 0) {
         // XNU reads the new mask before touching an aliased old-mask output.
         const auto requested = memory_.read32(registers[1]);
@@ -69,8 +74,17 @@ void CompatibilityKernel::dispatch_bsd_signal_mask(Cpu& cpu, std::uint32_t numbe
     bsd_success(cpu, 0);
     if (broadcast)
         signal_state_.for_each_ready([&](std::size_t target) {
+            const auto previous_ready = std::find_if(ready_before.begin(),
+                ready_before.end(), [target](const auto& entry) {
+                    return entry.first == target;
+                });
+            const auto newly_ready = signal_state_.ready(target) &
+                ~(previous_ready == ready_before.end() ? 0U : previous_ready->second);
             if (process_pending_signals(target))
                 cpu.request_guest_preemption();
+            refresh_pending_event_processor_locked(target);
+            if (newly_ready && caught_signal_ready(target))
+                notify_thread_wakeup(target);
         });
 }
 
@@ -104,7 +118,6 @@ bool CompatibilityKernel::transition_signal_stop(bool stopped, std::uint32_t sig
     std::optional<std::uint32_t> continuation_pid)
 {
     bool changed = false;
-    bool notified = false;
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto record = shared_state_->processes.find(process_.pid);
@@ -116,17 +129,13 @@ bool CompatibilityKernel::transition_signal_stop(bool stopped, std::uint32_t sig
                 state.child_wait_status.stopped(signal);
                 const auto parent = shared_state_->processes.find(state.parent_pid);
                 if (parent != shared_state_->processes.end() &&
-                    !parent->second.signal_stopped) {
+                    !parent->second.signal_stopped)
                     ++parent->second.child_wait_generation;
-                    notified = true;
-                }
             } else if (!stopped && (changed || signal == darwin::signal::resume)) {
                 state.child_wait_status.continued(continuation_pid);
             }
         }
     }
-    if (notified)
-        shared_state_->note_io_event_transition();
     if (changed && process_runnable_handler_)
         process_runnable_handler_(process_.pid, !stopped);
     if (changed && stopped && child_status_handler_)
@@ -176,6 +185,7 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
     }
     // XNU psignal selects one uthread, coalesces duplicates, and cancels
     // opposing stop/continue bits on that uthread, even when held.
+    const auto ready_before = signal_state_.ready(*processor);
     signal_state_.queue(*processor, bit);
     // kern_sig.c keeps ordinary sender information on the process, not in
     // a fabricated per-signal FIFO. Held signals do not overwrite it.
@@ -184,6 +194,9 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
         signal_sender_ = { sender_pid, sender_uid, signal };
     static_cast<void>(process_pending_signals(*processor));
     refresh_pending_event_processor_locked(*processor);
+    if ((signal_state_.ready(*processor) & ~ready_before) &&
+        caught_signal_ready(*processor))
+        notify_thread_wakeup(*processor);
     return 0;
 }
 
@@ -197,30 +210,29 @@ bool CompatibilityKernel::process_pending_signals(std::size_t processor)
         const auto waiting = pending_signal_waits_.find(processor);
         if (waiting != pending_signal_waits_.end() &&
             (signal_state_.waiting_for(processor) & bit)) {
-            waiting->second.selected = signal;
+            if (waiting->second.selected != signal) {
+                waiting->second.selected = signal;
+                notify_thread_wakeup(processor);
+            }
             signal_state_.accept_wait_signal(processor, bit);
-            shared_state_->note_io_event_transition();
             continue;
         }
         const auto handler = signal_actions_[signal][0];
         if (handler != darwin::signal::default_action &&
             handler != darwin::signal::ignore_action) {
-            // Publish an AST-style event; only a safe user-return boundary
-            // may consume this bit and install the ARM frame.
-            shared_state_->note_io_event_transition();
             refresh_pending_event_processor_locked(processor);
             if (const auto suspended = pending_signal_suspends_.find(processor);
                 suspended != pending_signal_suspends_.end() &&
                 !suspended->second.interrupted) {
                 suspended->second.interrupted = true;
-                shared_state_->note_io_event_transition();
+                notify_thread_wakeup(processor);
             }
             if (waiting != pending_signal_waits_.end() &&
                 !waiting->second.interruption_result) {
                 waiting->second.interruption_result =
                     (signal_actions_[signal][3] & darwin::signal::restart_action_flag)
                         ? 0U : darwin::error::interrupted;
-                shared_state_->note_io_event_transition();
+                notify_thread_wakeup(processor);
             }
             continue;
         }

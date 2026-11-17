@@ -180,7 +180,7 @@ void CompatibilityKernel::dispatch_mach_message(
             object ? kernel_clock::Server::identify(*object, *message_id)
                    : std::nullopt;
         clock_service_request = clock.has_value();
-        if (clock && pending_mach_receives_.empty()) {
+        if (clock) {
             const auto result =
                 *message_id == xnu::mig::clock::id(
                                    xnu::mig::clock::Routine::clock_alarm)
@@ -199,7 +199,7 @@ void CompatibilityKernel::dispatch_mach_message(
         }
     }
     const auto host_service_request = host_mig::ServicePorts::handles(*message_id);
-    if (wants_send && host_service_request && pending_mach_receives_.empty()) {
+    if (wants_send && host_service_request) {
         std::lock_guard lock { shared_state_->mach_mutex };
         const auto object = resolve_name_with_right(
             *shared_state_, process_.pid, *remote_port, xnu::ipc::Right::Send);
@@ -215,8 +215,7 @@ void CompatibilityKernel::dispatch_mach_message(
     }
     const bool special_port_query = *message_id ==
         xnu::mig::task::id(xnu::mig::task::Routine::task_get_special_port);
-    if ((task_mig::Enumeration::handles(*message_id) || special_port_query) &&
-        pending_mach_receives_.empty()) {
+    if (task_mig::Enumeration::handles(*message_id) || special_port_query) {
         bool enqueued = false;
         {
             std::lock_guard lock { shared_state_->mach_mutex };
@@ -265,7 +264,7 @@ void CompatibilityKernel::dispatch_mach_message(
                                       task_mig::SpecialPorts::handles(*message_id);
     const bool thread_policy_request = thread_mig::Policy::handles(*message_id);
     const bool thread_information_request = thread_mig::Information::handles(*message_id);
-    if (thread_information_request && pending_mach_receives_.empty()) {
+    if (thread_information_request) {
         const std::lock_guard lock { shared_state_->mach_mutex };
         const auto result = thread_mig::Information::try_synchronous_locked(memory_,
             *shared_state_, process_, registers, *bits, *local_port,
@@ -280,7 +279,7 @@ void CompatibilityKernel::dispatch_mach_message(
     const bool port_rights_request = port_mig::Rights::handles(*message_id);
     const bool port_lifecycle_request = port_mig::Lifecycle::handles(*message_id);
     const bool port_attributes_request = port_mig::Attributes::handles(*message_id);
-    if (port_attributes_request && pending_mach_receives_.empty()) {
+    if (port_attributes_request) {
         std::optional<port_mig::Attributes::SynchronousReply> reply;
         {
             std::lock_guard lock { shared_state_->mach_mutex };
@@ -294,7 +293,7 @@ void CompatibilityKernel::dispatch_mach_message(
             return;
         }
     }
-    if (port_rights_request && pending_mach_receives_.empty()) {
+    if (port_rights_request) {
         std::optional<port_mig::Rights::SynchronousReply> reply;
         {
             std::lock_guard lock { shared_state_->mach_mutex };
@@ -308,7 +307,7 @@ void CompatibilityKernel::dispatch_mach_message(
             return;
         }
     }
-    if (port_lifecycle_request && pending_mach_receives_.empty()) {
+    if (port_lifecycle_request) {
         std::optional<port_mig::Lifecycle::SynchronousReply> reply;
         {
             std::lock_guard lock { shared_state_->mach_mutex };
@@ -322,7 +321,7 @@ void CompatibilityKernel::dispatch_mach_message(
             return;
         }
     }
-    if (port_notification_request && pending_mach_receives_.empty()) {
+    if (port_notification_request) {
         std::optional<port_mig::Notifications::SynchronousReply> reply;
         {
             std::lock_guard lock { shared_state_->mach_mutex };
@@ -338,13 +337,13 @@ void CompatibilityKernel::dispatch_mach_message(
             return;
         }
     }
-    if (!separate_receive && port_query_request && pending_mach_receives_.empty()) {
+    if (!separate_receive && port_query_request) {
         const MachMessageRequest request { message_address, *bits, *remote_port,
             *local_port, *message_id };
         if (dispatch_mach_port_query_message(cpu, request)) return;
     }
     const auto host_information_request = host_mig::Information::handles(*message_id);
-    if (wants_send && host_information_request && pending_mach_receives_.empty()) {
+    if (wants_send && host_information_request) {
         const std::lock_guard lock { shared_state_->mach_mutex };
         const auto result = host_mig::Information::try_synchronous_locked(
             memory_, *shared_state_, process_, virtual_processor_count_,
@@ -356,7 +355,7 @@ void CompatibilityKernel::dispatch_mach_message(
         }
     }
     const bool port_membership_request = port_mig::Membership::handles(*message_id);
-    if (port_membership_request && pending_mach_receives_.empty()) {
+    if (port_membership_request) {
         std::optional<port_mig::Membership::SynchronousReply> reply;
         {
             std::lock_guard lock { shared_state_->mach_mutex };
@@ -371,7 +370,7 @@ void CompatibilityKernel::dispatch_mach_message(
         }
     }
     const bool port_context_request = port_mig::Context::handles(*message_id);
-    if (port_context_request && pending_mach_receives_.empty()) {
+    if (port_context_request) {
         const std::lock_guard lock { shared_state_->mach_mutex };
         const auto result = port_mig::Context::try_synchronous_locked(memory_,
             *shared_state_, process_, registers, *bits, *local_port,

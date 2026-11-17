@@ -183,7 +183,8 @@ void CompatibilityKernel::wake_thread_and_maybe_preempt(
 {
     if (!thread)
         return;
-    shared_state_->note_io_event_transition();
+    if (thread->first == process_.pid)
+        notify_thread_wakeup(thread->second);
     if (!thread_wake_handler_)
         return;
     const auto wake_result =
@@ -201,9 +202,10 @@ void CompatibilityKernel::wake_thread_and_maybe_preempt(
 void CompatibilityKernel::wake_threads_and_maybe_preempt(
     Cpu& cpu, std::span<const WokenThread> threads)
 {
-    // Polling consumers observe readiness even without a scheduler callback.
-    if (!threads.empty())
-        shared_state_->note_io_event_transition();
+    for (const auto& [process, processor] : threads) {
+        if (process == process_.pid)
+            notify_thread_wakeup(processor);
+    }
     if (!thread_wake_handler_)
         return;
     bool preemption_needed = false;

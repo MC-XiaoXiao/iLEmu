@@ -134,7 +134,8 @@ std::optional<std::uint32_t> kernel_clock::Server::try_alarm_synchronous_locked(
         state.mach_port_set_links_by_member.contains(*reply))
         return std::nullopt;
     const auto queue = state.mach_queues.find(*reply);
-    if (queue == state.mach_queues.end() || !queue->second.empty())
+    if (queue == state.mach_queues.end() || !queue->second.empty() ||
+        state.mach_receive_waiters.first(*reply))
         return std::nullopt;
     std::array<std::byte, 60> bytes;
     if (!memory.copy_out(registers[0], bytes))
@@ -147,8 +148,7 @@ std::optional<std::uint32_t> kernel_clock::Server::try_alarm_synchronous_locked(
     if (!alarm_port || *alarm_port == *reply ||
         !state.mach_port_objects.contains(*alarm_port))
         return std::nullopt;
-    // COPY_SEND/MAKE_SEND_ONCE have no lasting namespace mutations. Both
-    // receive rights belong to this task; the caller excludes waiting peers.
+    // ipc_mqueue.c: an existing reply receiver precedes the combined receive.
     state.mach_port_objects.make_send_once(*reply);
     state.mach_port_objects.make_send_once(*alarm_port);
     schedule_alarm_locked(state,

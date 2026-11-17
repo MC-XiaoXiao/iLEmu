@@ -2150,6 +2150,15 @@ std::uint64_t CompatibilityKernel::io_event_generation_snapshot_locked() const
            local_io_event_generation_;
 }
 
+void CompatibilityKernel::notify_thread_wakeup(std::size_t processor)
+{
+    if (!pending_event_processors_.contains(processor))
+        return;
+    pending_io_poll_cache_.erase(processor);
+    pending_event_poll_observed_ = false;
+    pending_event_mach_snapshot_valid_ = false;
+}
+
 void CompatibilityKernel::note_local_io_event_transition_locked() noexcept
 {
     ++local_io_event_generation_;
@@ -2159,8 +2168,8 @@ bool CompatibilityKernel::pending_io_wait_ignores_mach_locked(
     std::size_t processor) const
 {
     // Descriptor receives use I/O generations, host probes and deadlines,
-    // independently of Mach queues. Pthread/user-lock wakes publish I/O
-    // readiness before scheduler callbacks.
+    // independently of Mach queues. Pthread/user-lock wakes invalidate only
+    // the selected thread's negative observation before scheduler callbacks.
     // Ordinary clock waits depend only on their retained deadline. Bootstrap
     // retries also observe service registration and must keep their Mach probe.
     if (pending_socket_reads_.contains(processor) ||

@@ -11,6 +11,7 @@ void CompatibilityKernel::notify_child_status(const ChildStatus& status)
     using namespace darwin::signal;
     if (process_.exited)
         return;
+    note_local_io_event_transition_locked();
     const auto& action = signal_actions_[child];
     if (status.kind == ChildStatus::Kind::Stop) {
         if (action[3] & no_child_stop_flag)
@@ -44,7 +45,6 @@ void CompatibilityKernel::notify_child_status(const ChildStatus& status)
             // path posts SIGCHLD back to the parent requesting no zombies.
             if (reparented && child_status_handler_)
                 child_status_handler_(1, status);
-            shared_state_->note_io_event_transition();
             return;
         }
         // kern_exit.c does not publish child siginfo on initproc.

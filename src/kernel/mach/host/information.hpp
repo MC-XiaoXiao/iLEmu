@@ -62,7 +62,8 @@ public:
             state.mach_port_set_links_by_member.contains(*reply))
             return std::nullopt;
         const auto queue = state.mach_queues.find(*reply);
-        if (queue == state.mach_queues.end() || !queue->second.empty())
+        if (queue == state.mach_queues.end() || !queue->second.empty() ||
+            state.mach_receive_waiters.first(*reply))
             return std::nullopt;
         std::array<std::byte, 40> request;
         const auto bytes = std::span { request }.first(registers[2]);
