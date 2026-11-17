@@ -23,8 +23,8 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     if (descriptor == darwin::kqueue::workqueue_descriptor)
         return false;
     release_record_locks_for_descriptor(descriptor);
-    if (host_sockets_.contains(descriptor))
-        close_host_socket_waits(descriptor);
+    if (host_sockets_.contains(descriptor) || socket_descriptor_waiters_.contains(descriptor))
+        close_socket_waits(descriptor);
     const auto erased = file_descriptors_.erase(descriptor) +
                         virtual_descriptors_.erase(descriptor) +
                         baseband_open_descriptions_.erase(descriptor) +
@@ -55,11 +55,10 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     unix_listener_states_.erase(descriptor);
     socket_pair_endpoints_.erase(descriptor);
     kqueues_.erase(descriptor);
+    kqueue_events_.erase(descriptor);
     bound_socket_names_.erase(descriptor);
     listening_sockets_.erase(descriptor);
     socket_options_.erase(descriptor);
-    if (erased != 0)
-        shared_state_->note_io_event_transition();
     return erased != 0;
 }
 

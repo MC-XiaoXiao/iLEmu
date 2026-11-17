@@ -1230,9 +1230,12 @@ std::uint8_t HostSocket::readiness() const
     return HostSocketEvents::instance().readiness(event_resource_);
 }
 
-std::shared_ptr<HostSocketEvents::Subscription> HostSocket::observe(std::uint8_t events) const
+std::shared_ptr<HostSocketEvents::Subscription> HostSocket::observe(
+    std::uint8_t events, std::function<void()> completion,
+    HostSocketEvents::Notification notification) const
 {
-    return HostSocketEvents::instance().subscribe(event_resource_, events);
+    return HostSocketEvents::instance().subscribe(event_resource_, events,
+        std::move(completion), notification);
 }
 
 } // namespace ilemu

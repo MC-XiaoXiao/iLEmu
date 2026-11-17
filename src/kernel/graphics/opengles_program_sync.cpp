@@ -32,7 +32,7 @@ void OpenGlesHle::park_program_job(UserlandHleCall& call,
     std::shared_ptr<SyncLease> lease, UserlandHleRegistry::Handler completion)
 {
     const auto result = lease->result;
-    call.suspend_for_host([result] { return result->ready(); },
+    call.suspend_for_host(result->completion_source(),
         [this, lease, completion = std::move(completion)](
             UserlandHleCall& resumed) {
             try {
@@ -67,11 +67,7 @@ void OpenGlesHle::with_program_renderer(
         return;
     }
     if (!result) {
-        call.suspend_for_host(
-            [] {
-                return gles_host_work_capacity(
-                    GlesProgramWorker::initialization_bytes);
-            },
+        call.suspend_for_host(gles_host_work_available(GlesProgramWorker::initialization_bytes),
             [this, completion = std::move(completion)](
                 UserlandHleCall& resumed) {
                 with_program_renderer(resumed, completion);
@@ -132,11 +128,7 @@ void OpenGlesHle::with_program_limits(
             return;
         }
         if (!result) {
-            ready.suspend_for_host(
-                [] {
-                    return gles_host_work_capacity(
-                        sizeof(std::optional<GlesProgramWorker::Limits>));
-                },
+            ready.suspend_for_host(gles_host_work_available(sizeof(std::optional<GlesProgramWorker::Limits>)),
                 [this, completion](UserlandHleCall& resumed) {
                     with_program_limits(resumed, completion);
                 });
@@ -186,11 +178,7 @@ void OpenGlesHle::enqueue_program_link(UserlandHleCall& call,
         return;
     }
     if (!result) {
-        call.suspend_for_host(
-            [] {
-                return gles_host_work_capacity(
-                    GlesProgramWorker::link_result_bytes);
-            },
+        call.suspend_for_host(gles_host_work_available(GlesProgramWorker::link_result_bytes),
             [this, name, restore, completion](UserlandHleCall& resumed) {
                 enqueue_program_link(resumed, name, restore, completion);
             });
@@ -331,11 +319,7 @@ void OpenGlesHle::delete_program(UserlandHleCall& call, bool prepared)
         return;
     }
     if (!result) {
-        call.suspend_for_host(
-            [] {
-                return gles_host_work_capacity(
-                    sizeof(GlesProgramWorker::ErasedProgram));
-            },
+        call.suspend_for_host(gles_host_work_available(sizeof(GlesProgramWorker::ErasedProgram)),
             [this](
                 UserlandHleCall& resumed) { delete_program(resumed, true); });
         return;
@@ -380,8 +364,7 @@ void OpenGlesHle::shader_precision(UserlandHleCall& call)
             return;
         }
         if (!result) {
-            ready.suspend_for_host(
-                [] { return gles_host_work_capacity(sizeof(Value)); },
+            ready.suspend_for_host(gles_host_work_available(sizeof(Value)),
                 [this](
                     UserlandHleCall& resumed) { shader_precision(resumed); });
             return;

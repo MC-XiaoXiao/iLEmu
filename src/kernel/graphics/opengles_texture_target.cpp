@@ -62,7 +62,7 @@ bool OpenGlesHle::prepare_texture_target(
         if (!dependency || dependency->ready())
             return false;
         const auto lease = program_wait(call);
-        call.suspend_for_host([dependency] { return dependency->ready(); },
+        call.suspend_for_host(dependency->completion_source(),
             [this, lease, handler](UserlandHleCall& resumed) {
                 lease->consume();
                 await_graphics_call(resumed, handler);
@@ -114,8 +114,7 @@ bool OpenGlesHle::prepare_texture_target(
         auto credit = reserve_gles_host_preparation(bytes);
         if (!credit) {
             const auto lease = program_wait(call);
-            call.suspend_for_host(
-                [bytes] { return gles_host_preparation_capacity(bytes); },
+            call.suspend_for_host(gles_host_preparation_available(bytes),
                 [this, lease, handler](UserlandHleCall& resumed) {
                     lease->consume();
                     await_graphics_call(resumed, handler);
@@ -168,17 +167,14 @@ void OpenGlesHle::await_texture_target(UserlandHleCall& call,
         return;
     }
     if (!pending->result) {
-        call.suspend_for_host(
-            [bytes = pending->bytes] {
-                return gles_host_work_capacity(0, bytes);
-            },
+        call.suspend_for_host(gles_host_work_available(0, pending->bytes),
             [this, pending, handler](UserlandHleCall& resumed) {
                 await_texture_target(resumed, pending, handler);
             });
         return;
     }
     lease->result = pending->result;
-    call.suspend_for_host([result = pending->result] { return result->ready(); },
+    call.suspend_for_host(pending->result->completion_source(),
         [this, pending, lease, handler](UserlandHleCall& resumed) {
             const auto* context = current_context(resumed);
             const auto* texture = resources_.texture(pending->texture);

@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
 
+#include "foundation/io_event.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -43,6 +44,10 @@ struct LocationSample {
 // callbacks; guest consumers never call a host API or wait for new samples.
 class SensorInput {
 public:
+    [[nodiscard]] const IoEventSource& motion_events(MotionSensor sensor) const
+    {
+        return motion_events_[static_cast<std::size_t>(sensor)];
+    }
     void reset();
     void set_ambient_light(std::uint32_t lux);
     [[nodiscard]] std::uint32_t ambient_light() const;
@@ -66,6 +71,7 @@ private:
     std::array<Slot<MotionSample>,
         static_cast<std::size_t>(MotionSensor::Count)>
         motion_;
+    std::array<IoEventSource, static_cast<std::size_t>(MotionSensor::Count)> motion_events_;
     Slot<LocationSample> location_;
     // Sunny daylight lets firmware request the host display's full brightness.
     std::uint32_t ambient_light_lux_ { 100'000U };

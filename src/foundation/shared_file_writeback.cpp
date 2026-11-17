@@ -88,7 +88,7 @@ void HostSharedFileWriter::begin_activity(std::atomic<std::size_t>& count)
 void HostSharedFileWriter::end_activity(std::atomic<std::size_t>& count)
 {
     std::lock_guard lock { completion_mutex_ };
-    const auto previous = count.fetch_sub(1, std::memory_order_acq_rel);
+    [[maybe_unused]] const auto previous = count.fetch_sub(1, std::memory_order_acq_rel);
     assert(previous != 0);
     if (!pending() && idle_event_)
         idle_event_->complete();

@@ -232,7 +232,7 @@ bool CompatibilityKernel::write_kernel_control_socket(
             bsd_error(cpu, error);
             return true;
         }
-        shared_state_->note_io_event_transition();
+        endpoint->second->receive_events.signal();
     }
     if (socket_payload_trace_count_ < 32U) {
         output_.write(

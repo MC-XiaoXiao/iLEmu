@@ -61,11 +61,9 @@ void CompatibilityKernel::release_process_mach_rights()
     // consume a stale message or semaphore wakeup.
     exception_delivery_.clear(*shared_state_);
     synchronous_exceptions_.clear();
-    pending_mach_sends_.clear();
-    pending_mach_receives_.clear();
+    clear_ulock_waits();
     apply_psynch_mutex_qos(shared_state_->psynch_runtime->clear_process(process_.pid));
     cancel_thread_waits();
-    process_.waiting_for_events = false;
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     shared_state_->cancel_mach_sends_locked(process_.pid);
     shared_state_->cancel_mach_receives_locked(process_.pid);
@@ -128,15 +126,14 @@ void CompatibilityKernel::release_process_descriptors()
     posix_semaphore_descriptors_.clear();
     baseband_open_descriptions_.clear();
     bpf_descriptors_.clear();
-    host_socket_watches_.clear();
-    pending_host_readiness_.clear();
-    closed_host_socket_waits_.clear();
+    cancel_workqueue_kevent_wait();
     host_sockets_.clear();
-    pending_host_writes_.clear();
     file_rename_effects_.clear();
-    pending_baseband_writes_.clear();
     wifi_driver_event_streams_.clear();
-    scheduled_wifi_driver_events_.clear();
+    if (!scheduled_wifi_driver_events_.empty()) {
+        scheduled_wifi_driver_events_.clear();
+        note_timer_deadline_transition();
+    }
     virtual_udp_sockets_.clear();
     isolated_stream_sockets_.clear();
     kernel_control_endpoints_.clear();
@@ -151,6 +148,7 @@ void CompatibilityKernel::release_process_descriptors()
     route_socket_states_.clear();
     socket_pair_endpoints_.clear();
     kqueues_.clear();
+    kqueue_events_.clear();
 }
 
 void CompatibilityKernel::notify_orphaned_process_groups(
@@ -178,7 +176,6 @@ void CompatibilityKernel::exit_process(
     core_surface_hle_.discard_default_scanout();
     userland_hle_.cancel_pending_calls();
     const auto usage = collect_resource_usage();
-    note_timer_deadline_transition();
     hid_event_system_hle_.reset(process_.pid);
     process_.exit_status = status;
     process_.termination_signal = signal;
@@ -206,12 +203,13 @@ void CompatibilityKernel::exit_process(
             events.exit_generation = 1U;
         events.wait_status =
             signal != 0U ? signal & 0x7fU : (status & 0xffU) << 8U;
+        events.events.signal();
         shared_state_->mark_foreground_transition_cancelled_for_process_locked(
             process_.pid);
         orphaned = job_control.orphaned(*shared_state_);
     }
-    shared_state_->note_io_event_transition();
     kernel_bsd::interval_timer::retire_process(*shared_state_, process_.pid);
+    retire_waits();
     shared_state_->advisory_file_locks->release_process_record_locks(
         process_.pid);
     apple80211_hle_.reset(process_.pid);

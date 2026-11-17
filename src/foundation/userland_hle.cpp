@@ -2508,7 +2508,7 @@ bool UserlandHleRegistry::dispatch(
         UserlandHleCall call { *this, cpu, memory_, output_, process_id,
             continuation_symbol };
         continuation.handler(call);
-        if (call.pending_ready_) {
+        if (call.pending_completion_) {
             call.entry_address_ = entry;
             park_call(call);
             return true;
@@ -2588,7 +2588,7 @@ bool UserlandHleRegistry::dispatch(
 bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
 {
     auto& cpu = call.cpu_;
-    if (call.pending_ready_) {
+    if (call.pending_completion_) {
         if (call.tail_call_address_ || call.resume_original_ ||
             call.resume_original_persistently_)
             throw std::logic_error { "pending HLE cannot also redirect guest execution" };

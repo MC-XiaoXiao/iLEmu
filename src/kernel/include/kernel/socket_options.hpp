@@ -5,6 +5,7 @@
 #pragma once
 
 #include "foundation/darwin_version.hpp"
+#include "foundation/io_event.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -26,6 +27,7 @@ namespace ilemu {
 class SocketOptions {
 public:
     using Value = std::vector<std::byte>;
+    IoEventSource events;
 
     // sooptcopyin rejects short fixed values before touching user memory
     // and ignores bytes beyond the native scalar or linger structure.
@@ -119,6 +121,7 @@ public:
         const auto error = capture_error();
         terminal_state_.store(defunct_bit | (error != 0 ? error : 9U),
             std::memory_order_relaxed); // sodefunct preserves an existing so_error
+        events.signal();
         return true;
     }
 

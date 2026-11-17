@@ -8,6 +8,7 @@
 #pragma once
 
 #include "foundation/touch_input.hpp"
+#include "foundation/io_event.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <variant>
 #include <vector>
+#include <unordered_map>
 
 namespace ilemu {
 
@@ -67,6 +69,19 @@ public:
         Observer observer;
         Event event;
     };
+
+    [[nodiscard]] IoEventSource event_source(
+        std::uint32_t process, std::size_t processor)
+    {
+        std::lock_guard lock { mutex_ };
+        return event_sources_[(static_cast<std::uint64_t>(process) << 32U) | processor];
+    }
+
+    void notify_pending(std::uint32_t process, std::size_t processor)
+    {
+        if (has_pending(process, processor))
+            event_source(process, processor).signal();
+    }
 
     void open(Consumer consumer)
     {
@@ -162,12 +177,18 @@ public:
                 contact->phase == TouchPhase::Cancel)
                 contact_origin_.reset();
         }
-        if (primary)
+        if (primary) {
             append(events_, event);
+            event_sources_[(static_cast<std::uint64_t>(consumer_->process) << 32U) |
+                consumer_->processor].signal();
+        }
         if (touch) {
             for (auto& state : observers_) {
-                if (state.observer.digitizer_events)
+                if (state.observer.digitizer_events) {
                     append(state.events, event);
+                    event_sources_[(static_cast<std::uint64_t>(state.observer.process) << 32U) |
+                        state.observer.processor].signal();
+                }
             }
         }
         events_pending_.store(true, std::memory_order_release);
@@ -306,6 +327,7 @@ private:
     std::optional<Consumer> consumer_;
     std::deque<Event> events_;
     std::vector<ObserverState> observers_;
+    std::unordered_map<std::uint64_t, IoEventSource> event_sources_;
     std::optional<std::array<float, 2>> contact_origin_;
     // Receiver configuration invalidates scheduler eligibility; queued input
     // retains the existing receiver cadence without changing this revision.

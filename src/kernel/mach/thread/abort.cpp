@@ -23,10 +23,9 @@ bool CompatibilityKernel::abort_thread(
         // Exception RPC is not an abort-safe user syscall. A full abort
         // destroys its private receive right and resumes the saved context.
         if (safely) return false;
-        exception_delivery_.cancel(*shared_state_, processor);
+        cancel_thread_wait(processor);
         cpu.clear_halt();
         refresh_pending_event_processor_locked(processor);
-        process_.waiting_for_events = !pending_event_processors_.empty();
         return true;
     }
     if (kernel_entry_pending || has_pending_event_locked(processor)) {

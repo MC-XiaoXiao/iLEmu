@@ -6,10 +6,26 @@
 #include "kernel/darwin_abi.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 
 namespace ilemu {
+namespace {
+
+    // kern_exit.c/kern_lockf.c/uipc_syscalls.c: PCATCH may return ERESTART.
+    // sys_generic.c/kern_event.c/connect convert ERESTART to EINTR; Mach and
+    // psynch continuations publish their own interruption result.
+    constexpr auto restartable_waits = [] {
+        std::array<bool, static_cast<std::size_t>(WaitKind::UserlandCall) + 1U> table {};
+        for (const auto kind : { WaitKind::Child, WaitKind::Recvmsg,
+                 WaitKind::SocketRead, WaitKind::HostAccept, WaitKind::HostWrite,
+                 WaitKind::UnixAccept, WaitKind::Flock, WaitKind::RecordLock })
+            table[static_cast<std::size_t>(kind)] = true;
+        return table;
+    }();
+
+} // namespace
 
 bool CompatibilityKernel::interrupt_thread_wait(Cpu& cpu, bool restart)
 {
@@ -17,19 +33,15 @@ bool CompatibilityKernel::interrupt_thread_wait(Cpu& cpu, bool restart)
     const bool signal_suspend = thread_wait_kind(processor) == WaitKind::SignalSuspend;
     if (userland_hle_.pending_call(processor))
         return false;
-    // XNU sleep returns ERESTART only for interruptible BSD operations.
-    // select/poll/kevent, connect, psynch and Mach waits have their own
-    // interruption results. Queued writes here have transferred no bytes.
+    if (thread_wait_kind(processor) == WaitKind::FileRename)
+        service_completed_file_renames();
+    if (thread_wait_kind(processor) == WaitKind::FileIo ||
+        thread_wait_kind(processor) == WaitKind::AioSuspend)
+        service_file_io();
+    HostSocketEvents::instance().commit();
+    service_host_wait_completions();
     const bool restartable = restart &&
-        (thread_wait_kind(processor) == WaitKind::Child ||
-            pending_recvmsgs_.contains(processor) ||
-            pending_socket_reads_.contains(processor) ||
-            pending_host_accepts_.contains(processor) ||
-            pending_host_writes_.contains(processor) ||
-            pending_baseband_writes_.contains(processor) ||
-            pending_unix_accepts_.contains(processor) ||
-            thread_wait_kind(processor) == WaitKind::Flock ||
-            thread_wait_kind(processor) == WaitKind::RecordLock);
+        restartable_waits[static_cast<std::size_t>(thread_wait_kind(processor))];
     std::optional<BsdSyscallContext> entry;
     if (restartable) {
         if (const auto saved = pending_bsd_entries_.find(processor);
@@ -37,48 +49,29 @@ bool CompatibilityKernel::interrupt_thread_wait(Cpu& cpu, bool restart)
             entry = saved->second;
     }
     bool completed = false;
-    if (const auto send = pending_mach_sends_.find(processor);
-        send != pending_mach_sends_.end()) {
+    if (thread_wait_kind(processor) == WaitKind::MachSend) {
         {
             std::lock_guard lock { shared_state_->mach_mutex };
             using State = KernelSharedState::MachSendWaiters::State;
-            const auto& ticket = send->second.ticket;
-            if (!ticket->ready(shared_state_->clock.now()))
-                ticket->state.store(State::Interrupted, std::memory_order_release);
+            auto& record = *thread_waits_[processor];
+            if (record.result == WaitResult::Waiting) {
+                const auto& ticket = std::get<PendingMachSend>(record.continuation).ticket;
+                shared_state_->mach_send_waiters.interrupt(ticket,
+                    record.deadline && shared_state_->clock.now() >= *record.deadline
+                        ? State::TimedOut : State::Interrupted);
+            }
         }
         completed = complete_pending_mach_send(cpu);
         // A granted send wins. Its combined receive can still encounter the
         // pending abort at a second wait within the same kernel invocation.
     }
-    if (!completed && pending_mach_receives_.contains(processor)) {
-        completed = deliver_pending_mach_if_ready_locked(cpu, true);
-        if (!completed) {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
-            shared_state_->cancel_mach_receives_locked(process_.pid,
-                static_cast<std::uint32_t>(processor));
-            pending_mach_receives_.erase(processor);
-            cpu.registers()[0] = darwin::mach_message::receive_interrupted;
-            completed = true;
-        }
-    }
     if (!completed && has_pending_event_locked(processor))
-        completed = deliver_pending_io_locked(cpu);
-    if (!completed) {
+        completed = thread_wait_kind(processor) == WaitKind::MachReceive
+            ? deliver_pending_mach_if_ready_locked(cpu, true)
+            : complete_thread_wait(cpu);
+    if (!completed && !thread_wait_uninterruptible(processor)) {
         if (thread_wait_kind(processor) != WaitKind::None) {
             completed = interrupt_wait_record(cpu, WaitResult::Interrupted);
-        } else if (pending_kevents_.erase(processor) ||
-                   pending_recvmsgs_.erase(processor) ||
-                   pending_socket_reads_.erase(processor) ||
-                   pending_host_readiness_.erase(processor) ||
-                   pending_host_connects_.erase(processor) ||
-                   pending_host_accepts_.erase(processor) ||
-                   pending_host_writes_.erase(processor) ||
-                   pending_baseband_writes_.erase(processor) ||
-                   pending_unix_accepts_.erase(processor) ||
-                   pending_polls_.erase(processor) ||
-                   pending_selects_.erase(processor)) {
-            bsd_error(cpu, darwin::error::interrupted);
-            completed = true;
         }
     }
     if (completed) {
@@ -91,11 +84,8 @@ bool CompatibilityKernel::interrupt_thread_wait(Cpu& cpu, bool restart)
         if (!signal_suspend || !caught_signal_ready(processor))
             signal_state_.resume(processor);
         cpu.clear_halt();
-        pending_io_poll_cache_.erase(processor);
-        note_timer_deadline_transition();
+
         refresh_pending_event_processor_locked(processor);
-        process_.waiting_for_events =
-            !pending_event_processors_.empty();
     }
     return completed;
 }

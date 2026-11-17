@@ -14,6 +14,21 @@
 
 namespace ilemu {
 
+std::optional<std::uint64_t> CompatibilityKernel::next_wifi_driver_event_deadline() const
+{
+    return scheduled_wifi_driver_events_.empty() ? std::nullopt
+        : std::optional { scheduled_wifi_driver_events_.begin()->first };
+}
+
+void CompatibilityKernel::schedule_wifi_driver_event(
+    std::uint64_t deadline, std::uint32_t event)
+{
+    const auto previous_deadline = next_wifi_driver_event_deadline();
+    scheduled_wifi_driver_events_.emplace(deadline, event);
+    if (next_wifi_driver_event_deadline() != previous_deadline)
+        note_timer_deadline_transition();
+}
+
 void CompatibilityKernel::dispatch_apple80211_ioctl(
     Cpu& cpu, std::uint32_t fd, std::string_view name)
 {
@@ -109,7 +124,7 @@ void CompatibilityKernel::dispatch_apple80211_ioctl(
                     std::numeric_limits<std::uint64_t>::max() - now
                 ? std::numeric_limits<std::uint64_t>::max()
                 : now + wifi_operation_completion_delay;
-        scheduled_wifi_driver_events_.emplace(
+        schedule_wifi_driver_event(
             deadline, wifi_driver::event_association_completed);
         output_.write("[wifi-driver] associate ssid=" + ssid + "\n");
         bsd_success(cpu, 0);
@@ -125,7 +140,7 @@ void CompatibilityKernel::dispatch_apple80211_ioctl(
                     std::numeric_limits<std::uint64_t>::max() - now
                 ? std::numeric_limits<std::uint64_t>::max()
                 : now + wifi_operation_completion_delay;
-        scheduled_wifi_driver_events_.emplace(
+        schedule_wifi_driver_event(
             deadline, wifi_driver::event_scan_completed);
         output_.write(
             "[wifi-driver] scan-start pid=" + std::to_string(process_.pid) +

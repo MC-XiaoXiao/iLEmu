@@ -56,9 +56,19 @@ bool CompatibilityKernel::complete_cpu_exception(
 {
     const auto processor = cpu.processor_id();
     if (completion.outcome == MachExceptionDelivery::Outcome::Waiting) {
+        auto& record = thread_wait_record(processor);
+        std::lock_guard mach_lock { shared_state_->mach_mutex };
+        auto& source = shared_state_->mach_queue_events[
+            exception_delivery_.reply_object(processor)];
+        source.bind(shared_state_->io_events);
+        record.service = [](WaitNode& node) {
+            auto& waiting = static_cast<WaitRecord&>(node);
+            waiting.owner->shared_state_->waitq.clear_wait(waiting, WaitResult::Awakened);
+        };
+        shared_state_->waitq.assert_wait(record, wait_completions_,
+            WaitKind::Exception, { WaitKind::SocketRead, source.object() });
         cpu.halt(Dynarmic::HaltReason::UserDefined2);
         refresh_pending_event_processor_locked(processor);
-        process_.waiting_for_events = true;
         return false;
     }
     cpu.clear_halt();
@@ -95,8 +105,6 @@ bool CompatibilityKernel::complete_cpu_exception(
             static_cast<void>(deliver_pending_signal(cpu));
     }
     refresh_pending_event_processor_locked(processor);
-    process_.waiting_for_events =
-        !pending_event_processors_.empty();
     if (process_.exited)
         cpu.halt(Dynarmic::HaltReason::UserDefined1);
     return true;

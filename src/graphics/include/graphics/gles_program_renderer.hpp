@@ -129,6 +129,10 @@ public:
     }
     [[nodiscard]] bool ready() const { return completion_->ready(); }
     [[nodiscard]] bool succeeded() const { return completion_->succeeded(); }
+    [[nodiscard]] const std::shared_ptr<HostCompletionSource>& completion_source() const
+    {
+        return completion_->completion_source();
+    }
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion> completion() const
     {
         return completion_;
@@ -145,6 +149,7 @@ public:
                                       ? GlesWorkCompletion::Status::Completed
                                       : GlesWorkCompletion::Status::Failed,
             std::memory_order_release);
+        completion_->completion_source_->complete();
     }
 };
 
@@ -172,6 +177,12 @@ template <typename Value> struct GlesValueResult {
 [[nodiscard]] bool gles_draw_preparation_capacity(std::size_t payload_bytes);
 // The same bounded immutable-snapshot credits used by prepared draws.
 [[nodiscard]] bool gles_host_preparation_capacity(std::size_t payload_bytes);
+[[nodiscard]] std::shared_ptr<HostCompletionSource> gles_host_work_available(
+    std::size_t result_bytes, std::size_t command_bytes = 0);
+[[nodiscard]] std::shared_ptr<HostCompletionSource> gles_host_preparation_available(
+    std::size_t payload_bytes);
+[[nodiscard]] std::shared_ptr<HostCompletionSource> gles_surface_write_available(
+    const std::shared_ptr<HostSurface>& surface, std::size_t result_bytes);
 [[nodiscard]] std::shared_ptr<void> reserve_gles_host_preparation(
     std::size_t payload_bytes);
 [[nodiscard]] std::uint64_t gles_completion_generation();
@@ -245,6 +256,8 @@ public:
         GlesResourceStore& revisions);
     [[nodiscard]] bool draw_capacity(
         const std::shared_ptr<PreparedDraw>& draw) const;
+    [[nodiscard]] std::shared_ptr<HostCompletionSource> when_draw_capacity(
+        const std::shared_ptr<PreparedDraw>& draw) const;
     // Null means retry admission; an accepted prepared draw always returns its
     // same ticket on repeated observation, never publishes a second command.
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_draw(
@@ -258,6 +271,8 @@ public:
     [[nodiscard]] std::uint64_t issuer_boundary(std::size_t issuer) const;
     [[nodiscard]] bool issuer_ready(
         std::size_t issuer, std::uint64_t through = ~std::uint64_t { 0 }) const;
+    [[nodiscard]] std::vector<std::shared_ptr<HostCompletionSource>> issuer_completions(
+        std::size_t issuer, std::uint64_t through) const;
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_readback(
         GlesRenderTargetKey target, std::size_t result_bytes,
         std::shared_ptr<GlesRenderer> invalidate_renderer = { },

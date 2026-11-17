@@ -11,250 +11,259 @@
 
 namespace ilemu {
 
-void CompatibilityKernel::collect_host_socket_requests(std::uint32_t fd,
-    std::uint8_t events, HostSocketRequests& requests,
-    std::set<std::uint32_t>& visited) const
+void CompatibilityKernel::notify_kqueue_change(std::uint32_t fd)
 {
-    if (const auto socket = host_sockets_.find(fd); socket != host_sockets_.end()) {
-        auto& request = requests[fd];
-        request.first = socket->second;
-        request.second |= events;
-        return;
+    if (fd == darwin::kqueue::workqueue_descriptor) {
+        note_workqueue_kevent_transition();
     }
-    if (!visited.insert(fd).second)
-        return;
-    if (const auto duplicate = duplicated_descriptors_.find(fd);
-        duplicate != duplicated_descriptors_.end())
-        collect_host_socket_requests(duplicate->second, events, requests, visited);
-    if (const auto queue = kqueues_.find(fd); queue != kqueues_.end()) {
-        for (const auto& registration : queue->second) {
-            if (!registration.enabled)
-                continue;
-            if (registration.filter == darwin::kqueue::filter_read ||
-                registration.filter == darwin::kqueue::filter_write)
-                collect_host_socket_requests(static_cast<std::uint32_t>(registration.ident),
-                    registration.filter == darwin::kqueue::filter_read
-                        ? SocketReadable : SocketWritable, requests, visited);
-        }
-    }
+    if (const auto source = kqueue_events_.find(fd); source != kqueue_events_.end())
+        source->second.signal();
 }
 
-CompatibilityKernel::HostSocketRequests CompatibilityKernel::host_readiness_requests(
-    const std::array<std::uint32_t, 16>& registers, std::uint32_t number) const
+void CompatibilityKernel::begin_host_socket_wait(Cpu& cpu, WaitKind kind)
 {
-    HostSocketRequests requests;
-    std::set<std::uint32_t> visited;
-    const auto add = [&](std::uint32_t fd, std::uint8_t events) {
-        collect_host_socket_requests(fd, events, requests, visited);
+    auto& record = thread_wait_record(cpu.processor_id());
+    const auto bind = [&](auto& pending) {
+        shared_state_->waitq.assert_wait(record, wait_completions_, kind,
+            { kind, reinterpret_cast<std::uintptr_t>(pending.socket.get()) });
+        if (kind != WaitKind::HostWrite)
+            socket_descriptor_waiters_[pending.fd].insert(cpu.processor_id());
     };
-    if (number == darwin::syscall::poll && registers[1] <= 1024U) {
-        for (std::uint32_t i = 0; i < registers[1]; ++i) {
-            const auto address = registers[0] + i * darwin::poll::pollfd_size;
-            const auto fd = memory_.read32(address);
-            const auto events = memory_.read16(address + darwin::poll::events_offset);
-            if (!fd || !events)
-                return {};
-            if (static_cast<std::int32_t>(*fd) < 0)
-                continue;
-            std::uint8_t mask = 0;
-            if (*events & (darwin::poll::in | darwin::poll::read_normal | darwin::poll::read_band | darwin::poll::hangup))
-                mask |= SocketReadable;
-            if (*events & (darwin::poll::out | darwin::poll::write_normal | darwin::poll::write_band))
-                mask |= SocketWritable;
-            add(*fd, mask);
-        }
-    } else if (number == 93U && registers[0] <= 1024U) {
-        for (std::uint32_t fd = 0; fd < registers[0]; ++fd) {
-            std::uint8_t events = 0;
-            for (const auto index : { 1U, 2U }) {
-                if (registers[index] == 0)
-                    continue;
-                const auto bits = memory_.read32(registers[index] + fd / 32U * 4U);
-                if (!bits)
-                    return {};
-                if (*bits & (1U << (fd % 32U)))
-                    events |= index == 1 ? SocketReadable : SocketWritable;
-            }
-            if (events)
-                add(fd, events);
-        }
-    } else if ((number == 363U || number == 369U || number == 374U) &&
-               registers[2] <= 4096U && registers[4] != 0) {
-        auto fd = registers[0];
-        if (number == 374U) {
-            const auto flags = memory_.read32(registers[13] + 28U);
-            if (flags && (*flags & 0x20U))
-                fd = darwin::kqueue::workqueue_descriptor;
-        }
-        add(fd, SocketReadable);
-        const KeventWireFormat wire { number == 374U
-            ? darwin::kqueue::WireFormat::QualityOfService
-            : number == 369U ? darwin::kqueue::WireFormat::Extended64
-                             : darwin::kqueue::WireFormat::Legacy32 };
-        for (std::uint32_t i = 0; i < registers[2]; ++i) {
-            const auto change = wire.read(memory_, registers[1] + i * wire.size());
-            if (!change)
-                return {};
-            if (change->filter == darwin::kqueue::filter_read ||
-                change->filter == darwin::kqueue::filter_write)
-                add(static_cast<std::uint32_t>(change->ident),
-                    change->filter == darwin::kqueue::filter_read
-                        ? SocketReadable : SocketWritable);
-        }
+    if (kind == WaitKind::HostConnect)
+        bind(std::get<PendingHostConnect>(record.continuation));
+    else if (kind == WaitKind::HostAccept)
+        bind(std::get<PendingHostAccept>(record.continuation));
+    else {
+        assert(kind == WaitKind::HostWrite);
+        bind(std::get<PendingHostWrite>(record.continuation));
     }
-    return requests;
-}
-
-void CompatibilityKernel::update_host_socket_watches(std::size_t processor,
-    const HostSocketRequests& requests, bool snapshot)
-{
-    auto found = host_socket_watches_.find(processor);
-    if (!snapshot && found != host_socket_watches_.end() &&
-        found->second.size() == requests.size() &&
-        std::equal(found->second.begin(), found->second.end(), requests.begin(),
-            [](const auto& watch, const auto& request) {
-                return watch.fd == request.first && watch.socket == request.second.first &&
-                       watch.events == request.second.second;
-            }))
-        return;
-    if (requests.empty()) {
-        host_socket_watches_.erase(processor);
-        return;
-    }
-    std::vector<HostSocketWatch> watches;
-    for (const auto& [fd, request] : requests)
-        watches.push_back({ fd, request.first, request.second,
-            request.first->observe(request.second) });
-    host_socket_watches_.insert_or_assign(processor, std::move(watches));
-}
-
-void CompatibilityKernel::refresh_host_socket_watches(std::size_t processor)
-{
-    if (pending_host_readiness_.contains(processor) ||
-        (host_sockets_.empty() && !host_socket_watches_.contains(processor)))
-        return;
-    HostSocketRequests requests;
-    std::set<std::uint32_t> visited;
-    const auto add = [&](std::uint32_t fd, std::uint8_t events) {
-        collect_host_socket_requests(fd, events, requests, visited);
-    };
-    if (const auto wait = pending_host_connects_.find(processor); wait != pending_host_connects_.end())
-        add(wait->second.fd, SocketWritable);
-    if (const auto wait = pending_host_accepts_.find(processor); wait != pending_host_accepts_.end())
-        add(wait->second.fd, SocketReadable);
-    if (const auto wait = pending_host_writes_.find(processor); wait != pending_host_writes_.end())
-        requests[wait->second.fd] = { wait->second.socket, SocketWritable };
-    if (const auto wait = pending_socket_reads_.find(processor); wait != pending_socket_reads_.end())
-        add(wait->second.fd, SocketReadable);
-    if (const auto wait = pending_recvmsgs_.find(processor); wait != pending_recvmsgs_.end())
-        add(wait->second.fd, SocketReadable);
-    if (const auto wait = pending_kevents_.find(processor); wait != pending_kevents_.end())
-        add(wait->second.queue_fd, SocketReadable);
-    if (const auto wait = pending_polls_.find(processor); wait != pending_polls_.end()) {
-        for (const auto& entry : wait->second.entries) {
-            if (entry.fd < 0)
-                continue;
-            std::uint8_t events = 0;
-            if (entry.events & (darwin::poll::in | darwin::poll::read_normal | darwin::poll::read_band | darwin::poll::hangup))
-                events |= SocketReadable;
-            if (entry.events & (darwin::poll::out | darwin::poll::write_normal | darwin::poll::write_band))
-                events |= SocketWritable;
-            add(static_cast<std::uint32_t>(entry.fd), events);
-        }
-    }
-    if (const auto wait = pending_selects_.find(processor); wait != pending_selects_.end()) {
-        for (std::uint32_t fd = 0; fd < wait->second.descriptor_count; ++fd) {
-            const auto bit = 1U << (fd % 32U);
-            std::uint8_t events = 0;
-            if (wait->second.read_words[fd / 32U] & bit) events |= SocketReadable;
-            if (wait->second.write_words[fd / 32U] & bit) events |= SocketWritable;
-            if (events) add(fd, events);
-        }
-    }
-    update_host_socket_watches(processor, requests);
-}
-
-bool CompatibilityKernel::defer_host_readiness(Cpu& cpu, std::uint32_t number)
-{
-    if (host_sockets_.empty())
-        return false;
-    if (number != 93U && number != darwin::syscall::poll &&
-        number != 363U && number != 369U && number != 374U)
-        return false;
-    const auto requests = host_readiness_requests(cpu.registers(), number);
-    if (requests.empty())
-        return false;
-    // Positive levels survive until socket I/O advances the resource version.
-    // Reuse them for repeated queries; a negative/unknown observation requires
-    // a fresh asynchronous snapshot, including for a zero-timeout syscall.
-    if (std::all_of(requests.begin(), requests.end(), [](const auto& request) {
-            const auto events = request.second.second;
-            const auto ready = request.second.first->readiness();
-            return events != 0 && ((ready & events) == events ||
-                (ready & (SocketDisconnected | SocketError)) != 0);
-        }))
-        return false;
-    const auto processor = cpu.processor_id();
-    update_host_socket_watches(processor, requests, true);
-    pending_host_readiness_[processor] = { number, cpu.registers(), shared_state_->clock.now() };
-    process_.waiting_for_events = true;
+    subscribe_host_socket_wait(record);
+    bsd_success(cpu, 0);
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
+}
+
+void CompatibilityKernel::subscribe_host_socket_wait(WaitRecord& record)
+{
+    const auto subscribe = [&](auto& pending, std::uint8_t events) {
+        pending.subscription.reset();
+        const HostCompletionToken token { record.processor, record.generation };
+        const auto& socket = pending.socket;
+        if (events == SocketReadable ? socket->readable() : socket->writable()) {
+            host_completions_->publish(token);
+            return;
+        }
+        pending.subscription = socket->observe(events,
+            [queue = host_completions_, token] { queue->publish(token); });
+    };
+    if (record.kind == WaitKind::HostConnect)
+        subscribe(std::get<PendingHostConnect>(record.continuation), SocketWritable);
+    else if (record.kind == WaitKind::HostAccept)
+        subscribe(std::get<PendingHostAccept>(record.continuation), SocketReadable);
+    else {
+        assert(record.kind == WaitKind::HostWrite);
+        subscribe(std::get<PendingHostWrite>(record.continuation), SocketWritable);
+    }
+}
+
+bool CompatibilityKernel::service_host_socket_wait(WaitRecord& record)
+{
+    std::uint32_t error = 0;
+    if (record.kind == WaitKind::HostConnect) {
+        auto& pending = std::get<PendingHostConnect>(record.continuation);
+        if (!pending.socket->writable()) {
+            subscribe_host_socket_wait(record);
+            return false;
+        }
+        const auto result = pending.socket->finish_connect();
+        if (result.status == HostSocketStatus::WouldBlock) {
+            subscribe_host_socket_wait(record);
+            return false;
+        }
+        error = result.darwin_error;
+    } else if (record.kind == WaitKind::HostAccept) {
+        auto& pending = std::get<PendingHostAccept>(record.continuation);
+        if (const auto terminal = pending.options->defunct_accept_error(
+                (pending.status_flags & darwin::open_flag::non_block) != 0,
+                pending.socket->preserved_accept_count() != 0)) {
+            error = *terminal;
+        } else {
+            if (!pending.socket->readable()) {
+                subscribe_host_socket_wait(record);
+                return false;
+            }
+            auto result = pending.socket->accept();
+            if (result.status == HostSocketStatus::WouldBlock) {
+                subscribe_host_socket_wait(record);
+                return false;
+            }
+            error = result.darwin_error;
+            pending.accepted = std::move(result);
+        }
+    } else {
+        assert(record.kind == WaitKind::HostWrite);
+        auto& pending = std::get<PendingHostWrite>(record.continuation);
+        if (pending.options->defunct()) {
+            error = darwin::error::broken_pipe;
+        } else {
+            if (!pending.socket->writable()) {
+                subscribe_host_socket_wait(record);
+                return false;
+            }
+            const auto result = pending.socket->send(pending.bytes, pending.destination);
+            if (result.status == HostSocketStatus::WouldBlock) {
+                subscribe_host_socket_wait(record);
+                return false;
+            }
+            error = result.darwin_error;
+            pending.transferred = static_cast<std::uint32_t>(result.transferred);
+        }
+    }
+    shared_state_->waitq.clear_wait(record, WaitResult::Awakened, error);
     return true;
 }
 
-std::optional<bool> CompatibilityKernel::deliver_host_readiness(Cpu& cpu)
+void CompatibilityKernel::detach_host_socket_wait(WaitRecord& record)
 {
-    const auto processor = cpu.processor_id();
-    const auto pending = pending_host_readiness_.find(processor);
-    if (pending == pending_host_readiness_.end())
-        return std::nullopt;
-    // A close/dup2 while the snapshot was in flight must never let an old
-    // resource's result describe a newly allocated socket with the same fd.
-    update_host_socket_watches(processor,
-        host_readiness_requests(pending->second.registers, pending->second.number));
-    const auto watches = host_socket_watches_.find(processor);
-    if (watches != host_socket_watches_.end() &&
-        !std::all_of(watches->second.begin(), watches->second.end(),
-            [](const auto& watch) { return watch.subscription->sampled(); }))
-        return false;
-    const auto invocation = pending->second;
-    pending_host_readiness_.erase(pending);
-    cpu.registers() = invocation.registers;
-    cpu.clear_halt();
-    process_.waiting_for_events = false;
-    if (invocation.number == 93U || invocation.number == darwin::syscall::poll)
-        dispatch_bsd_events(cpu, invocation.number);
-    else
-        dispatch_bsd_kqueue(cpu, invocation.number);
-    const auto elapsed = shared_state_->clock.now() - invocation.guest_time;
-    const auto preserve_deadline = [elapsed](auto& waits, std::size_t slot) {
-        if (const auto wait = waits.find(slot); wait != waits.end() && wait->second.deadline)
-            *wait->second.deadline -= std::min(*wait->second.deadline, elapsed);
+    const auto detach = [&](auto& pending) {
+        pending.subscription.reset();
+        if (record.kind == WaitKind::HostWrite)
+            return;
+        detach_socket_descriptor_wait(record, pending.fd);
     };
-    preserve_deadline(pending_polls_, processor);
-    preserve_deadline(pending_selects_, processor);
-    preserve_deadline(pending_kevents_, processor);
-    // Replacing the snapshot continuation can introduce a virtual deadline
-    // without changing the processor's membership in the pending wait set.
-    note_timer_deadline_transition();
-    ++pending_event_topology_generation_;
-    return !has_pending_event_locked(processor);
+    if (record.kind == WaitKind::HostConnect)
+        detach(std::get<PendingHostConnect>(record.continuation));
+    else if (record.kind == WaitKind::HostAccept)
+        detach(std::get<PendingHostAccept>(record.continuation));
+    else {
+        assert(record.kind == WaitKind::HostWrite);
+        detach(std::get<PendingHostWrite>(record.continuation));
+    }
 }
 
-void CompatibilityKernel::close_host_socket_waits(std::uint32_t fd)
+bool CompatibilityKernel::complete_host_socket_wait(Cpu& cpu)
 {
-    const auto cancel = [&](const auto& waits) {
-        for (const auto& [processor, wait] : waits) {
-            if (wait.fd == fd) {
-                closed_host_socket_waits_.insert(processor);
-                host_socket_watches_.erase(processor);
-            }
+    auto& record = *thread_waits_[cpu.processor_id()];
+    const auto kind = record.kind;
+    const auto error = record.result == WaitResult::Awakened
+        ? record.value : darwin::error::interrupted;
+    detach_host_socket_wait(record);
+    if (kind == WaitKind::HostAccept) {
+        auto pending = std::get<PendingHostAccept>(std::move(record.continuation));
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (error)
+            bsd_error(cpu, error);
+        else
+            finish_host_accept(cpu, std::move(pending));
+    } else if (kind == WaitKind::HostWrite) {
+        auto pending = std::get<PendingHostWrite>(std::move(record.continuation));
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (error)
+            bsd_error(cpu, error);
+        else {
+            bsd_success(cpu, pending.transferred);
+            output_.line("[network] write wake pid=" + std::to_string(process_.pid) +
+                " fd=" + std::to_string(pending.fd) +
+                " bytes=" + std::to_string(pending.transferred));
         }
-    };
-    cancel(pending_host_connects_);
-    cancel(pending_host_accepts_);
-    cancel(pending_socket_reads_);
-    cancel(pending_recvmsgs_);
+        cpu.clear_halt();
+        signal_socket_write_error(error, pending.options.get());
+        return true;
+    } else {
+        assert(kind == WaitKind::HostConnect);
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (error)
+            bsd_error(cpu, error);
+        else
+            bsd_success(cpu, 0);
+    }
+    cpu.clear_halt();
+    return true;
+}
+
+void CompatibilityKernel::detach_socket_descriptor_wait(WaitRecord& record, std::uint32_t fd)
+{
+    const auto found = socket_descriptor_waiters_.find(fd);
+    found->second.erase(record.processor);
+    if (found->second.empty())
+        socket_descriptor_waiters_.erase(found);
+}
+
+void CompatibilityKernel::wait_on_unix_accept(Cpu& cpu, std::uint32_t fd,
+    const GuestSocketAddressOutput& output)
+{
+    auto& record = thread_wait_record(cpu.processor_id());
+    const auto found = unix_listener_states_.find(fd);
+    auto listener = found == unix_listener_states_.end()
+        ? std::shared_ptr<KernelSharedState::UnixListener> {} : found->second;
+    auto options = socket_options_.at(fd);
+    const auto object = listener ? reinterpret_cast<std::uintptr_t>(listener.get())
+        : reinterpret_cast<std::uintptr_t>(options.get());
+    record.continuation = PendingUnixAccept { fd, output, listener, std::move(options),
+        file_status_flags_.at(fd), std::nullopt };
+    shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::UnixAccept,
+        { WaitKind::UnixAccept, object });
+    socket_descriptor_waiters_[fd].insert(cpu.processor_id());
+    if (listener) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        service_unix_accept_waits(*listener);
+    }
+    bsd_success(cpu, 0);
+    cpu.halt(Dynarmic::HaltReason::UserDefined5);
+}
+
+void CompatibilityKernel::service_unix_accept_waits(KernelSharedState::UnixListener& listener)
+{
+    const WaitEvent event { WaitKind::UnixAccept, reinterpret_cast<std::uintptr_t>(&listener) };
+    while (auto* node = shared_state_->waitq.first(event)) {
+        auto& pending = std::get<PendingUnixAccept>(static_cast<WaitRecord*>(node)->continuation);
+        const auto queued = !listener.pending_endpoints.empty();
+        if (const auto error = pending.options->defunct_accept_error(false, queued)) {
+            shared_state_->waitq.clear_wait(*node, WaitResult::Awakened, *error);
+            continue;
+        }
+        if (!queued)
+            break;
+        pending.accepted = std::move(listener.pending_endpoints.front());
+        listener.pending_endpoints.pop_front();
+        listener.events.signal();
+        shared_state_->waitq.clear_wait(*node, WaitResult::Awakened);
+    }
+}
+
+bool CompatibilityKernel::complete_unix_accept_wait(Cpu& cpu)
+{
+    auto& record = *thread_waits_[cpu.processor_id()];
+    const auto error = record.result == WaitResult::Awakened
+        ? record.value : darwin::error::interrupted;
+    auto pending = std::get<PendingUnixAccept>(std::move(record.continuation));
+    detach_socket_descriptor_wait(record, pending.fd);
+    wait_completions_.consume(record);
+    record.continuation = std::monostate {};
+    if (error)
+        bsd_error(cpu, error);
+    else
+        finish_unix_accept(cpu, std::move(pending));
+    cpu.clear_halt();
+    return true;
+}
+
+void CompatibilityKernel::close_socket_waits(std::uint32_t fd)
+{
+    if (const auto waiters = socket_descriptor_waiters_.find(fd); waiters != socket_descriptor_waiters_.end()) {
+        for (const auto processor : waiters->second) {
+            auto& record = *thread_waits_[processor];
+            if (record.result != WaitResult::Waiting)
+                continue;
+            if (record.kind == WaitKind::Select || record.kind == WaitKind::Poll ||
+                record.kind == WaitKind::Kevent)
+                close_multiplex_descriptor(record, fd);
+            else
+                shared_state_->waitq.clear_wait(record, WaitResult::Awakened, 9U);
+        }
+    }
 }
 
 } // namespace ilemu

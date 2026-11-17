@@ -6,6 +6,7 @@
 // transport lifetimes.
 
 #pragma once
+#include "foundation/io_event.hpp"
 
 #include <array>
 #include <chrono>
@@ -76,6 +77,7 @@ struct OpenDescription {
     [[nodiscard]] std::vector<std::byte> receive(std::size_t maximum) const;
     [[nodiscard]] std::size_t pending_receive_bytes() const;
     [[nodiscard]] bool receive_eof() const;
+    [[nodiscard]] IoEventSource receive_events() const;
     [[nodiscard]] std::size_t write(std::span<const std::byte> bytes) const;
     [[nodiscard]] bool writable() const;
     [[nodiscard]] bool transmit_sink_failed() const;
@@ -186,6 +188,7 @@ private:
     };
 
     struct ChannelState {
+        IoEventSource receive_events;
         std::deque<std::byte> receive_queue;
         std::deque<ScheduledReceive> scheduled_receive_queue;
         std::size_t minimum_receive_bytes { };

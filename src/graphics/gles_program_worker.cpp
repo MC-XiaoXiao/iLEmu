@@ -39,9 +39,46 @@ namespace {
             completion_wake();
     }
     struct Credits {
+        struct Waiter {
+            std::weak_ptr<HostCompletionSource> source;
+            std::size_t bytes, command_bytes;
+        };
         std::mutex mutex;
         std::size_t count { }, bytes { }, results { }, result_bytes { };
         std::size_t preparations { }, preparation_bytes { };
+        std::vector<Waiter> work_waiters, preparation_waiters;
+
+        bool capacity(std::size_t result_size, std::size_t command_size) const
+        {
+            return count < command_limit && results < command_limit &&
+                   result_size <= payload_limit - result_bytes &&
+                   command_size <= payload_limit - bytes;
+        }
+        bool preparation_capacity(std::size_t size) const
+        {
+            return preparations < command_limit &&
+                   size <= payload_limit - preparation_bytes;
+        }
+        void publish_available()
+        {
+            const auto publish = [](auto& waiters, auto available) {
+                std::erase_if(waiters, [&](const auto& waiter) {
+                    const auto source = waiter.source.lock();
+                    if (!source)
+                        return true;
+                    if (!available(waiter))
+                        return false;
+                    source->complete();
+                    return true;
+                });
+            };
+            publish(work_waiters, [this](const auto& waiter) {
+                return capacity(waiter.bytes, waiter.command_bytes);
+            });
+            publish(preparation_waiters, [this](const auto& waiter) {
+                return preparation_capacity(waiter.bytes);
+            });
+        }
     };
 
     struct PayloadCredit {
@@ -105,16 +142,33 @@ namespace {
         bool capacity(std::size_t bytes, std::size_t command_bytes = 0)
         {
             std::lock_guard lock { credits_->mutex };
-            return !stopping_ && credits_->count < command_limit &&
-                   bytes <= payload_limit - credits_->result_bytes &&
-                   command_bytes <= payload_limit - credits_->bytes &&
-                   credits_->results < command_limit;
+            return !stopping_ && credits_->capacity(bytes, command_bytes);
         }
         bool preparation_capacity(std::size_t bytes)
         {
             std::lock_guard lock { credits_->mutex };
-            return !stopping_ && credits_->preparations < command_limit &&
-                   bytes <= payload_limit - credits_->preparation_bytes;
+            return !stopping_ && credits_->preparation_capacity(bytes);
+        }
+        std::shared_ptr<HostCompletionSource> when_capacity(
+            std::size_t bytes, std::size_t command_bytes)
+        {
+            auto source = std::make_shared<HostCompletionSource>();
+            std::lock_guard lock { credits_->mutex };
+            if (!stopping_ && credits_->capacity(bytes, command_bytes))
+                source->complete();
+            else
+                credits_->work_waiters.push_back({ source, bytes, command_bytes });
+            return source;
+        }
+        std::shared_ptr<HostCompletionSource> when_preparation_capacity(std::size_t bytes)
+        {
+            auto source = std::make_shared<HostCompletionSource>();
+            std::lock_guard lock { credits_->mutex };
+            if (!stopping_ && credits_->preparation_capacity(bytes))
+                source->complete();
+            else
+                credits_->preparation_waiters.push_back({ source, bytes, 0 });
+            return source;
         }
         std::shared_ptr<PayloadCredit> reserve_preparation(std::size_t bytes)
         {
@@ -129,6 +183,7 @@ namespace {
                     std::lock_guard lock { credits->mutex };
                     --credits->preparations;
                     credits->preparation_bytes -= bytes;
+                    credits->publish_available();
                 }
                 notify_completion();
             };
@@ -158,6 +213,7 @@ namespace {
                     std::lock_guard credit_lock { credits->mutex };
                     --credits->results;
                     credits->result_bytes -= bytes;
+                    credits->publish_available();
                 }
                 notify_completion();
             };
@@ -219,6 +275,17 @@ namespace {
         {
             std::lock_guard lock { credits_->mutex };
             return !stopping_ && owners_retiring_ != 0;
+        }
+        std::shared_ptr<HostCompletionSource> when_owner_capacity(bool reclaimed)
+        {
+            auto source = std::make_shared<HostCompletionSource>();
+            std::lock_guard lock { credits_->mutex };
+            if (!stopping_ && (owners_used_ < owner_limit ||
+                    (reclaimed && owners_retiring_ == 0)))
+                source->complete();
+            else
+                owner_waiters_.push_back({ source, reclaimed });
+            return source;
         }
         bool retain_owner(const std::shared_ptr<RendererOwnerRecord>& owner)
         {
@@ -333,6 +400,7 @@ namespace {
                               })->sequence - 1U;
                     --credits_->count;
                     credits_->bytes -= command.bytes;
+                    credits_->publish_available();
                 }
                 notify_completion();
                 // Wake completed command observers before native retirement
@@ -392,6 +460,16 @@ namespace {
                         owner->failed = true;
                     }
                     --owners_retiring_;
+                    std::erase_if(owner_waiters_, [this](const auto& waiter) {
+                        const auto source = waiter.source.lock();
+                        if (!source)
+                            return true;
+                        if (owners_used_ == owner_limit &&
+                            (!waiter.reclaimed || owners_retiring_ != 0))
+                            return false;
+                        source->complete();
+                        return true;
+                    });
                 }
                 notify_completion();
             }
@@ -400,6 +478,11 @@ namespace {
         std::unique_ptr<GlesProgramRenderer> startup_renderer_;
         std::array<std::shared_ptr<RendererOwnerRecord>, owner_limit> owners_;
         std::size_t owners_used_ { }, owners_retiring_ { };
+        struct OwnerWaiter {
+            std::weak_ptr<HostCompletionSource> source;
+            bool reclaimed;
+        };
+        std::vector<OwnerWaiter> owner_waiters_;
         std::shared_ptr<Credits> credits_ { std::make_shared<Credits>() };
         std::condition_variable available_;
         std::deque<Command> commands_;
@@ -612,6 +695,14 @@ bool GlesRendererOwner::retirement_pending()
 {
     return shared_executor()->owner_retirement_pending();
 }
+std::shared_ptr<HostCompletionSource> GlesRendererOwner::when_capacity()
+{
+    return shared_executor()->when_owner_capacity(false);
+}
+std::shared_ptr<HostCompletionSource> GlesRendererOwner::when_reclaimed()
+{
+    return shared_executor()->when_owner_capacity(true);
+}
 
 std::uint64_t gles_completion_generation()
 {
@@ -654,6 +745,23 @@ bool gles_host_preparation_capacity(std::size_t bytes)
 bool gles_draw_preparation_capacity(std::size_t bytes)
 {
     return gles_host_preparation_capacity(bytes);
+}
+std::shared_ptr<HostCompletionSource> gles_host_work_available(
+    std::size_t bytes, std::size_t command_bytes)
+{
+    return shared_executor()->when_capacity(bytes, command_bytes);
+}
+std::shared_ptr<HostCompletionSource> gles_host_preparation_available(std::size_t bytes)
+{
+    return shared_executor()->when_preparation_capacity(bytes);
+}
+std::shared_ptr<HostCompletionSource> gles_surface_write_available(
+    const std::shared_ptr<HostSurface>& surface, std::size_t bytes)
+{
+    const auto writer = surface ? surface->writer() : nullptr;
+    if (writer && !writer->ready())
+        return writer->completion_source();
+    return gles_host_work_available(bytes);
 }
 std::shared_ptr<void> reserve_gles_host_preparation(std::size_t bytes)
 {
@@ -1009,6 +1117,16 @@ bool GlesProgramWorker::draw_capacity(
         return true;
     return state_->executor->capacity(0, draw->bytes);
 }
+std::shared_ptr<HostCompletionSource> GlesProgramWorker::when_draw_capacity(
+    const std::shared_ptr<PreparedDraw>& draw) const
+{
+    if (draw_capacity(draw)) {
+        auto source = std::make_shared<HostCompletionSource>();
+        source->complete();
+        return source;
+    }
+    return state_->executor->when_capacity(0, draw->bytes);
+}
 
 std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
     const std::shared_ptr<PreparedDraw>& draw)
@@ -1080,6 +1198,16 @@ bool GlesProgramWorker::issuer_ready(
             entry.epoch == state_->epochs.at(issuer) && !entry.result->ready())
             return false;
     return true;
+}
+std::vector<std::shared_ptr<HostCompletionSource>> GlesProgramWorker::issuer_completions(
+    std::size_t issuer, std::uint64_t through) const
+{
+    std::vector<std::shared_ptr<HostCompletionSource>> sources;
+    for (const auto& entry : state_->pending)
+        if (entry.issuer == issuer && entry.sequence <= through &&
+            entry.epoch == state_->epochs.at(issuer))
+            sources.push_back(entry.result->completion_source());
+    return sources;
 }
 std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
     GlesRenderTargetKey target, std::size_t bytes,

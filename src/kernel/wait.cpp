@@ -17,18 +17,32 @@ void CompatibilityKernel::retire_waits()
                 { record->pid, record->processor }, true));
     }
     cancel_thread_waits();
+    cancel_workqueue_kevent_wait();
     host_completions_->set_wake({});
+    userland_hle_.set_host_completion_wake({});
     regular_file_open_descriptions_.clear();
 }
 
 void CompatibilityKernel::service_host_wait_completions()
 {
+    for (const auto object : shared_state_->io_events->take())
+        shared_state_->waitq.notify({ WaitKind::SocketRead, object });
     if (!host_completions_->pending())
         return;
     for (const auto token : host_completions_->take()) {
         auto& record = *thread_waits_[token.processor];
         if (record.generation != token.generation || record.result != WaitResult::Waiting)
             continue;
+        if (record.kind == WaitKind::Select || record.kind == WaitKind::Poll ||
+            record.kind == WaitKind::Kevent) {
+            service_multiplex_wait(record);
+            continue;
+        }
+        if (record.kind == WaitKind::HostConnect || record.kind == WaitKind::HostAccept ||
+            record.kind == WaitKind::HostWrite) {
+            static_cast<void>(service_host_socket_wait(record));
+            continue;
+        }
         if (record.kind == WaitKind::FilesystemDispatch) {
             if (subscribe_filesystem_dispatch(record))
                 continue;
@@ -44,7 +58,7 @@ void CompatibilityKernel::service_host_wait_completions()
             }
             assert(operation->committed);
         } else {
-            assert(record.kind == WaitKind::ProcessImage || record.kind == WaitKind::FilePageFault ||
+            assert(record.kind == WaitKind::MachReceive || record.kind == WaitKind::ProcessImage || record.kind == WaitKind::FilePageFault ||
                 record.kind == WaitKind::AioSuspend || record.kind == WaitKind::FileRename);
         }
         shared_state_->waitq.clear_wait(record, WaitResult::Awakened);
@@ -81,12 +95,32 @@ void CompatibilityKernel::cancel_thread_wait(std::size_t processor)
     if ((record.kind == WaitKind::Flock || record.kind == WaitKind::RecordLock) &&
         record.result == WaitResult::Waiting)
         shared_state_->advisory_file_locks->cancel_wait(record);
+    if (record.kind == WaitKind::HostConnect || record.kind == WaitKind::HostAccept ||
+        record.kind == WaitKind::HostWrite)
+        detach_host_socket_wait(record);
+    if (record.kind == WaitKind::Exception)
+        exception_delivery_.cancel(*shared_state_, processor);
+    if (record.kind == WaitKind::MachSend) {
+        std::lock_guard lock { shared_state_->mach_mutex };
+        shared_state_->cancel_mach_sends_locked(record.pid, record.processor);
+    }
+    if (record.kind == WaitKind::MachReceive) {
+        std::lock_guard lock { shared_state_->mach_mutex };
+        shared_state_->cancel_mach_receives_locked(record.pid, record.processor);
+    }
     if (record.kind == WaitKind::FileIo) {
         const auto& operation = std::get<std::shared_ptr<FileIoOperation>>(record.continuation);
         operation->abandoned = true;
         if (!operation->request && !operation->sync_request && !operation->host_work)
             operation->cancelled = true;
     }
+    if (record.kind == WaitKind::Select || record.kind == WaitKind::Poll ||
+        record.kind == WaitKind::Kevent)
+        detach_multiplex_wait(record);
+    if (record.kind == WaitKind::SocketRead || record.kind == WaitKind::Recvmsg)
+        detach_socket_receive_wait(record);
+    if (record.kind == WaitKind::UnixAccept)
+        detach_socket_descriptor_wait(record, std::get<PendingUnixAccept>(record.continuation).fd);
     if (record.kind == WaitKind::Ulock)
         finish_ulock_wait(processor);
     shared_state_->waitq.cancel(record);
@@ -105,11 +139,43 @@ void CompatibilityKernel::expire_thread_waits(std::uint64_t now)
     if (!deadline || *deadline > now)
         return;
     for (auto* record : wait_completions_.due(now)) {
+        if (record->result != WaitResult::Waiting)
+            continue;
+        if (record->kind == WaitKind::Select || record->kind == WaitKind::Poll ||
+            record->kind == WaitKind::Kevent) {
+            service_multiplex_wait(*thread_waits_[record->processor]);
+            continue;
+        }
+        if (record->kind == WaitKind::SocketRead) {
+            auto& receive = *thread_waits_[record->processor];
+            const auto& pending = std::get<PendingSocketRead>(receive.continuation);
+            if (!pending.deadline) {
+                shared_state_->waitq.notify(receive.event);
+                continue;
+            }
+        }
+        if (record->kind == WaitKind::MachSend) {
+            std::lock_guard lock { shared_state_->mach_mutex };
+            const auto& ticket = std::get<PendingMachSend>(thread_waits_[record->processor]->continuation).ticket;
+            shared_state_->mach_send_waiters.interrupt(ticket,
+                KernelSharedState::MachSendWaiters::State::TimedOut);
+            continue;
+        }
+        if (record->kind == WaitKind::MachReceive) {
+            std::lock_guard lock { shared_state_->mach_mutex };
+            const auto& receive = std::get<PendingMachReceive>(thread_waits_[record->processor]->continuation);
+            auto& ticket = *shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence);
+            if (ticket.state == KernelSharedState::MachReceiveWaiters::State::Waiting)
+                shared_state_->mach_receive_waiters.complete(ticket, KernelSharedState::MachReceiveWaiters::State::TimedOut);
+            shared_state_->waitq.clear_wait(*record, WaitResult::TimedOut);
+            continue;
+        }
         if (record->kind == WaitKind::RecordLock)
             shared_state_->advisory_file_locks->cancel_wait(*record);
-        if (record->kind == WaitKind::Psynch)
+        if (record->kind == WaitKind::Psynch) {
             apply_psynch_mutex_qos(shared_state_->psynch_runtime->cancel_wait(
                 { record->pid, record->processor }));
+        }
         if (record->kind == WaitKind::Ulock)
             detach_ulock_wait(*thread_waits_[record->processor]);
         shared_state_->waitq.clear_wait(*record, WaitResult::TimedOut);
@@ -119,15 +185,37 @@ void CompatibilityKernel::expire_thread_waits(std::uint64_t now)
 bool CompatibilityKernel::interrupt_wait_record(Cpu& cpu, WaitResult result)
 {
     auto& record = *thread_waits_[cpu.processor_id()];
+    if (record.kind == WaitKind::MachReceive) {
+        // ipc_mqueue.c: only the selected IPC result wins an interrupted receive.
+        {
+            std::lock_guard lock { shared_state_->mach_mutex };
+            const auto& receive = std::get<PendingMachReceive>(record.continuation);
+            auto& ticket = *shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence);
+            using State = KernelSharedState::MachReceiveWaiters::State;
+            if (ticket.state == State::Waiting)
+                shared_state_->mach_receive_waiters.complete(ticket,
+                    record.deadline && shared_state_->clock.now() >= *record.deadline
+                        ? State::TimedOut : State::Interrupted);
+            if (record.result == WaitResult::Waiting)
+                shared_state_->waitq.clear_wait(record, result);
+        }
+        return deliver_pending_mach_if_ready_locked(cpu, true);
+    }
     if (record.result == WaitResult::Waiting) {
         if (record.kind == WaitKind::Flock || record.kind == WaitKind::RecordLock)
             shared_state_->advisory_file_locks->cancel_wait(record);
-        if (record.kind == WaitKind::Psynch)
+        if (record.kind == WaitKind::Psynch) {
             apply_psynch_mutex_qos(shared_state_->psynch_runtime->cancel_wait(
                 { record.pid, record.processor }));
+        }
         if (record.kind == WaitKind::Ulock)
             detach_ulock_wait(record);
-        if (record.kind == WaitKind::SignalWait)
+        if (record.kind == WaitKind::MachSend) {
+            std::lock_guard lock { shared_state_->mach_mutex };
+            shared_state_->mach_send_waiters.interrupt(
+                std::get<PendingMachSend>(record.continuation).ticket,
+                KernelSharedState::MachSendWaiters::State::Interrupted);
+        } else if (record.kind == WaitKind::SignalWait)
             finish_signal_wait(record, std::nullopt, darwin::error::interrupted);
         else
             shared_state_->waitq.clear_wait(record, result);
@@ -140,6 +228,26 @@ bool CompatibilityKernel::complete_thread_wait(Cpu& cpu)
     auto& record = *thread_waits_[cpu.processor_id()];
     if (record.result == WaitResult::Waiting)
         return false;
+    if (record.kind == WaitKind::Exception) {
+        assert(record.result == WaitResult::Awakened);
+        wait_completions_.consume(record);
+        return complete_cpu_exception(cpu,
+            exception_delivery_.complete_reply(*shared_state_, process_, cpu));
+    }
+    if (record.kind == WaitKind::HostConnect || record.kind == WaitKind::HostAccept ||
+        record.kind == WaitKind::HostWrite)
+        return complete_host_socket_wait(cpu);
+    if (record.kind == WaitKind::Select || record.kind == WaitKind::Poll ||
+        record.kind == WaitKind::Kevent)
+        return complete_multiplex_wait(cpu);
+    if (record.kind == WaitKind::UnixAccept)
+        return complete_unix_accept_wait(cpu);
+    if (record.kind == WaitKind::SocketRead || record.kind == WaitKind::Recvmsg)
+        return complete_socket_receive_wait(cpu);
+    if (record.kind == WaitKind::MachSend)
+        return complete_pending_mach_send(cpu);
+    if (record.kind == WaitKind::MachReceive)
+        return complete_mach_receive_wait(cpu);
     if (record.kind == WaitKind::FilesystemDispatch) {
         assert(record.result == WaitResult::Awakened);
         const auto pending = std::get<PendingFilesystemDispatch>(record.continuation);

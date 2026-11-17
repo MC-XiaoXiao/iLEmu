@@ -10,6 +10,7 @@
 #include "mach/mig_wire_abi.hpp"
 #include "support.hpp"
 #include <algorithm>
+#include <cassert>
 #include <mutex>
 #include <span>
 #include <vector>
@@ -149,16 +150,15 @@ MachExceptionDelivery::Completion MachExceptionDelivery::begin(
     return { Outcome::Unhandled, exception };
 }
 
-MachExceptionDelivery::Completion MachExceptionDelivery::poll(
+MachExceptionDelivery::Completion MachExceptionDelivery::complete_reply(
     KernelSharedState& state, const ProcessContext& process, Cpu& cpu)
 {
     const std::lock_guard lock { state.mach_mutex };
     auto& pending = pending_.at(cpu.processor_id());
     const auto exception = pending.exception;
     auto queue = state.mach_queues.find(pending.reply_object);
-    if (state.mach_port_objects.contains(pending.reply_object) &&
-        (queue == state.mach_queues.end() || queue->second.empty()))
-        return { Outcome::Waiting, exception };
+    assert(!state.mach_port_objects.contains(pending.reply_object) ||
+        (queue != state.mach_queues.end() && !queue->second.empty()));
     bool handled = !state.mach_port_objects.contains(pending.reply_object);
     if (!handled) {
         auto reply = std::move(queue->second.front());
@@ -201,17 +201,6 @@ MachExceptionDelivery::Completion MachExceptionDelivery::poll(
     return { handled ? Outcome::Handled : Outcome::Unhandled, exception };
 }
 
-bool MachExceptionDelivery::ready(
-    KernelSharedState& state, std::size_t slot) const
-{
-    const auto it = pending_.find(slot);
-    if (it == pending_.end())
-        return false;
-    const std::lock_guard lock { state.mach_mutex };
-    const auto queue = state.mach_queues.find(it->second.reply_object);
-    return !state.mach_port_objects.contains(it->second.reply_object) ||
-           (queue != state.mach_queues.end() && !queue->second.empty());
-}
 void MachExceptionDelivery::cancel(KernelSharedState& state, std::size_t slot)
 {
     const auto it = pending_.find(slot);

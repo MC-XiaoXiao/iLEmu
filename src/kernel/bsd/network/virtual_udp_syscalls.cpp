@@ -70,11 +70,10 @@ bool CompatibilityKernel::send_host_socket_bytes(Cpu& cpu, std::uint32_t fd,
         }
         const auto processor = cpu.processor_id();
         record_bsd_sleep();
-        pending_host_writes_.insert_or_assign(
-            processor, PendingHostWrite { fd, host->second, std::move(bytes),
-                           std::move(destination), socket_options_.at(fd) });
-        process_.waiting_for_events = true;
-        bsd_success(cpu, 0);
+        thread_wait_record(processor).continuation =
+            PendingHostWrite { fd, host->second, std::move(bytes),
+                std::move(destination), socket_options_.at(fd), 0, {} };
+        begin_host_socket_wait(cpu, WaitKind::HostWrite);
         output_.write(
             "[network] write wait pid=" + std::to_string(process_.pid) +
             " fd=" + std::to_string(fd) + "\n");

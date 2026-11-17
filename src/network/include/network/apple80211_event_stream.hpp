@@ -6,6 +6,7 @@
 // stream format.
 
 #pragma once
+#include "foundation/io_event.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@ enum class EventStreamFormat : std::uint8_t {
 // selects its format on the first read and keeps it thereafter.
 class EventStream {
 public:
+    IoEventSource receive_events;
     void enqueue(std::uint32_t event);
 
     [[nodiscard]] bool readable() const;

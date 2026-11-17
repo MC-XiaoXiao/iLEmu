@@ -317,6 +317,7 @@ void CompatibilityKernel::reset_pthread_runtime()
             }
         }
     }
+    cancel_workqueue_kevent_wait();
     pthread_runtime_.prepare_exec();
     workqueue_kevent_queued_ = false;
     workqueue_kevent_processors_.clear();
@@ -805,7 +806,6 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                         ++errors;
                     }
                 }
-                note_local_io_event_transition_locked();
                 if (errors != 0U) {
                     bsd_success(cpu, errors);
                     return true;
@@ -873,7 +873,6 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                 return true;
             }
             pthread_runtime_.park_worker(processor);
-            process_.waiting_for_events = true;
             output_.write(
                 "[pthread] workqueue park pid=" + std::to_string(process_.pid) +
                 " slot=" + std::to_string(processor) + "\n");

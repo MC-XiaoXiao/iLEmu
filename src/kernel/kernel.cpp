@@ -697,13 +697,11 @@ void CompatibilityKernel::enqueue_baseband_input(
     std::span<const std::byte> bytes)
 {
     shared_state_->baseband_device_state.enqueue_receive(bytes);
-    shared_state_->note_io_event_transition();
 }
 
 void CompatibilityKernel::set_baseband_receive_eof(bool eof)
 {
     shared_state_->baseband_device_state.set_receive_eof(eof);
-    shared_state_->note_io_event_transition();
 }
 
 void CompatibilityKernel::enqueue_touch_input(const TouchInput& input)
@@ -1043,7 +1041,6 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     abandon_file_io();
     signal_state_.exec(processor_id);
     signal_sender_ = { };
-    note_timer_deadline_transition();
     release_close_on_exec_descriptors();
     std::erase_if(thread_working_directories_, [processor_id](const auto& entry) {
         return entry.first != processor_id;
@@ -1069,8 +1066,8 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     // The process-private workqueue kqueue belongs to the old pthread
     // runtime and its knote udata points into the replaced address space.
     kqueues_.erase(darwin::kqueue::workqueue_descriptor);
+    kqueue_events_.erase(darwin::kqueue::workqueue_descriptor);
     apply_psynch_mutex_qos(shared_state_->psynch_runtime->clear_process(process_.pid));
-    process_.waiting_for_events = false;
     const auto current_thread_port =
         thread_ports_.find(processor_id) != thread_ports_.end()
             ? thread_ports_.at(processor_id)
@@ -1115,6 +1112,7 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     disabled_thread_signals_.clear();
     pending_thread_aborts_.clear();
     pending_bsd_entries_.clear();
+    cancel_thread_waits();
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         shared_state_->cancel_mach_sends_locked(process_.pid);
@@ -1122,22 +1120,7 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     }
     exception_delivery_.clear(*shared_state_);
     synchronous_exceptions_.clear();
-    pending_mach_sends_.clear();
-    pending_mach_receives_.clear();
-    pending_kevents_.clear();
-    pending_recvmsgs_.clear();
-    pending_socket_reads_.clear();
-    pending_host_connects_.clear();
-    pending_host_accepts_.clear();
-    pending_host_writes_.clear();
-    pending_host_readiness_.clear();
-    host_socket_watches_.clear();
-    closed_host_socket_waits_.clear();
-    pending_baseband_writes_.clear();
-    pending_unix_accepts_.clear();
-    pending_polls_.clear();
-    pending_selects_.clear();
-    cancel_thread_waits();
+    cancel_workqueue_kevent_wait();
     clear_ulock_waits();
     scheduler_yields_.clear();
     scheduler_handoffs_.clear();
@@ -1483,8 +1466,8 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         ++events.exec_generation;
         if (events.exec_generation == 0U)
             events.exec_generation = 1U;
+        events.events.signal();
     }
-    shared_state_->note_io_event_transition();
 }
 
 void CompatibilityKernel::set_process_arguments(
@@ -1662,44 +1645,17 @@ std::optional<std::uint32_t> CompatibilityKernel::import_descriptor(
     return fd;
 }
 
-bool CompatibilityKernel::deliver_pending_io(Cpu& cpu)
-{
-    std::lock_guard lock { mutex_ };
-    if (exception_delivery_.waiting(cpu.processor_id())) {
-        const auto completion = exception_delivery_.poll(*shared_state_, process_, cpu);
-        return complete_cpu_exception(cpu, completion);
-    }
-    if (deliver_pending_signal(cpu))
-        return true;
-    auto delivered = deliver_pending_io_locked(cpu);
-    if (delivered) {
-        pending_io_poll_cache_.erase(cpu.processor_id());
-        note_timer_deadline_transition();
-        if (signal_state_.ready(cpu.processor_id()) &&
-            process_pending_signals(cpu.processor_id()))
-            cpu.request_guest_preemption();
-        if (process_.exited)
-            cpu.halt(Dynarmic::HaltReason::UserDefined1);
-        delivered = deliver_pending_signal(cpu) || delivered;
-    }
-    refresh_pending_event_processor_locked(cpu.processor_id());
-    return delivered;
-}
-
 bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
 {
     const PerformanceLatencyScope latency { PerfLatencyKind::KernelEventDelivery,
         performance_counters().cpu_source_diagnostics_enabled() };
     std::lock_guard lock { mutex_ };
-    if (exception_delivery_.waiting(cpu.processor_id())) {
-        const auto completion = exception_delivery_.poll(*shared_state_, process_, cpu);
-        return complete_cpu_exception(cpu, completion);
-    }
     if (deliver_pending_signal(cpu))
         return true;
     bool delivered = false;
     const auto processor = cpu.processor_id();
     if (userland_hle_.pending_call(processor)) {
+        userland_hle_.service_host_completions();
         delivered = !process_.exited &&
                     userland_hle_.complete_pending_call(cpu, process_.pid);
         if (delivered) {
@@ -1712,63 +1668,11 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
         refresh_pending_event_processor_locked(processor);
         return delivered;
     }
-    if (pending_mach_sends_.contains(processor)) {
-        delivered = complete_pending_mach_send(cpu);
-        note_timer_deadline_transition();
-    } else if (pending_mach_receives_.contains(processor) &&
-        [&] {
-            const auto& receive = pending_mach_receives_.at(processor);
-            if (!mach_receive_poll_required_locked(receive, shared_state_->clock.now()))
-                return false;
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
-            const auto* ticket = shared_state_->mach_receive_waiters.find(
-                receive.wait_queue_sequence);
-            return ticket && ticket->state != KernelSharedState::MachReceiveWaiters::State::Waiting &&
-                   deliver_pending_mach_locked(cpu, true);
-        }()) {
-        // Post has already selected this receiver. Complete that invocation
-        // before a firmware callback can retire or retry its receive boundary.
-        note_timer_deadline_transition();
-        delivered = true;
-    } else if (pending_mach_receives_.contains(processor) &&
-        hid_event_system_hle_.prepare_pending_event(
-            cpu, process_.pid, 0x80U) &&
-        userland_hle_.dispatch(cpu, process_.pid, 0x80U)) {
-        // The firmware callback returns through a continuation that retries
-        // this receive boundary. Retire the old blocked receive before making
-        // the callback runnable so it cannot consume an unrelated message.
-        {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
-            shared_state_->cancel_mach_receives_locked(process_.pid,
-                static_cast<std::uint32_t>(processor));
-        }
-        pending_mach_receives_.erase(processor);
-        process_.waiting_for_events = !pending_mach_receives_.empty();
-        cpu.clear_halt();
-        pending_io_poll_cache_.erase(processor);
-        note_timer_deadline_transition();
-        delivered = true;
-    } else if (pending_mach_receives_.contains(processor)) {
-        delivered = deliver_pending_mach_if_ready_locked(cpu, true);
-        if (delivered)
-            note_timer_deadline_transition();
-    } else if (thread_wait_kind(processor) != WaitKind::None) {
-        delivered = complete_thread_wait(cpu);
-    } else if (pending_io_poll_required_locked(processor)) {
-        const auto io_generation =
-            io_event_generation_snapshot_locked();
-        const auto mach_generation =
-            shared_state_->mach_queue_generation_snapshot();
-        HostSocketEvents::instance().commit();
-        delivered = deliver_pending_io_locked(cpu);
-        if (delivered) {
-            pending_io_poll_cache_.erase(processor);
-            note_timer_deadline_transition();
-        } else {
-            remember_pending_io_not_ready_locked(
-                processor, io_generation, mach_generation);
-        }
-    }
+    auto& record = *thread_waits_[processor];
+    [[maybe_unused]] const auto generation = record.generation;
+    delivered = complete_thread_wait(cpu);
+    assert(record.kind == WaitKind::None || record.result == WaitResult::Waiting ||
+        record.generation != generation);
     if (!pending_thread_aborts_.empty())
         delivered = complete_thread_abort(cpu) || delivered;
     if (delivered && signal_state_.ready(processor) &&
@@ -1781,23 +1685,19 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
     return delivered;
 }
 
-std::vector<std::size_t>
-CompatibilityKernel::pending_event_poll_candidates()
+void CompatibilityKernel::service_pending_events()
 {
     const PerformanceLatencyScope latency { PerfLatencyKind::KernelEventPoll,
         performance_counters().cpu_source_diagnostics_enabled() };
     EventPollDiagnostics poll_diagnostics { output_ };
     std::lock_guard lock { mutex_ };
-    // Capture before committing notifications. A publication racing the
-    // commit must remain newer than any negative wait observation below.
-    const auto io_generation = io_event_generation_snapshot_locked();
     HostSocketEvents::instance().commit();
     service_completed_file_renames();
     service_file_io();
-    service_host_wait_completions();
     opengles_hle_.service_graphics_completions(!process_.exited);
     mbx2d_hle_.service_graphics_completions();
     mobile_framebuffer_hle_.service_graphics_completions();
+    userland_hle_.service_host_completions();
     // Host scanout has no guest HLE observer. Consume its retained completion
     // at the same serial boundary even when no guest thread is runnable.
     if (!process_.exited && core_surface_hle_.default_scanout_ready()) {
@@ -1806,275 +1706,62 @@ CompatibilityKernel::pending_event_poll_candidates()
         else
             core_surface_hle_.discard_default_scanout();
     }
-    const auto mach_generation =
-        shared_state_->mach_queue_generation_snapshot();
     const auto guest_now = shared_state_->clock.now();
+    hid_event_system_hle_.service_deadlines(guest_now);
+    service_host_wait_completions();
+    while (!scheduled_wifi_driver_events_.empty() &&
+        scheduled_wifi_driver_events_.begin()->first <= guest_now) {
+        const auto previous_deadline = next_wifi_driver_event_deadline();
+        const auto event = scheduled_wifi_driver_events_.begin()->second;
+        scheduled_wifi_driver_events_.erase(scheduled_wifi_driver_events_.begin());
+        if (next_wifi_driver_event_deadline() != previous_deadline)
+            note_timer_deadline_transition();
+        inject_wifi_driver_event(0, event);
+    }
     expire_thread_waits(guest_now);
-    std::vector<std::size_t> ready;
-    for (const auto& record : wait_completions_.ready())
-        ready.push_back(record.processor);
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Deadline);
     const auto workqueue_deadline = workqueue_kevent_deadline();
     const auto workqueue_timer_due =
         workqueue_deadline && guest_now >= *workqueue_deadline;
-    // A Mach message can be enqueued by another task after every workqueue
-    // worker has parked. Redrive the process-private kqueue on that transition
-    // so EVFILT_MACHPORT can schedule its libpthread event worker.
-    // Each filter retains its own wake source. Unrelated IPC need not rescan
-    // unchanged I/O filters; timers are independently driven by their deadline.
-    poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Probe);
-    if (const auto queue = kqueues_.rbegin();
-        queue != kqueues_.rend() &&
-        queue->first == darwin::kqueue::workqueue_descriptor &&
-        (workqueue_kevent_redrive_ || workqueue_timer_due ||
-            pending_event_poll_mach_generation_ != mach_generation ||
-            pending_event_poll_io_generation_ != io_generation)) {
-        const auto io_changed =
-            pending_event_poll_io_generation_ != io_generation;
-
-        if (workqueue_kevent_redrive_ || workqueue_timer_due ||
-            workqueue_kevent_poll_required(
-                queue->second, io_generation, io_changed)) {
-            poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Redrive);
-            poll_diagnostics.redriven();
-            // A timer pop activates the knote without unrelated I/O or IPC.
-            // Refresh eligibility as a previously blocked worker may now run.
-            if (workqueue_timer_due)
-                note_workqueue_kevent_transition();
-            static_cast<void>(request_workqueue_kevents(nullptr));
-        }
+    if (workqueue_kevent_redrive_ || workqueue_timer_due) {
+        poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Redrive);
+        poll_diagnostics.redriven();
+        static_cast<void>(request_workqueue_kevents(nullptr));
     }
-    poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Cache);
-    const auto host_now = std::chrono::steady_clock::now();
-    const auto graphics_generation = gles_completion_generation();
-    // Host graphics waits park HLE calls. Unrelated processes keep their own
-    // Mach/I/O generations and deadlines instead of walking every waiter.
-    const auto graphics_changed =
-        graphics_generation != pending_graphics_generation_ &&
-        userland_hle_.has_pending_calls();
-    pending_graphics_generation_ = graphics_generation;
-    const auto topology_changed = !pending_event_poll_observed_ ||
-                                  pending_event_poll_topology_generation_ !=
-                                      pending_event_topology_generation_;
-    const auto mach_changed = !pending_event_poll_observed_ ||
-                              pending_event_poll_mach_generation_ !=
-                                  mach_generation;
-    const auto io_changed = !pending_event_poll_observed_ ||
-                            pending_event_poll_io_generation_ != io_generation;
-    const auto mach_snapshot_current = (mach_changed || io_changed) &&
-        pending_mach_poll_snapshot_current_locked(io_generation);
-    const auto readiness_changed =
-        (mach_changed || io_changed) && !mach_snapshot_current;
-    const auto deadline_due = pending_event_poll_deadline_ &&
-                              guest_now >= *pending_event_poll_deadline_;
-    const auto sample_deadline = hid_event_system_hle_.next_sample_deadline();
-    const auto sample_due = sample_deadline && guest_now >= *sample_deadline;
-    const auto host_probe_due = host_now >= pending_event_host_probe_;
-    if (!graphics_changed && !topology_changed && !readiness_changed &&
-        !deadline_due && !sample_due && !host_probe_due) {
-        // Keep the captured outer generation, not a later producer snapshot.
-        // A racing enqueue will still differ on the next scheduler pass.
-        if (mach_snapshot_current) {
-            pending_event_poll_io_generation_ = io_generation;
-            pending_event_poll_mach_generation_ = mach_generation;
-            ready.insert(ready.end(), pending_event_mach_candidates_.begin(),
-                pending_event_mach_candidates_.end());
-            return ready;
-        }
-        return ready;
-    }
-
-    poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Scan);
-    poll_diagnostics.scanned();
-    pending_event_poll_observed_ = true;
-    pending_event_poll_topology_generation_ =
-        pending_event_topology_generation_;
-    pending_event_poll_io_generation_ = io_generation;
-    pending_event_poll_mach_generation_ = mach_generation;
-
-    std::vector<std::size_t> processors;
-    const auto append_processor = [&](std::size_t processor) {
-        if (processors.empty())
-            processors.reserve(pending_event_processors_.size());
-        processors.push_back(processor);
-    };
-    std::optional<std::uint64_t> next_deadline;
-    bool requires_host_probe = false;
-    bool mach_snapshot_valid = pending_thread_aborts_.empty();
-    pending_event_mach_dependencies_.clear();
-    pending_event_mach_snapshot_receiver_generation_ =
-        shared_state_->hid_event_queue.receiver_generation_snapshot();
-    for (const auto processor : pending_event_processors_) {
-        if (thread_wait_kind(processor) != WaitKind::None) {
-            if (caught_signal_ready(processor) &&
-                std::find(ready.begin(), ready.end(), processor) == ready.end())
-                ready.push_back(processor);
-            continue;
-        }
-        if (userland_hle_.pending_call(processor)) {
-            if (userland_hle_.pending_call_ready(processor))
-                append_processor(processor);
-            else
-                mach_snapshot_valid = false;
-            continue;
-        }
-        const auto send = pending_mach_sends_.find(processor);
-        const auto receive = pending_mach_receives_.find(processor);
-        // HID callbacks enter independently of the Mach queue, but registration
-        // alone does not make a parked receiver ready. Input publication changes
-        // the I/O generation; periodic samples use the deadline above.
-        const auto hid_ready = receive != pending_mach_receives_.end() &&
-            hid_event_system_hle_.pending_event_ready(
-                process_.pid, processor, guest_now);
-        const auto exception_waiting = exception_delivery_.waiting(processor);
-        if (caught_signal_ready(processor) ||
-            (exception_waiting ? exception_delivery_.ready(*shared_state_, processor) :
-            send != pending_mach_sends_.end() ? send->second.ticket->ready(guest_now) :
-            receive != pending_mach_receives_.end()
-                ? hid_ready || mach_receive_poll_required_locked(
-                                      receive->second, guest_now)
-                : pending_io_poll_required_locked(processor))) {
-            append_processor(processor);
-        } else if (mach_snapshot_valid) {
-            if (exception_waiting || send != pending_mach_sends_.end()) {
-                mach_snapshot_valid = false;
-            } else if (receive != pending_mach_receives_.end()) {
-                // Reuse the negative receive observation above. The captured
-                // outer generation leaves a racing enqueue visible next pass.
-                if (!receive->second.receive_object) {
-                    mach_snapshot_valid = false;
-                } else {
-                    pending_event_mach_dependencies_.push_back({
-                        *receive->second.receive_object,
-                        receive->second.observed_queue_generation });
-                }
-            } else {
-                mach_snapshot_valid = append_pending_io_mach_dependencies_locked(
-                    processor, io_generation);
-            }
-        }
-        if (const auto deadline = pending_io_deadline_locked(processor);
-            deadline && *deadline > guest_now &&
-            (!next_deadline || *deadline < *next_deadline)) {
-            next_deadline = deadline;
-        }
-        if (!requires_host_probe) {
-            // A negative wait already classified its descriptor tree. Reuse
-            // that fact until an I/O mutation invalidates it; a due host probe
-            // still makes the wait eligible through its separate deadline.
-            const auto cached = pending_io_poll_cache_.find(processor);
-            requires_host_probe = cached != pending_io_poll_cache_.end() &&
-                                          cached->second.io_generation == io_generation
-                                      ? cached->second.host_probe_required
-                                      : pending_io_requires_host_poll_locked(processor);
-        }
-    }
-    pending_event_poll_deadline_ = next_deadline;
-    constexpr auto host_probe_interval = std::chrono::milliseconds { 1 };
-    pending_event_host_probe_ = requires_host_probe
-                                    ? host_now + host_probe_interval
-                                    : std::chrono::steady_clock::time_point::max();
-    pending_event_mach_snapshot_valid_ = false;
-    pending_event_mach_candidates_.clear();
-    if (mach_snapshot_valid) {
-        pending_event_mach_candidates_ = processors;
-        pending_event_mach_snapshot_valid_ = true;
-    }
-    ready.insert(ready.end(), processors.begin(), processors.end());
-    return ready;
 }
 
-bool CompatibilityKernel::pending_mach_poll_snapshot_current_locked(
-    std::uint64_t io_generation) const
+std::optional<std::size_t> CompatibilityKernel::next_ready_event()
 {
-    if (!pending_event_mach_snapshot_valid_ ||
-        pending_event_poll_topology_generation_ != pending_event_topology_generation_ ||
-        // Receiver registration can change outside this task's wait topology.
-        pending_event_mach_snapshot_receiver_generation_ !=
-            shared_state_->hid_event_queue.receiver_generation_snapshot() ||
-        !pending_thread_aborts_.empty())
-        return false;
-    if (pending_event_poll_io_generation_ != io_generation &&
-        !std::all_of(pending_event_processors_.begin(),
-            pending_event_processors_.end(), [this](const auto processor) {
-                // Ordinary Mach receivers depend on their port objects. Other
-                // waits and native/HID receivers retain the I/O generation.
-                return pending_mach_receives_.contains(processor) &&
-                    !userland_hle_.pending_call(processor) &&
-                    !exception_delivery_.waiting(processor) &&
-                    !caught_signal_ready(processor);
-            }))
-        return false;
-    // Receiver registration is stable for the snapshot; inspect all waiting
-    // processors under one HID queue lock instead of one lock per thread.
-    if (pending_event_poll_io_generation_ != io_generation &&
-        shared_state_->hid_event_queue.has_receiver(process_.pid,
-            pending_event_processors_.begin(), pending_event_processors_.end()))
-        return false;
-    return std::all_of(pending_event_mach_dependencies_.begin(),
-        pending_event_mach_dependencies_.end(), [this](const auto& dependency) {
-            return dependency.generation ==
-                shared_state_->mach_receive_generation_snapshot(dependency.object);
-        });
-}
-
-bool CompatibilityKernel::append_pending_io_mach_dependencies_locked(
-    std::size_t processor, std::uint64_t io_generation)
-{
-    const auto cached = pending_io_poll_cache_.find(processor);
-    if (cached == pending_io_poll_cache_.end() ||
-        cached->second.io_generation != io_generation)
-        return false;
-    if (pending_io_wait_ignores_mach_locked(processor))
-        return true;
-    if (const auto kevent = pending_kevents_.find(processor);
-        kevent != pending_kevents_.end()) {
-        return !kevent_mach_poll_required(kevent->second.queue_fd,
-            &pending_event_mach_dependencies_);
+    std::lock_guard lock { mutex_ };
+    while (!ready_signal_processors_.empty()) {
+        const auto processor = *ready_signal_processors_.begin();
+        if (caught_signal_ready(processor))
+            return processor;
+        ready_signal_processors_.erase(processor);
     }
-    const auto select = pending_selects_.find(processor);
-    if (select == pending_selects_.end())
-        return false;
-    for (std::size_t word = 0; word < select->second.read_words.size(); ++word) {
-        auto bits = select->second.read_words[word];
-        while (bits != 0U) {
-            const auto fd = static_cast<std::uint32_t>(word * 32U) +
-                static_cast<std::uint32_t>(std::countr_zero(bits));
-            if (fd < select->second.descriptor_count &&
-                (kqueues_.contains(fd) || duplicated_descriptors_.contains(fd)) &&
-                kevent_mach_poll_required(fd, &pending_event_mach_dependencies_))
-                return false;
-            bits &= bits - 1U;
-        }
-    }
-    return true;
+    if (const auto processor = userland_hle_.next_ready_call())
+        return processor;
+    if (!wait_completions_.ready().empty())
+        return wait_completions_.ready().front().processor;
+    return std::nullopt;
 }
 
 std::optional<std::chrono::steady_clock::time_point>
 CompatibilityKernel::next_host_event_poll_deadline()
 {
     std::lock_guard lock { mutex_ };
+    if (host_completions_->pending() || userland_hle_.host_completions_pending() ||
+        userland_hle_.next_ready_call() || !ready_signal_processors_.empty() ||
+        shared_state_->io_events->pending() ||
+        workqueue_kevent_redrive_)
+        return std::chrono::steady_clock::now();
+    const auto io_deadline = shared_state_->io_events->next_deadline();
     if (shared_state_->file_io.needs_service(process_.pid) ||
-        shared_state_->file_rename_host_completions->pending() ||
-        host_completions_->pending() || !wait_completions_.ready().empty())
+        shared_state_->file_rename_host_completions->pending())
         return std::chrono::steady_clock::now();
-    if (pending_event_processors_.empty())
-        return std::nullopt;
-    // A syscall or another task can change readiness after the last poll.
-    // Revisit it before sleeping, including a newly blocked host operation.
-    if (!pending_event_poll_observed_ ||
-        pending_event_poll_topology_generation_ !=
-            pending_event_topology_generation_ ||
-        pending_event_poll_io_generation_ !=
-            io_event_generation_snapshot_locked() ||
-        pending_event_poll_mach_generation_ !=
-            shared_state_->mach_queue_generation_snapshot()) {
+    if (!wait_completions_.ready().empty())
         return std::chrono::steady_clock::now();
-    }
-    if (pending_event_host_probe_ ==
-        std::chrono::steady_clock::time_point::max())
-        return std::nullopt;
-    return pending_event_host_probe_;
+    return io_deadline;
 }
 
 bool CompatibilityKernel::has_pending_event_locked(
@@ -2082,26 +1769,12 @@ bool CompatibilityKernel::has_pending_event_locked(
 {
     return userland_hle_.pending_call(processor) ||
            exception_delivery_.waiting(processor) ||
-           pending_mach_sends_.contains(processor) ||
-           pending_mach_receives_.contains(processor) ||
-           pending_host_readiness_.contains(processor) ||
-           pending_host_connects_.contains(processor) ||
-           pending_host_accepts_.contains(processor) ||
-           pending_host_writes_.contains(processor) ||
-           pending_baseband_writes_.contains(processor) ||
-           pending_unix_accepts_.contains(processor) ||
-           thread_wait_kind(processor) != WaitKind::None ||
-           pending_selects_.contains(processor) ||
-           pending_polls_.contains(processor) ||
-           pending_socket_reads_.contains(processor) ||
-           pending_recvmsgs_.contains(processor) ||
-           pending_kevents_.contains(processor);
+           thread_wait_kind(processor) != WaitKind::None;
 }
 
 void CompatibilityKernel::refresh_pending_event_processor_locked(
     std::size_t processor, const BsdSyscallContext* entry)
 {
-    refresh_host_socket_watches(processor);
     const auto event = has_pending_event_locked(processor);
     const auto blocked = event;
     // Reuse the continuation walk: ordinary BSD calls retain no snapshot or
@@ -2111,242 +1784,10 @@ void CompatibilityKernel::refresh_pending_event_processor_locked(
         pending_bsd_entries_.insert_or_assign(processor, *entry);
     else if (!blocked && !pending_bsd_entries_.empty())
         pending_bsd_entries_.erase(processor);
-    const auto pending = event || caught_signal_ready(processor);
-    const auto indexed = pending_event_processors_.contains(processor);
-    if (pending == indexed)
-        return;
-    if (pending)
-        pending_event_processors_.insert(processor);
+    if (caught_signal_ready(processor))
+        ready_signal_processors_.insert(processor);
     else
-        pending_event_processors_.erase(processor);
-    ++pending_event_topology_generation_;
-}
-
-std::uint64_t CompatibilityKernel::io_event_generation_snapshot_locked() const
-{
-    return shared_state_->io_event_generation_snapshot() +
-           local_io_event_generation_;
-}
-
-void CompatibilityKernel::notify_thread_wakeup(std::size_t processor)
-{
-    if (!pending_event_processors_.contains(processor))
-        return;
-    pending_io_poll_cache_.erase(processor);
-    pending_event_poll_observed_ = false;
-    pending_event_mach_snapshot_valid_ = false;
-}
-
-void CompatibilityKernel::note_local_io_event_transition_locked() noexcept
-{
-    ++local_io_event_generation_;
-}
-
-bool CompatibilityKernel::pending_io_wait_ignores_mach_locked(
-    std::size_t processor) const
-{
-    // Descriptor receives use I/O generations, host probes and deadlines,
-    // independently of Mach queues. Pthread/user-lock wakes invalidate only
-    // the selected thread's negative observation before scheduler callbacks.
-    if (pending_socket_reads_.contains(processor) ||
-        pending_recvmsgs_.contains(processor))
-        return true;
-    return false;
-}
-
-bool CompatibilityKernel::pending_io_poll_required_locked(
-    std::size_t processor)
-{
-    const auto cached = pending_io_poll_cache_.find(processor);
-    if (cached == pending_io_poll_cache_.end())
-        return true;
-    if (cached->second.io_generation !=
-        io_event_generation_snapshot_locked()) {
-        return true;
-    }
-    const auto mach_generation =
-        shared_state_->mach_queue_generation_snapshot();
-    if (cached->second.mach_generation != mach_generation) {
-        if (const auto kevent = pending_kevents_.find(processor);
-            kevent != pending_kevents_.end()) {
-            if (kevent_mach_poll_required(kevent->second.queue_fd))
-                return true;
-        } else if (const auto select = pending_selects_.find(processor);
-                   select != pending_selects_.end()) {
-            // select can observe Mach messages through readable kqueues.
-            // Reuse their object-scoped negative observations instead of
-            // rechecking every descriptor for unrelated process IPC. I/O
-            // generations, host probes and timer deadlines remain independent.
-            for (std::size_t word = 0;
-                word < select->second.read_words.size(); ++word) {
-                auto bits = select->second.read_words[word];
-                while (bits != 0U) {
-                    const auto bit = static_cast<std::uint32_t>(
-                        std::countr_zero(bits));
-                    const auto fd = static_cast<std::uint32_t>(word * 32U) + bit;
-                    if (fd < select->second.descriptor_count &&
-                        (kqueues_.contains(fd) ||
-                            duplicated_descriptors_.contains(fd)) &&
-                        kevent_mach_poll_required(fd))
-                        return true;
-                    bits &= bits - 1U;
-                }
-            }
-        } else if (!pending_io_wait_ignores_mach_locked(processor)) {
-            return true;
-        }
-        // The scoped observations also cover this unrelated IPC generation.
-        // Retain the pre-check snapshot so a racing enqueue stays visible.
-        cached->second.mach_generation = mach_generation;
-    }
-    if (const auto deadline = pending_io_deadline_locked(processor);
-        deadline && shared_state_->clock.now() >= *deadline) {
-        return true;
-    }
-    return cached->second.host_probe_required &&
-           std::chrono::steady_clock::now() >=
-               cached->second.next_host_probe;
-}
-
-void CompatibilityKernel::remember_pending_io_not_ready_locked(
-    std::size_t processor, std::uint64_t io_generation,
-    std::uint64_t mach_generation)
-{
-    // Rebuild the negative dependencies after a previously eligible I/O wait
-    // observes no readiness. An always-eligible HID receive keeps its cadence.
-    if (pending_event_mach_snapshot_valid_ &&
-        std::binary_search(pending_event_mach_candidates_.begin(),
-            pending_event_mach_candidates_.end(), processor))
-        pending_event_mach_snapshot_valid_ = false;
-    // A producer may race the readiness walk through another task. Do not
-    // publish a negative stamp unless both shared generations stayed stable.
-    if (io_generation != io_event_generation_snapshot_locked() ||
-        mach_generation != shared_state_->mach_queue_generation_snapshot()) {
-        pending_io_poll_cache_.erase(processor);
-        return;
-    }
-    constexpr auto host_probe_interval = std::chrono::milliseconds { 1 };
-    const auto host_probe_required =
-        pending_io_requires_host_poll_locked(processor);
-    pending_io_poll_cache_[processor] = PendingIoPollCache {
-        io_generation, mach_generation,
-        host_probe_required
-            ? std::chrono::steady_clock::now() + host_probe_interval
-            : std::chrono::steady_clock::time_point::max(),
-        host_probe_required
-    };
-}
-
-std::optional<std::uint64_t>
-CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
-{
-    if (processor >= pending_io_deadline_cache_.size())
-        pending_io_deadline_cache_.resize(processor + 1U);
-    auto& cached = pending_io_deadline_cache_[processor];
-    if (cached.generation == local_timer_deadline_generation_)
-        return cached.deadline;
-    std::optional<std::uint64_t> deadline;
-    const auto consider = [&deadline](std::optional<std::uint64_t> candidate) {
-        if (candidate && (!deadline || *candidate < *deadline))
-            deadline = candidate;
-    };
-    const auto consider_queue = [&](std::uint32_t fd) {
-        if (const auto queue = kqueues_.find(fd); queue != kqueues_.end()) {
-            for (const auto& event : queue->second) {
-                if (event.enabled && event.timer)
-                    consider(event.timer->deadline());
-            }
-        }
-    };
-    if (const auto found = pending_kevents_.find(processor);
-        found != pending_kevents_.end()) {
-        consider(found->second.deadline);
-        consider_queue(found->second.queue_fd);
-    }
-    if (const auto found = pending_selects_.find(processor);
-        found != pending_selects_.end()) {
-        consider(found->second.deadline);
-        for (std::size_t word = 0; word < found->second.read_words.size(); ++word) {
-            auto bits = found->second.read_words[word];
-            while (bits != 0U) {
-                const auto bit = static_cast<std::uint32_t>(std::countr_zero(bits));
-                const auto fd = static_cast<std::uint32_t>(word * 32U) + bit;
-                if (fd < found->second.descriptor_count)
-                    consider_queue(fd);
-                bits &= bits - 1U;
-            }
-        }
-    }
-    if (const auto found = pending_polls_.find(processor);
-        found != pending_polls_.end()) {
-        consider(found->second.deadline);
-        for (const auto& entry : found->second.entries) {
-            if (entry.fd >= 0 && (entry.events & 1U) != 0U)
-                consider_queue(static_cast<std::uint32_t>(entry.fd));
-        }
-    }
-    if (const auto found = pending_socket_reads_.find(processor);
-        found != pending_socket_reads_.end()) {
-        consider(found->second.deadline);
-    }
-    if (const auto send = pending_mach_sends_.find(processor); send != pending_mach_sends_.end())
-        consider(send->second.ticket->deadline);
-    if (const auto found = pending_mach_receives_.find(processor);
-        found != pending_mach_receives_.end()) {
-        consider(found->second.deadline);
-    }
-    if (!scheduled_wifi_driver_events_.empty())
-        consider(scheduled_wifi_driver_events_.begin()->first);
-    cached = { local_timer_deadline_generation_, deadline };
-    return deadline;
-}
-
-bool CompatibilityKernel::pending_io_requires_host_poll_locked(
-    std::size_t processor) const
-{
-    if (pending_baseband_writes_.contains(processor)) {
-        return true;
-    }
-    if (const auto found = pending_socket_reads_.find(processor);
-        found != pending_socket_reads_.end()) {
-        return descriptor_requires_host_poll(found->second.fd);
-    }
-    if (const auto found = pending_recvmsgs_.find(processor);
-        found != pending_recvmsgs_.end()) {
-        return descriptor_requires_host_poll(found->second.fd);
-    }
-    if (const auto found = pending_kevents_.find(processor);
-        found != pending_kevents_.end()) {
-        return descriptor_requires_host_poll(found->second.queue_fd);
-    }
-    if (const auto found = pending_polls_.find(processor);
-        found != pending_polls_.end()) {
-        return std::any_of(found->second.entries.begin(),
-            found->second.entries.end(), [this](const auto& entry) {
-                return entry.fd >= 0 && descriptor_requires_host_poll(
-                                            static_cast<std::uint32_t>(
-                                                entry.fd));
-            });
-    }
-    if (const auto found = pending_selects_.find(processor);
-        found != pending_selects_.end()) {
-        for (std::size_t word = 0; word < found->second.read_words.size();
-            ++word) {
-            const auto requested = found->second.read_words[word] |
-                                   found->second.write_words[word];
-            for (std::uint32_t bit = 0; bit < 32U; ++bit) {
-                const auto descriptor =
-                    static_cast<std::uint32_t>(word * 32U + bit);
-                if (descriptor >= found->second.descriptor_count)
-                    break;
-                if ((requested & (std::uint32_t { 1 } << bit)) != 0U &&
-                    descriptor_requires_host_poll(descriptor)) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
+        ready_signal_processors_.erase(processor);
 }
 
 std::optional<std::uint64_t>
@@ -2408,350 +1849,6 @@ void CompatibilityKernel::complete_timer(Cpu& cpu, const PendingTimer& pending,
     cpu.clear_halt();
 }
 
-bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
-{
-    if (const auto result = deliver_host_readiness(cpu))
-        return *result;
-    if (closed_host_socket_waits_.erase(cpu.processor_id())) {
-        const auto processor = cpu.processor_id();
-        pending_host_connects_.erase(processor);
-        pending_host_accepts_.erase(processor);
-        pending_socket_reads_.erase(processor);
-        pending_recvmsgs_.erase(processor);
-        bsd_error(cpu, 9U);
-        cpu.clear_halt();
-        process_.waiting_for_events = false;
-        return true;
-    }
-    // Another guest thread can change a watched kqueue or consume a shared
-    // socket before this waiter is selected. Subscribe to its current resource
-    // versions before allowing readiness or a timeout to complete the wait.
-    refresh_host_socket_watches(cpu.processor_id());
-    if (const auto watches = host_socket_watches_.find(cpu.processor_id());
-        watches != host_socket_watches_.end() &&
-        !std::all_of(watches->second.begin(), watches->second.end(),
-            [](const auto& watch) { return watch.subscription->sampled(); }))
-        return false;
-    bool timer_topology_changed = false;
-    for (auto event = scheduled_wifi_driver_events_.begin();
-        event != scheduled_wifi_driver_events_.end();) {
-        if (shared_state_->clock.now() < event->first)
-            break;
-        inject_wifi_driver_event(0, event->second);
-        event = scheduled_wifi_driver_events_.erase(event);
-        timer_topology_changed = true;
-    }
-    if (timer_topology_changed)
-        note_timer_deadline_transition();
-    if (const auto pending = pending_host_connects_.find(cpu.processor_id());
-        pending != pending_host_connects_.end()) {
-        const auto host = host_sockets_.find(pending->second.fd);
-        if (host == host_sockets_.end()) {
-            bsd_error(cpu, ebadf);
-        } else {
-            if (!host->second->writable())
-                return false;
-            const auto completed = host->second->finish_connect();
-            if (completed.status == HostSocketStatus::WouldBlock)
-                return false;
-            if (completed.status == HostSocketStatus::Error) {
-                bsd_error(cpu, completed.darwin_error);
-            } else {
-                bsd_success(cpu, 0);
-            }
-        }
-        pending_host_connects_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_host_accepts_.find(cpu.processor_id());
-        pending != pending_host_accepts_.end()) {
-        if (const auto host = host_sockets_.find(pending->second.fd);
-            host != host_sockets_.end() && !socket_defunct(pending->second.fd) &&
-            !host->second->readable())
-            return false;
-        if (!complete_host_accept(cpu, pending->second.fd, pending->second.output))
-            return false;
-        pending_host_accepts_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_host_writes_.find(cpu.processor_id());
-        pending != pending_host_writes_.end()) {
-        const auto options = pending->second.options;
-        std::uint32_t error = 0;
-        if (!pending->second.socket) {
-            error = ebadf;
-        } else if (options && options->defunct()) {
-            error = darwin::error::broken_pipe;
-        } else {
-            if (!pending->second.socket->writable())
-                return false;
-            const auto sent = pending->second.socket->send(
-                pending->second.bytes, pending->second.destination);
-            if (sent.status == HostSocketStatus::WouldBlock)
-                return false;
-            if (sent.status == HostSocketStatus::Error) {
-                error = sent.darwin_error;
-            } else {
-                bsd_success(cpu, static_cast<std::uint32_t>(sent.transferred));
-                output_.write(
-                    "[network] write wake pid=" + std::to_string(process_.pid) +
-                    " fd=" + std::to_string(pending->second.fd) +
-                    " bytes=" + std::to_string(sent.transferred) + "\n");
-            }
-        }
-        if (error != 0)
-            bsd_error(cpu, error);
-        pending_host_writes_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        // Release the pending operation before psignal can terminate the
-        // process. Its retained socket options survive fd closure/reuse.
-        signal_socket_write_error(error, options.get());
-        return true;
-    }
-    if (const auto pending = pending_baseband_writes_.find(cpu.processor_id());
-        pending != pending_baseband_writes_.end()) {
-        const auto endpoint = baseband_open_description(pending->second.fd);
-        if (!endpoint || !endpoint->writable()) {
-            bsd_error(cpu, darwin::error::no_such_device_or_address);
-            pending_baseband_writes_.erase(pending);
-            process_.waiting_for_events = false;
-            cpu.clear_halt();
-            return true;
-        }
-        const auto descriptor = virtual_descriptors_.find(pending->second.fd);
-        if (descriptor == virtual_descriptors_.end() ||
-            descriptor->second != bsd::baseband_device::descriptor_kind) {
-            bsd_error(cpu, ebadf);
-        } else {
-            const auto written = endpoint->write(pending->second.bytes);
-            if (written != pending->second.bytes.size()) {
-                bsd_error(cpu, darwin::error::io);
-            } else {
-                bsd_success(cpu, static_cast<std::uint32_t>(written));
-                output_.write("[baseband] write wake pid=" +
-                              std::to_string(process_.pid) +
-                              " fd=" + std::to_string(pending->second.fd) +
-                              " bytes=" + std::to_string(written) + "\n");
-            }
-        }
-        pending_baseband_writes_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_unix_accepts_.find(cpu.processor_id());
-        pending != pending_unix_accepts_.end()) {
-        if (!complete_unix_accept(cpu, pending->second.fd,
-                pending->second.output)) {
-            return false;
-        }
-        pending_unix_accepts_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (thread_wait_kind(cpu.processor_id()) != WaitKind::None)
-        return complete_thread_wait(cpu);
-    if (const auto pending = pending_selects_.find(cpu.processor_id());
-        pending != pending_selects_.end()) {
-        std::uint32_t ready_count = 0;
-        std::vector<std::uint32_t> ready_read_words(
-            pending->second.read_words.size());
-        std::vector<std::uint32_t> ready_write_words(
-            pending->second.write_words.size());
-        for (std::size_t word_index = 0;
-            word_index < pending->second.read_words.size(); ++word_index) {
-            for (std::uint32_t bit = 0; bit < 32; ++bit) {
-                const auto fd =
-                    static_cast<std::uint32_t>(word_index * 32U + bit);
-                if (fd >= pending->second.descriptor_count)
-                    continue;
-                const auto requested = (pending->second.read_words[word_index] |
-                    pending->second.write_words[word_index]) & (1U << bit);
-                if (requested && !descriptor_valid(fd)) {
-                    bsd_error(cpu, ebadf);
-                    if (pending->second.temporary_mask)
-                        signal_state_.resume(cpu.processor_id());
-                    pending_selects_.erase(pending);
-                    process_.waiting_for_events = false;
-                    cpu.clear_halt();
-                    return true;
-                }
-                if ((pending->second.read_words[word_index] & (1U << bit)) !=
-                        0 &&
-                    descriptor_readable(fd)) {
-                    ready_read_words[word_index] |= 1U << bit;
-                    ++ready_count;
-                }
-                if ((pending->second.write_words[word_index] & (1U << bit)) !=
-                        0 &&
-                    descriptor_writable(fd)) {
-                    ready_write_words[word_index] |= 1U << bit;
-                    ++ready_count;
-                }
-            }
-        }
-        const auto timed_out =
-            pending->second.deadline &&
-            shared_state_->clock.now() >= *pending->second.deadline;
-        if (ready_count == 0 && !timed_out)
-            return false;
-        bool copied = true;
-        for (std::size_t index = 0; index < ready_read_words.size(); ++index) {
-            if (pending->second.read_address != 0) {
-                copied =
-                    copied &&
-                    memory_.write32(pending->second.read_address +
-                                        static_cast<std::uint32_t>(index * 4U),
-                        ready_read_words[index]);
-            }
-            if (pending->second.write_address != 0) {
-                copied =
-                    copied &&
-                    memory_.write32(pending->second.write_address +
-                                        static_cast<std::uint32_t>(index * 4U),
-                        ready_write_words[index]);
-            }
-            if (pending->second.exception_address != 0) {
-                copied =
-                    copied &&
-                    memory_.write32(pending->second.exception_address +
-                                        static_cast<std::uint32_t>(index * 4U),
-                        0);
-            }
-        }
-        if (copied)
-            bsd_success(cpu, ready_count);
-        else
-            bsd_error(cpu, efault);
-        if (pending->second.temporary_mask)
-            signal_state_.resume(cpu.processor_id());
-        pending_selects_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_polls_.find(cpu.processor_id());
-        pending != pending_polls_.end()) {
-        std::uint32_t ready_count = 0;
-        std::vector<std::uint16_t> revents(pending->second.entries.size());
-        for (std::size_t index = 0; index < pending->second.entries.size();
-            ++index) {
-            revents[index] =
-                descriptor_poll_revents(pending->second.entries[index].fd,
-                    pending->second.entries[index].events);
-            if (revents[index] != 0)
-                ++ready_count;
-        }
-        const auto timed_out =
-            pending->second.deadline &&
-            shared_state_->clock.now() >= *pending->second.deadline;
-        if (ready_count == 0 && !timed_out)
-            return false;
-        bool copied = true;
-        for (std::size_t index = 0; index < revents.size(); ++index) {
-            copied = copied &&
-                     memory_.write16(pending->second.address +
-                                         static_cast<std::uint32_t>(
-                                             index * darwin::poll::pollfd_size +
-                                             darwin::poll::revents_offset),
-                         revents[index]);
-        }
-        if (copied)
-            bsd_success(cpu, ready_count);
-        else
-            bsd_error(cpu, efault);
-        pending_polls_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_socket_reads_.find(cpu.processor_id());
-        pending != pending_socket_reads_.end()) {
-        if (const auto descriptor =
-                virtual_descriptors_.find(pending->second.fd);
-            descriptor != virtual_descriptors_.end() &&
-            descriptor->second == bsd::offline_serial_device::descriptor_kind) {
-            if (auto bytes = offline_serial_state_.read(pending->second.size);
-                !bytes.empty()) {
-                if (!GuestReadBuffer {pending->second.address, pending->second.vectors}.copy(memory_, bytes)) {
-                    bsd_error(cpu, efault);
-                } else {
-                    bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
-                }
-                pending_socket_reads_.erase(pending);
-                process_.waiting_for_events = false;
-                cpu.clear_halt();
-                return true;
-            }
-            if (!pending->second.deadline ||
-                shared_state_->clock.now() < *pending->second.deadline) {
-                return false;
-            }
-            bsd_success(cpu, 0);
-            pending_socket_reads_.erase(pending);
-            process_.waiting_for_events = false;
-            cpu.clear_halt();
-            return true;
-        }
-        if (const auto host = host_sockets_.find(pending->second.fd);
-            host != host_sockets_.end() && !socket_defunct(pending->second.fd) &&
-            !host->second->readable())
-            return false;
-        if (!receive_socket_bytes(cpu, pending->second.fd,
-                pending->second.address, pending->second.size,
-                pending->second.source, pending->second.vectors)) {
-            return false;
-        }
-        pending_socket_reads_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_recvmsgs_.find(cpu.processor_id());
-        pending != pending_recvmsgs_.end()) {
-        if (const auto host = host_sockets_.find(pending->second.fd);
-            host != host_sockets_.end() && !socket_defunct(pending->second.fd) &&
-            !host->second->readable())
-            return false;
-        if (!receive_socket_message(
-                cpu, pending->second.fd, pending->second.message)) {
-            return false;
-        }
-        pending_recvmsgs_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    const auto pending_kevent = pending_kevents_.find(cpu.processor_id());
-    if (pending_kevent == pending_kevents_.end())
-        return false;
-    const auto ready = collect_ready_kevents(cpu.processor_id(), pending_kevent->second.queue_fd,
-        pending_kevent->second.event_address,
-        pending_kevent->second.event_count, pending_kevent->second.format, true);
-    if (!ready) {
-        bsd_error(cpu, kqueues_.contains(pending_kevent->second.queue_fd)
-                           ? efault
-                           : ebadf);
-    } else if (*ready != 0) {
-        bsd_success(cpu, *ready);
-    } else if (pending_kevent->second.deadline &&
-               shared_state_->clock.now() >= *pending_kevent->second.deadline) {
-        bsd_success(cpu, 0);
-    } else {
-        return false;
-    }
-    pending_kevents_.erase(pending_kevent);
-    process_.waiting_for_events = false;
-    cpu.clear_halt();
-    return true;
-}
-
 std::string CompatibilityKernel::wait_reason(std::size_t processor) const
 {
     if (const auto sequence = userland_hle_.pending_call_sequence(processor))
@@ -2800,34 +1897,23 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
                          std::to_string(conflict->start) + ".." + end(*conflict)
                    : std::string { "none" }) + ")";
     }
-    if (const auto pending = pending_host_connects_.find(processor);
-        pending != pending_host_connects_.end()) {
-        return "connect(fd=" + std::to_string(pending->second.fd) + ")";
-    }
-    if (const auto pending = pending_host_accepts_.find(processor);
-        pending != pending_host_accepts_.end()) {
-        return "accept(fd=" + std::to_string(pending->second.fd) + ")";
-    }
-    if (const auto pending = pending_host_writes_.find(processor);
-        pending != pending_host_writes_.end()) {
-        return "write(fd=" + std::to_string(pending->second.fd) + ")";
-    }
-    if (const auto pending = pending_baseband_writes_.find(processor);
-        pending != pending_baseband_writes_.end()) {
-        return "write(baseband fd=" + std::to_string(pending->second.fd) + ")";
-    }
-    if (const auto pending = pending_unix_accepts_.find(processor);
-        pending != pending_unix_accepts_.end()) {
-        return "accept(fd=" + std::to_string(pending->second.fd) + ")";
-    }
+    if (thread_wait_kind(processor) == WaitKind::HostConnect)
+        return "connect(fd=" + std::to_string(std::get<PendingHostConnect>(thread_waits_[processor]->continuation).fd) + ")";
+    if (thread_wait_kind(processor) == WaitKind::HostAccept)
+        return "accept(fd=" + std::to_string(std::get<PendingHostAccept>(thread_waits_[processor]->continuation).fd) + ")";
+    if (thread_wait_kind(processor) == WaitKind::HostWrite)
+        return "write(fd=" + std::to_string(std::get<PendingHostWrite>(thread_waits_[processor]->continuation).fd) + ")";
+    if (thread_wait_kind(processor) == WaitKind::UnixAccept)
+        return "accept(fd=" + std::to_string(std::get<PendingUnixAccept>(thread_waits_[processor]->continuation).fd) + ")";
+
     if (thread_wait_kind(processor) == WaitKind::SignalSuspend)
         return "sigsuspend";
     if (thread_wait_kind(processor) == WaitKind::SignalWait)
         return "sigwait";
     if (thread_wait_kind(processor) == WaitKind::Semaphore) {
-        const auto& pending = std::get<PendingSemaphoreWait>(thread_waits_[processor]->continuation);
-        return "semaphore(port=" + std::to_string(pending.semaphore) +
-               ")";
+        const auto& pending = std::get<PendingSemaphoreWait>(
+            thread_waits_[processor]->continuation);
+        return "semaphore(port=" + std::to_string(pending.semaphore) + ")";
     }
     if (thread_wait_kind(processor) == WaitKind::Psynch) {
         const auto& pending = std::get<PendingPsynchWait>(thread_waits_[processor]->continuation);
@@ -2867,30 +1953,27 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
         return std::string { operation } +
                "(deadline=" + std::to_string(timer.deadline) + ")";
     }
-    if (const auto pending = pending_selects_.find(processor);
-        pending != pending_selects_.end()) {
-        return "select(nfds=" +
-               std::to_string(pending->second.descriptor_count) + ")";
+    if (thread_wait_kind(processor) == WaitKind::Select) {
+        const auto& pending = std::get<PendingSelect>(
+            std::get<PendingMultiplex>(thread_waits_[processor]->continuation).invocation);
+        return "select(nfds=" + std::to_string(pending.descriptor_count) + ")";
     }
-    if (const auto pending = pending_polls_.find(processor);
-        pending != pending_polls_.end()) {
-        return "poll(nfds=" + std::to_string(pending->second.entries.size()) +
-               ")";
+    if (thread_wait_kind(processor) == WaitKind::Poll) {
+        const auto& pending = std::get<PendingPoll>(
+            std::get<PendingMultiplex>(thread_waits_[processor]->continuation).invocation);
+        return "poll(nfds=" + std::to_string(pending.entries.size()) + ")";
     }
-    if (const auto pending = pending_recvmsgs_.find(processor);
-        pending != pending_recvmsgs_.end()) {
-        return "recvmsg(fd=" + std::to_string(pending->second.fd) + ")";
-    }
-    if (const auto pending = pending_socket_reads_.find(processor);
-        pending != pending_socket_reads_.end()) {
-        return "read(fd=" + std::to_string(pending->second.fd) + ")";
-    }
-    if (const auto pending = pending_kevents_.find(processor);
-        pending != pending_kevents_.end()) {
-        const auto queue = kqueues_.find(pending->second.queue_fd);
+    if (thread_wait_kind(processor) == WaitKind::Recvmsg)
+        return "recvmsg(fd=" + std::to_string(std::get<PendingRecvmsg>(thread_waits_[processor]->continuation).fd) + ")";
+    if (thread_wait_kind(processor) == WaitKind::SocketRead)
+        return "read(fd=" + std::to_string(std::get<PendingSocketRead>(thread_waits_[processor]->continuation).fd) + ")";
+    if (thread_wait_kind(processor) == WaitKind::Kevent) {
+        const auto& pending = std::get<PendingKevent>(
+            std::get<PendingMultiplex>(thread_waits_[processor]->continuation).invocation);
+        const auto queue = kqueues_.find(pending.queue_fd);
         const auto registrations =
             queue == kqueues_.end() ? 0U : queue->second.size();
-        std::string reason = "kevent(fd=" + std::to_string(pending->second.queue_fd) +
+        std::string reason = "kevent(fd=" + std::to_string(pending.queue_fd) +
             ",registrations=" + std::to_string(registrations);
         const std::lock_guard mach_lock { shared_state_->mach_mutex };
         if (queue != kqueues_.end()) {
@@ -2926,15 +2009,16 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
         }
         return reason + ")";
     }
-    if (const auto send = pending_mach_sends_.find(processor); send != pending_mach_sends_.end())
-        return std::string { "mach_msg_send(object=" } + std::to_string(send->second.ticket->destination) + ")";
-    if (const auto pending = pending_mach_receives_.find(processor);
-        pending != pending_mach_receives_.end()) {
+    if (thread_wait_kind(processor) == WaitKind::MachSend)
+        return std::string { "mach_msg_send(object=" } + std::to_string(
+            std::get<PendingMachSend>(thread_waits_[processor]->continuation).ticket->destination) + ")";
+    if (thread_wait_kind(processor) == WaitKind::MachReceive) {
+        const auto& pending = std::get<PendingMachReceive>(thread_waits_[processor]->continuation);
         std::string reason =
-            "mach_msg(port=" + std::to_string(pending->second.receive_name);
+            "mach_msg(port=" + std::to_string(pending.receive_name);
         const std::lock_guard mach_lock { shared_state_->mach_mutex };
         if (const auto object = shared_state_->mach_namespaces.resolve(
-                process_.pid, pending->second.receive_name)) {
+                process_.pid, pending.receive_name)) {
             reason += ",object=" + std::to_string(*object);
             if (const auto members =
                     shared_state_->mach_port_sets.find(*object);
@@ -2950,7 +2034,7 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
         const auto& pending = std::get<PendingWait>(thread_waits_[processor]->continuation);
         return "wait4(target=" + std::to_string(pending.target_pid) + ")";
     }
-    return process_.waiting_for_events ? "generic-event" : "none";
+    return "none";
 }
 
 std::optional<std::uint64_t> CompatibilityKernel::next_timer_deadline() const
@@ -2961,7 +2045,6 @@ std::optional<std::uint64_t> CompatibilityKernel::next_timer_deadline() const
 void CompatibilityKernel::note_timer_deadline_transition() noexcept
 {
     ++local_timer_deadline_generation_;
-    local_timer_deadline_cache_valid_ = false;
 }
 
 CompatibilityKernel::TimerDeadlineSnapshot
@@ -2980,50 +2063,18 @@ CompatibilityKernel::timer_deadline_snapshot(
             deadline = candidate;
     };
 
-    if (!local_timer_deadline_cache_valid_) {
-        std::optional<std::uint64_t> local_deadline;
-        for (const auto& [processor, wait] : pending_kevents_) {
-            static_cast<void>(wait);
-            consider(local_deadline, pending_io_deadline_locked(processor));
-        }
-        for (const auto& [processor, wait] : pending_selects_) {
-            static_cast<void>(wait);
-            consider(local_deadline, pending_io_deadline_locked(processor));
-        }
-        for (const auto& [processor, wait] : pending_polls_) {
-            static_cast<void>(wait);
-            consider(local_deadline, pending_io_deadline_locked(processor));
-        }
-        if (!scheduled_wifi_driver_events_.empty())
-            consider(local_deadline,
-                scheduled_wifi_driver_events_.begin()->first);
-        for (const auto& [processor, read] : pending_socket_reads_) {
-            static_cast<void>(processor);
-            consider(local_deadline, read.deadline);
-        }
-        for (const auto& [processor, send] : pending_mach_sends_) {
-            static_cast<void>(processor);
-            consider(local_deadline, send.ticket->deadline);
-        }
-        for (const auto& [processor, receive] : pending_mach_receives_) {
-            static_cast<void>(processor);
-            consider(local_deadline, receive.deadline);
-        }
-        consider(local_deadline, core_audio_hle_.next_io_proc_deadline());
-        consider(local_deadline, kernel_bsd::interval_timer::next_deadline(
-                                     *shared_state_, process_.pid));
-        local_timer_deadline_cache_ = local_deadline;
-        local_timer_deadline_cache_valid_ = true;
-    }
-
-    auto deadline = local_timer_deadline_cache_;
+    auto deadline = next_wifi_driver_event_deadline();
+    consider(deadline, core_audio_hle_.next_io_proc_deadline());
+    consider(deadline, kernel_bsd::interval_timer::next_deadline(
+        *shared_state_, process_.pid));
     consider(deadline, wait_completions_.next_deadline());
     consider(deadline, workqueue_kevent_deadline());
     consider(deadline, hid_event_system_hle_.next_sample_deadline());
     consider(deadline, shared.deadline);
     return TimerDeadlineSnapshot {
         shared.generation, deadline,
-        { local_timer_deadline_generation_, wait_completions_.deadline_generation() } };
+        { local_timer_deadline_generation_, wait_completions_.deadline_generation(),
+            hid_event_system_hle_.deadline_generation() } };
 }
 
 CompatibilityKernel::TimerDeadlineSnapshot
@@ -3169,8 +2220,7 @@ void CompatibilityKernel::service_time_dependent_devices(std::uint64_t deadline)
     }
     kernel_iokit::camera::service_due_captures(
         *shared_state_, process_.pid, memory_, *surface_store_, deadline);
-    if (kernel_bsd::interval_timer::service_due(
-            *shared_state_, process_.pid, deadline)) {
+    if (kernel_bsd::interval_timer::service_due(*shared_state_, process_.pid, deadline)) {
         static_cast<void>(
             deliver_signal(kernel_bsd::interval_timer::expiration_signal));
     }
@@ -3372,7 +2422,6 @@ void CompatibilityKernel::inherit_process_state(
     process_.parent_pid = parent.process_.pid;
     process_.pid = child_pid;
     process_.exited = false;
-    process_.waiting_for_events = false;
     process_.exit_status = 0;
     process_.termination_signal = 0;
     process_.host_port = parent.process_.host_port;
@@ -3425,9 +2474,11 @@ void CompatibilityKernel::inherit_process_state(
     signal_actions_ = parent.signal_actions_;
     signal_state_.reset(0, parent.signal_state_.inherited_mask(parent_processor));
     kqueues_ = parent.kqueues_;
+    kqueue_events_.clear();
     // KEVENT_FLAG_WORKQ selects process-private state, not an inheritable
     // descriptor. The child builds its own queue on first registration.
     kqueues_.erase(darwin::kqueue::workqueue_descriptor);
+    kqueue_events_.erase(darwin::kqueue::workqueue_descriptor);
     // Descriptors with FD_CLOFORK close in the child. Other guarded
     // descriptors inherit their guard along with the descriptor.
     descriptor_guards_ = parent.descriptor_guards_;
@@ -3523,7 +2574,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
         sample_microstackshot(cpu, sample_time);
     if (svc_immediate == 0x80U && cpu.registers()[12] == 0xffffffe1U &&
         cpu.registers()[2] == 0U && (cpu.registers()[1] & 2U) != 0U &&
-        hid_event_system_hle_.has_pending_events(sample_time))
+        hid_event_system_hle_.has_pending_events())
         static_cast<void>(hid_event_system_hle_.prepare_pending_event(
             cpu, process_.pid, svc_immediate));
     if (apple80211_hle_.has_pending_events() &&

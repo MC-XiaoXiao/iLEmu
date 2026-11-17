@@ -6,6 +6,7 @@
 // controller replies.
 
 #pragma once
+#include "foundation/io_event.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@ inline constexpr unsigned device_minor = 4;
 
 class State {
 public:
+    IoEventSource receive_events;
     [[nodiscard]] darwin::tty::Arm32Attributes attributes() const;
     void set_attributes(const darwin::tty::Arm32Attributes& attributes);
     void inherit_configuration(const State& parent);

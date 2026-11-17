@@ -131,19 +131,20 @@ bool CompatibilityKernel::bpf_descriptor_readable(std::uint32_t fd) const
     return !descriptor->second->capture_queue.empty();
 }
 
-bool CompatibilityKernel::receive_bpf_bytes(
-    Cpu& cpu, std::uint32_t fd, std::uint32_t address, std::uint32_t size,
+std::optional<SocketReceiveResult> CompatibilityKernel::receive_bpf_bytes(
+    std::uint32_t fd, std::uint32_t address, std::uint32_t size,
     std::span<const GuestReadVector> vectors)
 {
+    SocketReceiveResult result;
     const auto descriptor = bpf_descriptors_.find(fd);
     if (descriptor == bpf_descriptors_.end() || !descriptor->second) {
-        return false;
+        return std::nullopt;
     }
 
     auto& state = *descriptor->second;
     const std::lock_guard capture_lock { state.capture_mutex };
     if (state.capture_queue.empty()) {
-        return false;
+        return std::nullopt;
     }
 
     std::vector<std::byte> capture;
@@ -184,18 +185,18 @@ bool CompatibilityKernel::receive_bpf_bytes(
     }
 
     if (capture.empty()) {
-        bsd_error(cpu, darwin::error::invalid_argument);
-        return true;
+        result.error = darwin::error::invalid_argument;
+        return result;
     }
     if (!GuestReadBuffer {address, vectors}.copy(memory_, capture)) {
-        bsd_error(cpu, bsd_support::bad_address);
-        return true;
+        result.error = bsd_support::bad_address;
+        return result;
     }
     while (packet_count-- != 0U) {
         state.capture_queue.pop_front();
     }
-    bsd_success(cpu, static_cast<std::uint32_t>(capture.size()));
-    return true;
+    result.value = static_cast<std::uint32_t>(capture.size());
+    return result;
 }
 
 bool CompatibilityKernel::write_bpf_bytes(
@@ -331,6 +332,7 @@ bool CompatibilityKernel::write_bpf_bytes(
             } else {
                 capture_state.capture_queue.push_back(
                     darwin::bpf::CapturePacket { timestamp, std::move(reply) });
+                capture_state.receive_events.signal();
             }
         }
     }

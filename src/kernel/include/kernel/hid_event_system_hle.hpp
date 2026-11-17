@@ -33,11 +33,18 @@ public:
     [[nodiscard]] bool is_event_consumer(
         std::uint32_t process, std::size_t processor) const;
     [[nodiscard]] bool pending_event_ready(
-        std::uint32_t process, std::size_t processor, std::uint64_t now) const;
+        std::uint32_t process, std::size_t processor) const;
     void visit_interactive_processors(std::uint32_t process,
         const std::function<void(std::size_t)>& visitor) const;
     [[nodiscard]] std::optional<std::uint64_t> next_sample_deadline() const;
-    [[nodiscard]] bool has_pending_events(std::uint64_t now) const;
+    struct DeadlineGeneration {
+        std::uint64_t accelerometer { }, delivery { };
+        std::optional<std::uint64_t> ambient;
+        bool operator==(const DeadlineGeneration&) const = default;
+    };
+    [[nodiscard]] DeadlineGeneration deadline_generation() const;
+    void service_deadlines(std::uint64_t now);
+    [[nodiscard]] bool has_pending_events() const;
     [[nodiscard]] bool prepare_pending_event(
         Cpu& cpu, std::uint32_t process, std::uint32_t svc_immediate);
 
@@ -53,6 +60,8 @@ private:
     };
 
     void refresh_event_client(std::uint32_t client);
+    void begin_delivery(std::size_t processor);
+    void end_delivery(std::uint32_t process, std::size_t processor);
 
     UserlandHleRegistry& registry_;
     std::shared_ptr<KernelSharedState> state_;
@@ -63,6 +72,7 @@ private:
     std::unordered_set<std::size_t> interactive_processors_;
     std::optional<TouchInput> previous_contact_;
     HidAccelerometer accelerometer_;
+    std::uint64_t delivery_deadline_generation_ { };
 };
 
 } // namespace ilemu

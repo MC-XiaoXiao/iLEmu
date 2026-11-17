@@ -11,6 +11,9 @@ namespace ilemu {
 void SensorInput::reset()
 {
     const std::lock_guard lock { mutex_ };
+    for (std::size_t index = 0; index < motion_.size(); ++index)
+        if (motion_[index].sample)
+            motion_events_[index].signal();
     motion_ = { };
     location_ = { };
     ambient_light_lux_ = 100'000U;
@@ -36,8 +39,10 @@ void SensorInput::set_available(MotionSensor sensor, bool available)
     const std::lock_guard lock { mutex_ };
     auto& slot = motion_[index];
     slot.available = available;
-    if (!available)
+    if (!available && slot.sample) {
         slot.sample.reset();
+        motion_events_[index].signal();
+    }
 }
 
 bool SensorInput::available(MotionSensor sensor) const
@@ -61,6 +66,7 @@ bool SensorInput::publish(MotionSensor sensor, MotionSample sample)
         return false;
     slot.sample = sample;
     slot.received = Clock::now();
+    motion_events_[index].signal();
     return true;
 }
 

@@ -47,9 +47,12 @@ void State::inherit_configuration(const State& parent)
 std::size_t State::write(std::span<const std::byte> bytes)
 {
     const std::lock_guard lock { mutex_ };
+    const auto previous = receive_queue_.size();
     for (const auto byte : bytes) {
         consume_h4_byte(byte);
     }
+    if (receive_queue_.size() != previous)
+        receive_events.signal();
     return bytes.size();
 }
 

@@ -22,14 +22,14 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
             prepared = false;
         } else if (sync_lease_ && !sync_lease_->consumed) {
             const auto lease = sync_lease_;
-            call.suspend_for_host([lease] { return lease->ready(); },
+            call.suspend_for_host(lease->completion_source(),
                 [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
                 },
                 lease->result ? lease->result->sequence() : 0);
             return;
         } else if (const auto dependency = frame_draw_dependency()) {
-            call.suspend_for_host([dependency] { return dependency->ready(); },
+            call.suspend_for_host(dependency->completion_source(),
                 [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
                 }, dependency->sequence());

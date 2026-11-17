@@ -48,11 +48,6 @@ void CompatibilityKernel::dispatch_bsd_signal_mask(Cpu& cpu, std::uint32_t numbe
     const auto previous = signal_state_.mask(processor);
     const bool broadcast = registers[1] != 0 &&
                            number != darwin::syscall::pthread_sigmask;
-    std::vector<std::pair<std::size_t, std::uint32_t>> ready_before;
-    if (broadcast)
-        signal_state_.for_each_ready([&](std::size_t target) {
-            ready_before.emplace_back(target, signal_state_.ready(target));
-        });
     if (registers[1] != 0) {
         // XNU reads the new mask before touching an aliased old-mask output.
         const auto requested = memory_.read32(registers[1]);
@@ -74,17 +69,9 @@ void CompatibilityKernel::dispatch_bsd_signal_mask(Cpu& cpu, std::uint32_t numbe
     bsd_success(cpu, 0);
     if (broadcast)
         signal_state_.for_each_ready([&](std::size_t target) {
-            const auto previous_ready = std::find_if(ready_before.begin(),
-                ready_before.end(), [target](const auto& entry) {
-                    return entry.first == target;
-                });
-            const auto newly_ready = signal_state_.ready(target) &
-                ~(previous_ready == ready_before.end() ? 0U : previous_ready->second);
             if (process_pending_signals(target))
                 cpu.request_guest_preemption();
             refresh_pending_event_processor_locked(target);
-            if (newly_ready && caught_signal_ready(target))
-                notify_thread_wakeup(target);
         });
 }
 
@@ -181,7 +168,6 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
     }
     // XNU psignal selects one uthread, coalesces duplicates, and cancels
     // opposing stop/continue bits on that uthread, even when held.
-    const auto ready_before = signal_state_.ready(*processor);
     signal_state_.queue(*processor, bit);
     // kern_sig.c keeps ordinary sender information on the process, not in
     // a fabricated per-signal FIFO. Held signals do not overwrite it.
@@ -190,9 +176,6 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
         signal_sender_ = { sender_pid, sender_uid, signal };
     static_cast<void>(process_pending_signals(*processor));
     refresh_pending_event_processor_locked(*processor);
-    if ((signal_state_.ready(*processor) & ~ready_before) &&
-        caught_signal_ready(*processor))
-        notify_thread_wakeup(*processor);
     return 0;
 }
 

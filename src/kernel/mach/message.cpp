@@ -1241,12 +1241,14 @@ void CompatibilityKernel::dispatch_mach_message(
                             queued.destination_send_object = remote_object;
                             ++shared_state_->mach_inflight_send_rights[remote_object];
                         }
+                        auto& record = thread_wait_record(cpu.processor_id());
+                        shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::MachSend,
+                            { WaitKind::MachSend, remote_object }, deadline);
                         auto ticket = shared_state_->mach_send_waiters.wait(std::move(queued),
                             process_.pid, static_cast<std::uint32_t>(cpu.processor_id()),
-                            remote_object, deadline);
-                        pending_mach_sends_.emplace(cpu.processor_id(), PendingMachSend {
-                            std::move(ticket), arguments, receive_address, caller_header_size });
-                        process_.waiting_for_events = true;
+                            remote_object, record, shared_state_->waitq);
+                        record.continuation = PendingMachSend {
+                            std::move(ticket), arguments, receive_address, caller_header_size };
                         cpu.halt(Dynarmic::HaltReason::UserDefined5);
                         return;
                     }

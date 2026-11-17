@@ -10,6 +10,9 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/osfmk/kern/task.h
 
 #pragma once
+#include "foundation/io_event.hpp"
+
+#include "network/host_network.hpp"
 
 #include "kernel/process_execution_policy.hpp"
 #include "crypto/host_uuid.hpp"
@@ -19,6 +22,7 @@
 #include "kernel/file_io.hpp"
 #include <kernel/open_file_status.hpp>
 #include <kernel/semaphore_state.hpp>
+#include "kernel/wait_queue.hpp"
 #include <kernel/socket_options.hpp>
 #include <kernel/guest_read_buffer.hpp>
 #include <kernel/guest_receive_message.hpp>
@@ -184,7 +188,6 @@ struct ProcessContext {
     std::uint32_t disk_io_policy { };
     std::map<std::uint32_t, std::uint32_t> thread_disk_io_policies;
     bool exited { };
-    bool waiting_for_events { };
     std::uint32_t exit_status { };
     std::uint32_t termination_signal { };
 };
@@ -208,16 +211,6 @@ struct KeventRegistration {
     std::uint64_t clear_source_generation { };
     std::uint64_t process_exec_generation { };
     std::uint64_t process_exit_generation { };
-    // EVFILT_MACHPORT readiness is immutable while its receive-object queue
-    // generation is unchanged. Cache only a negative observation; positive
-    // readiness is always re-evaluated so consuming a message cannot leave a
-    // stale ready result.
-    mutable std::uint64_t empty_mach_queue_generation { };
-    mutable std::uint32_t empty_mach_queue_object { };
-    mutable std::uint32_t empty_mach_queue_pid { };
-    // Non-timer source readiness changes with the retained I/O generation.
-    // Positive observations still need the worker's current bucket eligibility.
-    mutable std::optional<std::uint64_t> inactive_source_io_generation;
     std::optional<VnodeWatch> vnode_watch;
     std::array<std::uint64_t, 2> extension { };
     std::optional<KeventTimer> timer;
@@ -263,23 +256,19 @@ struct PendingMachReceive {
     std::size_t processor { };
     std::optional<std::uint64_t> deadline;
     // mach_msg resolves the task-local name when the receive starts, then
-    // blocks on the ipc object. Cache that object after the first resolution so
-    // scheduler polling does not repeatedly walk the task namespace.
+    // blocks on the ipc object rather than looking up the name on completion.
     std::optional<std::uint32_t> receive_object;
     // Preserve whether the initial lookup selected a port set. A direct waiter
     // that later joins a set remains attached to its port object, whereas a
     // waiter that started on a port set continues to use that set object after
     // its name is renamed.
     bool receive_is_port_set { };
-    // The object-scoped generation observed while this receive last found no
-    // message. Enqueues to the object or its set members, rights loss and
-    // topology changes invalidate this snapshot; unrelated queues need not.
-    std::uint64_t observed_queue_generation { };
     // XNU places a blocked receiver into a FIFO wait queue. Keep the insertion
     // order so a port linked to more than one port set wakes the same waiter
     // that ipc_mqueue_post would select, rather than whichever emulated CPU is
     // polled first.
     std::uint64_t wait_queue_sequence { };
+    bool hid_delivery { };
 };
 
 struct PendingKevent {
@@ -291,10 +280,22 @@ struct PendingKevent {
     darwin::kqueue::WireFormat format { darwin::kqueue::WireFormat::Legacy32 };
 };
 
+struct SocketReceiveResult {
+    std::uint32_t value {};
+    std::uint32_t error {};
+};
+
+struct SocketReceiveWait {
+    std::optional<IoEventSource> events;
+    std::shared_ptr<HostSocket> socket;
+    std::shared_ptr<HostSocketEvents::Subscription> subscription;
+    SocketReceiveResult result;
+};
+
 struct PendingRecvmsg {
     std::uint32_t fd { };
     GuestReceiveMessage message;
-    std::size_t processor { };
+    SocketReceiveWait wait {};
 };
 
 struct PendingSocketRead {
@@ -302,20 +303,25 @@ struct PendingSocketRead {
     std::uint32_t address { };
     std::uint32_t size { };
     GuestSocketAddressOutput source;
-    std::size_t processor { };
     std::optional<std::uint64_t> deadline;
     std::vector<GuestReadVector> vectors {};
+    SocketReceiveWait wait {};
 };
 
 struct PendingHostConnect {
-    std::uint32_t fd { };
-    std::size_t processor { };
+    std::uint32_t fd;
+    std::shared_ptr<HostSocket> socket;
+    std::shared_ptr<HostSocketEvents::Subscription> subscription;
 };
 
 struct PendingHostAccept {
-    std::uint32_t fd { };
+    std::uint32_t fd;
     GuestSocketAddressOutput output;
-    std::size_t processor { };
+    std::shared_ptr<HostSocket> socket;
+    std::shared_ptr<SocketOptions> options;
+    std::uint32_t status_flags;
+    HostSocketResult accepted;
+    std::shared_ptr<HostSocketEvents::Subscription> subscription;
 };
 
 struct PendingFilesystemDispatch {
@@ -338,17 +344,8 @@ struct PendingHostWrite {
     std::vector<std::byte> bytes;
     std::vector<std::byte> destination;
     std::shared_ptr<SocketOptions> options;
-};
-
-struct PendingBasebandWrite {
-    std::uint32_t fd { };
-    std::vector<std::byte> bytes;
-};
-
-struct PendingUnixAccept {
-    std::uint32_t fd { };
-    GuestSocketAddressOutput output;
-    std::size_t processor { };
+    std::uint32_t transferred {};
+    std::shared_ptr<HostSocketEvents::Subscription> subscription;
 };
 
 struct PendingFlock {
@@ -375,6 +372,7 @@ struct PendingSelect {
     std::uint32_t exception_address { };
     std::vector<std::uint32_t> read_words;
     std::vector<std::uint32_t> write_words;
+    std::vector<std::uint32_t> exception_words;
     std::size_t processor { };
     std::optional<std::uint64_t> deadline;
     bool temporary_mask { };
@@ -479,13 +477,7 @@ struct SocketPairOpenDescription {
     SocketPairOpenDescription& operator=(
         const SocketPairOpenDescription&) = delete;
 
-    ~SocketPairOpenDescription()
-    {
-        if (!lifetime || side >= lifetime->read_open.size())
-            return;
-        lifetime->read_open[side].store(false, std::memory_order_release);
-        lifetime->write_open[side].store(false, std::memory_order_release);
-    }
+    ~SocketPairOpenDescription();
 };
 
 struct SocketPairEndpoint {
@@ -543,13 +535,7 @@ struct SocketPairEndpoint {
             return {};
         return description->lifetime->receive_queues[1U - side].lock();
     }
-    void shutdown_write() const
-    {
-        if (description && description->lifetime) {
-            description->lifetime->write_open[side].store(
-                false, std::memory_order_release);
-        }
-    }
+    void shutdown_write() const;
 };
 
 [[nodiscard]] inline std::pair<SocketPairEndpoint, SocketPairEndpoint>
@@ -756,6 +742,7 @@ struct KernelSharedState {
         std::deque<PendingUnixConnection> pending_endpoints;
         std::optional<bsd::LocalSocketCredentials> credentials { };
         std::shared_ptr<SocketOptions> options;
+        IoEventSource events;
     };
     struct DescriptorTransfer {
         enum class Kind : std::uint8_t { File, Virtual };
@@ -877,6 +864,7 @@ struct KernelSharedState {
         std::uint64_t exec_generation { };
         std::uint64_t exit_generation { };
         std::uint32_t wait_status { };
+        IoEventSource events;
     };
     struct IOKitNotification {
         std::uint32_t owner_pid { };
@@ -1325,11 +1313,13 @@ struct KernelSharedState {
                      virtual_network::interface_mac_address, 6 } },
     };
     std::uint32_t next_kernel_event_identifier { 1 };
+    IoEventSource kernel_event_source;
     std::deque<KernelEvent> kernel_events;
     darwin::route::Table route_table;
     mutable std::mutex route_socket_mutex;
     std::uint32_t next_route_message_identifier { 1 };
     std::uint64_t next_route_socket_identifier { 1 };
+    IoEventSource route_event_source;
     std::deque<RouteSocketMessage> route_socket_messages;
     std::vector<MountEntry> mounts { { "hfs", "/", "/dev/disk0s1",
         0x00005001U } };
@@ -1416,6 +1406,7 @@ struct KernelSharedState {
         }
         note_mach_queue_topology_change_locked(member_object);
         note_mach_queue_topology_change_locked(set_object);
+        service_mach_receivers_locked(set_object);
         return true;
     }
 
@@ -1528,10 +1519,18 @@ struct KernelSharedState {
     MachSendWaiters mach_send_waiters;
     using MachReceiveWaiters = MachReceiveWaitQueue<MachMessage, PendingMachReceive>;
     MachReceiveWaiters mach_receive_waiters;
-    bool handoff_mach_message_locked(std::uint32_t destination, MachMessage& message);
+    bool handoff_mach_message_locked(std::uint32_t destination, MachMessage& message,
+        bool queued = false);
+    void service_mach_receivers_locked(std::uint32_t object);
     void cancel_mach_receives_locked(std::uint32_t task,
         std::optional<std::uint32_t> processor = std::nullopt);
     std::map<std::uint32_t, std::deque<MachMessage>> mach_queues;
+    std::map<std::uint32_t, IoEventSource> mach_queue_events;
+    void signal_mach_queue_locked(std::uint32_t object)
+    {
+        if (const auto source = mach_queue_events.find(object); source != mach_queue_events.end())
+            source->second.signal();
+    }
     // Only these queues can contain host input messages needing an explicit
     // receiver wake. Consumers may leave stale candidates; the wake boundary
     // rechecks their contents under mach_mutex and prunes empty matches.
@@ -1552,9 +1551,6 @@ struct KernelSharedState {
     std::uint64_t shared_timer_deadline_cache_generation { };
     std::optional<std::uint64_t> shared_timer_deadline_cache;
     bool shared_timer_deadline_cache_valid { };
-    // Non-Mach readiness producers advance this generation at the mutation
-    // boundary. Host socket notifications carry their own producer generation.
-    std::atomic_uint64_t io_event_generation { 1 };
 
     // The caller holds mach_mutex. Centralizing enqueue makes it impossible for
     // a new message source to publish data without also waking cached empty
@@ -1593,10 +1589,15 @@ struct KernelSharedState {
             }
         }
         mach_queue_generation.note_enqueue(destination);
+        if (!handed_off)
+            signal_mach_queue_locked(destination);
         if (const auto links = mach_port_set_links_by_member.find(destination);
             links != mach_port_set_links_by_member.end()) {
-            for (const auto& link : links->second)
+            for (const auto& link : links->second) {
                 mach_queue_generation.note_enqueue(link.set_object);
+                if (!handed_off)
+                    signal_mach_queue_locked(link.set_object);
+            }
         }
     }
 
@@ -1614,6 +1615,7 @@ struct KernelSharedState {
     // Remove empty members from every prepost queue after delivery/discard.
     void note_mach_message_dequeued_locked(std::uint32_t destination)
     {
+        signal_mach_queue_locked(destination);
         if (!mach_send_waiters.empty()) {
             const auto port = mach_port_objects.lookup(destination);
             if (port && mach_message_count_locked(destination) < port->queue_limit)
@@ -1624,6 +1626,7 @@ struct KernelSharedState {
         if (links == mach_port_set_links_by_member.end())
             return;
         for (const auto& link : links->second) {
+            signal_mach_queue_locked(link.set_object);
             const auto preposts = mach_port_set_preposts.find(link.set_object);
             if (preposts == mach_port_set_preposts.end())
                 continue;
@@ -1643,9 +1646,17 @@ struct KernelSharedState {
         // A known object's rights or membership change only invalidates
         // receivers of that object. Membership helpers also notify each set.
         // Keep the global generation for changes without a resolved object.
-        if (object != 0U)
+        if (object != 0U) {
+            mach_receive_waiters.validate(object, [&](const auto& ticket) {
+                const auto right = ticket.receive.receive_is_port_set
+                    ? xnu::ipc::Right::PortSet : xnu::ipc::Right::Receive;
+                return (ticket.receive.receive_is_port_set
+                        ? mach_port_sets.contains(object) : mach_port_objects.contains(object)) &&
+                    mach_namespaces.owns_right(ticket.task, object, right);
+            });
             mach_queue_generation.note_enqueue(object);
-        else
+            signal_mach_queue_locked(object);
+        } else
             mach_queue_generation.note_topology_change();
     }
 
@@ -1670,17 +1681,6 @@ struct KernelSharedState {
         return kernel_event_generation.load(std::memory_order_acquire);
     }
 
-    void note_io_event_transition()
-    {
-        io_event_generation.fetch_add(1, std::memory_order_release);
-    }
-
-    [[nodiscard]] std::uint64_t io_event_generation_snapshot() const
-    {
-        return io_event_generation.load(std::memory_order_acquire) +
-               HostSocketEvents::instance().generation() +
-               guest_file_generation_registry->mutation_generation();
-    }
     // launchd remains the authority for the bootstrap namespace. These caches
     // only remember replies already observed on the emulated Mach IPC path so
     // host devices can address the same global ipc_port objects.
@@ -1858,6 +1858,7 @@ struct KernelSharedState {
         active_springboard_alert_items;
     std::deque<PendingGraphicsSystemEvent> pending_graphics_system_events;
     WaitQueue waitq;
+    std::shared_ptr<IoEventQueue> io_events { std::make_shared<IoEventQueue>() };
     std::map<std::uint32_t, MachSemaphore> mach_semaphores;
     // POSIX named semaphores use file descriptors in Darwin userland while
     // sharing the same kernel semaphore primitive underneath.
@@ -2366,6 +2367,7 @@ struct KernelSharedState {
 // destruction never reacquires it: disposing SCM_RIGHTS can close another
 // receiving description recursively while that mutex is already held.
 struct SocketReceiveQueue {
+    IoEventSource events;
     std::deque<std::byte> bytes;
     std::deque<KernelSharedState::SocketAncillaryRecord> ancillary;
     std::uint64_t read_offset {};
@@ -2377,6 +2379,14 @@ struct SocketReceiveQueue {
         ancillary.clear();
     }
 };
+
+inline SocketPairOpenDescription::~SocketPairOpenDescription()
+{
+    lifetime->read_open[side].store(false, std::memory_order_release);
+    lifetime->write_open[side].store(false, std::memory_order_release);
+    if (auto peer = lifetime->receive_queues[1U - side].lock())
+        peer->events.signal();
+}
 
 inline SocketPairOpenDescription::SocketPairOpenDescription(
     std::shared_ptr<SocketPairLifetime> pair_lifetime,
@@ -2393,12 +2403,21 @@ inline SocketReceiveQueue& SocketPairEndpoint::receive_queue() const
     return *description->receive_queue;
 }
 
+inline void SocketPairEndpoint::shutdown_write() const
+{
+    if (description->lifetime->write_open[side].exchange(false, std::memory_order_acq_rel))
+        if (auto peer = description->lifetime->receive_queues[1U - side].lock())
+            peer->events.signal();
+}
+
 inline void SocketPairEndpoint::shutdown_read() const
 {
     if (description && description->lifetime) {
-        description->lifetime->read_open[side].store(
-            false, std::memory_order_release);
-        receive_queue().flush();
+        if (description->lifetime->read_open[side].exchange(
+                false, std::memory_order_acq_rel)) {
+            receive_queue().flush();
+            receive_queue().events.signal();
+        }
     }
 }
 

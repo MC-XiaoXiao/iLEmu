@@ -25,6 +25,7 @@
 
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
+#include "foundation/host_completion.hpp"
 
 namespace ilemu {
 
@@ -77,14 +78,12 @@ public:
     [[nodiscard]] bool image_loaded(std::string_view image_suffix) const;
     [[nodiscard]] bool image_loaded_beneath(std::string_view directory) const;
     void set_return(std::uint32_t value);
-    // Publish a core-owned continuation. The handler must return immediately;
-    // no guest return/PC update occurs until the readiness predicate succeeds.
-    // Neither closure may retain this call or its temporary Cpu reference.
-    void suspend_until(std::function<bool()> ready, Continuation completion,
-        std::uint64_t completion_sequence = 0);
     // An implementation wait on host work retains the Guest execution turn.
-    // Actual Guest waits continue to use suspend_until.
-    void suspend_for_host(std::function<bool()> ready, Continuation completion,
+    // Sources publish host tokens; only the serial core runs the continuation.
+    void suspend_for_host(std::shared_ptr<HostCompletionSource> source,
+        Continuation completion, std::uint64_t completion_sequence = 0);
+    void suspend_for_host(std::vector<std::shared_ptr<HostCompletionSource>> sources,
+        Continuation completion,
         std::uint64_t completion_sequence = 0);
     [[nodiscard]] bool has_pending_completion() const
     {
@@ -163,7 +162,7 @@ private:
     std::uint32_t entry_address_ { };
     std::uint16_t registration_id_ { };
     Continuation original_continuation_;
-    std::function<bool()> pending_ready_;
+    std::vector<std::shared_ptr<HostCompletionSource>> pending_sources_;
     Continuation pending_completion_;
     std::uint64_t pending_sequence_ { };
     bool pending_host_continuation_ { };
@@ -308,6 +307,16 @@ public:
     [[nodiscard]] bool has_pending_calls() const;
     [[nodiscard]] bool pending_host_continuation(std::size_t processor) const;
     [[nodiscard]] bool pending_call_ready(std::size_t processor) const;
+    void service_host_completions();
+    [[nodiscard]] std::optional<std::size_t> next_ready_call() const;
+    [[nodiscard]] bool host_completions_pending() const
+    {
+        return host_completions_->pending();
+    }
+    void set_host_completion_wake(std::function<void()> wake)
+    {
+        host_completions_->set_wake(std::move(wake));
+    }
     [[nodiscard]] std::optional<std::uint64_t> pending_call_sequence(
         std::size_t processor) const;
     [[nodiscard]] bool complete_pending_call(
@@ -498,7 +507,9 @@ private:
         std::uint16_t registration_id;
         std::uint64_t sequence;
         bool host_continuation;
-        std::function<bool()> ready;
+        std::uint64_t completion_generation;
+        std::size_t remaining;
+        std::vector<std::shared_ptr<HostCompletionSource>> sources;
         Handler completion;
         UserlandHleCall::ReturnBoundary return_boundary {
             UserlandHleCall::ReturnBoundary::LinkRegister };
@@ -508,6 +519,10 @@ private:
     std::map<std::string, std::function<void(UserlandHleCall&, Handler)>>
         call_gates_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
+    std::set<std::size_t> ready_host_calls_;
+    std::shared_ptr<HostCompletionQueue> host_completions_ {
+        std::make_shared<HostCompletionQueue>() };
+    std::uint64_t next_host_completion_generation_ { };
     std::map<std::size_t, std::uint64_t> host_call_thread_generations_;
     std::uint64_t process_incarnation_ { }, mapping_generation_ { 1 };
 

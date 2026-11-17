@@ -21,6 +21,10 @@ struct GraphicsCallLease {
     // Core-only shared-object commit, also run if the issuing thread exits.
     // A whole-process exit/exec discards it instead.
     std::function<void()> complete_core;
+    [[nodiscard]] const std::shared_ptr<HostCompletionSource>& completion_source() const
+    {
+        return completion_source_;
+    }
     [[nodiscard]] bool ready() const
     {
         return consumed || (cancelled && (!result || result->ready()));
@@ -30,6 +34,7 @@ struct GraphicsCallLease {
         if (consumed)
             return;
         consumed = true;
+        completion_source_->complete();
         // Release ownership even if a core metadata commit fails. Keep
         // the ticket alive throughout that commit, outside the lease.
         const auto retained = std::move(result);
@@ -37,5 +42,8 @@ struct GraphicsCallLease {
         if (completion)
             completion();
     }
+private:
+    std::shared_ptr<HostCompletionSource> completion_source_ {
+        std::make_shared<HostCompletionSource>() };
 };
 } // namespace ilemu

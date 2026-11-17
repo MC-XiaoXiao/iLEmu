@@ -8,14 +8,14 @@
 namespace ilemu {
 
 bool KernelSharedState::handoff_mach_message_locked(
-    std::uint32_t destination, MachMessage& message)
+    std::uint32_t destination, MachMessage& message, bool queued)
 {
     using State = MachReceiveWaiters::State;
     if (mach_receive_waiters.empty())
         return false;
     const auto queue = mach_queues.find(destination);
     // An older queued message must win over a newly arriving one.
-    if (queue != mach_queues.end() && !queue->second.empty())
+    if (!queued && queue != mach_queues.end() && !queue->second.empty())
         return false;
     for (;;) {
         auto* selected = mach_receive_waiters.first(destination);
@@ -76,9 +76,31 @@ bool KernelSharedState::handoff_mach_message_locked(
         mach_queue_generation.note_enqueue(object);
         // Direct delivery releases the slot now, even when the receiver is
         // suspended. Existing sender reservations and notifications share it.
-        note_mach_message_dequeued_locked(destination);
+        if (!queued)
+            note_mach_message_dequeued_locked(destination);
         return true;
     }
+}
+
+void KernelSharedState::service_mach_receivers_locked(std::uint32_t object)
+{
+    const auto drain = [&](std::uint32_t port) {
+        const auto queue = mach_queues.find(port);
+        if (queue == mach_queues.end())
+            return;
+        while (!queue->second.empty() &&
+            handoff_mach_message_locked(port, queue->second.front(), true)) {
+            queue->second.pop_front();
+            note_mach_message_dequeued_locked(port);
+        }
+    };
+    if (const auto set = mach_port_set_preposts.find(object);
+        set != mach_port_set_preposts.end()) {
+        const auto ports = set->second;
+        for (const auto port : ports)
+            drain(port);
+    } else
+        drain(object);
 }
 
 void KernelSharedState::cancel_mach_receives_locked(

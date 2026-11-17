@@ -79,6 +79,21 @@ void CompatibilityKernel::shutdown_process_sockets(std::uint32_t level)
                 return 0U;
             }))
             continue;
+        if (const auto listener = unix_listener_states_.find(fd);
+            listener != unix_listener_states_.end()) {
+            // Listener queues are shared by descriptor aliases and forked
+            // processes. Serialize queue draining with connect/accept paths.
+            std::lock_guard socket_lock { shared_state_->socket_mutex };
+            service_unix_accept_waits(*listener->second);
+        } else {
+            const WaitEvent event { WaitKind::UnixAccept,
+                reinterpret_cast<std::uintptr_t>(options->second.get()) };
+            while (auto* node = shared_state_->waitq.first(event)) {
+                const auto error = options->second->defunct_accept_error(false, false);
+                assert(error);
+                shared_state_->waitq.clear_wait(*node, WaitResult::Awakened, *error);
+            }
+        }
         if (const auto udp = virtual_udp_sockets_.find(fd);
             udp != virtual_udp_sockets_.end()) {
             udp->second->make_defunct();
@@ -92,7 +107,6 @@ void CompatibilityKernel::shutdown_process_sockets(std::uint32_t level)
             endpoint->second.shutdown_write();
         }
     }
-    shared_state_->note_io_event_transition();
 }
 
 } // namespace ilemu

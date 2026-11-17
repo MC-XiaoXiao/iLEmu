@@ -22,6 +22,8 @@ struct HostSocketEvents::Impl {
     struct Watch {
         std::uint8_t events;
         std::uint64_t sampled_version {}, committed_version {};
+        std::function<void()> completion;
+        Notification notification;
     };
     struct Resource {
         int descriptor;
@@ -215,11 +217,13 @@ void HostSocketEvents::invalidate(std::uint64_t identifier)
 }
 
 std::shared_ptr<HostSocketEvents::Subscription> HostSocketEvents::subscribe(
-    std::uint64_t identifier, std::uint8_t events)
+    std::uint64_t identifier, std::uint8_t events, std::function<void()> completion,
+    Notification notification)
 {
     std::lock_guard lock { impl_->mutex };
     const auto watch = impl_->next_watch++;
-    impl_->resources.at(identifier).watches.emplace(watch, Impl::Watch { static_cast<std::uint8_t>(events | SocketDisconnected | SocketError) });
+    impl_->resources.at(identifier).watches.emplace(watch, Impl::Watch { static_cast<std::uint8_t>(events | SocketDisconnected | SocketError),
+        0, 0, std::move(completion), notification });
     impl_->interrupt();
     return std::shared_ptr<Subscription> { new Subscription { identifier, watch } };
 }
@@ -235,18 +239,34 @@ void HostSocketEvents::commit()
     if (impl_->committed_generation.load(std::memory_order_acquire) ==
         impl_->generation.load(std::memory_order_acquire))
         return;
-    std::lock_guard lock { impl_->mutex };
-    for (auto& [identifier, resource] : impl_->resources) {
-        if (!resource.notification_mask)
-            continue;
-        resource.committed = (resource.committed & ~resource.notification_mask) |
-                             resource.notification_bits;
-        resource.notification_mask = resource.notification_bits = 0;
-        for (auto& [watch_id, watch] : resource.watches)
-            watch.committed_version = watch.sampled_version;
+    std::vector<std::function<void()>> completions;
+    {
+        std::lock_guard lock { impl_->mutex };
+        for (auto& [identifier, resource] : impl_->resources) {
+            if (!resource.notification_mask)
+                continue;
+            const auto newly_ready = resource.notification_mask & resource.notification_bits;
+            resource.committed = (resource.committed & ~resource.notification_mask) |
+                                 resource.notification_bits;
+            resource.notification_mask = resource.notification_bits = 0;
+            for (auto& [watch_id, watch] : resource.watches) {
+                const auto sampled = watch.committed_version != watch.sampled_version &&
+                    watch.sampled_version == resource.version;
+                watch.committed_version = watch.sampled_version;
+                if (watch.completion) {
+                    if (watch.notification == Notification::Sampled) {
+                        if (sampled || (newly_ready & watch.events) != 0U)
+                            completions.push_back(watch.completion);
+                    } else if (resource.committed & watch.events)
+                        completions.push_back(std::move(watch.completion));
+                }
+            }
+        }
+        impl_->committed_generation.store(impl_->generation.load(std::memory_order_relaxed),
+            std::memory_order_release);
     }
-    impl_->committed_generation.store(impl_->generation.load(std::memory_order_relaxed),
-        std::memory_order_release);
+    for (auto& completion : completions)
+        completion();
 }
 
 std::uint64_t HostSocketEvents::generation() const

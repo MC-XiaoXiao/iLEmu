@@ -213,8 +213,6 @@ void SessionDiagnostics::stopped(std::uint32_t stopped_pid,
         }
         runnable_count += process_runnable;
         waiting_count += process_waiting;
-        runtime->kernel->process().waiting_for_events =
-            process_runnable == 0 && process_waiting != 0;
         if (!runtime->kernel->process().exited) {
             for (std::size_t processor = 0;
                 processor < runtime->allocated.size(); ++processor) {

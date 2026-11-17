@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "foundation/host_completion.hpp"
+
 #include <atomic>
 #include <cstdint>
 
@@ -25,11 +27,17 @@ public:
     {
         return status_.load(std::memory_order_acquire) == Status::Completed;
     }
+    [[nodiscard]] const std::shared_ptr<HostCompletionSource>& completion_source() const
+    {
+        return completion_source_;
+    }
 
 private:
     friend struct GlesWorkResult;
     // Assigned once under queue admission before this observer is exposed.
     std::uint64_t sequence_ { };
     std::atomic<Status> status_ { Status::Pending };
+    std::shared_ptr<HostCompletionSource> completion_source_ {
+        std::make_shared<HostCompletionSource>() };
 };
 } // namespace ilemu

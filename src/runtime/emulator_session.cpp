@@ -1798,10 +1798,7 @@ void EmulatorSession::run()
                     static_cast<void>(scheduler.suspend_process(pid));
             });
         runtime.kernel->set_thread_wake_handler(
-            [&scheduler, &runtime_index, runtime_ptr](
-                std::uint32_t pid, std::uint32_t slot) {
-                if (pid != runtime_ptr->kernel->process().pid)
-                    runtime_index.find(pid)->kernel->notify_thread_wakeup(slot);
+            [&scheduler](std::uint32_t pid, std::uint32_t slot) {
                 return scheduler.wake_thread(XnuThreadId { pid, slot });
             });
         runtime.kernel->set_process_sockets_shutdown_handler(
@@ -3507,7 +3504,7 @@ void EmulatorSession::run()
             break;
         }
         // A completed syscall can publish a child runtime. Keep the current
-        // poll batch fixed and retain heap pointers across vector growth.
+        // service batch fixed and retain heap pointers across vector growth.
         const auto polled_runtime_count = runtimes.size();
         for (std::size_t runtime_slot = 0; runtime_slot < polled_runtime_count;
             ++runtime_slot) {
@@ -3517,12 +3514,11 @@ void EmulatorSession::run()
                                               *display_urgent_process
                     ? runtime->kernel->display_vsync_receiver_processor()
                     : std::nullopt;
-            for (const auto processor :
-                runtime->kernel->pending_event_poll_candidates()) {
-                if (processor >= runtime->cpus->size() ||
-                    !runtime->allocated[processor]) {
-                    continue;
-                }
+            runtime->kernel->service_pending_events();
+            while (const auto ready = runtime->kernel->next_ready_event()) {
+                const auto processor = *ready;
+                assert(processor < runtime->cpus->size() &&
+                    runtime->allocated[processor]);
                 const XnuThreadId thread { runtime->kernel->process().pid,
                     static_cast<std::uint32_t>(processor) };
                 auto& waiting_cpu = runtime->cpus->cpu(processor);
@@ -3591,7 +3587,7 @@ void EmulatorSession::run()
         serial_phase.detail("event-poll-and-delivery");
         serial_phase.checkpoint(PerfLatencyKind::RuntimePacing);
         // Completing a blocked send can make receivers ready after their
-        // candidate lists were sampled. Revisit that generation before
+        // process was serviced. Revisit that generation before
         // advancing idle time or running a syscall without its copyout.
         if (initial_runtime->kernel->mach_message_generation() != polled_mach_generation)
             continue;
@@ -5736,9 +5732,9 @@ void EmulatorSession::run()
     }
     for (auto& runtime : runtimes) {
         account_runtime_jit_memory(*runtime, true);
-        runtime_index.erase(*runtime);
         runtime->kernel->set_host_completion_wake({});
         runtime->kernel->retire_waits();
+        runtime_index.erase(*runtime);
         runtime_reaper.retire(std::move(runtime));
     }
     runtimes.clear();

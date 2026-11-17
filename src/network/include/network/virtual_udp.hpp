@@ -6,6 +6,7 @@
 // datagrams.
 
 #pragma once
+#include "foundation/io_event.hpp"
 #include <network/socket_receive_target.hpp>
 
 #include <atomic>
@@ -115,6 +116,7 @@ private:
 
 class VirtualUdpSocket final {
 public:
+    IoEventSource receive_events;
     [[nodiscard]] std::uint32_t family() const { return family_; }
     [[nodiscard]] VirtualUdpStatus bind(std::span<const std::byte> address);
     [[nodiscard]] VirtualUdpStatus connect(std::span<const std::byte> address);

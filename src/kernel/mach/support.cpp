@@ -571,9 +571,8 @@ namespace mach_support {
     {
         if (!state.mach_ports_being_removed.insert(object).second)
             return;
-        // A receive may be asleep on this object without any queued message.
-        // Make the scheduler revisit its cached namespace capability on the
-        // next poll.
+        // ipc_mqueue_changed: unselected receivers restart on right loss.
+        state.mach_receive_waiters.changed(object);
         state.note_mach_queue_topology_change_locked(object);
         state.mach_send_waiters.destroy(object, state.clock.now());
         state.mach_send_possible_armed_destinations.erase(object);
@@ -1057,8 +1056,8 @@ namespace mach_support {
         if (state.mach_ports_being_removed.contains(object))
             return;
         host_mig::CalendarNotifications::port_destroyed_locked(state, object);
-        // A port-destroyed notification may keep the object alive in transit.
-        // Revoke cached receives even when there is no port-set membership.
+        // ipc_mqueue_changed also applies when the receive right goes in transit.
+        state.mach_receive_waiters.changed(object);
         state.note_mach_queue_topology_change_locked(object);
         static_cast<void>(
             state.remove_mach_port_set_member_from_all_locked(object));

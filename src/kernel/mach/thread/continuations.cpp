@@ -21,23 +21,22 @@ void CompatibilityKernel::retire_thread_continuations(std::size_t processor)
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         shared_state_->cancel_mach_sends_locked(process_.pid, slot);
-        if (const auto pending = pending_mach_receives_.find(processor);
-            pending != pending_mach_receives_.end()) {
-            const auto* ticket = shared_state_->mach_receive_waiters.find(
-                pending->second.wait_queue_sequence);
+        if (thread_wait_kind(processor) == WaitKind::MachReceive) {
+            auto& pending = std::get<PendingMachReceive>(thread_waits_[processor]->continuation);
+            const auto* ticket = shared_state_->mach_receive_waiters.find(pending.wait_queue_sequence);
             if (ticket && ticket->state != KernelSharedState::MachReceiveWaiters::State::Waiting) {
                 // Native termination runs its special handler after the
                 // in-progress receive continuation. A completed handoff
                 // therefore installs its rights even when the thread never
                 // returns to user instructions. Only unselected waits abort.
                 static_cast<void>(receive_mach_message_locked(
-                    pending->second, true, false));
+                    pending, true, false));
             }
         }
         shared_state_->cancel_mach_receives_locked(process_.pid, slot);
     }
-
     cancel_thread_wait(processor);
+
     exception_delivery_.cancel(*shared_state_, processor);
     synchronous_exceptions_.erase(processor);
     clear_thread_pthread_state(processor);
@@ -53,27 +52,14 @@ void CompatibilityKernel::retire_thread_continuations(std::size_t processor)
     scheduler_handoffs_.erase(processor);
     pending_bsd_entries_.erase(processor);
     pending_thread_aborts_.erase(processor);
-    pending_mach_sends_.erase(processor);
-    pending_mach_receives_.erase(processor);
-    pending_kevents_.erase(processor);
-    pending_recvmsgs_.erase(processor);
-    pending_socket_reads_.erase(processor);
-    pending_host_readiness_.erase(processor);
-    host_socket_watches_.erase(processor);
-    closed_host_socket_waits_.erase(processor);
-    pending_host_connects_.erase(processor);
-    pending_host_accepts_.erase(processor);
-    pending_host_writes_.erase(processor);
-    pending_baseband_writes_.erase(processor);
-    pending_unix_accepts_.erase(processor);
-    pending_polls_.erase(processor);
-    pending_selects_.erase(processor);
+
+    // Keep accepted host effects and process-wide descriptors alive.
+    // Only retire the syscall continuation, not file_rename_effects_.
+
+
     retire_ulock_thread(processor);
-    pending_io_poll_cache_.erase(processor);
+
     refresh_pending_event_processor_locked(processor);
-    note_timer_deadline_transition();
-    process_.waiting_for_events =
-        !pending_event_processors_.empty();
 }
 
 } // namespace ilemu

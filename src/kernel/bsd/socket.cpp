@@ -78,18 +78,19 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             duplicate != duplicated_descriptors_.end()) {
             fd = duplicate->second;
         }
-        if (receive_socket_message(cpu, fd, message))
+        if (const auto result = receive_socket_message(fd, message)) {
+            complete_socket_receive(cpu, *result);
             return;
+        }
         if ((registers[2] & darwin::socket::message_dont_wait) != 0 ||
             (file_status_flags_[fd] & darwin::open_flag::non_block) != 0) {
             bsd_error(cpu, bsd_support::would_block);
             return;
         }
         record_bsd_sleep();
-        pending_recvmsgs_[cpu.processor_id()] =
-            PendingRecvmsg { fd, std::move(message), cpu.processor_id() };
-        process_.waiting_for_events = true;
-        cpu.halt(Dynarmic::HaltReason::UserDefined5);
+        thread_wait_record(cpu.processor_id()).continuation =
+            PendingRecvmsg { fd, std::move(message) };
+        begin_socket_receive_wait(cpu, WaitKind::Recvmsg);
         return;
     }
     case 28: { // sendmsg
@@ -211,6 +212,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 queue->ancillary.push_back(KernelSharedState::SocketAncillaryRecord {
                         ancillary_offset, std::move(transfers) });
             }
+            if (!outgoing.empty() || control.present())
+                queue->events.signal();
         }
         output_.write("[network] sendmsg pid=" +
                       std::to_string(process_.pid) + " fd=" +
@@ -218,7 +221,6 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                       " bytes=" + std::to_string(total) +
                       " control=" + std::to_string(control_size) +
                       " rights=" + std::to_string(transfer_count) + "\n");
-        shared_state_->note_io_event_transition();
         bsd_success(cpu, total);
         return;
     }
@@ -251,8 +253,9 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, bsd_support::invalid_argument);
             return;
         }
-        if (receive_socket_bytes(cpu, fd, registers[1], registers[2],
+        if (const auto result = receive_socket_bytes(fd, registers[1], registers[2],
                 *source)) {
+            complete_socket_receive(cpu, *result);
             return;
         }
         if ((registers[3] & darwin::socket::message_dont_wait) != 0 ||
@@ -261,12 +264,9 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             return;
         }
         record_bsd_sleep();
-        pending_socket_reads_[cpu.processor_id()] =
-            PendingSocketRead { fd, registers[1], registers[2], *source,
-                cpu.processor_id(), std::nullopt };
-        process_.waiting_for_events = true;
-        bsd_success(cpu, 0);
-        cpu.halt(Dynarmic::HaltReason::UserDefined5);
+        thread_wait_record(cpu.processor_id()).continuation =
+            PendingSocketRead { fd, registers[1], registers[2], *source, std::nullopt };
+        begin_socket_receive_wait(cpu, WaitKind::SocketRead);
         return;
     }
     case darwin::syscall::accept: {
@@ -293,11 +293,10 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 return;
             }
             record_bsd_sleep();
-            pending_host_accepts_[cpu.processor_id()] =
-                PendingHostAccept { listener_fd, *output, cpu.processor_id() };
-            process_.waiting_for_events = true;
-            bsd_success(cpu, 0);
-            cpu.halt(Dynarmic::HaltReason::UserDefined5);
+            thread_wait_record(cpu.processor_id()).continuation = PendingHostAccept {
+                listener_fd, *output, host_sockets_.at(listener_fd), socket_options_.at(listener_fd),
+                file_status_flags_.at(listener_fd), {}, {} };
+            begin_host_socket_wait(cpu, WaitKind::HostAccept);
             return;
         }
         if (complete_unix_accept(
@@ -310,11 +309,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             return;
         }
         record_bsd_sleep();
-        pending_unix_accepts_[cpu.processor_id()] =
-            PendingUnixAccept { listener_fd, *output, cpu.processor_id() };
-        process_.waiting_for_events = true;
-        bsd_success(cpu, 0);
-        cpu.halt(Dynarmic::HaltReason::UserDefined5);
+        wait_on_unix_accept(cpu, listener_fd, *output);
         return;
     }
     case 31: // getpeername
@@ -601,11 +596,9 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                     bsd_error(cpu, connected.darwin_error);
                 } else {
                     record_bsd_sleep();
-                    pending_host_connects_[cpu.processor_id()] =
-                        PendingHostConnect { fd, cpu.processor_id() };
-                    process_.waiting_for_events = true;
-                    bsd_success(cpu, 0);
-                    cpu.halt(Dynarmic::HaltReason::UserDefined5);
+                    thread_wait_record(cpu.processor_id()).continuation =
+                        PendingHostConnect { fd, host->second, {} };
+                    begin_host_socket_wait(cpu, WaitKind::HostConnect);
                 }
             } else {
                 bsd_success(cpu, 0);
@@ -698,7 +691,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         listener->pending_endpoints.push_back({ std::move(endpoints.second),
             listener->options->accepted_snapshot(
                 shared_state_->darwin_version) });
-        shared_state_->note_io_event_transition();
+        listener->events.signal();
+        service_unix_accept_waits(*listener);
         output_.write("[network] connected pair=" + std::to_string(pair) +
                       " listener-pid=" + std::to_string(listener->owner_pid) +
                       "\n");
@@ -994,7 +988,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                     existing =
                         std::make_shared<KernelSharedState::UnixListener>(
                             KernelSharedState::UnixListener {
-                                process_.pid, registers[0], { }, { }, { } });
+                                process_.pid, registers[0], { }, { }, { }, { } });
                 }
                 existing->options = socket_options_.at(registers[0]);
                 existing->credentials.emplace(
@@ -1364,7 +1358,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
             endpoint->second.note_sender(process_.pid);
-            shared_state_->note_io_event_transition();
+            if (!bytes->empty())
+                queue->events.signal();
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
         }
@@ -1430,7 +1425,6 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 how == darwin::socket::shutdown_read_write) {
                 endpoint->second.shutdown_write();
             }
-            shared_state_->note_io_event_transition();
             bsd_success(cpu, 0);
         } else {
             bsd_error(cpu, virtual_descriptors_.contains(fd)

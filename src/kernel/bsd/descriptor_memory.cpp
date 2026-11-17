@@ -187,11 +187,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                                   static_cast<std::uint64_t>(timeout) *
                                       nanoseconds_per_decisecond;
             record_bsd_sleep();
-            pending_socket_reads_[cpu.processor_id()] = PendingSocketRead { fd,
-                registers[1], static_cast<std::uint32_t>(size), {},
-                cpu.processor_id(), deadline, std::move(vectors) };
-            process_.waiting_for_events = true;
-            cpu.halt(Dynarmic::HaltReason::UserDefined5);
+            thread_wait_record(cpu.processor_id()).continuation = PendingSocketRead { fd,
+                registers[1], static_cast<std::uint32_t>(size), {}, deadline, std::move(vectors) };
+            begin_socket_receive_wait(cpu, WaitKind::SocketRead);
             return;
         }
         const auto baseband_descriptor =
@@ -211,8 +209,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                         darwin::network::apple80211_driver::
                             event_descriptor_kind));
         if (readable_socket) {
-            if (receive_socket_bytes(
-                    cpu, fd, registers[1], static_cast<std::uint32_t>(size), {}, vectors)) {
+            if (const auto result = receive_socket_bytes(
+                    fd, registers[1], static_cast<std::uint32_t>(size), {}, vectors)) {
+                complete_socket_receive(cpu, *result);
                 return;
             }
             if ((file_status_flags_[fd] & darwin::open_flag::non_block) != 0) {
@@ -226,16 +225,14 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                     virtual_descriptor->second != darwin::network::
                         apple80211_driver::event_descriptor_kind))
                 record_bsd_sleep();
-            pending_socket_reads_[cpu.processor_id()] = PendingSocketRead { fd,
-                registers[1], static_cast<std::uint32_t>(size), {},
-                cpu.processor_id(), std::nullopt, std::move(vectors) };
-            process_.waiting_for_events = true;
+            thread_wait_record(cpu.processor_id()).continuation = PendingSocketRead { fd,
+                registers[1], static_cast<std::uint32_t>(size), {}, std::nullopt, std::move(vectors) };
             output_.write(std::string { baseband_descriptor ? "[baseband]"
                                                             : "[network]" } +
                           " read wait pid=" + std::to_string(process_.pid) +
                           " fd=" + std::to_string(fd) +
                           " bytes=" + std::to_string(size) + "\n");
-            cpu.halt(Dynarmic::HaltReason::UserDefined5);
+            begin_socket_receive_wait(cpu, WaitKind::SocketRead);
             return;
         }
         std::vector<std::byte> bytes(size);
@@ -590,7 +587,8 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
             endpoint->second.note_sender(process_.pid);
-            shared_state_->note_io_event_transition();
+            if (!bytes->empty())
+                queue->events.signal();
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
         }
@@ -677,8 +675,6 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, darwin::error::io);
                 return;
             }
-            if (endpoint->pending_receive_bytes() != 0U)
-                shared_state_->note_io_event_transition();
             bsd_success(cpu, static_cast<std::uint32_t>(written));
             return;
         }

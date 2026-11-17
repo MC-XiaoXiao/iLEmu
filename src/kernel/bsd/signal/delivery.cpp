@@ -58,7 +58,7 @@ bool CompatibilityKernel::deliver_pending_signal(Cpu& cpu)
         completed = interrupt_thread_wait(cpu,
             (action[3] & darwin::signal::restart_action_flag) != 0);
         // A granted combined Mach send may have started its receive phase.
-        if (completed && pending_mach_receives_.contains(processor))
+        if (completed && thread_wait_kind(processor) == WaitKind::MachReceive)
             completed = interrupt_thread_wait(cpu, false) || completed;
         if (has_pending_event_locked(processor))
             return completed;
@@ -149,7 +149,7 @@ bool CompatibilityKernel::deliver_pending_signal(Cpu& cpu)
     // interrupted flags and instruction state remain in mcontext.
     cpu.set_cpsr(0x10U | ((action[1] & 1U) << 5U));
     cpu.clear_halt();
-    pending_io_poll_cache_.erase(processor);
+
     refresh_pending_event_processor_locked(processor);
     return true;
 }

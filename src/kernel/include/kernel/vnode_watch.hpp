@@ -24,9 +24,11 @@ public:
     [[nodiscard]] std::uint32_t pending(
         GuestFileGenerationRegistry& files) const;
     void acknowledge(std::uint32_t flags) const;
+    [[nodiscard]] const IoEventSource& events() const { return watch_->events; }
 
 private:
     std::filesystem::path path_;
+    std::shared_ptr<GuestFileGenerationRegistry::MutationWatch> watch_;
     mutable GuestFileGenerationSnapshot observed_;
     mutable std::uint64_t mutation_generation_ { };
     mutable std::uint32_t pending_ { };

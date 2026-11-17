@@ -23,6 +23,7 @@
 #include "mach/mig_wire_abi.hpp"
 
 #include <algorithm>
+#include <tuple>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -82,7 +83,7 @@ namespace {
                darwin::network::maximum_retained_kernel_events) {
             state.kernel_events.pop_front();
         }
-        state.note_io_event_transition();
+        state.kernel_event_source.signal();
     }
 
 } // namespace
@@ -186,14 +187,23 @@ std::optional<std::uint32_t> CompatibilityKernel::defunct_socket_send_error(
     return darwin::error::broken_pipe;
 }
 
-bool CompatibilityKernel::receive_socket_message(
-    Cpu& cpu, std::uint32_t fd, GuestReceiveMessage& message)
+void CompatibilityKernel::complete_socket_receive(Cpu& cpu, SocketReceiveResult result)
 {
+    if (result.error)
+        bsd_error(cpu, result.error);
+    else
+        bsd_success(cpu, result.value);
+}
+
+std::optional<SocketReceiveResult> CompatibilityKernel::receive_socket_message(
+    std::uint32_t fd, GuestReceiveMessage& message)
+{
+    SocketReceiveResult result;
     // Pending receives complete outside the BSD syscall dispatcher.
     const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
     if (socket_defunct(fd)) {
-        bsd_error(cpu, bsd_support::not_connected);
-        return true;
+        result.error = bsd_support::not_connected;
+        return result;
     }
     using namespace darwin::socket;
     const auto& iovecs = message.vectors();
@@ -207,36 +217,36 @@ bool CompatibilityKernel::receive_socket_message(
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
         if (!control->second->statistics)
-            return false;
+            return std::nullopt;
         auto& statistics = *control->second->statistics;
         const auto packet = statistics.next();
         if (packet.empty())
-            return false;
+            return std::nullopt;
         const auto count = std::min(packet.size(), receive_capacity);
         if (!target.copy(packet.first(count)) ||
             !message.copy_name(memory_, {}) ||
             !message.finish(memory_, 0, count < packet.size() ? 0x10U : 0U)) {
-            bsd_error(cpu, efault);
+            result.error = efault;
         } else {
             if ((message.flags() & 0x2U) == 0) // MSG_PEEK
                 statistics.consume();
-            bsd_success(cpu, static_cast<std::uint32_t>(count));
+            result.value = static_cast<std::uint32_t>(count);
         }
-        return true;
+        return result;
     }
 
     if (const auto udp = virtual_udp_sockets_.find(fd);
         udp != virtual_udp_sockets_.end()) {
         const auto received = udp->second->receive(receive_capacity, &target);
         if (!received) {
-            if (!target.failed()) return false;
-            bsd_error(cpu, efault);
-            return true;
+            if (!target.failed()) return std::nullopt;
+            result.error = efault;
+            return result;
         }
 
         if (!message.copy_name(memory_, received->source_address)) {
-            bsd_error(cpu, efault);
-            return true;
+            result.error = efault;
+            return result;
         }
 
         const auto option_enabled = [&](std::uint32_t level,
@@ -280,33 +290,33 @@ bool CompatibilityKernel::receive_socket_message(
                     static_cast<std::uint32_t>(copied_control)}.copy(
                     std::span<const std::byte> { control }.first(
                         copied_control)))) {
-            bsd_error(cpu, efault);
-            return true;
+            result.error = efault;
+            return result;
         }
         if (!message.finish(memory_, static_cast<std::uint32_t>(copied_control),
                 message_flags)) {
-            bsd_error(cpu, efault);
-            return true;
+            result.error = efault;
+            return result;
         }
-        bsd_success(cpu, static_cast<std::uint32_t>(received->bytes.size()));
+        result.value = static_cast<std::uint32_t>(received->bytes.size());
         output_.write("[network] recvmsg virtual UDP fd=" + std::to_string(fd) +
                       " bytes=" + std::to_string(received->bytes.size()) +
                       " control=" + std::to_string(copied_control) + "\n");
-        return true;
+        return result;
     }
 
     if (const auto host = host_sockets_.find(fd); host != host_sockets_.end()) {
         const auto received = host->second->receive(receive_capacity, &target);
         if (received.status == HostSocketStatus::WouldBlock)
-            return false;
+            return std::nullopt;
         if (received.status == HostSocketStatus::Error) {
-            bsd_error(cpu, received.darwin_error);
-            return true;
+            result.error = received.darwin_error;
+            return result;
         }
 
         if (!message.copy_name(memory_, received.address)) {
-            bsd_error(cpu, efault);
-            return true;
+            result.error = efault;
+            return result;
         }
 
         const auto option_enabled = [&](std::uint32_t level,
@@ -445,30 +455,30 @@ bool CompatibilityKernel::receive_socket_message(
                     static_cast<std::uint32_t>(copied_control)}.copy(
                     std::span<const std::byte> { guest_control }.first(
                         copied_control)))) {
-            bsd_error(cpu, efault);
-            return true;
+            result.error = efault;
+            return result;
         }
         if (!message.finish(memory_, static_cast<std::uint32_t>(copied_control),
                 message_flags)) {
-            bsd_error(cpu, efault);
-            return true;
+            result.error = efault;
+            return result;
         }
-        bsd_success(cpu, static_cast<std::uint32_t>(received.transferred));
+        result.value = static_cast<std::uint32_t>(received.transferred);
         output_.write("[network] recvmsg host fd=" + std::to_string(fd) +
                       " bytes=" + std::to_string(received.transferred) +
                       " iov=" + std::to_string(iovecs.size()) + "\n");
-        return true;
+        return result;
     }
 
     const auto endpoint = socket_pair_endpoints_.find(fd);
     if (endpoint == socket_pair_endpoints_.end()) {
-        bsd_error(cpu, virtual_descriptors_.contains(fd) ? enotconn : ebadf);
-        return true;
+        result.error = virtual_descriptors_.contains(fd) ? enotconn : ebadf;
+        return result;
     }
     std::lock_guard socket_lock { shared_state_->socket_mutex };
     if (!endpoint->second.description) {
-        bsd_error(cpu, ebadf);
-        return true;
+        result.error = ebadf;
+        return result;
     }
     auto& queue = endpoint->second.receive_queue();
     const bool end_of_stream = !endpoint->second.local_read_open() ||
@@ -494,68 +504,70 @@ bool CompatibilityKernel::receive_socket_message(
                 });
         });
     if (!received.ready)
-        return false;
+        return std::nullopt;
     if (received.error != 0) {
-        bsd_error(cpu, received.error);
-        return true;
+        result.error = received.error;
+        return result;
     }
 
     if (!message.copy_name(memory_, {})) {
-        bsd_error(cpu, efault);
-        return true;
+        result.error = efault;
+        return result;
     }
     const auto copied_control = control.prefix(control_capacity);
     const auto actual_control = static_cast<std::uint32_t>(copied_control.size());
     const auto message_flags = control.flags(control_capacity);
     if (!copied_control.empty() &&
         !GuestSocketReceiveTarget {memory_, control_address, actual_control}.copy(copied_control)) {
-        bsd_error(cpu, efault);
-        return true;
+        result.error = efault;
+        return result;
     }
     if (!message.finish(memory_, actual_control, message_flags)) {
-        bsd_error(cpu, efault);
-        return true;
+        result.error = efault;
+        return result;
     }
-    bsd_success(cpu, static_cast<std::uint32_t>(received.transferred));
+    result.value = static_cast<std::uint32_t>(received.transferred);
     output_.write("[network] recvmsg fd=" + std::to_string(fd) +
                   " bytes=" + std::to_string(received.transferred) +
                   " rights=" + std::to_string(control.imported()) + "\n");
-    return true;
+    return result;
 }
 
-bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
+std::optional<SocketReceiveResult> CompatibilityKernel::receive_socket_bytes(std::uint32_t fd,
     std::uint32_t address, std::uint32_t size, const GuestSocketAddressOutput& source,
     std::span<const GuestReadVector> vectors)
 {
+    SocketReceiveResult result;
+    const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
     if (socket_defunct(fd)) {
-        bsd_error(cpu, bsd_support::not_connected);
-        return true;
+        result.error = bsd_support::not_connected;
+        return result;
     }
     if (size == 0) {
-        bsd_success(cpu, 0);
-        return true;
+        result.value = 0;
+        return result;
     }
     if (bpf_descriptors_.contains(fd)) {
-        return receive_bpf_bytes(cpu, fd, address, size, vectors);
+        return receive_bpf_bytes(fd, address, size, vectors);
     }
     if (const auto control = kernel_control_endpoints_.find(fd);
         control != kernel_control_endpoints_.end()) {
         std::lock_guard lock { control->second->mutex };
         if (!control->second->statistics)
-            return false;
+            return std::nullopt;
         auto& statistics = *control->second->statistics;
         const auto packet = statistics.next();
         if (packet.empty())
-            return false;
+            return std::nullopt;
         const auto count = std::min<std::size_t>(packet.size(), size);
         if (!GuestReadBuffer {address, vectors}.copy(memory_, packet.first(count)) ||
             !source.copy_received(memory_, {})) {
-            bsd_error(cpu, efault);
+            result.error = efault;
         } else {
             statistics.consume();
-            bsd_success(cpu, static_cast<std::uint32_t>(count));
+            result.value = static_cast<std::uint32_t>(count);
         }
-        return true;
+        return result;
     }
     if (const auto event_stream = wifi_driver_event_streams_.find(fd);
         event_stream != wifi_driver_event_streams_.end() &&
@@ -563,7 +575,7 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
         const auto previous_format = event_stream->second->format();
         const auto bytes = event_stream->second->prepare_read(size);
         if (!GuestReadBuffer {address, vectors}.copy(memory_, bytes)) {
-            bsd_error(cpu, darwin::error::bad_address);
+            result.error = darwin::error::bad_address;
         } else {
             if (previous_format == darwin::network::apple80211_driver::
                                         EventStreamFormat::Undetected) {
@@ -575,22 +587,22 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
                     " read-capacity=" + std::to_string(size) + "\n");
             }
             event_stream->second->consume(bytes.size());
-            bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
+            result.value = static_cast<std::uint32_t>(bytes.size());
         }
-        return true;
+        return result;
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == bsd::offline_serial_device::descriptor_kind) {
         const auto bytes = offline_serial_state_.read(size);
         if (bytes.empty())
-            return false;
+            return std::nullopt;
         if (!GuestReadBuffer {address, vectors}.copy(memory_, bytes)) {
-            bsd_error(cpu, darwin::error::bad_address);
+            result.error = darwin::error::bad_address;
         } else {
-            bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
+            result.value = static_cast<std::uint32_t>(bytes.size());
         }
-        return true;
+        return result;
     }
     GuestSocketReceiveTarget target {memory_, address, size, vectors};
     if (const auto descriptor = virtual_descriptors_.find(fd);
@@ -598,45 +610,44 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
         descriptor->second == CompassDevice::descriptor_kind && shared_state_->sensors) {
         const auto bytes = shared_state_->compass.read(*shared_state_->sensors,
             shared_state_->clock.now(), size);
-        if (bytes.empty() && size != 0) return false;
+        if (bytes.empty() && size != 0) return std::nullopt;
         if (!GuestReadBuffer {address, vectors}.copy(memory_, bytes))
-            bsd_error(cpu, darwin::error::bad_address);
-        else bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
-        return true;
+            result.error = darwin::error::bad_address;
+        else result.value = static_cast<std::uint32_t>(bytes.size());
+        return result;
     }
     if (const auto host = host_sockets_.find(fd); host != host_sockets_.end()) {
         const auto received = host->second->receive(size, &target);
         if (received.status == HostSocketStatus::WouldBlock)
-            return false;
+            return std::nullopt;
         if (received.status == HostSocketStatus::Error) {
-            bsd_error(cpu, received.darwin_error);
-            return true;
+            result.error = received.darwin_error;
+            return result;
         }
         if (!source.copy_received(memory_, received.address)) {
-            bsd_error(cpu, darwin::error::bad_address);
+            result.error = darwin::error::bad_address;
         } else {
-            bsd_success(cpu, static_cast<std::uint32_t>(received.transferred));
+            result.value = static_cast<std::uint32_t>(received.transferred);
         }
-        return true;
+        return result;
     }
     if (const auto udp = virtual_udp_sockets_.find(fd);
         udp != virtual_udp_sockets_.end()) {
         const auto received = udp->second->receive(size, &target);
         if (!received) {
-            if (!target.failed()) return false;
-            bsd_error(cpu, efault);
-            return true;
+            if (!target.failed()) return std::nullopt;
+            result.error = efault;
+            return result;
         }
         if (!source.copy_received(memory_, received->source_address)) {
-            bsd_error(cpu, darwin::error::bad_address);
+            result.error = darwin::error::bad_address;
         } else {
-            bsd_success(
-                cpu, static_cast<std::uint32_t>(received->bytes.size()));
+            result.value = static_cast<std::uint32_t>(received->bytes.size());
             output_.write(
                 "[network] virtual UDP receive fd=" + std::to_string(fd) +
                 " bytes=" + std::to_string(received->bytes.size()) + "\n");
         }
-        return true;
+        return result;
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
@@ -646,67 +657,67 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
             endpoint ? endpoint->receive(size) : std::vector<std::byte> { };
         if (bytes.empty()) {
             if (endpoint && endpoint->receive_eof()) {
-                bsd_success(cpu, 0);
-                return true;
+                result.value = 0;
+                return result;
             }
-            return false;
+            return std::nullopt;
         }
         if (!GuestReadBuffer {address, vectors}.copy(memory_, bytes)) {
-            bsd_error(cpu, darwin::error::bad_address);
+            result.error = darwin::error::bad_address;
         } else {
-            bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
+            result.value = static_cast<std::uint32_t>(bytes.size());
             output_.write(
                 "[baseband] read pid=" + std::to_string(process_.pid) + " fd=" +
                 std::to_string(fd) + " bytes=" + std::to_string(bytes.size()) +
                 " hex=" + bsd_support::format_payload_prefix(bytes) + "\n");
         }
-        return true;
+        return result;
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == "system-event-socket") {
         const auto event = consume_system_event(fd);
         if (!event)
-            return false;
+            return std::nullopt;
         const auto copied_size =
             std::min<std::size_t>(size, event->bytes.size());
         if (!GuestReadBuffer {address, vectors}.copy(
                 memory_, std::span<const std::byte> { event->bytes }.first(
                              copied_size))) {
-            bsd_error(cpu, darwin::error::bad_address);
+            result.error = darwin::error::bad_address;
         } else {
-            bsd_success(cpu, static_cast<std::uint32_t>(copied_size));
+            result.value = static_cast<std::uint32_t>(copied_size);
             output_.write(
                 "[network] kern_event id=" + std::to_string(event->identifier) +
                 " code=" + std::to_string(event->event_code) + "\n");
         }
-        return true;
+        return result;
     }
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == "route-socket") {
         const auto message = consume_route_message(fd);
         if (!message)
-            return false;
+            return std::nullopt;
         const auto copied_size =
             std::min<std::size_t>(size, message->bytes.size());
         if (!GuestReadBuffer {address, vectors}.copy(
                 memory_, std::span<const std::byte> { message->bytes }.first(
                              copied_size))) {
-            bsd_error(cpu, darwin::error::bad_address);
+            result.error = darwin::error::bad_address;
         } else {
-            bsd_success(cpu, static_cast<std::uint32_t>(copied_size));
+            result.value = static_cast<std::uint32_t>(copied_size);
         }
-        return true;
+        return result;
     }
     const auto endpoint = socket_pair_endpoints_.find(fd);
     if (endpoint == socket_pair_endpoints_.end())
-        return false;
+        return std::nullopt;
     LocalSocketReceive::Result received;
     {
         std::lock_guard socket_lock { shared_state_->socket_mutex };
         if (!endpoint->second.description)
-            return false;
+            return std::nullopt;
         auto& queue = endpoint->second.receive_queue();
         const bool end_of_stream = !endpoint->second.local_read_open() ||
                                    !endpoint->second.peer_write_open();
@@ -732,19 +743,19 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
             });
     }
     if (!received.ready)
-        return false;
+        return std::nullopt;
     if (received.error != 0) {
-        bsd_error(cpu, received.error);
-        return true;
+        result.error = received.error;
+        return result;
     }
     if (!source.copy_received(memory_, {})) {
-        bsd_error(cpu, efault);
-        return true;
+        result.error = efault;
+        return result;
     }
-    bsd_success(cpu, static_cast<std::uint32_t>(received.transferred));
+    result.value = static_cast<std::uint32_t>(received.transferred);
     output_.write("[network] read fd=" + std::to_string(fd) +
                   " bytes=" + std::to_string(received.transferred) + "\n");
-    return true;
+    return result;
 }
 
 std::optional<std::uint32_t> CompatibilityKernel::socket_type(
@@ -813,28 +824,34 @@ bool CompatibilityKernel::complete_host_accept(Cpu& cpu,
         bsd_error(cpu, accepted.darwin_error);
         return true;
     }
+    finish_host_accept(cpu, { listener_fd, output, host->second, options,
+        file_status_flags_.at(listener_fd), std::move(accepted), {} });
+    return true;
+}
+
+void CompatibilityKernel::finish_host_accept(Cpu& cpu, PendingHostAccept pending)
+{
+    auto& accepted = pending.accepted;
     const auto fd = install_host_socket(accepted.accepted_socket);
     if (!fd) {
         if (shared_state_->darwin_version < DarwinGeneration::Ios6) {
-            host->second->restore_accept(std::move(accepted));
-            shared_state_->note_io_event_transition();
+            pending.socket->restore_accept(std::move(accepted));
         }
         bsd_error(cpu, 24); // EMFILE
-        return true;
+        return;
     }
-    file_status_flags_[*fd] =
-        static_cast<std::uint32_t>(file_status_flags_[listener_fd]);
-    if (!output.copy_optional(memory_, accepted.address)) {
+    file_status_flags_[*fd] = pending.status_flags;
+    if (!pending.output.copy_optional(memory_, accepted.address)) {
         host_sockets_.erase(*fd);
         virtual_descriptors_.erase(*fd);
         file_status_flags_.erase(*fd);
         descriptor_flags_.erase(*fd);
         socket_options_.erase(*fd);
         bsd_error(cpu, efault);
-        return true;
+        return;
     }
     bsd_success(cpu, *fd);
-    return true;
+    return;
 }
 
 bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
@@ -869,53 +886,65 @@ bool CompatibilityKernel::complete_unix_accept(Cpu& cpu,
         return true;
     }
 
-    std::lock_guard socket_lock { shared_state_->socket_mutex };
-    const auto queued = !listener->second->pending_endpoints.empty();
-    const auto nonblocking = (file_status_flags_[listener_fd] &
-        darwin::open_flag::non_block) != 0;
-    if (const auto error = listener->second->options->
-            defunct_accept_error(nonblocking, queued)) {
-        bsd_error(cpu, *error);
-        return true;
+    PendingUnixAccept pending;
+    {
+        std::lock_guard socket_lock { shared_state_->socket_mutex };
+        const auto queued = !listener->second->pending_endpoints.empty();
+        const auto nonblocking = (file_status_flags_[listener_fd] &
+            darwin::open_flag::non_block) != 0;
+        if (const auto error = listener->second->options->
+                defunct_accept_error(nonblocking, queued)) {
+            bsd_error(cpu, *error);
+            return true;
+        }
+        if (!queued)
+            return false;
+        pending = PendingUnixAccept { listener_fd, output, listener->second,
+            socket_options_.at(listener_fd), file_status_flags_.at(listener_fd),
+            std::move(listener->second->pending_endpoints.front()) };
+        listener->second->pending_endpoints.pop_front();
+        listener->second->events.signal();
     }
-    if (!queued)
-        return false;
+    finish_unix_accept(cpu, std::move(pending));
+    return true;
+}
+
+void CompatibilityKernel::finish_unix_accept(Cpu& cpu, PendingUnixAccept pending)
+{
     const auto accepted_fd = allocate_file_descriptor();
     if (!accepted_fd) {
-        if (shared_state_->darwin_version >= DarwinGeneration::Ios6) {
-            listener->second->pending_endpoints.pop_front();
-            shared_state_->note_io_event_transition();
+        if (shared_state_->darwin_version < DarwinGeneration::Ios6) {
+            std::lock_guard socket_lock { shared_state_->socket_mutex };
+            pending.listener->pending_endpoints.push_front(std::move(*pending.accepted));
+            pending.listener->events.signal();
+            service_unix_accept_waits(*pending.listener);
         }
         bsd_error(cpu, 24); // EMFILE
-        return true;
+        return;
     }
-    auto accepted =
-        std::move(listener->second->pending_endpoints.front());
-    listener->second->pending_endpoints.pop_front();
+    auto& accepted = *pending.accepted;
     const auto pair = accepted.endpoint.pair;
     virtual_descriptors_[*accepted_fd] = "unix-stream";
     socket_pair_endpoints_[*accepted_fd] = std::move(accepted.endpoint);
-    file_status_flags_[*accepted_fd] =
-        static_cast<std::uint32_t>(file_status_flags_[listener_fd]);
+    file_status_flags_[*accepted_fd] = pending.status_flags;
     descriptor_flags_[*accepted_fd] = 0;
 
     constexpr std::array<std::byte, 2> unnamed_peer { std::byte { 2 },
         static_cast<std::byte>(darwin::socket::local) };
-    if (!output.copy_optional(memory_, unnamed_peer)) {
+    if (!pending.output.copy_optional(memory_, unnamed_peer)) {
         virtual_descriptors_.erase(*accepted_fd);
         socket_pair_endpoints_.erase(*accepted_fd);
         file_status_flags_.erase(*accepted_fd);
         descriptor_flags_.erase(*accepted_fd);
         bsd_error(cpu, efault);
-        return true;
+        return;
     }
     output_.write("[network] accept pid=" + std::to_string(process_.pid) +
-                  " listener-fd=" + std::to_string(listener_fd) +
+                  " listener-fd=" + std::to_string(pending.fd) +
                   " fd=" + std::to_string(*accepted_fd) +
                   " pair=" + std::to_string(pair) + "\n");
     socket_options_[*accepted_fd] = std::move(accepted.options);
     bsd_success(cpu, *accepted_fd);
-    return true;
 }
 
 std::optional<std::uint32_t> CompatibilityKernel::install_host_socket(
@@ -1240,11 +1269,11 @@ void CompatibilityKernel::post_route_message(std::vector<std::byte> bytes,
     message.family = family;
     message.receiver_socket = receiver_socket;
     shared_state_->route_socket_messages.push_back(std::move(message));
+    shared_state_->route_event_source.signal();
     while (shared_state_->route_socket_messages.size() >
            darwin::route::maximum_retained_messages) {
         shared_state_->route_socket_messages.pop_front();
     }
-    shared_state_->note_io_event_transition();
 }
 
 void CompatibilityKernel::synchronize_interface_routes(
@@ -1594,92 +1623,18 @@ std::uint16_t CompatibilityKernel::descriptor_poll_revents(
     return revents;
 }
 
-bool CompatibilityKernel::mach_kevent_observation_current(
-    const KeventRegistration& registration) const
-{
-    return registration.empty_mach_queue_pid == process_.pid &&
-        registration.empty_mach_queue_object != 0U &&
-        registration.empty_mach_queue_generation ==
-            shared_state_->mach_receive_generation_snapshot(
-                registration.empty_mach_queue_object);
-}
-
-bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
-    std::vector<MachPollDependency>* dependencies) const
-{
-    if (!kqueues_.contains(queue_fd))
-        return true;
-    DescriptorPollVisited visited;
-    const auto required = [&](auto&& self, std::uint32_t fd, bool nested) -> bool {
-        const auto queue = kqueues_.find(fd);
-        const auto duplicate = duplicated_descriptors_.find(fd);
-        if (queue == kqueues_.end() && duplicate == duplicated_descriptors_.end())
-            return false;
-        // Retain conservative polling for cycles, while reusing completed
-        // negative results when several descriptor paths reach the same queue.
-        const auto [entry, inserted] = visited.try_emplace(fd, true);
-        if (!inserted)
-            return entry->second;
-        if (queue == kqueues_.end()) {
-            const auto result = self(self, duplicate->second, true);
-            visited.find(fd)->second = result;
-            return result;
-        }
-        for (const auto& registration : queue->second) {
-            if (!registration.enabled)
-                continue;
-            // The outer wait's deadline cache covers its direct timers.
-            // Nested timers still require the existing full readiness probe.
-            if ((nested && registration.timer) ||
-                (registration.filter == darwin::kqueue::filter_mach_port &&
-                    !mach_kevent_observation_current(registration)))
-                return true;
-            if (dependencies &&
-                registration.filter == darwin::kqueue::filter_mach_port) {
-                dependencies->push_back({ registration.empty_mach_queue_object,
-                    registration.empty_mach_queue_generation });
-            }
-            if ((registration.filter == darwin::kqueue::filter_read ||
-                    registration.filter == darwin::kqueue::filter_write) &&
-                self(self, static_cast<std::uint32_t>(registration.ident), true))
-                return true;
-        }
-        visited.find(fd)->second = false;
-        return false;
-    };
-    // Leaf descriptors retain their I/O-generation and host-probe wakeups;
-    // only actual Mach dependencies need a walk for unrelated IPC activity.
-    return required(required, queue_fd, false);
-}
-
 std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
     const KeventRegistration& registration, MachMessageQos* message_qos) const
 {
     using xnu::ipc::Right;
 
-    // Check the previously resolved object before taking the IPC lock. Rights
-    // and port-set topology changes invalidate the corresponding observation.
-    if (mach_kevent_observation_current(registration))
-        return std::nullopt;
-
     std::lock_guard mach_lock { shared_state_->mach_mutex };
-    registration.empty_mach_queue_generation = 0;
     const auto name = static_cast<std::uint32_t>(registration.ident);
     const auto entry =
         shared_state_->mach_namespaces.lookup(process_.pid, name);
     if (!entry)
         return std::nullopt;
 
-    const auto remember_empty = [&]() -> std::optional<std::uint32_t> {
-        // Namespace resolution and the negative observation share mach_mutex
-        // with producers. Copying registrations across tasks must re-resolve
-        // task-local names before this cache can be used.
-        registration.empty_mach_queue_object = entry->object;
-        registration.empty_mach_queue_pid = process_.pid;
-        registration.empty_mach_queue_generation =
-            shared_state_->mach_receive_generation_snapshot(entry->object);
-        return std::nullopt;
-    };
     const auto queue_has_message = [&](std::uint32_t object) {
         const auto queue = shared_state_->mach_queues.find(object);
         if (queue == shared_state_->mach_queues.end() || queue->second.empty())
@@ -1695,7 +1650,7 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
             shared_state_->mach_port_set_preposts.find(entry->object);
         if (preposts == shared_state_->mach_port_set_preposts.end() ||
             preposts->second.empty()) {
-            return remember_empty();
+            return std::nullopt;
         }
         for (const auto member_object : preposts->second) {
             if (!queue_has_message(member_object))
@@ -1706,13 +1661,13 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
                 return member_name;
             }
         }
-        return remember_empty();
+        return std::nullopt;
     }
     if ((entry->type & xnu::ipc::type_mask(Right::Receive)) != 0U &&
         queue_has_message(entry->object)) {
         return name;
     }
-    return remember_empty();
+    return std::nullopt;
 }
 
 std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
@@ -1806,11 +1761,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     std::uint32_t event_count, darwin::kqueue::WireFormat format,
     bool waking_blocked_receiver, WorkqueueQosProbe* qos_probe,
     KeventDataBuffer* data_buffer,
-    std::optional<std::uint32_t> required_qos_bucket)
+    std::optional<std::uint32_t> required_qos_bucket,
+    std::vector<KeventValue>* selected)
 {
-    // Delivery can erase or disable registrations and install a servicer.
-    if (queue_fd == darwin::kqueue::workqueue_descriptor)
-        workqueue_mach_poll_cache_.reset();
     const KeventWireFormat wire { format };
     const auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
@@ -1818,6 +1771,19 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     std::uint32_t written = 0;
     for (auto registration = queue->second.begin();
         registration != queue->second.end();) {
+        const auto state = [](const KeventRegistration& value) {
+            return std::tuple { value.enabled, value.deferred_delete,
+                value.clear_delivered, value.clear_available, value.clear_source_generation,
+                value.process_exec_generation, value.process_exit_generation,
+                value.user_triggered, value.timer, value.workqueue_servicer };
+        };
+        const auto previous = state(*registration);
+        const auto reset_clear = [&] {
+            if (registration->clear_delivered) {
+                registration->clear_delivered = false;
+                notify_kqueue_change(queue_fd);
+            }
+        };
         MachMessageQos message_qos;
         std::optional<std::uint32_t> ready_mach_name;
         const auto qos_readiness =
@@ -1868,17 +1834,20 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 0U, 0, registration->user_data,
                 { }, registration->qos,
             };
-            if (!wire.write(memory_, event_address + written * wire.size(),
+            if (selected)
+                selected->push_back(deletion);
+            else if (!wire.write(memory_, event_address + written * wire.size(),
                     deletion))
                 return std::nullopt;
             ++written;
             registration = queue->second.erase(registration);
+            notify_kqueue_change(queue_fd);
             continue;
         }
         // Match the disabled-knote readiness rule before querying ports,
         // processes or vnode watches. Preserve the not-ready edge reset.
         if (!registration->enabled) {
-            registration->clear_delivered = false;
+            reset_clear();
             ++registration;
             continue;
         }
@@ -1922,7 +1891,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 ? ready_mach_name.has_value()
                 : source_state.ready;
         if (!ready) {
-            registration->clear_delivered = false;
+            reset_clear();
             ++registration;
             continue;
         }
@@ -2050,9 +2019,12 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                 data_buffer->remaining -= consumed;
             }
         }
-        if (!wire.write(memory_, event, KeventValue { registration->ident,
-                registration->filter, result_flags, filter_flags, data,
-                registration->user_data, extension, registration->qos }))
+        const KeventValue value { registration->ident,
+            registration->filter, result_flags, filter_flags, data,
+            registration->user_data, extension, registration->qos };
+        if (selected)
+            selected->push_back(value);
+        else if (!wire.write(memory_, event, value))
             return std::nullopt;
         if (queue_fd == darwin::kqueue::workqueue_descriptor &&
             shared_state_->pthread_contract.priority_encoding !=
@@ -2069,8 +2041,6 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->timer->consume(shared_state_->clock.now());
             if (queue_fd == darwin::kqueue::workqueue_descriptor)
                 note_workqueue_kevent_transition();
-            else
-                note_timer_deadline_transition();
         }
         if (clears_after_delivery) {
             registration->clear_delivered = true;
@@ -2090,6 +2060,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                     darwin::kqueue::event_udata_specific);
         if (one_shot_delivery && !dispatch2) {
             registration = queue->second.erase(registration);
+            notify_kqueue_change(queue_fd);
         } else {
             if ((registration->flags & darwin::kqueue::event_dispatch) != 0U)
                 registration->enabled = false;
@@ -2111,6 +2082,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
                         source_state.process_exit_generation;
                 }
             }
+            if (previous != state(*registration) ||
+                (registration->vnode_watch && filter_flags != 0U && clears_after_delivery))
+                notify_kqueue_change(queue_fd);
             ++registration;
         }
     }
@@ -2120,13 +2094,14 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
 void CompatibilityKernel::detach_kevents_for_descriptor(std::uint32_t fd)
 {
     for (auto& [queue_fd, registrations] : kqueues_) {
-        (void)queue_fd;
-        std::erase_if(registrations, [fd](const auto& registration) {
+        const auto removed = std::erase_if(registrations, [fd](const auto& registration) {
             return registration.ident == fd &&
                    (registration.filter == darwin::kqueue::filter_read ||
                        registration.filter == darwin::kqueue::filter_write ||
                        registration.filter == darwin::kqueue::filter_vnode);
         });
+        if (removed != 0U)
+            notify_kqueue_change(queue_fd);
     }
 }
 

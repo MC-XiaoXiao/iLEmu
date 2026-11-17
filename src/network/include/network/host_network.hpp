@@ -11,6 +11,7 @@
 
 #pragma once
 #include <network/socket_receive_target.hpp>
+#include "foundation/io_event.hpp"
 #include <network/host_socket_events.hpp>
 
 #include <array>
@@ -73,6 +74,7 @@ struct HostSocketResult {
 // sequences; no host sockaddr object crosses this boundary.
 class HostSocket {
 public:
+    IoEventSource receive_events;
     static HostSocketCreateResult create(HostNetworkPolicy policy,
         std::uint32_t darwin_family, std::uint32_t darwin_type,
         std::uint32_t protocol);
@@ -105,7 +107,8 @@ public:
     [[nodiscard]] bool writable() const;
     [[nodiscard]] std::uint8_t readiness() const;
     [[nodiscard]] std::shared_ptr<HostSocketEvents::Subscription> observe(
-        std::uint8_t events) const;
+        std::uint8_t events, std::function<void()> completion = {},
+        HostSocketEvents::Notification notification = HostSocketEvents::Notification::Ready) const;
 
     [[nodiscard]] HostNetworkPolicy policy() const { return policy_; }
     [[nodiscard]] std::uint32_t darwin_family() const { return darwin_family_; }

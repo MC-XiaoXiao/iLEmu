@@ -164,6 +164,14 @@ bool GlesFrameDraw::capacity() const
     return (!writer || writer->ready()) &&
            gles_host_work_capacity(state_->result_bytes);
 }
+std::shared_ptr<HostCompletionSource> GlesFrameDraw::when_capacity() const
+{
+    const auto writer = state_->frame.host_surface
+                            ? state_->frame.host_surface->writer() : nullptr;
+    if (writer && !writer->ready())
+        return writer->completion_source();
+    return gles_host_work_available(state_->result_bytes);
+}
 
 std::shared_ptr<GlesWorkResult> GlesFrameDraw::enqueue(
     std::shared_ptr<GlesRenderer> renderer)

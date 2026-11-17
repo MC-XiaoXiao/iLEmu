@@ -15,7 +15,7 @@ namespace ilemu {
 
 VnodeWatch::VnodeWatch(
     std::filesystem::path path, GuestFileGenerationRegistry& files)
-    : path_ { std::move(path) }
+    : path_ { std::move(path) }, watch_ { files.watch(path_) }
 {
     mutation_generation_ = files.mutation_generation();
     observed_ = files.observe(path_);

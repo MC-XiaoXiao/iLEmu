@@ -25,6 +25,10 @@ bool CompassDevice::configure(const Parameters& parameters)
         if (parameters[i] < 1 || parameters[i] > 100U * 65536U)
             return false;
     const std::lock_guard lock { mutex_ };
+    const auto previous_interval = interval_ns_;
+    const auto previous_position = position_;
+    const auto previous_deadline = next_sample_;
+    const auto previous_parameters = parameters_;
     if (mask & 1U) {
         // A zero period powers the sensor down. In particular, firmware opens
         // the descriptor before initializing its calibration state.
@@ -41,7 +45,21 @@ bool CompassDevice::configure(const Parameters& parameters)
     }
     if (mask & 4U)
         std::copy_n(parameters.begin() + 4, 3, parameters_.begin() + 4);
+    if (previous_interval != interval_ns_ || previous_position != position_ ||
+        previous_deadline != next_sample_ || previous_parameters != parameters_)
+        receive_events.signal();
     return true;
+}
+
+std::optional<std::uint64_t> CompassDevice::next_receive_deadline(const SensorInput& input) const
+{
+    const std::lock_guard lock { mutex_ };
+    if (interval_ns_ == 0 || position_ < packet_.size())
+        return std::nullopt;
+    const auto field = input.motion(MotionSensor::MagneticField);
+    if (!field || field->timestamp_ns == source_timestamp_)
+        return std::nullopt;
+    return next_sample_;
 }
 
 void CompassDevice::sample(const SensorInput& input, std::uint64_t now)

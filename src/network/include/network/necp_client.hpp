@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
+#include "foundation/io_event.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +28,7 @@ class Clients : public std::enable_shared_from_this<Clients> {
         Bytes result;
         bool unread { true };
         std::uint64_t generation { };
+        IoEventSource events;
     };
 
 public:
@@ -45,6 +48,7 @@ public:
         [[nodiscard]] bool readable() const;
         [[nodiscard]] std::uint64_t generation() const;
         [[nodiscard]] bool observer() const { return observer_; }
+        [[nodiscard]] const IoEventSource& events() const { return events_; }
 
     private:
         friend class Clients;
@@ -52,6 +56,7 @@ public:
         std::shared_ptr<Clients> registry_;
         bool observer_;
         std::map<ClientId, Client> clients_;
+        IoEventSource events_;
     };
 
     [[nodiscard]] std::shared_ptr<Session> open(bool observer);

@@ -30,12 +30,15 @@ public:
     };
     Completion begin(
         KernelSharedState&, const ProcessContext&, Cpu&, Exception);
-    Completion poll(KernelSharedState&, const ProcessContext&, Cpu&);
+    Completion complete_reply(KernelSharedState&, const ProcessContext&, Cpu&);
     [[nodiscard]] bool waiting(std::size_t slot) const
     {
         return pending_.contains(slot);
     }
-    [[nodiscard]] bool ready(KernelSharedState&, std::size_t slot) const;
+    [[nodiscard]] std::uint32_t reply_object(std::size_t slot) const
+    {
+        return pending_.at(slot).reply_object;
+    }
     void cancel(KernelSharedState&, std::size_t slot);
     void clear(KernelSharedState&);
 

@@ -42,6 +42,8 @@ target_link_libraries(ilemu_syscall_routes PUBLIC iLEmu::device_state)
 add_library(ilemu_kernel STATIC
     kernel.cpp
     wait.cpp
+    multiplex_waits.cpp
+    socket_receive_waits.cpp
     commpage.cpp
     iokit_method_hle.cpp
     hid_event_system_hle.cpp

@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
 
+#include "foundation/host_completion.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -31,6 +32,8 @@ public:
     [[nodiscard]] static bool capacity();
     // Distinguish temporary reclamation pressure from a fully live budget.
     [[nodiscard]] static bool retirement_pending();
+    [[nodiscard]] static std::shared_ptr<HostCompletionSource> when_capacity();
+    [[nodiscard]] static std::shared_ptr<HostCompletionSource> when_reclaimed();
 
 private:
     struct State;

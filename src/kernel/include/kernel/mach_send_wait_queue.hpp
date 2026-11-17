@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
+#include "kernel/wait_queue.hpp"
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <list>
 #include <map>
@@ -16,36 +16,35 @@ namespace ilemu {
 
 // ipc_mqueue gives an awakened sender a slot before it runs. Keep that
 // reservation separate from posted messages so a new sender cannot steal it.
-// All mutation requires mach_mutex; readiness alone is read without the lock.
+// All mutation requires mach_mutex.
 template <class Message> class MachSendWaitQueue {
 public:
     enum class State { Waiting, Granted, TimedOut, Interrupted, Destroyed, Cancelled };
     struct Ticket {
         Message message;
         std::uint32_t task, processor, destination;
-        std::optional<std::uint64_t> deadline;
-        std::atomic<State> state { State::Waiting };
+        WaitNode& node;
+        WaitQueue& waitq;
+        std::uint64_t generation;
+        State state { State::Waiting };
         Ticket(Message&& value, std::uint32_t pid, std::uint32_t cpu,
-            std::uint32_t object, std::optional<std::uint64_t> due)
+            std::uint32_t object, WaitNode& wait, WaitQueue& queue)
             : message(std::move(value))
             , task(pid)
             , processor(cpu)
             , destination(object)
-            , deadline(due)
+            , node(wait)
+            , waitq(queue)
+            , generation(wait.generation)
         {
-        }
-        bool ready(std::uint64_t now) const
-        {
-            return state.load(std::memory_order_acquire) != State::Waiting ||
-                   (deadline && now >= *deadline);
         }
     };
     using Handle = std::shared_ptr<Ticket>;
     Handle wait(Message&& message, std::uint32_t task, std::uint32_t processor,
-        std::uint32_t destination, std::optional<std::uint64_t> deadline)
+        std::uint32_t destination, WaitNode& node, WaitQueue& waitq)
     {
         auto ticket = std::make_shared<Ticket>(
-            std::move(message), task, processor, destination, deadline);
+            std::move(message), task, processor, destination, node, waitq);
         queues_[destination].tickets.push_back(ticket);
         return ticket;
     }
@@ -64,27 +63,34 @@ public:
             return false;
         bool changed = false;
         for (const auto& ticket : found->second.tickets) {
-            if (ticket->state.load(std::memory_order_relaxed) != State::Waiting)
+            if (ticket->state != State::Waiting)
                 continue;
-            if (ticket->deadline && now >= *ticket->deadline) {
-                ticket->state.store(State::TimedOut, std::memory_order_release);
+            if (ticket->node.deadline && now >= *ticket->node.deadline) {
+                complete(*ticket, State::TimedOut, WaitResult::TimedOut);
                 changed = true;
             } else if (count != 0) {
                 --count;
                 ++found->second.reserved;
-                ticket->state.store(State::Granted, std::memory_order_release);
+                complete(*ticket, State::Granted, WaitResult::Awakened);
                 changed = true;
             } else
                 break;
         }
         return changed;
     }
+    void interrupt(const Handle& ticket, State state)
+    {
+        assert(ticket->state == State::Waiting);
+        assert(state == State::TimedOut || state == State::Interrupted);
+        complete(*ticket, state, state == State::TimedOut
+                ? WaitResult::TimedOut : WaitResult::Interrupted);
+    }
     void retire(const Handle& ticket)
     {
         const auto found = queues_.find(ticket->destination);
         if (found == queues_.end())
             return;
-        if (ticket->state.load(std::memory_order_relaxed) == State::Granted)
+        if (ticket->state == State::Granted)
             --found->second.reserved;
         found->second.tickets.remove(ticket);
         if (found->second.tickets.empty())
@@ -96,14 +102,13 @@ public:
         if (found == queues_.end())
             return;
         for (const auto& ticket : found->second.tickets) {
-            const auto state = ticket->state.load(std::memory_order_relaxed);
-            if (state == State::Waiting || state == State::Granted)
-                ticket->state.store(state == State::Waiting &&
-                                            ticket->deadline &&
-                                            now >= *ticket->deadline
-                                        ? State::TimedOut
-                                        : State::Destroyed,
-                    std::memory_order_release);
+            const auto state = ticket->state;
+            if (state == State::Waiting || state == State::Granted) {
+                const auto expired = state == State::Waiting &&
+                    ticket->node.deadline && now >= *ticket->node.deadline;
+                complete(*ticket, expired ? State::TimedOut : State::Destroyed,
+                    expired ? WaitResult::TimedOut : WaitResult::Awakened);
+            }
         }
         // Keep ownership until the sender copies out or discards its message.
         found->second.reserved = 0;
@@ -122,11 +127,9 @@ public:
                     ++it;
                     continue;
                 }
-                if (ticket->state.load(std::memory_order_relaxed) ==
-                    State::Granted)
+                if (ticket->state == State::Granted)
                     --queue->second.reserved;
-                ticket->state.store(
-                    State::Cancelled, std::memory_order_release);
+                complete(*ticket, State::Cancelled, WaitResult::Aborted);
                 // Discard outside iteration: destroying a transferred receive
                 // right may recursively mutate this queue collection.
                 cancelled.push_back(ticket);
@@ -142,6 +145,11 @@ public:
     }
 
 private:
+    static void complete(Ticket& ticket, State state, WaitResult result)
+    {
+        ticket.state = state;
+        static_cast<void>(ticket.waitq.clear_wait(ticket.node, ticket.generation, result));
+    }
     struct Queue {
         std::list<Handle> tickets;
         std::size_t reserved { };

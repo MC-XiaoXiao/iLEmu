@@ -9,6 +9,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/net/bpf.h
 
 #pragma once
+#include "foundation/io_event.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +69,7 @@ struct CapturePacket {
 };
 
 struct DescriptorState {
+    IoEventSource receive_events;
     std::uint32_t minor { };
     std::uint32_t buffer_length { default_buffer_length };
     std::string interface_name;

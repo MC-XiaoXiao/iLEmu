@@ -15,6 +15,7 @@ struct HostSurfaceKey;
 struct GlesWorkResult;
 class GlesRenderer;
 class SurfaceStore;
+class HostCompletionSource;
 
 // Immutable fixed-pipeline input for a CPU frame or an owned native target.
 // Native targets require their private owner or shared transport lifetime and
@@ -30,6 +31,7 @@ public:
         std::size_t& bytes, bool native_target,
         std::shared_ptr<void> native_lifetime = { });
     [[nodiscard]] bool capacity() const;
+    [[nodiscard]] std::shared_ptr<HostCompletionSource> when_capacity() const;
     // Retry returns the accepted ticket, never another draw submission.
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue(
         std::shared_ptr<GlesRenderer> renderer);

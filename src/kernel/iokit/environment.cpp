@@ -203,7 +203,6 @@ std::uint32_t set_hid_properties_locked(KernelSharedState& state,
             state.ambient_light_input.set_report_interval(
                 static_cast<std::uint32_t>(value), state.clock.now());
     }
-    state.note_kernel_event_transition();
     return iokit_abi::success;
 #else
     return iokit_abi::unsupported;

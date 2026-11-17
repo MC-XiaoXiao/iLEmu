@@ -98,8 +98,6 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
-        if (registers[2] != 0U)
-            note_local_io_event_transition_locked();
         std::uint32_t receipts_written = 0;
         const auto write_receipt = [&](KeventValue value,
                                        std::uint32_t error) {
@@ -175,35 +173,16 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number)
                     ? std::numeric_limits<std::uint64_t>::max()
                     : now + duration;
         }
-        if (registers[4] != 0) {
-            const auto ready = collect_ready_kevents(
-                cpu.processor_id(), fd, registers[3], registers[4], format);
-            if (!ready) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            if (*ready != 0) {
-                bsd_success(cpu, *ready);
-                return;
-            }
-        }
         if (registers[4] == 0) {
             bsd_success(cpu, 0);
             return;
         }
-        if (poll_only) {
-            bsd_success(cpu, 0);
-            return;
-        }
-        process_.waiting_for_events = true;
-        pending_kevents_[cpu.processor_id()] = PendingKevent { fd, registers[3],
-            registers[4], cpu.processor_id(), timeout_deadline, format };
-        output_.write(
-            "[network] kevent wait pid=" + std::to_string(process_.pid) +
-            " fd=" + std::to_string(fd) +
-            " registrations=" + std::to_string(queue->second.size()) + "\n");
-        bsd_success(cpu, 0);
-        cpu.halt(Dynarmic::HaltReason::UserDefined5);
+        auto& record = thread_wait_record(cpu.processor_id());
+        PendingMultiplex pending;
+        pending.invocation = PendingKevent { fd, registers[3], registers[4],
+            cpu.processor_id(), timeout_deadline, format };
+        record.continuation = std::move(pending);
+        begin_multiplex_wait(cpu, WaitKind::Kevent, poll_only);
         return;
     }
     }

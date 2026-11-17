@@ -7,14 +7,26 @@
 #include "kernel/kevent_wire.hpp"
 #include "support.hpp"
 #include <algorithm>
+#include <tuple>
 
 namespace ilemu {
+namespace {
+    auto registration_state(const KeventRegistration& value)
+    {
+        return std::tuple { value.ident, value.filter, value.flags,
+            value.filter_flags, value.data, value.user_data, value.qos,
+            value.user_triggered, value.enabled, value.clear_delivered,
+            value.deferred_delete, value.clear_available, value.clear_source_generation,
+            value.process_exec_generation, value.process_exit_generation,
+            value.vnode_watch ? value.vnode_watch->events().object() : 0U,
+            value.extension, value.timer, value.workqueue_servicer };
+    }
+}
+
 
 std::uint32_t CompatibilityKernel::apply_kevent_change(
     std::uint32_t queue_fd, const KeventValue& value)
 {
-    if (queue_fd == darwin::kqueue::workqueue_descriptor)
-        workqueue_mach_poll_cache_.reset();
     auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
         return bsd_support::bad_file_descriptor;
@@ -49,19 +61,27 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                 darwin::kqueue::event_udata_specific)) ==
                 (darwin::kqueue::event_dispatch |
                     darwin::kqueue::event_udata_specific)) {
-            found->deferred_delete = true;
+            if (!found->deferred_delete) {
+                found->deferred_delete = true;
+                notify_kqueue_change(queue_fd);
+            }
             return bsd_support::operation_in_progress;
         }
-        if (found != queue->second.end())
+        if (found != queue->second.end()) {
             queue->second.erase(found);
+            notify_kqueue_change(queue_fd);
+        }
         return 0U;
     }
     if (found != queue->second.end() && found->deferred_delete &&
         (flags & darwin::kqueue::event_enable) != 0U) {
         // XNU activates the deferred knote for a final synthetic
         // EV_DELETE event without touching the original filter.
-        found->enabled = true;
-        found->flags &= ~darwin::kqueue::event_disable;
+        if (!found->enabled) {
+            found->enabled = true;
+            found->flags &= ~darwin::kqueue::event_disable;
+            notify_kqueue_change(queue_fd);
+        }
         return 0U;
     }
     if ((flags & darwin::kqueue::event_add) != 0) {
@@ -170,10 +190,13 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
         }
         if (found == queue->second.end()) {
             queue->second.push_back(registration);
-        } else {
+            notify_kqueue_change(queue_fd);
+        } else if (registration_state(*found) != registration_state(registration)) {
             *found = registration;
+            notify_kqueue_change(queue_fd);
         }
     } else if (found != queue->second.end()) {
+        const auto previous = registration_state(*found);
         if (signed_filter == darwin::kqueue::filter_user) {
             if ((flags & darwin::kqueue::event_trigger) != 0U ||
                 (filter_flags & darwin::kqueue::user_note_trigger) !=
@@ -209,6 +232,8 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
             found->enabled = true;
             found->flags &= ~darwin::kqueue::event_disable;
         }
+        if (previous != registration_state(*found))
+            notify_kqueue_change(queue_fd);
     }
     return 0U;
 }

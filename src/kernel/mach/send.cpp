@@ -107,27 +107,79 @@ void CompatibilityKernel::begin_mach_receive(
             registers[0] = darwin::mach_message::receive_invalid_name;
             return;
         }
-        pending_mach_receives_[cpu.processor_id()] =
-            PendingMachReceive { receive_address.value_or(message_address),
-                registers[3], registers[4], registers[1], cpu.processor_id(),
-                deadline, receive_object,
-                shared_state_->mach_port_sets.contains(*receive_object), 0,
-                shared_state_->allocate_mach_wait_queue_sequence_locked() };
-        process_.waiting_for_events = true;
-        if (deliver_pending_mach_locked(cpu, false))
+        PendingMachReceive pending { receive_address.value_or(message_address),
+            registers[3], registers[4], registers[1], cpu.processor_id(),
+            deadline, receive_object, shared_state_->mach_port_sets.contains(*receive_object),
+            shared_state_->allocate_mach_wait_queue_sequence_locked(),
+            static_cast<std::int32_t>(registers[12]) == -31 && registers[2] == 0U &&
+                (registers[1] & darwin::mach_message::option_receive) != 0U &&
+                hid_event_system_hle_.is_event_consumer(process_.pid, cpu.processor_id()) };
+        if (const auto outcome = receive_mach_message_locked(pending, false, false)) {
+            registers[0] = outcome->status;
             return;
-        if (!timeout_enabled || timeout_milliseconds != 0)
-            shared_state_->mach_receive_waiters.wait(process_.pid,
-                pending_mach_receives_.at(cpu.processor_id()));
-    }
-    if (timeout_enabled && timeout_milliseconds == 0) {
-        pending_mach_receives_.erase(cpu.processor_id());
-        process_.waiting_for_events = false;
-        registers[0] = darwin::mach_message::receive_timed_out;
-        return;
+        }
+        auto& record = thread_wait_record(cpu.processor_id());
+        record.continuation = pending;
+        shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::MachReceive,
+            { WaitKind::MachReceive, *receive_object }, deadline);
+        shared_state_->mach_receive_waiters.wait(process_.pid, pending,
+            host_completions_, { record.processor, record.generation });
+        subscribe_mach_receive_hid(record);
+        if (pending.hid_delivery)
+            shared_state_->hid_event_queue.notify_pending(record.pid, record.processor);
+        shared_state_->service_mach_receivers_locked(*receive_object);
     }
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
+
+void CompatibilityKernel::subscribe_mach_receive_hid(WaitRecord& record)
+{
+    if (!std::get<PendingMachReceive>(record.continuation).hid_delivery)
+        return;
+    const auto events = shared_state_->hid_event_queue.event_source(record.pid, record.processor);
+    events.bind(shared_state_->io_events);
+    record.service = [](WaitNode& node) {
+        auto& wait = static_cast<WaitRecord&>(node);
+        if (wait.owner->hid_event_system_hle_.pending_event_ready(wait.pid, wait.processor))
+            wait.owner->shared_state_->waitq.clear_wait(wait, WaitResult::Awakened);
+    };
+    shared_state_->waitq.watch(record, { WaitKind::SocketRead, events.object() });
+}
+
+bool CompatibilityKernel::complete_mach_receive_wait(Cpu& cpu)
+{
+    if (deliver_pending_mach_if_ready_locked(cpu, true))
+        return true;
+    auto& record = *thread_waits_[cpu.processor_id()];
+    assert(record.result == WaitResult::Awakened);
+    const auto& receive = std::get<PendingMachReceive>(record.continuation);
+    assert(receive.hid_delivery);
+    const bool prepared = hid_event_system_hle_.prepare_pending_event(cpu, process_.pid, 0x80U);
+    bool callback = false;
+    {
+        std::lock_guard lock { shared_state_->mach_mutex };
+        auto& ticket = *shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence);
+        if (ticket.state != KernelSharedState::MachReceiveWaiters::State::Waiting)
+            return deliver_pending_mach_locked(cpu, true);
+        if (prepared)
+            callback = userland_hle_.dispatch(cpu, process_.pid, 0x80U);
+        if (!callback) {
+            const auto deadline = record.deadline;
+            const auto event = record.event;
+            wait_completions_.consume(record);
+            shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::MachReceive,
+                event, deadline);
+            ticket.completion = { record.processor, record.generation };
+            subscribe_mach_receive_hid(record);
+        }
+    }
+    if (callback) {
+        cancel_thread_wait(cpu.processor_id());
+        cpu.clear_halt();
+    }
+    return callback;
+}
+
 void CompatibilityKernel::post_mach_send(Cpu& cpu,
     KernelSharedState::MachMessage&& queued, std::uint32_t caller_header_size,
     bool kernel_service, std::optional<std::uint32_t> receive_address,
@@ -467,28 +519,21 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
 
 bool CompatibilityKernel::complete_pending_mach_send(Cpu& cpu)
 {
-    const auto found = pending_mach_sends_.find(cpu.processor_id());
-    if (found == pending_mach_sends_.end() ||
-        !found->second.ticket->ready(shared_state_->clock.now()))
-        return false;
+    auto& record = *thread_waits_[cpu.processor_id()];
+    assert(record.kind == WaitKind::MachSend && record.result != WaitResult::Waiting);
     std::unique_lock mach_lock { shared_state_->mach_mutex };
     using State = KernelSharedState::MachSendWaiters::State;
-    const auto state =
-        found->second.ticket->state.load(std::memory_order_relaxed);
-    if (state == State::Waiting &&
-        (!found->second.ticket->deadline ||
-            shared_state_->clock.now() < *found->second.ticket->deadline))
-        return false;
-    auto pending = std::move(found->second);
-    pending_mach_sends_.erase(found);
+    auto pending = std::get<PendingMachSend>(std::move(record.continuation));
+    const auto state = pending.ticket->state;
+    wait_completions_.consume(record);
+    record.continuation = std::monostate {};
     shared_state_->mach_send_waiters.retire(pending.ticket);
     auto& registers = cpu.registers();
     std::copy(
         pending.arguments.begin(), pending.arguments.end(), registers.begin());
     cpu.clear_halt();
-    process_.waiting_for_events = false;
     auto& message = pending.ticket->message;
-    if (state == State::Waiting || state == State::TimedOut ||
+    if (state == State::TimedOut ||
         state == State::Interrupted) {
         const auto descriptors =
             mach_transport::preflight_copyin_descriptors(message.bytes);
@@ -523,7 +568,8 @@ bool CompatibilityKernel::complete_pending_mach_send(Cpu& cpu)
         return true;
     post_mach_send(cpu, std::move(message), pending.caller_header_size, false,
         pending.receive_address, mach_lock, true);
-    return !pending_mach_receives_.contains(cpu.processor_id());
+    const auto receive_pending = thread_wait_kind(cpu.processor_id()) == WaitKind::MachReceive;
+    return !receive_pending;
 }
 
 void KernelSharedState::grant_mach_send_slots_locked(

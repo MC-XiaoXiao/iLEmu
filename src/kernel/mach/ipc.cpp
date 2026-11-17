@@ -94,10 +94,7 @@ namespace {
 bool CompatibilityKernel::deliver_pending_mach(Cpu& cpu)
 {
     std::lock_guard kernel_lock { mutex_ };
-    const auto delivered = deliver_pending_mach_if_ready_locked(cpu, true);
-    if (delivered)
-        note_timer_deadline_transition();
-    return delivered;
+    return deliver_pending_mach_if_ready_locked(cpu, true);
 }
 
 std::optional<std::uint32_t>
@@ -362,33 +359,20 @@ std::vector<std::uint32_t> CompatibilityKernel::queued_mach_dependency_providers
     return mach_ipc_dependency_providers_locked(*shared_state_, process_.pid);
 }
 
-bool CompatibilityKernel::mach_receive_poll_required_locked(
-    const PendingMachReceive& pending, std::uint64_t now) const
-{
-    // Only enqueues visible to this receive (including port-set members),
-    // receive-right invalidation and topology changes require another locked
-    // query. Unrelated messages leave an empty receive's snapshot valid.
-    return !pending.receive_object ||
-        pending.observed_queue_generation !=
-            shared_state_->mach_receive_generation_snapshot(
-                *pending.receive_object) ||
-        (pending.deadline && now >= *pending.deadline);
-}
-
 bool CompatibilityKernel::deliver_pending_mach_if_ready_locked(
     Cpu& cpu, bool waking_blocked_receiver)
 {
-    const auto pending = pending_mach_receives_.find(cpu.processor_id());
-    if (pending == pending_mach_receives_.end() ||
-        !mach_receive_poll_required_locked(
-            pending->second, shared_state_->clock.now())) {
+    if (thread_wait_kind(cpu.processor_id()) != WaitKind::MachReceive)
         return false;
-    }
-
-    // The receive implementation validates the original object and right under
-    // this same lock, including MACH_RCV_PORT_CHANGED after right loss. Reuse
-    // that completion path instead of walking the namespace twice per poll.
     std::lock_guard mach_lock { shared_state_->mach_mutex };
+    auto& record = *thread_waits_[cpu.processor_id()];
+    const auto& receive = std::get<PendingMachReceive>(record.continuation);
+    const auto* ticket = shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence);
+    assert(ticket);
+    if (ticket->state == KernelSharedState::MachReceiveWaiters::State::Waiting)
+        return false;
+    if (record.result == WaitResult::Waiting)
+        shared_state_->waitq.clear_wait(record, WaitResult::Awakened);
     return deliver_pending_mach_locked(cpu, waking_blocked_receiver);
 }
 
@@ -422,7 +406,11 @@ CompatibilityKernel::preferred_pending_mach_receiver_locked(
         return include_completed || !ticket ||
                ticket->state == KernelSharedState::MachReceiveWaiters::State::Waiting;
     };
-    for (auto& [processor, pending] : pending_mach_receives_) {
+    for (const auto& record : thread_waits_) {
+        if (!record || record->kind != WaitKind::MachReceive)
+            continue;
+        const auto processor = record->processor;
+        const auto& pending = std::get<PendingMachReceive>(record->continuation);
         if (eligible(pending) && !pending.receive_is_port_set &&
             pending.receive_object == queued_port &&
             pending_mach_receive_is_usable_locked(
@@ -437,7 +425,11 @@ CompatibilityKernel::preferred_pending_mach_receiver_locked(
         links != shared_state_->mach_port_set_links_by_member.end()) {
         for (const auto& link : links->second) {
             std::optional<Candidate> set_receiver;
-            for (const auto& [processor, pending] : pending_mach_receives_) {
+            for (const auto& record : thread_waits_) {
+                if (!record || record->kind != WaitKind::MachReceive)
+                    continue;
+                const auto processor = record->processor;
+                const auto& pending = std::get<PendingMachReceive>(record->continuation);
                 if (!eligible(pending) || !pending.receive_is_port_set || !pending.receive_object ||
                     *pending.receive_object != link.set_object) {
                     continue;
@@ -466,15 +458,13 @@ CompatibilityKernel::preferred_pending_mach_receiver_locked(
 bool CompatibilityKernel::deliver_pending_mach_locked(
     Cpu& cpu, bool waking_blocked_receiver)
 {
-    const auto pending = pending_mach_receives_.find(cpu.processor_id());
-    if (pending == pending_mach_receives_.end())
-        return false;
-    const auto outcome = receive_mach_message_locked(
-        pending->second, true, waking_blocked_receiver);
+    auto& record = *thread_waits_[cpu.processor_id()];
+    auto& pending = std::get<PendingMachReceive>(record.continuation);
+    const auto outcome = receive_mach_message_locked(pending, true, waking_blocked_receiver);
     if (!outcome)
         return false;
     cpu.registers()[0] = outcome->status;
-    const auto sequence = pending->second.wait_queue_sequence;
+    const auto sequence = pending.wait_queue_sequence;
     if (auto* ticket = shared_state_->mach_receive_waiters.find(sequence);
         ticket && ticket->message) {
         auto discarded = std::move(*ticket->message);
@@ -487,10 +477,8 @@ bool CompatibilityKernel::deliver_pending_mach_locked(
     } else {
         shared_state_->mach_receive_waiters.retire(sequence);
     }
-    pending_mach_receives_.erase(pending);
-    process_.waiting_for_events =
-        outcome->status == darwin::mach_message::receive_port_changed &&
-        !pending_mach_receives_.empty();
+    wait_completions_.consume(record);
+    record.continuation = std::monostate {};
     cpu.clear_halt();
     return true;
 }
@@ -515,7 +503,9 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         } else {
             outcome.status = delivery->state == ReceiveState::TimedOut
                 ? darwin::mach_message::receive_timed_out
-                : darwin::mach_message::receive_port_changed;
+                : delivery->state == ReceiveState::Interrupted
+                    ? darwin::mach_message::receive_interrupted
+                    : darwin::mach_message::receive_port_changed;
         }
         return outcome;
     }
@@ -526,7 +516,6 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     }
     auto queued_port = delivery ? delivery->destination : *receive.receive_object;
     auto queue = shared_state_->mach_queues.end();
-    bool has_visible_message = false;
     std::optional<std::uint32_t> selected_port_set;
     const auto select_queue = [&](std::uint32_t candidate_port) {
         const auto candidate = shared_state_->mach_queues.find(candidate_port);
@@ -534,7 +523,6 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             candidate->second.empty()) {
             return false;
         }
-        has_visible_message = true;
         const auto receiver =
             preferred_pending_mach_receiver_locked(candidate_port, false);
         if (queued_receiver ? (!receiver || *receiver != receive.processor)
@@ -563,15 +551,6 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             shared_state_->clock.now() >= *receive.deadline) {
             outcome.status = darwin::mach_message::receive_timed_out;
             return outcome;
-        }
-        // If another FIFO waiter owns an already-queued message, do not cache
-        // the current generation as empty. Once that waiter consumes the front
-        // item, this receiver may become eligible for the next item without an
-        // enqueue.
-        if (!has_visible_message) {
-            receive.observed_queue_generation =
-                shared_state_->mach_receive_generation_snapshot(
-                    *receive.receive_object);
         }
         return std::nullopt;
     }
@@ -899,6 +878,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                             pending_message.sender_pid, sender_name,
                             xnu::ipc::type_mask(
                                 xnu::ipc::Right::Receive)));
+                    shared_state_->note_mach_queue_topology_change_locked(*object);
                 }
             }
             if (delivery && captured != pending_message.port_transfers.end())

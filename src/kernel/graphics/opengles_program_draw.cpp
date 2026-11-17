@@ -193,8 +193,7 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
         // attribute views/frame data on return; preparation may safely restart
         // from frozen scalar ABI after credit becomes available.
         const auto lease = program_wait(call);
-        call.suspend_for_host(
-            [bytes] { return gles_draw_preparation_capacity(bytes); },
+        call.suspend_for_host(gles_host_preparation_available(bytes),
             [this, lease, indexed](UserlandHleCall& resumed) {
                 lease->consume();
                 this->draw(resumed, indexed);
@@ -233,18 +232,14 @@ void OpenGlesHle::prepare_program_inputs(UserlandHleCall& call,
         return;
     }
     if (!result) {
-        call.suspend_for_host(
-            [this, prepared] {
-                return !program_renderer_ ||
-                       program_renderer_->draw_capacity(prepared);
-            },
+        call.suspend_for_host(program_renderer_->when_draw_capacity(prepared),
             [this, binding, dimensions, prepared](UserlandHleCall& resumed) {
                 prepare_program_inputs(resumed, binding, dimensions, prepared);
             });
         return;
     }
     lease->result = result;
-    call.suspend_for_host([result] { return result->ready(); },
+    call.suspend_for_host(result->completion_source(),
         [this, binding, dimensions, prepared, lease](UserlandHleCall& resumed) {
             try {
                 if (!program_renderer_ || !binding_live(binding))
@@ -295,11 +290,7 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
     }
     if (!result) {
         static_cast<void>(program_wait(call));
-        call.suspend_for_host(
-            [this, prepared] {
-                return !program_renderer_ ||
-                       program_renderer_->draw_capacity(prepared);
-            },
+        call.suspend_for_host(program_renderer_->when_draw_capacity(prepared),
             [this, binding, dimensions, prepared](UserlandHleCall& resumed) {
                 submit_program_draw(resumed, binding, dimensions, prepared);
             });

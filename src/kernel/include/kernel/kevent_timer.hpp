@@ -13,6 +13,7 @@ namespace ilemu {
 // disabled or unobserved queue needs no host callback or polling thread.
 class KeventTimer {
 public:
+    bool operator==(const KeventTimer&) const = default;
     static std::optional<KeventTimer> create(std::int64_t data,
         std::uint32_t flags, const VirtualClock& clock, bool one_shot);
     [[nodiscard]] std::optional<std::uint64_t> deadline() const;

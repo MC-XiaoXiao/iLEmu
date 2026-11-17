@@ -21,6 +21,8 @@ enum HostSocketEvent : std::uint8_t {
 
 class HostSocketEvents {
 public:
+    enum class Notification { Ready, Sampled };
+
     class Subscription {
     public:
         ~Subscription();
@@ -36,7 +38,9 @@ public:
     void detach(std::uint64_t resource);
     void invalidate(std::uint64_t resource);
     [[nodiscard]] std::shared_ptr<Subscription> subscribe(
-        std::uint64_t resource, std::uint8_t events);
+        std::uint64_t resource, std::uint8_t events,
+        std::function<void()> completion = {},
+        Notification notification = Notification::Ready);
     [[nodiscard]] std::uint8_t readiness(std::uint64_t resource) const;
 
     // Called only at the serial kernel boundary. The worker publishes versioned

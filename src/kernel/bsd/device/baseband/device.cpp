@@ -86,6 +86,13 @@ std::vector<std::byte> OpenDescription::receive(std::size_t maximum) const
                : std::vector<std::byte> { };
 }
 
+IoEventSource OpenDescription::receive_events() const
+{
+    auto& state = *lifetime_->state;
+    const std::lock_guard lock { state.mutex_ };
+    return state.channels_.at(channel_).receive_events;
+}
+
 std::size_t OpenDescription::pending_receive_bytes() const
 {
     return lifetime_ && lifetime_->state
@@ -240,9 +247,14 @@ void State::set_attributes(const darwin::tty::Arm32Attributes& attributes)
 {
     const std::lock_guard lock { mutex_ };
     attributes_ = attributes;
-    channels_[0U].minimum_receive_bytes = std::min<std::size_t>(
+    auto& channel = channels_[0U];
+    const auto minimum = std::min<std::size_t>(
         attributes.control_characters[darwin::tty::minimum_bytes_index],
         maximum_receive_threshold);
+    if (channel.minimum_receive_bytes != minimum) {
+        channel.minimum_receive_bytes = minimum;
+        channel.receive_events.signal();
+    }
 }
 
 bool State::receive_eof() const
@@ -254,7 +266,13 @@ bool State::receive_eof() const
 void State::set_receive_eof(bool eof)
 {
     const std::lock_guard lock { mutex_ };
+    if (receive_eof_ == eof)
+        return;
     receive_eof_ = eof;
+    for (const auto& [number, channel] : channels_) {
+        static_cast<void>(number);
+        channel.receive_events.signal();
+    }
 }
 
 bool State::h5_transport_mode() const
@@ -281,7 +299,11 @@ void State::set_minimum_receive_bytes(std::size_t bytes)
 {
     const std::lock_guard lock { mutex_ };
     const auto bounded = std::min(bytes, maximum_receive_threshold);
-    channels_[0U].minimum_receive_bytes = bounded;
+    auto& channel = channels_[0U];
+    if (channel.minimum_receive_bytes != bounded) {
+        channel.minimum_receive_bytes = bounded;
+        channel.receive_events.signal();
+    }
     attributes_.control_characters[darwin::tty::minimum_bytes_index] =
         static_cast<std::uint8_t>(std::min<std::size_t>(bounded, 0xffU));
 }
@@ -471,6 +493,8 @@ void State::enqueue_receive(
     auto& channel = channels_[channel_number];
     channel.receive_queue.insert(
         channel.receive_queue.end(), bytes.begin(), bytes.end());
+    if (!bytes.empty())
+        channel.receive_events.signal();
 }
 
 std::vector<std::byte> State::receive(std::size_t maximum)
@@ -553,8 +577,10 @@ std::size_t State::write_channel(
                 std::max(now, offline_response_deadline_);
             offline_response_deadline_ =
                 response_base + offline_control_response_interval;
-            channels_[channel_number].scheduled_receive_queue.push_back(
+            auto& channel = channels_[channel_number];
+            channel.scheduled_receive_queue.push_back(
                 ScheduledReceive { offline_response_deadline_, response });
+            channel.receive_events.schedule(channel.scheduled_receive_queue.front().ready_at);
         }
         return bytes.size();
     }
@@ -613,6 +639,7 @@ void State::flush_channel(std::uint32_t channel_number, std::uint32_t what)
     if (what == 0 || (what & 0x1U) != 0) {
         channels_[channel_number].receive_queue.clear();
         channels_[channel_number].scheduled_receive_queue.clear();
+        channels_[channel_number].receive_events.schedule(std::nullopt);
         const auto any_scheduled = std::any_of(
             channels_.begin(), channels_.end(), [](const auto& entry) {
                 return !entry.second.scheduled_receive_queue.empty();
@@ -636,6 +663,8 @@ void State::promote_ready_receive(ChannelState& channel)
             std::make_move_iterator(response.begin()),
             std::make_move_iterator(response.end()));
     }
+    channel.receive_events.schedule(channel.scheduled_receive_queue.empty()
+        ? std::nullopt : std::optional { channel.scheduled_receive_queue.front().ready_at });
 }
 
 void State::release_description(const OpenDescription& description)

@@ -5,6 +5,7 @@
 // Model named PF_SYSTEM control endpoints and their peer identities.
 
 #pragma once
+#include "foundation/io_event.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -28,6 +29,7 @@ struct Address {
 
 struct Endpoint {
     explicit Endpoint(std::uint32_t type) : socket_type(type) { }
+    IoEventSource receive_events;
     std::mutex mutex;
     std::uint32_t socket_type { };
     std::optional<Address> peer;

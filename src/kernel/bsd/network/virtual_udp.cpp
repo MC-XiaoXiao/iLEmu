@@ -465,6 +465,7 @@ void VirtualUdpNetwork::enqueue_locked(VirtualUdpSocket& socket,
     socket.incoming_.push_back(VirtualUdpDatagram {
         { bytes.begin(), bytes.end() }, { source.begin(), source.end() },
         { destination.begin(), destination.end() } });
+    socket.receive_events.signal();
 }
 
 std::optional<VirtualUdpDatagram> VirtualUdpNetwork::receive(
@@ -666,7 +667,9 @@ void VirtualUdpSocket::make_defunct()
     if (!network)
         return;
     std::lock_guard lock { network->mutex_ };
-    defunct_.store(true);
+    if (defunct_.exchange(true))
+        return;
+    receive_events.signal();
     incoming_.clear();
     connected_address_.clear();
     multicast_groups_.clear();

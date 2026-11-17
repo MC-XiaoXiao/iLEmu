@@ -77,8 +77,7 @@ try {
         // No command or snapshot was accepted. Only scalar ABI is retained;
         // preparation may restart after capacity returns and store dependencies
         // have been consumed, just as for program-draw preparation.
-        call.suspend_for_host(
-            [bytes] { return gles_host_preparation_capacity(bytes); },
+        call.suspend_for_host(gles_host_preparation_available(bytes),
             [this, indexed](UserlandHleCall& resumed) {
                 await_graphics_call(
                     resumed, [this, indexed](UserlandHleCall& ready) {
@@ -119,7 +118,7 @@ try {
                 // gate, and prepare again after capacity returns.
                 pending->lease->complete_core = { };
                 pending->host.reset();
-                call.suspend_for_host([] { return gles_host_work_capacity(0); },
+                call.suspend_for_host(gles_host_work_available(0),
                     [this, lease = pending->lease, indexed = pending->indexed](
                         UserlandHleCall& resumed) {
                         lease->consume();
@@ -130,8 +129,7 @@ try {
                     });
                 return;
             }
-            call.suspend_for_host(
-                [host = pending->host] { return host->capacity(); },
+            call.suspend_for_host(pending->host->when_capacity(),
                 [this, pending](UserlandHleCall& resumed) {
                     await_frame_draw(resumed, pending);
                 });
@@ -149,7 +147,7 @@ try {
     }
     pending->lease->result = pending->result;
     const auto result = pending->result;
-    call.suspend_for_host([result] { return result->ready(); },
+    call.suspend_for_host(result->completion_source(),
         [this, pending](UserlandHleCall& resumed) {
             try {
                 if (pending->owner != renderer_owner_ ||

@@ -53,12 +53,11 @@ darwin::necp::ClientId policy_client_id()
 void CompatibilityKernel::refresh_network_policy_clients()
 {
     const auto interfaces = policy_interfaces(*shared_state_);
-    if (shared_state_->network_policy_clients->refresh(
+    static_cast<void>(shared_state_->network_policy_clients->refresh(
             [&](const auto& id, auto parameters) {
                 return darwin::necp::evaluate(id, parameters, interfaces,
                     shared_state_->route_table);
-            }))
-        shared_state_->note_io_event_transition();
+            }));
 }
 
 void CompatibilityKernel::dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t number)
@@ -190,13 +189,11 @@ void CompatibilityKernel::dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t nu
             auto result = darwin::necp::evaluate(id, *parameters,
                 policy_interfaces(*shared_state_), shared_state_->route_table);
             session->add(id, std::move(*parameters), std::move(result));
-            shared_state_->note_io_event_transition();
             bsd_success(cpu, 0U);
             return;
         }
         case 2U: // REMOVE
             session->remove(id);
-            shared_state_->note_io_event_transition();
             bsd_success(cpu, 0U);
             return;
         case 3U: // COPY_PARAMETERS
@@ -219,7 +216,6 @@ void CompatibilityKernel::dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t nu
             else if (!*result)
                 bsd_error(cpu, error);
             else {
-                shared_state_->note_io_event_transition();
                 bsd_success(cpu, copied);
             }
             return;

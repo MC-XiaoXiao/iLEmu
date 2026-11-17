@@ -27,16 +27,19 @@ void Clients::Session::add(ClientId id, Bytes parameters, Bytes result)
 {
     std::lock_guard lock { registry_->mutex_ };
     const auto entry = clients_.emplace(id,
-        Client { id, std::move(parameters), std::move(result) }).first;
+        Client { id, std::move(parameters), std::move(result), true, 0, events_ }).first;
     entry->second.generation = ++registry_->generation_;
     registry_->clients_.emplace(id, &entry->second);
+    events_.signal();
 }
 
 void Clients::Session::remove(const ClientId& id)
 {
     std::lock_guard lock { registry_->mutex_ };
-    if (clients_.erase(id) != 0U)
+    if (clients_.erase(id) != 0U) {
         registry_->clients_.erase(id);
+        events_.signal();
+    }
 }
 
 std::optional<bool> Clients::Session::copy(
@@ -51,8 +54,10 @@ std::optional<bool> Clients::Session::copy(
     if (found != clients_.end()) {
         auto& client = found->second;
         const auto copied = copyout(parameters ? client.parameters : client.result);
-        if (copied && !parameters)
+        if (copied && !parameters && client.unread) {
             client.unread = false;
+            events_.signal();
+        }
         return copied;
     }
     if (observer_ && !next_result) {
@@ -99,6 +104,7 @@ bool Clients::refresh(const Evaluator& evaluate)
             client->result = std::move(result);
             client->unread = true;
             client->generation = ++generation_;
+            client->events.signal();
             changed = true;
         }
     }

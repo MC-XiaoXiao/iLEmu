@@ -15,6 +15,7 @@ namespace ilemu {
 // calibration, tilt compensation and magnetic-declination model.
 class CompassDevice {
 public:
+    IoEventSource receive_events;
     static constexpr std::string_view path = "/dev/compass_0";
     static constexpr std::string_view descriptor_kind = "compass";
     static constexpr std::uint32_t device_minor = 6;
@@ -23,6 +24,7 @@ public:
     using Parameters = std::array<std::uint32_t, 7>;
 
     [[nodiscard]] Parameters parameters() const;
+    [[nodiscard]] std::optional<std::uint64_t> next_receive_deadline(const SensorInput& input) const;
     bool configure(const Parameters& parameters);
     [[nodiscard]] std::size_t pending_bytes(
         const SensorInput& input, std::uint64_t now);

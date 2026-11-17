@@ -60,6 +60,7 @@
 #include "kernel/hid_event_system_hle.hpp"
 #include "kernel/iokit_method_hle.hpp"
 #include "kernel/kernel_control.hpp"
+#include "kernel/kevent_wire.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_arm_thread_abi.hpp"
 #include "kernel/mach_exception_delivery.hpp"
@@ -96,6 +97,7 @@ public:
 
     struct LocalTimerDeadlineGeneration {
         std::uint64_t devices { }, waits { };
+        HidEventSystemHle::DeadlineGeneration hid { };
         bool operator==(const LocalTimerDeadlineGeneration&) const = default;
     };
 
@@ -184,6 +186,15 @@ public:
         std::function<void(const std::filesystem::path&, std::uint32_t,
             std::uint32_t, std::uint64_t)>;
 
+    void retire_waits();
+    void set_host_completion_wake(std::function<void()> wake)
+    {
+        shared_state_->io_events->set_wake(wake);
+        shared_state_->file_io.set_wake(wake);
+        shared_state_->file_rename_host_completions->set_wake(wake);
+        userland_hle_.set_host_completion_wake(wake);
+        host_completions_->set_wake(std::move(wake));
+    }
     CompatibilityKernel(AddressSpace& memory, Output& output,
         std::filesystem::path rootfs = { },
         DeviceModel device = DeviceModel::default_model(),
@@ -265,14 +276,6 @@ public:
         process_sockets_shutdown_handler_ = std::move(handler);
     }
     void shutdown_process_sockets(std::uint32_t level);
-    void notify_thread_wakeup(std::size_t processor);
-    void retire_waits();
-    void set_host_completion_wake(std::function<void()> wake)
-    {
-        shared_state_->file_io.set_wake(wake);
-        shared_state_->file_rename_host_completions->set_wake(wake);
-        host_completions_->set_wake(std::move(wake));
-    }
     void notify_thread_priority(std::size_t processor, std::int32_t base,
         std::int32_t scheduled);
     void set_thread_wake_handler(ThreadWakeHandler handler)
@@ -408,6 +411,7 @@ public:
     }
     void set_sensor_input(std::shared_ptr<SensorInput> input)
     {
+        shared_state_->compass.receive_events = input->motion_events(MotionSensor::MagneticField);
         shared_state_->sensors = std::move(input);
     }
     void set_audio_decoder(std::shared_ptr<AudioDecoder> decoder)
@@ -572,7 +576,6 @@ public:
     void set_process_arguments(const std::vector<std::string>& arguments,
         const std::vector<std::string>& environment);
     bool deliver_pending_mach(Cpu& cpu);
-    bool deliver_pending_io(Cpu& cpu);
     [[nodiscard]] std::optional<std::size_t> pending_mach_receiver_processor(
         std::uint32_t object);
     [[nodiscard]] std::vector<std::uint32_t> queued_mach_dependency_providers();
@@ -582,12 +585,11 @@ public:
     bool handle_cpu_exception(Cpu& cpu, const CpuRunResult& result);
     [[nodiscard]] bool cpu_exception_pending(std::size_t slot) const
     { return exception_delivery_.waiting(slot); }
-    // Return only blocked CPU contexts whose readiness may have changed. The
-    // kernel owns the topology/generation/deadline gate so an idle frontend has
-    // an O(1) fast path and never rediscovers wait state by scanning CPUs.
-    [[nodiscard]] std::vector<std::size_t> pending_event_poll_candidates();
+    // Commit host results and expired deadlines before consuming live ready heads.
+    void service_pending_events();
+    [[nodiscard]] std::optional<std::size_t> next_ready_event();
     // Bound frontend sleeps while host work is pending, independently of
-    // guest timer deadlines. Reuse the indexed readiness/polling state.
+    // guest timer deadlines.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
     next_host_event_poll_deadline();
     [[nodiscard]] std::uint64_t mach_message_generation() const
@@ -726,9 +728,10 @@ private:
     void dispatch_bsd_signal_mask(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] std::uint32_t signal_process(
         std::uint32_t target_pid, std::uint32_t signal);
-    struct WaitRecord;
     void dispatch_bsd_signal_wait(Cpu& cpu);
     void dispatch_bsd_signal_return(Cpu& cpu);
+    struct WaitRecord;
+    struct PendingUnixAccept;
     void finish_signal_wait(WaitRecord& record,
         std::optional<std::uint32_t> signal, std::uint32_t error);
     void return_waited_signal(Cpu& cpu, std::uint32_t signal, std::uint32_t output);
@@ -756,7 +759,6 @@ private:
     };
     [[nodiscard]] std::optional<ChildWaitResult> try_wait_locked(const PendingWait& request);
     void complete_child_waits_locked();
-
     void dispatch_bsd_posix_semaphore(Cpu& cpu, std::uint32_t number);
     void release_process_mach_rights();
     void release_process_descriptors();
@@ -964,6 +966,8 @@ private:
         std::uint32_t caller_header_size;
     };
     void begin_mach_receive(Cpu& cpu, std::optional<std::uint32_t> receive_address);
+    void subscribe_mach_receive_hid(WaitRecord& record);
+    bool complete_mach_receive_wait(Cpu& cpu);
     void post_mach_send(Cpu& cpu, KernelSharedState::MachMessage&& message,
         std::uint32_t caller_header_size, bool kernel_service,
         std::optional<std::uint32_t> receive_address, std::unique_lock<std::mutex>& mach_lock,
@@ -973,8 +977,6 @@ private:
     void wait_on_timer(Cpu& cpu, PendingTimer pending);
     void complete_timer(Cpu& cpu, const PendingTimer& pending,
         std::uint32_t result);
-    [[nodiscard]] bool mach_receive_poll_required_locked(
-        const PendingMachReceive& pending, std::uint64_t now) const;
     bool deliver_pending_mach_if_ready_locked(
         Cpu& cpu, bool waking_blocked_receiver);
     [[nodiscard]] std::optional<std::size_t>
@@ -996,7 +998,6 @@ private:
         const KeventRegistration& registration, std::size_t processor,
         bool waking_blocked_receiver, std::uint32_t data_address = 0U,
         std::uint32_t data_size = 0U);
-    bool deliver_pending_io_locked(Cpu& cpu);
     std::shared_ptr<FileIoOperation> prepare_file_io(Cpu& cpu, std::uint32_t fd,
         FileIoOperation::Kind kind, std::uint32_t address, std::size_t size,
         std::optional<std::uint64_t> position = std::nullopt,
@@ -1024,22 +1025,6 @@ private:
     void prepare_process_image(Cpu& cpu, std::string path,
         std::vector<std::string> arguments, std::uint32_t invalid_image_error,
         ProcessImageCommit commit);
-    struct MachPollDependency {
-        std::uint32_t object;
-        std::uint64_t generation;
-    };
-    [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
-        std::uint64_t io_generation) const;
-    [[nodiscard]] bool append_pending_io_mach_dependencies_locked(
-        std::size_t processor, std::uint64_t io_generation);
-    [[nodiscard]] std::uint64_t io_event_generation_snapshot_locked() const;
-    void note_local_io_event_transition_locked() noexcept;
-    [[nodiscard]] bool pending_io_poll_required_locked(
-        std::size_t processor);
-    [[nodiscard]] bool pending_io_wait_ignores_mach_locked(
-        std::size_t processor) const;
-    void remember_pending_io_not_ready_locked(std::size_t processor,
-        std::uint64_t io_generation, std::uint64_t mach_generation);
     struct HostSocketWatch {
         std::uint32_t fd;
         std::shared_ptr<HostSocket> socket;
@@ -1048,20 +1033,34 @@ private:
     };
     using HostSocketRequests = std::map<std::uint32_t,
         std::pair<std::shared_ptr<HostSocket>, std::uint8_t>>;
-    void collect_host_socket_requests(std::uint32_t fd, std::uint8_t events,
-        HostSocketRequests& requests, std::set<std::uint32_t>& visited) const;
-    [[nodiscard]] HostSocketRequests host_readiness_requests(
-        const std::array<std::uint32_t, 16>& registers, std::uint32_t number) const;
-    void update_host_socket_watches(std::size_t processor,
-        const HostSocketRequests& requests, bool snapshot = false);
-    void refresh_host_socket_watches(std::size_t processor);
-    [[nodiscard]] bool defer_host_readiness(Cpu& cpu, std::uint32_t number);
-    [[nodiscard]] std::optional<bool> deliver_host_readiness(Cpu& cpu);
-    void close_host_socket_waits(std::uint32_t fd);
-    [[nodiscard]] std::optional<std::uint64_t>
-    pending_io_deadline_locked(std::size_t processor) const;
-    [[nodiscard]] bool pending_io_requires_host_poll_locked(
-        std::size_t processor) const;
+    void notify_kqueue_change(std::uint32_t fd);
+    struct MultiplexSources {
+        std::vector<IoEventSource> events;
+        HostSocketRequests hosts;
+        std::set<std::uint32_t> descriptors;
+        std::optional<std::uint64_t> deadline;
+    };
+    void collect_multiplex_sources(std::uint32_t fd, std::uint8_t events,
+        MultiplexSources& sources, std::set<std::uint32_t>& visited);
+    void collect_kevent_sources(const KeventRegistration& registration,
+        MultiplexSources& sources, std::set<std::uint32_t>& visited);
+    void begin_multiplex_wait(Cpu& cpu, WaitKind kind, bool poll_only);
+    void service_multiplex_wait(WaitRecord& record);
+    void detach_multiplex_wait(WaitRecord& record);
+    bool complete_multiplex_wait(Cpu& cpu);
+    void close_multiplex_descriptor(WaitRecord& record, std::uint32_t fd);
+    void close_socket_waits(std::uint32_t fd);
+    [[nodiscard]] IoEventSource socket_receive_events(std::uint32_t fd) const;
+    void begin_socket_receive_wait(Cpu& cpu, WaitKind kind);
+    void service_socket_receive_wait(WaitRecord& record);
+    void detach_socket_receive_wait(WaitRecord& record);
+    bool complete_socket_receive_wait(Cpu& cpu);
+    void begin_host_socket_wait(Cpu& cpu, WaitKind kind);
+    void subscribe_host_socket_wait(WaitRecord& record);
+    bool service_host_socket_wait(WaitRecord& record);
+    void detach_host_socket_wait(WaitRecord& record);
+    bool complete_host_socket_wait(Cpu& cpu);
+    std::map<std::uint32_t, std::set<std::size_t>> socket_descriptor_waiters_;
     [[nodiscard]] bool has_pending_event_locked(
         std::size_t processor) const;
     struct BsdSyscallContext {
@@ -1071,23 +1070,26 @@ private:
     void refresh_pending_event_processor_locked(std::size_t processor,
         const BsdSyscallContext* entry = nullptr);
     void note_timer_deadline_transition() noexcept;
+    [[nodiscard]] std::optional<std::uint64_t> next_wifi_driver_event_deadline() const;
+    void schedule_wifi_driver_event(std::uint64_t deadline, std::uint32_t event);
     [[nodiscard]] bool socket_defunct(std::uint32_t fd) const;
     [[nodiscard]] std::optional<std::uint32_t> defunct_socket_send_error(
         std::uint32_t fd, std::uint32_t flags) const;
-    bool receive_socket_message(
-        Cpu& cpu, std::uint32_t fd, GuestReceiveMessage& message);
+    std::optional<SocketReceiveResult> receive_socket_message(
+        std::uint32_t fd, GuestReceiveMessage& message);
+    void complete_socket_receive(Cpu& cpu, SocketReceiveResult result);
     bool send_socket_message(Cpu& cpu, std::uint32_t fd,
         std::uint32_t message_address, std::uint32_t flags);
     bool send_host_socket_bytes(Cpu& cpu, std::uint32_t fd,
         std::vector<std::byte> bytes, std::vector<std::byte> destination,
         bool nonblocking);
-    bool receive_bpf_bytes(
-        Cpu& cpu, std::uint32_t fd, std::uint32_t address, std::uint32_t size,
+    std::optional<SocketReceiveResult> receive_bpf_bytes(
+        std::uint32_t fd, std::uint32_t address, std::uint32_t size,
         std::span<const GuestReadVector> vectors = {});
     bool write_bpf_bytes(
         Cpu& cpu, std::uint32_t fd, std::uint32_t address, std::uint32_t size);
     [[nodiscard]] bool bpf_descriptor_readable(std::uint32_t fd) const;
-    bool receive_socket_bytes(Cpu& cpu, std::uint32_t fd, std::uint32_t address,
+    std::optional<SocketReceiveResult> receive_socket_bytes(std::uint32_t fd, std::uint32_t address,
         std::uint32_t size, const GuestSocketAddressOutput& source = {},
         std::span<const GuestReadVector> vectors = {});
     [[nodiscard]] std::optional<std::uint32_t> socket_type(
@@ -1097,8 +1099,15 @@ private:
         std::span<const std::byte> socket_address);
     // Completes a local-stream accept when a connection is queued. A false
     // return means the blocking call must remain suspended.
+    void finish_host_accept(Cpu& cpu, PendingHostAccept pending);
     bool complete_host_accept(Cpu& cpu, std::uint32_t listener_fd,
         const GuestSocketAddressOutput& output);
+    void wait_on_unix_accept(Cpu& cpu, std::uint32_t fd,
+        const GuestSocketAddressOutput& output);
+    void service_unix_accept_waits(KernelSharedState::UnixListener& listener);
+    void finish_unix_accept(Cpu& cpu, PendingUnixAccept pending);
+    bool complete_unix_accept_wait(Cpu& cpu);
+    void detach_socket_descriptor_wait(WaitRecord& record, std::uint32_t fd);
     bool complete_unix_accept(Cpu& cpu, std::uint32_t listener_fd,
         const GuestSocketAddressOutput& output);
     [[nodiscard]] std::optional<std::uint32_t> install_host_socket(
@@ -1170,14 +1179,11 @@ private:
         std::uint32_t bucket) const;
     [[nodiscard]] std::optional<std::uint64_t>
     workqueue_kevent_deadline() const;
-    [[nodiscard]] bool workqueue_kevent_poll_required(
-        std::span<const KeventRegistration> registrations,
-        std::uint64_t io_generation, bool io_changed) const;
     void note_workqueue_kevent_transition();
-    [[nodiscard]] bool mach_kevent_observation_current(
-        const KeventRegistration& registration) const;
-    [[nodiscard]] bool kevent_mach_poll_required(std::uint32_t queue_fd,
-        std::vector<MachPollDependency>* dependencies = nullptr) const;
+    void refresh_workqueue_kevent_sources();
+    void cancel_workqueue_kevent_wait();
+    [[nodiscard]] bool request_workqueue_kevents_ready(Cpu* requesting_cpu);
+
     [[nodiscard]] std::optional<std::uint32_t> socket_pending_byte_count(
         std::uint32_t fd, std::uint32_t& darwin_error) const;
     [[nodiscard]] std::shared_ptr<bsd::baseband_device::OpenDescription>
@@ -1189,7 +1195,8 @@ private:
         bool waking_blocked_receiver = false,
         WorkqueueQosProbe* qos_probe = nullptr,
         KeventDataBuffer* data_buffer = nullptr,
-        std::optional<std::uint32_t> required_qos_bucket = std::nullopt);
+        std::optional<std::uint32_t> required_qos_bucket = std::nullopt,
+        std::vector<KeventValue>* selected = nullptr);
     [[nodiscard]] std::uint32_t apply_kevent_change(
         std::uint32_t queue_fd, const KeventValue& value);
     void detach_kevents_for_descriptor(std::uint32_t fd);
@@ -1282,17 +1289,16 @@ private:
     // A slot transition can expose knotes without a new source generation.
     bool workqueue_kevent_redrive_ { };
     std::map<std::uint32_t, std::set<std::uint32_t>> workqueue_kevent_processors_;
-    // Knote changes key the timer view; workqueue slot changes invalidate it.
-    mutable std::optional<TimerDeadlineSnapshot> workqueue_timer_snapshot_;
-    struct WorkqueueMachPollCache {
-        std::uint64_t generation { };
-        xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
-        std::size_t mach_count { };
-        const KeventRegistration* registrations { };
-        std::size_t registration_count { };
-        boost::container::small_vector<std::size_t, 16> other_indices;
+    struct WorkqueueKeventWait : WaitNode {
+        explicit WorkqueueKeventWait(CompatibilityKernel* kernel) : owner { kernel } {}
+        CompatibilityKernel* owner;
     };
-    mutable std::optional<WorkqueueMachPollCache> workqueue_mach_poll_cache_;
+    WorkqueueKeventWait workqueue_kevent_wait_ { this };
+    WaitCompletionQueue workqueue_kevent_completions_;
+    std::vector<IoEventSource> workqueue_kevent_sources_;
+    std::vector<HostSocketWatch> workqueue_socket_watches_;
+    IoEventSource workqueue_host_events_;
+    std::optional<std::uint64_t> workqueue_kevent_deadline_;
     std::map<std::uint32_t, std::filesystem::path> file_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<bsd::RegularFileOpenDescription>>
         regular_file_open_descriptions_;
@@ -1351,6 +1357,7 @@ private:
         route_socket_states_;
     std::map<std::uint32_t, SocketPairEndpoint> socket_pair_endpoints_;
     std::map<std::uint32_t, std::vector<KeventRegistration>> kqueues_;
+    std::map<std::uint32_t, IoEventSource> kqueue_events_;
     std::map<std::size_t, std::uint32_t> thread_ports_;
     std::map<std::uint32_t, std::uint32_t> vm_purgable_states_;
     std::set<std::size_t> disabled_thread_signals_;
@@ -1414,40 +1421,42 @@ private:
     std::map<std::size_t, XnuThreadId> scheduler_handoffs_;
     std::set<std::size_t> pending_thread_aborts_;
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
-    std::map<std::size_t, PendingMachSend> pending_mach_sends_;
-    std::map<std::size_t, PendingMachReceive> pending_mach_receives_;
     std::map<std::size_t, std::uint64_t> last_delivered_graphics_inputs_;
-    std::map<std::size_t, PendingKevent> pending_kevents_;
-    std::map<std::size_t, PendingRecvmsg> pending_recvmsgs_;
-    std::map<std::size_t, PendingSocketRead> pending_socket_reads_;
-    std::map<std::size_t, PendingHostConnect> pending_host_connects_;
-    std::map<std::size_t, PendingHostAccept> pending_host_accepts_;
-    std::map<std::size_t, PendingHostWrite> pending_host_writes_;
-    struct PendingHostReadiness {
-        std::uint32_t number;
-        std::array<std::uint32_t, 16> registers;
-        std::uint64_t guest_time;
+    struct PendingUnixAccept {
+        std::uint32_t fd;
+        GuestSocketAddressOutput output;
+        std::shared_ptr<KernelSharedState::UnixListener> listener;
+        std::shared_ptr<SocketOptions> options;
+        std::uint32_t status_flags;
+        std::optional<KernelSharedState::PendingUnixConnection> accepted;
     };
-    std::map<std::size_t, PendingHostReadiness> pending_host_readiness_;
-    std::map<std::size_t, std::vector<HostSocketWatch>> host_socket_watches_;
-    std::set<std::size_t> closed_host_socket_waits_;
+    struct PendingMultiplex {
+        std::variant<PendingSelect, PendingPoll, PendingKevent> invocation;
+        std::vector<HostSocketWatch> watches;
+        std::vector<IoEventSource> sources;
+        std::set<std::uint32_t> descriptors;
+        std::set<std::uint32_t> closed_descriptors;
+        std::vector<std::uint32_t> read_words, write_words;
+        std::vector<std::uint16_t> revents;
+        std::vector<KeventValue> kevents;
+        std::uint32_t ready_count {};
+        bool poll_only {};
+    };
     struct PendingAioSuspend {
         std::vector<std::shared_ptr<FileIoOperation>> operations;
         std::optional<std::uint64_t> deadline;
     };
     std::vector<std::shared_ptr<PendingFileRename>> file_rename_effects_;
-    std::map<std::size_t, PendingBasebandWrite> pending_baseband_writes_;
-    std::map<std::size_t, PendingUnixAccept> pending_unix_accepts_;
-    std::map<std::size_t, PendingPoll> pending_polls_;
-    std::map<std::size_t, PendingSelect> pending_selects_;
     struct WaitRecord : WaitNode {
         CompatibilityKernel* owner {};
         std::variant<std::monostate, PendingSemaphoreWait, PendingPsynchWait,
             PendingUlockWait, PendingWait, PendingFlock, PendingRecordLock,
             PendingTimer, PendingSignalWait, PendingProcessImage, FilePageFault,
-            std::shared_ptr<FileIoOperation>, PendingAioSuspend,
+            std::shared_ptr<FileIoOperation>, PendingAioSuspend, PendingMachSend, PendingMachReceive,
             std::shared_ptr<PendingFileRename>, PendingFileMapping,
-            PendingFilesystemDispatch> continuation;
+            PendingFilesystemDispatch, PendingHostConnect, PendingHostAccept,
+            PendingHostWrite, PendingUnixAccept, PendingMultiplex,
+            PendingSocketRead, PendingRecvmsg> continuation;
     };
     std::vector<std::unique_ptr<WaitRecord>> thread_waits_;
     WaitCompletionQueue wait_completions_;
@@ -1472,41 +1481,8 @@ private:
     void retire_ulock_thread(std::size_t processor);
     void clear_ulock_waits();
     std::uint64_t next_ulock_wait_sequence_ { 1 };
-    struct PendingIoPollCache {
-        std::uint64_t io_generation { };
-        std::uint64_t mach_generation { };
-        std::chrono::steady_clock::time_point next_host_probe;
-        bool host_probe_required { };
-    };
-    // Knote changes affect this process's descriptor namespace. Shared I/O
-    // producers retain their independent cross-process generation.
-    std::uint64_t local_io_event_generation_ { };
-    std::map<std::size_t, PendingIoPollCache> pending_io_poll_cache_;
-    boost::container::flat_set<std::size_t> pending_event_processors_;
-    std::uint64_t pending_event_topology_generation_ { 1 };
-    std::uint64_t pending_event_poll_topology_generation_ { };
-    std::uint64_t pending_event_poll_io_generation_ { };
-    std::uint64_t pending_event_poll_mach_generation_ { };
-    std::optional<std::uint64_t> pending_event_poll_deadline_;
-    std::chrono::steady_clock::time_point pending_event_host_probe_ {
-        std::chrono::steady_clock::time_point::min()
-    };
-    bool pending_event_poll_observed_ { };
-    // Negative observations can absorb unrelated IPC while retaining eligible
-    // processors for delivery. Other readiness domains retain their own gates.
-    std::vector<MachPollDependency> pending_event_mach_dependencies_;
-    std::vector<std::size_t> pending_event_mach_candidates_;
-    std::uint64_t pending_event_mach_snapshot_receiver_generation_ { };
-    bool pending_event_mach_snapshot_valid_ { };
-    struct PendingIoDeadlineCache {
-        std::uint64_t generation { };
-        std::optional<std::uint64_t> deadline;
-    };
-    mutable std::vector<PendingIoDeadlineCache> pending_io_deadline_cache_;
+    boost::container::flat_set<std::size_t> ready_signal_processors_;
     std::uint64_t local_timer_deadline_generation_ { 1 };
-    std::uint64_t pending_graphics_generation_ { };
-    mutable std::optional<std::uint64_t> local_timer_deadline_cache_;
-    mutable bool local_timer_deadline_cache_valid_ { };
     // Scheduler-owned copy of the shared snapshot, populated under mach_mutex.
     // The atomic event generation invalidates it without reading shared data.
     mutable std::optional<TimerDeadlineSnapshot> shared_timer_deadline_snapshot_;

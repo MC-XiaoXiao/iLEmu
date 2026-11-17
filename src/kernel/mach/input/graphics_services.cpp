@@ -1662,7 +1662,6 @@ EnqueueResult enqueue_system_button(KernelSharedState& state,
     if ((native_controls || service == state.bootstrap_service_objects.end()) &&
         state.hid_event_queue.enqueue(
             { hid_button(input), state.clock.now(), 1U, { }, sequence })) {
-        state.note_io_event_transition();
         return EnqueueResult::Queued;
     }
     if (service == state.bootstrap_service_objects.end()) {

@@ -86,7 +86,6 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry)
                 if (completed.symbol_address("_IOHIDEventCreate")) {
                     state_->ambient_light_input.open(state_->clock.now());
                 }
-                state_->note_kernel_event_transition();
             });
         });
     registry_.register_function(
@@ -220,8 +219,6 @@ bool HidEventSystemHle::enqueue_touch(
         } else if (input.phase == TouchPhase::Cancel)
             state_->pending_application_launch_touch_sequence.reset();
     }
-    if (queued)
-        state_->note_io_event_transition();
     return queued;
 }
 
@@ -239,8 +236,6 @@ void HidEventSystemHle::reset(std::uint32_t process)
     interactive_processors_.clear();
     previous_contact_.reset();
     accelerometer_.stop();
-    if (state_)
-        state_->note_kernel_event_transition();
 }
 
 void HidEventSystemHle::refresh_event_client(std::uint32_t client)
@@ -253,14 +248,12 @@ void HidEventSystemHle::refresh_event_client(std::uint32_t client)
         !event_client.digitizer_matching) {
         state_->hid_event_queue.unobserve(
             event_client.process, event_client.client);
-        state_->note_kernel_event_transition();
         return;
     }
     state_->hid_event_queue.observe(
         HidEventQueue::Observer { event_client.process, *event_client.processor,
             event_client.client, event_client.callback, event_client.target,
             event_client.refcon, true });
-    state_->note_kernel_event_transition();
 }
 
 bool HidEventSystemHle::is_event_consumer(
@@ -282,20 +275,53 @@ std::optional<std::uint64_t> HidEventSystemHle::next_sample_deadline() const
     return deadline;
 }
 
-bool HidEventSystemHle::pending_event_ready(
-    std::uint32_t process, std::size_t processor, std::uint64_t now) const
+HidEventSystemHle::DeadlineGeneration HidEventSystemHle::deadline_generation() const
 {
-    if (!state_ || delivering_processors_.contains(processor))
-        return false;
-    if (state_->hid_event_queue.has_pending(process, processor))
-        return true;
+    const auto delivering = delivering_processors_.contains(consumer_processor_);
+    return { delivering ? 0U : accelerometer_.deadline_generation(),
+        delivery_deadline_generation_,
+        consumer_process_ != 0U && !delivering
+            ? std::optional { state_->ambient_light_input.deadline_generation() }
+            : std::nullopt };
+}
+
+void HidEventSystemHle::service_deadlines(std::uint64_t now)
+{
+    if (consumer_process_ == 0U ||
+        delivering_processors_.contains(consumer_processor_))
+        return;
+    if (auto event = state_->ambient_light_input.sample(
+            now, state_->sensors->ambient_light()))
+        static_cast<void>(state_->hid_event_queue.enqueue(std::move(*event)));
+    if (auto event = accelerometer_.sample(now, state_->sensors.get()))
+        static_cast<void>(state_->hid_event_queue.enqueue(std::move(*event)));
+}
+
+void HidEventSystemHle::begin_delivery(std::size_t processor)
+{
     const auto deadline = next_sample_deadline();
-    if (consumer_process_ != process || consumer_processor_ != processor ||
-        !deadline || now < *deadline)
-        return false;
-    const auto consumer = state_->hid_event_queue.consumer();
-    return consumer && consumer->process == process &&
-           consumer->processor == processor;
+    [[maybe_unused]] const auto inserted = delivering_processors_.insert(processor).second;
+    assert(inserted);
+    if (deadline != next_sample_deadline())
+        ++delivery_deadline_generation_;
+}
+
+void HidEventSystemHle::end_delivery(std::uint32_t process, std::size_t processor)
+{
+    const auto deadline = next_sample_deadline();
+    [[maybe_unused]] const auto removed = delivering_processors_.erase(processor);
+    assert(removed == 1U);
+    interactive_processors_.erase(processor);
+    if (deadline != next_sample_deadline())
+        ++delivery_deadline_generation_;
+    state_->hid_event_queue.notify_pending(process, processor);
+}
+
+bool HidEventSystemHle::pending_event_ready(
+    std::uint32_t process, std::size_t processor) const
+{
+    return state_ && !delivering_processors_.contains(processor) &&
+        state_->hid_event_queue.has_pending(process, processor);
 }
 
 void HidEventSystemHle::visit_interactive_processors(std::uint32_t process,
@@ -312,12 +338,9 @@ void HidEventSystemHle::visit_interactive_processors(std::uint32_t process,
     }
 }
 
-bool HidEventSystemHle::has_pending_events(std::uint64_t now) const
+bool HidEventSystemHle::has_pending_events() const
 {
-    if (state_->hid_event_queue.has_pending_events())
-        return true;
-    const auto deadline = next_sample_deadline();
-    return deadline && *deadline <= now;
+    return state_->hid_event_queue.has_pending_events();
 }
 
 bool HidEventSystemHle::prepare_pending_event(
@@ -339,44 +362,23 @@ bool HidEventSystemHle::prepare_pending_event(
     }
     if (auto observed =
             state_->hid_event_queue.take_observer(process, processor)) {
-        delivering_processors_.insert(processor);
+        begin_delivery(processor);
         interactive_processors_.insert(processor);
         const auto queued =
             HidEventTransaction::enqueue(registry_, observed->observer,
                 std::move(observed->event), state_->user_interface_geometry,
                 state_->darwin_version, digitizer_sender_id,
                 [this, process, processor] {
-                    delivering_processors_.erase(processor);
-                    interactive_processors_.erase(processor);
-                    if (state_) {
-                        state_->note_kernel_event_transition();
-                        if (state_->hid_event_queue.has_pending(
-                                process, processor))
-                            state_->note_io_event_transition();
-                    }
+                    end_delivery(process, processor);
                 });
-        if (!queued) {
-            delivering_processors_.erase(processor);
-            interactive_processors_.erase(processor);
-        }
+        if (!queued)
+            end_delivery(process, processor);
         return queued;
     }
     if (consumer_process_ != process || consumer_processor_ != processor)
         return false;
     const auto consumer = state_->hid_event_queue.consumer();
     auto event = state_->hid_event_queue.take(process, cpu.processor_id());
-    if (consumer && !event) {
-        event = state_->ambient_light_input.sample(
-            state_->clock.now(), state_->sensors->ambient_light());
-        if (event)
-            state_->note_kernel_event_transition();
-    }
-    if (consumer && !event) {
-        event =
-            accelerometer_.sample(state_->clock.now(), state_->sensors.get());
-        if (event)
-            state_->note_kernel_event_transition();
-    }
     if (!consumer || !event)
         return false;
     std::array<float, 2> translation { };
@@ -392,7 +394,7 @@ bool HidEventSystemHle::prepare_pending_event(
         else
             previous_contact_ = *contact;
     }
-    delivering_processors_.insert(processor);
+    begin_delivery(processor);
     const bool ambient =
         std::holds_alternative<HidEventQueue::AmbientLight>(event->input);
     if (!std::holds_alternative<HidEventQueue::Acceleration>(event->input) &&
@@ -404,24 +406,15 @@ bool HidEventSystemHle::prepare_pending_event(
         ambient ? state_->ambient_light_hid_service : digitizer_sender_id,
         translation,
         [this, process, processor] {
-            delivering_processors_.erase(processor);
-            interactive_processors_.erase(processor);
-            if (state_) {
-                state_->note_kernel_event_transition();
-                // A report queued during the callback becomes ready now.
-                if (state_->hid_event_queue.has_pending(process, processor))
-                    state_->note_io_event_transition();
-            }
+            end_delivery(process, processor);
         },
         [this, process](
             UserlandHleCall& call, std::span<const std::byte> data) {
             kernel_iokit::hid::enqueue_event_report(call.memory(), *state_,
                 process, state_->ambient_light_hid_service, data);
         });
-    if (!queued) {
-        delivering_processors_.erase(processor);
-        interactive_processors_.erase(processor);
-    }
+    if (!queued)
+        end_delivery(process, processor);
     return queued;
 }
 

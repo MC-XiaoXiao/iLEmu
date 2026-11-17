@@ -13,8 +13,9 @@ namespace ilemu {
 
 class HidAccelerometer {
 public:
-    void start(std::uint64_t now) { next_sample_ = now + sample_period; }
-    void stop() { next_sample_.reset(); }
+    void start(std::uint64_t now) { set_deadline(now + sample_period); }
+    void stop() { set_deadline(std::nullopt); }
+    [[nodiscard]] std::uint64_t deadline_generation() const { return deadline_generation_; }
 
     [[nodiscard]] std::optional<std::uint64_t> next_deadline() const
     {
@@ -28,9 +29,9 @@ public:
             return std::nullopt;
         // Missed samples are not replayed in a burst. A real sensor with no
         // fresh reading must not be replaced with a fabricated stationary one.
-        next_sample_ = now + sample_period;
-        if (input && input->available(MotionSensor::Acceleration)) {
-            next_sample_ = now + 20'000'000U;
+        const bool hardware = input && input->available(MotionSensor::Acceleration);
+        set_deadline(now + (hardware ? 20'000'000U : sample_period));
+        if (hardware) {
             const auto sample = input->motion(MotionSensor::Acceleration);
             if (!sample) return std::nullopt;
             return HidEventQueue::Event { HidEventQueue::Acceleration {
@@ -42,10 +43,18 @@ public:
     }
 
 private:
+    void set_deadline(std::optional<std::uint64_t> deadline)
+    {
+        if (next_sample_ != deadline) {
+            next_sample_ = deadline;
+            ++deadline_generation_;
+        }
+    }
     // A low-rate hardware stream also serves clients that have not requested
     // a service-specific report interval. This is guest monotonic time in ns.
     static constexpr std::uint64_t sample_period = 100'000'000U;
     std::optional<std::uint64_t> next_sample_;
+    std::uint64_t deadline_generation_ { };
 };
 
 } // namespace ilemu
