@@ -65,7 +65,6 @@ void CompatibilityKernel::release_process_mach_rights()
     pending_mach_receives_.clear();
     apply_psynch_mutex_qos(shared_state_->psynch_runtime->clear_process(process_.pid));
     cancel_thread_waits();
-    pending_signal_suspends_.clear();
     process_.waiting_for_events = false;
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     shared_state_->cancel_mach_sends_locked(process_.pid);
@@ -134,12 +133,7 @@ void CompatibilityKernel::release_process_descriptors()
     closed_host_socket_waits_.clear();
     host_sockets_.clear();
     pending_host_writes_.clear();
-    pending_file_renames_.clear();
-    pending_filesystem_dispatches_.clear();
     file_rename_effects_.clear();
-    pending_file_mappings_.clear();
-    pending_file_page_faults_.clear();
-    pending_process_images_.clear();
     pending_baseband_writes_.clear();
     wifi_driver_event_streams_.clear();
     scheduled_wifi_driver_events_.clear();
@@ -203,9 +197,6 @@ void CompatibilityKernel::exit_process(
             record->second.exited = true;
             record->second.exit_status = status;
             record->second.termination_signal = signal;
-            if (const auto parent = shared_state_->processes.find(record->second.parent_pid);
-                parent != shared_state_->processes.end())
-                ++parent->second.child_wait_generation;
         }
         if (shared_state_->sandbox_extensions)
             shared_state_->sandbox_extensions->exit_process(process_.pid);

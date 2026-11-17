@@ -8,6 +8,8 @@
 #pragma once
 
 #include "foundation/shared_memory_identity.hpp"
+#include "foundation/host_completion.hpp"
+#include "foundation/io_event.hpp"
 #include <array>
 #include <atomic>
 #include <compare>
@@ -156,7 +158,25 @@ struct GuestFileMutationEvent {
 // vnode/generation alive after replacement or unlink. Mutations advance the
 // revision even when coarse host timestamps do not change.
 class GuestFileGenerationRegistry {
+    struct MutationWatches {
+        std::mutex mutex;
+        std::map<std::string, std::pair<IoEventSource, std::size_t>> paths;
+    };
 public:
+    class MutationWatch {
+    public:
+        ~MutationWatch();
+        MutationWatch(const MutationWatch&) = delete;
+        MutationWatch& operator=(const MutationWatch&) = delete;
+        IoEventSource events;
+    private:
+        friend class GuestFileGenerationRegistry;
+        MutationWatch(std::shared_ptr<MutationWatches> watches, std::string path);
+        std::shared_ptr<MutationWatches> watches_;
+        std::string path_;
+    };
+    [[nodiscard]] std::shared_ptr<MutationWatch> watch(
+        const std::filesystem::path& path);
     [[nodiscard]] GuestFileGenerationSnapshot observe(
         const std::filesystem::path& path);
     [[nodiscard]] GuestFileGenerationSnapshot publish(
@@ -242,6 +262,8 @@ private:
     static constexpr std::size_t maximum_tracked_paths = 32U * 1024U;
     static constexpr std::size_t maximum_pending_mutations = 512;
     std::deque<GuestFileMutationEvent> pending_mutations_;
+    std::shared_ptr<MutationWatches> mutation_watches_ {
+        std::make_shared<MutationWatches>() };
 };
 
 struct GuestFileIoState {
@@ -313,6 +335,8 @@ public:
     }
     [[nodiscard]] std::optional<std::shared_ptr<GuestFileBacking>> result() const;
     void complete();
+    void subscribe(const std::shared_ptr<HostCompletionQueue>& queue, HostCompletionToken token)
+    { completion_event_.subscribe(queue, token); }
     // Serial kernel boundary releases the retained admission ticket.
     void commit();
     void retain_admission(std::shared_ptr<void> admission)
@@ -322,6 +346,7 @@ public:
 
 private:
     friend class FilePageCache;
+    HostCompletionSource completion_event_;
     std::shared_ptr<FilePageCache> cache_;
     std::function<std::shared_ptr<GuestFileBacking>()> completion_;
     std::shared_ptr<GuestFileBacking> result_;

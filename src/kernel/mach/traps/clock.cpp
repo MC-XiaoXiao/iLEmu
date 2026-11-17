@@ -75,12 +75,9 @@ void CompatibilityKernel::dispatch_mach_clock_trap(Cpu& cpu, std::uint32_t trap)
                 bootstrap_retry
                     ? std::max(deadline, now + bootstrap_retry_backoff)
                     : deadline;
-            pending_timers_[cpu.processor_id()] =
-                PendingTimer { effective_deadline,
+            wait_on_timer(cpu, PendingTimer { effective_deadline,
                     PendingTimerKind::MachWaitUntil, std::nullopt, false,
-                    std::move(bootstrap_retry) };
-            process_.waiting_for_events = true;
-            cpu.halt(Dynarmic::HaltReason::UserDefined5);
+                    std::move(bootstrap_retry) });
         }
         return;
     }
@@ -137,11 +134,8 @@ void CompatibilityKernel::dispatch_mach_clock_trap(Cpu& cpu, std::uint32_t trap)
 
         registers[0] = darwin::mach::success;
         if (alarm_time > clock_now) {
-            pending_timers_[cpu.processor_id()] =
-                PendingTimer { deadline, PendingTimerKind::ClockSleep,
-                    wakeup_time_address, calendar_clock, std::nullopt };
-            process_.waiting_for_events = true;
-            cpu.halt(Dynarmic::HaltReason::UserDefined5);
+            wait_on_timer(cpu, PendingTimer { deadline, PendingTimerKind::ClockSleep,
+                    wakeup_time_address, calendar_clock, std::nullopt });
             return;
         }
 

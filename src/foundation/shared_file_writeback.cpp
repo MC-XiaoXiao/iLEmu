@@ -56,6 +56,44 @@ void FileWritebackRequest::wait() const
     }
 }
 
+void FileWritebackRequest::release()
+{
+    const auto previous = pending_.fetch_sub(1, std::memory_order_acq_rel);
+    assert(previous != 0);
+    pending_.notify_all();
+    if (previous == 1)
+        completion_.complete();
+}
+
+bool HostSharedFileWriter::subscribe_pending(
+    const std::shared_ptr<HostCompletionQueue>& queue, HostCompletionToken token)
+{
+    std::lock_guard lock { completion_mutex_ };
+    if (!pending())
+        return false;
+    if (!idle_event_)
+        idle_event_ = std::make_shared<HostCompletionSource>();
+    idle_event_->subscribe(queue, token);
+    return true;
+}
+
+void HostSharedFileWriter::begin_activity(std::atomic<std::size_t>& count)
+{
+    std::lock_guard lock { completion_mutex_ };
+    if (!pending())
+        idle_event_.reset();
+    count.fetch_add(1, std::memory_order_release);
+}
+
+void HostSharedFileWriter::end_activity(std::atomic<std::size_t>& count)
+{
+    std::lock_guard lock { completion_mutex_ };
+    const auto previous = count.fetch_sub(1, std::memory_order_acq_rel);
+    assert(previous != 0);
+    if (!pending() && idle_event_)
+        idle_event_->complete();
+}
+
 void HostSharedFileWriter::submit(std::size_t bytes,
     std::shared_ptr<FileWritebackRequest> request, std::function<bool()> work)
 {
@@ -63,7 +101,7 @@ void HostSharedFileWriter::submit(std::size_t bytes,
     if (tasks_.load(std::memory_order_acquire) >= 64U ||
         bytes > 16U * 1024U * 1024U - bytes_.load(std::memory_order_acquire))
         worker_.wait_idle();
-    tasks_.fetch_add(1, std::memory_order_relaxed);
+    begin_activity(tasks_);
     bytes_.fetch_add(bytes, std::memory_order_relaxed);
     request->pending_.fetch_add(1, std::memory_order_relaxed);
     static_cast<void>(worker_.submit(HostWorkKind::Maintenance, std::nullopt,
@@ -73,9 +111,8 @@ void HostSharedFileWriter::submit(std::size_t bytes,
                 request->succeeded_.store(false, std::memory_order_release);
             work = { };
             bytes_.fetch_sub(bytes, std::memory_order_release);
-            request->pending_.fetch_sub(1, std::memory_order_release);
-            request->pending_.notify_all();
-            tasks_.fetch_sub(1, std::memory_order_release);
+            request->release();
+            end_activity(tasks_);
         }));
 }
 
@@ -105,7 +142,7 @@ SharedFileWriteback::SharedFileWriteback(
     : writer_ { std::move(writer) }
 {
     if (writer_)
-        writer_->builders_.fetch_add(1, std::memory_order_acq_rel);
+        writer_->begin_activity(writer_->builders_);
 }
 
 void SharedFileWriteback::append(const std::shared_ptr<GuestPageBacking>& page)
@@ -170,10 +207,9 @@ std::shared_ptr<FileWritebackRequest> SharedFileWriteback::finish(
                     request_->succeeded_.store(
                         false, std::memory_order_release);
     }
-    request_->pending_.fetch_sub(1, std::memory_order_release);
-    request_->pending_.notify_all();
+    request_->release();
     if (writer_)
-        writer_->builders_.fetch_sub(1, std::memory_order_release);
+        writer_->end_activity(writer_->builders_);
     return request_;
 }
 } // namespace ilemu

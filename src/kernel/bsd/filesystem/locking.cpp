@@ -81,11 +81,27 @@ std::shared_ptr<RegularFileOpenDescription> AdvisoryFileLockRegistry::open(
 }
 
 bool AdvisoryFileLockRegistry::try_acquire(
-    const RegularFileOpenDescription& description, AdvisoryLockKind kind)
+    const RegularFileOpenDescription& description, AdvisoryLockKind kind,
+    std::optional<AdvisoryLockWait> wait)
 {
     std::lock_guard lock { mutex_ };
-    auto& file_lock = locks_[description.permanent_file_id()];
-    const auto owner = description.identifier();
+    const auto file = description.permanent_file_id();
+    if (try_acquire_locked(file, description.identifier(), kind)) {
+        grant_flocks_locked(file);
+        return true;
+    }
+    if (wait) {
+        waiters_.emplace(&wait->node, FlockRequest { description.identifier(), kind });
+        waitq_.assert_wait(wait->node, wait->completions, WaitKind::Flock,
+            { WaitKind::Flock, file });
+    }
+    return false;
+}
+
+bool AdvisoryFileLockRegistry::try_acquire_locked(std::uint32_t file,
+    std::uint64_t owner, AdvisoryLockKind kind)
+{
+    auto& file_lock = locks_[file];
 
     if (kind == AdvisoryLockKind::Shared) {
         if (file_lock.exclusive_owner && *file_lock.exclusive_owner != owner)
@@ -114,11 +130,15 @@ void AdvisoryFileLockRegistry::release(
     if (found == locks_.end())
         return;
     const auto owner = description.identifier();
+    const bool changed = found->second.exclusive_owner == owner ||
+        found->second.shared_owners.contains(owner);
     if (found->second.exclusive_owner == owner)
         found->second.exclusive_owner.reset();
     found->second.shared_owners.erase(owner);
     if (!found->second.exclusive_owner && found->second.shared_owners.empty())
         locks_.erase(found);
+    if (changed)
+        grant_flocks_locked(description.permanent_file_id());
 }
 
 std::optional<RecordLockConflict> AdvisoryFileLockRegistry::record_conflict(
@@ -142,9 +162,25 @@ std::optional<RecordLockConflict> AdvisoryFileLockRegistry::record_conflict(
 
 bool AdvisoryFileLockRegistry::try_set_record_lock(
     std::uint32_t permanent_file_id, RecordLockOwner owner,
-    const RecordLockRange& request)
+    const RecordLockRange& request, std::optional<AdvisoryLockWait> wait)
 {
     std::lock_guard lock { mutex_ };
+    if (try_set_record_lock_locked(permanent_file_id, owner, request)) {
+        grant_record_locks_locked(permanent_file_id);
+        return true;
+    }
+    if (wait) {
+        waiters_.emplace(&wait->node, RecordRequest { owner, request });
+        waitq_.assert_wait(wait->node, wait->completions, WaitKind::RecordLock,
+            { WaitKind::RecordLock, permanent_file_id }, wait->deadline);
+    }
+    return false;
+}
+
+bool AdvisoryFileLockRegistry::try_set_record_lock_locked(
+    std::uint32_t permanent_file_id, RecordLockOwner owner,
+    const RecordLockRange& request)
+{
     auto& file = record_locks_[permanent_file_id];
     for (const auto& candidate : file) {
         if (candidate.owner != owner &&
@@ -189,12 +225,14 @@ void AdvisoryFileLockRegistry::unlock_record_lock(
         return;
     std::vector<OwnedRecordLock> replacement;
     replacement.reserve(found->second.size() + 1U);
+    bool changed = false;
     for (const auto& candidate : found->second) {
         if (candidate.owner != owner ||
             !ranges_overlap(candidate, range)) {
             replacement.push_back(candidate);
             continue;
         }
+        changed = true;
         if (candidate.start < range.start) {
             replacement.push_back(OwnedRecordLock {
                 candidate.kind, candidate.start, range.start, owner });
@@ -209,22 +247,70 @@ void AdvisoryFileLockRegistry::unlock_record_lock(
     } else {
         found->second = std::move(replacement);
     }
+    if (changed)
+        grant_record_locks_locked(permanent_file_id);
 }
 
 void AdvisoryFileLockRegistry::release_process_record_locks(
     std::uint32_t owner_pid)
 {
     std::lock_guard lock { mutex_ };
+    std::vector<std::uint32_t> changed;
     for (auto file = record_locks_.begin(); file != record_locks_.end();) {
-        std::erase_if(file->second, [owner_pid](const auto& candidate) {
-            return candidate.owner == RecordLockOwner::process(owner_pid);
-        });
-        if (file->second.empty()) {
+        if (std::erase_if(file->second, [owner_pid](const auto& candidate) {
+                return candidate.owner == RecordLockOwner::process(owner_pid);
+            }) != 0)
+            changed.push_back(file->first);
+        if (file->second.empty())
             file = record_locks_.erase(file);
-        } else {
+        else
             ++file;
+    }
+    for (const auto file : changed)
+        grant_record_locks_locked(file);
+}
+
+void AdvisoryFileLockRegistry::grant_flocks_locked(std::uint32_t file)
+{
+    const WaitEvent event { WaitKind::Flock, file };
+    const auto* waiters = waitq_.waiters(event);
+    if (!waiters)
+        return;
+    for (auto position = waiters->begin(); position != waiters->end();) {
+        auto& node = *position++;
+        const auto request = std::get<FlockRequest>(waiters_.at(&node));
+        if (try_acquire_locked(file, request.owner, request.kind)) {
+            waiters_.erase(&node);
+            waitq_.clear_wait(node, WaitResult::Awakened);
+            if (!waitq_.waiters(event))
+                return;
         }
     }
+}
+
+void AdvisoryFileLockRegistry::grant_record_locks_locked(std::uint32_t file)
+{
+    const WaitEvent event { WaitKind::RecordLock, file };
+    const auto* waiters = waitq_.waiters(event);
+    if (!waiters)
+        return;
+    for (auto position = waiters->begin(); position != waiters->end();) {
+        auto& node = *position++;
+        const auto request = std::get<RecordRequest>(waiters_.at(&node));
+        if (try_set_record_lock_locked(file, request.owner, request.range)) {
+            waiters_.erase(&node);
+            waitq_.clear_wait(node, WaitResult::Awakened);
+            if (!waitq_.waiters(event))
+                return;
+        }
+    }
+}
+
+void AdvisoryFileLockRegistry::cancel_wait(WaitNode& node)
+{
+    std::lock_guard lock { mutex_ };
+    [[maybe_unused]] const auto erased = waiters_.erase(&node);
+    assert(erased == 1U);
 }
 
 } // namespace ilemu::bsd
@@ -488,7 +574,6 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
     if (guest->type == darwin::record_lock::unlock) {
         shared_state_->advisory_file_locks->unlock_record_lock(
             permanent_file_id, owner, range);
-        shared_state_->note_io_event_transition();
         output_.write("[vfs] fcntl unlock pid=" + std::to_string(process_.pid) +
                       " fd=" + std::to_string(fd) + "\n");
         bsd_success(cpu, 0);
@@ -506,8 +591,16 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
         bsd_error(cpu, bsd_support::bad_file_descriptor);
         return true;
     }
+    const bool blocking = command != darwin::fcntl_command::set_record_lock &&
+        command != darwin::fcntl_command::set_ofd_lock;
+    auto& record = thread_wait_record(cpu.processor_id());
+    record.continuation = PendingRecordLock { fd, permanent_file_id, range,
+        cpu.processor_id(), owner, description, deadline };
     if (shared_state_->advisory_file_locks->try_set_record_lock(
-            permanent_file_id, owner, range)) {
+            permanent_file_id, owner, range, blocking
+                ? std::optional { bsd::AdvisoryLockWait { record, wait_completions_, deadline } }
+                : std::nullopt)) {
+        record.continuation = std::monostate {};
         output_.write(
             "[vfs] fcntl lock pid=" + std::to_string(process_.pid) +
             " fd=" + std::to_string(fd) + " mode=" +
@@ -516,17 +609,13 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
         bsd_success(cpu, 0);
         return true;
     }
-    if (command == darwin::fcntl_command::set_record_lock ||
-        command == darwin::fcntl_command::set_ofd_lock) {
+    if (!blocking) {
+        record.continuation = std::monostate {};
         bsd_error(cpu, bsd_support::would_block);
         return true;
     }
 
     record_bsd_sleep();
-    pending_record_locks_[cpu.processor_id()] =
-        PendingRecordLock { fd, permanent_file_id, range, cpu.processor_id(),
-            owner, description, deadline };
-    process_.waiting_for_events = true;
     output_.write("[vfs] fcntl lock wait pid=" + std::to_string(process_.pid) +
                   " fd=" + std::to_string(fd) + "\n");
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
@@ -549,7 +638,6 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_locking(
 
     if ((how & darwin::flock_operation::unlock) != 0) {
         shared_state_->advisory_file_locks->release(*description);
-        shared_state_->note_io_event_transition();
         output_.write("[vfs] flock unlock pid=" + std::to_string(process_.pid) +
                       " fd=" + std::to_string(fd) + "\n");
         bsd_success(cpu, 0);
@@ -568,7 +656,13 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_locking(
         return true;
     }
 
-    if (shared_state_->advisory_file_locks->try_acquire(*description, *kind)) {
+    const bool blocking = (how & darwin::flock_operation::non_blocking) == 0;
+    auto& record = thread_wait_record(cpu.processor_id());
+    record.continuation = PendingFlock { fd, *kind, description, cpu.processor_id() };
+    if (shared_state_->advisory_file_locks->try_acquire(*description, *kind,
+            blocking ? std::optional { bsd::AdvisoryLockWait { record, wait_completions_, {} } }
+                     : std::nullopt)) {
+        record.continuation = std::monostate {};
         output_.write(
             "[vfs] flock acquired pid=" + std::to_string(process_.pid) +
             " fd=" + std::to_string(fd) + " mode=" +
@@ -579,15 +673,13 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_locking(
         return true;
     }
 
-    if ((how & darwin::flock_operation::non_blocking) != 0) {
+    if (!blocking) {
+        record.continuation = std::monostate {};
         bsd_error(cpu, bsd_support::would_block);
         return true;
     }
 
     record_bsd_sleep();
-    pending_flocks_[cpu.processor_id()] =
-        PendingFlock { fd, *kind, description, cpu.processor_id() };
-    process_.waiting_for_events = true;
     output_.write("[vfs] flock wait pid=" + std::to_string(process_.pid) +
                   " fd=" + std::to_string(fd) + "\n");
     cpu.halt(Dynarmic::HaltReason::UserDefined5);

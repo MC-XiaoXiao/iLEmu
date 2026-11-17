@@ -44,37 +44,29 @@ void CompatibilityKernel::dispatch_bsd_signal_wait(Cpu& cpu)
     }
     record_bsd_sleep();
     signal_state_.begin_wait(processor, signals);
-    pending_signal_waits_[processor] = { signals, output_address, std::nullopt, std::nullopt };
-    process_.waiting_for_events = true;
+    auto& record = thread_wait_record(processor);
+    record.continuation = PendingSignalWait { signals, output_address };
+    shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::SignalWait,
+        { WaitKind::SignalWait, reinterpret_cast<std::uintptr_t>(&record) });
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
 
-bool CompatibilityKernel::complete_signal_wait(Cpu& cpu, bool interrupted)
+void CompatibilityKernel::finish_signal_wait(WaitRecord& record,
+    std::optional<std::uint32_t> selected, std::uint32_t error)
 {
-    const auto processor = cpu.processor_id();
-    const auto found = pending_signal_waits_.find(processor);
-    if (found == pending_signal_waits_.end())
-        return false;
-    const auto pending = found->second;
-    if (!pending.selected && !pending.interruption_result && !interrupted)
-        return false;
-    signal_state_.resume(processor);
-    pending_signal_waits_.erase(found);
-    const auto error = pending.interruption_result.value_or(
-        interrupted ? darwin::error::interrupted : 0U);
-    if (error != 0 && signal_state_.wait_reports_interrupt()) {
-        bsd_error(cpu, error);
-    } else {
-        // 792/1228 convert EINTR to success using the saved uu_sigwait set;
-        // 1456+ returns EINTR. All epochs convert ERESTART to success.
-        const auto signal = pending.selected.value_or(
+    const auto& pending = std::get<PendingSignalWait>(record.continuation);
+    const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
+    // kern_sig.c: sigwait consumes before copyout; legacy kernels convert EINTR
+    // to success, and all supported kernels convert ERESTART to success.
+    if (error == 0U || !signal_state_.wait_reports_interrupt()) {
+        const auto signal = selected.value_or(
             static_cast<std::uint32_t>(std::countr_zero(pending.signals)) + 1U);
-        signal_state_.consume(processor, 1U << (signal - 1U));
-        return_waited_signal(cpu, signal, pending.output_address);
+        signal_state_.consume(record.processor, 1U << (signal - 1U));
+        error = pending.output_address != 0 && !memory_.write32(pending.output_address, signal)
+            ? darwin::error::bad_address : 0U;
     }
-    process_.waiting_for_events = false;
-    cpu.clear_halt();
-    return true;
+    shared_state_->waitq.clear_wait(record,
+        selected ? WaitResult::Awakened : WaitResult::Interrupted, error);
 }
 
 } // namespace ilemu

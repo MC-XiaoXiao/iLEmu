@@ -58,6 +58,7 @@ std::shared_ptr<ProcessImagePreparation> HostProcessImagePreparer::prepare(
                 request->error_ = 8; // ENOEXEC
             }
             request->ready_.store(true, std::memory_order_release);
+            request->completion_.complete();
         });
     return task ? request : nullptr;
 }

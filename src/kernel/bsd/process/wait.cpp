@@ -11,19 +11,13 @@
 
 namespace ilemu {
 
-bool CompatibilityKernel::try_wait(Cpu& cpu, PendingWait& request)
+std::optional<CompatibilityKernel::ChildWaitResult>
+CompatibilityKernel::try_wait_locked(const PendingWait& request)
 {
     // XNU kern_exit.c holds a child busy from selection through copyout and
     // reaping. Keep that ownership here instead of splitting it between the
     // syscall and runtime poller; a copyout error must retain the zombie.
-    std::lock_guard lock { shared_state_->mach_mutex };
-    auto& generation = shared_state_->processes.at(process_.pid).child_wait_generation;
-    // Native wait4 sleeps on the parent process. A continued flag alone
-    // does not wake that channel; unrelated scheduler polling must not do so.
-    if (request.wake_generation == generation)
-        return false;
     const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
-    request.wake_generation = generation;
     const bool information = request.information_selector.has_value();
     const bool observe = information && (request.options & 0x20U); // WNOWAIT
     const auto contract = shared_state_->darwin_version;
@@ -59,24 +53,21 @@ bool CompatibilityKernel::try_wait(Cpu& cpu, PendingWait& request)
                     : identified ? pid : 0U;
                 const auto code = continued ? 6U : identified ? 5U : 0U;
                 if (!copy_information(event_pid, code, record.child_wait_status.stop_signal()))
-                    bsd_error(cpu, darwin::error::bad_address);
+                    return ChildWaitResult { 0, darwin::error::bad_address };
                 else {
                     // waitid consumes only after successful copyout.
                     if (!observe)
                         record.child_wait_status.consume(*event);
-                    bsd_success(cpu, 0);
+                    return ChildWaitResult { 0 };
                 }
-                return true;
             }
             const auto status = record.child_wait_status.take(record.signal_stopped,
                 request.options);
             if (status) {
                 if (request.status_address != 0 &&
                     !memory_.write32(request.status_address, *status))
-                    bsd_error(cpu, darwin::error::bad_address);
-                else
-                    bsd_success(cpu, pid);
-                return true;
+                    return ChildWaitResult { 0, darwin::error::bad_address };
+                return ChildWaitResult { pid };
             }
             continue;
         }
@@ -92,17 +83,14 @@ bool CompatibilityKernel::try_wait(Cpu& cpu, PendingWait& request)
                   status >> 8U)
             : request.status_address == 0 || memory_.write32(request.status_address, status);
         if (!copied) {
-            bsd_error(cpu, darwin::error::bad_address);
-            return true;
+            return ChildWaitResult { 0, darwin::error::bad_address };
         }
         if (observe) {
-            bsd_success(cpu, 0);
-            return true;
+            return ChildWaitResult { 0 };
         }
         if (request.resource_usage_address != 0 &&
             !record.exit_resource_usage.copyout(memory_, request.resource_usage_address)) {
-            bsd_error(cpu, darwin::error::bad_address);
-            return true;
+            return ChildWaitResult { 0, darwin::error::bad_address };
         }
         shared_state_->processes.at(process_.pid).children_resource_usage.add(
             record.exit_resource_usage);
@@ -112,24 +100,17 @@ bool CompatibilityKernel::try_wait(Cpu& cpu, PendingWait& request)
             shared_state_->processes.end(), [this](const auto& entry) {
                 return entry.second.parent_pid == process_.pid;
             });
-        if (no_children)
-            ++generation;
         if (no_children && signal_state_.needs_last_child_check(request.processor))
             signal_state_.reaped_last_child(request.processor);
-        bsd_success(cpu, information ? 0U : pid);
-        return true;
+        return ChildWaitResult { information ? 0U : pid };
     }
     if (!has_child) {
-        bsd_error(cpu, darwin::error::no_child_process);
-        return true;
+        return ChildWaitResult { 0, darwin::error::no_child_process };
     }
     if (request.options & 1U) { // WNOHANG
-        bsd_success(cpu, 0);
-        return true;
+        return ChildWaitResult { 0 };
     }
-    // Native msleep0 entry counts; the generation guard excludes host polling.
-    ++shared_state_->processes.at(process_.pid).voluntary_context_switches;
-    return false;
+    return std::nullopt;
 }
 
 void CompatibilityKernel::dispatch_wait(Cpu& cpu, bool information)
@@ -153,27 +134,51 @@ void CompatibilityKernel::dispatch_wait(Cpu& cpu, bool information)
         target = static_cast<std::int32_t>(0U - process_.membership->group());
     PendingWait request { target, registers[information ? 2 : 1],
         information ? 0U : registers[3], registers[information ? 3 : 2],
-        cpu.processor_id(), std::nullopt,
+        cpu.processor_id(),
         information ? std::optional { registers[0] } : std::nullopt };
-    if (try_wait(cpu, request))
+    std::lock_guard lock { shared_state_->mach_mutex };
+    if (const auto result = try_wait_locked(request)) {
+        if (result->error)
+            bsd_error(cpu, result->error);
+        else
+            bsd_success(cpu, result->value);
+        complete_child_waits_locked();
         return;
-    pending_waits_.insert_or_assign(cpu.processor_id(), request);
-    process_.waiting_for_events = true;
+    }
+    ++shared_state_->processes.at(process_.pid).voluntary_context_switches;
+    auto& record = thread_wait_record(cpu.processor_id());
+    record.continuation = request;
+    shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::Child,
+        { WaitKind::Child, process_.pid });
     bsd_success(cpu, 0);
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
 
-bool CompatibilityKernel::complete_wait(Cpu& cpu)
+void CompatibilityKernel::complete_child_waits_locked()
 {
-    if (process_.exited)
-        return false;
-    const auto pending = pending_waits_.find(cpu.processor_id());
-    if (pending == pending_waits_.end() || !try_wait(cpu, pending->second))
-        return false;
-    pending_waits_.erase(pending);
-    pending_bsd_entries_.erase(cpu.processor_id());
-    process_.waiting_for_events = !pending_waits_.empty();
-    return true;
+    const WaitEvent event { WaitKind::Child, process_.pid };
+    bool completed;
+    do {
+        completed = false;
+        const auto* waiters = shared_state_->waitq.waiters(event);
+        if (!waiters)
+            return;
+        for (auto position = waiters->begin(); position != waiters->end();) {
+            auto& record = static_cast<WaitRecord&>(*position++);
+            auto& request = std::get<PendingWait>(record.continuation);
+            if (const auto result = try_wait_locked(request)) {
+                request.error = result->error;
+                shared_state_->waitq.clear_wait(record, WaitResult::Awakened,
+                    result->value);
+                completed = true;
+                if (!shared_state_->waitq.waiters(event))
+                    return;
+            }
+        }
+    } while (completed);
+    const auto* waiters = shared_state_->waitq.waiters(event);
+    shared_state_->processes.at(process_.pid).voluntary_context_switches +=
+        static_cast<std::uint32_t>(waiters->size());
 }
 
 } // namespace ilemu

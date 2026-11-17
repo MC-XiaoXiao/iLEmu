@@ -1114,7 +1114,6 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     last_delivered_graphics_inputs_.clear();
     disabled_thread_signals_.clear();
     pending_thread_aborts_.clear();
-    pending_waits_.clear();
     pending_bsd_entries_.clear();
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
@@ -1134,22 +1133,12 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     pending_host_readiness_.clear();
     host_socket_watches_.clear();
     closed_host_socket_waits_.clear();
-    pending_file_renames_.clear();
-    pending_filesystem_dispatches_.clear();
-    pending_file_mappings_.clear();
-    pending_file_page_faults_.clear();
-    pending_process_images_.clear();
     pending_baseband_writes_.clear();
     pending_unix_accepts_.clear();
-    pending_flocks_.clear();
-    pending_record_locks_.clear();
     pending_polls_.clear();
     pending_selects_.clear();
-    pending_timers_.clear();
     cancel_thread_waits();
     clear_ulock_waits();
-    pending_signal_suspends_.clear();
-    pending_signal_waits_.clear();
     scheduler_yields_.clear();
     scheduler_handoffs_.clear();
     aio_completions_.clear();
@@ -1405,7 +1394,6 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         record.pid_suspended = false;
         record.signal_stopped = false;
         record.child_wait_status = { };
-        record.child_wait_generation = 0;
         record.voluntary_context_switches = 0;
         // A reused PID denotes a new task. Ordinary exec retains its history.
         if (record.exited) {
@@ -1806,6 +1794,7 @@ CompatibilityKernel::pending_event_poll_candidates()
     HostSocketEvents::instance().commit();
     service_completed_file_renames();
     service_file_io();
+    service_host_wait_completions();
     opengles_hle_.service_graphics_completions(!process_.exited);
     mbx2d_hle_.service_graphics_completions();
     mobile_framebuffer_hle_.service_graphics_completions();
@@ -1881,12 +1870,7 @@ CompatibilityKernel::pending_event_poll_candidates()
     const auto sample_deadline = hid_event_system_hle_.next_sample_deadline();
     const auto sample_due = sample_deadline && guest_now >= *sample_deadline;
     const auto host_probe_due = host_now >= pending_event_host_probe_;
-    // Page input publishes readiness before waking the host wait. Only its
-    // owning process needs to revisit a cached negative observation.
-    const auto file_page_ready = std::any_of(pending_file_page_faults_.begin(),
-        pending_file_page_faults_.end(),
-        [](const auto& pending) { return pending.second.read->ready(); });
-    if (!file_page_ready && !graphics_changed && !topology_changed && !readiness_changed &&
+    if (!graphics_changed && !topology_changed && !readiness_changed &&
         !deadline_due && !sample_due && !host_probe_due) {
         // Keep the captured outer generation, not a later producer snapshot.
         // A racing enqueue will still differ on the next scheduler pass.
@@ -2070,8 +2054,10 @@ std::optional<std::chrono::steady_clock::time_point>
 CompatibilityKernel::next_host_event_poll_deadline()
 {
     std::lock_guard lock { mutex_ };
-    if (shared_state_->file_io.owns(process_.pid))
-        return std::chrono::steady_clock::now() + std::chrono::microseconds { 100 };
+    if (shared_state_->file_io.needs_service(process_.pid) ||
+        shared_state_->file_rename_host_completions->pending() ||
+        host_completions_->pending() || !wait_completions_.ready().empty())
+        return std::chrono::steady_clock::now();
     if (pending_event_processors_.empty())
         return std::nullopt;
     // A syscall or another task can change readiness after the last poll.
@@ -2098,25 +2084,13 @@ bool CompatibilityKernel::has_pending_event_locked(
            exception_delivery_.waiting(processor) ||
            pending_mach_sends_.contains(processor) ||
            pending_mach_receives_.contains(processor) ||
-           pending_record_locks_.contains(processor) ||
-           pending_flocks_.contains(processor) ||
            pending_host_readiness_.contains(processor) ||
            pending_host_connects_.contains(processor) ||
            pending_host_accepts_.contains(processor) ||
            pending_host_writes_.contains(processor) ||
-           pending_file_ios_.contains(processor) ||
-           pending_aio_suspends_.contains(processor) ||
-           pending_file_renames_.contains(processor) ||
-           pending_filesystem_dispatches_.contains(processor) ||
-           pending_file_mappings_.contains(processor) ||
-           pending_file_page_faults_.contains(processor) ||
-           pending_process_images_.contains(processor) ||
            pending_baseband_writes_.contains(processor) ||
            pending_unix_accepts_.contains(processor) ||
            thread_wait_kind(processor) != WaitKind::None ||
-           pending_signal_suspends_.contains(processor) ||
-           pending_signal_waits_.contains(processor) ||
-           pending_timers_.contains(processor) ||
            pending_selects_.contains(processor) ||
            pending_polls_.contains(processor) ||
            pending_socket_reads_.contains(processor) ||
@@ -2129,7 +2103,7 @@ void CompatibilityKernel::refresh_pending_event_processor_locked(
 {
     refresh_host_socket_watches(processor);
     const auto event = has_pending_event_locked(processor);
-    const auto blocked = event || pending_waits_.contains(processor);
+    const auto blocked = event;
     // Reuse the continuation walk: ordinary BSD calls retain no snapshot or
     // heap allocation. Preserve the outer entry before syscall(0) shifts its
     // arguments or a blocking handler publishes a provisional return value.
@@ -2174,33 +2148,20 @@ bool CompatibilityKernel::pending_io_wait_ignores_mach_locked(
     // Descriptor receives use I/O generations, host probes and deadlines,
     // independently of Mach queues. Pthread/user-lock wakes invalidate only
     // the selected thread's negative observation before scheduler callbacks.
-    // Ordinary clock waits depend only on their retained deadline. Bootstrap
-    // retries also observe service registration and must keep their Mach probe.
     if (pending_socket_reads_.contains(processor) ||
         pending_recvmsgs_.contains(processor))
         return true;
-    const auto timer = pending_timers_.find(processor);
-    return timer != pending_timers_.end() && !timer->second.bootstrap_retry;
+    return false;
 }
 
 bool CompatibilityKernel::pending_io_poll_required_locked(
     std::size_t processor)
 {
-    if (const auto fault = pending_file_page_faults_.find(processor);
-        fault != pending_file_page_faults_.end())
-        return fault->second.read->ready();
     const auto cached = pending_io_poll_cache_.find(processor);
     if (cached == pending_io_poll_cache_.end())
         return true;
     if (cached->second.io_generation !=
         io_event_generation_snapshot_locked()) {
-        // Ordinary clock waits depend on time, not unrelated device I/O.
-        // Bootstrap retries and deferred aborts also have non-timer wakes.
-        if (const auto timer = pending_timers_.find(processor);
-            timer != pending_timers_.end() && !timer->second.bootstrap_retry &&
-            !pending_thread_aborts_.contains(processor)) {
-            return shared_state_->clock.now() >= timer->second.deadline;
-        }
         return true;
     }
     const auto mach_generation =
@@ -2297,17 +2258,6 @@ CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
             }
         }
     };
-    if (const auto found = pending_aio_suspends_.find(processor);
-        found != pending_aio_suspends_.end())
-        consider(found->second.deadline);
-    if (const auto found = pending_timers_.find(processor);
-        found != pending_timers_.end()) {
-        consider(found->second.deadline);
-    }
-    if (const auto found = pending_record_locks_.find(processor);
-        found != pending_record_locks_.end()) {
-        consider(found->second.deadline);
-    }
     if (const auto found = pending_kevents_.find(processor);
         found != pending_kevents_.end()) {
         consider(found->second.deadline);
@@ -2354,14 +2304,7 @@ CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
 bool CompatibilityKernel::pending_io_requires_host_poll_locked(
     std::size_t processor) const
 {
-    if (pending_file_ios_.contains(processor) ||
-        pending_aio_suspends_.contains(processor) ||
-        pending_file_mappings_.contains(processor) ||
-        pending_file_page_faults_.contains(processor) ||
-        pending_process_images_.contains(processor) ||
-        pending_file_renames_.contains(processor) ||
-        pending_filesystem_dispatches_.contains(processor) ||
-        pending_baseband_writes_.contains(processor)) {
+    if (pending_baseband_writes_.contains(processor)) {
         return true;
     }
     if (const auto found = pending_socket_reads_.find(processor);
@@ -2416,6 +2359,27 @@ CompatibilityKernel::take_last_delivered_graphics_input(std::size_t processor)
     const auto sequence = found->second;
     last_delivered_graphics_inputs_.erase(found);
     return sequence;
+}
+
+void CompatibilityKernel::wait_on_timer(Cpu& cpu, PendingTimer pending)
+{
+    std::lock_guard lock { shared_state_->mach_mutex };
+    auto& record = thread_wait_record(cpu.processor_id());
+    const auto deadline = pending.deadline;
+    auto object = reinterpret_cast<std::uintptr_t>(&record);
+    bool ready = false;
+    if (pending.bootstrap_retry) {
+        const auto& generation = shared_state_->bootstrap_service_generations.at(
+            pending.bootstrap_retry->service_name);
+        object = reinterpret_cast<std::uintptr_t>(&generation);
+        ready = generation != pending.bootstrap_retry->observed_generation;
+    }
+    record.continuation = std::move(pending);
+    shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::Timer,
+        { WaitKind::Timer, object }, deadline);
+    if (ready)
+        shared_state_->waitq.clear_wait(record, WaitResult::Awakened);
+    cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
 
 void CompatibilityKernel::complete_timer(Cpu& cpu, const PendingTimer& pending,
@@ -2479,54 +2443,6 @@ bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
     }
     if (timer_topology_changed)
         note_timer_deadline_transition();
-    if (pending_signal_waits_.contains(cpu.processor_id()))
-        return complete_signal_wait(cpu);
-    if (const auto pending = pending_signal_suspends_.find(cpu.processor_id());
-        pending != pending_signal_suspends_.end() &&
-        pending->second.interrupted) {
-        bsd_error(cpu, darwin::error::interrupted);
-        signal_state_.resume(cpu.processor_id());
-        pending_signal_suspends_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_record_locks_.find(cpu.processor_id());
-        pending != pending_record_locks_.end()) {
-        const auto acquired = shared_state_->advisory_file_locks->try_set_record_lock(
-            pending->second.permanent_file_id, pending->second.owner,
-            pending->second.range);
-        const auto expired = pending->second.deadline &&
-            shared_state_->clock.now() >= *pending->second.deadline;
-        if (!acquired && !expired)
-            return false;
-        if (acquired) {
-            output_.write(
-                "[vfs] fcntl lock wake pid=" + std::to_string(process_.pid) +
-                " fd=" + std::to_string(pending->second.fd) + "\n");
-            bsd_success(cpu, 0);
-        } else {
-            bsd_error(cpu, 60U); // ETIMEDOUT
-        }
-        pending_record_locks_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_flocks_.find(cpu.processor_id());
-        pending != pending_flocks_.end()) {
-        if (!shared_state_->advisory_file_locks->try_acquire(
-                *pending->second.description, pending->second.kind)) {
-            return false;
-        }
-        output_.write("[vfs] flock wake pid=" + std::to_string(process_.pid) +
-                      " fd=" + std::to_string(pending->second.fd) + "\n");
-        bsd_success(cpu, 0);
-        pending_flocks_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
     if (const auto pending = pending_host_connects_.find(cpu.processor_id());
         pending != pending_host_connects_.end()) {
         const auto host = host_sockets_.find(pending->second.fd);
@@ -2562,27 +2478,6 @@ bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
         cpu.clear_halt();
         return true;
     }
-    if (pending_file_ios_.contains(cpu.processor_id()))
-        return deliver_pending_file_io(cpu);
-    if (pending_aio_suspends_.contains(cpu.processor_id()))
-        return deliver_pending_aio_suspend(cpu);
-    if (pending_process_images_.contains(cpu.processor_id()))
-        return deliver_pending_process_image(cpu);
-    if (const auto pending = pending_file_page_faults_.find(cpu.processor_id());
-        pending != pending_file_page_faults_.end()) {
-        if (!pending->second.read->ready())
-            return false;
-        cpu.complete_file_page_fault(pending->second);
-        pending_file_page_faults_.erase(pending);
-        process_.waiting_for_events = false;
-        return true;
-    }
-    if (pending_file_mappings_.contains(cpu.processor_id()))
-        return deliver_pending_file_mapping(cpu);
-    if (pending_filesystem_dispatches_.contains(cpu.processor_id()))
-        return deliver_pending_filesystem_dispatch(cpu);
-    if (pending_file_renames_.contains(cpu.processor_id()))
-        return deliver_pending_file_rename(cpu);
     if (const auto pending = pending_host_writes_.find(cpu.processor_id());
         pending != pending_host_writes_.end()) {
         const auto options = pending->second.options;
@@ -2662,35 +2557,6 @@ bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
     }
     if (thread_wait_kind(cpu.processor_id()) != WaitKind::None)
         return complete_thread_wait(cpu);
-    if (const auto timer = pending_timers_.find(cpu.processor_id());
-        timer != pending_timers_.end()) {
-        bool bootstrap_ready = false;
-        if (timer->second.bootstrap_retry) {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
-            const auto generation =
-                shared_state_->bootstrap_service_generations.find(
-                    timer->second.bootstrap_retry->service_name);
-            bootstrap_ready =
-                generation !=
-                    shared_state_->bootstrap_service_generations.end() &&
-                generation->second >
-                    timer->second.bootstrap_retry->observed_generation;
-        }
-        if (shared_state_->clock.now() < timer->second.deadline &&
-            !bootstrap_ready) {
-            return false;
-        }
-        const auto pending = timer->second;
-        pending_timers_.erase(timer);
-        process_.waiting_for_events = false;
-        if (bootstrap_ready) {
-            output_.write("[timer] bootstrap-retry-ready pid=" +
-                          std::to_string(process_.pid) + " service=" +
-                          pending.bootstrap_retry->service_name + "\n");
-        }
-        complete_timer(cpu, pending, darwin::mach::success);
-        return true;
-    }
     if (const auto pending = pending_selects_.find(cpu.processor_id());
         pending != pending_selects_.end()) {
         std::uint32_t ready_count = 0;
@@ -2890,30 +2756,30 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
 {
     if (const auto sequence = userland_hle_.pending_call_sequence(processor))
         return "graphics-hle(sequence=" + std::to_string(*sequence) + ")";
-    if (const auto pending = pending_file_ios_.find(processor); pending != pending_file_ios_.end())
-        return "file-io(fd=" + std::to_string(pending->second->descriptor) + ")";
-    if (pending_aio_suspends_.contains(processor))
+    if (thread_wait_kind(processor) == WaitKind::FileIo)
+        return "file-io(fd=" + std::to_string(
+            std::get<std::shared_ptr<FileIoOperation>>(thread_waits_[processor]->continuation)->descriptor) + ")";
+    if (thread_wait_kind(processor) == WaitKind::AioSuspend)
         return "aio_suspend";
-    if (pending_file_renames_.contains(processor))
+    if (thread_wait_kind(processor) == WaitKind::FileRename)
         return "rename";
-    if (pending_filesystem_dispatches_.contains(processor))
+    if (thread_wait_kind(processor) == WaitKind::FilesystemDispatch)
         return "filesystem namespace";
-    if (pending_process_images_.contains(processor))
+    if (thread_wait_kind(processor) == WaitKind::ProcessImage)
         return "process-image";
-    if (const auto pending = pending_file_page_faults_.find(processor);
-        pending != pending_file_page_faults_.end())
-        return "file-page(address=" + std::to_string(pending->second.address) + ")";
-    if (const auto pending = pending_file_mappings_.find(processor);
-        pending != pending_file_mappings_.end()) {
-        return "mmap(fd=" + std::to_string(pending->second.arguments[4]) + ")";
+    if (thread_wait_kind(processor) == WaitKind::FilePageFault)
+        return "file-page(address=" + std::to_string(
+            std::get<FilePageFault>(thread_waits_[processor]->continuation).address) + ")";
+    if (thread_wait_kind(processor) == WaitKind::FileMapping)
+        return "mmap(fd=" + std::to_string(
+            std::get<PendingFileMapping>(thread_waits_[processor]->continuation).arguments[4]) + ")";
+    if (thread_wait_kind(processor) == WaitKind::Flock) {
+        const auto* pending = &std::get<PendingFlock>(thread_waits_[processor]->continuation);
+        return "flock(fd=" + std::to_string(pending->fd) + ")";
     }
-    if (const auto pending = pending_flocks_.find(processor);
-        pending != pending_flocks_.end()) {
-        return "flock(fd=" + std::to_string(pending->second.fd) + ")";
-    }
-    if (const auto pending = pending_record_locks_.find(processor);
-        pending != pending_record_locks_.end()) {
-        const auto& wait = pending->second;
+    if (thread_wait_kind(processor) == WaitKind::RecordLock) {
+        const auto* pending = &std::get<PendingRecordLock>(thread_waits_[processor]->continuation);
+        const auto& wait = *pending;
         const auto file = file_descriptors_.find(wait.fd);
         const auto conflict = shared_state_->advisory_file_locks->record_conflict(
             wait.permanent_file_id, wait.owner, wait.range);
@@ -2954,9 +2820,9 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
         pending != pending_unix_accepts_.end()) {
         return "accept(fd=" + std::to_string(pending->second.fd) + ")";
     }
-    if (pending_signal_suspends_.contains(processor))
+    if (thread_wait_kind(processor) == WaitKind::SignalSuspend)
         return "sigsuspend";
-    if (pending_signal_waits_.contains(processor))
+    if (thread_wait_kind(processor) == WaitKind::SignalWait)
         return "sigwait";
     if (thread_wait_kind(processor) == WaitKind::Semaphore) {
         const auto& pending = std::get<PendingSemaphoreWait>(thread_waits_[processor]->continuation);
@@ -2985,10 +2851,10 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
         const auto& pending = std::get<PendingUlockWait>(thread_waits_[processor]->continuation);
         return "ulock(address=" + std::to_string(pending.address) + ")";
     }
-    if (const auto timer = pending_timers_.find(processor);
-        timer != pending_timers_.end()) {
+    if (thread_wait_kind(processor) == WaitKind::Timer) {
+        const auto& timer = std::get<PendingTimer>(thread_waits_[processor]->continuation);
         const auto operation = [&] {
-            switch (timer->second.kind) {
+            switch (timer.kind) {
             case PendingTimerKind::MachWaitUntil:
                 return "mach_wait_until";
             case PendingTimerKind::ThreadSwitch:
@@ -2999,7 +2865,7 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
             return "timer";
         }();
         return std::string { operation } +
-               "(deadline=" + std::to_string(timer->second.deadline) + ")";
+               "(deadline=" + std::to_string(timer.deadline) + ")";
     }
     if (const auto pending = pending_selects_.find(processor);
         pending != pending_selects_.end()) {
@@ -3080,10 +2946,9 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
         }
         return reason + ")";
     }
-    if (const auto pending = pending_waits_.find(processor);
-        pending != pending_waits_.end()) {
-        return "wait4(target=" + std::to_string(pending->second.target_pid) +
-               ")";
+    if (thread_wait_kind(processor) == WaitKind::Child) {
+        const auto& pending = std::get<PendingWait>(thread_waits_[processor]->continuation);
+        return "wait4(target=" + std::to_string(pending.target_pid) + ")";
     }
     return process_.waiting_for_events ? "generic-event" : "none";
 }
@@ -3117,14 +2982,6 @@ CompatibilityKernel::timer_deadline_snapshot(
 
     if (!local_timer_deadline_cache_valid_) {
         std::optional<std::uint64_t> local_deadline;
-        for (const auto& [processor, timer] : pending_timers_) {
-            static_cast<void>(processor);
-            consider(local_deadline, timer.deadline);
-        }
-        for (const auto& [processor, wait] : pending_record_locks_) {
-            static_cast<void>(processor);
-            consider(local_deadline, wait.deadline);
-        }
         for (const auto& [processor, wait] : pending_kevents_) {
             static_cast<void>(wait);
             consider(local_deadline, pending_io_deadline_locked(processor));
@@ -3624,7 +3481,6 @@ void CompatibilityKernel::inherit_process_state(
     child_record.task_resume_port = 0;
     child_record.signal_stopped = false;
     child_record.child_wait_status = { };
-    child_record.child_wait_generation = 0;
     child_record.voluntary_context_switches = 0;
     child_record.children_resource_usage = { };
     child_record.exit_resource_usage = { };

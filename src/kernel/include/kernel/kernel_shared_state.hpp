@@ -232,10 +232,10 @@ struct PendingWait {
     std::uint32_t resource_usage_address { };
     std::uint32_t options { };
     std::size_t processor { };
-    std::optional<std::uint64_t> wake_generation;
     // wait4 uses signed pid/group selection; waitid preserves literal zero
     // IDs and treats unrecognized id types as P_ALL, as native XNU does.
     std::optional<std::uint32_t> information_selector;
+    std::uint32_t error { };
 
     [[nodiscard]] bool matches(std::uint32_t pid, std::uint32_t group) const noexcept
     {
@@ -328,6 +328,8 @@ struct PendingFileRename {
     std::filesystem::path destination;
     std::shared_ptr<HostFileRenameRequest> request;
     std::atomic<bool> published { false };
+    std::uint32_t error { };
+    HostCompletionSource completion;
 };
 
 struct PendingHostWrite {
@@ -423,16 +425,9 @@ struct PendingUlockWait {
     UlockWaitIndex::iterator priority_position;
 };
 
-struct PendingSignalSuspend {
-    bool interrupted { };
-};
-
 struct PendingSignalWait {
     std::uint32_t signals { };
     std::uint32_t output_address { };
-    std::optional<std::uint32_t> selected;
-    // Zero represents PCATCH's ERESTART, which sigwait converts to success.
-    std::optional<std::uint32_t> interruption_result;
 };
 
 enum class PendingTimerKind {
@@ -844,7 +839,6 @@ struct KernelSharedState {
         // join facts from two different processes that share a PID.
         std::uint64_t incarnation { };
         std::uint64_t parent_incarnation { };
-        std::uint64_t child_wait_generation { };
         std::uint32_t voluntary_context_switches { };
         ProcessResourceUsage children_resource_usage;
         ProcessResourceUsage exit_resource_usage;
@@ -2022,7 +2016,7 @@ struct KernelSharedState {
     // registration and the next scheduler poll cannot be lost.
     std::unordered_map<std::uint32_t, ProcessKeventState> process_kevent_states;
     std::shared_ptr<bsd::AdvisoryFileLockRegistry> advisory_file_locks {
-        std::make_shared<bsd::AdvisoryFileLockRegistry>()
+        std::make_shared<bsd::AdvisoryFileLockRegistry>(waitq)
     };
     std::shared_ptr<DarwinPsynchRuntime> psynch_runtime {
         std::make_shared<DarwinPsynchRuntime>(waitq)
@@ -2363,6 +2357,8 @@ struct KernelSharedState {
     // Completion survives the originating thread/process, including slot reuse.
     std::mutex file_rename_completions_mutex;
     std::deque<std::shared_ptr<PendingFileRename>> file_rename_completions;
+    std::shared_ptr<HostCompletionQueue> file_rename_host_completions {
+        std::make_shared<HostCompletionQueue>() };
     std::shared_ptr<HostFileMappingPreparer> file_mapping_preparer;
 };
 

@@ -5,13 +5,6 @@
 #include <algorithm>
 
 namespace ilemu {
-bool FileIoOperation::ready() const
-{
-    return cancelled || error ||
-           (host_work ? host_work->finished()
-            : sync_request ? sync_request->result().has_value()
-                         : request && request->ready());
-}
 bool FileIoQueue::admits(std::size_t size) const
 {
     return operations_.size() < maximum_operations &&
@@ -19,6 +12,7 @@ bool FileIoQueue::admits(std::size_t size) const
 }
 void FileIoQueue::push(std::shared_ptr<FileIoOperation> operation)
 {
+    begin_activity();
     bytes_ += operation->size;
     operations_.push_back(std::move(operation));
     if (operations_.size() == 1)
@@ -36,16 +30,20 @@ void FileIoQueue::pop()
 {
     bytes_ -= operations_.front()->size;
     operations_.pop_front();
+    advance();
     if (!operations_.empty())
         start();
 }
 void FileIoQueue::start()
 {
-    if (shared_file_writer_ && shared_file_writer_->pending())
+    if (blocked_by_writeback())
         return;
+    advance();
     auto& operation = *operations_.front();
-    if (operation.cancelled || operation.error)
+    if (operation.cancelled || operation.error) {
+        host_ready_ = true;
         return;
+    }
     if (operation.kind == FileIoOperation::Kind::HostCall) {
         if (!metadata_worker_)
             metadata_worker_ = std::make_unique<HostResourceController>();
@@ -68,21 +66,29 @@ void FileIoQueue::start()
         const auto position = operation.position.value_or(operation.cursor);
         if (operation.admit_write) {
             operation.error = operation.admit_write(position, operation.input.size());
-            if (operation.error)
+            if (operation.error) {
+                host_ready_ = true;
                 return;
+            }
         }
         operation.request = io_->submit(
             operation.description->host_descriptor(), position,
             std::move(operation.input),
             operation.kind == FileIoOperation::Kind::Write, operation.append);
     }
+    subscribe_host();
 }
 void FileIoQueue::start_ready()
 {
-    if (!operations_.empty() && !operations_.front()->committed &&
+    if (!operations_.empty() && !host_ready_ && !operations_.front()->committed &&
         !operations_.front()->request && !operations_.front()->sync_request &&
         !operations_.front()->host_work)
         start();
+}
+void FileIoQueue::continue_host()
+{
+    host_ready_ = false;
+    start();
 }
 void FileIoQueue::repeat_write(FileIoOperation& operation)
 {
@@ -93,6 +99,8 @@ void FileIoQueue::repeat_write(FileIoOperation& operation)
             std::memory_order_acquire);
     operation.request = io_->submit(operation.description->host_descriptor(),
         offset, std::move(bytes), true, false);
+    advance();
+    subscribe_host();
 }
 void FileIoQueue::cancel(const std::shared_ptr<FileIoOperation>& operation)
 {
@@ -102,12 +110,16 @@ void FileIoQueue::cancel(const std::shared_ptr<FileIoOperation>& operation)
     bytes_ -= operation->size;
     operations_.erase(found);
     operation->error = darwin::error::operation_canceled;
-    operation->committed = true;
+    operation->complete();
     operation->description.reset();
     operation->mapping_identity.reset();
     operation->input = std::vector<std::byte> { };
-    if (first && !operations_.empty())
-        start();
+    if (first) {
+        advance();
+        if (!operations_.empty())
+            start();
+    }
+    finish_service();
 }
 void FileIoQueue::abandon(std::uint32_t owner)
 {
@@ -120,14 +132,87 @@ void FileIoQueue::abandon(std::uint32_t owner)
                     operation->cancelled = true;
             }
 }
-bool FileIoQueue::owns(std::uint32_t owner) const
+void FileIoQueue::advance()
 {
-    for (const auto* list : { &operations_, &admissions_ })
-        if (std::any_of(
-                list->begin(), list->end(), [owner](const auto& operation) {
-                    return operation->owner == owner;
-                }))
+    ++generation_;
+    host_ready_ = false;
+    writer_waiting_ = false;
+}
+void FileIoQueue::subscribe_host()
+{
+    auto& operation = *operations_.front();
+    const HostCompletionToken token { 0, generation_ };
+    if (operation.error)
+        host_ready_ = true;
+    else if (operation.host_work)
+        operation.host_work->subscribe(completions_, token);
+    else if (operation.sync_request)
+        operation.sync_request->subscribe(completions_, token);
+    else
+        operation.request->subscribe(completions_, token);
+}
+void FileIoQueue::service_completions()
+{
+    if (!completions_->pending())
+        return;
+    for (const auto token : completions_->take()) {
+        if (token.generation != generation_)
+            continue;
+        if (token.processor == 0)
+            host_ready_ = true;
+        else {
+            assert(token.processor == 1);
+            writer_waiting_ = false;
+        }
+    }
+}
+bool FileIoQueue::blocked_by_writeback()
+{
+    if (writer_waiting_)
+        return true;
+    writer_waiting_ = shared_file_writer_ && shared_file_writer_->subscribe_pending(
+        completions_, { 1, generation_ });
+    return writer_waiting_;
+}
+bool FileIoQueue::needs_service(std::uint32_t owner) const
+{
+    if (completions_->pending())
+        return true;
+    if (writer_waiting_)
+        return false;
+    if (!admissions_.empty()) {
+        const auto& operation = *admissions_.front();
+        if (operation.abandoned || (operation.owner == owner && admits(operation.size)))
             return true;
-    return false;
+    }
+    if (operations_.empty())
+        return false;
+    const auto& operation = *operations_.front();
+    return (operation.owner == owner || operation.abandoned) &&
+        (host_ready_ || operation.cancelled);
+}
+void FileIoQueue::begin_activity()
+{
+    if (idle_published_) {
+        idle_event_.reset();
+        idle_published_ = false;
+    }
+}
+bool FileIoQueue::subscribe_pending(const std::shared_ptr<HostCompletionQueue>& queue,
+    HostCompletionToken token)
+{
+    if (empty())
+        return false;
+    if (!idle_event_)
+        idle_event_ = std::make_unique<HostCompletionSource>();
+    idle_event_->subscribe(queue, token);
+    return true;
+}
+void FileIoQueue::finish_service()
+{
+    if (empty() && idle_event_ && !idle_published_) {
+        idle_published_ = true;
+        idle_event_->complete();
+    }
 }
 } // namespace ilemu

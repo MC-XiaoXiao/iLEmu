@@ -17,6 +17,38 @@ void CompatibilityKernel::retire_waits()
                 { record->pid, record->processor }, true));
     }
     cancel_thread_waits();
+    host_completions_->set_wake({});
+    regular_file_open_descriptions_.clear();
+}
+
+void CompatibilityKernel::service_host_wait_completions()
+{
+    if (!host_completions_->pending())
+        return;
+    for (const auto token : host_completions_->take()) {
+        auto& record = *thread_waits_[token.processor];
+        if (record.generation != token.generation || record.result != WaitResult::Waiting)
+            continue;
+        if (record.kind == WaitKind::FilesystemDispatch) {
+            if (subscribe_filesystem_dispatch(record))
+                continue;
+        } else if (record.kind == WaitKind::FileMapping) {
+            if (shared_state_->shared_file_writer->subscribe_pending(host_completions_, token))
+                continue;
+        } else if (record.kind == WaitKind::FileIo) {
+            const auto& operation = std::get<std::shared_ptr<FileIoOperation>>(record.continuation);
+            if (const auto& sync = operation->mapping_sync) {
+                operation->result = 0;
+                operation->error = sync->succeeded() ? 0U : darwin::error::io;
+                operation->complete();
+            }
+            assert(operation->committed);
+        } else {
+            assert(record.kind == WaitKind::ProcessImage || record.kind == WaitKind::FilePageFault ||
+                record.kind == WaitKind::AioSuspend || record.kind == WaitKind::FileRename);
+        }
+        shared_state_->waitq.clear_wait(record, WaitResult::Awakened);
+    }
 }
 
 CompatibilityKernel::WaitRecord& CompatibilityKernel::thread_wait_record(
@@ -46,6 +78,15 @@ void CompatibilityKernel::cancel_thread_wait(std::size_t processor)
     if (thread_wait_kind(processor) == WaitKind::None)
         return;
     auto& record = *thread_waits_[processor];
+    if ((record.kind == WaitKind::Flock || record.kind == WaitKind::RecordLock) &&
+        record.result == WaitResult::Waiting)
+        shared_state_->advisory_file_locks->cancel_wait(record);
+    if (record.kind == WaitKind::FileIo) {
+        const auto& operation = std::get<std::shared_ptr<FileIoOperation>>(record.continuation);
+        operation->abandoned = true;
+        if (!operation->request && !operation->sync_request && !operation->host_work)
+            operation->cancelled = true;
+    }
     if (record.kind == WaitKind::Ulock)
         finish_ulock_wait(processor);
     shared_state_->waitq.cancel(record);
@@ -64,6 +105,8 @@ void CompatibilityKernel::expire_thread_waits(std::uint64_t now)
     if (!deadline || *deadline > now)
         return;
     for (auto* record : wait_completions_.due(now)) {
+        if (record->kind == WaitKind::RecordLock)
+            shared_state_->advisory_file_locks->cancel_wait(*record);
         if (record->kind == WaitKind::Psynch)
             apply_psynch_mutex_qos(shared_state_->psynch_runtime->cancel_wait(
                 { record->pid, record->processor }));
@@ -77,12 +120,17 @@ bool CompatibilityKernel::interrupt_wait_record(Cpu& cpu, WaitResult result)
 {
     auto& record = *thread_waits_[cpu.processor_id()];
     if (record.result == WaitResult::Waiting) {
+        if (record.kind == WaitKind::Flock || record.kind == WaitKind::RecordLock)
+            shared_state_->advisory_file_locks->cancel_wait(record);
         if (record.kind == WaitKind::Psynch)
             apply_psynch_mutex_qos(shared_state_->psynch_runtime->cancel_wait(
                 { record.pid, record.processor }));
         if (record.kind == WaitKind::Ulock)
             detach_ulock_wait(record);
-        shared_state_->waitq.clear_wait(record, result);
+        if (record.kind == WaitKind::SignalWait)
+            finish_signal_wait(record, std::nullopt, darwin::error::interrupted);
+        else
+            shared_state_->waitq.clear_wait(record, result);
     }
     return complete_thread_wait(cpu);
 }
@@ -92,6 +140,142 @@ bool CompatibilityKernel::complete_thread_wait(Cpu& cpu)
     auto& record = *thread_waits_[cpu.processor_id()];
     if (record.result == WaitResult::Waiting)
         return false;
+    if (record.kind == WaitKind::FilesystemDispatch) {
+        assert(record.result == WaitResult::Awakened);
+        const auto pending = std::get<PendingFilesystemDispatch>(record.continuation);
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        cpu.registers() = pending.registers;
+        cpu.clear_halt();
+        dispatch_bsd(cpu, pending.number);
+        return !has_pending_event_locked(cpu.processor_id());
+    }
+    if (record.kind == WaitKind::FileRename) {
+        assert(record.result == WaitResult::Awakened);
+        const auto operation = std::get<std::shared_ptr<PendingFileRename>>(std::move(record.continuation));
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (operation->error)
+            bsd_error(cpu, operation->error);
+        else
+            bsd_success(cpu, 0);
+        cpu.clear_halt();
+        return true;
+    }
+    if (record.kind == WaitKind::FileMapping) {
+        assert(record.result == WaitResult::Awakened);
+        auto mapping = std::get<PendingFileMapping>(std::move(record.continuation));
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        cpu.clear_halt();
+        complete_bsd_mapping(cpu, std::move(mapping));
+        return true;
+    }
+    if (record.kind == WaitKind::FileIo) {
+        const auto operation = std::get<std::shared_ptr<FileIoOperation>>(std::move(record.continuation));
+        assert(record.result == WaitResult::Awakened && operation->committed);
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (operation->error)
+            bsd_error(cpu, operation->error);
+        else
+            bsd_success(cpu, static_cast<std::uint32_t>(operation->result));
+        cpu.clear_halt();
+        return true;
+    }
+    if (record.kind == WaitKind::AioSuspend) {
+        const auto result = record.result;
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (result == WaitResult::Awakened)
+            bsd_success(cpu, 0);
+        else
+            bsd_error(cpu, result == WaitResult::TimedOut ? darwin::error::would_block
+                                                        : darwin::error::interrupted);
+        cpu.clear_halt();
+        return true;
+    }
+    if (record.kind == WaitKind::ProcessImage) {
+        assert(record.result == WaitResult::Awakened);
+        auto pending = std::get<PendingProcessImage>(std::move(record.continuation));
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        cpu.clear_halt();
+        if (const auto error = pending.preparation->error())
+            bsd_error(cpu, error == 2U ? 2U : pending.invalid_image_error);
+        else
+            pending.commit(cpu, pending.preparation->take_image());
+        return true;
+    }
+    if (record.kind == WaitKind::FilePageFault) {
+        assert(record.result == WaitResult::Awakened);
+        const auto pending = std::get<FilePageFault>(record.continuation);
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        cpu.complete_file_page_fault(pending);
+        return true;
+    }
+    if (record.kind == WaitKind::SignalWait) {
+        const auto error = record.value;
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        signal_state_.resume(cpu.processor_id());
+        if (error)
+            bsd_error(cpu, error);
+        else
+            bsd_success(cpu, 0);
+        cpu.clear_halt();
+        return true;
+    }
+    if (record.kind == WaitKind::SignalSuspend) {
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (!caught_signal_ready(cpu.processor_id()))
+            signal_state_.resume(cpu.processor_id());
+        bsd_error(cpu, darwin::error::interrupted);
+        cpu.clear_halt();
+        return true;
+    }
+    if (record.kind == WaitKind::Timer) {
+        const auto result = record.result;
+        const auto pending = std::get<PendingTimer>(record.continuation);
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (result == WaitResult::Awakened && pending.bootstrap_retry)
+            output_.line("[timer] bootstrap-retry-ready pid=" + std::to_string(process_.pid) +
+                " service=" + pending.bootstrap_retry->service_name);
+        complete_timer(cpu, pending,
+            result == WaitResult::TimedOut || result == WaitResult::Awakened ||
+                pending.kind == PendingTimerKind::ThreadSwitch
+                ? darwin::mach::success : darwin::mach::aborted);
+        return true;
+    }
+    if (record.kind == WaitKind::Flock || record.kind == WaitKind::RecordLock) {
+        const auto result = record.result;
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (result == WaitResult::Awakened)
+            bsd_success(cpu, 0);
+        else
+            bsd_error(cpu, result == WaitResult::TimedOut ? 60U : darwin::error::interrupted);
+        cpu.clear_halt();
+        return true;
+    }
+    if (record.kind == WaitKind::Child) {
+        const auto result = record.result;
+        const auto value = record.value;
+        const auto error = std::get<PendingWait>(record.continuation).error;
+        wait_completions_.consume(record);
+        record.continuation = std::monostate {};
+        if (result != WaitResult::Awakened)
+            bsd_error(cpu, darwin::error::interrupted);
+        else if (error)
+            bsd_error(cpu, error);
+        else
+            bsd_success(cpu, value);
+        cpu.clear_halt();
+        return true;
+    }
     if (record.kind == WaitKind::Psynch) {
         const auto result = record.result;
         const auto value = record.value;

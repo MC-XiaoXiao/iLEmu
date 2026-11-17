@@ -1490,6 +1490,9 @@ void record_bootstrap_registration_locked(
     ++generation;
     if (generation == 0U)
         generation = 1U;
+    const WaitEvent event { WaitKind::Timer, reinterpret_cast<std::uintptr_t>(&generation) };
+    while (auto* waiter = state.waitq.first(event))
+        state.waitq.clear_wait(*waiter, WaitResult::Awakened);
 }
 
 ServiceResolution record_bootstrap_reply_locked(KernelSharedState& state,

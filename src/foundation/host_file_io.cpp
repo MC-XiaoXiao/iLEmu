@@ -19,6 +19,7 @@ HostFileIoRequest::HostFileIoRequest(
     if (descriptor_ < 0) {
         error_ = errno;
         ready_.store(true, std::memory_order_release);
+        completion_.complete();
     }
 }
 HostFileIoRequest::~HostFileIoRequest()
@@ -33,6 +34,7 @@ void HostFileIoRequest::execute(bool write, bool append)
         if (::fstat(descriptor_, &status) != 0) {
             error_ = errno;
             ready_.store(true, std::memory_order_release);
+            completion_.complete();
             return;
         }
         offset_ = static_cast<std::uint64_t>(status.st_size);
@@ -49,6 +51,7 @@ void HostFileIoRequest::execute(bool write, bool append)
     else
         bytes_.resize(static_cast<std::size_t>(result));
     ready_.store(true, std::memory_order_release);
+    completion_.complete();
 }
 HostFileIo::~HostFileIo() { worker_.wait_idle(); }
 std::shared_ptr<HostFileIoRequest> HostFileIo::submit(int descriptor,
@@ -63,6 +66,7 @@ std::shared_ptr<HostFileIoRequest> HostFileIo::submit(int descriptor,
         if (!task) {
             request->error_ = EIO;
             request->ready_.store(true, std::memory_order_release);
+            request->completion_.complete();
         }
     }
     return request;

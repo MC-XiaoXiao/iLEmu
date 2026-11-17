@@ -267,6 +267,12 @@ public:
     void shutdown_process_sockets(std::uint32_t level);
     void notify_thread_wakeup(std::size_t processor);
     void retire_waits();
+    void set_host_completion_wake(std::function<void()> wake)
+    {
+        shared_state_->file_io.set_wake(wake);
+        shared_state_->file_rename_host_completions->set_wake(wake);
+        host_completions_->set_wake(std::move(wake));
+    }
     void notify_thread_priority(std::size_t processor, std::int32_t base,
         std::int32_t scheduled);
     void set_thread_wake_handler(ThreadWakeHandler handler)
@@ -289,12 +295,12 @@ public:
     [[nodiscard]] bool thread_wait_uninterruptible(std::size_t processor) const
     {
         return userland_hle_.pending_call(processor) ||
-               pending_file_ios_.contains(processor) ||
-               pending_file_renames_.contains(processor) ||
-               pending_filesystem_dispatches_.contains(processor) ||
-               pending_file_mappings_.contains(processor) ||
-               pending_file_page_faults_.contains(processor) ||
-               pending_process_images_.contains(processor);
+               thread_wait_kind(processor) == WaitKind::FileIo ||
+               thread_wait_kind(processor) == WaitKind::FileRename ||
+               thread_wait_kind(processor) == WaitKind::FilesystemDispatch ||
+               thread_wait_kind(processor) == WaitKind::FileMapping ||
+               thread_wait_kind(processor) == WaitKind::FilePageFault ||
+               thread_wait_kind(processor) == WaitKind::ProcessImage;
     }
     [[nodiscard]] bool thread_awaits_host(std::size_t processor) const
     {
@@ -565,12 +571,6 @@ public:
         const MachOImage* executable = nullptr);
     void set_process_arguments(const std::vector<std::string>& arguments,
         const std::vector<std::string>& environment);
-    [[nodiscard]] const std::map<std::size_t, PendingWait>&
-    pending_waits() const
-    {
-        return pending_waits_;
-    }
-    bool complete_wait(Cpu& cpu);
     bool deliver_pending_mach(Cpu& cpu);
     bool deliver_pending_io(Cpu& cpu);
     [[nodiscard]] std::optional<std::size_t> pending_mach_receiver_processor(
@@ -726,9 +726,11 @@ private:
     void dispatch_bsd_signal_mask(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] std::uint32_t signal_process(
         std::uint32_t target_pid, std::uint32_t signal);
+    struct WaitRecord;
     void dispatch_bsd_signal_wait(Cpu& cpu);
     void dispatch_bsd_signal_return(Cpu& cpu);
-    bool complete_signal_wait(Cpu& cpu, bool interrupted = false);
+    void finish_signal_wait(WaitRecord& record,
+        std::optional<std::uint32_t> signal, std::uint32_t error);
     void return_waited_signal(Cpu& cpu, std::uint32_t signal, std::uint32_t output);
     void reset_signal_actions_for_exec();
     void discard_ignored_signal(std::uint32_t signal);
@@ -748,7 +750,13 @@ private:
     void dispatch_wait(Cpu& cpu, bool information = false);
     void record_bsd_sleep();
     [[nodiscard]] ProcessResourceUsage collect_resource_usage() const;
-    bool try_wait(Cpu& cpu, PendingWait& request);
+    struct ChildWaitResult {
+        std::uint32_t value;
+        std::uint32_t error { };
+    };
+    [[nodiscard]] std::optional<ChildWaitResult> try_wait_locked(const PendingWait& request);
+    void complete_child_waits_locked();
+
     void dispatch_bsd_posix_semaphore(Cpu& cpu, std::uint32_t number);
     void release_process_mach_rights();
     void release_process_descriptors();
@@ -962,6 +970,7 @@ private:
         bool scheduler_completion = false);
     bool complete_pending_mach_send(Cpu& cpu);
     bool complete_thread_abort(Cpu& cpu);
+    void wait_on_timer(Cpu& cpu, PendingTimer pending);
     void complete_timer(Cpu& cpu, const PendingTimer& pending,
         std::uint32_t result);
     [[nodiscard]] bool mach_receive_poll_required_locked(
@@ -995,15 +1004,12 @@ private:
     void wait_for_file_io(Cpu& cpu, std::shared_ptr<FileIoOperation> operation);
     void service_file_io();
     bool copy_file_io_input(FileIoOperation& operation);
-    bool deliver_pending_file_io(Cpu& cpu);
-    bool deliver_pending_aio_suspend(Cpu& cpu);
     void abandon_file_io();
     void dispatch_bsd_filesystem_rename(Cpu& cpu);
-    bool deliver_pending_file_rename(Cpu& cpu);
     void service_completed_file_renames();
     bool filesystem_dispatch_conflicts_with_rename(Cpu& cpu, std::uint32_t number) const;
     bool defer_filesystem_dispatch(Cpu& cpu, std::uint32_t number);
-    bool deliver_pending_filesystem_dispatch(Cpu& cpu);
+    bool subscribe_filesystem_dispatch(WaitRecord& record);
     struct PendingFileMapping {
         std::array<std::uint32_t, 7> arguments { };
         std::filesystem::path path;
@@ -1014,12 +1020,10 @@ private:
     };
     void dispatch_bsd_mmap(Cpu& cpu);
     void complete_bsd_mapping(Cpu& cpu, PendingFileMapping mapping);
-    bool deliver_pending_file_mapping(Cpu& cpu);
     using ProcessImageCommit = std::function<void(Cpu&, PreparedProcessImage)>;
     void prepare_process_image(Cpu& cpu, std::string path,
         std::vector<std::string> arguments, std::uint32_t invalid_image_error,
         ProcessImageCommit commit);
-    bool deliver_pending_process_image(Cpu& cpu);
     struct MachPollDependency {
         std::uint32_t object;
         std::uint64_t generation;
@@ -1189,7 +1193,6 @@ private:
     [[nodiscard]] std::uint32_t apply_kevent_change(
         std::uint32_t queue_fd, const KeventValue& value);
     void detach_kevents_for_descriptor(std::uint32_t fd);
-    struct WaitRecord;
     using WokenThread = std::pair<std::uint32_t, std::uint32_t>;
     [[nodiscard]] WaitRecord& thread_wait_record(std::size_t processor);
     [[nodiscard]] WaitKind thread_wait_kind(std::size_t processor) const;
@@ -1198,6 +1201,7 @@ private:
     void cancel_thread_wait(std::size_t processor);
     void cancel_thread_waits();
     void expire_thread_waits(std::uint64_t now);
+    void service_host_wait_completions();
     [[nodiscard]] std::uint32_t signal_semaphore_state_locked(
         SemaphoreState& semaphore, bool all, bool prepost,
         std::optional<WokenThread>* woken_thread = nullptr,
@@ -1391,7 +1395,6 @@ private:
         ProcessImageCommit commit;
     };
     std::shared_ptr<HostProcessImagePreparer> process_image_preparer_;
-    std::map<std::size_t, PendingProcessImage> pending_process_images_;
     ExecHandler exec_handler_;
     SpawnExecHandler spawn_exec_handler_;
     MappedExecutableHandler mapped_executable_handler_;
@@ -1410,7 +1413,6 @@ private:
     std::map<std::size_t, SchedulerYieldRequest> scheduler_yields_;
     std::map<std::size_t, XnuThreadId> scheduler_handoffs_;
     std::set<std::size_t> pending_thread_aborts_;
-    std::map<std::size_t, PendingWait> pending_waits_;
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
     std::map<std::size_t, PendingMachSend> pending_mach_sends_;
     std::map<std::size_t, PendingMachReceive> pending_mach_receives_;
@@ -1429,31 +1431,28 @@ private:
     std::map<std::size_t, PendingHostReadiness> pending_host_readiness_;
     std::map<std::size_t, std::vector<HostSocketWatch>> host_socket_watches_;
     std::set<std::size_t> closed_host_socket_waits_;
-    std::map<std::size_t, std::shared_ptr<FileIoOperation>> pending_file_ios_;
     struct PendingAioSuspend {
         std::vector<std::shared_ptr<FileIoOperation>> operations;
         std::optional<std::uint64_t> deadline;
     };
-    std::map<std::size_t, PendingAioSuspend> pending_aio_suspends_;
-    std::map<std::size_t, std::shared_ptr<PendingFileRename>> pending_file_renames_;
     std::vector<std::shared_ptr<PendingFileRename>> file_rename_effects_;
-    std::map<std::size_t, PendingFilesystemDispatch> pending_filesystem_dispatches_;
-    std::map<std::size_t, PendingFileMapping> pending_file_mappings_;
-    std::map<std::size_t, FilePageFault> pending_file_page_faults_;
     std::map<std::size_t, PendingBasebandWrite> pending_baseband_writes_;
     std::map<std::size_t, PendingUnixAccept> pending_unix_accepts_;
-    std::map<std::size_t, PendingFlock> pending_flocks_;
-    std::map<std::size_t, PendingRecordLock> pending_record_locks_;
     std::map<std::size_t, PendingPoll> pending_polls_;
     std::map<std::size_t, PendingSelect> pending_selects_;
-    std::map<std::size_t, PendingTimer> pending_timers_;
     struct WaitRecord : WaitNode {
         CompatibilityKernel* owner {};
         std::variant<std::monostate, PendingSemaphoreWait, PendingPsynchWait,
-            PendingUlockWait> continuation;
+            PendingUlockWait, PendingWait, PendingFlock, PendingRecordLock,
+            PendingTimer, PendingSignalWait, PendingProcessImage, FilePageFault,
+            std::shared_ptr<FileIoOperation>, PendingAioSuspend,
+            std::shared_ptr<PendingFileRename>, PendingFileMapping,
+            PendingFilesystemDispatch> continuation;
     };
     std::vector<std::unique_ptr<WaitRecord>> thread_waits_;
     WaitCompletionQueue wait_completions_;
+    std::shared_ptr<HostCompletionQueue> host_completions_ {
+        std::make_shared<HostCompletionQueue>() };
     struct UlockState {
         std::uint32_t opcode;
         std::size_t waiters { };
@@ -1473,8 +1472,6 @@ private:
     void retire_ulock_thread(std::size_t processor);
     void clear_ulock_waits();
     std::uint64_t next_ulock_wait_sequence_ { 1 };
-    std::map<std::size_t, PendingSignalSuspend> pending_signal_suspends_;
-    std::map<std::size_t, PendingSignalWait> pending_signal_waits_;
     struct PendingIoPollCache {
         std::uint64_t io_generation { };
         std::uint64_t mach_generation { };

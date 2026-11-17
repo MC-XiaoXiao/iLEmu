@@ -15,29 +15,13 @@ void CompatibilityKernel::prepare_process_image(Cpu& cpu, std::string path,
         bsd_error(cpu, darwin::error::no_memory);
         return;
     }
-    pending_process_images_.insert_or_assign(cpu.processor_id(),
-        PendingProcessImage { std::move(preparation), invalid_image_error,
-            std::move(commit) });
-    process_.waiting_for_events = true;
+    auto& record = thread_wait_record(cpu.processor_id());
+    record.continuation = PendingProcessImage { preparation, invalid_image_error, std::move(commit) };
+    shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::ProcessImage,
+        { WaitKind::ProcessImage, reinterpret_cast<std::uintptr_t>(preparation.get()) });
+    preparation->subscribe(host_completions_, { record.processor, record.generation });
     bsd_success(cpu, 0);
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
 
-bool CompatibilityKernel::deliver_pending_process_image(Cpu& cpu)
-{
-    const auto found = pending_process_images_.find(cpu.processor_id());
-    if (found == pending_process_images_.end() ||
-        !found->second.preparation->ready())
-        return false;
-    auto pending = std::move(found->second);
-    pending_process_images_.erase(found);
-    process_.waiting_for_events = false;
-    cpu.clear_halt();
-    if (const auto error = pending.preparation->error()) {
-        bsd_error(cpu, error == 2 ? 2 : pending.invalid_image_error);
-    } else {
-        pending.commit(cpu, pending.preparation->take_image());
-    }
-    return true;
-}
 } // namespace ilemu

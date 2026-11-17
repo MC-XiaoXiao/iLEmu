@@ -18,35 +18,22 @@ void CompatibilityKernel::service_completed_file_renames()
         file_rename_effects_.empty())
         return;
     std::vector<std::shared_ptr<PendingFileRename>> completed;
-    {
-        std::unique_lock lock { shared_state_->filesystem_mutex,
-            std::try_to_lock };
-        if (!lock.owns_lock())
-            return;
-        std::lock_guard completions_lock {
-            shared_state_->file_rename_completions_mutex
-        };
-        auto& completions = shared_state_->file_rename_completions;
-        for (auto it = completions.begin(); it != completions.end();) {
-            const auto result = (*it)->request->result();
-            if (!result) {
-                ++it;
-                continue;
+    if (shared_state_->file_rename_host_completions->pending()) {
+        std::lock_guard lock { shared_state_->filesystem_mutex };
+        std::lock_guard completions_lock { shared_state_->file_rename_completions_mutex };
+        for (const auto token : shared_state_->file_rename_host_completions->take()) {
+            static_cast<void>(token);
+            const auto& operation = shared_state_->file_rename_completions.front();
+            const auto result = operation->request->result();
+            assert(result);
+            if (result->renamed && result->replaced_identity) {
+                shared_state_->hfs_metadata_overrides.erase(*result->replaced_identity);
+                shared_state_->hfs_named_attribute_overrides.erase(*result->replaced_identity);
             }
-            if (result->renamed) {
-                if (result->replaced_identity) {
-                    shared_state_->hfs_metadata_overrides.erase(
-                        *result->replaced_identity);
-                    shared_state_->hfs_named_attribute_overrides.erase(
-                        *result->replaced_identity);
-                }
-            }
-            completed.push_back(*it);
-            it = completions.erase(it);
+            completed.push_back(operation);
+            shared_state_->file_rename_completions.pop_front();
         }
     }
-    // Poll the namespace lock without blocking the emulation thread.
-    // Publish even if the initiating process no longer has a waiting thread.
     for (const auto& operation : completed) {
         const auto result = operation->request->result();
         if (result->renamed) {
@@ -62,15 +49,19 @@ void CompatibilityKernel::service_completed_file_renames()
         operation->published.store(true, std::memory_order_release);
         shared_state_->filesystem_renames_pending.fetch_sub(
             1, std::memory_order_release);
+        operation->error = result->error
+            ? bsd_support::darwin_filesystem_error(result->error) : 0U;
+        operation->completion.complete();
     }
     for (auto it = file_rename_effects_.begin();
         it != file_rename_effects_.end();) {
         const auto& operation = **it;
-        const auto result = operation.request->result();
-        if (!result || !operation.published.load(std::memory_order_acquire)) {
+        if (!operation.published.load(std::memory_order_acquire)) {
             ++it;
             continue;
         }
+        const auto result = operation.request->result();
+        assert(result);
         if (result->renamed)
             directory_entries_cache_.clear();
         if (result->renamed && !result->error) {
@@ -150,31 +141,27 @@ bool CompatibilityKernel::filesystem_dispatch_conflicts_with_rename(
 bool CompatibilityKernel::defer_filesystem_dispatch(
     Cpu& cpu, std::uint32_t number)
 {
-    pending_filesystem_dispatches_.insert_or_assign(cpu.processor_id(),
-        PendingFilesystemDispatch { number, cpu.registers() });
-    process_.waiting_for_events = true;
+    auto& record = thread_wait_record(cpu.processor_id());
+    record.continuation = PendingFilesystemDispatch { number, cpu.registers() };
+    shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::FilesystemDispatch,
+        { WaitKind::FilesystemDispatch, reinterpret_cast<std::uintptr_t>(shared_state_.get()) });
+    if (!subscribe_filesystem_dispatch(record))
+        shared_state_->waitq.clear_wait(record, WaitResult::Awakened);
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
     return true;
 }
 
-bool CompatibilityKernel::deliver_pending_filesystem_dispatch(Cpu& cpu)
+bool CompatibilityKernel::subscribe_filesystem_dispatch(WaitRecord& record)
 {
-    service_completed_file_renames();
-    service_file_io();
-    if (shared_state_->filesystem_renames_pending.load(
-            std::memory_order_acquire) != 0 || !shared_state_->file_io.empty() ||
-        shared_state_->shared_file_writer->pending())
-        return false;
-    const auto found = pending_filesystem_dispatches_.find(cpu.processor_id());
-    if (found == pending_filesystem_dispatches_.end())
-        return false;
-    const auto pending = found->second;
-    pending_filesystem_dispatches_.erase(found);
-    cpu.registers() = pending.registers;
-    cpu.clear_halt();
-    process_.waiting_for_events = false;
-    dispatch_bsd(cpu, pending.number);
-    return !has_pending_event_locked(cpu.processor_id());
+    const HostCompletionToken token { record.processor, record.generation };
+    if (shared_state_->filesystem_renames_pending.load(std::memory_order_acquire) != 0) {
+        std::lock_guard lock { shared_state_->file_rename_completions_mutex };
+        shared_state_->file_rename_completions.front()->completion.subscribe(host_completions_, token);
+        return true;
+    }
+    if (shared_state_->file_io.subscribe_pending(host_completions_, token))
+        return true;
+    return shared_state_->shared_file_writer->subscribe_pending(host_completions_, token);
 }
 
 void CompatibilityKernel::dispatch_bsd_filesystem_rename(Cpu& cpu)
@@ -193,10 +180,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem_rename(Cpu& cpu)
     }
     std::shared_ptr<HostFileRenamer> renamer;
     {
-        std::unique_lock lock { shared_state_->filesystem_mutex,
-            std::try_to_lock };
-        if (!lock.owns_lock() || shared_state_->filesystem_renames_pending.load(
-                                     std::memory_order_acquire) != 0) {
+        std::lock_guard lock { shared_state_->filesystem_mutex };
+        if (shared_state_->filesystem_renames_pending.load(std::memory_order_acquire) != 0) {
             static_cast<void>(defer_filesystem_dispatch(cpu, 128));
             return;
         }
@@ -216,30 +201,15 @@ void CompatibilityKernel::dispatch_bsd_filesystem_rename(Cpu& cpu)
         std::lock_guard lock { shared_state_->file_rename_completions_mutex };
         shared_state_->file_rename_completions.push_back(operation);
     }
+    operation->request->subscribe(shared_state_->file_rename_host_completions, { 0, 0 });
     file_rename_effects_.push_back(operation);
-    pending_file_renames_.insert_or_assign(
-        cpu.processor_id(), std::move(operation));
-    process_.waiting_for_events = true;
+    auto& record = thread_wait_record(cpu.processor_id());
+    record.continuation = operation;
+    shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::FileRename,
+        { WaitKind::FileRename, reinterpret_cast<std::uintptr_t>(operation.get()) });
+    operation->completion.subscribe(host_completions_, { record.processor, record.generation });
     bsd_success(cpu, 0);
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
 
-bool CompatibilityKernel::deliver_pending_file_rename(Cpu& cpu)
-{
-    service_completed_file_renames();
-    const auto pending = pending_file_renames_.find(cpu.processor_id());
-    if (pending == pending_file_renames_.end())
-        return false;
-    const auto result = pending->second->request->result();
-    if (!result || !pending->second->published.load(std::memory_order_acquire))
-        return false;
-    if (result->error)
-        bsd_error(cpu, bsd_support::darwin_filesystem_error(result->error));
-    else
-        bsd_success(cpu, 0);
-    pending_file_renames_.erase(pending);
-    process_.waiting_for_events = false;
-    cpu.clear_halt();
-    return true;
-}
 } // namespace ilemu

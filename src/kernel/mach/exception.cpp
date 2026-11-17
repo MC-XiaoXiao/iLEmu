@@ -96,7 +96,7 @@ bool CompatibilityKernel::complete_cpu_exception(
     }
     refresh_pending_event_processor_locked(processor);
     process_.waiting_for_events =
-        !pending_event_processors_.empty() || !pending_waits_.empty();
+        !pending_event_processors_.empty();
     if (process_.exited)
         cpu.halt(Dynarmic::HaltReason::UserDefined1);
     return true;

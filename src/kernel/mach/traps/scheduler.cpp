@@ -60,11 +60,8 @@ void CompatibilityKernel::dispatch_mach_scheduler_trap(Cpu& cpu, std::uint32_t t
             const auto deadline = shared_state_->clock.now() +
                                   static_cast<std::uint64_t>(option_time) *
                                       scale;
-            pending_timers_[cpu.processor_id()] =
-                PendingTimer { deadline, PendingTimerKind::ThreadSwitch,
-                    std::nullopt, false, std::nullopt };
-            process_.waiting_for_events = true;
-            cpu.halt(Dynarmic::HaltReason::UserDefined5);
+            wait_on_timer(cpu, PendingTimer { deadline, PendingTimerKind::ThreadSwitch,
+                    std::nullopt, false, std::nullopt });
             return;
         }
 

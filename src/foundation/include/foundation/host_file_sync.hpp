@@ -16,6 +16,8 @@ class HostFileSyncRequest {
 public:
     ~HostFileSyncRequest();
     // Empty while pending, zero on success, otherwise a host errno value.
+    void subscribe(const std::shared_ptr<HostCompletionQueue>& queue,
+        HostCompletionToken token) { completion_.subscribe(queue, token); }
     [[nodiscard]] std::optional<int> result() const;
 
 private:
@@ -23,6 +25,7 @@ private:
     explicit HostFileSyncRequest(int descriptor);
     int descriptor_ { -1 };
     std::atomic<int> error_ { -1 };
+    HostCompletionSource completion_;
 };
 
 // Mandatory file persistence is independent of optional compile admission.

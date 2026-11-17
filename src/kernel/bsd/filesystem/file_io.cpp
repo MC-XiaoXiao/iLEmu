@@ -184,9 +184,15 @@ bool CompatibilityKernel::copy_file_io_input(FileIoOperation& operation)
 void CompatibilityKernel::wait_for_file_io(
     Cpu& cpu, std::shared_ptr<FileIoOperation> operation)
 {
-    pending_file_ios_.insert_or_assign(
-        cpu.processor_id(), std::move(operation));
-    process_.waiting_for_events = true;
+    auto& record = thread_wait_record(cpu.processor_id());
+    record.continuation = operation;
+    shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::FileIo,
+        { WaitKind::FileIo, reinterpret_cast<std::uintptr_t>(operation.get()) });
+    const HostCompletionToken token { record.processor, record.generation };
+    if (operation->mapping_sync)
+        operation->mapping_sync->subscribe(host_completions_, token);
+    else
+        operation->completion.subscribe(host_completions_, token);
     bsd_success(cpu, 0);
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
 }
@@ -195,9 +201,12 @@ void CompatibilityKernel::service_file_io()
 {
     // A shared snapshot can overwrite in-flight descriptor I/O. Keep commit
     // behind persistence, then use the existing revision replay for writes.
-    if (shared_state_->shared_file_writer->pending())
-        return;
     auto& queue = shared_state_->file_io;
+    if (!queue.needs_service(process_.pid))
+        return;
+    queue.service_completions();
+    if (queue.empty() || queue.blocked_by_writeback())
+        return;
     queue.start_ready();
     for (;;) {
         if (const auto waiting = queue.admission();
@@ -206,9 +215,8 @@ void CompatibilityKernel::service_file_io()
                                        queue.admits(waiting->size)))) {
             queue.retire_admission();
             if (waiting->abandoned || !copy_file_io_input(*waiting)) {
-                waiting->committed = true;
+                waiting->complete();
                 waiting->description.reset();
-                shared_state_->note_io_event_transition();
                 continue;
             }
             queue.push(waiting);
@@ -216,7 +224,8 @@ void CompatibilityKernel::service_file_io()
         const auto operation = queue.front();
         if (!operation)
             break;
-        if (!operation->ready() ||
+        queue.service_completions();
+        if ((!queue.front_ready() && !operation->cancelled) ||
             (!operation->abandoned && operation->owner != process_.pid))
             break;
         const auto host_error = operation->cancelled || operation->error ||
@@ -236,7 +245,7 @@ void CompatibilityKernel::service_file_io()
             if (!operation->host_complete(
                     *operation, operation->abandoned ? nullptr : &memory_)) {
                 operation->host_work.reset();
-                queue.start_ready();
+                queue.continue_host();
                 break;
             }
         } else if (operation->kind == FileIoOperation::Kind::Synchronize) {
@@ -293,42 +302,16 @@ void CompatibilityKernel::service_file_io()
         operation->host_complete = {};
         operation->description.reset();
         operation->mapping_identity.reset();
-        operation->committed = true;
+        operation->complete();
         // Commit finishes the ordered file effects. The parked continuation
         // retains its result without holding up the next host transfer.
         queue.pop();
-        shared_state_->note_io_event_transition();
         if (!operation->abandoned && operation->notification_signal)
             static_cast<void>(deliver_signal(operation->notification_signal));
         if (operation->synchronous && !operation->abandoned)
             break;
     }
-}
-
-bool CompatibilityKernel::deliver_pending_file_io(Cpu& cpu)
-{
-    service_file_io();
-    const auto found = pending_file_ios_.find(cpu.processor_id());
-    if (found == pending_file_ios_.end())
-        return false;
-    if (const auto& sync = found->second->mapping_sync) {
-        if (!sync->ready())
-            return false;
-        found->second->result = 0;
-        found->second->error = sync->succeeded() ? 0U : darwin::error::io;
-        found->second->committed = true;
-    }
-    if (!found->second->committed)
-        return false;
-    const auto operation = found->second;
-    pending_file_ios_.erase(found);
-    if (operation->error)
-        bsd_error(cpu, operation->error);
-    else
-        bsd_success(cpu, static_cast<std::uint32_t>(operation->result));
-    process_.waiting_for_events = false;
-    cpu.clear_halt();
-    return true;
+    queue.finish_service();
 }
 
 void CompatibilityKernel::abandon_file_io()
@@ -336,8 +319,6 @@ void CompatibilityKernel::abandon_file_io()
     // The queue retains host effects and descriptions after exec/exit. A new
     // address space or recycled processor slot must never receive old copyout.
     shared_state_->file_io.abandon(process_.pid);
-    pending_file_ios_.clear();
-    pending_aio_suspends_.clear();
     aio_completions_.clear();
 }
 } // namespace ilemu

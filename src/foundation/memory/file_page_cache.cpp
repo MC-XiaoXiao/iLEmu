@@ -1296,12 +1296,60 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::record(
     return entry.snapshot;
 }
 
+GuestFileGenerationRegistry::MutationWatch::MutationWatch(
+    std::shared_ptr<MutationWatches> watches, std::string path)
+    : watches_ { std::move(watches) }, path_ { std::move(path) }
+{
+    std::lock_guard lock { watches_->mutex };
+    auto& [source, count] = watches_->paths[path_];
+    events = source;
+    ++count;
+}
+
+GuestFileGenerationRegistry::MutationWatch::~MutationWatch()
+{
+    std::lock_guard lock { watches_->mutex };
+    auto found = watches_->paths.find(path_);
+    if (--found->second.second == 0U)
+        watches_->paths.erase(found);
+}
+
+std::shared_ptr<GuestFileGenerationRegistry::MutationWatch>
+GuestFileGenerationRegistry::watch(const std::filesystem::path& path)
+{
+    return std::shared_ptr<MutationWatch> {
+        new MutationWatch { mutation_watches_, normalize_path(path) } };
+}
+
 void GuestFileGenerationRegistry::enqueue_mutation_locked(
     const std::string& normalized_path, GuestFileMutationKind mutation)
 {
     if (mutation == GuestFileMutationKind::Observation)
         return;
     mutation_generation_.fetch_add(1U, std::memory_order_release);
+    {
+        std::lock_guard lock { mutation_watches_->mutex };
+        const auto signal = [&](const std::string& path) {
+            if (const auto found = mutation_watches_->paths.find(path);
+                found != mutation_watches_->paths.end())
+                found->second.first.signal();
+        };
+        signal(normalized_path);
+        if (mutation == GuestFileMutationKind::Rename ||
+            mutation == GuestFileMutationKind::Unlink ||
+            mutation == GuestFileMutationKind::InstallReplace ||
+            mutation == GuestFileMutationKind::SubtreeCreate ||
+            mutation == GuestFileMutationKind::SubtreeRemove)
+            signal(std::filesystem::path { normalized_path }.parent_path().string());
+        if (mutation == GuestFileMutationKind::SubtreeCreate ||
+            mutation == GuestFileMutationKind::SubtreeRemove) {
+            const auto prefix = normalized_path == "/" ? normalized_path : normalized_path + "/";
+            for (auto found = mutation_watches_->paths.lower_bound(prefix);
+                found != mutation_watches_->paths.end() && found->first.starts_with(prefix);
+                ++found)
+                found->second.first.signal();
+        }
+    }
     for (auto event = pending_mutations_.rbegin();
         event != pending_mutations_.rend(); ++event) {
         if (event->path.string() != normalized_path)
@@ -2010,6 +2058,7 @@ void FileMappingPreparation::complete()
     }
     completion_ = { };
     ready_.store(true, std::memory_order_release);
+    completion_event_.complete();
 }
 
 void FileMappingPreparation::commit()

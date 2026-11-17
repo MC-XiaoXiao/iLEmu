@@ -2,6 +2,7 @@
 #pragma once
 
 #include "foundation/file_page_cache.hpp"
+#include "foundation/host_completion.hpp"
 #include "foundation/host_resource_controller.hpp"
 #include <set>
 
@@ -18,8 +19,12 @@ public:
         return succeeded_.load(std::memory_order_acquire);
     }
     void wait() const;
+    void subscribe(const std::shared_ptr<HostCompletionQueue>& queue, HostCompletionToken token)
+    { completion_.subscribe(queue, token); }
 
 private:
+    HostCompletionSource completion_;
+    void release();
     friend class HostSharedFileWriter;
     friend class SharedFileWriteback;
     std::atomic<std::size_t> pending_ {
@@ -50,6 +55,7 @@ public:
         return builders_.load(std::memory_order_acquire) != 0 ||
                tasks_.load(std::memory_order_acquire) != 0;
     }
+    bool subscribe_pending(const std::shared_ptr<HostCompletionQueue>& queue, HostCompletionToken token);
     void write(FileWritebackRange range,
         std::shared_ptr<FileWritebackRequest> request);
     void synchronize(std::set<std::shared_ptr<GuestFileIoState>> files,
@@ -60,6 +66,10 @@ private:
     void submit(std::size_t bytes,
         std::shared_ptr<FileWritebackRequest> request,
         std::function<bool()> work);
+    void begin_activity(std::atomic<std::size_t>& count);
+    void end_activity(std::atomic<std::size_t>& count);
+    std::mutex completion_mutex_;
+    std::shared_ptr<HostCompletionSource> idle_event_;
     std::mutex producer_mutex_;
     std::atomic<std::size_t> tasks_ { };
     std::atomic<std::size_t> builders_ { };

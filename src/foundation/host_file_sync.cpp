@@ -15,8 +15,10 @@ HostFileSyncRequest::HostFileSyncRequest(int descriptor)
     do {
         descriptor_ = ::fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
     } while (descriptor_ < 0 && errno == EINTR);
-    if (descriptor_ < 0)
+    if (descriptor_ < 0) {
         error_.store(errno, std::memory_order_relaxed);
+        completion_.complete();
+    }
 }
 
 HostFileSyncRequest::~HostFileSyncRequest()
@@ -54,9 +56,12 @@ std::shared_ptr<HostFileSyncRequest> HostFileSynchronizer::synchronize(
             } while (result != 0 && errno == EINTR);
             request->error_.store(result == 0 ? 0 : errno,
                 std::memory_order_release);
+            request->completion_.complete();
         });
-    if (!task)
+    if (!task) {
         request->error_.store(EIO, std::memory_order_release);
+        request->completion_.complete();
+    }
     return request;
 }
 

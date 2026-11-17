@@ -72,10 +72,12 @@ std::shared_ptr<HostFileRenameRequest> HostFileRenamer::rename(
                     std::make_error_code(std::errc::io_error);
             }
             request->finished_.store(true, std::memory_order_release);
+            request->completion_.complete();
         });
     if (!task) {
         request->result_.error = std::make_error_code(std::errc::io_error);
         request->finished_.store(true, std::memory_order_release);
+        request->completion_.complete();
     }
     return request;
 }

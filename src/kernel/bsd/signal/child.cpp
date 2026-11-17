@@ -11,13 +11,11 @@ void CompatibilityKernel::notify_child_status(const ChildStatus& status)
     using namespace darwin::signal;
     if (process_.exited)
         return;
-    note_local_io_event_transition_locked();
     const auto& action = signal_actions_[child];
     if (status.kind == ChildStatus::Kind::Stop) {
-        if (action[3] & no_child_stop_flag)
-            return;
-        signal_sender_ = { status.pid, status.uid,
-            signal_state_.child_stop_status(status.status), 5U }; // CLD_STOPPED
+        if (!(action[3] & no_child_stop_flag))
+            signal_sender_ = { status.pid, status.uid,
+                signal_state_.child_stop_status(status.status), 5U }; // CLD_STOPPED
     } else {
         // Explicit SIG_IGN and SA_NOCLDWAIT both set P_NOCLDWAIT in XNU.
         // SIG_DFL merely suppresses the notification and retains the zombie.
@@ -34,12 +32,11 @@ void CompatibilityKernel::notify_child_status(const ChildStatus& status)
                     const auto init = shared_state_->processes.find(1);
                     record->second.parent_incarnation = init == shared_state_->processes.end()
                         ? 0U : init->second.incarnation;
-                    if (init != shared_state_->processes.end())
-                        ++init->second.child_wait_generation;
                     reparented = true;
                 } else {
                     shared_state_->processes.erase(record);
                 }
+                complete_child_waits_locked();
             }
             // XNU 792 reparents to init; 1228+ reaps internally. Neither
             // path posts SIGCHLD back to the parent requesting no zombies.
@@ -57,7 +54,15 @@ void CompatibilityKernel::notify_child_status(const ChildStatus& status)
     }
     // Parent metadata is recorded even when SIGCHLD is held. psignal's
     // ordinary sender path must not overwrite this child status record.
-    static_cast<void>(deliver_signal(child));
+    if (status.kind != ChildStatus::Kind::Stop || !(action[3] & no_child_stop_flag))
+        static_cast<void>(deliver_signal(child));
+    {
+        std::lock_guard lock { shared_state_->mach_mutex };
+        // kern_sig.c: stop wakes the parent channel only while it is running.
+        if (status.kind != ChildStatus::Kind::Stop ||
+            !shared_state_->processes.at(process_.pid).signal_stopped)
+            complete_child_waits_locked();
+    }
 }
 
 } // namespace ilemu

@@ -1611,6 +1611,7 @@ void EmulatorSession::run()
     std::function<void(Runtime&)> configure_runtime;
     configure_runtime = [&](Runtime& runtime) {
         auto* runtime_ptr = &runtime;
+        runtime.kernel->set_host_completion_wake(host_completion_wake);
         runtime.kernel->set_file_mapping_preparer(file_mapping_preparer);
         runtime.memory->set_file_pager(file_pager);
         runtime.kernel->set_process_image_preparer(process_image_preparer);
@@ -3706,19 +3707,6 @@ void EmulatorSession::run()
                 }
             }
         }
-        for (auto& parent : runtimes) {
-            const auto& pending_waits = parent->kernel->pending_waits();
-            for (auto wait = pending_waits.begin(); wait != pending_waits.end();) {
-                // Completion erases only this invocation. Advance first so
-                // scheduler polling need not allocate a copy of the map.
-                const auto processor = (wait++)->first;
-                if (parent->kernel->complete_wait(parent->cpus->cpu(processor))) {
-                    static_cast<void>(scheduler.make_runnable(
-                        XnuThreadId { parent->kernel->process().pid,
-                            static_cast<std::uint32_t>(processor) }));
-                }
-            }
-        }
         for (auto runtime = runtimes.begin(); runtime != runtimes.end();) {
             if (runtime->get() != initial_runtime &&
                 (*runtime)->kernel->process().exited &&
@@ -5749,6 +5737,7 @@ void EmulatorSession::run()
     for (auto& runtime : runtimes) {
         account_runtime_jit_memory(*runtime, true);
         runtime_index.erase(*runtime);
+        runtime->kernel->set_host_completion_wake({});
         runtime->kernel->retire_waits();
         runtime_reaper.retire(std::move(runtime));
     }

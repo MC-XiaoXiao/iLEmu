@@ -18,8 +18,22 @@
 #include <optional>
 #include <set>
 #include <vector>
+#include <unordered_map>
+#include <variant>
+
+namespace ilemu {
+struct WaitNode;
+class WaitQueue;
+class WaitCompletionQueue;
+}
 
 namespace ilemu::bsd {
+
+struct AdvisoryLockWait {
+    WaitNode& node;
+    WaitCompletionQueue& completions;
+    std::optional<std::uint64_t> deadline;
+};
 
 enum class AdvisoryLockKind : std::uint8_t {
     Shared,
@@ -93,23 +107,27 @@ private:
 class AdvisoryFileLockRegistry
     : public std::enable_shared_from_this<AdvisoryFileLockRegistry> {
 public:
+    explicit AdvisoryFileLockRegistry(WaitQueue& waitq) : waitq_ { waitq } {}
     [[nodiscard]] std::shared_ptr<RegularFileOpenDescription> open(
         std::uint32_t permanent_file_id, int host_descriptor);
 
     // Returns false only when another open description owns an incompatible
     // lock.  Conversion of a description's own lock is atomic.
     [[nodiscard]] bool try_acquire(
-        const RegularFileOpenDescription& description, AdvisoryLockKind kind);
+        const RegularFileOpenDescription& description, AdvisoryLockKind kind,
+        std::optional<AdvisoryLockWait> wait = std::nullopt);
     void release(const RegularFileOpenDescription& description);
 
     [[nodiscard]] std::optional<RecordLockConflict> record_conflict(
         std::uint32_t permanent_file_id, RecordLockOwner owner,
         const RecordLockRange& request) const;
     [[nodiscard]] bool try_set_record_lock(std::uint32_t permanent_file_id,
-        RecordLockOwner owner, const RecordLockRange& request);
+        RecordLockOwner owner, const RecordLockRange& request,
+        std::optional<AdvisoryLockWait> wait = std::nullopt);
     void unlock_record_lock(std::uint32_t permanent_file_id,
         RecordLockOwner owner, const RecordLockRange& range);
     void release_process_record_locks(std::uint32_t owner_pid);
+    void cancel_wait(WaitNode& node);
 
 private:
     struct FileLock {
@@ -121,6 +139,23 @@ private:
         RecordLockOwner owner;
     };
 
+    struct FlockRequest {
+        std::uint64_t owner;
+        AdvisoryLockKind kind;
+    };
+    struct RecordRequest {
+        RecordLockOwner owner;
+        RecordLockRange range;
+    };
+    [[nodiscard]] bool try_acquire_locked(std::uint32_t file,
+        std::uint64_t owner, AdvisoryLockKind kind);
+    [[nodiscard]] bool try_set_record_lock_locked(std::uint32_t file,
+        RecordLockOwner owner, const RecordLockRange& request);
+    void grant_flocks_locked(std::uint32_t file);
+    void grant_record_locks_locked(std::uint32_t file);
+
+    WaitQueue& waitq_;
+    std::unordered_map<WaitNode*, std::variant<FlockRequest, RecordRequest>> waiters_;
     mutable std::mutex mutex_;
     std::uint64_t next_description_identifier_ { 1 };
     std::map<std::uint32_t, FileLock> locks_;

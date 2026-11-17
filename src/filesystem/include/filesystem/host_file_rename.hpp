@@ -22,11 +22,14 @@ struct HostFileRenameResult {
 class HostFileRenameRequest {
 public:
     [[nodiscard]] std::optional<HostFileRenameResult> result() const;
+    void subscribe(const std::shared_ptr<HostCompletionQueue>& queue,
+        HostCompletionToken token) { completion_.subscribe(queue, token); }
 
 private:
     friend class HostFileRenamer;
     HostFileRenameResult result_;
     std::atomic<bool> finished_ { false };
+    HostCompletionSource completion_;
 };
 // A single bounded worker preserves submission order. It owns host paths only;
 // guest state and completion effects remain on the emulation thread.

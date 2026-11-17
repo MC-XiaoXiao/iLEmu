@@ -248,9 +248,9 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
             (hfs_volumes_.for_host_path(path).mount_flags & 1U) != 0U;
         const auto guest_path =
             (std::filesystem::path { "/" } / relative).generic_string();
-        operation->host_call = [work, provider, path, description] {
-            work->metadata = provider.query(path, true, false,
-                description ? description->host_descriptor() : -1);
+        operation->host_call = [work, provider, path,
+                                   descriptor = description ? description->host_descriptor() : -1] {
+            work->metadata = provider.query(path, true, false, descriptor);
             work->error = work->metadata ? 0U : darwin::error::no_entry;
         };
         operation->host_complete = [work, state, provider, read_only, guest_path, fd,

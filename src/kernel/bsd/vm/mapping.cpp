@@ -7,6 +7,7 @@
 #include "mapping_range.hpp"
 #include "mapping_options.hpp"
 #include "foundation/host_file_mapping.hpp"
+#include "foundation/host_file_pager.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
 
@@ -19,8 +20,12 @@ namespace ilemu {
 void CompatibilityKernel::wait_for_file_page(Cpu& cpu, FilePageFault fault)
 {
     const std::lock_guard lock { mutex_ };
-    pending_file_page_faults_.insert_or_assign(cpu.processor_id(), std::move(fault));
-    process_.waiting_for_events = true;
+    auto& record = thread_wait_record(cpu.processor_id());
+    const auto read = fault.read;
+    record.continuation = std::move(fault);
+    shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::FilePageFault,
+        { WaitKind::FilePageFault, reinterpret_cast<std::uintptr_t>(read.get()) });
+    read->subscribe(host_completions_, { record.processor, record.generation });
     cpu.halt(Dynarmic::HaltReason::UserDefined5);
     refresh_pending_event_processor_locked(cpu.processor_id());
 }
@@ -35,21 +40,6 @@ void CompatibilityKernel::dispatch_bsd_mmap(Cpu& cpu)
     std::copy_n(cpu.registers().begin(), mapping.arguments.size(),
         mapping.arguments.begin());
     complete_bsd_mapping(cpu, std::move(mapping));
-}
-
-bool CompatibilityKernel::deliver_pending_file_mapping(Cpu& cpu)
-{
-    const auto found = pending_file_mappings_.find(cpu.processor_id());
-    if (found == pending_file_mappings_.end() ||
-        shared_state_->shared_file_writer->pending() ||
-        !found->second.preparation->ready())
-        return false;
-    auto mapping = std::move(found->second);
-    pending_file_mappings_.erase(found);
-    process_.waiting_for_events = false;
-    cpu.clear_halt();
-    complete_bsd_mapping(cpu, std::move(mapping));
-    return true;
 }
 
 void CompatibilityKernel::complete_bsd_mapping(
@@ -171,9 +161,12 @@ void CompatibilityKernel::complete_bsd_mapping(
         }
         const auto result = mapping.preparation->result();
         if (!result) {
-            pending_file_mappings_.insert_or_assign(
-                cpu.processor_id(), std::move(mapping));
-            process_.waiting_for_events = true;
+            auto& record = thread_wait_record(cpu.processor_id());
+            const auto preparation = mapping.preparation;
+            record.continuation = std::move(mapping);
+            shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::FileMapping,
+                { WaitKind::FileMapping, reinterpret_cast<std::uintptr_t>(preparation.get()) });
+            preparation->subscribe(host_completions_, { record.processor, record.generation });
             bsd_success(cpu, 0);
             cpu.halt(Dynarmic::HaltReason::UserDefined5);
             return;

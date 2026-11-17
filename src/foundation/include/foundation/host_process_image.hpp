@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
+#include "foundation/host_completion.hpp"
 
 #include "foundation/host_resource_controller.hpp"
 #include "foundation/process_loader.hpp"
@@ -10,6 +11,11 @@ namespace ilemu {
 
 class ProcessImagePreparation {
 public:
+    void subscribe(const std::shared_ptr<HostCompletionQueue>& queue,
+        HostCompletionToken token)
+    {
+        completion_.subscribe(queue, token);
+    }
     [[nodiscard]] bool ready() const noexcept
     {
         return ready_.load(std::memory_order_acquire);
@@ -22,6 +28,7 @@ public:
     }
 
 private:
+    HostCompletionSource completion_;
     friend class HostProcessImagePreparer;
     std::shared_ptr<void> admission_;
     std::optional<PreparedProcessImage> image_;

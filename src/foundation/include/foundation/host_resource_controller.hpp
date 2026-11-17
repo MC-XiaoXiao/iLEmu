@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "foundation/host_completion.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -181,6 +183,18 @@ public:
         return finished_.load(std::memory_order_acquire);
     }
     void wait_finished() const;
+    void subscribe(const std::shared_ptr<HostCompletionQueue>& queue,
+        HostCompletionToken token)
+    {
+        const std::lock_guard lock { finished_mutex_ };
+        if (finished()) {
+            queue->publish(token);
+            return;
+        }
+        if (!completion_)
+            completion_ = std::make_unique<HostCompletionSource>();
+        completion_->subscribe(queue, token);
+    }
 
 private:
     friend class HostResourceController;
@@ -189,12 +203,15 @@ private:
         {
             const std::lock_guard lock { finished_mutex_ };
             finished_.store(true, std::memory_order_release);
+            if (completion_)
+                completion_->complete();
         }
         finished_condition_.notify_all();
     }
 
     std::atomic<bool> cancelled_ { };
     std::atomic<bool> finished_ { };
+    std::unique_ptr<HostCompletionSource> completion_;
     mutable std::mutex finished_mutex_;
     mutable std::condition_variable finished_condition_;
 };

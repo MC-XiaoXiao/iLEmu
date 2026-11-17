@@ -16,6 +16,7 @@ void FilePageRead::read()
         ready_.store(true, std::memory_order_release);
     }
     ready_changed_.notify_all();
+    completion_.complete();
 }
 
 bool FilePageRead::wait_until(std::chrono::steady_clock::time_point deadline)

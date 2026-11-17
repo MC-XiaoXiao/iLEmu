@@ -214,7 +214,6 @@ void CompatibilityKernel::dispatch_bsd_aio(Cpu& cpu, std::uint32_t number)
         else
             bsd_success(cpu, running ? darwin::aio::not_canceled
                 : cancelled ? darwin::aio::canceled : darwin::aio::all_done);
-        shared_state_->note_io_event_transition();
         for (const auto signal : notifications)
             static_cast<void>(deliver_signal(signal));
         if (process_.exited)
@@ -256,12 +255,21 @@ void CompatibilityKernel::dispatch_bsd_aio(Cpu& cpu, std::uint32_t number)
             pending.deadline = shared_state_->clock.now() +
                 static_cast<std::uint64_t>(*seconds) * VirtualClock::nanoseconds_per_second + *nanos;
         }
-        pending_aio_suspends_.insert_or_assign(cpu.processor_id(), std::move(pending));
-        if (!deliver_pending_aio_suspend(cpu)) {
-            record_bsd_sleep();
-            process_.waiting_for_events = true;
-            cpu.halt(Dynarmic::HaltReason::UserDefined5);
+        const auto ready = std::any_of(pending.operations.begin(), pending.operations.end(),
+            [](const auto& operation) { return operation->committed; });
+        if (ready) {
+            bsd_success(cpu, 0);
+            return;
         }
+        auto& record = thread_wait_record(cpu.processor_id());
+        const auto deadline = pending.deadline;
+        record.continuation = std::move(pending);
+        shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::AioSuspend,
+            { WaitKind::AioSuspend, reinterpret_cast<std::uintptr_t>(&record) }, deadline);
+        for (const auto& operation : std::get<PendingAioSuspend>(record.continuation).operations)
+            operation->completion.subscribe(host_completions_, { record.processor, record.generation });
+        record_bsd_sleep();
+        cpu.halt(Dynarmic::HaltReason::UserDefined5);
         return;
     }
     default:
@@ -271,24 +279,4 @@ void CompatibilityKernel::dispatch_bsd_aio(Cpu& cpu, std::uint32_t number)
     }
 }
 
-bool CompatibilityKernel::deliver_pending_aio_suspend(Cpu& cpu)
-{
-    service_file_io();
-    const auto found = pending_aio_suspends_.find(cpu.processor_id());
-    if (found == pending_aio_suspends_.end())
-        return false;
-    const auto& pending = found->second;
-    const auto ready = std::any_of(pending.operations.begin(), pending.operations.end(),
-        [](const auto& operation) { return operation->committed; });
-    if (!ready && (!pending.deadline || shared_state_->clock.now() < *pending.deadline))
-        return false;
-    pending_aio_suspends_.erase(found);
-    if (ready)
-        bsd_success(cpu, 0);
-    else
-        bsd_error(cpu, darwin::error::would_block);
-    process_.waiting_for_events = false;
-    cpu.clear_halt();
-    return true;
-}
 } // namespace ilemu

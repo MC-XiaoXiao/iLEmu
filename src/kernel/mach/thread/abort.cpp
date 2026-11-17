@@ -26,11 +26,10 @@ bool CompatibilityKernel::abort_thread(
         exception_delivery_.cancel(*shared_state_, processor);
         cpu.clear_halt();
         refresh_pending_event_processor_locked(processor);
-        process_.waiting_for_events = !pending_event_processors_.empty() || !pending_waits_.empty();
+        process_.waiting_for_events = !pending_event_processors_.empty();
         return true;
     }
-    if (kernel_entry_pending || has_pending_event_locked(processor) ||
-        pending_waits_.contains(processor)) {
+    if (kernel_entry_pending || has_pending_event_locked(processor)) {
         pending_thread_aborts_.insert(processor);
         if (!kernel_entry_pending)
             return complete_thread_abort(cpu);
@@ -46,8 +45,7 @@ bool CompatibilityKernel::complete_thread_abort(Cpu& cpu)
     if (!pending_thread_aborts_.contains(processor))
         return false;
     const auto completed = interrupt_thread_wait(cpu, false);
-    if (completed || (!has_pending_event_locked(processor) &&
-                         !pending_waits_.contains(processor)))
+    if (completed || !has_pending_event_locked(processor))
         pending_thread_aborts_.erase(processor);
     return completed;
 }

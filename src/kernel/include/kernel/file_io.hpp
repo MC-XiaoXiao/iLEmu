@@ -46,9 +46,16 @@ struct FileIoOperation {
     bool abandoned { false };
     bool cancelled { false };
     bool committed { false };
+    HostCompletionSource completion;
+    void complete()
+    {
+        assert(!committed);
+        committed = true;
+        completion.complete();
+    }
     std::function<std::uint32_t(std::uint64_t, std::size_t)> admit_write;
     std::function<void()> finish_write;
-    [[nodiscard]] bool ready() const;
+
 };
 
 // Accessed only during serialized kernel dispatch/completion. Slots include
@@ -69,6 +76,7 @@ public:
     }
     void wait(std::shared_ptr<FileIoOperation> operation)
     {
+        begin_activity();
         admissions_.push_back(std::move(operation));
     }
     [[nodiscard]] std::shared_ptr<FileIoOperation> admission() const;
@@ -77,15 +85,32 @@ public:
     void abandon(std::uint32_t owner);
     void repeat_write(FileIoOperation& operation);
     void cancel(const std::shared_ptr<FileIoOperation>& operation);
-    [[nodiscard]] bool owns(std::uint32_t owner) const;
+    void set_wake(std::function<void()> wake) { completions_->set_wake(std::move(wake)); }
+    [[nodiscard]] bool needs_service(std::uint32_t owner) const;
+    void service_completions();
+    [[nodiscard]] bool blocked_by_writeback();
+    [[nodiscard]] bool front_ready() const { return host_ready_; }
+    bool subscribe_pending(const std::shared_ptr<HostCompletionQueue>& queue,
+        HostCompletionToken token);
+    void finish_service();
     void set_shared_file_writer(std::shared_ptr<HostSharedFileWriter> writer)
     {
         shared_file_writer_ = std::move(writer);
     }
     void start_ready();
+    void continue_host();
 
 private:
     void start();
+    void begin_activity();
+    void subscribe_host();
+    void advance();
+    std::shared_ptr<HostCompletionQueue> completions_ { std::make_shared<HostCompletionQueue>() };
+    std::unique_ptr<HostCompletionSource> idle_event_;
+    bool idle_published_ { false };
+    bool host_ready_ { false };
+    bool writer_waiting_ { false };
+    std::uint64_t generation_ { };
     static constexpr std::size_t maximum_operations = 64;
     static constexpr std::size_t maximum_bytes = 64U * 1024U * 1024U;
     std::size_t bytes_ { };

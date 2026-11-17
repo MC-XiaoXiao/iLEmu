@@ -17,6 +17,8 @@ public:
     {
         return ready_.load(std::memory_order_acquire);
     }
+    void subscribe(const std::shared_ptr<HostCompletionQueue>& queue,
+        HostCompletionToken token) { completion_.subscribe(queue, token); }
     [[nodiscard]] int error() const { return error_; }
     [[nodiscard]] std::uint64_t offset() const { return offset_; }
     [[nodiscard]] std::span<const std::byte> bytes() const { return bytes_; }
@@ -36,6 +38,7 @@ private:
     std::vector<std::byte> bytes_;
     int error_ { };
     std::atomic<bool> ready_ { false };
+    HostCompletionSource completion_;
 };
 
 // The kernel's bounded FIFO admits one host request at a time, retaining its

@@ -127,10 +127,6 @@ bool CompatibilityKernel::transition_signal_stop(bool stopped, std::uint32_t sig
             state.signal_stopped = stopped;
             if (stopped && changed) {
                 state.child_wait_status.stopped(signal);
-                const auto parent = shared_state_->processes.find(state.parent_pid);
-                if (parent != shared_state_->processes.end() &&
-                    !parent->second.signal_stopped)
-                    ++parent->second.child_wait_generation;
             } else if (!stopped && (changed || signal == darwin::signal::resume)) {
                 state.child_wait_status.continued(continuation_pid);
             }
@@ -207,33 +203,25 @@ bool CompatibilityKernel::process_pending_signals(std::size_t processor)
         const auto signal = static_cast<std::uint32_t>(std::countr_zero(ready)) + 1U;
         const auto bit = 1U << (signal - 1U);
         ready &= ~bit;
-        const auto waiting = pending_signal_waits_.find(processor);
-        if (waiting != pending_signal_waits_.end() &&
-            (signal_state_.waiting_for(processor) & bit)) {
-            if (waiting->second.selected != signal) {
-                waiting->second.selected = signal;
-                notify_thread_wakeup(processor);
-            }
+        const auto kind = thread_wait_kind(processor);
+        const bool waiting = kind == WaitKind::SignalWait &&
+            thread_waits_[processor]->result == WaitResult::Waiting;
+        if (waiting && (signal_state_.waiting_for(processor) & bit)) {
             signal_state_.accept_wait_signal(processor, bit);
+            finish_signal_wait(*thread_waits_[processor], signal, 0U);
             continue;
         }
         const auto handler = signal_actions_[signal][0];
         if (handler != darwin::signal::default_action &&
             handler != darwin::signal::ignore_action) {
             refresh_pending_event_processor_locked(processor);
-            if (const auto suspended = pending_signal_suspends_.find(processor);
-                suspended != pending_signal_suspends_.end() &&
-                !suspended->second.interrupted) {
-                suspended->second.interrupted = true;
-                notify_thread_wakeup(processor);
-            }
-            if (waiting != pending_signal_waits_.end() &&
-                !waiting->second.interruption_result) {
-                waiting->second.interruption_result =
+            if (kind == WaitKind::SignalSuspend &&
+                thread_waits_[processor]->result == WaitResult::Waiting)
+                shared_state_->waitq.clear_wait(*thread_waits_[processor], WaitResult::Interrupted);
+            if (waiting)
+                finish_signal_wait(*thread_waits_[processor], std::nullopt,
                     (signal_actions_[signal][3] & darwin::signal::restart_action_flag)
-                        ? 0U : darwin::error::interrupted;
-                notify_thread_wakeup(processor);
-            }
+                        ? 0U : darwin::error::interrupted);
             continue;
         }
         signal_state_.consume(processor, bit);
@@ -353,9 +341,9 @@ void CompatibilityKernel::dispatch_bsd_signal(Cpu& cpu, std::uint32_t number)
     if (number == 111U) { // sigsuspend
         record_bsd_sleep();
         signal_state_.suspend(cpu.processor_id(), cpu.registers()[0]);
-        pending_signal_suspends_[cpu.processor_id()] =
-            PendingSignalSuspend { false };
-        process_.waiting_for_events = true;
+        auto& record = thread_wait_record(cpu.processor_id());
+        shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::SignalSuspend,
+            { WaitKind::SignalSuspend, reinterpret_cast<std::uintptr_t>(&record) });
         output_.write("[signal] suspend pid=" + std::to_string(process_.pid) +
                       " cpu=" + std::to_string(cpu.processor_id()) + "\n");
         cpu.halt(Dynarmic::HaltReason::UserDefined5);

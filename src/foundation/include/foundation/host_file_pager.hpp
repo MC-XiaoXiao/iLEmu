@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
+#include "foundation/host_completion.hpp"
 
 #include "foundation/file_page_cache.hpp"
 #include "foundation/host_resource_controller.hpp"
@@ -15,12 +16,18 @@ namespace ilemu {
 // a separate operation at the serial VM boundary.
 class FilePageRead {
 public:
+    void subscribe(const std::shared_ptr<HostCompletionQueue>& queue,
+        HostCompletionToken token)
+    {
+        completion_.subscribe(queue, token);
+    }
     [[nodiscard]] bool ready() const noexcept
     { return ready_.load(std::memory_order_acquire); }
     [[nodiscard]] bool wait_until(std::chrono::steady_clock::time_point deadline);
     void commit();
 
 private:
+    HostCompletionSource completion_;
     friend class HostFilePager;
     void read();
     std::shared_ptr<FilePageCache> cache_;

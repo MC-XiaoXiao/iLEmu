@@ -20,12 +20,12 @@ bool CompatibilityKernel::caught_signal_ready(std::size_t processor) const
     // Accepted filesystem work owns its buffers until completion. Defer the
     // user AST without repeatedly polling an uncancellable continuation.
     if (userland_hle_.pending_call(processor) ||
-        pending_file_ios_.contains(processor) ||
-        pending_file_renames_.contains(processor) ||
-        pending_filesystem_dispatches_.contains(processor) ||
-        pending_file_mappings_.contains(processor) ||
-        pending_file_page_faults_.contains(processor) ||
-        pending_process_images_.contains(processor))
+        thread_wait_kind(processor) == WaitKind::FileIo ||
+        thread_wait_kind(processor) == WaitKind::FileRename ||
+        thread_wait_kind(processor) == WaitKind::FilesystemDispatch ||
+        thread_wait_kind(processor) == WaitKind::FileMapping ||
+        thread_wait_kind(processor) == WaitKind::ProcessImage ||
+        thread_wait_kind(processor) == WaitKind::FilePageFault)
         return false;
     while (ready) {
         const auto signal = static_cast<std::uint32_t>(std::countr_zero(ready)) + 1U;
@@ -54,13 +54,13 @@ bool CompatibilityKernel::deliver_pending_signal(Cpu& cpu)
     const auto suspended = signal_state_.temporary_mask(processor);
     const auto temporary_mask = signal_state_.mask(processor);
     bool completed = false;
-    if (has_pending_event_locked(processor) || pending_waits_.contains(processor)) {
+    if (has_pending_event_locked(processor)) {
         completed = interrupt_thread_wait(cpu,
             (action[3] & darwin::signal::restart_action_flag) != 0);
         // A granted combined Mach send may have started its receive phase.
         if (completed && pending_mach_receives_.contains(processor))
             completed = interrupt_thread_wait(cpu, false) || completed;
-        if (has_pending_event_locked(processor) || pending_waits_.contains(processor))
+        if (has_pending_event_locked(processor))
             return completed;
     }
     const auto handler_mask = suspended ? temporary_mask : signal_state_.mask(processor);
