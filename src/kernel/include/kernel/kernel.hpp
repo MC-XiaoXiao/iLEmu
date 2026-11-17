@@ -33,6 +33,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <variant>
 
 #include "device_state/darwin_configuration.hpp"
 #include "device_state/lockdown_state.hpp"
@@ -93,10 +94,15 @@ public:
         SpawnExec,
     };
 
+    struct LocalTimerDeadlineGeneration {
+        std::uint64_t devices { }, waits { };
+        bool operator==(const LocalTimerDeadlineGeneration&) const = default;
+    };
+
     struct TimerDeadlineSnapshot {
         std::uint64_t generation { };
         std::optional<std::uint64_t> deadline;
-        std::uint64_t local_generation { };
+        LocalTimerDeadlineGeneration local_generation { };
     };
 
     struct SchedulerYieldRequest {
@@ -260,6 +266,9 @@ public:
     }
     void shutdown_process_sockets(std::uint32_t level);
     void notify_thread_wakeup(std::size_t processor);
+    void retire_waits();
+    void notify_thread_priority(std::size_t processor, std::int32_t base,
+        std::int32_t scheduled);
     void set_thread_wake_handler(ThreadWakeHandler handler)
     {
         thread_wake_handler_ = std::move(handler);
@@ -1180,9 +1189,15 @@ private:
     [[nodiscard]] std::uint32_t apply_kevent_change(
         std::uint32_t queue_fd, const KeventValue& value);
     void detach_kevents_for_descriptor(std::uint32_t fd);
+    struct WaitRecord;
     using WokenThread = std::pair<std::uint32_t, std::uint32_t>;
-    [[nodiscard]] SemaphoreState* pending_semaphore_state_locked(
-        const PendingSemaphoreWait& pending);
+    [[nodiscard]] WaitRecord& thread_wait_record(std::size_t processor);
+    [[nodiscard]] WaitKind thread_wait_kind(std::size_t processor) const;
+    bool complete_thread_wait(Cpu& cpu);
+    bool interrupt_wait_record(Cpu& cpu, WaitResult result);
+    void cancel_thread_wait(std::size_t processor);
+    void cancel_thread_waits();
+    void expire_thread_waits(std::uint64_t now);
     [[nodiscard]] std::uint32_t signal_semaphore_state_locked(
         SemaphoreState& semaphore, bool all, bool prepost,
         std::optional<WokenThread>* woken_thread = nullptr,
@@ -1432,18 +1447,28 @@ private:
     std::map<std::size_t, PendingPoll> pending_polls_;
     std::map<std::size_t, PendingSelect> pending_selects_;
     std::map<std::size_t, PendingTimer> pending_timers_;
-    std::map<std::size_t, PendingSemaphoreWait> pending_semaphore_waits_;
-    std::map<std::size_t, PendingPsynchWait> pending_psynch_waits_;
-    std::map<std::size_t, PendingUlockWait> pending_ulock_waits_;
+    struct WaitRecord : WaitNode {
+        CompatibilityKernel* owner {};
+        std::variant<std::monostate, PendingSemaphoreWait, PendingPsynchWait,
+            PendingUlockWait> continuation;
+    };
+    std::vector<std::unique_ptr<WaitRecord>> thread_waits_;
+    WaitCompletionQueue wait_completions_;
     struct UlockState {
         std::uint32_t opcode;
         std::size_t waiters { };
         std::optional<std::size_t> owner;
         XnuUserPromotionToken promotion;
+        UlockWaitIndex priority;
+        [[nodiscard]] WaitEvent event() const
+        {
+            return { WaitKind::Ulock, reinterpret_cast<std::uintptr_t>(this) };
+        }
     };
     std::map<std::uint32_t, UlockState> ulocks_;
     void promote_ulock_owner(UlockState& lock,
         std::optional<std::size_t> owner, std::size_t donor);
+    void detach_ulock_wait(WaitRecord& record);
     std::size_t finish_ulock_wait(std::size_t processor);
     void retire_ulock_thread(std::size_t processor);
     void clear_ulock_waits();

@@ -110,18 +110,15 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
     };
     const auto begin_wait = [&](DarwinPsynchRuntime::WaitOutcome outcome,
                                 std::uint32_t address,
-                                DarwinPsynchWaitKind kind,
-                                std::optional<std::uint64_t> deadline =
-                                    std::nullopt) {
+                                DarwinPsynchWaitKind kind) {
         apply_psynch_mutex_qos(std::move(outcome.mutex_qos_updates));
         wake_threads(outcome.woken_threads);
         if (!outcome.blocked) {
             bsd_success(cpu, outcome.result);
             return;
         }
-        pending_psynch_waits_.insert_or_assign(cpu.processor_id(),
-            PendingPsynchWait { address, kind, cpu.processor_id(), deadline });
-        process_.waiting_for_events = true;
+        auto& record = *thread_waits_[cpu.processor_id()];
+        record.continuation = PendingPsynchWait { address, kind };
         if (psynch_trace_count_ < maximum_psynch_traces) {
             output_.write("[psynch] wait pid=" +
                           std::to_string(process_.pid) + " slot=" +
@@ -177,7 +174,8 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
         trace_rw("wait-enter");
         auto outcome = shared_state_->psynch_runtime->wait_rwlock(current_thread,
             *object, registers[1], registers[2], registers[3], registers[4],
-            DarwinPsynchWaitKind::ReadLock);
+            DarwinPsynchWaitKind::ReadLock,
+            { thread_wait_record(cpu.processor_id()), wait_completions_, {} });
         begin_wait(std::move(outcome),
             registers[0], DarwinPsynchWaitKind::ReadLock);
         return;
@@ -191,7 +189,8 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
         trace_rw("wait-enter");
         auto outcome = shared_state_->psynch_runtime->wait_rwlock(current_thread,
             *object, registers[1], registers[2], registers[3], registers[4],
-            DarwinPsynchWaitKind::WriteLock);
+            DarwinPsynchWaitKind::WriteLock,
+            { thread_wait_record(cpu.processor_id()), wait_completions_, {} });
         begin_wait(std::move(outcome),
             registers[0], DarwinPsynchWaitKind::WriteLock);
         return;
@@ -229,7 +228,8 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
                                            : XnuQosTier::Unspecified;
         auto outcome = shared_state_->psynch_runtime->wait_mutex(
             current_thread, *object, registers[1], registers[2],
-            registers[5], context);
+            registers[5], context,
+            { thread_wait_record(cpu.processor_id()), wait_completions_, {} });
         begin_wait(std::move(outcome),
             registers[0], DarwinPsynchWaitKind::Mutex);
         return;
@@ -333,8 +333,9 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
         }
         begin_wait(shared_state_->psynch_runtime->wait_condition(current_thread,
                        *object, joined_words(registers[1], registers[2]),
-                       registers[3], mutex_drop, *flags),
-            registers[0], DarwinPsynchWaitKind::Condition, deadline);
+                       registers[3], mutex_drop, *flags,
+                       { thread_wait_record(cpu.processor_id()), wait_completions_, deadline }),
+            registers[0], DarwinPsynchWaitKind::Condition);
         return;
     }
     case 308: // psynch_rw_unlock

@@ -90,38 +90,24 @@ std::uint32_t CompatibilityKernel::signal_semaphore_object_locked(
         semaphore->second, all, prepost, woken_thread, woken_threads);
 }
 
-SemaphoreState* CompatibilityKernel::pending_semaphore_state_locked(
-    const PendingSemaphoreWait& pending)
-{
-    if (pending.posix_semaphore)
-        return pending.posix_semaphore.get();
-    const auto semaphore = shared_state_->mach_semaphores.find(pending.semaphore);
-    return semaphore == shared_state_->mach_semaphores.end()
-        ? nullptr : &semaphore->second;
-}
-
 std::uint32_t CompatibilityKernel::signal_semaphore_state_locked(
     SemaphoreState& semaphore, bool all, bool prepost,
     std::optional<WokenThread>* woken_thread,
     std::vector<WokenThread>* woken_threads)
 {
-    auto& waiters = semaphore.waiters;
+    auto* waiter = shared_state_->waitq.first(semaphore.event());
     if (all) {
-        if (woken_threads)
-            woken_threads->reserve(waiters.size());
-        for (const auto& waiter : waiters) {
-            shared_state_->semaphore_wakeups.insert(waiter);
+        while (waiter) {
             if (woken_threads)
-                woken_threads->push_back(waiter);
+                woken_threads->emplace_back(waiter->pid, waiter->processor);
+            shared_state_->waitq.clear_wait(*waiter, WaitResult::Awakened);
+            waiter = shared_state_->waitq.first(semaphore.event());
         }
-        waiters.clear();
-        // semaphore_signal_all never leaves a prepost behind.
         semaphore.count = 0;
-    } else if (!waiters.empty()) {
-        shared_state_->semaphore_wakeups.insert(waiters.front());
+    } else if (waiter) {
         if (woken_thread)
-            *woken_thread = waiters.front();
-        waiters.pop_front();
+            *woken_thread = WokenThread { waiter->pid, waiter->processor };
+        shared_state_->waitq.clear_wait(*waiter, WaitResult::Awakened);
     } else if (prepost) {
         ++semaphore.count;
     }
@@ -165,16 +151,24 @@ std::uint32_t CompatibilityKernel::signal_semaphore_thread_locked(
             return kern_invalid_argument;
     }
 
-    auto& waiters = semaphore->second.waiters;
-    const auto waiter = target
-                            ? std::find(waiters.begin(), waiters.end(), *target)
-                            : waiters.begin();
-    if (waiter == waiters.end())
+    auto* waiter = shared_state_->waitq.first(semaphore->second.event());
+    if (target) {
+        const auto* waiters = shared_state_->waitq.waiters(semaphore->second.event());
+        waiter = nullptr;
+        if (waiters) {
+            for (auto& candidate : *waiters) {
+                if (WokenThread { candidate.pid, candidate.processor } == *target) {
+                    waiter = &candidate;
+                    break;
+                }
+            }
+        }
+    }
+    if (!waiter)
         return kern_not_waiting;
-    shared_state_->semaphore_wakeups.insert(*waiter);
     if (woken_thread)
-        *woken_thread = *waiter;
-    waiters.erase(waiter);
+        *woken_thread = WokenThread { waiter->pid, waiter->processor };
+    shared_state_->waitq.clear_wait(*waiter, WaitResult::Awakened);
     return 0;
 }
 
@@ -183,8 +177,6 @@ void CompatibilityKernel::wake_thread_and_maybe_preempt(
 {
     if (!thread)
         return;
-    if (thread->first == process_.pid)
-        notify_thread_wakeup(thread->second);
     if (!thread_wake_handler_)
         return;
     const auto wake_result =
@@ -202,10 +194,6 @@ void CompatibilityKernel::wake_thread_and_maybe_preempt(
 void CompatibilityKernel::wake_threads_and_maybe_preempt(
     Cpu& cpu, std::span<const WokenThread> threads)
 {
-    for (const auto& [process, processor] : threads) {
-        if (process == process_.pid)
-            notify_thread_wakeup(processor);
-    }
     if (!thread_wake_handler_)
         return;
     bool preemption_needed = false;
@@ -283,17 +271,14 @@ void CompatibilityKernel::wait_on_semaphore_object(Cpu& cpu,
         } else if (timeout_interval && *timeout_interval == 0) {
             result = kern_operation_timed_out;
         } else {
-            const auto processor =
-                static_cast<std::uint32_t>(cpu.processor_id());
-            wait->waiters.emplace_back(process_.pid, processor);
-            pending_semaphore_waits_[cpu.processor_id()] =
-                PendingSemaphoreWait { wait_object, cpu.processor_id(),
-                    timeout_interval
-                        ? std::optional<std::uint64_t> { shared_state_->clock
-                                                             .now() +
-                                                         *timeout_interval }
-                        : std::nullopt,
-                    bsd_result, std::move(posix_semaphore) };
+            auto& record = thread_wait_record(cpu.processor_id());
+            record.continuation = PendingSemaphoreWait {
+                wait_object, bsd_result, std::move(posix_semaphore) };
+            shared_state_->waitq.assert_wait(record, wait_completions_,
+                WaitKind::Semaphore, wait->event(),
+                timeout_interval ? std::optional { shared_state_->clock.now() +
+                                                    *timeout_interval }
+                                 : std::nullopt);
             blocked = true;
         }
         // XNU performs the paired signal even when a nonblocking wait times
@@ -326,7 +311,6 @@ void CompatibilityKernel::wait_on_semaphore_object(Cpu& cpu,
             cpu.registers()[0] = 0;
         return;
     }
-    process_.waiting_for_events = true;
     if (mach_transport::flow_for_process(*shared_state_, process_.pid)) {
         output_.line("[perf] semaphore-flow phase=wait pid=" + std::to_string(process_.pid) +
             " cpu=" + std::to_string(cpu.processor_id()) + " object=" + std::to_string(wait_object) +

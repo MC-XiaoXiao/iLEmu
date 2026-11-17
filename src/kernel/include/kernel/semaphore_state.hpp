@@ -5,8 +5,7 @@
 #pragma once
 
 #include <cstdint>
-#include <deque>
-#include <utility>
+#include "kernel/wait_queue.hpp"
 
 namespace ilemu {
 
@@ -16,7 +15,10 @@ namespace ilemu {
 struct SemaphoreState {
     std::int64_t count { };
     std::uint32_t owner_pid { };
-    std::deque<std::pair<std::uint32_t, std::uint32_t>> waiters;
+    [[nodiscard]] WaitEvent event() const
+    {
+        return { WaitKind::Semaphore, reinterpret_cast<std::uintptr_t>(this) };
+    }
 };
 
 } // namespace ilemu

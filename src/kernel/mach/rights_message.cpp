@@ -128,14 +128,13 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
                     kernel_result = darwin::mach::invalid_argument;
                 } else {
                     const auto object = *semaphore_object;
-                    for (const auto& waiter : semaphore->second.waiters) {
-                        shared_state_->semaphore_terminations.insert(waiter);
-                    }
+                    const auto* waiters = shared_state_->waitq.waiters(semaphore->second.event());
+                    const auto waiter_count = waiters ? waiters->size() : 0U;
                     output_.write(
                         "[semaphore] destroy pid=" +
                         std::to_string(process_.pid) +
                         " port=" + std::to_string(object) + " waiters=" +
-                        std::to_string(semaphore->second.waiters.size()) +
+                        std::to_string(waiter_count) +
                         "\n");
                     terminate_receive_object_locked(*shared_state_, object);
                 }
@@ -192,7 +191,7 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
                     const auto object = shared_state_->allocate_mach_object();
                     shared_state_->mach_semaphores.emplace(
                         object, KernelSharedState::MachSemaphore {
-                                    initial_value, *owner, { } });
+                                    initial_value, *owner });
                     if (shared_state_->mach_port_objects.create(object)) {
                         const auto name =
                             shared_state_->mach_namespaces.copyout(process_.pid,

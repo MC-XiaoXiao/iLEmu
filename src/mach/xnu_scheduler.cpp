@@ -740,7 +740,10 @@ bool XnuScheduler::depress(XnuThreadId thread, std::uint64_t duration_ticks)
     if (was_queued)
         remove_from_queue(thread, record);
     record.info.depressed = true;
+    const auto previous_scheduled = record.info.scheduled_priority;
     record.info.scheduled_priority = xnu::scheduler::minimum_priority;
+    note_priority_transition(thread, record,
+        record.info.effective_base_priority, previous_scheduled);
     if (duration_ticks != 0) {
         record.depression_deadline =
             saturating_add(elapsed_ticks_, duration_ticks);
@@ -1477,6 +1480,8 @@ void XnuScheduler::untrack_usage(ThreadRecord& record)
 
 void XnuScheduler::recompute_priority(XnuThreadId thread, ThreadRecord& record)
 {
+    const auto previous_base = record.info.effective_base_priority;
+    const auto previous_scheduled = record.info.scheduled_priority;
     // Keep depression, realtime and failsafe policy authoritative. Normal
     // timeshare accounting applies to the effective base, including donations.
     auto effective_base = record.info.failsafe
@@ -1506,8 +1511,10 @@ void XnuScheduler::recompute_priority(XnuThreadId thread, ThreadRecord& record)
         record.load_bucket = bucket;
         record.priority_usage_shift = processor_set_priority_shift(record);
     }
-    if (record.info.depressed)
+    if (record.info.depressed) {
+        note_priority_transition(thread, record, previous_base, previous_scheduled);
         return;
+    }
     const auto penalty = static_cast<std::int32_t>(std::min<std::uint64_t>(
         record.priority_usage_shift
             ? record.info.scheduling_usage >> *record.priority_usage_shift
@@ -1520,14 +1527,28 @@ void XnuScheduler::recompute_priority(XnuThreadId thread, ThreadRecord& record)
                                     xnu::scheduler::minimum_priority,
                                     xnu::scheduler::maximum_kernel_priority)
                               : effective_base;
-    if (priority == record.info.scheduled_priority)
+    if (priority == record.info.scheduled_priority) {
+        note_priority_transition(thread, record, previous_base, previous_scheduled);
         return;
+    }
     const auto was_queued = record.queued;
     if (was_queued)
         remove_from_queue(thread, record);
     record.info.scheduled_priority = priority;
     if (was_queued)
         enqueue(record, QueuePosition::Back);
+    note_priority_transition(thread, record, previous_base, previous_scheduled);
+}
+
+void XnuScheduler::note_priority_transition(XnuThreadId thread,
+    const ThreadRecord& record, std::int32_t previous_base,
+    std::int32_t previous_scheduled)
+{
+    if (priority_observer_ &&
+        (record.info.effective_base_priority != previous_base ||
+            record.info.scheduled_priority != previous_scheduled))
+        priority_observer_(thread, record.info.effective_base_priority,
+            record.info.scheduled_priority);
 }
 
 std::uint64_t XnuScheduler::quantum_for(const ThreadRecord& record) const

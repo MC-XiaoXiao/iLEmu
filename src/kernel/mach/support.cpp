@@ -676,7 +676,12 @@ namespace mach_support {
         // deliberately retained until their queue sidecar is delivered or
         // discarded.
         state.mach_kernel_send_rights.erase(object);
-        state.mach_semaphores.erase(object);
+        if (const auto semaphore = state.mach_semaphores.find(object);
+            semaphore != state.mach_semaphores.end()) {
+            while (auto* waiter = state.waitq.first(semaphore->second.event()))
+                state.waitq.clear_wait(*waiter, WaitResult::Terminated);
+            state.mach_semaphores.erase(semaphore);
+        }
         if (state.mach_timer_deadlines.erase(object))
             state.note_kernel_event_transition();
         state.mach_timers.erase(object);
@@ -828,26 +833,7 @@ namespace mach_support {
             const auto semaphore = state.mach_semaphores.find(object);
             if (semaphore == state.mach_semaphores.end())
                 continue;
-            // semaphore_destroy on task teardown wakes every blocked thread
-            // with KERN_TERMINATED, just as XNU's task-owned semaphore port
-            // destruction.
-            for (const auto waiter : semaphore->second.waiters)
-                state.semaphore_terminations.insert(waiter);
-            semaphore->second.waiters.clear();
             terminate_receive_object_locked(state, object);
-        }
-
-        // A process may have been waiting on a semaphore owned by another task.
-        // Remove that waiter identity and any already-queued wake result so a
-        // PID reuse cannot wake the wrong thread later.
-        std::erase_if(state.semaphore_wakeups,
-            [pid](const auto& waiter) { return waiter.first == pid; });
-        std::erase_if(state.semaphore_terminations,
-            [pid](const auto& waiter) { return waiter.first == pid; });
-        for (auto& [object, semaphore] : state.mach_semaphores) {
-            static_cast<void>(object);
-            std::erase_if(semaphore.waiters,
-                [pid](const auto& waiter) { return waiter.first == pid; });
         }
     }
 

@@ -78,7 +78,7 @@ void DarwinPsynchRuntime::complete_wait_locked(const Waiter& waiter,
     std::uint32_t result,
     std::vector<DarwinPsynchThread>& woken_threads)
 {
-    completed_results_.insert_or_assign(waiter.thread, result);
+    waitq_.clear_wait(*waiter.record, WaitResult::Awakened, result);
     woken_threads.push_back(waiter.thread);
 }
 
@@ -110,7 +110,7 @@ void DarwinPsynchRuntime::release_mutex_grant_locked(DarwinPsynchThread thread)
 DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_mutex(
     DarwinPsynchThread thread, DarwinPsynchObject object,
     std::uint32_t lock_generation, std::uint32_t unlock_generation,
-    std::uint32_t flags, MutexWaitContext context)
+    std::uint32_t flags, MutexWaitContext context, WaitRegistration registration)
 {
     std::lock_guard lock { mutex_ };
     const auto key = queue_key(
@@ -159,8 +159,12 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_mutex(
             context.owner_hint, true, updates);
     }
 
+    waitq_.assert_wait(registration.node, registration.completions,
+        WaitKind::Psynch, { WaitKind::Psynch, reinterpret_cast<std::uintptr_t>(&queue) },
+        registration.deadline);
     queue.waiters.push_back(
-        Waiter { thread, sequence, DarwinPsynchWaitKind::Mutex, context.thread_id });
+        Waiter { thread, sequence, DarwinPsynchWaitKind::Mutex, context.thread_id,
+            &registration.node });
     return { true, 0, { }, std::move(updates) };
 }
 
@@ -249,7 +253,7 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_condition(
     DarwinPsynchThread thread, DarwinPsynchObject object,
     std::uint64_t lock_and_signal_generation,
     std::uint32_t unlock_generation, std::optional<MutexDrop> mutex_drop,
-    std::uint32_t flags)
+    std::uint32_t flags, WaitRegistration registration)
 {
     std::lock_guard lock { mutex_ };
     WaitOutcome outcome;
@@ -282,8 +286,11 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_condition(
     }
 
     static_cast<void>(unlock_generation);
+    waitq_.assert_wait(registration.node, registration.completions,
+        WaitKind::Psynch, { WaitKind::Psynch, reinterpret_cast<std::uintptr_t>(&queue) },
+        registration.deadline);
     queue.waiters.push_back(Waiter { thread, lock_sequence,
-        DarwinPsynchWaitKind::Condition });
+        DarwinPsynchWaitKind::Condition, 0U, &registration.node });
     outcome.blocked = true;
     return outcome;
 }
@@ -403,7 +410,7 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_rwlock(
     DarwinPsynchThread thread, DarwinPsynchObject object,
     std::uint32_t lock_generation, std::uint32_t unlock_generation,
     std::uint32_t sequence_word, std::uint32_t flags,
-    DarwinPsynchWaitKind kind)
+    DarwinPsynchWaitKind kind, WaitRegistration registration)
 {
     static_cast<void>(unlock_generation);
     std::lock_guard lock { mutex_ };
@@ -436,8 +443,11 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_rwlock(
         }
     }
 
+    waitq_.assert_wait(registration.node, registration.completions,
+        WaitKind::Psynch, { WaitKind::Psynch, reinterpret_cast<std::uintptr_t>(&queue) },
+        registration.deadline);
     insert_rw_waiter_locked(
-        queue, Waiter { thread, lock_sequence, kind });
+        queue, Waiter { thread, lock_sequence, kind, 0U, &registration.node });
     if (rw.prepost_count == 0U ||
         !sequence_not_after(lock_sequence, rw.prepost_lock_sequence)) {
         return { true, 0, { }, { } };
@@ -451,10 +461,9 @@ DarwinPsynchRuntime::WaitOutcome DarwinPsynchRuntime::wait_rwlock(
     rw.prepost_lock_sequence = 0U;
     rw.prepost_sequence_word = 0x01U;
     auto granted = grant_rwlock_locked(queue, prepost_sequence_word);
-    if (const auto result = completed_results_.find(thread);
-        result != completed_results_.end()) {
-        const auto value = result->second;
-        completed_results_.erase(result);
+    if (registration.node.result == WaitResult::Awakened) {
+        const auto value = registration.node.value;
+        registration.completions.consume(registration.node);
         std::erase(granted.woken_threads, thread);
         return { false, value, std::move(granted.woken_threads), { } };
     }
@@ -565,17 +574,10 @@ DarwinPsynchRuntime::WakeOutcome DarwinPsynchRuntime::grant_rwlock_locked(
     return outcome;
 }
 
-std::optional<std::uint32_t> DarwinPsynchRuntime::take_result(
-    DarwinPsynchThread thread)
+void DarwinPsynchRuntime::finish_wait(DarwinPsynchThread thread)
 {
     std::lock_guard lock { mutex_ };
-    const auto found = completed_results_.find(thread);
-    if (found == completed_results_.end())
-        return std::nullopt;
-    const auto result = found->second;
-    completed_results_.erase(found);
     release_mutex_grant_locked(thread);
-    return result;
 }
 
 DarwinPsynchRuntime::MutexQosUpdates DarwinPsynchRuntime::cancel_wait(
@@ -583,7 +585,6 @@ DarwinPsynchRuntime::MutexQosUpdates DarwinPsynchRuntime::cancel_wait(
 {
     std::lock_guard lock { mutex_ };
     MutexQosUpdates updates;
-    completed_results_.erase(thread);
     release_mutex_grant_locked(thread);
     // An empty RW wait list can still carry an unlock prepost or an overlap
     // grant for a thread that has not entered the kernel yet. Cancellation
@@ -636,9 +637,6 @@ DarwinPsynchRuntime::MutexQosUpdates DarwinPsynchRuntime::clear_process(
             ++owner;
         }
     }
-    std::erase_if(completed_results_, [&](const auto& entry) {
-        return entry.first.process_id == process_id;
-    });
     std::erase_if(completed_mutex_grants_, [&](const auto& entry) {
         return entry.first.process_id == process_id;
     });

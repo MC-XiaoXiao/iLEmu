@@ -35,17 +35,9 @@ void CompatibilityKernel::retire_thread_continuations(std::size_t processor)
             }
         }
         shared_state_->cancel_mach_receives_locked(process_.pid, slot);
-        const auto waiter = std::pair { process_.pid, slot };
-        if (const auto pending = pending_semaphore_waits_.find(processor);
-            pending != pending_semaphore_waits_.end()) {
-            if (auto* semaphore = pending_semaphore_state_locked(pending->second)) {
-                std::erase(semaphore->waiters, waiter);
-            }
-        }
-        shared_state_->semaphore_wakeups.erase(waiter);
-        shared_state_->semaphore_terminations.erase(waiter);
     }
 
+    cancel_thread_wait(processor);
     exception_delivery_.cancel(*shared_state_, processor);
     synchronous_exceptions_.erase(processor);
     clear_thread_pthread_state(processor);
@@ -94,8 +86,6 @@ void CompatibilityKernel::retire_thread_continuations(std::size_t processor)
     pending_polls_.erase(processor);
     pending_selects_.erase(processor);
     pending_timers_.erase(processor);
-    pending_semaphore_waits_.erase(processor);
-    pending_psynch_waits_.erase(processor);
     retire_ulock_thread(processor);
     pending_signal_suspends_.erase(processor);
     pending_signal_waits_.erase(processor);

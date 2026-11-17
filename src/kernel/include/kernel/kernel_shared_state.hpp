@@ -392,8 +392,6 @@ struct PendingPoll {
 
 struct PendingSemaphoreWait {
     std::uint32_t semaphore { };
-    std::size_t processor { };
-    std::optional<std::uint64_t> deadline;
     bool bsd_result { };
     std::shared_ptr<SemaphoreState> posix_semaphore;
 };
@@ -401,17 +399,28 @@ struct PendingSemaphoreWait {
 struct PendingPsynchWait {
     std::uint32_t address { };
     DarwinPsynchWaitKind kind { DarwinPsynchWaitKind::Mutex };
-    std::size_t processor { };
-    std::optional<std::uint64_t> deadline;
 };
+
+struct UlockWaitPriority {
+    std::int32_t base;
+    std::int32_t scheduled;
+    std::uint64_t sequence;
+    std::size_t processor;
+    bool operator<(const UlockWaitPriority& other) const
+    {
+        if (base != other.base) return base > other.base;
+        if (scheduled != other.scheduled) return scheduled > other.scheduled;
+        if (sequence != other.sequence) return sequence < other.sequence;
+        return processor < other.processor;
+    }
+};
+using UlockWaitIndex = std::set<UlockWaitPriority>;
 
 struct PendingUlockWait {
     std::uint32_t address { };
     std::uint32_t opcode { };
     std::uint32_t flags { };
-    std::uint64_t sequence { };
-    std::optional<std::uint64_t> deadline;
-    bool awakened { };
+    UlockWaitIndex::iterator priority_position;
 };
 
 struct PendingSignalSuspend {
@@ -1854,6 +1863,7 @@ struct KernelSharedState {
     std::map<std::uint32_t, SpringBoardAlertLayer>
         active_springboard_alert_items;
     std::deque<PendingGraphicsSystemEvent> pending_graphics_system_events;
+    WaitQueue waitq;
     std::map<std::uint32_t, MachSemaphore> mach_semaphores;
     // POSIX named semaphores use file descriptors in Darwin userland while
     // sharing the same kernel semaphore primitive underneath.
@@ -1893,11 +1903,6 @@ struct KernelSharedState {
     // A conservative index: cancellation can leave an entry until its next
     // dequeue. This avoids scanning all name notifications on ordinary IPC.
     std::set<std::uint32_t> mach_send_possible_armed_destinations;
-    std::set<std::pair<std::uint32_t, std::uint32_t>> semaphore_wakeups;
-    // Destruction wakes semaphore waiters with KERN_TERMINATED rather than as a
-    // successful signal. Keep that result distinct from ordinary wakeups while
-    // the owning CompatibilityKernel instances finish their blocked traps.
-    std::set<std::pair<std::uint32_t, std::uint32_t>> semaphore_terminations;
     std::map<std::uint32_t, std::deque<std::uint32_t>> iokit_iterators;
     std::map<std::uint32_t, IOKitService> iokit_services;
     std::uint32_t iokit_registry_root_object {
@@ -2020,7 +2025,7 @@ struct KernelSharedState {
         std::make_shared<bsd::AdvisoryFileLockRegistry>()
     };
     std::shared_ptr<DarwinPsynchRuntime> psynch_runtime {
-        std::make_shared<DarwinPsynchRuntime>()
+        std::make_shared<DarwinPsynchRuntime>(waitq)
     };
 
     // The caller holds mach_mutex. Observe only the boundary executed by the

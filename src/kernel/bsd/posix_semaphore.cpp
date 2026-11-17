@@ -81,7 +81,7 @@ void CompatibilityKernel::dispatch_bsd_posix_semaphore(
                     return;
                 }
                 object = std::make_shared<SemaphoreState>(
-                    SemaphoreState { initial_value, 0U, { } });
+                    SemaphoreState { initial_value, 0U });
                 shared_state_->posix_named_semaphore_objects.emplace(
                     *name, object);
             }

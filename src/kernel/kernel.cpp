@@ -1118,15 +1118,6 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     pending_bsd_entries_.clear();
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        for (const auto& [processor, pending] : pending_semaphore_waits_) {
-            const auto waiter = std::pair {
-                process_.pid, static_cast<std::uint32_t>(processor) };
-            if (auto* semaphore = pending_semaphore_state_locked(pending))
-                std::erase(semaphore->waiters, waiter);
-            shared_state_->semaphore_wakeups.erase(waiter);
-            shared_state_->semaphore_terminations.erase(waiter);
-        }
-        pending_semaphore_waits_.clear();
         shared_state_->cancel_mach_sends_locked(process_.pid);
         shared_state_->cancel_mach_receives_locked(process_.pid);
     }
@@ -1155,7 +1146,7 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     pending_polls_.clear();
     pending_selects_.clear();
     pending_timers_.clear();
-    pending_psynch_waits_.clear();
+    cancel_thread_waits();
     clear_ulock_waits();
     pending_signal_suspends_.clear();
     pending_signal_waits_.clear();
@@ -1773,6 +1764,8 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
         delivered = deliver_pending_mach_if_ready_locked(cpu, true);
         if (delivered)
             note_timer_deadline_transition();
+    } else if (thread_wait_kind(processor) != WaitKind::None) {
+        delivered = complete_thread_wait(cpu);
     } else if (pending_io_poll_required_locked(processor)) {
         const auto io_generation =
             io_event_generation_snapshot_locked();
@@ -1827,6 +1820,10 @@ CompatibilityKernel::pending_event_poll_candidates()
     const auto mach_generation =
         shared_state_->mach_queue_generation_snapshot();
     const auto guest_now = shared_state_->clock.now();
+    expire_thread_waits(guest_now);
+    std::vector<std::size_t> ready;
+    for (const auto& record : wait_completions_.ready())
+        ready.push_back(record.processor);
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Deadline);
     const auto workqueue_deadline = workqueue_kevent_deadline();
     const auto workqueue_timer_due =
@@ -1896,9 +1893,11 @@ CompatibilityKernel::pending_event_poll_candidates()
         if (mach_snapshot_current) {
             pending_event_poll_io_generation_ = io_generation;
             pending_event_poll_mach_generation_ = mach_generation;
-            return pending_event_mach_candidates_;
+            ready.insert(ready.end(), pending_event_mach_candidates_.begin(),
+                pending_event_mach_candidates_.end());
+            return ready;
         }
-        return { };
+        return ready;
     }
 
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Scan);
@@ -1922,6 +1921,12 @@ CompatibilityKernel::pending_event_poll_candidates()
     pending_event_mach_snapshot_receiver_generation_ =
         shared_state_->hid_event_queue.receiver_generation_snapshot();
     for (const auto processor : pending_event_processors_) {
+        if (thread_wait_kind(processor) != WaitKind::None) {
+            if (caught_signal_ready(processor) &&
+                std::find(ready.begin(), ready.end(), processor) == ready.end())
+                ready.push_back(processor);
+            continue;
+        }
         if (userland_hle_.pending_call(processor)) {
             if (userland_hle_.pending_call_ready(processor))
                 append_processor(processor);
@@ -1991,7 +1996,8 @@ CompatibilityKernel::pending_event_poll_candidates()
         pending_event_mach_candidates_ = processors;
         pending_event_mach_snapshot_valid_ = true;
     }
-    return processors;
+    ready.insert(ready.end(), processors.begin(), processors.end());
+    return ready;
 }
 
 bool CompatibilityKernel::pending_mach_poll_snapshot_current_locked(
@@ -2107,9 +2113,7 @@ bool CompatibilityKernel::has_pending_event_locked(
            pending_process_images_.contains(processor) ||
            pending_baseband_writes_.contains(processor) ||
            pending_unix_accepts_.contains(processor) ||
-           pending_semaphore_waits_.contains(processor) ||
-           pending_psynch_waits_.contains(processor) ||
-           pending_ulock_waits_.contains(processor) ||
+           thread_wait_kind(processor) != WaitKind::None ||
            pending_signal_suspends_.contains(processor) ||
            pending_signal_waits_.contains(processor) ||
            pending_timers_.contains(processor) ||
@@ -2173,9 +2177,7 @@ bool CompatibilityKernel::pending_io_wait_ignores_mach_locked(
     // Ordinary clock waits depend only on their retained deadline. Bootstrap
     // retries also observe service registration and must keep their Mach probe.
     if (pending_socket_reads_.contains(processor) ||
-        pending_recvmsgs_.contains(processor) ||
-        pending_psynch_waits_.contains(processor) ||
-        pending_ulock_waits_.contains(processor))
+        pending_recvmsgs_.contains(processor))
         return true;
     const auto timer = pending_timers_.find(processor);
     return timer != pending_timers_.end() && !timer->second.bootstrap_retry;
@@ -2302,20 +2304,8 @@ CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
         found != pending_timers_.end()) {
         consider(found->second.deadline);
     }
-    if (const auto found = pending_semaphore_waits_.find(processor);
-        found != pending_semaphore_waits_.end()) {
-        consider(found->second.deadline);
-    }
     if (const auto found = pending_record_locks_.find(processor);
         found != pending_record_locks_.end()) {
-        consider(found->second.deadline);
-    }
-    if (const auto found = pending_psynch_waits_.find(processor);
-        found != pending_psynch_waits_.end()) {
-        consider(found->second.deadline);
-    }
-    if (const auto found = pending_ulock_waits_.find(processor);
-        found != pending_ulock_waits_.end()) {
         consider(found->second.deadline);
     }
     if (const auto found = pending_kevents_.find(processor);
@@ -2670,96 +2660,8 @@ bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
         cpu.clear_halt();
         return true;
     }
-    if (const auto pending = pending_semaphore_waits_.find(cpu.processor_id());
-        pending != pending_semaphore_waits_.end()) {
-        const auto waiter = std::pair { process_.pid,
-            static_cast<std::uint32_t>(cpu.processor_id()) };
-        bool awakened = false;
-        bool terminated = false;
-        bool timed_out = false;
-        {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
-            terminated =
-                shared_state_->semaphore_terminations.erase(waiter) != 0;
-            awakened = !terminated &&
-                       shared_state_->semaphore_wakeups.erase(waiter) != 0;
-            timed_out = !terminated && !awakened && pending->second.deadline &&
-                        shared_state_->clock.now() >= *pending->second.deadline;
-            if (timed_out) {
-                if (auto* semaphore = pending_semaphore_state_locked(pending->second)) {
-                    std::erase(semaphore->waiters, waiter);
-                }
-            }
-        }
-        if (!terminated && !awakened && !timed_out)
-            return false;
-        if (pending->second.bsd_result) {
-            if (terminated)
-                bsd_error(cpu, darwin::error::invalid_argument);
-            else if (timed_out)
-                bsd_error(cpu, 60); // ETIMEDOUT
-            else
-                bsd_success(cpu, 0);
-        } else {
-            cpu.registers()[0] = terminated  ? darwin::mach::terminated
-                                 : timed_out ? darwin::mach::operation_timed_out
-                                             : darwin::mach::success;
-        }
-        if (mach_transport::flow_for_process(*shared_state_, process_.pid)) {
-            output_.line("[perf] semaphore-flow phase=complete pid=" + std::to_string(process_.pid) +
-                " cpu=" + std::to_string(cpu.processor_id()) +
-                " object=" + std::to_string(pending->second.semaphore) +
-                " time-ns=" + std::to_string(mach_transport::flow_timestamp()) +
-                " awakened=" + std::to_string(awakened) +
-                " timed-out=" + std::to_string(timed_out) + " terminated=" + std::to_string(terminated));
-        }
-        pending_semaphore_waits_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_psynch_waits_.find(cpu.processor_id());
-        pending != pending_psynch_waits_.end()) {
-        const DarwinPsynchThread thread { process_.pid,
-            static_cast<std::uint32_t>(cpu.processor_id()) };
-        const auto result = shared_state_->psynch_runtime->take_result(thread);
-        const auto timed_out = !result && pending->second.deadline &&
-                               shared_state_->clock.now() >=
-                                   *pending->second.deadline;
-        if (!result && !timed_out)
-            return false;
-        if (timed_out) {
-            apply_psynch_mutex_qos(shared_state_->psynch_runtime->cancel_wait(thread));
-            bsd_error(cpu, 60U); // ETIMEDOUT
-        } else {
-            bsd_success(cpu, *result);
-        }
-        pending_psynch_waits_.erase(pending);
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
-    if (const auto pending = pending_ulock_waits_.find(cpu.processor_id());
-        pending != pending_ulock_waits_.end()) {
-        const auto timed_out = !pending->second.awakened &&
-            pending->second.deadline &&
-            shared_state_->clock.now() >= *pending->second.deadline;
-        if (!pending->second.awakened && !timed_out)
-            return false;
-        const auto flags = pending->second.flags;
-        const auto remaining = finish_ulock_wait(cpu.processor_id());
-        if (timed_out) {
-            if ((flags & 0x01000000U) != 0U)
-                bsd_success(cpu, 0U - 60U); // ETIMEDOUT, ULF_NO_ERRNO.
-            else
-                bsd_error(cpu, 60U);
-        } else {
-            bsd_success(cpu, static_cast<std::uint32_t>(remaining));
-        }
-        process_.waiting_for_events = false;
-        cpu.clear_halt();
-        return true;
-    }
+    if (thread_wait_kind(cpu.processor_id()) != WaitKind::None)
+        return complete_thread_wait(cpu);
     if (const auto timer = pending_timers_.find(cpu.processor_id());
         timer != pending_timers_.end()) {
         bool bootstrap_ready = false;
@@ -3056,15 +2958,15 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
         return "sigsuspend";
     if (pending_signal_waits_.contains(processor))
         return "sigwait";
-    if (const auto pending = pending_semaphore_waits_.find(processor);
-        pending != pending_semaphore_waits_.end()) {
-        return "semaphore(port=" + std::to_string(pending->second.semaphore) +
+    if (thread_wait_kind(processor) == WaitKind::Semaphore) {
+        const auto& pending = std::get<PendingSemaphoreWait>(thread_waits_[processor]->continuation);
+        return "semaphore(port=" + std::to_string(pending.semaphore) +
                ")";
     }
-    if (const auto pending = pending_psynch_waits_.find(processor);
-        pending != pending_psynch_waits_.end()) {
+    if (thread_wait_kind(processor) == WaitKind::Psynch) {
+        const auto& pending = std::get<PendingPsynchWait>(thread_waits_[processor]->continuation);
         const auto kind = [&] {
-            switch (pending->second.kind) {
+            switch (pending.kind) {
             case DarwinPsynchWaitKind::Mutex:
                 return "mutex";
             case DarwinPsynchWaitKind::Condition:
@@ -3077,11 +2979,11 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
             return "unknown";
         }();
         return "psynch(" + std::string { kind } + ",address=" +
-               std::to_string(pending->second.address) + ")";
+               std::to_string(pending.address) + ")";
     }
-    if (const auto pending = pending_ulock_waits_.find(processor);
-        pending != pending_ulock_waits_.end()) {
-        return "ulock(address=" + std::to_string(pending->second.address) + ")";
+    if (thread_wait_kind(processor) == WaitKind::Ulock) {
+        const auto& pending = std::get<PendingUlockWait>(thread_waits_[processor]->continuation);
+        return "ulock(address=" + std::to_string(pending.address) + ")";
     }
     if (const auto timer = pending_timers_.find(processor);
         timer != pending_timers_.end()) {
@@ -3219,19 +3121,7 @@ CompatibilityKernel::timer_deadline_snapshot(
             static_cast<void>(processor);
             consider(local_deadline, timer.deadline);
         }
-        for (const auto& [processor, wait] : pending_semaphore_waits_) {
-            static_cast<void>(processor);
-            consider(local_deadline, wait.deadline);
-        }
         for (const auto& [processor, wait] : pending_record_locks_) {
-            static_cast<void>(processor);
-            consider(local_deadline, wait.deadline);
-        }
-        for (const auto& [processor, wait] : pending_psynch_waits_) {
-            static_cast<void>(processor);
-            consider(local_deadline, wait.deadline);
-        }
-        for (const auto& [processor, wait] : pending_ulock_waits_) {
             static_cast<void>(processor);
             consider(local_deadline, wait.deadline);
         }
@@ -3270,11 +3160,13 @@ CompatibilityKernel::timer_deadline_snapshot(
     }
 
     auto deadline = local_timer_deadline_cache_;
+    consider(deadline, wait_completions_.next_deadline());
     consider(deadline, workqueue_kevent_deadline());
     consider(deadline, hid_event_system_hle_.next_sample_deadline());
     consider(deadline, shared.deadline);
     return TimerDeadlineSnapshot {
-        shared.generation, deadline, local_timer_deadline_generation_ };
+        shared.generation, deadline,
+        { local_timer_deadline_generation_, wait_completions_.deadline_generation() } };
 }
 
 CompatibilityKernel::TimerDeadlineSnapshot

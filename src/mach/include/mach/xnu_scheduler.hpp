@@ -220,6 +220,12 @@ public:
     XnuScheduler& operator=(XnuScheduler&&) = delete;
 
     void set_dispatch_diagnostics(bool enabled);
+    using PriorityObserver =
+        std::function<void(XnuThreadId, std::int32_t, std::int32_t)>;
+    void set_priority_observer(PriorityObserver observer)
+    {
+        priority_observer_ = std::move(observer);
+    }
 
     bool register_thread(XnuThreadId thread,
         std::int32_t base_priority = xnu::scheduler::default_base_priority,
@@ -470,6 +476,8 @@ private:
     void expire_depressions();
     void restore_depression(XnuThreadId thread, ThreadRecord& record);
     void recompute_priority(XnuThreadId thread, ThreadRecord& record);
+    void note_priority_transition(XnuThreadId thread, const ThreadRecord& record,
+        std::int32_t previous_base, std::int32_t previous_scheduled);
     [[nodiscard]] std::uint64_t quantum_for(const ThreadRecord& record) const;
     [[nodiscard]] std::optional<std::uint32_t>
     processor_set_priority_shift(const ThreadRecord& record) const;
@@ -520,6 +528,7 @@ private:
     std::uint64_t scheduler_tick_ { };
     std::uint64_t next_enqueue_sequence_ { };
     bool dispatch_diagnostics_enabled_ { };
+    PriorityObserver priority_observer_;
 };
 
 } // namespace ilemu

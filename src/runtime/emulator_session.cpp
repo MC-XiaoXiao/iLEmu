@@ -1542,6 +1542,11 @@ void EmulatorSession::run()
             ? 4
             : xnu::scheduler::minimum_priority,
         SchedulerLoadProfile::for_version(darwin_version) };
+    scheduler.set_priority_observer([&runtime_index](XnuThreadId thread,
+        std::int32_t base, std::int32_t scheduled) {
+        if (auto* target = runtime_index.find(thread.process))
+            target->kernel->notify_thread_priority(thread.thread, base, scheduled);
+    });
     GuestExecutionPolicy guest_execution_policy { std::chrono::nanoseconds {
         static_cast<std::int64_t>(
             iokit_abi::display_vsync::period_absolute_time) } };
@@ -3732,6 +3737,7 @@ void EmulatorSession::run()
                 account_runtime_jit_memory(**runtime);
                 guest_deadlines.erase((*runtime)->kernel->process().pid);
                 runtime_index.erase(**runtime);
+                (*runtime)->kernel->retire_waits();
                 runtime_reaper.retire(std::move(*runtime));
                 runtime = runtimes.erase(runtime);
             } else {
@@ -5743,6 +5749,7 @@ void EmulatorSession::run()
     for (auto& runtime : runtimes) {
         account_runtime_jit_memory(*runtime, true);
         runtime_index.erase(*runtime);
+        runtime->kernel->retire_waits();
         runtime_reaper.retire(std::move(runtime));
     }
     runtimes.clear();

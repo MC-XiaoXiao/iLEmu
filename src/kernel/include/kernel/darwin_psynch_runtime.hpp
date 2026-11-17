@@ -11,6 +11,7 @@
 #pragma once
 
 #include "foundation/shared_memory_identity.hpp"
+#include "kernel/wait_queue.hpp"
 #include "mach/xnu_qos_policy.hpp"
 
 #include <compare>
@@ -50,6 +51,13 @@ enum class DarwinPsynchWaitKind : std::uint8_t {
 // use the same wakeup path as process-private objects.
 class DarwinPsynchRuntime {
 public:
+    explicit DarwinPsynchRuntime(WaitQueue& waitq) : waitq_ { waitq } {}
+    struct WaitRegistration {
+        WaitNode& node;
+        WaitCompletionQueue& completions;
+        std::optional<std::uint64_t> deadline;
+    };
+
     static constexpr std::uint32_t generation_increment = 0x100U;
     static constexpr std::uint32_t generation_mask = 0xffff'ff00U;
     static constexpr std::uint32_t process_shared_flag = 0x10U;
@@ -90,7 +98,7 @@ public:
     [[nodiscard]] WaitOutcome wait_mutex(DarwinPsynchThread thread,
         DarwinPsynchObject object, std::uint32_t lock_generation,
         std::uint32_t unlock_generation, std::uint32_t flags,
-        MutexWaitContext context);
+        MutexWaitContext context, WaitRegistration registration);
     [[nodiscard]] WakeOutcome drop_mutex(std::uint32_t process_id,
         DarwinPsynchObject object, std::uint32_t lock_generation,
         std::uint32_t unlock_generation, std::uint32_t flags);
@@ -98,7 +106,7 @@ public:
     [[nodiscard]] WaitOutcome wait_condition(DarwinPsynchThread thread,
         DarwinPsynchObject object, std::uint64_t lock_and_signal_generation,
         std::uint32_t unlock_generation, std::optional<MutexDrop> mutex_drop,
-        std::uint32_t flags);
+        std::uint32_t flags, WaitRegistration registration);
     [[nodiscard]] WakeOutcome signal_condition(std::uint32_t process_id,
         DarwinPsynchObject object, std::uint64_t lock_and_signal_generation,
         std::uint32_t unlock_generation, std::uint32_t flags,
@@ -112,14 +120,13 @@ public:
     [[nodiscard]] WaitOutcome wait_rwlock(DarwinPsynchThread thread,
         DarwinPsynchObject object, std::uint32_t lock_generation,
         std::uint32_t unlock_generation, std::uint32_t sequence_word,
-        std::uint32_t flags, DarwinPsynchWaitKind kind);
+        std::uint32_t flags, DarwinPsynchWaitKind kind, WaitRegistration registration);
     [[nodiscard]] WakeOutcome unlock_rwlock(std::uint32_t process_id,
         DarwinPsynchObject object, std::uint32_t lock_generation,
         std::uint32_t unlock_generation, std::uint32_t sequence_word,
         std::uint32_t flags);
 
-    [[nodiscard]] std::optional<std::uint32_t> take_result(
-        DarwinPsynchThread thread);
+    void finish_wait(DarwinPsynchThread thread);
     [[nodiscard]] MutexQosUpdates cancel_wait(
         DarwinPsynchThread thread, bool retiring = false);
     [[nodiscard]] MutexQosUpdates clear_process(std::uint32_t process_id);
@@ -143,6 +150,7 @@ private:
         std::uint32_t sequence { };
         DarwinPsynchWaitKind kind { DarwinPsynchWaitKind::Mutex };
         std::uint64_t thread_id { };
+        WaitNode* record { };
     };
 
     struct Prepost {
@@ -200,11 +208,12 @@ private:
     void prune_expired_shared_queues_locked();
     std::uint32_t shared_operations_ { };
 
+    WaitQueue& waitq_;
     std::mutex mutex_;
     std::map<QueueKey, QueueState> queues_;
     std::map<QueueKey, MutexOwner> mutex_owners_;
     std::map<DarwinPsynchThread, QueueKey> completed_mutex_grants_;
-    std::map<DarwinPsynchThread, std::uint32_t> completed_results_;
+
 };
 
 } // namespace ilemu

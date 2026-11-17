@@ -48,11 +48,37 @@ void CompatibilityKernel::promote_ulock_owner(UlockState& lock,
             XnuUserPromotionAction::Drop);
 }
 
+void CompatibilityKernel::notify_thread_priority(std::size_t processor,
+    std::int32_t base, std::int32_t scheduled)
+{
+    if (thread_wait_kind(processor) != WaitKind::Ulock)
+        return;
+    auto& record = *thread_waits_[processor];
+    if (record.result != WaitResult::Waiting)
+        return;
+    auto& pending = std::get<PendingUlockWait>(record.continuation);
+    auto& priority = ulocks_.at(pending.address).priority;
+    auto key = *pending.priority_position;
+    priority.erase(pending.priority_position);
+    key.base = base;
+    key.scheduled = scheduled;
+    pending.priority_position = priority.insert(key).first;
+}
+
+void CompatibilityKernel::detach_ulock_wait(WaitRecord& record)
+{
+    const auto& pending = std::get<PendingUlockWait>(record.continuation);
+    auto& priority = ulocks_.at(pending.address).priority;
+    priority.erase(pending.priority_position);
+}
+
 std::size_t CompatibilityKernel::finish_ulock_wait(std::size_t processor)
 {
-    const auto pending = pending_ulock_waits_.find(processor);
-    auto lock = ulocks_.find(pending->second.address);
-    pending_ulock_waits_.erase(pending);
+    auto& record = *thread_waits_[processor];
+    const auto& pending = std::get<PendingUlockWait>(record.continuation);
+    auto lock = ulocks_.find(pending.address);
+    if (record.result == WaitResult::Waiting)
+        detach_ulock_wait(record);
     const auto remaining = --lock->second.waiters;
     if (remaining == 0) {
         promote_ulock_owner(lock->second, std::nullopt, processor);
@@ -63,8 +89,6 @@ std::size_t CompatibilityKernel::finish_ulock_wait(std::size_t processor)
 
 void CompatibilityKernel::retire_ulock_thread(std::size_t processor)
 {
-    if (pending_ulock_waits_.contains(processor))
-        finish_ulock_wait(processor);
     for (auto& [address, lock] : ulocks_) {
         if (lock.owner == processor)
             promote_ulock_owner(lock, std::nullopt, processor);
@@ -73,10 +97,11 @@ void CompatibilityKernel::retire_ulock_thread(std::size_t processor)
 
 void CompatibilityKernel::clear_ulock_waits()
 {
-    for (auto& [address, lock] : ulocks_)
-        promote_ulock_owner(lock, std::nullopt, 0);
-    ulocks_.clear();
-    pending_ulock_waits_.clear();
+    for (std::size_t processor = 0; processor < thread_waits_.size(); ++processor) {
+        if (thread_wait_kind(processor) == WaitKind::Ulock)
+            cancel_thread_wait(processor);
+    }
+    assert(ulocks_.empty());
 }
 
 void CompatibilityKernel::dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number)
@@ -155,17 +180,26 @@ void CompatibilityKernel::dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number)
                 ? std::numeric_limits<std::uint64_t>::max()
                 : now + interval;
         }
-        auto& lock = ulocks_.try_emplace(address, UlockState { opcode, 0, std::nullopt, {} }).first->second;
+        auto& lock = ulocks_.try_emplace(address, UlockState { opcode, 0, std::nullopt, {}, {} }).first->second;
         ++lock.waiters;
         if (opcode == unfair_lock)
             promote_ulock_owner(lock, owner, cpu.processor_id());
-        pending_ulock_waits_.insert_or_assign(cpu.processor_id(),
-            PendingUlockWait { address, opcode, flags,
-                next_ulock_wait_sequence_++, deadline, false });
+        const auto statistics = thread_statistics_query_
+            ? thread_statistics_query_(process_.pid,
+                  static_cast<std::uint32_t>(cpu.processor_id())) : std::nullopt;
+        const auto base = statistics ? statistics->scheduling.effective_base_priority
+                                    : xnu::scheduler::default_base_priority;
+        const auto scheduled = statistics ? statistics->scheduling.scheduled_priority : base;
+        const auto sequence = next_ulock_wait_sequence_++;
+        auto& record = thread_wait_record(cpu.processor_id());
+        const auto position = lock.priority.insert(
+            { base, scheduled, sequence, cpu.processor_id() }).first;
+        record.continuation = PendingUlockWait { address, opcode, flags, position };
+        shared_state_->waitq.assert_wait(record, wait_completions_,
+            WaitKind::Ulock, lock.event(), deadline);
         if (owner)
             scheduler_handoffs_.insert_or_assign(cpu.processor_id(),
                 XnuThreadId { process_.pid, static_cast<std::uint32_t>(*owner) });
-        process_.waiting_for_events = true;
         cpu.halt(Dynarmic::HaltReason::UserDefined5);
         return;
     }
@@ -198,41 +232,24 @@ void CompatibilityKernel::dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number)
     }
 
     std::vector<WokenThread> woken;
-    std::uint64_t first_sequence = std::numeric_limits<std::uint64_t>::max();
-    std::int32_t highest_priority = -1;
-    std::int32_t highest_scheduled_priority = -1;
-    std::optional<std::size_t> first_processor;
-    for (auto& [processor, pending] : pending_ulock_waits_) {
-        if (pending.address != address || pending.awakened)
-            continue;
-        if (pending.opcode != opcode || (target && processor != *target))
-            continue;
-        if ((flags & wake_all) != 0U) {
-            pending.awakened = true;
-            woken.push_back({ process_.pid, processor });
-        } else {
-            const auto statistics = thread_statistics_query_
-                ? thread_statistics_query_(process_.pid, static_cast<std::uint32_t>(processor)) : std::nullopt;
-            const auto priority = statistics
-                ? statistics->scheduling.effective_base_priority
-                : xnu::scheduler::default_base_priority;
-            const auto scheduled = statistics
-                ? statistics->scheduling.scheduled_priority : priority;
-            if (priority > highest_priority ||
-                (priority == highest_priority &&
-                    (scheduled > highest_scheduled_priority ||
-                        (scheduled == highest_scheduled_priority &&
-                            pending.sequence < first_sequence)))) {
-                highest_priority = priority;
-                highest_scheduled_priority = scheduled;
-                first_sequence = pending.sequence;
-                first_processor = processor;
-            }
+    const auto wake = [&](std::size_t processor) {
+        auto& record = *thread_waits_[processor];
+        detach_ulock_wait(record);
+        shared_state_->waitq.clear_wait(record, WaitResult::Awakened);
+        woken.emplace_back(process_.pid, static_cast<std::uint32_t>(processor));
+    };
+    if (target) {
+        if (thread_wait_kind(*target) == WaitKind::Ulock) {
+            const auto& record = *thread_waits_[*target];
+            const auto& pending = std::get<PendingUlockWait>(record.continuation);
+            if (record.result == WaitResult::Waiting && pending.address == address)
+                wake(*target);
         }
-    }
-    if (first_processor) {
-        pending_ulock_waits_.at(*first_processor).awakened = true;
-        woken.push_back({ process_.pid, *first_processor });
+    } else if ((flags & wake_all) != 0U) {
+        while (!lock->second.priority.empty())
+            wake(lock->second.priority.begin()->processor);
+    } else if (!lock->second.priority.empty()) {
+        wake(lock->second.priority.begin()->processor);
     }
     // A different thread may already have acquired and been promoted for
     // this lock. An earlier owner's wake must preserve that newer donation.
