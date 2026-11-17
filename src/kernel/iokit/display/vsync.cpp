@@ -515,8 +515,9 @@ void remove_vsync_deadline_index_locked(
         !registration->second.next_deadline) {
         return;
     }
-    state.iokit_display_vsync_deadlines.erase(
-        { *registration->second.next_deadline, connection_object });
+    if (state.iokit_display_vsync_deadlines.erase(
+            { *registration->second.next_deadline, connection_object }) != 0U)
+        state.note_kernel_event_transition();
 }
 
 void index_vsync_deadline_locked(
@@ -527,8 +528,9 @@ void index_vsync_deadline_locked(
         !registration->second.enabled || !registration->second.next_deadline) {
         return;
     }
-    state.iokit_display_vsync_deadlines.emplace(
-        *registration->second.next_deadline, connection_object);
+    if (state.iokit_display_vsync_deadlines.emplace(
+            *registration->second.next_deadline, connection_object).second)
+        state.note_kernel_event_transition();
 }
 
 void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
@@ -541,6 +543,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
             state.iokit_display_vsync_deadlines.begin()->second;
         state.iokit_display_vsync_deadlines.erase(
             state.iokit_display_vsync_deadlines.begin());
+        state.note_kernel_event_transition();
 
         // Multiple client registrations can share one physical panel pulse.
         // Count that internal pulse once while preserving every registration's
@@ -607,8 +610,10 @@ void open_connection_locked(KernelSharedState& state,
         connection == state.iokit_connections.end() ||
         connection->second.service_port != state.mobile_framebuffer_service)
         return;
+    const auto console_deadline = state.display_console.next_deadline();
     state.display_console.open(connection_object);
-    state.note_kernel_event_transition();
+    if (console_deadline != state.display_console.next_deadline())
+        state.note_kernel_event_transition();
 }
 
 void close_connection_locked(

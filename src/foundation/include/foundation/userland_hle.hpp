@@ -271,6 +271,13 @@ public:
     // completed with ARM BX lr semantics after the handler returns.
     [[nodiscard]] bool dispatch(
         Cpu& cpu, std::uint32_t process_id, std::uint32_t svc_immediate);
+    [[nodiscard]] bool dispatch_required(std::uint32_t svc_immediate) const
+    {
+        return svc_immediate == userland_hle_thumb_svc ||
+               (svc_immediate & userland_hle_svc_namespace_mask) ==
+                   userland_hle_svc_namespace ||
+               (svc_immediate == 0x80U && !deferred_guest_calls_.empty());
+    }
 
     [[nodiscard]] std::uint32_t intern_string(std::string_view value);
     [[nodiscard]] std::uint32_t allocate_data(

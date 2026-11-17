@@ -144,10 +144,12 @@ std::uint32_t BacklightControl::set_properties(KernelSharedState& state,
             .dictionary_value["value"] = number(*level);
     }
     if (level) {
+        const auto deadline = state.panel_backlight.next_deadline();
         state.panel_backlight.set(*level,
             updates.contains("FadePeriod") ? updates.at("FadePeriod") : 0U,
             state.clock.now());
-        state.note_kernel_event_transition();
+        if (deadline != state.panel_backlight.next_deadline())
+            state.note_kernel_event_transition();
     }
     return iokit_abi::success;
 #else

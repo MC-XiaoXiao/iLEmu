@@ -605,8 +605,10 @@ namespace {
             kernel_iokit::BacklightControl::publish(service);
         shared_state.iokit_services.emplace(port, std::move(service));
         if (!external) {
+            const auto deadline = shared_state.display_console.next_deadline();
             shared_state.display_console.acquire(shared_state.clock.now());
-            shared_state.note_kernel_event_transition();
+            if (deadline != shared_state.display_console.next_deadline())
+                shared_state.note_kernel_event_transition();
         }
         return port;
     }

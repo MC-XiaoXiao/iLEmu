@@ -158,6 +158,7 @@ struct Runtime {
     bool jit_memory_accounted { };
     std::uint64_t translation_profile_mapping_generation { };
     std::uint64_t timer_deadline_generation { };
+    std::uint64_t local_timer_deadline_generation { };
     bool timer_deadline_observed { };
 
     [[nodiscard]] std::uint64_t begin_image_transition(

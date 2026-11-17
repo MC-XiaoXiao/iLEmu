@@ -5007,13 +5007,15 @@ void EmulatorSession::run()
                     runtime->kernel->timer_deadline_snapshot(
                         shared_timer_deadline);
                 if (!runtime->timer_deadline_observed ||
-                    runtime->timer_deadline_generation != deadline.generation) {
+                    runtime->timer_deadline_generation != deadline.generation ||
+                    runtime->local_timer_deadline_generation != deadline.local_generation) {
                     if (deadline.deadline) {
                         guest_deadlines.upsert(process_id, *deadline.deadline);
                     } else {
                         guest_deadlines.erase(process_id);
                     }
                     runtime->timer_deadline_generation = deadline.generation;
+                    runtime->local_timer_deadline_generation = deadline.local_generation;
                     runtime->timer_deadline_observed = true;
                 }
             }

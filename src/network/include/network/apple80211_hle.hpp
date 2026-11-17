@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -65,6 +66,10 @@ public:
         const WifiSnapshot& before, const WifiSnapshot& after);
     [[nodiscard]] bool deliver_pending_event(
         Cpu& cpu, std::uint32_t process_id, std::uint32_t svc_immediate);
+    [[nodiscard]] bool has_pending_events() const
+    {
+        return event_broker_->events_pending.load(std::memory_order_acquire);
+    }
 
 private:
     struct EventRegistration {
@@ -95,6 +100,7 @@ private:
         std::map<std::uint32_t, std::map<std::uint32_t, EventRegistration>>
             registrations;
         std::vector<PendingEvent> pending_events;
+        std::atomic_bool events_pending { false };
     };
 
     [[nodiscard]] bool valid_handle(

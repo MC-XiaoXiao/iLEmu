@@ -433,6 +433,7 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             KernelSharedState::IOKitCameraCaptureRequest { connection_object,
                 callback, refcon, pixel_buffer, read_word(inband_input, 24U),
                 connection->second.capture_sequence, deadline });
+        state.note_kernel_event_transition();
         return MethodResult { iokit_abi::success, { } };
     }
 
@@ -461,13 +462,11 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             }
             connection->second.next_capture_deadline.reset();
         }
-        state.iokit_camera_capture_requests.erase(
-            std::remove_if(state.iokit_camera_capture_requests.begin(),
-                state.iokit_camera_capture_requests.end(),
+        if (std::erase_if(state.iokit_camera_capture_requests,
                 [connection_object](const auto& request) {
                     return request.connection_object == connection_object;
-                }),
-            state.iokit_camera_capture_requests.end());
+                }) != 0U)
+            state.note_kernel_event_transition();
         return MethodResult { iokit_abi::success, { } };
     }
     default:
@@ -514,6 +513,7 @@ void service_due_captures(KernelSharedState& state, std::uint32_t process_id,
                 accelerator ==
                     state.iokit_camera_accelerator_connections.end()) {
                 request = state.iokit_camera_capture_requests.erase(request);
+                state.note_kernel_event_transition();
                 continue;
             }
             if (connection->second.owner_pid != process_id) {
@@ -522,6 +522,7 @@ void service_due_captures(KernelSharedState& state, std::uint32_t process_id,
             }
             due.push_back(DueCapture { *request, accelerator->second });
             request = state.iokit_camera_capture_requests.erase(request);
+            state.note_kernel_event_transition();
         }
     }
 
@@ -559,13 +560,11 @@ void close_connection_locked(
     KernelSharedState& state, std::uint32_t connection_object)
 {
     state.iokit_camera_accelerator_connections.erase(connection_object);
-    state.iokit_camera_capture_requests.erase(
-        std::remove_if(state.iokit_camera_capture_requests.begin(),
-            state.iokit_camera_capture_requests.end(),
+    if (std::erase_if(state.iokit_camera_capture_requests,
             [connection_object](const auto& request) {
                 return request.connection_object == connection_object;
-            }),
-        state.iokit_camera_capture_requests.end());
+            }) != 0U)
+        state.note_kernel_event_transition();
 }
 
 } // namespace ilemu::kernel_iokit::camera

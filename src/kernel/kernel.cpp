@@ -1426,6 +1426,7 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         record.exit_resource_usage = { };
     }
     record.exited = false;
+    userland_hle_.set_process_incarnation(record.incarnation);
     record.in_vfork = false;
     record.has_executed = true;
     record.executable_uuid = executable && executable->uuid()
@@ -3185,7 +3186,6 @@ void CompatibilityKernel::note_timer_deadline_transition() noexcept
 {
     ++local_timer_deadline_generation_;
     local_timer_deadline_cache_valid_ = false;
-    shared_state_->note_kernel_event_transition();
 }
 
 CompatibilityKernel::TimerDeadlineSnapshot
@@ -3264,7 +3264,8 @@ CompatibilityKernel::timer_deadline_snapshot(
     consider(deadline, workqueue_kevent_deadline());
     consider(deadline, hid_event_system_hle_.next_sample_deadline());
     consider(deadline, shared.deadline);
-    return TimerDeadlineSnapshot { shared.generation, deadline };
+    return TimerDeadlineSnapshot {
+        shared.generation, deadline, local_timer_deadline_generation_ };
 }
 
 CompatibilityKernel::TimerDeadlineSnapshot
@@ -3353,6 +3354,7 @@ void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
                 port, std::move(message));
             timer.deadline.reset();
             shared_state_->mach_timer_deadlines.erase(port);
+            shared_state_->note_kernel_event_transition();
             output_.write(
                 "[timer] expired port=" + std::to_string(port) + "\n");
         }
@@ -3380,11 +3382,12 @@ void CompatibilityKernel::service_time_dependent_devices(std::uint64_t deadline)
                 iokit_abi::display_vsync::period_absolute_time);
             shared_state_->note_kernel_event_transition();
         }
+        const auto console_deadline = shared_state_->display_console.next_deadline();
         console_pixels = shared_state_->display_console.take_frame(deadline,
             shared_state_->display_geometry,
             shared_state_->user_interface_geometry,
             shared_state_->requested_display_power_state.value_or(1U) != 0U);
-        if (shared_state_->display_console.next_deadline())
+        if (console_deadline != shared_state_->display_console.next_deadline())
             shared_state_->note_kernel_event_transition();
     }
     if (backlight_level)
@@ -3733,6 +3736,7 @@ void CompatibilityKernel::inherit_process_state(
         child_record.incarnation = shared_state_->next_process_incarnation++;
     if (child_record.command.empty())
         child_record.command = "unknown";
+    userland_hle_.set_process_incarnation(child_record.incarnation);
     shared_state_->processes[child_pid] = std::move(child_record);
     if (shared_state_->sandbox_extensions)
         shared_state_->sandbox_extensions->fork_process(parent.process_.pid, child_pid);
@@ -3740,31 +3744,39 @@ void CompatibilityKernel::inherit_process_state(
 
 void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
 {
+    if (svc_immediate == 0x80U && cpu.registers()[12] == 0xfffffffdU) {
+        // locore.s: fleh_swi_trap_tb returns without thread_exception_return.
+        dispatch_mach_clock_trap(cpu, 3);
+        return;
+    }
     const SvcDispatchDiagnostics diagnostics { output_, process_.pid, cpu,
         svc_immediate };
+    if (svc_immediate == 0x80U &&
+        cpu.registers()[12] == darwin::arm_fast_trap::syscall_number) {
+        dispatch_arm_fast_trap(cpu);
+        std::lock_guard lock { mutex_ };
+        complete_svc_return(cpu);
+        return;
+    }
     std::optional<BsdSyscallContext> bsd_entry;
-    // Guest kernel entries conservatively invalidate timer topology. I/O
-    // readiness has a narrower producer generation so drawing and unrelated
-    // syscalls cannot force every blocked descriptor tree to be rescanned.
     note_timer_deadline_transition();
     std::lock_guard lock { mutex_ };
     const auto sample_time = shared_state_->clock.now();
     if (shared_state_->microstackshots.claim_sample(sample_time))
         sample_microstackshot(cpu, sample_time);
-    {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        userland_hle_.set_process_incarnation(
-            shared_state_->processes.at(process_.pid).incarnation);
-    }
-    static_cast<void>(hid_event_system_hle_.prepare_pending_event(
-        cpu, process_.pid, svc_immediate));
-    if (apple80211_hle_.deliver_pending_event(
+    if (svc_immediate == 0x80U && cpu.registers()[12] == 0xffffffe1U &&
+        cpu.registers()[2] == 0U && (cpu.registers()[1] & 2U) != 0U &&
+        hid_event_system_hle_.has_pending_events(sample_time))
+        static_cast<void>(hid_event_system_hle_.prepare_pending_event(
+            cpu, process_.pid, svc_immediate));
+    if (apple80211_hle_.has_pending_events() &&
+        apple80211_hle_.deliver_pending_event(
             cpu, process_.pid, svc_immediate)) {
         output_.write(
             "[wifi-service] event-deliver pid=" + std::to_string(process_.pid) +
             " cpu=" + std::to_string(cpu.processor_id()) + "\n");
-    } else if (userland_hle_.dispatch(
-                   cpu, process_.pid, svc_immediate)) {
+    } else if (userland_hle_.dispatch_required(svc_immediate) &&
+        userland_hle_.dispatch(cpu, process_.pid, svc_immediate)) {
         reap_stopped_audio_threads();
     } else if (svc_immediate != 0x80) {
         trace_unknown(cpu, "SVC", svc_immediate);
@@ -3773,15 +3785,10 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
         // entry. Keep that fatal policy explicit and separate from unknown-ABI
         // tracing.
         cpu.halt(Dynarmic::HaltReason::UserDefined4);
-    } else if (cpu.registers()[12] ==
-               darwin::arm_fast_trap::syscall_number) {
-        dispatch_arm_fast_trap(cpu);
     } else {
         const auto number = static_cast<std::int32_t>(cpu.registers()[12]);
         if (number < 0) {
-            // ARM mach_absolute_time bypasses the ordinary trap entry counter.
-            if (number != -3)
-                task_syscalls_->record_mach();
+            task_syscalls_->record_mach();
             dispatch_mach(cpu,
                 static_cast<std::uint32_t>(
                     -static_cast<std::int64_t>(number)));
@@ -3794,6 +3801,11 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     }
     refresh_pending_event_processor_locked(cpu.processor_id(),
         bsd_entry ? &*bsd_entry : nullptr);
+    complete_svc_return(cpu);
+}
+
+void CompatibilityKernel::complete_svc_return(Cpu& cpu)
+{
     if (!pending_thread_aborts_.empty())
         static_cast<void>(complete_thread_abort(cpu));
     if (signal_state_.ready(cpu.processor_id()) &&

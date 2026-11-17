@@ -312,6 +312,14 @@ void HidEventSystemHle::visit_interactive_processors(std::uint32_t process,
     }
 }
 
+bool HidEventSystemHle::has_pending_events(std::uint64_t now) const
+{
+    if (state_->hid_event_queue.has_pending_events())
+        return true;
+    const auto deadline = next_sample_deadline();
+    return deadline && *deadline <= now;
+}
+
 bool HidEventSystemHle::prepare_pending_event(
     Cpu& cpu, std::uint32_t process, std::uint32_t svc_immediate)
 {
