@@ -88,7 +88,7 @@ std::uint32_t Deallocation::evaluate_locked(AddressSpace& memory, Cpu& cpu,
 
 std::optional<std::uint32_t> Deallocation::dispatch_locked(AddressSpace& memory,
     Cpu& cpu, KernelSharedState& state, std::uint32_t caller,
-    std::uint32_t object, KernelSharedState::MachMessage& request)
+    std::uint32_t object, MachMessage& request)
 {
     const auto identifier = read_little_word(request.bytes, 20U);
     const auto result = evaluate_locked(memory, cpu, state, caller, object, request.bytes);
@@ -97,7 +97,7 @@ std::optional<std::uint32_t> Deallocation::dispatch_locked(AddressSpace& memory,
 }
 
 std::optional<std::uint32_t> Deallocation::try_synchronous_locked(AddressSpace& memory,
-    Cpu& cpu, KernelSharedState& state, const ProcessContext& process,
+    Cpu& cpu, KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
     std::uint32_t reply_name, std::uint32_t receive_address, std::uint32_t identifier)
 {
@@ -106,8 +106,8 @@ std::optional<std::uint32_t> Deallocation::try_synchronous_locked(AddressSpace& 
                            .address_size();
     const auto request_size = 32U + 2U * width;
     constexpr auto reply_with_trailer = 44U;
-    const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, request_size, reply_with_trailer);
+    const auto destination = mach_ipc::validate_task_rpc_locked(state,
+        process, target_object, registers, bits, reply_name, request_size, reply_with_trailer);
     if (!destination || !memory.accessible(
             receive_address, reply_with_trailer, MemoryPermission::Write))
         return std::nullopt;

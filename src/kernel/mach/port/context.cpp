@@ -62,7 +62,7 @@ Context::Result Context::evaluate_locked(KernelSharedState& state,
 
 std::optional<std::uint32_t> Context::dispatch_locked(
     KernelSharedState& state, std::uint32_t object,
-    KernelSharedState::MachMessage& request)
+    MachMessage& request)
 {
     const auto result = evaluate_locked(state, object, request.bytes);
     return mach_ipc::enqueue_kernel_reply_locked(state, request,
@@ -71,7 +71,8 @@ std::optional<std::uint32_t> Context::dispatch_locked(
 
 std::optional<std::uint32_t> Context::try_synchronous_locked(
     AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::span<const std::uint32_t> registers,
+    const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
 {
     const auto identifier = memory.read32(registers[0] + 20U).value_or(0U);
@@ -81,8 +82,8 @@ std::optional<std::uint32_t> Context::try_synchronous_locked(
                            .address_size();
     const auto request_size = get ? 36U : 36U + width;
     const auto reply_capacity = get ? 44U + width : 44U;
-    const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, request_size, reply_capacity);
+    const auto destination = mach_ipc::validate_task_rpc_locked(state,
+        process, target_object, registers, bits, reply_name, request_size, reply_capacity);
     if (!destination ||
         !memory.accessible(receive_address, reply_capacity, MemoryPermission::Write))
         return std::nullopt;

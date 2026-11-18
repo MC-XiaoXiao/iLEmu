@@ -21,7 +21,7 @@ public:
     template <typename Apply, typename LegacyApply, typename Query>
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
-        KernelSharedState::MachMessage& request, const Apply& apply,
+        MachMessage& request, const Apply& apply,
         const LegacyApply& legacy_apply, const Query& query)
     {
         using namespace mach_support;

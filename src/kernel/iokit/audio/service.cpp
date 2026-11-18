@@ -900,7 +900,7 @@ std::vector<std::uint32_t> ensure_services_locked(KernelSharedState& state)
         const auto object = state.allocate_mach_object();
         state.ioaudio2_services[std::string { device.uid }] = object;
         static_cast<void>(state.mach_port_objects.create(object));
-        state.mach_queues.try_emplace(object);
+
 
         std::map<std::string, KernelSharedState::IOKitRegistryProperty>
             properties;

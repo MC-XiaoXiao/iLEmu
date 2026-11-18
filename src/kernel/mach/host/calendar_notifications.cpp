@@ -30,7 +30,7 @@ void CalendarNotifications::clock_set_locked(KernelSharedState& state)
     for (const auto& [object, type] : state.host_calendar_notifications) {
         if (!state.mach_port_objects.contains(object))
             continue;
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(darwin::mig_wire::message_header_size);
         mach_support::write_little_word(message.bytes, 0U,
             darwin::mig_wire::message_bits(

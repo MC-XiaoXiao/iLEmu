@@ -46,8 +46,7 @@ bool CompatibilityKernel::dispatch_mach_thread_lifecycle_message(
     std::optional<std::pair<std::uint32_t, std::uint32_t>> target;
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        target_object = resolve_name_with_right(*shared_state_, process_.pid,
-            request.remote_port, xnu::ipc::Right::Send);
+        target_object = request.target_object;
         if (target_object)
             target = find_thread_owner(*shared_state_, *target_object);
     }

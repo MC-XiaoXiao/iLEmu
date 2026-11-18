@@ -35,7 +35,7 @@ public:
         }
     }
 
-    [[nodiscard]] std::uint32_t restore(KernelSharedState::MachMessage& message,
+    [[nodiscard]] std::uint32_t restore(MachMessage& message,
         std::vector<std::byte>& bytes, std::span<const Descriptor> descriptors,
         std::uint32_t destination, xnu::ipc::Right destination_right)
     {
@@ -149,7 +149,7 @@ private:
     }
     void discard(std::uint32_t object, xnu::ipc::Right type)
     {
-        KernelSharedState::MachMessage failed;
+        MachMessage failed;
         failed.reply_object = object;
         failed.reply_right = type;
         mach_support::discard_mach_message_rights_locked(state_, failed);

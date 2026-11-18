@@ -13,19 +13,19 @@
 
 namespace ilemu::task_mig {
 bool Enumeration::try_synchronous_enqueue_locked(AddressSpace& memory,
-    KernelSharedState& state, const ProcessContext& process,
+    KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
     std::uint32_t reply_name)
 {
-    return mach_ipc::try_task_rpc_locked(memory, state, process,
+    return mach_ipc::try_task_rpc_locked(memory, state, process, target_object,
         registers, bits, reply_name, 24U, 60U,
-        [&](std::uint32_t object, KernelSharedState::MachMessage& request) {
+        [&](std::uint32_t object, MachMessage& request) {
             return dispatch_locked(state, object, request);
         });
 }
 
 std::optional<std::uint32_t> Enumeration::dispatch_locked(KernelSharedState& state,
-    std::uint32_t object, KernelSharedState::MachMessage& request)
+    std::uint32_t object, MachMessage& request)
 {
     using namespace mach_support;
     constexpr auto identifier =
@@ -46,7 +46,7 @@ std::optional<std::uint32_t> Enumeration::dispatch_locked(KernelSharedState& sta
     if (process == state.processes.end() || process->second.exited)
         return error(darwin::mach::failure);
 
-    using Message = KernelSharedState::MachMessage;
+    using Message = MachMessage;
     std::vector<Message::PortTransfer> ports;
     const auto threads = state.task_thread_port_objects.find(task->second);
     if (threads != state.task_thread_port_objects.end()) {

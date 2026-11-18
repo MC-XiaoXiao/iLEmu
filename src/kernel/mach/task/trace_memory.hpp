@@ -24,7 +24,7 @@ public:
 
     static std::optional<std::uint32_t> dispatch_locked(AddressSpace& memory,
         KernelSharedState& state, std::uint32_t caller, std::uint32_t object,
-        KernelSharedState::MachMessage& request)
+        MachMessage& request)
     {
         using namespace mach_support;
         const auto identifier = read_little_word(request.bytes, 20U);
@@ -69,7 +69,7 @@ public:
             return false;
         const auto endpoint = destination->second;
         const auto memory = registration->second.memory_object;
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(inspect_message_size);
         write_little_word(message.bytes, 0U, 0x80000011U); // MOVE_SEND
         write_little_word(message.bytes, 4U, inspect_message_size);
@@ -146,7 +146,7 @@ private:
             object = state.allocate_mach_object();
             if (!state.mach_port_objects.create(object))
                 return darwin::mach::resource_shortage;
-            state.mach_queues.try_emplace(object);
+
             state.mach_memory_entries.emplace(object, std::move(entry));
             state.task_trace_memory.emplace(pid,
                 KernelSharedState::TaskTraceMemory { object, size, mailbox });

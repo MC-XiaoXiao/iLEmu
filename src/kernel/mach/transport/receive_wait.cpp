@@ -11,12 +11,12 @@ bool KernelSharedState::handoff_mach_message_locked(
     std::uint32_t destination, MachMessage& message, bool queued)
 {
     using State = MachReceiveWaiters::State;
-    if (mach_receive_waiters.empty())
-        return false;
-    const auto queue = mach_queues.find(destination);
     // An older queued message must win over a newly arriving one.
-    if (!queued && queue != mach_queues.end() && !queue->second.empty())
-        return false;
+    if (!queued) {
+        const auto queue = message_queue(destination);
+        if (queue != nullptr && !queue->empty())
+            return false;
+    }
     for (;;) {
         auto* selected = mach_receive_waiters.first(destination);
         auto position =
@@ -85,12 +85,13 @@ bool KernelSharedState::handoff_mach_message_locked(
 void KernelSharedState::service_mach_receivers_locked(std::uint32_t object)
 {
     const auto drain = [&](std::uint32_t port) {
-        const auto queue = mach_queues.find(port);
-        if (queue == mach_queues.end())
-            return;
-        while (!queue->second.empty() &&
-            handoff_mach_message_locked(port, queue->second.front(), true)) {
-            queue->second.pop_front();
+        for (;;) {
+            const auto queue = message_queue(port);
+            if (queue == nullptr || queue->empty() ||
+                !handoff_mach_message_locked(port, queue->front(), true))
+                return;
+            queue->pop_front();
+            queue.unlock();
             note_mach_message_dequeued_locked(port);
         }
     };

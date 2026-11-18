@@ -63,7 +63,7 @@ Lifecycle::Result Lifecycle::allocate_locked(KernelSharedState& state,
     }
     if (right == 1U) {
         static_cast<void>(state.mach_port_objects.create(object, task));
-        state.mach_queues.try_emplace(object);
+
     } else if (right == 3U) {
         static_cast<void>(state.create_mach_port_set_locked(object));
     }
@@ -170,7 +170,7 @@ Lifecycle::Result Lifecycle::evaluate_locked(KernelSharedState& state,
 }
 
 std::optional<std::uint32_t> Lifecycle::reply_locked(KernelSharedState& state,
-    KernelSharedState::MachMessage& request, Result result)
+    MachMessage& request, Result result)
 {
     const auto identifier = read_little_word(request.bytes, 20U);
     const std::array<std::uint32_t, 4> payload { 0U, 1U, result.error,
@@ -184,7 +184,7 @@ std::optional<std::uint32_t> Lifecycle::reply_locked(KernelSharedState& state,
 
 std::optional<std::uint32_t> Lifecycle::dispatch_locked(
     KernelSharedState& state, std::uint32_t object,
-    KernelSharedState::MachMessage& request)
+    MachMessage& request)
 {
     return reply_locked(
         state, request, evaluate_locked(state, object, request.bytes));
@@ -192,7 +192,8 @@ std::optional<std::uint32_t> Lifecycle::dispatch_locked(
 
 std::optional<Lifecycle::SynchronousReply> Lifecycle::try_synchronous_locked(
     AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::span<const std::uint32_t> registers,
+    const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
 {
     const auto identifier = memory.read32(registers[0] + 20U).value_or(0U);
@@ -200,7 +201,7 @@ std::optional<Lifecycle::SynchronousReply> Lifecycle::try_synchronous_locked(
         identifier == id(Routine::mach_port_allocate) ? 48U : 44U;
     const auto size = request_size(identifier);
     const auto destination = mach_ipc::validate_task_rpc_locked(
-        memory, state, process, registers, bits, reply_name, size, capacity);
+        state, process, target_object, registers, bits, reply_name, size, capacity);
     if (!destination)
         return std::nullopt;
     constexpr auto maximum_request_size =
@@ -216,11 +217,14 @@ std::optional<Lifecycle::SynchronousReply> Lifecycle::try_synchronous_locked(
     // Mutation can destroy or rename the reply right, or enqueue a
     // notification ahead of the reply. Preserve ordinary receive then.
     const auto reply_object = destination->reply_object;
-    const auto queue = state.mach_queues.find(reply_object);
+    const auto queue_empty = [&] {
+        const auto queue = state.message_queue(reply_object);
+        return queue != nullptr && queue->empty();
+    }();
     if (resolve_name_with_right(state, process.pid, reply_name,
             xnu::ipc::Right::Receive) == reply_object &&
         state.mach_port_objects.contains(reply_object) &&
-        queue != state.mach_queues.end() && queue->second.empty() &&
+        queue_empty &&
         memory.accessible(receive_address, capacity, MemoryPermission::Write)) {
         const std::array<std::uint32_t, 4> payload { 0U, 1U, result.error,
             result.name };
@@ -232,7 +236,7 @@ std::optional<Lifecycle::SynchronousReply> Lifecycle::try_synchronous_locked(
                     ? 4U
                     : 3U)) };
     }
-    KernelSharedState::MachMessage request;
+    MachMessage request;
     request.bytes.assign(bytes.begin(), bytes.end());
     request.reply_object = reply_object;
     request.reply_right = xnu::ipc::Right::SendOnce;

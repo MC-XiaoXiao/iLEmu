@@ -13,7 +13,8 @@ class SpecialPorts {
 public:
     static std::optional<std::uint32_t> try_synchronous_locked(
         AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::span<const std::uint32_t> registers,
+        const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
         std::uint32_t bits, std::uint32_t reply_name,
         std::uint32_t receive_address)
     {
@@ -21,9 +22,9 @@ public:
         if (!memory.accessible(receive_address, 48U, MemoryPermission::Write))
             return std::nullopt;
         std::optional<std::uint32_t> status;
-        mach_ipc::try_task_rpc_locked(memory, state, process, registers, bits,
+        mach_ipc::try_task_rpc_locked(memory, state, process, target_object, registers, bits,
             reply_name, 36U, 48U,
-            [&](std::uint32_t object, KernelSharedState::MachMessage& request)
+            [&](std::uint32_t object, MachMessage& request)
                 -> std::optional<std::uint32_t> {
                 const auto which =
                     mach_support::read_little_word(request.bytes, 32U);
@@ -69,7 +70,7 @@ public:
 
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
-        KernelSharedState::MachMessage& request)
+        MachMessage& request)
     {
         using namespace mach_support;
         using namespace xnu::mig::task;
@@ -141,7 +142,7 @@ public:
                 state, request, identifier, payload);
         }
         const std::array<std::uint32_t, 4> payload { 1U, port, 0U, 17U << 16U };
-        const std::array<KernelSharedState::MachMessage::PortTransfer, 1>
+        const std::array<MachMessage::PortTransfer, 1>
             ports {
                 { { 28U, 0U, std::nullopt, port, xnu::ipc::Right::Send, 17U } }
             };

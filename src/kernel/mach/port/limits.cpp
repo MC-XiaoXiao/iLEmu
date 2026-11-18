@@ -106,7 +106,7 @@ Attributes::Result Attributes::evaluate_locked(KernelSharedState& state,
 
 std::optional<std::uint32_t> Attributes::dispatch_locked(
     KernelSharedState& state, std::uint32_t object,
-    KernelSharedState::MachMessage& request)
+    MachMessage& request)
 {
     const auto identifier = read_little_word(request.bytes, 20U);
     const auto result = evaluate_locked(state, object, request.bytes);
@@ -116,7 +116,8 @@ std::optional<std::uint32_t> Attributes::dispatch_locked(
 
 std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
     AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::span<const std::uint32_t> registers,
+    const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
 {
     // The largest native inline input is17 words; most calls need only44/48
@@ -139,8 +140,8 @@ std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
                                            : 10U)
                       : 52U)
             : 44U;
-    const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, size, capacity);
+    const auto destination = mach_ipc::validate_task_rpc_locked(state,
+        process, target_object, registers, bits, reply_name, size, capacity);
     if (!destination)
         return std::nullopt;
     std::array<std::byte, maximum_request_size> storage;
@@ -151,15 +152,18 @@ std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
     const auto result = evaluate_locked(state, destination->task_object, bytes);
     // Raising a limit may wake blocked senders or produce SEND_POSSIBLE on
     // this reply port. Preserve their order by falling back to its queue.
-    const auto queue = state.mach_queues.find(destination->reply_object);
+    const auto queue_empty = [&] {
+        const auto queue = state.message_queue(destination->reply_object);
+        return queue != nullptr && queue->empty();
+    }();
     const auto output_size = 32U + static_cast<std::uint32_t>(result.payload().size_bytes());
-    if (queue != state.mach_queues.end() && queue->second.empty() &&
+    if (queue_empty &&
         memory.accessible(receive_address, output_size, MemoryPermission::Write)) {
         return SynchronousReply { mach_ipc::copyout_kernel_reply_locked<21>(
             memory, state, receive_address, reply_name, destination->reply_object,
             identifier, result.payload()) };
     }
-    KernelSharedState::MachMessage request;
+    MachMessage request;
     request.bytes.assign(bytes.begin(), bytes.end());
     request.reply_object = destination->reply_object;
     request.reply_right = xnu::ipc::Right::SendOnce;

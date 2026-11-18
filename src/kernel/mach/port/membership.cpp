@@ -34,7 +34,7 @@ std::uint32_t Membership::evaluate_locked(KernelSharedState& state,
 
 std::optional<std::uint32_t> Membership::dispatch_locked(
     KernelSharedState& state, std::uint32_t object,
-    KernelSharedState::MachMessage& request)
+    MachMessage& request)
 {
     const auto result = evaluate_locked(state, object, request.bytes);
     return mach_ipc::enqueue_kernel_reply_locked(state, request,
@@ -43,11 +43,12 @@ std::optional<std::uint32_t> Membership::dispatch_locked(
 
 std::optional<Membership::SynchronousReply> Membership::try_synchronous_locked(
     AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::span<const std::uint32_t> registers,
+    const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
 {
-    const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, 40U, 44U);
+    const auto destination = mach_ipc::validate_task_rpc_locked(state,
+        process, target_object, registers, bits, reply_name, 40U, 44U);
     if (!destination)
         return std::nullopt;
     std::array<std::byte, 40> bytes;
@@ -58,15 +59,18 @@ std::optional<Membership::SynchronousReply> Membership::try_synchronous_locked(
     const std::array payload { 0U, 1U, result };
     // The operation may attach the reply port to a set with waiting receivers.
     // Recheck its links after evaluation and preserve normal ready-queue order.
-    const auto queue = state.mach_queues.find(destination->reply_object);
-    if (queue != state.mach_queues.end() && queue->second.empty() &&
+    const auto queue_empty = [&] {
+        const auto queue = state.message_queue(destination->reply_object);
+        return queue != nullptr && queue->empty();
+    }();
+    if (queue_empty &&
         !state.mach_port_set_links_by_member.contains(destination->reply_object) &&
         memory.accessible(receive_address, 44U, MemoryPermission::Write)) {
         return SynchronousReply { mach_ipc::copyout_kernel_reply_locked<3>(
             memory, state, receive_address, reply_name, destination->reply_object,
             read_little_word(bytes, 20U), payload) };
     }
-    KernelSharedState::MachMessage request;
+    MachMessage request;
     request.bytes.assign(bytes.begin(), bytes.end());
     request.reply_object = destination->reply_object;
     request.reply_right = xnu::ipc::Right::SendOnce;

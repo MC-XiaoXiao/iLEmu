@@ -20,10 +20,11 @@ public:
     static bool handles(std::uint32_t identifier);
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
-        KernelSharedState::MachMessage& request);
+        MachMessage& request);
     static std::optional<SynchronousReply> try_synchronous_locked(
         AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::span<const std::uint32_t> registers,
+        const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
         std::uint32_t bits, std::uint32_t reply_name,
         std::uint32_t receive_address);
 
@@ -38,6 +39,6 @@ private:
     static Result evaluate_locked(KernelSharedState& state,
         std::uint32_t object, std::span<const std::byte> bytes);
     static std::optional<std::uint32_t> reply_locked(KernelSharedState& state,
-        KernelSharedState::MachMessage& request, Result result);
+        MachMessage& request, Result result);
 };
 } // namespace ilemu::port_mig

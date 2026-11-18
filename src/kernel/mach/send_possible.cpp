@@ -16,7 +16,7 @@ void enqueue_send_possible_notification_locked(KernelSharedState& state,
     if (!state.mach_port_objects.contains(notify) ||
         state.mach_ports_being_removed.contains(notify))
         return;
-    KernelSharedState::MachMessage message;
+    MachMessage message;
     message.bytes.resize(36U);
     write_little_word(message.bytes, 0U, 18U);
     write_little_word(message.bytes, 4U, 36U);

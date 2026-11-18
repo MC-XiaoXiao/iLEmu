@@ -73,8 +73,7 @@ bool CompatibilityKernel::dispatch_mach_voucher_message(
     auto result = darwin::mach::invalid_argument;
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
-        const auto object = mach_support::resolve_name_with_right(*shared_state_,
-            process_.pid, request.remote_port, xnu::ipc::Right::Send);
+        const auto object = request.target_object;
         if (object) {
             const auto found = shared_state_->mach_vouchers.find(*object);
             if (found != shared_state_->mach_vouchers.end()) {

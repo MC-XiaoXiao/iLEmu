@@ -13,24 +13,25 @@ public:
     };
     static std::optional<SynchronousReply> try_synchronous_locked(
         AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::span<const std::uint32_t> registers,
+        const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
         std::uint32_t bits, std::uint32_t reply_name,
         std::uint32_t receive_address);
     static bool handles(std::uint32_t identifier);
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
-        KernelSharedState::MachMessage& request);
+        MachMessage& request);
     static std::uint32_t insert_locked(KernelSharedState& state,
         std::uint32_t caller, std::uint32_t target, std::uint32_t name,
         std::uint32_t source, std::uint32_t disposition);
 private:
-    using Transfer = KernelSharedState::MachMessage::PortTransfer;
+    using Transfer = MachMessage::PortTransfer;
     struct Copyin {
         std::uint32_t error { };
         std::optional<Transfer> right;
     };
     static std::optional<std::uint32_t> reply_extracted_locked(
-        KernelSharedState& state, KernelSharedState::MachMessage& request,
+        KernelSharedState& state, MachMessage& request,
         std::uint32_t identifier, const Transfer& token);
     static Copyin copyin_locked(KernelSharedState& state, std::uint32_t task,
         std::uint32_t name, std::uint32_t disposition);

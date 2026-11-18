@@ -63,7 +63,7 @@ std::uint32_t ensure_service_locked(
     else if (profile == ServiceKind::SerialMultiplexer)
         state.serial_multiplexer_service = object;
     static_cast<void>(state.mach_port_objects.create(object));
-    state.mach_queues.try_emplace(object);
+
     const auto serial_multiplexer =
         profile == ServiceKind::SerialMultiplexer;
     state.iokit_services.emplace(object,

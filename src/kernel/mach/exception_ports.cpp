@@ -118,39 +118,6 @@ namespace {
         return stream.str();
     }
 
-    std::optional<std::uint32_t> task_object_for_name_locked(
-        const KernelSharedState& state, std::uint32_t caller,
-        std::uint32_t name)
-    {
-        const auto object = resolve_name_with_right(
-            state, caller, name, xnu::ipc::Right::Send);
-        if (!object || !state.task_port_pids.contains(*object))
-            return std::nullopt;
-        return object;
-    }
-
-    std::optional<std::uint32_t> thread_object_for_name_locked(
-        const KernelSharedState& state, std::uint32_t caller,
-        std::uint32_t name)
-    {
-        const auto object = resolve_name_with_right(
-            state, caller, name, xnu::ipc::Right::Send);
-        if (!object || !find_thread_owner(state, *object))
-            return std::nullopt;
-        return object;
-    }
-
-    std::optional<std::uint32_t> host_object_for_name_locked(
-        const KernelSharedState& state, std::uint32_t caller,
-        std::uint32_t name)
-    {
-        const auto object = resolve_name_with_right(
-            state, caller, name, xnu::ipc::Right::Send);
-        if (!object || *object != mach_task_identity::initial_host_self_name)
-            return std::nullopt;
-        return object;
-    }
-
     std::vector<ExceptionGroup> group_exception_actions(
         const KernelSharedState::TaskExceptionActions& actions,
         std::uint32_t mask)
@@ -203,22 +170,17 @@ bool CompatibilityKernel::dispatch_mach_exception_ports_message(
         request.identifier != task_get_id)
         return false;
 
-    // Host-privileged MIG numbers overlap bootstrap routines. Determine the
-    // service before interpreting its request or writing an inline reply.
-    if (is_host) {
-        const std::lock_guard lock { shared_state_->mach_mutex };
-        if (!host_object_for_name_locked(*shared_state_, process_.pid,
-                request.remote_port))
-            return false;
-    }
-
+    if (is_host && request.target_object != mach_task_identity::initial_host_self_name)
+        return false;
     const auto target_for_name = [&](const KernelSharedState& state,
-                                     std::uint32_t caller, std::uint32_t name) {
-        if (is_host)
-            return host_object_for_name_locked(state, caller, name);
-        if (is_thread)
-            return thread_object_for_name_locked(state, caller, name);
-        return task_object_for_name_locked(state, caller, name);
+                                     std::uint32_t, std::uint32_t) {
+        const auto object = request.target_object;
+        if (!object || (is_host
+                ? *object != mach_task_identity::initial_host_self_name
+                : is_thread ? !find_thread_owner(state, *object)
+                            : !state.task_port_pids.contains(*object)))
+            return std::optional<std::uint32_t> {};
+        return object;
     };
     const std::string target_kind = is_host ? "host" : is_thread ? "thread" : "task";
 

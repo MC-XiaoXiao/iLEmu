@@ -18,7 +18,7 @@ public:
 
     template <typename Query>
     static std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
-        std::uint32_t object, KernelSharedState::MachMessage& request, const Query& query)
+        std::uint32_t object, MachMessage& request, const Query& query)
     {
         const auto result = evaluate_locked(state, object, request.bytes, query);
         return mach_ipc::enqueue_kernel_reply_locked(
@@ -27,13 +27,13 @@ public:
 
     template <typename Query>
     static std::optional<std::uint32_t> try_synchronous_locked(AddressSpace& memory,
-        KernelSharedState& state, const ProcessContext& process,
+        KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
         std::uint32_t reply_name, std::uint32_t receive_address, const Query& query)
     {
         std::optional<std::pair<std::uint32_t, std::uint32_t>> owner;
-        const auto destination = mach_ipc::validate_kernel_rpc_locked(memory, state,
-            process, registers, bits, reply_name, 40U, 44U, false,
+        const auto destination = mach_ipc::validate_kernel_rpc_locked(state,
+            process, target_object, registers, bits, reply_name, 40U, 44U, false,
             [&](std::uint32_t object) {
                 owner = mach_support::find_thread_owner(state, object);
                 return owner.has_value();

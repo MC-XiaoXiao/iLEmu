@@ -32,7 +32,7 @@ public:
     template <typename Processor, typename Query, typename Update>
     static std::optional<std::uint32_t> dispatch_locked(Processor& cpu,
         KernelSharedState& state, const ProcessContext& process,
-        std::uint32_t object, KernelSharedState::MachMessage& request,
+        std::uint32_t object, MachMessage& request,
         const Query& query, const Update& update)
     {
         const auto id = mach_support::read_little_word(request.bytes, 20U);
@@ -43,7 +43,7 @@ public:
 
     template <typename Processor, typename Query, typename Update>
     static std::optional<std::uint32_t> try_synchronous_locked(AddressSpace& memory,
-        Processor& cpu, KernelSharedState& state, const ProcessContext& process,
+        Processor& cpu, KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
         std::uint32_t reply_name, std::uint32_t receive_address, std::uint32_t id,
         const Query& query, const Update& update)
@@ -52,8 +52,8 @@ public:
         if (size < 40U || size > maximum_request_size)
             return std::nullopt;
         std::optional<Owner> owner;
-        const auto destination = mach_ipc::validate_kernel_rpc_locked(memory, state,
-            process, registers, bits, reply_name, size, 44U, false,
+        const auto destination = mach_ipc::validate_kernel_rpc_locked(state,
+            process, target_object, registers, bits, reply_name, size, 44U, false,
             [&](std::uint32_t object) {
                 owner = mach_support::find_thread_owner(state, object);
                 return owner.has_value();

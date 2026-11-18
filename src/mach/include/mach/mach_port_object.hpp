@@ -10,14 +10,19 @@
 
 #pragma once
 
-#include <mach/mach_port_request_table.hpp>
-#include <mach/task_importance.hpp>
-#include <functional>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <mach/mach_message.hpp>
+#include <mach/mach_port_request_table.hpp>
+#include <mach/mach_receive_wait_queue.hpp>
+#include <mach/task_importance.hpp>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 
 namespace ilemu::xnu::ipc {
 
@@ -34,7 +39,7 @@ inline constexpr std::uint32_t default_queue_limit = basic_queue_limit;
 // and is an observable target-device kernel ABI difference.
 inline constexpr std::uint32_t maximum_queue_limit = large_queue_limit;
 
-struct PortObject {
+struct PortObjectInfo {
     // Zero denotes the kernel ipc_space or an active port whose receive right
     // is temporarily in transit. This is never a task-local Mach name.
     TaskIdentity receive_owner { };
@@ -60,7 +65,9 @@ struct PortObject {
     // ipc_port.ip_destination: one edge while the receive right is in a
     // message (including a blocked sender), zero while owned or in limbo.
     PortObjectId transit_destination { };
-    std::shared_ptr<ImportancePort> importance { std::make_shared<ImportancePort>() };
+    std::shared_ptr<ImportancePort> importance {
+        std::make_shared<ImportancePort>()
+    };
 
     [[nodiscard]] std::uint32_t status_flags() const
     {
@@ -68,10 +75,60 @@ struct PortObject {
         constexpr std::uint32_t guarded_flag = 0x02U;
         constexpr std::uint32_t strict_guard_flag = 0x04U;
         constexpr std::uint32_t importance_donation_flag = 0x08U;
-        return (importance_receiver ? importance_donation_flag |
-                    (temporary_owner ? temporary_owner_flag : 0U) : 0U) |
-               (guard ? guarded_flag | (strict_guard ? strict_guard_flag : 0U) : 0U);
+        return (importance_receiver
+                       ? importance_donation_flag |
+                             (temporary_owner ? temporary_owner_flag : 0U)
+                       : 0U) |
+               (guard ? guarded_flag | (strict_guard ? strict_guard_flag : 0U)
+                      : 0U);
     }
+};
+
+using PortReceiveWaiters =
+    MachReceiveWaitQueue<MachMessage, PendingMachReceive>;
+
+// ipc_mqueue data is protected by the owning port lock. IPC-space and
+// port-set topology transactions acquire mach_mutex before a queue lock.
+template <class Queue> class LockedMachQueue {
+public:
+    LockedMachQueue() = default;
+    LockedMachQueue(Queue* queue, std::mutex* mutex)
+        : queue_ { queue }
+    {
+        if (queue_)
+            lock_ = std::unique_lock { *mutex };
+    }
+    LockedMachQueue(LockedMachQueue&&) = default;
+    LockedMachQueue& operator=(LockedMachQueue&&) = default;
+    Queue* operator->() const { return queue_; }
+    Queue& operator*() const { return *queue_; }
+    bool operator==(std::nullptr_t) const { return queue_ == nullptr; }
+    void unlock() const
+    {
+        lock_.unlock();
+        queue_ = nullptr;
+    }
+
+private:
+    mutable Queue* queue_ { };
+    mutable std::unique_lock<std::mutex> lock_;
+};
+using LockedMessageQueue = LockedMachQueue<std::deque<MachMessage>>;
+
+struct PortObject : PortObjectInfo {
+    explicit PortObject(TaskIdentity owner)
+    {
+        receive_owner = owner;
+        kernel_owned = owner == 0U;
+    }
+    mutable std::mutex mutex;
+    std::deque<MachMessage> messages;
+    PortReceiveWaiters::WaitingReceivers receivers;
+};
+
+struct PortSet {
+    std::vector<std::uint32_t> members;
+    PortReceiveWaiters::WaitingReceivers receivers;
 };
 
 class PortObjectTable {
@@ -87,16 +144,28 @@ public:
     {
         if (object == 0 || object == 0xffff'ffffU)
             return false;
-        const auto [found, created] = objects_.emplace(
-            object, PortObject { receive_owner, receive_owner == 0 });
+        const auto [found, created] =
+            objects_.try_emplace(object, receive_owner);
         if (created && receive_owner != 0 && importance_task_)
-            found->second.importance->set_owner(importance_task_(receive_owner));
+            found->second.importance->set_owner(
+                importance_task_(receive_owner));
         return created;
     }
 
     [[nodiscard]] bool contains(PortObjectId object) const
     {
         return objects_.contains(object);
+    }
+
+    [[nodiscard]] PortObject* find(PortObjectId object)
+    {
+        const auto found = objects_.find(object);
+        return found == objects_.end() ? nullptr : &found->second;
+    }
+    [[nodiscard]] const PortObject* find(PortObjectId object) const
+    {
+        const auto found = objects_.find(object);
+        return found == objects_.end() ? nullptr : &found->second;
     }
 
     // Hold mach_mutex while changing native request-table occupancy.
@@ -106,11 +175,14 @@ public:
         return found == objects_.end() ? nullptr : &found->second.requests;
     }
 
-    [[nodiscard]] std::optional<PortObject> lookup(PortObjectId object) const
+    [[nodiscard]] std::optional<PortObjectInfo> lookup(
+        PortObjectId object) const
     {
         const auto found = objects_.find(object);
-        return found == objects_.end() ? std::nullopt
-                                       : std::optional { found->second };
+        return found == objects_.end()
+                   ? std::nullopt
+                   : std::optional { static_cast<const PortObjectInfo&>(
+                         found->second) };
     }
 
     [[nodiscard]] bool set_receive_owner(
@@ -123,8 +195,8 @@ public:
         found->second.transit_destination = 0;
         if (receive_owner != 0) {
             found->second.temporary_owner = false;
-            found->second.importance->set_owner(importance_task_
-                ? importance_task_(receive_owner) : nullptr);
+            found->second.importance->set_owner(
+                importance_task_ ? importance_task_(receive_owner) : nullptr);
         } else {
             found->second.importance->clear_receiver();
         }
@@ -191,7 +263,8 @@ public:
             base = found->second.transit_destination;
         }
         source->second.transit_destination = destination;
-        source->second.importance->set_transit(objects_.at(destination).importance);
+        source->second.importance->set_transit(
+            objects_.at(destination).importance);
         return false;
     }
 
@@ -295,7 +368,7 @@ public:
     [[nodiscard]] std::size_t size() const { return objects_.size(); }
 
 private:
-    std::map<PortObjectId, PortObject> objects_;
+    std::unordered_map<PortObjectId, PortObject> objects_;
     ImportanceTaskResolver importance_task_;
 };
 

@@ -38,10 +38,10 @@ namespace {
         return head == tail || memory.read32(queue + 4U).value() == tail;
     }
 
-    KernelSharedState::MachMessage notification(std::uint32_t port)
+    MachMessage notification(std::uint32_t port)
     {
         using namespace darwin::mig_wire;
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(message_header_size);
         const auto word = [&message](std::size_t offset, std::uint32_t value) {
             for (std::size_t i = 0; i < sizeof(value); ++i)

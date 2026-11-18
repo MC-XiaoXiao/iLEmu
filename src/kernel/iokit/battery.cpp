@@ -79,7 +79,7 @@ std::uint32_t ensure_service_locked(KernelSharedState& state)
 
     const auto object = state.allocate_mach_object();
     static_cast<void>(state.mach_port_objects.create(object));
-    state.mach_queues.try_emplace(object);
+
 
     std::map<std::string, KernelSharedState::IOKitRegistryProperty> properties;
     properties.emplace("built-in", boolean_property(true));

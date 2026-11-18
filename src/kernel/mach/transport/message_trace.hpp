@@ -27,7 +27,7 @@ inline bool flow_for_process(KernelSharedState& state, std::uint32_t pid)
 // Called under mach_mutex. Trace only traffic to/from the current physical
 // launch target during an explicitly enabled CPU diagnostic window.
 inline void trace_foreground_message(KernelSharedState& state, Output& output,
-    const KernelSharedState::MachMessage& message, std::uint32_t actor,
+    const MachMessage& message, std::uint32_t actor,
     std::size_t processor, std::uint32_t options, std::string_view phase)
 {
     if (!performance_counters().cpu_source_diagnostics_enabled())

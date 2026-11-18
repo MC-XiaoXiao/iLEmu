@@ -41,7 +41,7 @@ void IOAudio2PropertyNotifications::send(std::uint32_t object_id,
             client->second.service_port != service_object_ ||
             connection.notification_port == 0)
             continue;
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(record + 32);
         const auto put = [&message](std::size_t offset, std::uint32_t value) {
             for (unsigned byte = 0; byte < 4; ++byte)

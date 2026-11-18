@@ -22,7 +22,7 @@ public:
 
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
-        KernelSharedState::MachMessage& request)
+        MachMessage& request)
     {
         using namespace mach_support;
         using namespace xnu::mig::mach_port;
@@ -42,7 +42,8 @@ public:
 
     static std::optional<std::uint32_t> try_synchronous_locked(
         AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::span<const std::uint32_t> registers,
+        const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
         std::uint32_t bits, std::uint32_t reply_name, std::uint32_t identifier)
     {
         using namespace xnu::mig::mach_port;
@@ -52,9 +53,9 @@ public:
         if (!memory.accessible(registers[0], capacity, MemoryPermission::Write))
             return std::nullopt;
         std::optional<std::uint32_t> status;
-        mach_ipc::try_task_rpc_locked(memory, state, process, registers, bits,
+        mach_ipc::try_task_rpc_locked(memory, state, process, target_object, registers, bits,
             reply_name, request_size(identifier), capacity,
-            [&](std::uint32_t object, KernelSharedState::MachMessage& message) {
+            [&](std::uint32_t object, MachMessage& message) {
                 const auto result =
                     evaluate_locked(state, object, message.bytes);
                 if (is_array_query(identifier) &&
@@ -86,7 +87,7 @@ private:
     struct ArrayReply {
         std::array<std::uint32_t, 11> words { };
         std::uint32_t word_count { };
-        std::vector<KernelSharedState::MachMessage::OolPayload> memory;
+        std::vector<MachMessage::OolPayload> memory;
 
         std::span<const std::uint32_t> payload() const
         {
@@ -206,10 +207,10 @@ private:
             const auto set = state.mach_port_sets.find(entry->object);
             if (set == state.mach_port_sets.end())
                 return result;
-            if (set->second.size() > std::numeric_limits<std::uint32_t>::max() / 4U)
+            if (set->second.members.size() > std::numeric_limits<std::uint32_t>::max() / 4U)
                 return { darwin::mach::resource_shortage, 0U, { } };
-            result.members.reserve(set->second.size());
-            for (const auto member : set->second) {
+            result.members.reserve(set->second.members.size());
+            for (const auto member : set->second.members) {
                 // A lower-numbered SEND_ONCE alias is not a receive name.
                 if (const auto local = state.mach_namespaces.name_for(
                         task, member, xnu::ipc::Right::Receive))

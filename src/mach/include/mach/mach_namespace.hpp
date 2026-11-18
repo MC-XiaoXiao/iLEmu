@@ -26,12 +26,9 @@ using MachTypeMask = std::uint32_t;
 
 inline constexpr MachName null_name = 0;
 inline constexpr MachName dead_name = 0xffff'ffffU;
-// Darwin's user-space lock encodings reserve the low two bits of a thread's
-// Mach port name. Keep dynamic names in generation 3, like the initial
-// thread-self name, so both unfair locks and libdispatch queue ownership can
-// compare the unmasked thread identity.
+// Darwin user locks reserve the low two bits of a thread port name.
+// ipc_entry.h advances generations by four so those bits remain 3.
 inline constexpr MachName first_dynamic_name = 0x0001'0003U;
-inline constexpr MachName name_index_stride = 0x100U;
 // XNU stores ipc_entry user references in a 16-bit field. A live send
 // right reserves the all-ones value for dead-name conversion.
 inline constexpr std::uint32_t maximum_user_references = 0xffffU;
@@ -119,8 +116,15 @@ private:
     };
 
     struct Space {
-        MachName next_name { first_dynamic_name };
-        std::unordered_map<MachName, NameEntry> entries;
+        struct Slot {
+            NameEntry entry;
+            std::uint8_t generation { 3U };
+            std::optional<std::size_t> free_position;
+        };
+        std::uint32_t next_index { first_dynamic_name >> 8U };
+        std::size_t entry_count {};
+        std::vector<Slot> entries;
+        std::vector<std::uint32_t> free_indices;
         // Most ipc objects have one name in a task, but aliases are legal. Keep
         // the names sorted so name_for/copyout preserve the same lowest-name
         // result as namespace enumeration without scanning the name table.
@@ -129,6 +133,11 @@ private:
         std::unordered_map<MachObject, ObjectNames> names_by_object;
     };
 
+    static NameEntry* find_entry(Space& space, MachName name);
+    static const NameEntry* find_entry(const Space& space, MachName name);
+    static bool index_occupied(const Space& space, MachName name);
+    static void insert_entry(Space& space, MachName name, NameEntry entry);
+    static void erase_entry(Space& space, MachName name);
     static void index_name(Space& space, MachObject object, MachName name);
     static void unindex_name(Space& space, MachObject object, MachName name);
     static void refresh_indexed_rights(Space& space, MachObject object);

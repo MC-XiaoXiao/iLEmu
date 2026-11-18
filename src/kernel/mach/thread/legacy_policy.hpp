@@ -14,7 +14,7 @@ public:
     template <typename Apply>
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
-        KernelSharedState::MachMessage& request, const Apply& apply)
+        MachMessage& request, const Apply& apply)
     {
         using namespace mach_support;
         using namespace darwin::mach::thread_policy;

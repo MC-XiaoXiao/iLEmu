@@ -17,10 +17,10 @@ public:
     static bool handles(std::uint32_t id) { return id == identifier; }
     static std::optional<std::uint32_t> dispatch_locked(AddressSpace& memory,
         KernelSharedState& state, std::uint32_t caller, std::uint32_t object,
-        KernelSharedState::MachMessage& request, const TaskMemoryStatisticsQuery& query,
+        MachMessage& request, const TaskMemoryStatisticsQuery& query,
         const TaskStatisticsQuery& time_query);
     static std::optional<std::uint32_t> try_synchronous_locked(AddressSpace& memory,
-        KernelSharedState& state, const ProcessContext& process,
+        KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
         std::uint32_t reply_name, std::uint32_t receive_address,
         const TaskMemoryStatisticsQuery& query,

@@ -83,8 +83,7 @@ bool CompatibilityKernel::dispatch_mach_processor_message(
         // privilege range overlaps launchd's vproc protocol, so a matching
         // number alone must not intercept messages to a user-space server.
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        const auto destination = shared_state_->mach_namespaces.resolve(
-            process_.pid, request.remote_port);
+        const auto destination = request.target_object;
         if (destination != mach_task_identity::initial_host_self_name)
             return false;
     }
@@ -197,8 +196,7 @@ bool CompatibilityKernel::dispatch_mach_processor_message(
         {
             std::lock_guard mach_lock { shared_state_->mach_mutex };
             ensure_default_processor_set(*shared_state_);
-            const auto destination = shared_state_->mach_namespaces.resolve(
-                process_.pid, request.remote_port);
+            const auto destination = request.target_object;
             if (destination !=
                 shared_state_->default_processor_set_control_object) {
                 result = kernel_invalid_argument;

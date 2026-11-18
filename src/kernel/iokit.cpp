@@ -582,7 +582,7 @@ namespace {
         const auto port = shared_state.allocate_mach_object();
         service_port = port;
         static_cast<void>(shared_state.mach_port_objects.create(port));
-        shared_state.mach_queues.try_emplace(port);
+
         KernelSharedState::IOKitService service {
             external
                 ? std::string { shared_state.external_framebuffer.service_class }
@@ -625,7 +625,7 @@ namespace {
 
         const auto object = shared_state.allocate_mach_object();
         static_cast<void>(shared_state.mach_port_objects.create(object));
-        shared_state.mach_queues.try_emplace(object);
+
         shared_state.iokit_services.emplace(object,
             KernelSharedState::IOKitService {
                 std::string { core_surface_root_class }, { "IOService" }, { },
@@ -646,7 +646,7 @@ namespace {
 
         const auto object = shared_state.allocate_mach_object();
         static_cast<void>(shared_state.mach_port_objects.create(object));
-        shared_state.mach_queues.try_emplace(object);
+
 
         KernelSharedState::IOKitService service {
             std::string { platform_expert_class }, { "IOService" }, { }
@@ -683,7 +683,7 @@ namespace {
         const auto parent = ensure_platform_expert_service_locked(shared_state);
         const auto object = shared_state.allocate_mach_object();
         static_cast<void>(shared_state.mach_port_objects.create(object));
-        shared_state.mach_queues.try_emplace(object);
+
         shared_state.iokit_services.emplace(object,
             KernelSharedState::IOKitService {
                 std::string { io_ipod_usb_device_class }, { "IOService" }, { },
@@ -703,7 +703,7 @@ namespace {
 
         const auto object = shared_state.allocate_mach_object();
         static_cast<void>(shared_state.mach_port_objects.create(object));
-        shared_state.mach_queues.try_emplace(object);
+
         KernelSharedState::IOKitService service { std::string {
                                                       wifi_bus_class },
             { "IOService" }, { }, "IOService:/AppleARMIODevice" };
@@ -729,7 +729,7 @@ namespace {
         const auto object = shared_state.allocate_mach_object();
         shared_state.wifi_service = object;
         static_cast<void>(shared_state.mach_port_objects.create(object));
-        shared_state.mach_queues.try_emplace(object);
+
 
         KernelSharedState::IOKitService service {
             std::string { io80211_controller_class }, { "IOService" }, { },
@@ -770,7 +770,7 @@ namespace {
 
         const auto object = shared_state.allocate_mach_object();
         static_cast<void>(shared_state.mach_port_objects.create(object));
-        shared_state.mach_queues.try_emplace(object);
+
         shared_state.iokit_services.emplace(
             object, KernelSharedState::IOKitService {
                         std::string { io_network_stack_class }, { "IOService" },
@@ -789,7 +789,7 @@ namespace {
         const auto object = shared_state.allocate_mach_object();
         shared_state.wifi_interface_service = object;
         static_cast<void>(shared_state.mach_port_objects.create(object));
-        shared_state.mach_queues.try_emplace(object);
+
 
         KernelSharedState::IOKitService service { std::string {
                                                       io80211_interface_class },
@@ -2295,7 +2295,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             connection_object = shared_state.allocate_mach_object();
             static_cast<void>(
                 shared_state.mach_port_objects.create(connection_object));
-            shared_state.mach_queues.try_emplace(connection_object);
+
             shared_state.iokit_connections.emplace(connection_object,
                 KernelSharedState::IOKitConnection {
                     remote_object, process.pid, connect_type });
@@ -2350,7 +2350,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 connection_object = shared_state.allocate_mach_object();
                 static_cast<void>(
                     shared_state.mach_port_objects.create(connection_object));
-                shared_state.mach_queues.try_emplace(connection_object);
+
                 shared_state.iokit_connections.emplace(connection_object,
                     KernelSharedState::IOKitConnection { remote_object,
                         process.pid,

@@ -12,7 +12,7 @@ namespace ilemu::mach_transport {
 class CopyinCleanup {
 public:
     CopyinCleanup(KernelSharedState& state,
-        KernelSharedState::MachMessage& message,
+        MachMessage& message,
         std::optional<std::uint32_t> destination_send_once)
         : state_(state), message_(message),
           destination_send_once_(destination_send_once)
@@ -32,7 +32,7 @@ public:
             for (auto& transfer : message_.port_transfers) {
                 if (transfer.descriptor_offset != *failed_array_)
                     continue;
-                KernelSharedState::MachMessage element;
+                MachMessage element;
                 element.reply_object = transfer.object;
                 element.reply_right = transfer.right;
                 mach_support::discard_mach_message_rights_locked(state_, element);
@@ -63,7 +63,7 @@ public:
     void commit() { committed_ = true; }
 private:
     KernelSharedState& state_;
-    KernelSharedState::MachMessage& message_;
+    MachMessage& message_;
     std::optional<std::uint32_t> destination_send_once_;
     std::optional<std::uint32_t> failed_array_;
     bool committed_ { };

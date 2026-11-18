@@ -63,8 +63,7 @@ bool CompatibilityKernel::dispatch_mach_vm_inherit_message(
     std::optional<std::uint32_t> target_pid;
     {
         std::lock_guard lock { shared_state_->mach_mutex };
-        target_pid = target_task_for_port(
-            *shared_state_, process_.pid, request.remote_port);
+        target_pid = target_task_for_object(*shared_state_, request.target_object);
     }
 
     std::uint32_t result = kern_success;

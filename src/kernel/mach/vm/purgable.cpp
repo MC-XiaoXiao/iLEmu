@@ -81,8 +81,7 @@ bool CompatibilityKernel::dispatch_mach_vm_purgable_message(
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         targets_current_task =
-            target_task_for_port(*shared_state_, process_.pid,
-                request.remote_port) == process_.pid;
+            target_task_for_object(*shared_state_, request.target_object) == process_.pid;
     }
 
     if (!targets_current_task) {

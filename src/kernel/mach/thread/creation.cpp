@@ -70,7 +70,7 @@ CompatibilityKernel::create_guest_thread(
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         port_object = shared_state_->allocate_mach_object();
         if (shared_state_->mach_port_objects.create(port_object)) {
-            shared_state_->mach_queues.try_emplace(port_object);
+
             port_name =
                 shared_state_->mach_namespaces
                     .copyout(process_.pid, port_object,

@@ -43,7 +43,7 @@ Allocation::Result Allocation::evaluate_locked(AddressSpace& memory,
 
 std::optional<std::uint32_t> Allocation::dispatch_locked(AddressSpace& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint32_t object,
-    KernelSharedState::MachMessage& request)
+    MachMessage& request)
 {
     const auto identifier = read_little_word(request.bytes, 20U);
     const auto result = evaluate_locked(memory, state, caller, object, request.bytes);
@@ -52,7 +52,7 @@ std::optional<std::uint32_t> Allocation::dispatch_locked(AddressSpace& memory,
 }
 
 std::optional<std::uint32_t> Allocation::try_synchronous_locked(
-    AddressSpace& memory, KernelSharedState& state, const ProcessContext& process,
+    AddressSpace& memory, KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
     std::uint32_t reply_name, std::uint32_t receive_address, std::uint32_t identifier)
 {
@@ -61,8 +61,8 @@ std::optional<std::uint32_t> Allocation::try_synchronous_locked(
                            .address_size();
     const auto request_size = 36U + 2U * width;
     const auto reply_with_trailer = 44U + width;
-    const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, request_size, reply_with_trailer);
+    const auto destination = mach_ipc::validate_task_rpc_locked(state,
+        process, target_object, registers, bits, reply_name, request_size, reply_with_trailer);
     if (!destination || !memory.accessible(
             receive_address, reply_with_trailer, MemoryPermission::Write))
         return std::nullopt;

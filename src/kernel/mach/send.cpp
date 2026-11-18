@@ -36,7 +36,6 @@
 #include "mach/thread_act_mig_ids.hpp"
 #include "mach/vm_map_mig_ids.hpp"
 #include "mach/xnu_mig_adapter.hpp"
-#include "media/celestial_volume_protocol.hpp"
 #include "media/media_library_service.hpp"
 #include "network/darwin_network_abi.hpp"
 #include "network/darwin_route_socket.hpp"
@@ -78,6 +77,7 @@
 #include <vector>
 
 #include "support.hpp"
+#include "mach/mig_kobject_routes.hpp"
 
 namespace ilemu {
 using namespace mach_support;
@@ -181,8 +181,8 @@ bool CompatibilityKernel::complete_mach_receive_wait(Cpu& cpu)
 }
 
 void CompatibilityKernel::post_mach_send(Cpu& cpu,
-    KernelSharedState::MachMessage&& queued, std::uint32_t caller_header_size,
-    bool kernel_service, std::optional<std::uint32_t> receive_address,
+    MachMessage&& queued, std::uint32_t caller_header_size,
+    mach_ipc::KobjectRoutine routine, bool kernel_service, std::optional<std::uint32_t> receive_address,
     std::unique_lock<std::mutex>& mach_lock, bool scheduler_completion)
 {
     auto& registers = cpu.registers();
@@ -219,83 +219,8 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     for (const auto& transfer : queued.port_transfers)
         if (transfer.right == xnu::ipc::Right::Receive)
             transferred_receive = transfer.object;
-    const auto bootstrap_lookup =
-        message_id == mig_message_id(xnu::mig::bootstrap::Routine::look_up);
-    const auto bootstrap_registration =
-        message_id ==
-        mig_message_id(xnu::mig::bootstrap::Routine::mig_register);
-    const auto bootstrap_check_in =
-        message_id == mig_message_id(xnu::mig::bootstrap::Routine::check_in);
-    std::optional<std::size_t> service_offset;
-    if (bootstrap_lookup) {
-        service_offset =
-            xnu::mig::bootstrap::look_up_arguments[2].request_offset;
-    } else if (bootstrap_registration) {
-        service_offset =
-            xnu::mig::bootstrap::mig_register_arguments[2].request_offset;
-    } else if (bootstrap_check_in) {
-        service_offset =
-            xnu::mig::bootstrap::check_in_arguments[1].request_offset;
-    }
-    if (service_offset) {
-        constexpr std::size_t maximum_service_length = 128;
-        for (std::size_t index = 0; index < maximum_service_length &&
-                                    *service_offset + index < bytes->size();
-            ++index) {
-            const auto character = std::to_integer<unsigned char>(
-                (*bytes)[*service_offset + index]);
-            if (character == 0)
-                break;
-            if (character < 0x20U || character > 0x7eU) {
-                bootstrap_service_name.clear();
-                break;
-            }
-            bootstrap_service_name.push_back(static_cast<char>(character));
-        }
-    }
-    for (const auto& payload : ool_payloads) {
-        service_source_create_path =
-            celestial_volume_protocol::decode_source_create_path(
-                message_id, payload.bytes);
-        if (service_source_create_path)
-            break;
-    }
-    if (bootstrap_lookup && !bootstrap_service_name.empty() && reply_object) {
-        graphics_services_input::record_bootstrap_lookup_locked(*shared_state_,
-            *reply_object, bootstrap_service_name, process_.pid);
-    }
-    if (bootstrap_check_in && !bootstrap_service_name.empty() && reply_object) {
-        graphics_services_input::record_bootstrap_check_in_locked(
-            *shared_state_, *reply_object, bootstrap_service_name,
-            process_.pid);
-    }
-    if (bootstrap_registration && !bootstrap_service_name.empty()) {
-        graphics_services_input::record_bootstrap_registration_locked(
-            *shared_state_, bootstrap_service_name);
-    }
-    if (bootstrap_check_in && !bootstrap_service_name.empty()) {
-        shared_state_->bootstrap_checked_in_services.insert(
-            bootstrap_service_name);
-    }
-    if (const auto process = shared_state_->processes.find(process_.pid);
-        process != shared_state_->processes.end() &&
-        process->second.core_animation_remote_abi) {
-        const auto& profile = *process->second.core_animation_remote_abi;
-        const auto exact_transaction =
-            profile.is_transaction_message(message_id);
-        const auto render_server =
-            shared_state_->bootstrap_service_objects.find(
-                std::string { graphics_services_input::render_server_service });
-        const auto render_server_request =
-            profile.render_server_port_rendezvous &&
-            render_server != shared_state_->bootstrap_service_objects.end() &&
-            render_server->second == remote_object;
-        if (exact_transaction || render_server_request) {
-            graphics_services_input::
-                record_application_remote_scene_commit_locked(*shared_state_,
-                    process_.pid, remote_object, scene_coordinator_.get());
-        }
-    }
+    bootstrap_service_name = observe_graphics_mach_send_locked(queued);
+    service_source_create_path = audio_mach_source_path(message_id, ool_payloads);
     queued.destination = remote_object;
     queued.sender_pid = process_.pid;
     if (const auto sender = shared_state_->processes.find(process_.pid);
@@ -321,65 +246,68 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     }
     if (kernel_service) {
         kernel_service_handled = true;
-        const auto destination = vm_mig::Allocation::handles(message_id)
-            ? vm_mig::Allocation::dispatch_locked(memory_, *shared_state_,
-                  process_.pid, remote_object, queued)
-            : vm_mig::Protection::handles(message_id)
-            ? vm_mig::Protection::dispatch_locked(memory_, cpu, *shared_state_,
-                  process_.pid, remote_object, queued)
-            : vm_mig::Deallocation::handles(message_id)
-            ? vm_mig::Deallocation::dispatch_locked(memory_, cpu, *shared_state_,
-                  process_.pid, remote_object, queued)
-            : port_mig::Queries::handles(message_id)
-            ? port_mig::Queries::dispatch_locked(*shared_state_, remote_object, queued)
-            : port_mig::Rights::handles(message_id)
-            ? port_mig::Rights::dispatch_locked(*shared_state_, remote_object, queued)
-            : port_mig::Lifecycle::handles(message_id)
-            ? port_mig::Lifecycle::dispatch_locked(*shared_state_, remote_object, queued)
-            : port_mig::Guarded::handles(message_id)
-            ? port_mig::Guarded::dispatch_locked(*shared_state_, remote_object, queued)
-            : port_mig::Context::handles(message_id)
-            ? port_mig::Context::dispatch_locked(*shared_state_, remote_object, queued)
-            : port_mig::Membership::handles(message_id)
-            ? port_mig::Membership::dispatch_locked(*shared_state_, remote_object, queued)
-            : port_mig::Attributes::handles(message_id)
-            ? port_mig::Attributes::dispatch_locked(*shared_state_, remote_object, queued)
-            : port_mig::Notifications::handles(message_id)
-            ? port_mig::Notifications::dispatch_locked(*shared_state_, remote_object, queued)
-            : task_mig::TraceMemory::handles(message_id)
-            ? task_mig::TraceMemory::dispatch_locked(memory_, *shared_state_,
-                  process_.pid, remote_object, queued)
-            : task_mig::Information::handles(message_id)
-            ? task_mig::Information::dispatch_locked(memory_, *shared_state_, process_.pid,
-                  remote_object, queued, task_memory_statistics_query_, task_statistics_query_)
-            : task_mig::Enumeration::handles(message_id)
-            ? task_mig::Enumeration::dispatch_locked(*shared_state_, remote_object, queued)
-            : task_mig::SpecialPorts::handles(message_id)
-            ? task_mig::SpecialPorts::dispatch_locked(*shared_state_, remote_object, queued)
-            : task_mig::Lifecycle::handles(message_id)
-            ? task_mig::Lifecycle::dispatch_locked(*shared_state_, process_.pid,
-                  remote_object, queued, task_suspended)
-            : thread_mig::Information::handles(message_id)
-            ? thread_mig::Information::dispatch_locked(*shared_state_, remote_object, queued,
-                  thread_statistics_query_)
-            : thread_mig::State::handles(message_id)
-            ? thread_mig::State::dispatch_locked(cpu, *shared_state_, process_,
-                  remote_object, queued, thread_state_query_, thread_state_update_handler_)
-            : thread_mig::Policy::handles(message_id)
-            ? thread_mig::Policy::dispatch_locked(*shared_state_, remote_object, queued,
-                  thread_policy_handler_, legacy_thread_policy_handler_, thread_statistics_query_)
-            : host_mig::Information::handles(message_id)
-            ? host_mig::Information::dispatch_locked(memory_, *shared_state_,
+        const auto destination = [&]() -> std::optional<std::uint32_t> {
+            switch (routine) {
+            case mach_ipc::KobjectRoutine::VmAllocate:
+                return vm_mig::Allocation::dispatch_locked(memory_, *shared_state_,
+                  process_.pid, remote_object, queued);
+            case mach_ipc::KobjectRoutine::VmProtect:
+                return vm_mig::Protection::dispatch_locked(memory_, cpu, *shared_state_,
+                  process_.pid, remote_object, queued);
+            case mach_ipc::KobjectRoutine::VmDeallocate:
+                return vm_mig::Deallocation::dispatch_locked(memory_, cpu, *shared_state_,
+                  process_.pid, remote_object, queued);
+            case mach_ipc::KobjectRoutine::PortQueries:
+                return port_mig::Queries::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::PortRights:
+                return port_mig::Rights::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::PortLifecycle:
+                return port_mig::Lifecycle::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::PortGuarded:
+                return port_mig::Guarded::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::PortContext:
+                return port_mig::Context::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::PortMembership:
+                return port_mig::Membership::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::PortAttributes:
+                return port_mig::Attributes::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::PortNotifications:
+                return port_mig::Notifications::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::TaskTrace:
+                return task_mig::TraceMemory::dispatch_locked(memory_, *shared_state_,
+                  process_.pid, remote_object, queued);
+            case mach_ipc::KobjectRoutine::TaskInformation:
+                return task_mig::Information::dispatch_locked(memory_, *shared_state_, process_.pid,
+                  remote_object, queued, task_memory_statistics_query_, task_statistics_query_);
+            case mach_ipc::KobjectRoutine::TaskEnumeration:
+                return task_mig::Enumeration::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::TaskSpecial:
+                return task_mig::SpecialPorts::dispatch_locked(*shared_state_, remote_object, queued);
+            case mach_ipc::KobjectRoutine::TaskLifecycle:
+                return task_mig::Lifecycle::dispatch_locked(*shared_state_, process_.pid,
+                  remote_object, queued, task_suspended);
+            case mach_ipc::KobjectRoutine::ThreadInformation:
+                return thread_mig::Information::dispatch_locked(*shared_state_, remote_object, queued,
+                  thread_statistics_query_);
+            case mach_ipc::KobjectRoutine::ThreadState:
+                return thread_mig::State::dispatch_locked(cpu, *shared_state_, process_,
+                  remote_object, queued, thread_state_query_, thread_state_update_handler_);
+            case mach_ipc::KobjectRoutine::ThreadPolicy:
+                return thread_mig::Policy::dispatch_locked(*shared_state_, remote_object, queued,
+                  thread_policy_handler_, legacy_thread_policy_handler_, thread_statistics_query_);
+            case mach_ipc::KobjectRoutine::HostInformation:
+                return host_mig::Information::dispatch_locked(memory_, *shared_state_,
                   virtual_processor_count_, device_model_.memory.usable_ram_bytes,
-                  remote_object, queued)
-            : host_mig::ServicePorts::handles(message_id)
-            ? host_mig::ServicePorts::dispatch_locked(*shared_state_, remote_object, queued)
-            : [&] {
-                  trace_unknown(cpu, "MIG routine", message_id);
-                  return mach_ipc::enqueue_kernel_reply_locked(*shared_state_,
-                      queued, message_id,
-                      std::array { 0U, 1U, darwin::mig::bad_id });
-              }();
+                  remote_object, queued);
+            case mach_ipc::KobjectRoutine::HostServices:
+                return host_mig::ServicePorts::dispatch_locked(*shared_state_, remote_object, queued);
+            default:
+                trace_unknown(cpu, "MIG routine", message_id);
+                return mach_ipc::enqueue_kernel_reply_locked(*shared_state_,
+                    queued, message_id,
+                    std::array { 0U, 1U, darwin::mig::bad_id });
+            }
+        }();
         remote_object = destination.value_or(0U);
     } else if (clock_service) {
         kernel_service_handled = true;
@@ -408,12 +336,12 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
             remote_object, std::move(queued));
     }
     remote_owner = shared_state_->mach_port_objects.lookup(remote_object)
-                       .value_or(xnu::ipc::PortObject { })
+                       .value_or(xnu::ipc::PortObjectInfo { })
                        .receive_owner;
-    const auto response_queue = shared_state_->mach_queues.find(remote_object);
-    remote_queue_depth = response_queue == shared_state_->mach_queues.end()
-                             ? 0U
-                             : response_queue->second.size();
+    {
+        const auto response_queue = shared_state_->message_queue(remote_object);
+        remote_queue_depth = response_queue == nullptr ? 0U : response_queue->size();
+    }
     if (remote_owner == process_.pid) {
         local_pending_receiver =
             preferred_pending_mach_receiver_locked(remote_object);
@@ -440,44 +368,8 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         scheduler_preemption_query_(cpu.processor_id())) {
         cpu.request_guest_preemption();
     }
-    if (bytes) {
-        if (service_source_create_path && routed_reply_object) {
-            audio_service_->observe_service_source_create_request(
-                *routed_reply_object, *service_source_create_path);
-        }
-        if (const auto created =
-                celestial_volume_protocol::decode_source_create_reply(
-                    message_id, *bytes)) {
-            if (const auto path =
-                    audio_service_->observe_service_source_create_reply(
-                        remote_object, created->source)) {
-                output_.line("[audio] source-create source=" +
-                             std::to_string(created->source) +
-                             " path=" + path->string());
-            }
-        }
-        if (const auto property =
-                celestial_volume_protocol::decode_source_float_property_request(
-                    message_id, *bytes)) {
-            if (audio_service_->observe_service_source_property(
-                    property->source, property->property, property->value)) {
-                output_.line(
-                    "[audio] source-property source=" +
-                    (property->source ? std::to_string(*property->source)
-                                      : std::string { "current" }) +
-                    " key=" + property->property +
-                    " value=" + std::to_string(property->value));
-            }
-        }
-        if (const auto update =
-                celestial_volume_protocol::decode_reply(message_id, *bytes)) {
-            audio_service_->observe_category_volume(
-                update->category, update->value);
-            output_.write(
-                "[audio] category-volume category=" + update->category +
-                " value=" + std::to_string(update->value) + "\n");
-        }
-    }
+    observe_audio_mach_send(message_id, *bytes, remote_object,
+        routed_reply_object, service_source_create_path);
     if (transferred_receive && output_.enabled("[mach]")) {
         output_.write("[mach] move-receive in-transit port=" +
                       std::to_string(*transferred_receive) +
@@ -566,7 +458,7 @@ bool CompatibilityKernel::complete_pending_mach_send(Cpu& cpu)
     }
     if (state == State::Cancelled)
         return true;
-    post_mach_send(cpu, std::move(message), pending.caller_header_size, false,
+    post_mach_send(cpu, std::move(message), pending.caller_header_size, pending.routine, false,
         pending.receive_address, mach_lock, true);
     const auto receive_pending = thread_wait_kind(cpu.processor_id()) == WaitKind::MachReceive;
     return !receive_pending;

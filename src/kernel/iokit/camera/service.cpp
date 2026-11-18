@@ -111,7 +111,7 @@ namespace {
         return (std::uint64_t { 1 } << width) - 1U;
     }
 
-    KernelSharedState::MachMessage make_capture_completion(
+    MachMessage make_capture_completion(
         const KernelSharedState::IOKitCameraAcceleratorConnectionState&
             connection,
         std::uint32_t callback, std::uint32_t refcon,
@@ -127,7 +127,7 @@ namespace {
         constexpr std::size_t message_size =
             completion_offset + 2U * sizeof(std::uint32_t);
 
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(message_size);
         write_word(message.bytes, darwin::mig_wire::header_bits_offset,
             darwin::mig_wire::message_bits(
@@ -222,7 +222,7 @@ std::uint32_t ensure_sensor_service_locked(
     const auto object = state.allocate_mach_object();
     state.camera_sensor_service = object;
     static_cast<void>(state.mach_port_objects.create(object));
-    state.mach_queues.try_emplace(object);
+
     state.iokit_services.emplace(object,
         KernelSharedState::IOKitService { std::string { sensor_service_class },
             { "IOService" }, { },
@@ -242,7 +242,7 @@ std::uint32_t ensure_accelerator_service_locked(KernelSharedState& state,
 
     object = state.allocate_mach_object();
     static_cast<void>(state.mach_port_objects.create(object));
-    state.mach_queues.try_emplace(object);
+
     state.iokit_services.emplace(object,
         KernelSharedState::IOKitService { std::string { service_class },
             { "IOService" }, { },

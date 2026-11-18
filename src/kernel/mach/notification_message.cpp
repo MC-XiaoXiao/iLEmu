@@ -10,14 +10,14 @@ namespace ilemu::port_mig {
 using namespace mach_support;
 
 std::optional<Notifications::SynchronousReply> Notifications::try_synchronous_locked(AddressSpace& memory,
-    KernelSharedState& state, const ProcessContext& process,
+    KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
     std::uint32_t reply_name, std::uint32_t receive_address)
 {
     std::optional<SynchronousReply> reply;
-    mach_ipc::try_task_rpc_locked(memory, state, process, registers,
+    mach_ipc::try_task_rpc_locked(memory, state, process, target_object, registers,
         bits, reply_name, 60U, 48U,
-        [&](std::uint32_t object, KernelSharedState::MachMessage& request)
+        [&](std::uint32_t object, MachMessage& request)
             -> std::optional<std::uint32_t> {
             if (read_little_word(request.bytes, 16U) != 0U ||
                 read_little_word(request.bytes, 24U) != 1U)
@@ -42,7 +42,10 @@ std::optional<Notifications::SynchronousReply> Notifications::try_synchronous_lo
             }
             const auto result = evaluate_locked(state, object, request);
             const auto receive = *request.reply_object;
-            const auto queue = state.mach_queues.find(receive);
+            const auto queue_empty = [&] {
+                const auto queue = state.message_queue(receive);
+                return queue != nullptr && queue->empty();
+            }();
             const bool cleanup_to_reply = result.error != 0U &&
                 std::any_of(request.port_transfers.begin(),
                     request.port_transfers.end(), [&](const auto& port) {
@@ -50,8 +53,7 @@ std::optional<Notifications::SynchronousReply> Notifications::try_synchronous_lo
                     });
             // Immediate notification delivery and error cleanup may precede
             // the RPC reply. Only bypass receive when neither can intervene.
-            if (!cleanup_to_reply && queue != state.mach_queues.end() &&
-                queue->second.empty() &&
+            if (!cleanup_to_reply && queue_empty &&
                 memory.accessible(receive_address, 48U, MemoryPermission::Write)) {
                 std::optional<std::uint32_t> previous { result.previous };
                 if (result.error == 0U && result.previous != 0U)
@@ -85,13 +87,13 @@ std::optional<Notifications::SynchronousReply> Notifications::try_synchronous_lo
 
 std::optional<std::uint32_t> Notifications::dispatch_locked(
     KernelSharedState& state, std::uint32_t object,
-    KernelSharedState::MachMessage& request)
+    MachMessage& request)
 {
     return reply_locked(state, request, evaluate_locked(state, object, request));
 }
 
 Notifications::Result Notifications::evaluate_locked(KernelSharedState& state,
-    std::uint32_t object, KernelSharedState::MachMessage& request)
+    std::uint32_t object, MachMessage& request)
 {
     Result result { darwin::mig::bad_arguments, 0U };
     if (request.bytes.size() == 60U &&
@@ -126,7 +128,7 @@ Notifications::Result Notifications::evaluate_locked(KernelSharedState& state,
 }
 
 std::optional<std::uint32_t> Notifications::reply_locked(KernelSharedState& state,
-    KernelSharedState::MachMessage& request, Result result)
+    MachMessage& request, Result result)
 {
     const auto identifier = read_little_word(request.bytes, 20U);
     if (result.error != 0U) {
@@ -139,7 +141,7 @@ std::optional<std::uint32_t> Notifications::reply_locked(KernelSharedState& stat
         previous = xnu::ipc::dead_name;
     const std::array<std::uint32_t, 4> payload {
         1U, previous, 0U, 18U << 16U };
-    const std::array<KernelSharedState::MachMessage::PortTransfer, 1> ports {
+    const std::array<MachMessage::PortTransfer, 1> ports {
         { { 28U, 0U, std::nullopt, previous, xnu::ipc::Right::SendOnce, 18U } }
     };
     return mach_ipc::enqueue_kernel_reply_locked(state, request, identifier,

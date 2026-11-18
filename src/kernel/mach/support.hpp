@@ -82,6 +82,8 @@ namespace mach_support {
     [[nodiscard]] std::optional<std::uint32_t> target_task_for_port(
         const KernelSharedState& state, std::uint32_t caller,
         std::uint32_t task_name);
+    [[nodiscard]] std::optional<std::uint32_t> target_task_for_object(
+        const KernelSharedState& state, std::optional<std::uint32_t> task_object);
     [[nodiscard]] std::optional<std::uint32_t> target_task_name_for_port(
         const KernelSharedState& state, std::uint32_t caller,
         std::uint32_t task_name);
@@ -125,7 +127,7 @@ namespace mach_support {
         KernelSharedState& state, std::uint32_t notify_object,
         std::uint32_t receive_object);
     void discard_mach_message_rights_locked(KernelSharedState& state,
-        const KernelSharedState::MachMessage& message);
+        const MachMessage& message);
     void remove_port_object_locked(
         KernelSharedState& state, std::uint32_t object);
     // Named VM entries are kernel-owned send-only ports. Reclaim them only

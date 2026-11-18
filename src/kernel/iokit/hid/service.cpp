@@ -481,7 +481,7 @@ std::uint32_t ensure_service_locked(KernelSharedState& state,
     const auto object = state.allocate_mach_object();
     state.multitouch_hid_service = object;
     static_cast<void>(state.mach_port_objects.create(object));
-    state.mach_queues.try_emplace(object);
+
 
     std::map<std::string, KernelSharedState::IOKitRegistryProperty> properties;
     properties.emplace("HIDServiceSupport", boolean_property(true));

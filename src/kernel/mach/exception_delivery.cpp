@@ -74,7 +74,7 @@ bool MachExceptionDelivery::advance_locked(KernelSharedState& state,
         const auto size =
             state_header +
             (with_state ? 8U + 4U * state_count : 0U);
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(size);
         const auto write = [&](std::size_t offset, std::uint32_t value) {
             write_little_word(message.bytes, offset, value);
@@ -156,13 +156,14 @@ MachExceptionDelivery::Completion MachExceptionDelivery::complete_reply(
     const std::lock_guard lock { state.mach_mutex };
     auto& pending = pending_.at(cpu.processor_id());
     const auto exception = pending.exception;
-    auto queue = state.mach_queues.find(pending.reply_object);
+    auto queue = state.message_queue(pending.reply_object);
     assert(!state.mach_port_objects.contains(pending.reply_object) ||
-        (queue != state.mach_queues.end() && !queue->second.empty()));
+        (queue != nullptr && !queue->empty()));
     bool handled = !state.mach_port_objects.contains(pending.reply_object);
     if (!handled) {
-        auto reply = std::move(queue->second.front());
-        queue->second.pop_front();
+        auto reply = std::move(queue->front());
+        queue->pop_front();
+        queue.unlock();
         state.note_mach_message_dequeued_locked(pending.reply_object);
         const auto word = [&](std::size_t offset) {
             return read_little_word(reply.bytes, offset);

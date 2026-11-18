@@ -114,8 +114,11 @@ public:
         if (!reply || !state.mach_port_objects.contains(*reply) ||
             state.mach_port_set_links_by_member.contains(*reply))
             return std::nullopt;
-        const auto queue = state.mach_queues.find(*reply);
-        if (queue == state.mach_queues.end() || !queue->second.empty() ||
+        const auto queue_empty = [&] {
+            const auto queue = state.message_queue(*reply);
+            return queue != nullptr && queue->empty();
+        }();
+        if (!queue_empty ||
             state.mach_receive_waiters.first(*reply))
             return std::nullopt;
         std::array<std::byte, 40> request;
@@ -137,7 +140,7 @@ public:
 
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t clock,
-        KernelSharedState::MachMessage& request)
+        MachMessage& request)
     {
         const auto alarm =
             mach_support::read_little_word(request.bytes, 20U) ==
@@ -153,6 +156,6 @@ public:
 
 private:
     static std::uint32_t register_alarm_locked(KernelSharedState& state,
-        std::uint32_t clock, KernelSharedState::MachMessage& request);
+        std::uint32_t clock, MachMessage& request);
 };
 } // namespace ilemu::kernel_clock

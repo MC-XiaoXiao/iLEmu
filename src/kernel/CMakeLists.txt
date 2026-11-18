@@ -457,7 +457,6 @@ ilemu_configure_module(ilemu_kernel_mach_transport)
 
 add_library(ilemu_kernel_mach_port STATIC
     mach/port/context.cpp
-    mach/port/enumeration.cpp
     mach/port/kernel_rpc.cpp
     mach/port/guarded.cpp
     mach/port/limits.cpp
@@ -539,6 +538,8 @@ target_sources(ilemu_kernel PRIVATE
     mach/kevent_receive.cpp
     mach/semaphore.cpp
     mach/message.cpp
+    mach/graphics_observer.cpp
+    mach/audio_observer.cpp
     mach/send.cpp
     mach/host_message.cpp
     mach/host/calendar_notifications.cpp

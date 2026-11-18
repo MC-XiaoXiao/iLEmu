@@ -35,9 +35,7 @@ bool CompatibilityKernel::dispatch_mach_host_special_port_message(
     // uses the same range, so leave non-host messages on the normal IPC path.
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
-        const auto object = mach_support::resolve_name_with_right(
-            *shared_state_, process_.pid, request.remote_port,
-            xnu::ipc::Right::Send);
+        const auto object = request.target_object;
         if (!object ||
             *object != mach_task_identity::initial_host_self_name)
             return false;
@@ -100,9 +98,7 @@ bool CompatibilityKernel::dispatch_mach_host_special_port_message(
     std::uint32_t port_name = 0;
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
-        const auto host_object = mach_support::resolve_name_with_right(
-            *shared_state_, process_.pid, request.remote_port,
-            xnu::ipc::Right::Send);
+        const auto host_object = request.target_object;
         if (!host_object ||
             *host_object != mach_task_identity::initial_host_self_name) {
             result = darwin::mach::invalid_argument;

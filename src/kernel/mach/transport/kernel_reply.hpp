@@ -29,8 +29,9 @@ struct TaskRpcDestination {
 // The caller holds mach_mutex through copyin, dispatch and reply delivery.
 template <typename TargetValidator>
 inline std::optional<TaskRpcDestination> validate_kernel_rpc_locked(
-    AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::span<const std::uint32_t> registers,
+    KernelSharedState& state,
+    const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t request_size,
     std::uint32_t minimum_reply_size, bool complex, TargetValidator&& validates_target)
 {
@@ -48,10 +49,7 @@ inline std::optional<TaskRpcDestination> validate_kernel_rpc_locked(
         (registers[1] & ~options) != 0U || registers[2] != request_size ||
         registers[3] < minimum_reply_size || registers[4] != reply_name)
         return std::nullopt;
-    const auto target = memory.read32(registers[0] + 8U);
-    const auto object = target ? resolve_name_with_right(state, process.pid,
-                                     *target, xnu::ipc::Right::Send)
-                               : std::nullopt;
+    const auto object = target_object;
     if (!object || !validates_target(*object))
         return std::nullopt;
     const auto reply = resolve_name_with_right(
@@ -59,23 +57,27 @@ inline std::optional<TaskRpcDestination> validate_kernel_rpc_locked(
     if (!reply || !state.mach_port_objects.contains(*reply) ||
         state.mach_port_set_links_by_member.contains(*reply))
         return std::nullopt;
-    const auto queue = state.mach_queues.find(*reply);
+    const auto queue_empty = [&] {
+        const auto queue = state.message_queue(*reply);
+        return queue != nullptr && queue->empty();
+    }();
     // Only this reply port can contend with the immediate receive. A waiter
     // on an unrelated port must not disable RPCs for the entire task. Port
     // sets are excluded above; selected tickets have already left the index.
-    if (queue == state.mach_queues.end() || !queue->second.empty() ||
+    if (!queue_empty ||
         state.mach_receive_waiters.first(*reply))
         return std::nullopt;
     return TaskRpcDestination { *object, *reply };
 }
 
 inline std::optional<TaskRpcDestination> validate_task_rpc_locked(
-    AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::span<const std::uint32_t> registers,
+    KernelSharedState& state,
+    const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t request_size,
     std::uint32_t minimum_reply_size, bool complex = false)
 {
-    return validate_kernel_rpc_locked(memory, state, process, registers, bits,
+    return validate_kernel_rpc_locked(state, process, target_object, registers, bits,
         reply_name, request_size, minimum_reply_size, complex,
         [&](std::uint32_t object) { return state.task_port_pids.contains(object); });
 }
@@ -84,15 +86,16 @@ inline std::optional<TaskRpcDestination> validate_task_rpc_locked(
 // The service either queues its reply or uses the shared direct copyout.
 template <typename Dispatch>
 bool try_task_rpc_locked(AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::span<const std::uint32_t> registers,
+    const ProcessContext& process, std::optional<std::uint32_t> target_object,
+        std::span<const std::uint32_t> registers,
     std::uint32_t bits, std::uint32_t reply_name, std::uint32_t request_size,
     std::uint32_t minimum_reply_size, Dispatch&& dispatch, bool complex = false)
 {
-    const auto destination = validate_task_rpc_locked(memory, state, process,
+    const auto destination = validate_task_rpc_locked(state, process, target_object,
         registers, bits, reply_name, request_size, minimum_reply_size, complex);
     if (!destination)
         return false;
-    KernelSharedState::MachMessage request;
+    MachMessage request;
     request.bytes.resize(request_size);
     if (!memory.copy_out(registers[0], request.bytes))
         return false;
@@ -116,7 +119,7 @@ inline std::uint32_t copyout_kernel_reply_locked(AddressSpace& memory,
     KernelSharedState& state, std::uint32_t address, std::uint32_t receive_name,
     std::uint32_t receive_object, std::uint32_t identifier,
     std::span<const std::uint32_t> payload, bool complex = false,
-    std::span<const KernelSharedState::MachMessage::OolPayload> buffers = { })
+    std::span<const MachMessage::OolPayload> buffers = { })
 {
     assert(payload.size() <= MaximumPayloadWords);
     state.mach_port_objects.release_send_once(receive_object);
@@ -149,12 +152,12 @@ inline std::uint32_t copyout_kernel_reply_locked(AddressSpace& memory,
 // ipc_kobject_server transfers the request reply right into a new message.
 // The caller holds mach_mutex; ordinary receive handles copyout and trailers.
 inline std::optional<std::uint32_t> enqueue_kernel_reply_locked(
-    KernelSharedState& state, KernelSharedState::MachMessage& request,
+    KernelSharedState& state, MachMessage& request,
     std::uint32_t identifier, std::span<const std::uint32_t> payload,
-    std::span<const KernelSharedState::MachMessage::PortTransfer> ports = { },
-    std::span<const KernelSharedState::MachMessage::OolPortArray> arrays = { },
+    std::span<const MachMessage::PortTransfer> ports = { },
+    std::span<const MachMessage::OolPortArray> arrays = { },
     bool complex = false,
-    std::vector<KernelSharedState::MachMessage::OolPayload> memory = { })
+    std::vector<MachMessage::OolPayload> memory = { })
 {
     using namespace mach_support;
     const auto destination = request.reply_object;
@@ -174,7 +177,7 @@ inline std::optional<std::uint32_t> enqueue_kernel_reply_locked(
         discard_mach_message_rights_locked(state, request);
         return std::nullopt;
     }
-    KernelSharedState::MachMessage reply;
+    MachMessage reply;
     reply.bytes = std::move(request.bytes);
     reply.bytes.resize(
         darwin::mig_wire::message_header_size + payload.size_bytes());

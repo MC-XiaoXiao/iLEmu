@@ -158,8 +158,7 @@ bool CompatibilityKernel::dispatch_mach_vm_map_message(
     if (result == kern_success) {
         std::lock_guard lock { shared_state_->mach_mutex };
         targets_current_task =
-            target_task_for_port(*shared_state_, process_.pid,
-                request.remote_port) == process_.pid;
+            target_task_for_object(*shared_state_, request.target_object) == process_.pid;
         if (*object_name != 0) {
             const auto object = resolve_name_with_right(*shared_state_,
                 process_.pid, *object_name, xnu::ipc::Right::Send);

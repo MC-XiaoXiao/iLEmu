@@ -35,9 +35,10 @@
 #include "kernel/child_wait_status.hpp"
 #include "kernel/process_resource_usage.hpp"
 #include "kernel/mach_send_wait_queue.hpp"
-#include "kernel/mach_receive_wait_queue.hpp"
+#include "mach/mach_receive_wait_queue.hpp"
 #include "kernel/mach_voucher_state.hpp"
-#include "kernel/mach_message_qos.hpp"
+#include "mach/mach_message.hpp"
+#include "kernel/device_mach_message_observers.hpp"
 #include "kernel/mach_thread_objects.hpp"
 #include "kernel/mach_ipc_dependencies.hpp"
 #include "kernel/darwin_coalition_runtime.hpp"
@@ -248,28 +249,6 @@ struct PendingWait {
     }
 };
 
-struct PendingMachReceive {
-    std::uint32_t message_address { };
-    std::uint32_t receive_size { };
-    std::uint32_t receive_name { };
-    std::uint32_t options { };
-    std::size_t processor { };
-    std::optional<std::uint64_t> deadline;
-    // mach_msg resolves the task-local name when the receive starts, then
-    // blocks on the ipc object rather than looking up the name on completion.
-    std::optional<std::uint32_t> receive_object;
-    // Preserve whether the initial lookup selected a port set. A direct waiter
-    // that later joins a set remains attached to its port object, whereas a
-    // waiter that started on a port set continues to use that set object after
-    // its name is renamed.
-    bool receive_is_port_set { };
-    // XNU places a blocked receiver into a FIFO wait queue. Keep the insertion
-    // order so a port linked to more than one port set wakes the same waiter
-    // that ipc_mqueue_post would select, rather than whichever emulated CPU is
-    // polled first.
-    std::uint64_t wait_queue_sequence { };
-    bool hid_delivery { };
-};
 
 struct PendingKevent {
     std::uint32_t queue_fd { };
@@ -562,6 +541,13 @@ struct KernelSharedState {
         , mach_dispatch_table { version, version_name }
         , mig_reference { version_name }
     {
+        mach_receive_waiters.set_queue_resolver([this](std::uint32_t object)
+            -> MachReceiveWaiters::WaitingReceivers* {
+            if (auto* port = mach_port_objects.find(object))
+                return &port->receivers;
+            const auto set = mach_port_sets.find(object);
+            return set == mach_port_sets.end() ? nullptr : &set->second.receivers;
+        });
         mach_port_objects.set_importance_task_resolver([this](std::uint32_t pid) {
             const auto task = processes.find(pid);
             return task == processes.end()
@@ -655,77 +641,6 @@ struct KernelSharedState {
         std::string path;
         std::string source;
         std::uint32_t flags { };
-    };
-    struct MachMessage {
-        enum class GraphicsInputKind {
-            None,
-            Home,
-            Lock,
-            OtherSystem,
-        };
-        struct ReceivePointerFixup {
-            std::uint32_t value_offset { };
-            std::uint32_t target_offset { };
-        };
-        struct OolPayload {
-            std::uint32_t descriptor_offset { };
-            std::vector<std::byte> bytes;
-        };
-        struct PortTransfer {
-            std::uint32_t descriptor_offset { };
-            std::uint32_t sender_name { };
-            std::optional<std::uint32_t> array_index;
-            std::uint32_t object { };
-            xnu::ipc::Right right { xnu::ipc::Right::Send };
-            std::uint32_t disposition { };
-        };
-        struct OolPortArray {
-            std::uint32_t descriptor_offset { };
-            std::uint32_t count { };
-            // Literal MACH_PORT_DEAD elements carry no capability. Null
-            // elements are implicit; live rights use PortTransfer instead.
-            std::vector<std::uint32_t> dead_elements;
-        };
-
-        std::vector<std::byte> bytes;
-        std::uint32_t destination { };
-        std::uint32_t sender_pid { };
-        std::array<std::uint32_t, 8> sender_audit_token { };
-        // Set only for Guest-originated messages while CPU diagnostics are
-        // enabled. This is host monotonic time, deliberately separate from the
-        // Guest mach_absolute_time domain used by the probe.
-        std::uint64_t host_enqueue_nanoseconds { };
-        std::uint32_t sender_uid { };
-        std::uint32_t sender_gid { };
-        std::uint64_t graphics_input_sequence { };
-        GraphicsInputKind graphics_input_kind { GraphicsInputKind::None };
-        // Kernel-originated display notifications can share one Mach receive
-        // port across successive or concurrent IOUserClient registrations. Keep
-        // their host-only origin separate from the guest payload so coalescing
-        // and cancellation affect only the registration that produced them.
-        std::optional<std::uint32_t> display_vsync_connection_object;
-        std::uint64_t display_vsync_registration_generation { };
-        // Host-only identity of the exact notification instance. It never
-        // enters the Mach payload and exists only to join a successful receive
-        // to the firmware callback that follows it.
-        std::uint64_t display_vsync_sequence { };
-        std::vector<OolPayload> ool_payloads;
-        std::vector<OolPortArray> ool_port_arrays;
-        std::optional<std::uint32_t> reply_object;
-        std::optional<xnu::ipc::Right> reply_right;
-        std::optional<std::uint32_t> voucher_object;
-        std::optional<xnu::ipc::Right> voucher_right;
-        MachMessageQos qos;
-        std::shared_ptr<xnu::ipc::ImportanceAssertion> importance;
-        // A MOVE_SEND used as the message's remote port has no sender ipc_entry
-        // after copyin, but the queued message still keeps the destination port
-        // alive until receive/discard. Record that hold explicitly.
-        std::optional<std::uint32_t> destination_send_object;
-        // An actual send-once destination token, distinct from synthetic wire
-        // headers. Transfer to SEND_ONCE on discard; consume at receive.
-        std::optional<std::uint32_t> destination_send_once_object;
-        std::vector<PortTransfer> port_transfers;
-        std::vector<ReceivePointerFixup> receive_pointer_fixups;
     };
     struct ClockAlarm {
         std::uint32_t alarm_type { };
@@ -1089,8 +1004,8 @@ struct KernelSharedState {
     struct PendingGraphicsSystemEvent {
         std::uint32_t system_event_type { };
         std::uint64_t input_sequence { };
-        MachMessage::GraphicsInputKind input_kind {
-            MachMessage::GraphicsInputKind::None
+        DeviceMachMessageMetadata::GraphicsInputKind input_kind {
+            DeviceMachMessageMetadata::GraphicsInputKind::None
         };
     };
     struct PendingBootstrapServiceRequest {
@@ -1353,7 +1268,7 @@ struct KernelSharedState {
         std::uint32_t set_object { };
         std::uint64_t wait_queue_sequence { };
     };
-    std::map<std::uint32_t, std::vector<std::uint32_t>> mach_port_sets;
+    std::map<std::uint32_t, xnu::ipc::PortSet> mach_port_sets;
     // XNU links a port's wait queue to every containing port-set wait
     // queue. The links share FIFO order with direct receive waiters, so the
     // reverse topology and its insertion sequence are semantic state rather
@@ -1389,15 +1304,15 @@ struct KernelSharedState {
     {
         const auto set = mach_port_sets.find(set_object);
         if (set == mach_port_sets.end() ||
-            std::find(set->second.begin(), set->second.end(), member_object) !=
-                set->second.end()) {
+            std::find(set->second.members.begin(), set->second.members.end(), member_object) !=
+                set->second.members.end()) {
             return false;
         }
-        set->second.push_back(member_object);
+        set->second.members.push_back(member_object);
         mach_port_set_links_by_member[member_object].push_back(MachPortSetLink {
             set_object, allocate_mach_wait_queue_sequence_locked() });
-        if (const auto queue = mach_queues.find(member_object);
-            queue != mach_queues.end() && !queue->second.empty()) {
+        if (const auto queue = message_queue(member_object);
+            queue != nullptr && !queue->empty()) {
             mach_port_set_preposts[set_object].push_back(member_object);
         }
         note_mach_queue_topology_change_locked(member_object);
@@ -1413,10 +1328,10 @@ struct KernelSharedState {
         if (set == mach_port_sets.end())
             return false;
         const auto member =
-            std::find(set->second.begin(), set->second.end(), member_object);
-        if (member == set->second.end())
+            std::find(set->second.members.begin(), set->second.members.end(), member_object);
+        if (member == set->second.members.end())
             return false;
-        set->second.erase(member);
+        set->second.members.erase(member);
         if (const auto links =
                 mach_port_set_links_by_member.find(member_object);
             links != mach_port_set_links_by_member.end()) {
@@ -1448,7 +1363,7 @@ struct KernelSharedState {
             note_mach_queue_topology_change_locked(link.set_object);
             if (const auto set = mach_port_sets.find(link.set_object);
                 set != mach_port_sets.end()) {
-                std::erase(set->second, member_object);
+                std::erase(set->second.members, member_object);
             }
             if (const auto preposts =
                     mach_port_set_preposts.find(link.set_object);
@@ -1467,7 +1382,7 @@ struct KernelSharedState {
         const auto set = mach_port_sets.find(set_object);
         if (set == mach_port_sets.end())
             return false;
-        for (const auto member_object : set->second) {
+        for (const auto member_object : set->second.members) {
             note_mach_queue_topology_change_locked(member_object);
             if (const auto links =
                     mach_port_set_links_by_member.find(member_object);
@@ -1515,12 +1430,22 @@ struct KernelSharedState {
     MachSendWaiters mach_send_waiters;
     using MachReceiveWaiters = MachReceiveWaitQueue<MachMessage, PendingMachReceive>;
     MachReceiveWaiters mach_receive_waiters;
+    DeviceMachMessageObservers device_mach_messages;
     bool handoff_mach_message_locked(std::uint32_t destination, MachMessage& message,
         bool queued = false);
     void service_mach_receivers_locked(std::uint32_t object);
     void cancel_mach_receives_locked(std::uint32_t task,
         std::optional<std::uint32_t> processor = std::nullopt);
-    std::map<std::uint32_t, std::deque<MachMessage>> mach_queues;
+    [[nodiscard]] xnu::ipc::LockedMessageQueue message_queue(std::uint32_t object)
+    {
+        const auto port = mach_port_objects.find(object);
+        return { port ? &port->messages : nullptr, port ? &port->mutex : nullptr };
+    }
+    [[nodiscard]] xnu::ipc::LockedMachQueue<const std::deque<MachMessage>> message_queue(std::uint32_t object) const
+    {
+        const auto port = mach_port_objects.find(object);
+        return { port ? &port->messages : nullptr, port ? &port->mutex : nullptr };
+    }
     std::map<std::uint32_t, IoEventSource> mach_queue_events;
     void signal_mach_queue_locked(std::uint32_t object)
     {
@@ -1555,21 +1480,27 @@ struct KernelSharedState {
         std::uint32_t destination, MachMessage message)
     {
         const bool handed_off = handoff_mach_message_locked(destination, message);
-        auto& queue = mach_queues[destination];
-        const auto was_empty = queue.empty();
-        if (!handed_off) {
-            if (message.graphics_input_sequence != 0U &&
-                message.graphics_input_kind != MachMessage::GraphicsInputKind::None) {
-                // Publish a conservative candidate before the message, so a
-                // failed queue allocation cannot leave an unindexed input.
-                mach_graphics_input_queue_candidates.insert(destination);
+        auto* port = mach_port_objects.find(destination);
+        assert(port);
+        bool was_empty;
+        {
+            const std::lock_guard lock { port->mutex };
+            auto& queue = port->messages;
+            was_empty = queue.empty();
+            if (!handed_off) {
+                if (device_mach_messages.metadata(message).graphics_input_sequence != 0U &&
+                    device_mach_messages.metadata(message).graphics_input_kind != DeviceMachMessageMetadata::GraphicsInputKind::None) {
+                    // Publish a conservative candidate before the message, so a
+                    // failed queue allocation cannot leave an unindexed input.
+                    mach_graphics_input_queue_candidates.insert(destination);
+                }
+                for (auto older = queue.rbegin();
+                    older != queue.rend() &&
+                    older->qos.override_tier < message.qos.override_tier;
+                    ++older)
+                    older->qos.override_tier = message.qos.override_tier;
+                queue.push_back(std::move(message));
             }
-            for (auto older = queue.rbegin();
-                older != queue.rend() &&
-                older->qos.override_tier < message.qos.override_tier;
-                ++older)
-                older->qos.override_tier = message.qos.override_tier;
-            queue.push_back(std::move(message));
         }
         if (!handed_off && was_empty) {
             if (const auto links =
@@ -1604,8 +1535,8 @@ struct KernelSharedState {
     void cancel_mach_sends_locked(std::uint32_t task, std::optional<std::uint32_t> processor = std::nullopt);
     std::size_t mach_message_count_locked(std::uint32_t object) const
     {
-        const auto queue = mach_queues.find(object);
-        return (queue == mach_queues.end() ? 0U : queue->second.size()) + mach_send_waiters.reserved(object);
+        const auto queue = message_queue(object);
+        return (queue == nullptr ? 0U : queue->size()) + mach_send_waiters.reserved(object);
     }
 
     // Remove empty members from every prepost queue after delivery/discard.
@@ -1626,8 +1557,8 @@ struct KernelSharedState {
             const auto preposts = mach_port_set_preposts.find(link.set_object);
             if (preposts == mach_port_set_preposts.end())
                 continue;
-            const auto queue = mach_queues.find(destination);
-            if (queue != mach_queues.end() && !queue->second.empty())
+            const auto queue = message_queue(destination);
+            if (queue != nullptr && !queue->empty())
                 continue;
             std::erase(preposts->second, destination);
             if (preposts->second.empty())

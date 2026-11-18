@@ -163,7 +163,7 @@ namespace {
             connection_object = state.allocate_mach_object();
             static_cast<void>(
                 state.mach_port_objects.create(connection_object));
-            state.mach_queues.try_emplace(connection_object);
+
             state.iokit_connections.emplace(connection_object,
                 KernelSharedState::IOKitConnection { remote_object, process.pid,
                     iokit_abi::power_root_service_type });

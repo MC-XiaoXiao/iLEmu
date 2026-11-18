@@ -243,15 +243,15 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
                 thread->second != registration.last_receiver_thread_object)
                 continue;
             const auto queue =
-                shared_state_->mach_queues.find(registration.notification_port);
-            if (queue != shared_state_->mach_queues.end() &&
-                std::any_of(queue->second.begin(), queue->second.end(),
+                shared_state_->message_queue(registration.notification_port);
+            if (queue != nullptr &&
+                std::any_of(queue->begin(), queue->end(),
                     [&](const auto& message) {
-                        return message.display_vsync_connection_object ==
+                        return shared_state_->device_mach_messages.metadata(message).display_vsync_connection_object ==
                                    connection_object &&
-                               message.display_vsync_registration_generation ==
+                               shared_state_->device_mach_messages.metadata(message).display_vsync_registration_generation ==
                                    registration.registration_generation &&
-                               message.display_vsync_sequence ==
+                               shared_state_->device_mach_messages.metadata(message).display_vsync_sequence ==
                                    registration.sequence;
                     }))
                 unread_receiver = *registration.last_receiver_processor;
@@ -515,12 +515,12 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         return outcome;
     }
     auto queued_port = delivery ? delivery->destination : *receive.receive_object;
-    auto queue = shared_state_->mach_queues.end();
+    xnu::ipc::LockedMessageQueue queue;
     std::optional<std::uint32_t> selected_port_set;
     const auto select_queue = [&](std::uint32_t candidate_port) {
-        const auto candidate = shared_state_->mach_queues.find(candidate_port);
-        if (candidate == shared_state_->mach_queues.end() ||
-            candidate->second.empty()) {
+        auto candidate = shared_state_->message_queue(candidate_port);
+        if (candidate == nullptr ||
+            candidate->empty()) {
             return false;
         }
         const auto receiver =
@@ -529,7 +529,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                             : receiver.has_value())
             return false;
         queued_port = candidate_port;
-        queue = candidate;
+        queue = std::move(candidate);
         return true;
     };
 
@@ -546,7 +546,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             }
         }
     }
-    if (!delivery && (queue == shared_state_->mach_queues.end() || queue->second.empty())) {
+    if (!delivery && (queue == nullptr || queue->empty())) {
         if (receive.deadline &&
             shared_state_->clock.now() >= *receive.deadline) {
             outcome.status = darwin::mach_message::receive_timed_out;
@@ -557,12 +557,13 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
 
     if (!delivery)
         shared_state_->mach_receive_waiters.retire(receive.wait_queue_sequence);
-    auto& pending_message = delivery ? *delivery->message : queue->second.front();
+    auto& queued_message = delivery ? *delivery->message : queue->front();
     const auto remove_selected = [&] {
         if (delivery)
             delivery->message.reset();
         else {
-            queue->second.pop_front();
+            queue->pop_front();
+            queue.unlock();
             shared_state_->note_mach_message_dequeued_locked(queued_port);
         }
     };
@@ -587,7 +588,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         shared_state_->mach_port_objects.sequence_number(queued_port)
             .value_or(0);
     const auto context = shared_state_->mach_port_contexts.find(queued_port);
-    auto received = mach_ipc::prepare_received_message(pending_message,
+    auto received = mach_ipc::prepare_received_message(queued_message,
         queued_port, receive.options, sequence_number,
         context != shared_state_->mach_port_contexts.end() ? context->second
                                                            : 0U,
@@ -596,7 +597,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         if (!delivery)
             static_cast<void>(shared_state_->mach_port_objects.increment_sequence_number(queued_port));
 
-        auto discarded = std::move(pending_message);
+        auto discarded = std::move(queued_message);
         remove_selected();
         if (discarded.destination_send_once_object) {
             shared_state_->mach_port_objects.release_send_once(
@@ -635,7 +636,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             // would make a caller retry forever with the same capacity.
             if (!delivery)
                 static_cast<void>(shared_state_->mach_port_objects.increment_sequence_number(queued_port));
-            auto discarded = std::move(pending_message);
+            auto discarded = std::move(queued_message);
             remove_selected();
             if (discarded.destination_send_once_object) {
                 shared_state_->mach_port_objects.release_send_once(
@@ -654,12 +655,14 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     if (!delivery)
         static_cast<void>(shared_state_->mach_port_objects.increment_sequence_number(queued_port));
 
+    auto pending_message = std::move(queued_message);
+    remove_selected();
+
     const mach_transport::PortCopyout copyout_received_right {
         *shared_state_, process_.pid };
 
     const auto discard_queued_message = [&] {
         auto discarded = std::move(pending_message);
-        remove_selected();
         if (discarded.destination_send_once_object) {
             shared_state_->mach_port_objects.release_send_once(
                 *discarded.destination_send_once_object);
@@ -727,8 +730,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         : shared_state_->mach_namespaces.copyout(process_.pid, queued_port,
               xnu::ipc::type_mask(xnu::ipc::Right::Receive));
     if (!destination_name) {
-        outcome.status = 0x10004008U;
-        return outcome;
+        return fail_receive(0x10004008U);
     }
     // Mach copyout exposes the sender's reply capability in msgh_remote_port;
     // the receive name is returned in msgh_local_port.  This is the wire-level
@@ -739,24 +741,20 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         sender_reply_name != xnu::ipc::dead_name) {
         if (reply_right) {
             if (!reply_object) {
-                outcome.status = 0x10004008U;
-                return outcome;
+                return fail_receive(0x10004008U);
             }
             const auto reply_name =
                 copyout_received_right(*reply_object, *reply_right);
             if (!reply_name) {
-                outcome.status = 0x10004008U;
-                return outcome;
+                return fail_receive(0x10004008U);
             }
             write_little_word(received->bytes, 8, *reply_name);
             if (*reply_right == xnu::ipc::Right::Send) {
                 release_inflight_send_right_locked(
                     *shared_state_, *reply_object);
             }
-            if (delivery) {
-                pending_message.reply_object.reset();
-                pending_message.reply_right.reset();
-            }
+            pending_message.reply_object.reset();
+            pending_message.reply_right.reset();
         }
     }
     mach_transport::trace_foreground_message(*shared_state_, output_, pending_message,
@@ -791,7 +789,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     const auto bootstrap_reply_object = pending_message.destination;
     const auto bootstrap_transfers = pending_message.sender_pid == 1U
         ? pending_message.port_transfers
-        : std::vector<KernelSharedState::MachMessage::PortTransfer> { };
+        : std::vector<MachMessage::PortTransfer> { };
 
     if ((send_bits & 0x80000000U) != 0 && pending_message.bytes.size() >= 28U) {
         const auto descriptor_count =
@@ -845,13 +843,11 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                     : resolve_message_object(*shared_state_,
                           pending_message.sender_pid, sender_name);
             if (!object) {
-                outcome.status = 0x10004008U;
-                return outcome;
+                return fail_receive(0x10004008U);
             }
             const auto receiver_name = copyout_received_right(*object, *right);
             if (!receiver_name) {
-                outcome.status = 0x10004008U;
-                return outcome;
+                return fail_receive(0x10004008U);
             }
             write_little_word(received->bytes, offset, *receiver_name);
             write_little_word(received->bytes, offset + 8U,
@@ -881,7 +877,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                     shared_state_->note_mach_queue_topology_change_locked(*object);
                 }
             }
-            if (delivery && captured != pending_message.port_transfers.end())
+            if (captured != pending_message.port_transfers.end())
                 captured->right = xnu::ipc::Right::DeadName;
         }
     }
@@ -890,15 +886,13 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         if (array.descriptor_offset + darwin::mig_wire::descriptor_size >
                 received->bytes.size() ||
             array.count > maximum_message_io / darwin::mig_wire::word_size) {
-            outcome.status = 0x10004008U;
-            return outcome;
+            return fail_receive(0x10004008U);
         }
         const auto byte_size = array.count * darwin::mig_wire::word_size;
         std::vector<std::byte> names(byte_size);
         for (const auto element : array.dead_elements) {
             if (element >= array.count) {
-                outcome.status = 0x10004008U;
-                return outcome;
+                return fail_receive(0x10004008U);
             }
             write_little_word(names, element * darwin::mig_wire::word_size,
                 xnu::ipc::dead_name);
@@ -909,14 +903,12 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                 continue;
             }
             if (*transfer.array_index >= array.count) {
-                outcome.status = 0x10004008U;
-                return outcome;
+                return fail_receive(0x10004008U);
             }
             const auto receiver_name =
                 copyout_received_right(transfer.object, transfer.right);
             if (!receiver_name) {
-                outcome.status = 0x10004008U;
-                return outcome;
+                return fail_receive(0x10004008U);
             }
             write_little_word(names,
                 *transfer.array_index * darwin::mig_wire::word_size,
@@ -932,8 +924,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                     shared_state_->mach_port_objects.set_receive_owner(
                         transfer.object, process_.pid));
             }
-            if (delivery)
-                transfer.right = xnu::ipc::Right::DeadName;
+            transfer.right = xnu::ipc::Right::DeadName;
         }
         const auto descriptor_word =
             read_little_word(received->bytes, array.descriptor_offset + 8U);
@@ -947,8 +938,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
 
         const auto copied = mach_ipc::copyout_memory(memory_, names);
         if (!copied) {
-            outcome.status = darwin::mach_message::receive_invalid_data;
-            return outcome;
+            return fail_receive(darwin::mach_message::receive_invalid_data);
         }
         const auto copied_address = *copied;
         write_little_word(
@@ -963,13 +953,11 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
 
     for (const auto& payload : pending_message.ool_payloads) {
         if (payload.descriptor_offset + 4U > received->bytes.size()) {
-            outcome.status = 0x10004008U; // MACH_RCV_INVALID_DATA
-            return outcome;
+            return fail_receive(0x10004008U);
         }
         const auto copied = mach_ipc::copyout_memory(memory_, payload.bytes);
         if (!copied) {
-            outcome.status = darwin::mach_message::receive_invalid_data;
-            return outcome;
+            return fail_receive(darwin::mach_message::receive_invalid_data);
         }
         const auto copied_address = *copied;
         for (std::size_t byte = 0; byte < 4; ++byte) {
@@ -986,35 +974,25 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     }
 
     if (!mach_ipc::apply_receive_pointer_fixups(pending_message,
-            receive.message_address, received->bytes)) {
-        auto discarded = std::move(pending_message);
-        remove_selected();
-        if (discarded.destination_send_once_object) {
-            shared_state_->mach_port_objects.release_send_once(
-                *discarded.destination_send_once_object);
-            discarded.destination_send_once_object.reset();
-        }
-        discard_mach_message_rights_locked(*shared_state_, discarded);
-        outcome.status = 0x10004008U; // MACH_RCV_INVALID_DATA
-        return outcome;
-    }
+            receive.message_address, received->bytes))
+        return fail_receive(darwin::mach_message::receive_invalid_data);
 
     const auto delivered_sender_pid = pending_message.sender_pid;
     const auto delivered_graphics_event_type =
         graphics_services_input::event_type(pending_message.bytes);
     const auto delivered_input_sequence =
-        pending_message.graphics_input_sequence;
-    const auto delivered_input_kind = pending_message.graphics_input_kind;
+        shared_state_->device_mach_messages.metadata(pending_message).graphics_input_sequence;
+    const auto delivered_input_kind = shared_state_->device_mach_messages.metadata(pending_message).graphics_input_kind;
     const auto delivered_destination_send_object =
         pending_message.destination_send_object;
     const auto delivered_destination_send_once_object =
         pending_message.destination_send_once_object;
     const auto delivered_vsync_connection =
-        pending_message.display_vsync_connection_object;
+        shared_state_->device_mach_messages.metadata(pending_message).display_vsync_connection_object;
     const auto delivered_vsync_generation =
-        pending_message.display_vsync_registration_generation;
+        shared_state_->device_mach_messages.metadata(pending_message).display_vsync_registration_generation;
     const auto delivered_vsync_sequence =
-        pending_message.display_vsync_sequence;
+        shared_state_->device_mach_messages.metadata(pending_message).display_vsync_sequence;
     if (pending_message.host_enqueue_nanoseconds != 0U &&
         performance_counters().cpu_source_diagnostics_configured()) {
         const auto dispatch_nanoseconds = static_cast<std::uint64_t>(
@@ -1029,7 +1007,6 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         performance_counters().record_latency(
             PerfLatencyKind::MachMessageSendToReceive, elapsed);
     }
-    remove_selected();
     if (delivered_destination_send_once_object)
         shared_state_->mach_port_objects.release_send_once(
             *delivered_destination_send_once_object);
@@ -1089,7 +1066,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         }
         if (delivered_input_sequence != 0U &&
             delivered_input_kind !=
-                KernelSharedState::MachMessage::GraphicsInputKind::None) {
+                DeviceMachMessageMetadata::GraphicsInputKind::None) {
             const auto entered_at = std::chrono::steady_clock::now();
             performance_counters().record_diagnostic_input_guest(
                 delivered_input_sequence, process_.pid,

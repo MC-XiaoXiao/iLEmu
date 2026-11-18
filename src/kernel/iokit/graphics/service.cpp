@@ -417,7 +417,7 @@ std::uint32_t ensure_service_locked(
 
     const auto object = state.allocate_mach_object();
     static_cast<void>(state.mach_port_objects.create(object));
-    state.mach_queues.try_emplace(object);
+
     std::map<std::string, KernelSharedState::IOKitRegistryProperty> properties;
     properties.emplace(
         "IOGLESBundleName", string_property(state.graphics_driver_bundle));

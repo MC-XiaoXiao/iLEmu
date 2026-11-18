@@ -30,7 +30,7 @@ namespace {
                 now / darwin::mach::clock::nanoseconds_per_second),
             static_cast<std::uint32_t>(
                 now % darwin::mach::clock::nanoseconds_per_second) };
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(sizeof(words));
         for (std::size_t i = 0; i < words.size(); ++i)
             write_little_word(
@@ -81,7 +81,7 @@ namespace {
 
 std::uint32_t kernel_clock::Server::register_alarm_locked(
     KernelSharedState& state, std::uint32_t clock_id,
-    KernelSharedState::MachMessage& request)
+    MachMessage& request)
 {
     using namespace mach_support;
     using namespace darwin::mach;
@@ -133,8 +133,11 @@ std::optional<std::uint32_t> kernel_clock::Server::try_alarm_synchronous_locked(
     if (!reply || !state.mach_port_objects.contains(*reply) ||
         state.mach_port_set_links_by_member.contains(*reply))
         return std::nullopt;
-    const auto queue = state.mach_queues.find(*reply);
-    if (queue == state.mach_queues.end() || !queue->second.empty() ||
+    const auto queue_empty = [&] {
+        const auto queue = state.message_queue(*reply);
+        return queue != nullptr && queue->empty();
+    }();
+    if (!queue_empty ||
         state.mach_receive_waiters.first(*reply))
         return std::nullopt;
     std::array<std::byte, 60> bytes;

@@ -12,7 +12,7 @@ namespace ilemu::mach_transport {
 // MOVE_SEND_ONCE; MAKE and MOVE_RECEIVE require a live right.
 class PortCopyin {
 public:
-    using Transfer = KernelSharedState::MachMessage::PortTransfer;
+    using Transfer = MachMessage::PortTransfer;
 
     PortCopyin(const KernelSharedState& state, std::uint32_t task)
         : state_(state), task_(task)

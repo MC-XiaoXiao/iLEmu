@@ -26,7 +26,7 @@ void CompatibilityKernel::dispatch_mach_timer_trap(Cpu& cpu, std::uint32_t trap)
             KernelSharedState::MachTimer { process_.pid, std::nullopt });
         static_cast<void>(
             shared_state_->mach_port_objects.create(object, process_.pid));
-        shared_state_->mach_queues.try_emplace(object);
+
         const auto name = shared_state_->mach_namespaces.allocate(process_.pid,
             object, xnu::ipc::type_mask(xnu::ipc::Right::Receive));
         if (!name) {

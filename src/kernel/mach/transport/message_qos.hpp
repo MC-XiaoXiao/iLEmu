@@ -10,7 +10,7 @@ namespace ilemu::mach_transport {
 // Caller holds mach_mutex. Voucher attributes are immutable and the copied-in
 // right keeps them alive even if the sender subsequently drops its name.
 inline MachMessageQos copyin_message_qos(const KernelSharedState& state,
-    const KernelSharedState::MachMessage& message, std::uint32_t options,
+    const MachMessage& message, std::uint32_t options,
     std::uint32_t override_priority)
 {
     MachMessageQos result;

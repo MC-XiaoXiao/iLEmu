@@ -1636,11 +1636,11 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
         return std::nullopt;
 
     const auto queue_has_message = [&](std::uint32_t object) {
-        const auto queue = shared_state_->mach_queues.find(object);
-        if (queue == shared_state_->mach_queues.end() || queue->second.empty())
+        const auto queue = shared_state_->message_queue(object);
+        if (queue == nullptr || queue->empty())
             return false;
         if (message_qos)
-            *message_qos = queue->second.front().qos;
+            *message_qos = queue->front().qos;
         return true;
     };
     if ((entry->type & xnu::ipc::type_mask(Right::PortSet)) != 0U) {

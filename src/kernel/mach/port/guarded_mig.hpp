@@ -26,7 +26,7 @@ public:
     }
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
-        KernelSharedState::MachMessage& request)
+        MachMessage& request)
     {
         const auto result = evaluate_locked(state, object, request);
         const auto id = mach_support::read_little_word(request.bytes, 20U);
@@ -39,7 +39,7 @@ public:
 
 private:
     static GuardedPorts::Result evaluate_locked(KernelSharedState& state,
-        std::uint32_t object, const KernelSharedState::MachMessage& request)
+        std::uint32_t object, const MachMessage& request)
     {
         using namespace mach_support;
         // Guard operations and their status bits share the guarded IPC
@@ -55,14 +55,14 @@ private:
         if (bytes.size() != size || complex != constructing ||
             (constructing && read_little_word(bytes, 24U) != 1U))
             return { darwin::mig::bad_arguments };
-        const KernelSharedState::MachMessage::OolPayload* options = nullptr;
+        const MachMessage::OolPayload* options = nullptr;
         if (constructing) {
             // Native MIG checks both descriptor type and fixed pointee size.
             if ((read_little_word(bytes, 36U) >> 24U) != 1U ||
                 read_little_word(bytes, 32U) != GuardedPorts::options_size)
                 return { darwin::mig::type_error };
             const auto payload = std::ranges::find(request.ool_payloads, 28U,
-                &KernelSharedState::MachMessage::OolPayload::descriptor_offset);
+                &MachMessage::OolPayload::descriptor_offset);
             if (payload == request.ool_payloads.end() ||
                 payload->bytes.size() != GuardedPorts::options_size)
                 return { darwin::mig::type_error };

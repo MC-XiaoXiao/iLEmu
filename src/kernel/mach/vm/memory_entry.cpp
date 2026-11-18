@@ -108,8 +108,7 @@ bool CompatibilityKernel::dispatch_mach_vm_memory_entry_message(
     {
         std::lock_guard lock { shared_state_->mach_mutex };
         targets_current_task =
-            target_task_for_port(*shared_state_, process_.pid,
-                request.remote_port) == process_.pid;
+            target_task_for_object(*shared_state_, request.target_object) == process_.pid;
         if (*parent_name != 0) {
             const auto object = resolve_name_with_right(*shared_state_,
                 process_.pid, *parent_name, xnu::ipc::Right::Send);
@@ -174,7 +173,7 @@ bool CompatibilityKernel::dispatch_mach_vm_memory_entry_message(
         object_identifier = shared_state_->allocate_mach_object();
         if (!shared_state_->mach_port_objects.create(object_identifier))
             return fail_kernel(kern_resource_shortage);
-        shared_state_->mach_queues.try_emplace(object_identifier);
+
         shared_state_->mach_memory_entries.emplace(object_identifier, entry);
         object_name = shared_state_->mach_namespaces
                           .copyout(process_.pid, object_identifier,

@@ -15,7 +15,7 @@ namespace ilemu::task_mig {
 class Enumeration {
 public:
     static bool try_synchronous_enqueue_locked(AddressSpace& memory,
-        KernelSharedState& state, const ProcessContext& process,
+        KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
         std::uint32_t reply_name);
 
@@ -26,6 +26,6 @@ public:
     }
 
     static std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
-        std::uint32_t object, KernelSharedState::MachMessage& request);
+        std::uint32_t object, MachMessage& request);
 };
 } // namespace ilemu::task_mig

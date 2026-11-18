@@ -11,7 +11,7 @@ namespace ilemu::mach_transport {
 // These operations share the transport's mach_mutex transaction. The model's
 // importance lock never calls back into the kernel or namespace tables.
 inline void copyin_message_importance(KernelSharedState& state,
-    const ProcessContext& sender, KernelSharedState::MachMessage& message,
+    const ProcessContext& sender, MachMessage& message,
     std::uint32_t options)
 {
     constexpr std::uint32_t no_importance = 0x00040000U;
@@ -43,7 +43,7 @@ inline void copyin_message_importance(KernelSharedState& state,
 class ReceiveImportance {
 public:
     ReceiveImportance(KernelSharedState& state, const ProcessContext& receiver,
-        KernelSharedState::MachMessage& message, std::uint32_t options,
+        MachMessage& message, std::uint32_t options,
         std::vector<std::byte>& bytes)
         : task_ { receiver.execution_policy->importance() }
         , message_ { message.importance }

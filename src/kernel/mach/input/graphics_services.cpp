@@ -67,20 +67,20 @@ namespace {
                    std::max(64.0F, horizontal_distance * 0.75F);
     }
 
-    KernelSharedState::MachMessage::GraphicsInputKind system_button_input_kind(
+    DeviceMachMessageMetadata::GraphicsInputKind system_button_input_kind(
         SystemButton button)
     {
         switch (button) {
         case SystemButton::Home:
-            return KernelSharedState::MachMessage::GraphicsInputKind::Home;
+            return DeviceMachMessageMetadata::GraphicsInputKind::Home;
         case SystemButton::Lock:
-            return KernelSharedState::MachMessage::GraphicsInputKind::Lock;
+            return DeviceMachMessageMetadata::GraphicsInputKind::Lock;
         case SystemButton::VolumeUp:
         case SystemButton::VolumeDown:
-            return KernelSharedState::MachMessage::GraphicsInputKind::
+            return DeviceMachMessageMetadata::GraphicsInputKind::
                 OtherSystem;
         }
-        return KernelSharedState::MachMessage::GraphicsInputKind::OtherSystem;
+        return DeviceMachMessageMetadata::GraphicsInputKind::OtherSystem;
     }
 
     HidEventQueue::KeyboardInput hid_button(const SystemButtonInput& input)
@@ -106,21 +106,22 @@ namespace {
         state.springboard_pending_launch_touch_sequence = 0U;
     }
 
-    KernelSharedState::MachMessage make_simple_event_message(
-        std::uint32_t destination, std::uint64_t timestamp,
+    MachMessage make_simple_event_message(
+        KernelSharedState& state, std::uint32_t destination, std::uint64_t timestamp,
         std::uint32_t event_type, std::uint64_t input_sequence,
-        KernelSharedState::MachMessage::GraphicsInputKind input_kind,
+        DeviceMachMessageMetadata::GraphicsInputKind input_kind,
         KernelSharedState::GraphicsInputAbi abi)
     {
         const auto& profile = GraphicsServicesInputAbi::for_abi(abi);
         const auto simple_event_message_size =
             darwin::mig_wire::message_header_size + profile.event_record_size;
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(simple_event_message_size, std::byte { 0 });
         message.destination = destination;
         message.sender_pid = 0;
-        message.graphics_input_sequence = input_sequence;
-        message.graphics_input_kind = input_kind;
+        auto& metadata = state.device_mach_messages.attach(message);
+        metadata.graphics_input_sequence = input_sequence;
+        metadata.graphics_input_kind = input_kind;
 
         write_word(message.bytes, darwin::mig_wire::header_bits_offset,
             copy_send_bits);
@@ -170,12 +171,12 @@ namespace {
     void queue_simple_event_locked(KernelSharedState& state,
         std::uint32_t destination, std::uint32_t event_type,
         std::uint64_t input_sequence,
-        KernelSharedState::MachMessage::GraphicsInputKind input_kind)
+        DeviceMachMessageMetadata::GraphicsInputKind input_kind)
     {
         const auto abi =
             graphics_input_abi_for_object_locked(state, destination);
         state.enqueue_mach_message_locked(destination,
-            make_simple_event_message(destination, state.clock.now(),
+            make_simple_event_message(state, destination, state.clock.now(),
                 event_type, input_sequence, input_kind, abi));
     }
 
@@ -1497,7 +1498,7 @@ void record_bootstrap_registration_locked(
 
 ServiceResolution record_bootstrap_reply_locked(KernelSharedState& state,
     std::uint32_t reply_object,
-    std::span<const KernelSharedState::MachMessage::PortTransfer> transfers,
+    std::span<const MachMessage::PortTransfer> transfers,
     std::uint32_t receiver_process_id, SceneCoordinator* scenes)
 {
     const auto pending =
@@ -1693,7 +1694,7 @@ EnqueueResult enqueue_ringer_switch_change(
     std::lock_guard lock { state.mach_mutex };
     const auto input_sequence = state.allocate_physical_input_sequence_locked();
     constexpr auto input_kind =
-        KernelSharedState::MachMessage::GraphicsInputKind::OtherSystem;
+        DeviceMachMessageMetadata::GraphicsInputKind::OtherSystem;
     const auto service = state.bootstrap_service_objects.find(
         std::string { system_event_service });
     const auto destination =

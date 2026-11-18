@@ -86,15 +86,15 @@ namespace {
                    KernelSharedState::IOKitUserClientKind::Display;
     }
 
-    bool queue_has_vsync(
-        const std::deque<KernelSharedState::MachMessage>& queue,
+    bool queue_has_vsync(KernelSharedState& state,
+        const std::deque<MachMessage>& queue,
         std::uint32_t connection_object, std::uint64_t registration_generation)
     {
         return std::any_of(
             queue.begin(), queue.end(), [&](const auto& message) {
-                return message.display_vsync_connection_object ==
+                return state.device_mach_messages.metadata(message).display_vsync_connection_object ==
                            connection_object &&
-                       message.display_vsync_registration_generation ==
+                       state.device_mach_messages.metadata(message).display_vsync_registration_generation ==
                            registration_generation;
             });
     }
@@ -103,24 +103,24 @@ namespace {
         std::uint32_t notification_port, std::uint32_t connection_object,
         std::uint64_t registration_generation)
     {
-        const auto queue = state.mach_queues.find(notification_port);
-        if (queue == state.mach_queues.end())
+        const auto queue = state.message_queue(notification_port);
+        if (queue == nullptr)
             return;
 
-        auto& messages = queue->second;
+        auto& messages = *queue;
         const auto old_size = messages.size();
         std::erase_if(messages, [&](const auto& message) {
-            return message.display_vsync_connection_object ==
+            return state.device_mach_messages.metadata(message).display_vsync_connection_object ==
                        connection_object &&
-                   message.display_vsync_registration_generation ==
+                   state.device_mach_messages.metadata(message).display_vsync_registration_generation ==
                        registration_generation;
         });
         if (messages.size() != old_size)
             state.note_mach_queue_topology_change_locked();
     }
 
-    KernelSharedState::MachMessage make_vsync_message(
-        std::uint32_t connection_object,
+    MachMessage make_vsync_message(
+        KernelSharedState& state, std::uint32_t connection_object,
         const KernelSharedState::IOKitDisplayVSync& registration,
         std::uint64_t deadline)
     {
@@ -137,7 +137,7 @@ namespace {
         constexpr std::size_t message_size =
             completion_offset + completion_size;
 
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(message_size);
         write_word(message.bytes, darwin::mig_wire::header_bits_offset,
             darwin::mig_wire::message_bits(
@@ -184,10 +184,11 @@ namespace {
         write_word(message.bytes, argument_offset + 5U * sizeof(std::uint32_t),
             static_cast<std::uint32_t>(period_absolute_time >> 32U));
         message.destination = registration.notification_port;
-        message.display_vsync_connection_object = connection_object;
-        message.display_vsync_registration_generation =
+        auto& metadata = state.device_mach_messages.attach(message);
+        metadata.display_vsync_connection_object = connection_object;
+        metadata.display_vsync_registration_generation =
             registration.registration_generation;
-        message.display_vsync_sequence = registration.sequence;
+        metadata.display_vsync_sequence = registration.sequence;
         return message;
     }
 
@@ -570,9 +571,12 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
             *registration.next_deadline != indexed_deadline) {
             continue;
         }
-        auto& queue = state.mach_queues[registration.notification_port];
-        if (!queue_has_vsync(queue, connection_object,
-                registration.registration_generation)) {
+        const auto has_vsync = [&] {
+            const auto queue = state.message_queue(registration.notification_port);
+            return queue_has_vsync(state, *queue, connection_object,
+                registration.registration_generation);
+        }();
+        if (!has_vsync) {
             const auto period = iokit_abi::display_vsync::period_absolute_time;
             // Sample the latest elapsed panel pulse on the same hardware
             // clock used by mach_absolute_time and animation begin times.
@@ -585,7 +589,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
                 std::chrono::steady_clock::now();
             state.enqueue_mach_message_locked(registration.notification_port,
                 make_vsync_message(
-                    connection_object, registration, frame_time));
+                    state, connection_object, registration, frame_time));
             performance_counters().record_vsync_due(registration.owner_pid,
                 registration.async_reference
                     [iokit_abi::display_vsync::async_refcon_index],

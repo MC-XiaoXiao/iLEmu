@@ -658,7 +658,7 @@ void CompatibilityKernel::configure_darwin_notify_state()
                 !state->mach_port_objects.contains(*destination)) {
                 return;
             }
-            KernelSharedState::MachMessage message;
+            MachMessage message;
             message.bytes.resize(
                 darwin::mig_wire::message_header_size, std::byte { 0 });
             const auto write_word = [&message](std::size_t offset,
@@ -855,12 +855,12 @@ void CompatibilityKernel::wake_graphics_input_receivers()
         auto& candidates = shared_state_->mach_graphics_input_queue_candidates;
         for (auto candidate = candidates.begin(); candidate != candidates.end();) {
             const auto object = *candidate;
-            const auto queue = shared_state_->mach_queues.find(object);
-            if (queue == shared_state_->mach_queues.end() || queue->second.empty() ||
-                !std::any_of(queue->second.begin(), queue->second.end(), [](const auto& message) {
-                    return message.graphics_input_sequence != 0U &&
-                           message.graphics_input_kind !=
-                               KernelSharedState::MachMessage::GraphicsInputKind::
+            const auto queue = shared_state_->message_queue(object);
+            if (queue == nullptr || queue->empty() ||
+                !std::any_of(queue->begin(), queue->end(), [&](const auto& message) {
+                    return shared_state_->device_mach_messages.metadata(message).graphics_input_sequence != 0U &&
+                           shared_state_->device_mach_messages.metadata(message).graphics_input_kind !=
+                               DeviceMachMessageMetadata::GraphicsInputKind::
                                    None;
                 })) {
                 candidate = candidates.erase(candidate);
@@ -1993,19 +1993,19 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
                 if (const auto members = shared_state_->mach_port_sets.find(*object);
                     members != shared_state_->mach_port_sets.end()) {
                     reason += ",members=";
-                    for (const auto member : members->second)
+                    for (const auto member : members->second.members)
                         reason += std::to_string(member) + "/";
                 }
             }
         }
         for (const auto& named : shared_state_->mach_namespaces.entries(process_.pid)) {
-            const auto messages = shared_state_->mach_queues.find(named.entry.object);
-            if (messages == shared_state_->mach_queues.end() || messages->second.empty())
+            const auto messages = shared_state_->message_queue(named.entry.object);
+            if (messages == nullptr || messages->empty())
                 continue;
             reason += ";queued-name=" + std::to_string(named.name) +
                 ",object=" + std::to_string(named.entry.object) +
                 ",rights=" + std::to_string(named.entry.type) +
-                ",depth=" + std::to_string(messages->second.size());
+                ",depth=" + std::to_string(messages->size());
         }
         return reason + ")";
     }
@@ -2023,8 +2023,8 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
             if (const auto members =
                     shared_state_->mach_port_sets.find(*object);
                 members != shared_state_->mach_port_sets.end()) {
-                reason += ",members=" + std::to_string(members->second.size());
-                for (const auto member : members->second)
+                reason += ",members=" + std::to_string(members->second.members.size());
+                for (const auto member : members->second.members)
                     reason += "/" + std::to_string(member);
             }
         }
@@ -2144,7 +2144,7 @@ void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
         std::sort(due_ports.begin(), due_ports.end());
         for (const auto port : due_ports) {
             auto& timer = shared_state_->mach_timers.at(port);
-            KernelSharedState::MachMessage message;
+            MachMessage message;
             message.bytes.resize(48);
             const auto put32 = [&](std::size_t offset, std::uint32_t value) {
                 for (std::size_t byte = 0; byte < sizeof(value); ++byte) {

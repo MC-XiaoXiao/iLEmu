@@ -63,6 +63,7 @@
 #include "kernel/kernel_control.hpp"
 #include "kernel/kevent_wire.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "mach/mig_kobject_routes.hpp"
 #include "kernel/mach_arm_thread_abi.hpp"
 #include "kernel/mach_exception_delivery.hpp"
 #include "kernel/mbx2d_hle.hpp"
@@ -684,6 +685,7 @@ private:
         std::uint32_t remote_port { };
         std::uint32_t local_port { };
         std::uint32_t identifier { };
+        std::optional<std::uint32_t> target_object;
     };
 
     struct AioCompletion {
@@ -872,8 +874,6 @@ private:
         Cpu& cpu, const MachMessageRequest& request);
     [[nodiscard]] bool dispatch_mach_port_membership_message(
         Cpu& cpu, const MachMessageRequest& request);
-    [[nodiscard]] bool dispatch_mach_port_query_message(
-        Cpu& cpu, const MachMessageRequest& request);
     [[nodiscard]] bool dispatch_mach_task_vm_message(
         Cpu& cpu, const MachMessageRequest& request);
     [[nodiscard]] bool dispatch_mach_task_info_message(
@@ -971,12 +971,21 @@ private:
         std::array<std::uint32_t, 7> arguments;
         std::optional<std::uint32_t> receive_address;
         std::uint32_t caller_header_size;
+        mach_ipc::KobjectRoutine routine;
     };
     void begin_mach_receive(Cpu& cpu, std::optional<std::uint32_t> receive_address);
     void subscribe_mach_receive_hid(WaitRecord& record);
     bool complete_mach_receive_wait(Cpu& cpu);
-    void post_mach_send(Cpu& cpu, KernelSharedState::MachMessage&& message,
-        std::uint32_t caller_header_size, bool kernel_service,
+    std::string observe_graphics_mach_send_locked(const MachMessage& message);
+    static std::optional<std::string> audio_mach_source_path(std::uint32_t message_id,
+        std::span<const MachMessage::OolPayload> ool_payloads);
+    void observe_audio_mach_send(std::uint32_t message_id,
+        std::span<const std::byte> bytes, std::uint32_t remote_object,
+        std::optional<std::uint32_t> reply_object,
+        const std::optional<std::string>& source_path);
+    void post_mach_send(Cpu& cpu, MachMessage&& message,
+        std::uint32_t caller_header_size, mach_ipc::KobjectRoutine routine,
+        bool kernel_service,
         std::optional<std::uint32_t> receive_address, std::unique_lock<std::mutex>& mach_lock,
         bool scheduler_completion = false);
     bool complete_pending_mach_send(Cpu& cpu);

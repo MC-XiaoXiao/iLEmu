@@ -37,7 +37,7 @@ GuardedPorts::Result GuardedPorts::construct_locked(KernelSharedState& state,
     if (!name)
         return { darwin::mach::no_space };
     static_cast<void>(state.mach_port_objects.create(object, task));
-    state.mach_queues.try_emplace(object);
+
     state.mach_port_contexts[object] = context;
     if ((flags & context_as_guard) != 0)
         static_cast<void>(state.mach_port_objects.set_guard(

@@ -10,6 +10,15 @@ namespace ilemu::mach_transport {
 // Reference: xnu-2422.115.4/osfmk/ipc/ipc_kmsg.c, ipc_kmsg_send.
 class KernelDestination {
 public:
+    static bool matches_target_locked(
+        const KernelSharedState& state, std::optional<std::uint32_t> object)
+    {
+        if (!object)
+            return false;
+        const auto port = state.mach_port_objects.lookup(*object);
+        return port && port->kernel_owned;
+    }
+
     // Caller holds mach_mutex. This is a read-only classification; ordinary
     // transport remains responsible for consuming rights and reporting errors.
     static bool matches_locked(const KernelSharedState& state,
@@ -27,10 +36,7 @@ public:
         // transport: MAKE_SEND may name an already copied-out Send right.
         if (!object && source != right)
             object = resolve_name_with_right(state, pid, name, *right);
-        if (!object)
-            return false;
-        const auto port = state.mach_port_objects.lookup(*object);
-        return port && port->kernel_owned;
+        return matches_target_locked(state, object);
     }
 };
 } // namespace ilemu::mach_transport

@@ -53,16 +53,6 @@ using namespace mach_support;
 bool CompatibilityKernel::dispatch_mach_task_vm_message(
     Cpu& cpu, const MachMessageRequest& request)
 {
-    if (dispatch_mach_vm_inherit_message(cpu, request) ||
-        dispatch_mach_vm_copy_message(cpu, request) ||
-        dispatch_mach_vm_read_message(cpu, request) ||
-        dispatch_mach_vm_purgable_message(cpu, request) ||
-        dispatch_mach_vm_memory_entry_message(cpu, request) ||
-        dispatch_mach_vm_map_message(cpu, request) ||
-        dispatch_mach_vm_remap_message(cpu, request) ||
-        dispatch_mach_vm_region_message(cpu, request))
-        return true;
-
     auto& registers = cpu.registers();
     const auto message_address = request.address;
     const std::optional<std::uint32_t> bits { request.bits };
@@ -157,8 +147,7 @@ bool CompatibilityKernel::dispatch_mach_task_vm_message(
                 }
                 if (valid) {
                     std::lock_guard mach_lock { shared_state_->mach_mutex };
-                    const auto target = target_task_for_port(
-                        *shared_state_, process_.pid, *remote_port);
+                    const auto target = target_task_for_object(*shared_state_, request.target_object);
                     valid = target.has_value();
                     const auto source_right = xnu::ipc::Right::Send;
                     if (valid) {
@@ -427,8 +416,7 @@ bool CompatibilityKernel::dispatch_mach_task_vm_message(
         };
         {
             std::lock_guard mach_lock { shared_state_->mach_mutex };
-            if (const auto target = target_task_for_port(
-                    *shared_state_, process_.pid, *remote_port)) {
+            if (const auto target = target_task_for_object(*shared_state_, request.target_object)) {
                 result = darwin::mach::success;
                 if (const auto registered =
                         shared_state_->mach_registered_ports.find(*target);

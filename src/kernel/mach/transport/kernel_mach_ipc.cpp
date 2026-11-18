@@ -72,7 +72,7 @@ bool normalize_send_header(std::vector<std::byte>& bytes, std::size_t send_size,
     return true;
 }
 
-bool apply_receive_pointer_fixups(const KernelSharedState::MachMessage& message,
+bool apply_receive_pointer_fixups(const MachMessage& message,
     std::uint32_t receive_address, std::vector<std::byte>& received_bytes)
 {
     for (const auto& fixup : message.receive_pointer_fixups) {
@@ -100,7 +100,7 @@ std::size_t receive_buffer_size(std::size_t message_size,
 }
 
 std::optional<ReceivedMessage> prepare_received_message(
-    const KernelSharedState::MachMessage& message,
+    const MachMessage& message,
     std::uint32_t destination_name, std::uint32_t receive_options,
     std::uint32_t sequence_number, std::uint64_t context, DarwinVersion version)
 {

@@ -16,7 +16,7 @@ public:
     };
 
     static std::optional<SynchronousReply> try_synchronous_locked(AddressSpace& memory,
-        KernelSharedState& state, const ProcessContext& process,
+        KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
         std::uint32_t reply_name, std::uint32_t receive_address);
 
@@ -28,7 +28,7 @@ public:
 
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
-        KernelSharedState::MachMessage& request);
+        MachMessage& request);
 
 private:
     struct Result {
@@ -37,9 +37,9 @@ private:
     };
 
     static Result evaluate_locked(KernelSharedState& state,
-        std::uint32_t object, KernelSharedState::MachMessage& request);
+        std::uint32_t object, MachMessage& request);
     static std::optional<std::uint32_t> reply_locked(KernelSharedState& state,
-        KernelSharedState::MachMessage& request, Result result);
+        MachMessage& request, Result result);
 
     static Result register_locked(KernelSharedState& state,
         std::uint32_t object, std::uint32_t name, std::uint32_t kind,

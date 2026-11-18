@@ -78,7 +78,7 @@ namespace {
             const auto object = state.allocate_mach_object();
             node_slot = object;
             static_cast<void>(state.mach_port_objects.create(object));
-            state.mach_queues.try_emplace(object);
+
             state.iokit_services.emplace(object,
                 KernelSharedState::IOKitService {
                     "IODeviceTree", { },
@@ -116,7 +116,7 @@ std::uint32_t ensure_service_locked(KernelSharedState& state,
     const auto object = state.allocate_mach_object();
     state.apple_key_store_service = object;
     static_cast<void>(state.mach_port_objects.create(object));
-    state.mach_queues.try_emplace(object);
+
     state.iokit_services.emplace(object,
         KernelSharedState::IOKitService { std::string { service_class },
             { "IOService" }, { }, std::string { registry_path },
@@ -134,7 +134,7 @@ std::uint32_t ensure_effaceable_storage_service_locked(
     const auto object = state.allocate_mach_object();
     state.effaceable_storage_service = object;
     static_cast<void>(state.mach_port_objects.create(object));
-    state.mach_queues.try_emplace(object);
+
     state.iokit_services.emplace(object,
         KernelSharedState::IOKitService {
             std::string { effaceable_storage_service_class },

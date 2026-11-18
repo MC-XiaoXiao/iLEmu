@@ -38,7 +38,7 @@ std::uint32_t DiagnosticDataService::ensure_locked(KernelSharedState& state)
 
     const auto object = state.allocate_mach_object();
     static_cast<void>(state.mach_port_objects.create(object));
-    state.mach_queues.try_emplace(object);
+
     KernelSharedState::IOKitService service {
         std::string { service_class }, { "IOService" }, { },
         "IOService:/AppleDiagnosticDataAccessReadOnly",

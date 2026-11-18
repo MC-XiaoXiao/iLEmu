@@ -27,14 +27,14 @@ public:
     static std::optional<std::uint32_t> dispatch_locked(
         AddressSpace& memory, KernelSharedState& state,
         std::uint32_t processor_count, std::uint64_t usable_ram,
-        std::uint32_t host, KernelSharedState::MachMessage& request)
+        std::uint32_t host, MachMessage& request)
     {
         const auto result = evaluate(memory, state, processor_count, usable_ram, host, request.bytes);
         return mach_ipc::enqueue_kernel_reply_locked(state, request,
             mach_support::read_little_word(request.bytes, 20U), result.payload());
     }
     static std::optional<std::uint32_t> try_synchronous_locked(
-        AddressSpace& memory, KernelSharedState& state, const ProcessContext& process,
+        AddressSpace& memory, KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
         std::uint32_t processor_count, std::uint64_t usable_ram,
         std::span<const std::uint32_t> registers, std::uint32_t bits,
         std::uint32_t reply_name, std::uint32_t receive_address)
@@ -51,9 +51,7 @@ public:
             (registers[1] & ~options) != 0U || registers[4] != reply_name ||
             (registers[2] != 24U && registers[2] != 40U))
             return std::nullopt;
-        const auto target = memory.read32(registers[0] + 8U);
-        const auto host = target ? resolve_name_with_right(
-            state, process.pid, *target, xnu::ipc::Right::Send) : std::nullopt;
+        const auto host = target_object;
         const auto reply = resolve_name_with_right(
             state, process.pid, reply_name, xnu::ipc::Right::Receive);
         if (!host || !reply ||
@@ -61,8 +59,11 @@ public:
             !state.mach_port_objects.contains(*reply) ||
             state.mach_port_set_links_by_member.contains(*reply))
             return std::nullopt;
-        const auto queue = state.mach_queues.find(*reply);
-        if (queue == state.mach_queues.end() || !queue->second.empty() ||
+        const auto queue_empty = [&] {
+            const auto queue = state.message_queue(*reply);
+            return queue != nullptr && queue->empty();
+        }();
+        if (!queue_empty ||
             state.mach_receive_waiters.first(*reply))
             return std::nullopt;
         std::array<std::byte, 40> request;

@@ -103,8 +103,7 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
                 kernel_result = darwin::mach::invalid_argument;
             } else {
                 std::lock_guard mach_lock { shared_state_->mach_mutex };
-                const auto target = target_task_for_port(
-                    *shared_state_, process_.pid, *remote_port);
+                const auto target = target_task_for_object(*shared_state_, request.target_object);
                 const auto semaphore_object =
                     resolve_name_with_right(*shared_state_, process_.pid,
                         *semaphore_name, xnu::ipc::Right::Send);
@@ -185,8 +184,7 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
                 // named task, not necessarily to the caller. Keep the owner
                 // identity in sync with XNU so task teardown can terminate
                 // exactly its objects.
-                const auto owner = target_task_for_port(
-                    *shared_state_, process_.pid, *remote_port);
+                const auto owner = target_task_for_object(*shared_state_, request.target_object);
                 if (owner) {
                     const auto object = shared_state_->allocate_mach_object();
                     shared_state_->mach_semaphores.emplace(
@@ -357,7 +355,7 @@ std::uint32_t Rights::insert_locked(KernelSharedState& state,
 }
 
 std::optional<std::uint32_t> Rights::dispatch_locked(KernelSharedState& state,
-    std::uint32_t object, KernelSharedState::MachMessage& request)
+    std::uint32_t object, MachMessage& request)
 {
     const auto bytes = std::span<const std::byte> { request.bytes };
     const auto identifier = read_little_word(bytes, 20U);
@@ -416,7 +414,7 @@ std::optional<std::uint32_t> Rights::dispatch_locked(KernelSharedState& state,
 }
 
 std::optional<std::uint32_t> Rights::reply_extracted_locked(
-    KernelSharedState& state, KernelSharedState::MachMessage& request,
+    KernelSharedState& state, MachMessage& request,
     std::uint32_t identifier, const Transfer& token)
 {
     const auto disposition = token.disposition;
@@ -436,7 +434,7 @@ std::optional<std::uint32_t> Rights::reply_extracted_locked(
 
 namespace ilemu::port_mig {
 std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
-    AddressSpace& memory, KernelSharedState& state, const ProcessContext& process,
+    AddressSpace& memory, KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
     std::span<const std::uint32_t> registers, std::uint32_t bits,
     std::uint32_t reply_name, std::uint32_t receive_address)
 {
@@ -444,8 +442,8 @@ std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
     const auto inserting = identifier == id(Routine::mach_port_insert_right);
     const auto size = inserting ? 52U : 40U;
     const auto capacity = inserting ? 44U : 48U;
-    const auto destination = mach_ipc::validate_task_rpc_locked(memory, state,
-        process, registers, bits, reply_name, size, capacity, inserting);
+    const auto destination = mach_ipc::validate_task_rpc_locked(state,
+        process, target_object, registers, bits, reply_name, size, capacity, inserting);
     if (!destination)
         return std::nullopt;
     std::array<std::byte, 52> storage;
@@ -481,11 +479,14 @@ std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
         : copied.error;
     const auto complex = !inserting && error == 0U;
     const auto reply_object = destination->reply_object;
-    const auto queue = state.mach_queues.find(reply_object);
+    const auto queue_empty = [&] {
+        const auto queue = state.message_queue(reply_object);
+        return queue != nullptr && queue->empty();
+    }();
     if (resolve_name_with_right(state, process.pid, reply_name,
             xnu::ipc::Right::Receive) == reply_object &&
         state.mach_port_objects.contains(reply_object) &&
-        queue != state.mach_queues.end() && queue->second.empty() &&
+        queue_empty &&
         memory.accessible(receive_address, capacity, MemoryPermission::Write)) {
         std::optional<std::uint32_t> result_name { 0U };
         if (complex) {
@@ -509,7 +510,7 @@ std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
     }
     // Notification delivery can populate the reply queue during mutation.
     // Never overtake it; retain the same captured result in the queued reply.
-    KernelSharedState::MachMessage request;
+    MachMessage request;
     request.bytes.assign(bytes.begin(), bytes.end());
     request.reply_object = reply_object;
     request.reply_right = xnu::ipc::Right::SendOnce;

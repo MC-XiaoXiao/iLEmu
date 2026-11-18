@@ -92,8 +92,7 @@ bool CompatibilityKernel::dispatch_mach_vm_region_message(
     std::optional<std::uint32_t> target_pid;
     {
         std::lock_guard lock { shared_state_->mach_mutex };
-        target_pid = target_task_for_port(
-            *shared_state_, process_.pid, request.remote_port);
+        target_pid = target_task_for_object(*shared_state_, request.target_object);
     }
     const auto fail_kernel = [&](std::uint32_t result) {
         if (!write_simple_reply(memory_, request.address, request.local_port,

@@ -305,6 +305,12 @@ namespace mach_support {
         // PID.
         const auto task_object = resolve_name_with_right(
             state, caller, task_name, xnu::ipc::Right::Send);
+        return target_task_for_object(state, task_object);
+    }
+
+    std::optional<std::uint32_t> target_task_for_object(
+        const KernelSharedState& state, std::optional<std::uint32_t> task_object)
+    {
         if (!task_object)
             return std::nullopt;
         const auto task = state.task_port_pids.find(*task_object);
@@ -440,7 +446,7 @@ namespace mach_support {
             return false;
         }
 
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(36);
         write_little_word(message.bytes, 0, 18); // MOVE_SEND_ONCE
         write_little_word(
@@ -464,7 +470,7 @@ namespace mach_support {
         if (!state.mach_port_objects.contains(notify_object)) {
             return;
         }
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(36);
         write_little_word(message.bytes, 0, 18); // MOVE_SEND_ONCE
         write_little_word(
@@ -485,7 +491,7 @@ namespace mach_support {
         if (!state.mach_port_objects.contains(notify_object)) {
             return;
         }
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(36);
         write_little_word(message.bytes, 0, 18); // MOVE_SEND_ONCE
         write_little_word(
@@ -513,7 +519,7 @@ namespace mach_support {
         if (!state.mach_port_objects.contains(object)) {
             return;
         }
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(24);
         write_little_word(message.bytes, 0, 18); // MOVE_SEND_ONCE
         write_little_word(
@@ -540,7 +546,7 @@ namespace mach_support {
             enqueue_send_once_notification_locked(state, notify_object);
             return false;
         }
-        KernelSharedState::MachMessage message;
+        MachMessage message;
         message.bytes.resize(40);
         write_little_word(message.bytes, 0, 0x80000012U);
         write_little_word(
@@ -556,7 +562,7 @@ namespace mach_support {
         // in the wire descriptor.  Queue discard must terminate this right
         // instead of losing it when the notification endpoint disappears.
         message.port_transfers.push_back(
-            KernelSharedState::MachMessage::PortTransfer { 28U, receive_object,
+            MachMessage::PortTransfer { 28U, receive_object,
                 std::nullopt, receive_object, xnu::ipc::Right::Receive,
                 16U });
         state.enqueue_mach_message_locked(notify_object, std::move(message));
@@ -564,7 +570,7 @@ namespace mach_support {
     }
 
     void discard_mach_message_rights_locked(KernelSharedState& state,
-        const KernelSharedState::MachMessage& message);
+        const MachMessage& message);
 
     void remove_port_object_locked(
         KernelSharedState& state, std::uint32_t object)
@@ -594,16 +600,17 @@ namespace mach_support {
             state.mach_notifications.erase(no_senders);
             enqueue_send_once_notification_locked(state, notify);
         }
-        if (auto queue = state.mach_queues.find(object);
-            queue != state.mach_queues.end()) {
-            auto discarded = std::move(queue->second);
-            state.mach_queues.erase(queue);
+        if (auto queue = state.message_queue(object);
+            queue != nullptr) {
+            auto discarded = std::move(*queue);
+            queue->clear();
+            queue.unlock();
             for (const auto& message : discarded) {
                 discard_mach_message_rights_locked(state, message);
             }
             // A send-once notification aimed back at the dying object is itself
             // undeliverable and must not recreate the receive queue.
-            state.mach_queues.erase(object);
+            state.message_queue(object)->clear();
         }
         state.mach_graphics_input_queue_candidates.erase(object);
         if (const auto surface =
@@ -1157,7 +1164,7 @@ namespace mach_support {
     }
 
     void discard_mach_message_rights_locked(
-        KernelSharedState& state, const KernelSharedState::MachMessage& message)
+        KernelSharedState& state, const MachMessage& message)
     {
         if (message.importance)
             message.importance->cancel();
@@ -1390,7 +1397,7 @@ namespace mach_support {
         if (result.set_object != 0U) {
             const auto members = state.mach_port_sets.find(result.set_object);
             if (members != state.mach_port_sets.end())
-                result.set_member_count = members->second.size();
+                result.set_member_count = members->second.members.size();
         }
         return result;
     }
