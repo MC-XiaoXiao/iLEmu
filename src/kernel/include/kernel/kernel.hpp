@@ -11,6 +11,7 @@
 #include "kernel/darwin_file_guard.hpp"
 #include "kernel/darwin_signal_state.hpp"
 #include "kernel/persona_registry.hpp"
+#include "kernel/kernel_bsd_interval_timer.hpp"
 #include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
 #include <boost/container/small_vector.hpp>
@@ -96,7 +97,7 @@ public:
     };
 
     struct LocalTimerDeadlineGeneration {
-        std::uint64_t devices { }, waits { };
+        std::uint64_t devices { }, waits { }, audio { }, interval { };
         HidEventSystemHle::DeadlineGeneration hid { };
         bool operator==(const LocalTimerDeadlineGeneration&) const = default;
     };
@@ -1265,6 +1266,7 @@ private:
     AudioToolboxHle audio_toolbox_hle_;
     CoreMediaHle core_media_hle_;
     CoreAudioHle core_audio_hle_;
+    kernel_bsd::interval_timer::Timer interval_timer_;
     Apple80211Hle apple80211_hle_;
     std::shared_ptr<SurfaceStore> surface_store_ {
         std::make_shared<SurfaceStore>()

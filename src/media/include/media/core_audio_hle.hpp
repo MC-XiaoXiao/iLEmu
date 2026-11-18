@@ -48,7 +48,14 @@ public:
     void set_service(std::shared_ptr<AudioService> service);
     void set_output_gain(std::shared_ptr<AudioOutputGain> output_gain);
     void reset();
-    [[nodiscard]] std::optional<std::uint64_t> next_io_proc_deadline() const;
+    [[nodiscard]] std::optional<std::uint64_t> next_io_proc_deadline() const
+    {
+        return io_proc_deadline_;
+    }
+    [[nodiscard]] std::uint64_t deadline_generation() const
+    {
+        return deadline_generation_;
+    }
     [[nodiscard]] std::optional<ScheduledIoProc> take_due_io_proc(
         std::uint64_t now);
     void io_proc_thread_scheduled(std::uint32_t process_id, bool native,
@@ -58,6 +65,7 @@ public:
     [[nodiscard]] std::vector<std::size_t> take_retired_io_proc_threads();
 
 private:
+    void refresh_io_proc_deadline();
     void device_property_info(UserlandHleCall& call);
     void device_property(UserlandHleCall& call);
     void device_set_property(UserlandHleCall& call);
@@ -138,6 +146,8 @@ private:
     // separate from the legacy one-proc-per-process compatibility path so
     // older firmware continues to use its existing adapter unchanged.
     std::map<std::uint32_t, IoProcRegistration> native_io_procs_;
+    std::optional<std::uint64_t> io_proc_deadline_;
+    std::uint64_t deadline_generation_ { };
     std::uint32_t next_native_io_proc_id_ { 0x70000000U };
     std::vector<std::size_t> retired_io_proc_threads_;
 };

@@ -20,7 +20,6 @@
 
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <optional>
 #include <string>
 
@@ -127,7 +126,7 @@ namespace {
     }
 
     TimerValue current_value(
-        const KernelSharedState::ProcessIntervalTimer& timer, std::uint64_t now)
+        const Timer& timer, std::uint64_t now)
     {
         return TimerValue { timer.interval,
             timer.deadline && *timer.deadline > now ? *timer.deadline - now
@@ -147,7 +146,7 @@ namespace {
 } // namespace
 
 bool dispatch(Cpu& cpu, AddressSpace& memory, Output& output,
-    KernelSharedState& state, const ProcessContext& process,
+    KernelSharedState& state, const ProcessContext& process, Timer& timer,
     std::uint32_t syscall_number)
 {
     if (syscall_number != set_syscall && syscall_number != get_syscall)
@@ -161,11 +160,7 @@ bool dispatch(Cpu& cpu, AddressSpace& memory, Output& output,
     const auto now = state.clock.now();
 
     if (syscall_number == get_syscall) {
-        std::lock_guard lock { state.mach_mutex };
-        const auto timer = state.process_interval_timers.find(process.pid);
-        const auto value = timer == state.process_interval_timers.end()
-                               ? TimerValue { }
-                               : current_value(timer->second, now);
+        const auto value = current_value(timer, now);
         if (!write_timer_value(memory, registers[1], value)) {
             set_error(cpu, darwin::error::bad_address);
             return true;
@@ -180,17 +175,13 @@ bool dispatch(Cpu& cpu, AddressSpace& memory, Output& output,
                                           : darwin::error::invalid_argument);
         return true;
     }
-    {
-        std::lock_guard lock { state.mach_mutex };
-        auto& timer = state.process_interval_timers[process.pid];
-        if (registers[2] != 0U && !write_timer_value(memory, registers[2],
-                                      current_value(timer, now))) {
-            set_error(cpu, darwin::error::bad_address);
-            return true;
-        }
-        timer.interval = requested->interval;
-        timer.deadline = deadline_after(now, requested->value);
+    if (registers[2] != 0U && !write_timer_value(memory, registers[2],
+                                  current_value(timer, now))) {
+        set_error(cpu, darwin::error::bad_address);
+        return true;
     }
+    timer.interval = requested->interval;
+    timer.set_deadline(deadline_after(now, requested->value));
     output.write("[interval-timer] set pid=" + std::to_string(process.pid) +
                  " value-ns=" + std::to_string(requested->value) +
                  " interval-ns=" + std::to_string(requested->interval) + "\n");
@@ -198,48 +189,26 @@ bool dispatch(Cpu& cpu, AddressSpace& memory, Output& output,
     return true;
 }
 
-std::optional<std::uint64_t> next_deadline(
-    KernelSharedState& state, std::uint32_t process_id)
+bool service_due(Timer& timer, std::uint64_t serviced_deadline)
 {
-    std::lock_guard lock { state.mach_mutex };
-    const auto timer = state.process_interval_timers.find(process_id);
-    return timer == state.process_interval_timers.end()
-               ? std::nullopt
-               : timer->second.deadline;
-}
-
-bool service_due(KernelSharedState& state, std::uint32_t process_id,
-    std::uint64_t serviced_deadline)
-{
-    std::lock_guard lock { state.mach_mutex };
-    const auto timer = state.process_interval_timers.find(process_id);
-    if (timer == state.process_interval_timers.end() ||
-        !timer->second.deadline ||
-        *timer->second.deadline > serviced_deadline) {
+    if (!timer.deadline || *timer.deadline > serviced_deadline)
         return false;
-    }
 
-    if (timer->second.interval == 0U) {
-        timer->second.deadline.reset();
+    if (timer.interval == 0U) {
+        timer.set_deadline(std::nullopt);
         return true;
     }
 
-    const auto current = *timer->second.deadline;
+    const auto current = *timer.deadline;
     const auto elapsed = serviced_deadline - current;
-    const auto periods = elapsed / timer->second.interval + 1U;
+    const auto periods = elapsed / timer.interval + 1U;
     if (periods > (std::numeric_limits<std::uint64_t>::max() - current) /
-                      timer->second.interval) {
-        timer->second.deadline = std::numeric_limits<std::uint64_t>::max();
+                      timer.interval) {
+        timer.set_deadline(std::numeric_limits<std::uint64_t>::max());
     } else {
-        timer->second.deadline = current + periods * timer->second.interval;
+        timer.set_deadline(current + periods * timer.interval);
     }
     return true;
-}
-
-void retire_process(KernelSharedState& state, std::uint32_t process_id)
-{
-    std::lock_guard lock { state.mach_mutex };
-    state.process_interval_timers.erase(process_id);
 }
 
 } // namespace ilemu::kernel_bsd::interval_timer

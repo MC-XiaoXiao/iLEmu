@@ -208,7 +208,8 @@ void CompatibilityKernel::exit_process(
             process_.pid);
         orphaned = job_control.orphaned(*shared_state_);
     }
-    kernel_bsd::interval_timer::retire_process(*shared_state_, process_.pid);
+    interval_timer_.set_deadline(std::nullopt);
+    interval_timer_.interval = 0U;
     retire_waits();
     shared_state_->advisory_file_locks->release_process_record_locks(
         process_.pid);
@@ -260,7 +261,7 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
     if (dispatch_bsd_process_spawn(cpu, number))
         return;
     if (kernel_bsd::interval_timer::dispatch(
-            cpu, memory_, output_, *shared_state_, process_, number)) {
+            cpu, memory_, output_, *shared_state_, process_, interval_timer_, number)) {
         return;
     }
 

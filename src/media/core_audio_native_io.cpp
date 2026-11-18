@@ -180,6 +180,7 @@ void CoreAudioHle::configure_native_io(
         output_gain_->begin_stream();
     state.in_flight = false;
     state.next_deadline = 0;
+    refresh_io_proc_deadline();
     state.sample_time = 0;
     state.callback_count = 0;
     state.peak_since_report = 0;

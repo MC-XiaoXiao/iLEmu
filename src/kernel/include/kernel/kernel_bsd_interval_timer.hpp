@@ -19,24 +19,33 @@ struct ProcessContext;
 
 namespace kernel_bsd::interval_timer {
 
+    struct Timer {
+        std::optional<std::uint64_t> deadline;
+        std::uint64_t interval { };
+        std::uint64_t generation { };
+
+        void set_deadline(std::optional<std::uint64_t> next)
+        {
+            if (deadline != next) {
+                deadline = next;
+                ++generation;
+            }
+        }
+    };
+
     inline constexpr std::uint32_t set_syscall = 83;
     inline constexpr std::uint32_t get_syscall = 86;
     inline constexpr std::uint32_t expiration_signal = 14; // SIGALRM
 
     [[nodiscard]] bool dispatch(Cpu& cpu, AddressSpace& memory, Output& output,
-        KernelSharedState& state, const ProcessContext& process,
+        KernelSharedState& state, const ProcessContext& process, Timer& timer,
         std::uint32_t syscall_number);
-
-    [[nodiscard]] std::optional<std::uint64_t> next_deadline(
-        KernelSharedState& state, std::uint32_t process_id);
 
     // Advances one process's ITIMER_REAL state and reports whether SIGALRM
     // should be delivered. Repeating expirations coalesce like ordinary process
     // signals.
-    [[nodiscard]] bool service_due(KernelSharedState& state,
-        std::uint32_t process_id, std::uint64_t serviced_deadline);
-
-    void retire_process(KernelSharedState& state, std::uint32_t process_id);
+    [[nodiscard]] bool service_due(Timer& timer,
+        std::uint64_t serviced_deadline);
 
 } // namespace kernel_bsd::interval_timer
 } // namespace ilemu

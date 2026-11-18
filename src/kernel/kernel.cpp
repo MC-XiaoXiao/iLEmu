@@ -2065,8 +2065,7 @@ CompatibilityKernel::timer_deadline_snapshot(
 
     auto deadline = next_wifi_driver_event_deadline();
     consider(deadline, core_audio_hle_.next_io_proc_deadline());
-    consider(deadline, kernel_bsd::interval_timer::next_deadline(
-        *shared_state_, process_.pid));
+    consider(deadline, interval_timer_.deadline);
     consider(deadline, wait_completions_.next_deadline());
     consider(deadline, workqueue_kevent_deadline());
     consider(deadline, hid_event_system_hle_.next_sample_deadline());
@@ -2074,6 +2073,7 @@ CompatibilityKernel::timer_deadline_snapshot(
     return TimerDeadlineSnapshot {
         shared.generation, deadline,
         { local_timer_deadline_generation_, wait_completions_.deadline_generation(),
+            core_audio_hle_.deadline_generation(), interval_timer_.generation,
             hid_event_system_hle_.deadline_generation() } };
 }
 
@@ -2172,7 +2172,6 @@ void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
             *shared_state_, deadline);
     }
     service_time_dependent_devices(deadline);
-    note_timer_deadline_transition();
 }
 
 void CompatibilityKernel::service_time_dependent_devices(std::uint64_t deadline)
@@ -2220,12 +2219,11 @@ void CompatibilityKernel::service_time_dependent_devices(std::uint64_t deadline)
     }
     kernel_iokit::camera::service_due_captures(
         *shared_state_, process_.pid, memory_, *surface_store_, deadline);
-    if (kernel_bsd::interval_timer::service_due(*shared_state_, process_.pid, deadline)) {
+    if (kernel_bsd::interval_timer::service_due(interval_timer_, deadline)) {
         static_cast<void>(
             deliver_signal(kernel_bsd::interval_timer::expiration_signal));
     }
     schedule_due_audio_io(deadline);
-    note_timer_deadline_transition();
 }
 
 void CompatibilityKernel::schedule_due_audio_io(std::uint64_t deadline)
@@ -2567,7 +2565,6 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
         return;
     }
     std::optional<BsdSyscallContext> bsd_entry;
-    note_timer_deadline_transition();
     std::lock_guard lock { mutex_ };
     const auto sample_time = shared_state_->clock.now();
     if (shared_state_->microstackshots.claim_sample(sample_time))

@@ -329,6 +329,7 @@ void CoreAudioHle::reset()
 {
     io_procs_.clear();
     native_io_procs_.clear();
+    refresh_io_proc_deadline();
     next_native_io_proc_id_ = 0x70000000U;
     retired_io_proc_threads_.clear();
     stream_formats_.clear();
@@ -369,7 +370,7 @@ std::uint32_t CoreAudioHle::device_channel_count(std::uint32_t device) const
                                   : default_device_channel_count(*description);
 }
 
-std::optional<std::uint64_t> CoreAudioHle::next_io_proc_deadline() const
+void CoreAudioHle::refresh_io_proc_deadline()
 {
     std::optional<std::uint64_t> deadline;
     for (const auto& [process_id, registration] : io_procs_) {
@@ -386,7 +387,10 @@ std::optional<std::uint64_t> CoreAudioHle::next_io_proc_deadline() const
         if (!deadline || registration.next_deadline < *deadline)
             deadline = registration.next_deadline;
     }
-    return deadline;
+    if (io_proc_deadline_ != deadline) {
+        io_proc_deadline_ = deadline;
+        ++deadline_generation_;
+    }
 }
 
 std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
@@ -422,6 +426,7 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
         registration.output_buffers == 0 || registration.output_samples == 0 ||
         registration.stack == 0) {
         registration.running = false;
+        refresh_io_proc_deadline();
         return std::nullopt;
     }
 
@@ -454,6 +459,7 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
             stack_pointer + 8U, registration.client_data);
     if (!memory_ready) {
         registration.running = false;
+        refresh_io_proc_deadline();
         return std::nullopt;
     }
 
@@ -496,6 +502,7 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
                 virtual_time_units_per_second / sample_rate);
     registration.next_deadline += period;
     registration.in_flight = true;
+    refresh_io_proc_deadline();
     if (registration.output != nullptr && registration.callback_count < 2U) {
         registration.output->line(
             "[coreaudio-device] io-proc schedule pid=" +
@@ -515,6 +522,7 @@ void CoreAudioHle::io_proc_schedule_failed(
             registration != native_io_procs_.end() &&
             registration->second.process_id == process_id) {
             registration->second.in_flight = false;
+            refresh_io_proc_deadline();
             registration->second.processor.reset();
         }
         return;
@@ -522,6 +530,7 @@ void CoreAudioHle::io_proc_schedule_failed(
     if (const auto registration = io_procs_.find(process_id);
         registration != io_procs_.end()) {
         registration->second.in_flight = false;
+        refresh_io_proc_deadline();
         registration->second.processor.reset();
     }
 }
@@ -619,6 +628,7 @@ void CoreAudioHle::complete_io_proc(UserlandHleCall& call,
     registration->sample_time +=
         native ? registration->buffer_frame_size : buffer_frame_size_;
     registration->in_flight = false;
+    refresh_io_proc_deadline();
     if (registration->callback_count == 1U ||
         registration->callback_count % 32U == 0U ||
         result.status == AudioPlayStatus::SinkError) {
@@ -1077,6 +1087,7 @@ void CoreAudioHle::destroy_native_io_proc(UserlandHleCall& call)
                 if (found->second.processor)
                     retired_io_proc_threads_.push_back(*found->second.processor);
                 native_io_procs_.erase(found);
+                refresh_io_proc_deadline();
             });
         return;
     }
@@ -1090,6 +1101,7 @@ void CoreAudioHle::destroy_native_io_proc(UserlandHleCall& call)
     if (found->second.processor)
         retired_io_proc_threads_.push_back(*found->second.processor);
     native_io_procs_.erase(found);
+    refresh_io_proc_deadline();
     call.set_return(0);
 }
 
@@ -1127,6 +1139,7 @@ void CoreAudioHle::add_io_proc(UserlandHleCall& call)
     registration.memory = &call.memory();
     registration.output = &call.output();
     io_procs_[call.process_id()] = registration;
+    refresh_io_proc_deadline();
     call.output().line("[coreaudio-device] io-proc add pid=" +
                        std::to_string(call.process_id()) +
                        " device=" + std::to_string(call.argument(0)));
@@ -1148,6 +1161,7 @@ void CoreAudioHle::remove_io_proc(UserlandHleCall& call)
                 if (found->second.processor)
                     retired_io_proc_threads_.push_back(*found->second.processor);
                 native_io_procs_.erase(found);
+                refresh_io_proc_deadline();
             });
         return;
     }
@@ -1162,6 +1176,7 @@ void CoreAudioHle::remove_io_proc(UserlandHleCall& call)
     if (registration->second.processor)
         retired_io_proc_threads_.push_back(*registration->second.processor);
     io_procs_.erase(registration);
+    refresh_io_proc_deadline();
     call.set_return(0);
 }
 
@@ -1215,6 +1230,7 @@ void CoreAudioHle::start_io(UserlandHleCall& call)
     state.running = true;
     state.in_flight = false;
     state.next_deadline = 0;
+    refresh_io_proc_deadline();
     state.sample_time = 0;
     state.callback_count = 0;
     state.peak_since_report = 0;
@@ -1250,6 +1266,7 @@ void CoreAudioHle::stop_io(UserlandHleCall& call)
             return;
         }
         registration->second.running = false;
+        refresh_io_proc_deadline();
         if (registration->second.processor) {
             retired_io_proc_threads_.push_back(*registration->second.processor);
             registration->second.processor.reset();
@@ -1268,6 +1285,7 @@ void CoreAudioHle::stop_io(UserlandHleCall& call)
         return;
     }
     registration->second.running = false;
+    refresh_io_proc_deadline();
     if (registration->second.processor) {
         retired_io_proc_threads_.push_back(*registration->second.processor);
         registration->second.processor.reset();

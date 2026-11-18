@@ -1234,10 +1234,6 @@ struct KernelSharedState {
         std::uint32_t owner_pid { };
         std::optional<std::uint64_t> deadline;
     };
-    struct ProcessIntervalTimer {
-        std::optional<std::uint64_t> deadline;
-        std::uint64_t interval { };
-    };
     struct MachMemoryObject {
         std::vector<std::shared_ptr<GuestPageBacking>> pages;
     };
@@ -1866,7 +1862,6 @@ struct KernelSharedState {
     std::map<std::uint32_t, MachTimer> mach_timers;
     // Armed timers only; maintained with mach_timers under mach_mutex.
     DeadlineQueue<std::uint32_t, std::uint64_t> mach_timer_deadlines;
-    std::map<std::uint32_t, ProcessIntervalTimer> process_interval_timers;
     // XNU named-memory entries are kernel ipc_port objects. The per-task Mach
     // namespace carries rights; this table carries the referenced VM object.
     std::map<std::uint32_t, MachMemoryEntry> mach_memory_entries;
