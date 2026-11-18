@@ -1804,12 +1804,13 @@ CompatibilityKernel::take_last_delivered_graphics_input(std::size_t processor)
 
 void CompatibilityKernel::wait_on_timer(Cpu& cpu, PendingTimer pending)
 {
-    std::lock_guard lock { shared_state_->mach_mutex };
     auto& record = thread_wait_record(cpu.processor_id());
     const auto deadline = pending.deadline;
     auto object = reinterpret_cast<std::uintptr_t>(&record);
     bool ready = false;
     if (pending.bootstrap_retry) {
+        // Only the bootstrap registration state belongs to the Mach lock.
+        std::lock_guard lock { shared_state_->mach_mutex };
         const auto& generation = shared_state_->bootstrap_service_generations.at(
             pending.bootstrap_retry->service_name);
         object = reinterpret_cast<std::uintptr_t>(&generation);
@@ -2063,12 +2064,19 @@ CompatibilityKernel::timer_deadline_snapshot(
             deadline = candidate;
     };
 
+    // WiFi insertion, dequeue and teardown update the local timer generation.
     auto deadline = next_wifi_driver_event_deadline();
+    // CoreAudio refresh_io_proc_deadline() updates the IOProc generation.
     consider(deadline, core_audio_hle_.next_io_proc_deadline());
+    // Timer::set_deadline() updates the generation on setitimer, fire and exit.
     consider(deadline, interval_timer_.deadline);
+    // WaitQueue updates the completion generation when it changes a deadline.
     consider(deadline, wait_completions_.next_deadline());
+    // Source refresh and cancellation update the local timer generation.
     consider(deadline, workqueue_kevent_deadline());
+    // Sensor set_deadline() and callback delivery update the HID generations.
     consider(deadline, hid_event_system_hle_.next_sample_deadline());
+    // Shared timer and device producers publish the shared kernel generation.
     consider(deadline, shared.deadline);
     return TimerDeadlineSnapshot {
         shared.generation, deadline,
