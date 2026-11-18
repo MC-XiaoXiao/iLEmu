@@ -13,19 +13,10 @@ namespace ilemu {
 
 bool CompatibilityKernel::caught_signal_ready(std::size_t processor) const
 {
-    if (exception_delivery_.waiting(processor)) return false;
     auto ready = signal_state_.ready(processor);
     if (!ready || process_.exited)
         return false;
-    // Accepted filesystem work owns its buffers until completion. Defer the
-    // user AST without repeatedly polling an uncancellable continuation.
-    if (userland_hle_.pending_call(processor) ||
-        thread_wait_kind(processor) == WaitKind::FileIo ||
-        thread_wait_kind(processor) == WaitKind::FileRename ||
-        thread_wait_kind(processor) == WaitKind::FilesystemDispatch ||
-        thread_wait_kind(processor) == WaitKind::FileMapping ||
-        thread_wait_kind(processor) == WaitKind::ProcessImage ||
-        thread_wait_kind(processor) == WaitKind::FilePageFault)
+    if (thread_wait_uninterruptible(processor))
         return false;
     while (ready) {
         const auto signal = static_cast<std::uint32_t>(std::countr_zero(ready)) + 1U;

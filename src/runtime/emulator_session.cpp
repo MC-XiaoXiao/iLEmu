@@ -1801,6 +1801,14 @@ void EmulatorSession::run()
             [&scheduler](std::uint32_t pid, std::uint32_t slot) {
                 return scheduler.wake_thread(XnuThreadId { pid, slot });
             });
+        runtime.kernel->set_thread_preemption_handler(
+            [runtime_ptr, &scheduler](std::size_t processor) {
+                const auto info = scheduler.info({ runtime_ptr->kernel->process().pid,
+                    static_cast<std::uint32_t>(processor) });
+                assert(info);
+                if (info->state == XnuThreadState::Running)
+                    runtime_ptr->cpus->cpu(processor).request_guest_preemption();
+            });
         runtime.kernel->set_process_sockets_shutdown_handler(
             [&runtime_index](std::uint32_t pid, std::uint32_t level) {
                 if (auto* target = runtime_index.find(pid))

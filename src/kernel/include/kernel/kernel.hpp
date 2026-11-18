@@ -141,6 +141,7 @@ public:
         std::function<void(std::uint32_t, std::uint32_t)>;
     using ThreadWakeHandler =
         std::function<XnuThreadWakeResult(std::uint32_t, std::uint32_t)>;
+    using ThreadPreemptionHandler = std::function<void(std::size_t)>;
     using ThreadSchedulingStateQuery = std::function<std::optional<XnuThreadState>(
         std::uint32_t, std::uint32_t)>;
     using ThreadStatisticsQuery = std::function<std::optional<XnuThreadStatistics>(
@@ -283,6 +284,10 @@ public:
     {
         thread_wake_handler_ = std::move(handler);
     }
+    void set_thread_preemption_handler(ThreadPreemptionHandler handler)
+    {
+        thread_preemption_handler_ = std::move(handler);
+    }
     void set_thread_scheduling_state_query(ThreadSchedulingStateQuery query)
     {
         thread_scheduling_state_query_ = std::move(query);
@@ -304,7 +309,8 @@ public:
                thread_wait_kind(processor) == WaitKind::FilesystemDispatch ||
                thread_wait_kind(processor) == WaitKind::FileMapping ||
                thread_wait_kind(processor) == WaitKind::FilePageFault ||
-               thread_wait_kind(processor) == WaitKind::ProcessImage;
+               thread_wait_kind(processor) == WaitKind::ProcessImage ||
+               thread_wait_kind(processor) == WaitKind::Exception;
     }
     [[nodiscard]] bool thread_awaits_host(std::size_t processor) const
     {
@@ -1205,6 +1211,7 @@ private:
     [[nodiscard]] WaitRecord& thread_wait_record(std::size_t processor);
     [[nodiscard]] WaitKind thread_wait_kind(std::size_t processor) const;
     bool complete_thread_wait(Cpu& cpu);
+    bool clear_thread_wait(std::size_t processor, WaitResult result);
     bool interrupt_wait_record(Cpu& cpu, WaitResult result);
     void cancel_thread_wait(std::size_t processor);
     void cancel_thread_waits();
@@ -1392,6 +1399,7 @@ private:
     ProcessRunnableHandler process_runnable_handler_;
     ProcessSocketsShutdownHandler process_sockets_shutdown_handler_;
     ThreadWakeHandler thread_wake_handler_;
+    ThreadPreemptionHandler thread_preemption_handler_;
     ThreadSchedulingStateQuery thread_scheduling_state_query_;
     ThreadStatisticsQuery thread_statistics_query_;
     TaskStatisticsQuery task_statistics_query_;

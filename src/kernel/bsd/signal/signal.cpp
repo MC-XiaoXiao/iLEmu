@@ -69,8 +69,7 @@ void CompatibilityKernel::dispatch_bsd_signal_mask(Cpu& cpu, std::uint32_t numbe
     bsd_success(cpu, 0);
     if (broadcast)
         signal_state_.for_each_ready([&](std::size_t target) {
-            if (process_pending_signals(target))
-                cpu.request_guest_preemption();
+            static_cast<void>(process_pending_signals(target));
             refresh_pending_event_processor_locked(target);
         });
 }
@@ -192,19 +191,32 @@ bool CompatibilityKernel::process_pending_signals(std::size_t processor)
         if (waiting && (signal_state_.waiting_for(processor) & bit)) {
             signal_state_.accept_wait_signal(processor, bit);
             finish_signal_wait(*thread_waits_[processor], signal, 0U);
+            if (thread_wake_handler_)
+                static_cast<void>(thread_wake_handler_(process_.pid,
+                    static_cast<std::uint32_t>(processor)));
             continue;
         }
         const auto handler = signal_actions_[signal][0];
         if (handler != darwin::signal::default_action &&
             handler != darwin::signal::ignore_action) {
+            // kern_sig.c: runlocked aborts the selected uthread's PCATCH wait;
+            // signal_setast targets that thread even if a peer sent the signal.
+            if (kind != WaitKind::None && !thread_wait_uninterruptible(processor)) {
+                bool cleared;
+                if (waiting) {
+                    finish_signal_wait(*thread_waits_[processor], std::nullopt,
+                        (signal_actions_[signal][3] & darwin::signal::restart_action_flag)
+                            ? 0U : darwin::error::interrupted);
+                    cleared = true;
+                } else
+                    cleared = clear_thread_wait(processor, WaitResult::Interrupted);
+                if (cleared && thread_wake_handler_)
+                    static_cast<void>(thread_wake_handler_(process_.pid,
+                        static_cast<std::uint32_t>(processor)));
+            }
+            if (thread_preemption_handler_)
+                thread_preemption_handler_(processor);
             refresh_pending_event_processor_locked(processor);
-            if (kind == WaitKind::SignalSuspend &&
-                thread_waits_[processor]->result == WaitResult::Waiting)
-                shared_state_->waitq.clear_wait(*thread_waits_[processor], WaitResult::Interrupted);
-            if (waiting)
-                finish_signal_wait(*thread_waits_[processor], std::nullopt,
-                    (signal_actions_[signal][3] & darwin::signal::restart_action_flag)
-                        ? 0U : darwin::error::interrupted);
             continue;
         }
         signal_state_.consume(processor, bit);
@@ -212,6 +224,8 @@ bool CompatibilityKernel::process_pending_signals(std::size_t processor)
             continue;
         if (default_signal_stops(signal)) {
             transition_signal_stop(true, signal);
+            if (thread_preemption_handler_)
+                thread_preemption_handler_(processor);
             return true;
         }
         exit_process(0, signal);
