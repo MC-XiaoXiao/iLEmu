@@ -1,0 +1,123 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#pragma once
+
+#include "foundation/file_page_cache.hpp"
+#include "foundation/vm_map.hpp"
+
+namespace ilemu {
+
+// Sparse AArch64 guest memory. Mapping intervals reserve virtual addresses,
+// and anonymous pages acquire backing only on the first write.
+class AddressSpace64 {
+public:
+    static constexpr std::uint64_t page_size = guest_memory_page_size;
+    static constexpr std::uint64_t user_page_size = 0x4000;
+    using MappingRegion = VmMap64::MappingRegion;
+    enum class MappingMode { Exclusive, Replace };
+
+    // Map, unmap, and protect round the interval out to whole guest pages.
+    [[nodiscard]] bool map(std::uint64_t address, std::uint64_t size,
+        MemoryPermission permissions, MappingMode mode = MappingMode::Exclusive,
+        VmMappingAttributes attributes = { });
+    [[nodiscard]] std::optional<std::uint64_t> allocate(std::uint64_t size,
+        MemoryPermission permissions, std::uint64_t hint = 0,
+        std::uint64_t alignment = page_size);
+    [[nodiscard]] bool unmap(std::uint64_t address, std::uint64_t size);
+    [[nodiscard]] bool protect(std::uint64_t address, std::uint64_t size,
+        MemoryPermission permissions, bool set_maximum = false,
+        bool copy = false);
+
+    // Private mappings use the common file-page cache until a write detaches
+    // a page. The source descriptor, if supplied, pins the opened file.
+    [[nodiscard]] bool map_file(std::uint64_t address, std::uint64_t size,
+        MemoryPermission permissions, const std::filesystem::path& path,
+        std::uint64_t file_offset, MappingMode mode = MappingMode::Exclusive,
+        int source_descriptor = -1, VmMappingAttributes attributes = { });
+    [[nodiscard]] std::optional<std::uint64_t> allocate_file(std::uint64_t size,
+        MemoryPermission permissions, const std::filesystem::path& path,
+        std::uint64_t file_offset, std::uint64_t hint = 0,
+        int source_descriptor = -1, std::uint64_t alignment = page_size);
+    void clear();
+
+    [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
+        std::uint64_t address) const;
+    [[nodiscard]] std::size_t resident_page_count() const;
+    [[nodiscard]] bool accessible(
+        std::uint64_t address, std::size_t size, MemoryPermission access) const;
+
+    // The loader can populate mapped pages regardless of their permissions.
+    [[nodiscard]] bool copy_in(
+        std::uint64_t address, std::span<const std::byte> data);
+    [[nodiscard]] bool copy_out(std::uint64_t address,
+        std::span<std::byte> data,
+        MemoryPermission access = MemoryPermission::Read) const;
+    // Kernel copyout retains any prefix transferred before a protection fault.
+    [[nodiscard]] bool copy_to_user(std::uint64_t address,
+        std::span<const std::byte> data, std::size_t* transferred = nullptr);
+    [[nodiscard]] std::optional<std::string> read_c_string(
+        std::uint64_t address, std::size_t maximum_size = 4096) const;
+
+    [[nodiscard]] std::optional<std::uint8_t> read8(std::uint64_t address,
+        MemoryPermission access = MemoryPermission::Read) const;
+    [[nodiscard]] std::optional<std::uint16_t> read16(std::uint64_t address,
+        MemoryPermission access = MemoryPermission::Read) const;
+    [[nodiscard]] std::optional<std::uint32_t> read32(std::uint64_t address,
+        MemoryPermission access = MemoryPermission::Read) const;
+    [[nodiscard]] std::optional<std::uint64_t> read64(std::uint64_t address,
+        MemoryPermission access = MemoryPermission::Read) const;
+
+    [[nodiscard]] bool write(
+        std::uint64_t address, std::span<const std::byte> data);
+    [[nodiscard]] bool write8(std::uint64_t address, std::uint8_t value);
+    [[nodiscard]] bool write16(std::uint64_t address, std::uint16_t value);
+    [[nodiscard]] bool write32(std::uint64_t address, std::uint32_t value);
+    [[nodiscard]] bool write64(std::uint64_t address, std::uint64_t value);
+    [[nodiscard]] bool compare_exchange(std::uint64_t address,
+        std::span<const std::byte> expected,
+        std::span<const std::byte> desired);
+
+    [[nodiscard]] std::uint64_t executable_generation() const noexcept
+    {
+        return executable_generation_.load(std::memory_order_acquire);
+    }
+
+private:
+    struct Page {
+        std::shared_ptr<GuestPageBacking> backing;
+        bool file_cached { };
+    };
+    struct FileMapping {
+        std::uint64_t end;
+        std::uint64_t file_offset;
+        std::shared_ptr<GuestFileBacking> backing;
+    };
+
+    [[nodiscard]] bool map_locked(std::uint64_t start, std::uint64_t end,
+        MemoryPermission permissions, MappingMode mode,
+        VmMappingAttributes attributes,
+        std::shared_ptr<GuestFileBacking> file = { });
+    void unmap_locked(std::uint64_t start, std::uint64_t end);
+    void unmap_file_locked(std::uint64_t start, std::uint64_t end);
+    [[nodiscard]] std::optional<std::uint64_t> find_free_range_locked(
+        std::uint64_t size, std::uint64_t hint, std::uint64_t alignment) const;
+
+    [[nodiscard]] bool accessible_locked(
+        std::uint64_t address, std::size_t size, MemoryPermission access) const;
+    [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
+    void read_locked(std::uint64_t address, std::span<std::byte> data) const;
+    void write_locked(std::uint64_t address, std::span<const std::byte> data);
+    [[nodiscard]] bool write_checked(std::uint64_t address,
+        std::span<const std::byte> data, MemoryPermission access);
+    void invalidate_executable() noexcept;
+
+    mutable std::mutex mutex_;
+    VmMap64 vm_map_;
+    std::map<std::uint64_t, FileMapping> file_mappings_;
+    mutable std::map<std::uint64_t, Page> pages_;
+    std::atomic<std::uint64_t> executable_generation_ { 1 };
+};
+
+} // namespace ilemu

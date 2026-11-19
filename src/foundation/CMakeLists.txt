@@ -3,6 +3,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 add_library(ilemu_foundation_memory STATIC
+    memory/address_space64.cpp
     content_identity.cpp
     memory/file_page_cache.cpp
     memory/prepared_file_pages.cpp

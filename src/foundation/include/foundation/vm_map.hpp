@@ -33,10 +33,11 @@ struct VmMappingAttributes {
 // Compact, non-overlapping vm_map-style metadata. Callers retain their own
 // synchronization; this class only owns mapping, protection, and fork
 // inheritance intervals.
-class VmMap {
+template <typename Address>
+class BasicVmMap {
 public:
     struct MappingRegion {
-        std::uint32_t address { };
+        Address address { };
         std::uint64_t end { };
         MemoryPermission permissions { MemoryPermission::None };
         VmInheritance inheritance { VmInheritance::Copy };
@@ -44,25 +45,26 @@ public:
             MemoryPermission::Write | MemoryPermission::Execute };
     };
 
-    void map_or(std::uint32_t start, std::uint64_t end,
+    void map_or(Address start, std::uint64_t end,
         MemoryPermission permissions,
         VmMappingAttributes attributes = {});
-    void unmap(std::uint32_t start, std::uint64_t end);
+    void unmap(Address start, std::uint64_t end);
     enum class ProtectionError { None, Unmapped, ProtectionFailure };
     struct ProtectionResult {
         ProtectionError error { ProtectionError::None };
         bool executable_permissions_changed { };
     };
-    [[nodiscard]] ProtectionResult protect(std::uint32_t start, std::uint64_t end,
+    [[nodiscard]] ProtectionResult protect(Address start, std::uint64_t end,
         MemoryPermission permissions, bool set_maximum = false, bool copy = false);
-    [[nodiscard]] bool inherit(std::uint32_t start, std::uint64_t end,
+    [[nodiscard]] bool inherit(Address start, std::uint64_t end,
         VmInheritance inheritance);
 
     [[nodiscard]] bool accessible(
-        std::uint32_t start, std::uint64_t end, MemoryPermission access) const;
-    [[nodiscard]] bool overlaps(std::uint32_t start, std::uint64_t end) const;
+        Address start, std::uint64_t end, MemoryPermission access) const;
+    [[nodiscard]] bool overlaps(Address start, std::uint64_t end,
+        MemoryPermission access = MemoryPermission::None) const;
     [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
-        std::uint32_t address) const;
+        Address address) const;
     [[nodiscard]] std::size_t page_count(std::uint32_t page_size) const;
     [[nodiscard]] std::size_t region_count() const { return regions_.size(); }
     void clear() { regions_.clear(); }
@@ -77,9 +79,15 @@ private:
     };
 
     void split_at(std::uint64_t point);
-    void coalesce(std::uint32_t start, std::uint64_t end);
+    void coalesce(Address start, std::uint64_t end);
 
-    std::map<std::uint32_t, Region> regions_;
+    std::map<Address, Region> regions_;
 };
+
+using VmMap = BasicVmMap<std::uint32_t>;
+using VmMap64 = BasicVmMap<std::uint64_t>;
+
+extern template class BasicVmMap<std::uint32_t>;
+extern template class BasicVmMap<std::uint64_t>;
 
 } // namespace ilemu

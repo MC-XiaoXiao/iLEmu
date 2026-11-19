@@ -304,8 +304,9 @@ class FileMappingPreparation {
 public:
     [[nodiscard]] static std::shared_ptr<FileMappingPreparation> begin(
         std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
-        std::uint64_t file_offset, std::uint32_t size, int source_descriptor = -1,
-        bool defer_completion = false);
+        std::uint64_t file_offset, std::uint64_t size, int source_descriptor = -1,
+        bool defer_completion = false,
+        std::uint64_t eof_alignment = guest_memory_page_size);
     [[nodiscard]] bool ready() const noexcept;
     [[nodiscard]] bool requires_identity() const noexcept
     {
@@ -563,7 +564,7 @@ public:
     // later page faults. No per-page objects or file contents are created here.
     [[nodiscard]] std::optional<std::shared_ptr<GuestFileBacking>> open_mapping(
         const std::filesystem::path& path, std::uint64_t file_offset,
-        std::uint32_t size,
+        std::uint64_t size,
         std::optional<GuestFileGeneration> expected_generation = std::nullopt,
         std::optional<ContentIdentity> expected_content_identity = std::nullopt,
         std::shared_ptr<const std::vector<std::byte>> immutable_snapshot = { },
@@ -606,12 +607,13 @@ private:
     void publish_pages(PreparedFilePages& prepared, bool shared_vnode);
     [[nodiscard]] std::shared_ptr<FileMappingPreparation> prepare_mapping(
         const std::filesystem::path& path, std::uint64_t file_offset,
-        std::uint32_t size, std::optional<GuestFileGeneration> expected_generation,
+        std::uint64_t size, std::optional<GuestFileGeneration> expected_generation,
         std::optional<ContentIdentity> expected_content_identity,
         std::shared_ptr<const std::vector<std::byte>> immutable_snapshot,
         std::shared_ptr<const ImmutableFileView> immutable_file_view,
         std::shared_ptr<const GuestFileBacking> reusable_mapping,
-        int source_descriptor = -1, bool defer_completion = false);
+        int source_descriptor = -1, bool defer_completion = false,
+        std::uint64_t eof_alignment = guest_memory_page_size);
 
     struct Identity {
         GuestFileGeneration generation;

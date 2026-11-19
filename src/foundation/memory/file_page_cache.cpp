@@ -1956,7 +1956,7 @@ void FilePageCache::set_generation_registry(
 
 std::optional<std::shared_ptr<GuestFileBacking>> FilePageCache::open_mapping(
     const std::filesystem::path& path, std::uint64_t file_offset,
-    std::uint32_t size, std::optional<GuestFileGeneration> expected_generation,
+    std::uint64_t size, std::optional<GuestFileGeneration> expected_generation,
     std::optional<ContentIdentity> expected_content_identity,
     std::shared_ptr<const std::vector<std::byte>> immutable_snapshot,
     std::shared_ptr<const ImmutableFileView> immutable_file_view,
@@ -1975,14 +1975,14 @@ std::optional<std::shared_ptr<GuestFileBacking>> FilePageCache::open_mapping(
 
 std::shared_ptr<FileMappingPreparation> FileMappingPreparation::begin(
     std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
-    std::uint64_t file_offset, std::uint32_t size, int source_descriptor,
-    bool defer_completion)
+    std::uint64_t file_offset, std::uint64_t size, int source_descriptor,
+    bool defer_completion, std::uint64_t eof_alignment)
 {
     if (!cache)
         return { };
     auto preparation = cache->prepare_mapping(
         path, file_offset, size, std::nullopt, std::nullopt, { }, { }, { },
-        source_descriptor, defer_completion);
+        source_descriptor, defer_completion, eof_alignment);
     if (preparation)
         preparation->cache_ = std::move(cache);
     return preparation;
@@ -2020,14 +2020,15 @@ void FileMappingPreparation::commit()
 
 std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     const std::filesystem::path& path, std::uint64_t file_offset,
-    std::uint32_t size, std::optional<GuestFileGeneration> expected_generation,
+    std::uint64_t size, std::optional<GuestFileGeneration> expected_generation,
     std::optional<ContentIdentity> expected_content_identity,
     std::shared_ptr<const std::vector<std::byte>> immutable_snapshot,
     std::shared_ptr<const ImmutableFileView> immutable_file_view,
     std::shared_ptr<const GuestFileBacking> reusable_mapping,
-    int source_descriptor, bool defer_completion)
+    int source_descriptor, bool defer_completion, std::uint64_t eof_alignment)
 {
-    if (size == 0 || file_offset % guest_memory_page_size != 0) {
+    if (size == 0 || eof_alignment == 0 ||
+        file_offset % guest_memory_page_size != 0) {
         return { };
     }
 
@@ -2091,10 +2092,9 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         return { };
     }
     const auto available = file_size - file_offset;
-    const auto page_rounded_available =
-        (available + guest_memory_page_size - 1U) &
-        ~(static_cast<std::uintmax_t>(guest_memory_page_size) - 1U);
-    if (size > page_rounded_available) {
+    const auto remainder = available % eof_alignment;
+    const auto padding = remainder == 0 ? 0 : eof_alignment - remainder;
+    if (size > available && size - available > padding) {
         return { };
     }
     // An immutable view already carries the exact generation and content

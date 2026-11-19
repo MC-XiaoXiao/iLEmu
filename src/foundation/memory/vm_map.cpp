@@ -14,21 +14,29 @@
 namespace ilemu {
 namespace {
 
-    constexpr std::uint64_t address_space_end =
-        std::uint64_t { 1 } << std::numeric_limits<std::uint32_t>::digits;
-
-    [[nodiscard]] bool valid_range(std::uint32_t start, std::uint64_t end)
+    template <typename Address>
+    constexpr std::uint64_t address_space_end()
     {
-        return end > start && end <= address_space_end;
+        constexpr auto limit = std::numeric_limits<Address>::max();
+        if constexpr (limit == std::numeric_limits<std::uint64_t>::max())
+            return limit;
+        return std::uint64_t { limit } + 1;
+    }
+
+    template <typename Address>
+    [[nodiscard]] bool valid_range(Address start, std::uint64_t end)
+    {
+        return end > start && end <= address_space_end<Address>();
     }
 
 } // namespace
 
-void VmMap::split_at(std::uint64_t point)
+template <typename Address>
+void BasicVmMap<Address>::split_at(std::uint64_t point)
 {
-    if (point == 0 || point >= address_space_end || regions_.empty())
+    if (point == 0 || point >= address_space_end<Address>() || regions_.empty())
         return;
-    const auto after = regions_.upper_bound(static_cast<std::uint32_t>(point));
+    const auto after = regions_.upper_bound(static_cast<Address>(point));
     if (after == regions_.begin())
         return;
     const auto containing = std::prev(after);
@@ -36,10 +44,11 @@ void VmMap::split_at(std::uint64_t point)
         return;
     const auto previous = containing->second;
     containing->second.end = point;
-    regions_.emplace(static_cast<std::uint32_t>(point), previous);
+    regions_.emplace(static_cast<Address>(point), previous);
 }
 
-void VmMap::coalesce(std::uint32_t start, std::uint64_t end)
+template <typename Address>
+void BasicVmMap<Address>::coalesce(Address start, std::uint64_t end)
 {
     // Like vm_map_simplify_range, include both neighbours of the changed
     // range. Entries outside it were already coalesced.
@@ -62,8 +71,9 @@ void VmMap::coalesce(std::uint32_t start, std::uint64_t end)
     }
 }
 
-void VmMap::map_or(
-    std::uint32_t start, std::uint64_t end, MemoryPermission permissions,
+template <typename Address>
+void BasicVmMap<Address>::map_or(
+    Address start, std::uint64_t end, MemoryPermission permissions,
     VmMappingAttributes attributes)
 {
     if (!valid_range(start, end))
@@ -79,7 +89,7 @@ void VmMap::map_or(
                 region == regions_.end()
                     ? end
                     : std::min<std::uint64_t>(end, region->first);
-            regions_.emplace_hint(region, static_cast<std::uint32_t>(cursor),
+            regions_.emplace_hint(region, static_cast<Address>(cursor),
                 Region { gap_end, permissions, attributes.inheritance,
                     attributes.maximum_permissions });
             cursor = gap_end;
@@ -93,7 +103,8 @@ void VmMap::map_or(
     coalesce(start, end);
 }
 
-void VmMap::unmap(std::uint32_t start, std::uint64_t end)
+template <typename Address>
+void BasicVmMap<Address>::unmap(Address start, std::uint64_t end)
 {
     if (!valid_range(start, end))
         return;
@@ -105,7 +116,9 @@ void VmMap::unmap(std::uint32_t start, std::uint64_t end)
     }
 }
 
-VmMap::ProtectionResult VmMap::protect(std::uint32_t start, std::uint64_t end,
+template <typename Address>
+typename BasicVmMap<Address>::ProtectionResult BasicVmMap<Address>::protect(
+    Address start, std::uint64_t end,
     MemoryPermission permissions, bool set_maximum, bool copy)
 {
     if (!valid_range(start, end))
@@ -149,8 +162,9 @@ VmMap::ProtectionResult VmMap::protect(std::uint32_t start, std::uint64_t end,
     return result;
 }
 
-bool VmMap::inherit(
-    std::uint32_t start, std::uint64_t end, VmInheritance inheritance)
+template <typename Address>
+bool BasicVmMap<Address>::inherit(
+    Address start, std::uint64_t end, VmInheritance inheritance)
 {
     // XNU vm_map_inherit updates entries and skips unmapped holes.
     if (!valid_range(start, end))
@@ -165,8 +179,9 @@ bool VmMap::inherit(
     return true;
 }
 
-bool VmMap::accessible(
-    std::uint32_t start, std::uint64_t end, MemoryPermission access) const
+template <typename Address>
+bool BasicVmMap<Address>::accessible(
+    Address start, std::uint64_t end, MemoryPermission access) const
 {
     if (!valid_range(start, end))
         return false;
@@ -189,21 +204,29 @@ bool VmMap::accessible(
     return true;
 }
 
-bool VmMap::overlaps(std::uint32_t start, std::uint64_t end) const
+template <typename Address>
+bool BasicVmMap<Address>::overlaps(
+    Address start, std::uint64_t end, MemoryPermission access) const
 {
     if (!valid_range(start, end))
         return false;
     auto region = regions_.lower_bound(start);
-    if (region != regions_.end() && region->first < end)
-        return true;
-    if (region == regions_.begin())
-        return false;
-    --region;
-    return region->second.end > start;
+    if (region != regions_.begin()) {
+        const auto previous = std::prev(region);
+        if (previous->second.end > start &&
+            has_permission(previous->second.permissions, access))
+            return true;
+    }
+    for (; region != regions_.end() && region->first < end; ++region) {
+        if (has_permission(region->second.permissions, access))
+            return true;
+    }
+    return false;
 }
 
-std::optional<VmMap::MappingRegion> VmMap::region_at_or_after(
-    std::uint32_t address) const
+template <typename Address>
+std::optional<typename BasicVmMap<Address>::MappingRegion>
+BasicVmMap<Address>::region_at_or_after(Address address) const
 {
     auto region = regions_.upper_bound(address);
     if (region != regions_.begin()) {
@@ -221,7 +244,8 @@ std::optional<VmMap::MappingRegion> VmMap::region_at_or_after(
         region->second.maximum_permissions };
 }
 
-std::size_t VmMap::page_count(std::uint32_t page_size) const
+template <typename Address>
+std::size_t BasicVmMap<Address>::page_count(std::uint32_t page_size) const
 {
     std::uint64_t count = 0;
     for (const auto& [start, region] : regions_) {
@@ -229,5 +253,8 @@ std::size_t VmMap::page_count(std::uint32_t page_size) const
     }
     return static_cast<std::size_t>(count);
 }
+
+template class BasicVmMap<std::uint32_t>;
+template class BasicVmMap<std::uint64_t>;
 
 } // namespace ilemu
