@@ -2,8 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Recognize the ARM32 EAGL context and dispatch-table calling
-// convention.
+// Recognize the EAGL context and dispatch-table calling conventions.
 
 #pragma once
 
@@ -35,6 +34,23 @@ private:
     explicit EaglContextFirstArm32Profile(std::uint32_t bytes)
         : dispatch_bytes_ { bytes } { }
     std::uint32_t dispatch_bytes_;
+};
+
+// The stock ARM64 macros can call the private context table directly.
+class EaglContextFirstArm64Profile {
+public:
+    [[nodiscard]] static std::optional<EaglContextFirstArm64Profile>
+    from_dispatch_bytes(std::uint32_t bytes);
+    static constexpr std::uint32_t dispatch_bytes = 0x2058;
+    static constexpr std::uint32_t context_offset = 0x20;
+    static constexpr std::uint32_t front_dispatch_offset = 0x28;
+    static constexpr std::uint32_t back_dispatch_offset =
+        front_dispatch_offset + dispatch_bytes;
+
+    [[nodiscard]] std::optional<std::uint32_t> client_api(
+        std::uint64_t flags) const;
+    [[nodiscard]] std::optional<std::uint32_t> dispatch_slot(
+        std::span<const std::byte> arm64_wrapper) const;
 };
 
 } // namespace ilemu

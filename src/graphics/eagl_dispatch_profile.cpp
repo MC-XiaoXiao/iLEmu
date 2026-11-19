@@ -2,8 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Recognize the ARM32 EAGL context and dispatch-table calling
-// convention.
+// Recognize the EAGL context and dispatch-table calling conventions.
 
 #include "graphics/eagl_dispatch_profile.hpp"
 
@@ -98,6 +97,109 @@ std::optional<std::uint32_t> EaglContextFirstArm32Profile::dispatch_slot(
             }
         }
         offset += wide ? 4U : 2U;
+    }
+    return std::nullopt;
+}
+
+std::optional<EaglContextFirstArm64Profile>
+EaglContextFirstArm64Profile::from_dispatch_bytes(std::uint32_t bytes)
+{
+    if (bytes == dispatch_bytes)
+        return EaglContextFirstArm64Profile { };
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> EaglContextFirstArm64Profile::client_api(
+    std::uint64_t flags) const
+{
+    switch (flags & 0x78U) {
+    case 0x10:
+        return 1;
+    case 0x20:
+        return 2;
+    case 0x40:
+        return 3;
+    default:
+        return std::nullopt;
+    }
+}
+
+std::optional<std::uint32_t> EaglContextFirstArm64Profile::dispatch_slot(
+    std::span<const std::byte> code) const
+{
+    constexpr std::uint32_t tpidrro_el0 = 0xd53bd060;
+    constexpr std::uint32_t word_size = sizeof(std::uint32_t);
+    constexpr std::uint32_t pointer_size = sizeof(std::uint64_t);
+    constexpr std::uint32_t register_mask = 31;
+    constexpr std::uint32_t load_mask = 0xffc00000;
+    constexpr std::uint32_t load_x_register = 0xf9400000;
+    const auto words = code.size() / word_size;
+    const auto instruction = [code](std::size_t index) {
+        std::uint32_t result = 0;
+        for (std::size_t i = 0; i < word_size; ++i) {
+            result |=
+                std::to_integer<std::uint32_t>(code[index * word_size + i])
+                << (i * 8U);
+        }
+        return result;
+    };
+    const auto is_load_from = [](std::uint32_t word, std::uint32_t base) {
+        return (word & load_mask) == load_x_register &&
+               ((word >> 5U) & register_mask) == base;
+    };
+    const auto load_offset = [](std::uint32_t word) {
+        return ((word >> 10U) & 0xfffU) * pointer_size;
+    };
+
+    std::optional<std::uint32_t> private_register;
+    std::size_t position = 0;
+    for (; position + 3U < words; ++position) {
+        const auto word = instruction(position);
+        if (word == 0xd65f03c0 || (word & 0xfc000000) == 0x14000000)
+            return std::nullopt;
+        if ((word & ~register_mask) != tpidrro_el0)
+            continue;
+        const auto tls = word & register_mask;
+        // AND Xn, Xn, #~7; LDR private, [Xn,#0xf0]; CBZ private, fallback.
+        if (instruction(position + 1U) != (0x927df000U | (tls << 5U) | tls))
+            return std::nullopt;
+        const auto load = instruction(position + 2U);
+        if (!is_load_from(load, tls) || load_offset(load) != 0xf0U)
+            return std::nullopt;
+        private_register = load & register_mask;
+        if ((instruction(position + 3U) & 0xff00001fU) !=
+            (0xb4000000U | *private_register))
+            return std::nullopt;
+        position += 4U;
+        break;
+    }
+    if (!private_register)
+        return std::nullopt;
+
+    std::array<std::optional<std::uint32_t>, 32> slots;
+    bool passes_context = false;
+    for (; position < words; ++position) {
+        const auto word = instruction(position);
+        if ((word & 0xffdffc1fU) == 0xd61f0000U) { // BR / BLR Xn.
+            if (passes_context)
+                return slots[(word >> 5U) & register_mask];
+            return std::nullopt;
+        }
+        if (word == 0xd65f03c0 || (word & 0xfc000000) == 0x14000000)
+            return std::nullopt;
+        if ((word & load_mask) != load_x_register)
+            continue;
+        const auto destination = word & register_mask;
+        slots[destination].reset();
+        const auto displacement = load_offset(word);
+        const auto from_private = is_load_from(word, *private_register);
+        if (destination == 0)
+            passes_context = from_private && displacement == context_offset;
+        if (from_private && displacement >= front_dispatch_offset &&
+            displacement < back_dispatch_offset) {
+            slots[destination] =
+                (displacement - front_dispatch_offset) / pointer_size;
+        }
     }
     return std::nullopt;
 }

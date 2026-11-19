@@ -1179,9 +1179,8 @@ void GlesResourceStore::update_texture_render_target_generation(
             level->second.host_surface->gpu_generation());
 }
 
-std::uint32_t GlesResourceStore::upload_buffer(AddressSpace& memory,
-    std::uint32_t name, std::uint32_t size, std::uint32_t data,
-    std::uint32_t usage)
+std::uint32_t GlesResourceStore::upload_buffer(std::uint32_t name,
+    std::uint64_t size, std::uint32_t usage, const ReadBuffer& read)
 {
     auto buffer = buffers_.find(name);
     if (name == 0 || buffer == buffers_.end()) {
@@ -1190,35 +1189,30 @@ std::uint32_t GlesResourceStore::upload_buffer(AddressSpace& memory,
     if (size > gles_abi::maximum_resource_bytes) {
         return gles_abi::out_of_memory;
     }
-    std::vector<std::byte> bytes(size);
-    if (data != 0 && size != 0) {
-        const auto source = memory.read_bytes(data, size);
-        if (!source)
-            return gles_abi::invalid_value;
-        bytes = *source;
-    }
+    std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+    if (!bytes.empty() && read && !read(bytes))
+        return gles_abi::invalid_value;
     buffer->second.usage = usage;
     buffer->second.bytes = std::move(bytes);
     return gles_abi::no_error;
 }
 
-std::uint32_t GlesResourceStore::update_buffer(AddressSpace& memory,
-    std::uint32_t name, std::uint32_t offset, std::uint32_t size,
-    std::uint32_t data)
+std::uint32_t GlesResourceStore::update_buffer(std::uint32_t name,
+    std::uint64_t offset, std::uint64_t size, const ReadBuffer& read)
 {
     auto buffer = buffers_.find(name);
     if (name == 0 || buffer == buffers_.end()) {
         return gles_abi::invalid_operation;
     }
     if (offset > buffer->second.bytes.size() ||
-        size > buffer->second.bytes.size() - offset || data == 0) {
+        size > buffer->second.bytes.size() - offset) {
         return gles_abi::invalid_value;
     }
-    const auto source = memory.read_bytes(data, size);
-    if (!source)
+    std::vector<std::byte> source(static_cast<std::size_t>(size));
+    if (!read || !read(source))
         return gles_abi::invalid_value;
-    std::copy(
-        source->begin(), source->end(), buffer->second.bytes.begin() + offset);
+    std::copy(source.begin(), source.end(),
+        buffer->second.bytes.begin() + static_cast<std::ptrdiff_t>(offset));
     return gles_abi::no_error;
 }
 

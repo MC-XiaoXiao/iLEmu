@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -159,12 +160,13 @@ public:
         std::uint32_t level, std::span<const std::uint32_t> pixels);
     void update_texture_render_target_generation(
         std::uint32_t name, std::uint32_t level);
-    [[nodiscard]] std::uint32_t upload_buffer(AddressSpace& memory,
-        std::uint32_t name, std::uint32_t size, std::uint32_t data,
-        std::uint32_t usage);
-    [[nodiscard]] std::uint32_t update_buffer(AddressSpace& memory,
-        std::uint32_t name, std::uint32_t offset, std::uint32_t size,
-        std::uint32_t data);
+    // The ABI adapter copies bytes synchronously. An empty upload source
+    // allocates zeroed storage, as glBufferData does for a null pointer.
+    using ReadBuffer = std::function<bool(std::span<std::byte>)>;
+    [[nodiscard]] std::uint32_t upload_buffer(std::uint32_t name,
+        std::uint64_t size, std::uint32_t usage, const ReadBuffer& read);
+    [[nodiscard]] std::uint32_t update_buffer(std::uint32_t name,
+        std::uint64_t offset, std::uint64_t size, const ReadBuffer& read);
 
     [[nodiscard]] Texture* texture(std::uint32_t name);
     [[nodiscard]] const Texture* texture(std::uint32_t name) const;

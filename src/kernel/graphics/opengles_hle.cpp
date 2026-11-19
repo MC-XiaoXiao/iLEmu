@@ -3589,9 +3589,12 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         const auto binding = target == gles_abi::array_buffer
                                  ? context->bound_array_buffer
                                  : context->bound_element_array_buffer;
-        const auto error = resources_.upload_buffer(call.memory(), binding,
-            static_cast<std::uint32_t>(size), call.argument(2),
-            call.argument(3));
+        const auto data = call.argument(2);
+        const auto error =
+            resources_.upload_buffer(binding, static_cast<std::uint32_t>(size),
+                call.argument(3), [&call, data](std::span<std::byte> bytes) {
+                    return data == 0 || call.memory().copy_out(data, bytes);
+                });
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     });
@@ -3616,9 +3619,13 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         const auto binding = target == gles_abi::array_buffer
                                  ? context->bound_array_buffer
                                  : context->bound_element_array_buffer;
-        const auto error = resources_.update_buffer(call.memory(), binding,
+        const auto data = call.argument(3);
+        const auto error = resources_.update_buffer(binding,
             static_cast<std::uint32_t>(offset),
-            static_cast<std::uint32_t>(size), call.argument(3));
+            static_cast<std::uint32_t>(size),
+            [&call, data](std::span<std::byte> bytes) {
+                return data != 0 && call.memory().copy_out(data, bytes);
+            });
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     });
