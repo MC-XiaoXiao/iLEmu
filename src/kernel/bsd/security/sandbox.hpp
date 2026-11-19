@@ -34,6 +34,7 @@ enum class CallResult {
 
 inline constexpr std::uint32_t check_operation = 2U;
 inline constexpr std::uint32_t named_profile_operation = 1U;
+inline constexpr std::uint32_t register_container_operation = 13U;
 
 using AuditToken = std::array<std::uint32_t, 8>;
 

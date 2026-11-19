@@ -278,6 +278,7 @@ target_link_libraries(ilemu_kernel_bsd_process PRIVATE
 
 add_library(ilemu_kernel_bsd_security STATIC
     bsd/security/code_signing.cpp
+    bsd/security/container_registry.cpp
     bsd/security/csr.cpp
     bsd/security/entropy.cpp
     bsd/security/extensions.cpp
@@ -290,6 +291,10 @@ add_library(iLEmu::kernel_bsd_security ALIAS
 ilemu_configure_module(ilemu_kernel_bsd_security)
 target_link_libraries(ilemu_kernel_bsd_security PRIVATE
     iLEmu::foundation)
+if(TARGET iLEmu::plist)
+    target_link_libraries(ilemu_kernel_bsd_security PRIVATE iLEmu::plist)
+    target_compile_definitions(ilemu_kernel_bsd_security PRIVATE ILEMU_HAS_LIBPLIST=1)
+endif()
 
 add_library(ilemu_kernel_bsd_vm_shared_region STATIC
     bsd/vm/shared_region.cpp

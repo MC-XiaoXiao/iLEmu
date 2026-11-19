@@ -2023,6 +2023,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         }
         const auto operation = static_cast<std::uint32_t>(args[1]);
         if (*policy == "Sandbox") {
+            if (operation == bsd::sandbox::register_container_operation)
+                return set_container_path(args[2]);
             if (operation == bsd::sandbox::named_profile_operation) {
                 return ReturnValue::failure(bsd::sandbox::install_named_arm64(
                     memory_, *shared_state_, pid(), args[2], rootfs_));

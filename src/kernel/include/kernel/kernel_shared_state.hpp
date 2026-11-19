@@ -2074,6 +2074,12 @@ struct KernelSharedState {
     std::map<hfs::HostIdentity,
         std::map<std::string, std::optional<std::vector<std::byte>>>>
         hfs_named_attribute_overrides;
+    struct SeatbeltContainerPath {
+        std::filesystem::path path;
+        hfs::HostIdentity vnode;
+    };
+    // Installd publishes signing-ID metadata under filesystem_mutex.
+    std::map<std::string, SeatbeltContainerPath, std::less<>> seatbelt_container_paths;
     // LaunchServices installs this global XNU VFS table through
     // FSIOC_SET_PACKAGE_EXTS. HFS search/path-package operations consult the
     // extension names independently of the process that registered them.
