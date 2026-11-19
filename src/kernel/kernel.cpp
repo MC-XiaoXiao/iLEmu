@@ -33,11 +33,11 @@
 #include "network/darwin_route_socket.hpp"
 #include "network/dns_configuration_hle.hpp"
 #include "kernel/graphics_services_input.hpp"
-#include "device_state/graphics_services_capabilities.hpp"
 #include "kernel/graphics_services_input_abi.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_bsd_interval_timer.hpp"
 #include "kernel/kernel_clock.hpp"
+#include "kernel/kernel_display_configuration.hpp"
 #include "kernel/kernel_iokit.hpp"
 #include "kernel/kernel_iokit_camera.hpp"
 #include "kernel/kernel_iokit_display.hpp"
@@ -417,7 +417,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         });
     if (!parent) {
         auto resolved = std::move(*configuration);
-        shared_state_->display_console.configure(resolved.version);
+        configure_kernel_display(*shared_state_, rootfs_, device_model_);
         shared_state_->darwin_kernel_identity = std::move(resolved.identity);
         configure_darwin_notify_state();
         shared_state_->device_product_type =
@@ -429,22 +429,9 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         shared_state_->device_model_number =
             device_model_.identity.model_number;
         shared_state_->device_ram_bytes = device_model_.memory.ram_bytes;
-        shared_state_->graphics_services_capability_memory =
-            make_graphics_services_capability_memory(rootfs_, device_model_);
         shared_state_->device_cpu_type = mach_cpu_type_for_architecture(
             arm_architecture_for_model(device_model_.processor.model));
-        shared_state_->graphics_accelerator = device_model_.screen.accelerator;
         shared_state_->audio_hardware_profile = device_model_.audio;
-        shared_state_->graphics_driver_bundle =
-            device_model_.screen.resolve_driver_bundle(rootfs_);
-        shared_state_->framebuffer_service_class =
-            (resolved.version >= DarwinGeneration::Ios7)
-                ? "AppleCLCD"
-                : std::string {
-                      device_model_.screen.framebuffer_service_class
-                  };
-        shared_state_->external_framebuffer =
-            device_model_.screen.external_framebuffer;
         shared_state_->ambient_light_sensor =
             device_model_.ambient_light_sensor;
         shared_state_->apple_key_store_available =

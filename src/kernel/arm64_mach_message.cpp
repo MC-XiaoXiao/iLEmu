@@ -11,6 +11,7 @@
 #include "kernel/kernel_mach_ipc.hpp"
 #include "kernel/mach_descriptor_transport.hpp"
 #include "mach/mig_wire_abi.hpp"
+#include "iokit/arm64_display.hpp"
 
 #include "mach/host/information.hpp"
 #include "mach/host/service_ports.hpp"
@@ -273,7 +274,8 @@ namespace {
 
     std::optional<std::uint32_t> dispatch_kernel_message(
         KernelSharedState& state, AddressSpace64& memory,
-        const DeviceModel& device, Output& output, Message& request)
+        const DeviceModel& device, Output& output, const ProcessContext& process,
+        Message& request)
     {
         const auto id =
             read_little_word(request.bytes, header_identifier_offset);
@@ -304,6 +306,9 @@ namespace {
             return host_mig::Information::dispatch_locked(memory, state,
                 device.processor.topology.logical_cpu_count,
                 device.memory.usable_ram_bytes, request.destination, request);
+        if (kernel_iokit::dispatch_arm64_display_locked(
+                memory, state, process, request))
+            return 0;
         output.line(
             "[arm64] unimplemented kernel MIG id=" + std::to_string(id));
         const std::array<std::uint32_t, 3> reply { 0, 1, darwin::mig::bad_id };
@@ -409,7 +414,7 @@ namespace {
                 message.destination_send_once_object.reset();
             }
             static_cast<void>(dispatch_kernel_message(
-                state, memory, device, output, message));
+                state, memory, device, output, process, message));
         } else {
             state.enqueue_mach_message_locked(
                 message.destination, std::move(message));

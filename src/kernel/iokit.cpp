@@ -46,6 +46,7 @@
 
 #include "iokit/battery.hpp"
 #include "iokit/connect_method.hpp"
+#include "iokit/arm64_display.hpp"
 #include "iokit/diagnostic_data.hpp"
 #include "iokit/display/backlight.hpp"
 #include "iokit/environment.hpp"
@@ -1109,6 +1110,14 @@ namespace {
     }
 
 } // namespace
+
+std::deque<std::uint32_t> kernel_iokit::matching_services_locked(
+    KernelSharedState& state, std::span<const std::byte> matching)
+{
+    std::deque<std::uint32_t> services;
+    populate_matching_services_locked(state, matching, services);
+    return services;
+}
 
 std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
     Output& output, KernelSharedState& shared_state, ProcessContext& process,

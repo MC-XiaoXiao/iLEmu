@@ -42,6 +42,15 @@ namespace kernel_iokit::display {
         std::uint32_t scalar_output_capacity,
         std::uint32_t inband_output_capacity = 0U);
 
+    // The queued Mach transport has already acquired mach_mutex.
+    [[nodiscard]] std::optional<MethodResult> dispatch_connect_method_locked(
+        KernelSharedState& state, const ProcessContext& process,
+        std::uint32_t connection_object, std::uint32_t selector,
+        std::span<const std::uint64_t> scalar_input,
+        std::span<const std::byte> inband_input,
+        std::uint32_t scalar_output_capacity,
+        std::uint32_t inband_output_capacity);
+
     [[nodiscard]] std::optional<std::uint32_t> handle_notification_port_request(
         AddressSpace& memory, Output& output, KernelSharedState& state,
         ProcessContext& process, std::uint32_t message_id,

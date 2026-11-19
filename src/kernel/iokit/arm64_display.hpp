@@ -1,0 +1,24 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#pragma once
+
+#include "kernel/kernel_shared_state.hpp"
+
+namespace ilemu {
+
+class AddressSpace64;
+
+namespace kernel_iokit {
+
+    // Callers hold state.mach_mutex.
+    std::deque<std::uint32_t> matching_services_locked(
+        KernelSharedState& state, std::span<const std::byte> matching);
+
+    bool dispatch_arm64_display_locked(AddressSpace64& memory,
+        KernelSharedState& state, const ProcessContext& process,
+        KernelSharedState::MachMessage& request);
+
+} // namespace kernel_iokit
+} // namespace ilemu
