@@ -29,6 +29,7 @@
 #include "mach/port/peek.hpp"
 #include "mach/port/queries.hpp"
 #include "mach/support.hpp"
+#include "mach/task/enumeration.hpp"
 #include "mach/task/exception_ports.hpp"
 #include "mach/task/registered_ports.hpp"
 #include "mach/task/semaphore.hpp"
@@ -356,6 +357,20 @@ namespace {
             task_mig::RegisteredPorts::handles(id))
             return task_mig::RegisteredPorts::dispatch_locked(
                 state, request.destination, request);
+        if (task_mig::Enumeration::handles(id)) {
+            const auto target = state.task_port_pids.find(request.destination);
+            const auto reply = request.reply_object
+                ? state.mach_port_objects.lookup(*request.reply_object)
+                : std::nullopt;
+            if (request.destination_send_object != request.destination ||
+                target == state.task_port_pids.end() || target->second != process.pid ||
+                !reply || reply->receive_owner != process.pid) {
+                return mach_ipc::enqueue_kernel_reply_locked(state, request, id,
+                    std::array { 0U, 1U, darwin::mach::invalid_argument });
+            }
+            return task_mig::Enumeration::dispatch_locked(
+                state, request.destination, request);
+        }
         if (state.task_port_pids.contains(request.destination) &&
             task_mig::Semaphore::handles(id))
             return task_mig::Semaphore::dispatch_locked(
