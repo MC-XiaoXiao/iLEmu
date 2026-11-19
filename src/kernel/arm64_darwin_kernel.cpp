@@ -8,6 +8,7 @@
 
 #include "bsd/hfs_disk_device.hpp"
 #include "bsd/audit_session.hpp"
+#include "bsd/platform.hpp"
 #include "bsd/process/io_policy.hpp"
 #include "bsd/process/resource_monitor.hpp"
 #include "bsd/security/sandbox.hpp"
@@ -1594,16 +1595,35 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 413: // sendto_nocancel
         return socket_call(number, args);
     case 116: {
-        const auto now = shared_state_->clock.wall_time();
-        std::array<std::byte, 16> data { };
-        encode(data, 0, now / nanoseconds_per_second);
-        encode(data, 8, static_cast<std::uint32_t>(
-                            now % nanoseconds_per_second / 1000U));
-        std::array<std::byte, 8> timezone { };
-        if ((args[0] != 0 && !memory_.copy_to_user(args[0], data)) ||
-            (args[1] != 0 && !memory_.copy_to_user(args[1], timezone)))
+        const std::array<std::byte, 8> timezone { };
+        if (shared_state_->darwin_version >= DarwinGeneration::Ios10) {
+            const auto now = shared_state_->clock.wall_time();
+            std::array<std::byte, 16> data { };
+            encode(data, 0, now / nanoseconds_per_second);
+            encode(data, 8, static_cast<std::uint32_t>(
+                                now % nanoseconds_per_second / 1000U));
+            if ((args[0] != 0 && !memory_.copy_to_user(args[0], data)) ||
+                (args[1] != 0 && !memory_.copy_to_user(args[1], timezone)))
+                return ReturnValue::failure(error::bad_address);
+            return { };
+        }
+        if (args[1] != 0 && !memory_.copy_to_user(args[1], timezone))
             return ReturnValue::failure(error::bad_address);
-        return { };
+        if (args[0] == 0)
+            return { };
+        // Darwin 13's libSystem stores the return registers in the timeval.
+        const auto now = shared_state_->clock.wall_time();
+        return { now / nanoseconds_per_second,
+            now % nanoseconds_per_second / 1000U };
+    }
+    case darwin::syscall::get_host_uuid: {
+        std::array<std::byte, 16> timeout { };
+        if (args[1] == 0 || !memory_.copy_out(args[1], timeout))
+            return ReturnValue::failure(error::bad_address);
+        const auto uuid = kernel_bsd::platform::uuid(device_);
+        return memory_.copy_to_user(args[0], uuid)
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::bad_address);
     }
     case 153:
     case 414:
