@@ -100,6 +100,10 @@ public:
     [[nodiscard]] int exit_status() const;
     [[nodiscard]] std::uint32_t termination_signal() const;
     [[nodiscard]] std::uint32_t pid() const;
+    [[nodiscard]] std::optional<std::uint32_t> shared_cache_slide() const
+    {
+        return shared_region_.mapped_slide();
+    }
     [[nodiscard]] std::optional<Arm64ProcessRequest> take_process_request();
     [[nodiscard]] std::optional<Arm64ShutdownRequest> take_shutdown_request();
     [[nodiscard]] std::optional<Arm64ProcessSignal> take_process_signal();

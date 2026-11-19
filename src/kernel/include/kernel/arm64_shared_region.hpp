@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 
 namespace ilemu {
 
@@ -18,6 +19,7 @@ public:
     void reset();
     void inherit_from(const Arm64SharedRegion& parent);
     [[nodiscard]] int check(std::uint64_t destination) const;
+    [[nodiscard]] std::optional<std::uint32_t> mapped_slide() const;
     [[nodiscard]] int map(const std::filesystem::path& file, std::uint32_t count,
         std::uint64_t records, std::uint32_t slide, std::uint64_t slide_info,
         std::uint64_t slide_size, int source_descriptor = -1);

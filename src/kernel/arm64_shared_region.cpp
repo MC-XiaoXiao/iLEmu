@@ -156,6 +156,14 @@ int Arm64SharedRegion::check(std::uint64_t destination) const
     return memory_.write64(destination, start_) ? 0 : darwin::error::bad_address;
 }
 
+std::optional<std::uint32_t> Arm64SharedRegion::mapped_slide() const
+{
+    const std::scoped_lock lock { mutex_ };
+    if (start_ == 0)
+        return std::nullopt;
+    return slide_;
+}
+
 int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t count,
     std::uint64_t records, std::uint32_t slide, std::uint64_t slide_info,
     std::uint64_t slide_size, int source_descriptor)

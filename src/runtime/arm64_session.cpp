@@ -57,7 +57,8 @@ namespace {
     constexpr auto nanoseconds_per_second =
         VirtualClock::nanoseconds_per_second;
     constexpr std::uint32_t initial_pid = 1U;
-    constexpr std::uint32_t shared_region_map_and_slide = 438U;
+    constexpr std::int32_t shared_region_check = 294;
+    constexpr std::int32_t shared_region_map_and_slide = 438;
     constexpr std::uint32_t bad_executable = 85U;
     constexpr std::uint32_t bad_architecture = 86U;
     constexpr std::uint32_t carry_flag = 1U << 29U;
@@ -834,17 +835,23 @@ namespace {
             if (result.svc && !kernel.exited() &&
                 !process.gles.dispatch(*process.memory, state, *result.svc, pid,
                     slot, *shared_->arm64_display)) {
-                const auto slide = static_cast<std::uint32_t>(state.x[3]);
+                // Stock dyld invokes these calls through BSD __syscall.
+                const auto number = static_cast<std::int32_t>(state.x[16]);
+                const auto bsd_selector = number == 0
+                    ? static_cast<std::int32_t>(state.x[0]) : number;
                 process.last_svc = SupervisorCall {
-                    .number = static_cast<std::int32_t>(state.x[16]),
+                    .number = number,
                     .immediate = *result.svc,
                     .pc = state.pc - 4U,
                     .thread = slot,
                 };
                 kernel.dispatch(cpu, *result.svc);
-                if (process.last_svc->number == shared_region_map_and_slide &&
-                    (state.pstate & carry_flag) == 0)
-                    install_gles(process, slide);
+                if ((bsd_selector == shared_region_map_and_slide ||
+                        bsd_selector == shared_region_check) &&
+                    (state.pstate & carry_flag) == 0) {
+                    if (const auto slide = kernel.shared_cache_slide())
+                        install_gles(process, *slide);
+                }
                 shutdown = kernel.take_shutdown_request();
                 present_frame();
                 if (const auto started = kernel.take_started_thread())
