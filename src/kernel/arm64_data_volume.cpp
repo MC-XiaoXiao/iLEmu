@@ -21,8 +21,14 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <limits>
+#if defined(__linux__)
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #include <set>
 #include <span>
 #include <sys/stat.h>
@@ -207,6 +213,38 @@ namespace {
             result |= O_DIRECTORY;
         return result;
     }
+
+#if defined(__linux__)
+    // KEEP_SIZE reservations may allocate extents past the logical EOF.
+    std::optional<std::uint64_t> end_of_allocated_extents(
+        int fd, std::uint64_t starting_offset)
+    {
+        constexpr std::uint32_t capacity = 8;
+        alignas(fiemap) std::array<std::byte,
+            sizeof(fiemap) + capacity * sizeof(fiemap_extent)> storage { };
+        auto* request = reinterpret_cast<fiemap*>(storage.data());
+        auto end = starting_offset;
+        for (;;) {
+            request->fm_start = end;
+            request->fm_length = std::numeric_limits<std::uint64_t>::max() - end;
+            request->fm_flags = FIEMAP_FLAG_SYNC;
+            request->fm_extent_count = capacity;
+            if (::ioctl(fd, FS_IOC_FIEMAP, request) < 0)
+                return std::nullopt;
+            if (request->fm_mapped_extents == 0)
+                return end;
+            const auto& last = request->fm_extents[request->fm_mapped_extents - 1U];
+            if (last.fe_length >= std::numeric_limits<std::uint64_t>::max() - last.fe_logical ||
+                last.fe_logical + last.fe_length <= end) {
+                errno = EIO;
+                return std::nullopt;
+            }
+            end = last.fe_logical + last.fe_length;
+            if ((last.fe_flags & FIEMAP_EXTENT_LAST) != 0)
+                return end;
+        }
+    }
+#endif
 
 } // namespace
 
@@ -583,6 +621,108 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
     cached.observe(*metadata);
     cached.change_time = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
     return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::preallocate_file(const Arguments& args)
+{
+    constexpr std::uint32_t allocate_contiguous = 0x02U;
+    constexpr std::uint32_t allocate_all = 0x04U;
+    constexpr std::uint32_t physical_eof_mode = 3U;
+    constexpr std::uint32_t volume_position_mode = 4U;
+    const auto found = files_.find(signed_word(args[0]));
+    if (found == files_.end() || found->second.descriptor() < 0 ||
+        (found->second.status_flags & flags::access_mode) == flags::read_only)
+        return ReturnValue::failure(error::bad_file_descriptor);
+
+    // Darwin fstore_t has two 32-bit fields followed by three signed off_t
+    // fields. XNU copies the entire record back after VNOP_ALLOCATE.
+    std::array<std::byte, 32> record { };
+    if (!memory_.copy_out(args[2], record))
+        return ReturnValue::failure(error::bad_address);
+    std::uint32_t options, mode;
+    std::int64_t offset, requested;
+    std::memcpy(&options, record.data(), sizeof(options));
+    std::memcpy(&mode, record.data() + 4, sizeof(mode));
+    std::memcpy(&offset, record.data() + 8, sizeof(offset));
+    std::memcpy(&requested, record.data() + 16, sizeof(requested));
+    if ((mode == physical_eof_mode && offset != 0) ||
+        (mode == volume_position_mode && offset <= 0) ||
+        (mode != physical_eof_mode && mode != volume_position_mode))
+        return ReturnValue::failure(error::invalid_argument);
+
+    const auto finish = [&](std::uint32_t status, std::uint64_t bytes = 0) {
+        std::memcpy(record.data() + 24, &bytes, sizeof(bytes));
+        const auto copied = memory_.copy_to_user(args[2], record);
+        return ReturnValue::failure(status != 0 ? status : copied ? 0U : error::bad_address);
+    };
+    const auto& file = found->second;
+    const auto fd = file.descriptor();
+    const auto label = seatbelt_label();
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    if (const auto status = check_seatbelt_fd_locked(label, "file-write-data", file))
+        return finish(status);
+
+    struct stat before { };
+    if (::fstat(fd, &before) != 0)
+        return finish(file_error());
+    if (!S_ISREG(before.st_mode))
+        return finish(error::is_directory);
+    if (requested < 0)
+        return finish(error::invalid_argument);
+    if (!writable_guest_path(file.path))
+        return finish(readonly_filesystem);
+    if (const auto metadata = guest_vnode_metadata_locked(file.path, true, fd);
+        metadata && (metadata->flags & 0x0006'0006U) != 0)
+        return finish(error::operation_not_permitted);
+
+#if defined(__linux__)
+    const auto& volume = hfs_volumes_.for_host_path(file.path);
+    const auto block_size = static_cast<std::uint64_t>(volume.block_size);
+    const auto round_up = [block_size](std::uint64_t bytes) {
+        return ((bytes + block_size - 1U) / block_size) * block_size;
+    };
+    const auto volume_size = block_size * volume.total_blocks;
+    if (static_cast<std::uint64_t>(before.st_size) > volume_size)
+        return finish(error::no_space_on_device);
+    const auto physical_end = end_of_allocated_extents(
+        fd, round_up(static_cast<std::uint64_t>(before.st_size)));
+    if (!physical_end)
+        return finish(errno == EOPNOTSUPP || errno == ENOTTY ? error::not_supported : file_error());
+    if (*physical_end > volume_size)
+        return finish(error::no_space_on_device);
+    const auto start = round_up(*physical_end);
+    const auto goal = static_cast<std::uint64_t>(requested);
+    if (mode == volume_position_mode && goal < start)
+        return finish(error::invalid_argument);
+    const auto additional = mode == physical_eof_mode ? goal : goal - start;
+    if (additional == 0)
+        return finish(0);
+    // The host cannot guarantee one contiguous physical extent. ENOSPC
+    // permits the same unqualified retry callers use on fragmented HFS.
+    if ((options & allocate_contiguous) != 0)
+        return finish(error::no_space_on_device);
+    const auto length = round_up(additional);
+    if (start > volume_size || length > volume_size - start)
+        return finish(error::no_space_on_device);
+    const auto start_offset = static_cast<off_t>(start);
+    const auto allocation_length = static_cast<off_t>(length);
+    // F_VOLPOSMODE supplies a placement hint. The host chooses extents while
+    // the guest EOF is unchanged.
+    if (::fallocate(fd, FALLOC_FL_KEEP_SIZE, start_offset, allocation_length) == 0)
+        return finish(0, length);
+    const auto host_error = errno;
+    if ((options & allocate_all) != 0 && host_error == ENOSPC)
+        static_cast<void>(::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+            start_offset, allocation_length));
+    struct stat after { };
+    const auto actual = ::fstat(fd, &after) == 0 && after.st_blocks > before.st_blocks
+        ? std::min<std::uint64_t>(length,
+              static_cast<std::uint64_t>(after.st_blocks - before.st_blocks) * 512U)
+        : 0U;
+    return finish(host_error == EOPNOTSUPP ? error::not_supported : file_error(host_error), actual);
+#else
+    return finish(error::not_supported);
+#endif
 }
 
 // The data tree uses the same storage convention as FirmwareStorage: host

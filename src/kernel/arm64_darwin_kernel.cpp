@@ -5,6 +5,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "arm64_network_socket.hpp"
 #include "arm64_signal_context.hpp"
+#include "bsd/debug/tracing.hpp"
 #include "bsd/posix_shared_memory.hpp"
 #include "bsd/vm/protection.hpp"
 
@@ -729,6 +730,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
     if (operation == fcntl_command::get_protection_class ||
         operation == fcntl_command::set_protection_class)
         return file_protection(operation, args);
+    if (operation == fcntl_command::preallocate)
+        return preallocate_file(args);
     if (operation == 51U) // F_FULLFSYNC
         return mutate_file(95U, args);
     if (operation == fcntl_command::set_record_lock ||
@@ -1579,6 +1582,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { process_->effective_uid };
     case darwin::syscall::ptrace:
         return ptrace(args);
+    case darwin::syscall::kdebug_trace:
+        return ReturnValue::failure(bsd::debug::trace_status);
     case 33: { // access
         const auto mode = static_cast<std::uint32_t>(args[1]);
         if ((mode & ~7U) != 0)

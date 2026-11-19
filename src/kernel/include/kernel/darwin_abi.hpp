@@ -105,6 +105,7 @@ namespace fcntl_command {
     inline constexpr std::uint32_t get_record_lock = 7;
     inline constexpr std::uint32_t set_record_lock = 8;
     inline constexpr std::uint32_t set_record_lock_wait = 9;
+    inline constexpr std::uint32_t preallocate = 42;
     inline constexpr std::uint32_t set_ofd_lock = 90;
     inline constexpr std::uint32_t set_ofd_lock_wait = 91;
     inline constexpr std::uint32_t get_ofd_lock = 92;
@@ -312,6 +313,7 @@ namespace syscall {
     inline constexpr std::uint32_t update_file_times_fd = 139;
     inline constexpr std::uint32_t code_signing_operations = 169;
     inline constexpr std::uint32_t code_signing_audit_operations = 170;
+    inline constexpr std::uint32_t kdebug_trace = 180;
     inline constexpr std::uint32_t set_group_id = 181;
     inline constexpr std::uint32_t set_effective_group_id = 182;
     inline constexpr std::uint32_t set_effective_user_id = 183;

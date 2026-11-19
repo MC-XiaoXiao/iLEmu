@@ -378,6 +378,7 @@ private:
         std::uint32_t type, std::uint32_t mode,
         std::optional<std::uint32_t> protection = std::nullopt);
     ReturnValue fcntl(const Arguments& args);
+    ReturnValue preallocate_file(const Arguments& args);
     ReturnValue fileport(std::uint32_t number, const Arguments& args);
     ReturnValue extended_attribute(std::uint32_t number, const Arguments& args);
     ReturnValue filesystem_control(const Arguments& args);
