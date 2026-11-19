@@ -7,6 +7,7 @@
 #include "bsd/hfs_disk_device.hpp"
 #include "bsd/filesystem/guest_file_security.hpp"
 #include "bsd/posix_shared_memory.hpp"
+#include "bsd/security/sandbox.hpp"
 #include "bsd/support.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
@@ -250,6 +251,65 @@ std::optional<hfs::Metadata> Arm64DarwinKernel::guest_vnode_metadata_locked(
     return metadata;
 }
 
+Arm64DarwinKernel::SeatbeltLabel Arm64DarwinKernel::seatbelt_label() const
+{
+    return bsd::sandbox::active_profile(*shared_state_, pid());
+}
+
+std::uint32_t Arm64DarwinKernel::check_seatbelt_vnode(const SeatbeltLabel& label,
+    std::string_view operation, const std::filesystem::path& host,
+    std::optional<std::uint32_t> mode, bool known_missing) const
+{
+    if (!label)
+        return 0;
+    const auto relative = host.lexically_relative(rootfs_);
+    if (!host.is_absolute() || relative.empty() || *relative.begin() == "..")
+        return error::operation_not_permitted;
+    const auto guest = ("/" / relative).lexically_normal().generic_string();
+    return bsd::sandbox::evaluate(label, {
+        .operation = operation,
+        .guest_path = guest,
+        .file_mode = mode ? std::optional { static_cast<std::uint16_t>(*mode & 07777U) }
+                          : std::nullopt,
+        .known_missing_vnode = known_missing,
+    });
+}
+
+std::uint32_t Arm64DarwinKernel::check_seatbelt_fd_locked(const SeatbeltLabel& label,
+    std::string_view operation, const OpenFile& file) const
+{
+    if (!label)
+        return 0;
+    const auto descriptor = file.descriptor();
+    if (const auto disk = bsd::hfs_disk::partition(file.guest_path);
+        disk && file.path == disk->backing(rootfs_)) {
+        return check_seatbelt_vnode(label, operation,
+            rootfs_ / std::filesystem::path(file.guest_path).relative_path(),
+            bsd::hfs_disk::node_mode);
+    }
+    if ((file.path == "/dev/null" &&
+            (file.guest_path == "/dev/null" || file.guest_path == "/dev/console")) ||
+        (file.path == "/dev/urandom" &&
+            (file.guest_path == "/dev/random" || file.guest_path == "/dev/urandom"))) {
+        return check_seatbelt_vnode(label, operation,
+            rootfs_ / std::filesystem::path(file.guest_path).relative_path(), 0666U);
+    }
+
+    // The saved pathname may name a different vnode after rename or unlink.
+    // Derive the current path from the open description and verify identity.
+    std::error_code ec;
+    const auto target = std::filesystem::read_symlink(
+        std::filesystem::path { "/proc/self/fd" } / std::to_string(descriptor), ec);
+    struct stat opened { }, linked { };
+    if (ec || ::fstat(descriptor, &opened) != 0 ||
+        ::lstat(target.c_str(), &linked) != 0 ||
+        opened.st_dev != linked.st_dev || opened.st_ino != linked.st_ino)
+        return error::operation_not_permitted;
+    const auto metadata = guest_vnode_metadata_locked(target, true, descriptor);
+    return check_seatbelt_vnode(
+        label, operation, target, metadata ? metadata->mode : opened.st_mode);
+}
+
 std::uint32_t Arm64DarwinKernel::check_guest_search_locked(
     const std::filesystem::path& host) const
 {
@@ -320,6 +380,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
                                  *name != bsd::file_security::attribute_name))
             return ReturnValue::failure(error::operation_not_permitted);
     }
+    const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const auto host = resolve_guest_path(*path, follow);
     if (host.empty())
@@ -329,6 +390,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     const auto metadata = guest_vnode_metadata_locked(host, follow);
     if (!metadata)
         return ReturnValue::failure(error::no_entry);
+    if (const auto status = check_seatbelt_vnode(label,
+            writing ? "file-write-xattr" : "file-read-xattr", host, metadata->mode))
+        return ReturnValue::failure(status);
     if (writing && !writable_guest_path(host))
         return ReturnValue::failure(readonly_filesystem);
     if (!guest_vnode_allows(*metadata, writing ? W_OK : R_OK))
@@ -454,10 +518,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_stat_descriptor(
     const auto basic = stat(339U, args);
     if (basic.error != 0 || args[2] == 0)
         return basic;
+    const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     std::optional<std::vector<std::byte>> security;
     const auto file = files_.find(signed_word(args[0]));
     if (file != files_.end() && !file->second.description->posix_shared_memory) {
+        if (const auto status = check_seatbelt_fd_locked(label, "file-read-xattr", file->second))
+            return ReturnValue::failure(status);
         const auto metadata = hfs_metadata_.query(
             file->second.path, true, false, file->second.descriptor());
         if (metadata)
@@ -482,6 +549,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
         file->second.description->posix_semaphore)
         return ReturnValue::failure(error::bad_file_descriptor);
     const auto& opened = file->second;
+    const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const auto metadata = guest_vnode_metadata_locked(
         opened.path, true, opened.descriptor());
@@ -489,6 +557,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
         return ReturnValue::failure(error::no_entry);
     if (metadata->object_type != 1U && !S_ISDIR(metadata->mode))
         return ReturnValue::failure(error::invalid_argument);
+    if (const auto status = check_seatbelt_fd_locked(label,
+            operation == darwin::fcntl_command::get_protection_class
+                ? "file-read-xattr" : "file-write-xattr", opened))
+        return ReturnValue::failure(status);
     auto& overrides = shared_state_->hfs_metadata_overrides;
     if (operation == darwin::fcntl_command::get_protection_class)
         return { metadata->data_protection_class };
@@ -584,6 +656,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             process_->resource_limits[darwin::resource::open_files].current)
         return ReturnValue::failure(error::too_many_open_files);
 
+    const auto label = seatbelt_label();
     const std::scoped_lock filesystem_lock { shared_state_->filesystem_mutex };
     const bool exclusive = (guest_flags & (flags::create | flags::exclusive)) ==
                            (flags::create | flags::exclusive);
@@ -633,6 +706,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     const bool virtual_null = guest == "/dev/null" || guest == "/dev/console";
     const bool virtual_random =
         guest == "/dev/random" || guest == "/dev/urandom";
+    const auto check_open = [&](std::uint32_t vnode_mode) {
+        if (access != flags::write_only) {
+            if (const auto status = check_seatbelt_vnode(label, "file-read-data", host, vnode_mode))
+                return status;
+        }
+        return writes ? check_seatbelt_vnode(label, "file-write-data", host, vnode_mode) : 0U;
+    };
     auto where = host;
     Descriptor descriptor;
     bool filesystem_vnode = false;
@@ -652,6 +732,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         }
         if (!wheel)
             return ReturnValue::failure(error::permission_denied);
+        if (const auto status = check_open(bsd::hfs_disk::node_mode))
+            return ReturnValue::failure(status);
 
         where = disk->backing(rootfs_);
         descriptor.reset(::open(
@@ -666,6 +748,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             return ReturnValue::failure(error::file_exists);
         if (virtual_random && writes)
             return ReturnValue::failure(error::permission_denied);
+        if (const auto status = check_open(0666U))
+            return ReturnValue::failure(status);
         where = virtual_null ? "/dev/null" : "/dev/urandom";
         descriptor.reset(
             ::open(where.c_str(), host_flags & ~(O_CREAT | O_EXCL | O_TRUNC)));
@@ -706,11 +790,29 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             return ReturnValue::failure(file_error());
         const auto parent = anchor->parent.get();
         const auto* name = anchor->name.c_str();
+        bool existing_vnode = false;
+        if (label) {
+            struct stat status { };
+            existing_vnode = ::fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW) == 0;
+            if (existing_vnode) {
+                if (exclusive)
+                    return ReturnValue::failure(error::file_exists);
+                const auto metadata = guest_vnode_metadata_locked(host, follow);
+                if (const auto denied = check_open(metadata ? metadata->mode : status.st_mode))
+                    return ReturnValue::failure(denied);
+            } else if (errno != ENOENT || !creates || !writable) {
+                return ReturnValue::failure(creates && !writable && errno == ENOENT
+                        ? readonly_filesystem : file_error());
+            } else if (const auto denied = check_seatbelt_vnode(
+                           label, "file-write-create", host, std::nullopt, true)) {
+                return ReturnValue::failure(denied);
+            }
+        }
         bool created = false;
-        if (creates && writable) {
+        if (creates && writable && !existing_vnode) {
             descriptor.reset(::openat(parent, name, host_flags | O_EXCL, 0600));
             created = static_cast<bool>(descriptor);
-            if (!created && (errno != EEXIST || exclusive))
+            if (!created && (errno != EEXIST || exclusive || label))
                 return ReturnValue::failure(file_error());
         }
         if (!descriptor) {
@@ -974,6 +1076,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
                                         : error::bad_file_descriptor);
     }
 
+    const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const auto descriptor = file->second.descriptor();
     struct stat opened { };
@@ -996,6 +1099,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
         return ReturnValue::failure(file_error());
     if (opened.st_dev != linked.st_dev || opened.st_ino != linked.st_ino)
         return ReturnValue::failure(error::no_entry);
+    if (label) {
+        const auto metadata = guest_vnode_metadata_locked(target, true, descriptor);
+        if (const auto status = check_seatbelt_vnode(label, "file-read-metadata",
+                target, metadata ? metadata->mode : opened.st_mode))
+            return ReturnValue::failure(status);
+    }
 
     if (process_->effective_uid != 0) {
         const auto metadata = hfs_metadata_.query(target, true, false, descriptor);
@@ -1032,6 +1141,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::disk_ioctl(
     const auto disk = bsd::hfs_disk::partition(file->second.guest_path);
     if (!disk || file->second.path != disk->backing(rootfs_))
         return ReturnValue::failure(error::inappropriate_ioctl);
+    if (const auto status = check_seatbelt_fd_locked(seatbelt_label(), "file-ioctl", file->second))
+        return ReturnValue::failure(status);
 
     // XNU 2422 bsd/sys/disk.h. Image-backed media use fixed 512-byte sectors.
     bool copied;
@@ -1154,6 +1265,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
     }
     if (socket)
         return write_socket(fd, std::move(bytes));
+    const auto label = seatbelt_label();
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const auto result = file != files_.end()
+        ? check_seatbelt_fd_locked(label, "file-write-data", file->second)
+        : check_seatbelt_vnode(label, "file-write-data", rootfs_ / "dev/console", 0666U);
+    if (result != 0)
+        return ReturnValue::failure(result);
     if (guest_console) {
         if (!bytes.empty()) {
             output_.write(std::string_view(
@@ -1164,7 +1282,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
 
     const auto& opened = file->second;
     const auto host_fd = opened.descriptor();
-    const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const bool virtual_null = opened.guest_path == "/dev/null";
     if (!virtual_null && !writable_guest_path(opened.path))
         return ReturnValue::failure(readonly_filesystem);
@@ -1211,11 +1328,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     if (descriptor_form && file->second.description->posix_shared_memory) {
         if (number != 201)
             return ReturnValue::failure(error::invalid_argument);
+        if (const auto denied = bsd::sandbox::evaluate(seatbelt_label(),
+                { .operation = "ipc-posix-shm-write-data" }))
+            return ReturnValue::failure(denied);
         return ReturnValue::failure(bsd::posix_shm::truncate(*shared_state_,
             *file->second.description->posix_shared_memory,
             file->second.status_flags, args[1], AddressSpace64::user_page_size));
     }
-    if (number == 95) // fsync does not require write access to the descriptor.
+    if (number == 95) // fsync does not change guest data or attributes.
         return ::fsync(file->second.descriptor()) == 0
                    ? ReturnValue { }
                    : ReturnValue::failure(file_error());
@@ -1230,6 +1350,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         return ReturnValue::failure(error::no_entry);
 
     const auto registry = shared_state_->guest_file_generation_registry;
+    const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const bool follows = change_mode || change_owner || truncate;
     const auto host = descriptor_form ? file->second.path
@@ -1237,6 +1358,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
     const bool writable = writable_guest_path(host);
+    const auto check_path = [&](std::string_view operation, const std::filesystem::path& object) {
+        if (!label)
+            return 0U;
+        const auto metadata = guest_vnode_metadata_locked(object, follows);
+        if (metadata)
+            return check_seatbelt_vnode(label, operation, object, metadata->mode);
+        struct stat status { };
+        if (::lstat(object.c_str(), &status) == 0)
+            return check_seatbelt_vnode(label, operation, object, status.st_mode);
+        return errno == ENOENT
+            ? check_seatbelt_vnode(label, operation, object, std::nullopt, true)
+            : error::operation_not_permitted;
+    };
 
     if (number == 9 || number == 128) { // link or rename
         const auto new_guest_path =
@@ -1255,6 +1389,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         if (host == rootfs_ / "private/var" ||
             destination == rootfs_ / "private/var")
             return ReturnValue::failure(error::device_busy);
+        if (const auto status = check_path(number == 9 ? "file-write-data" :
+                "file-write-unlink", host))
+            return ReturnValue::failure(status);
+        if (const auto status = check_path("file-write-create", destination))
+            return ReturnValue::failure(status);
 
         const auto source = anchor_path(rootfs_, host);
         if (!source)
@@ -1275,6 +1414,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             return { };
         }
 
+        if (label) {
+            struct stat replaced { };
+            if (::fstatat(target_fd, target_name, &replaced, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (const auto status = check_path("file-write-unlink", destination))
+                    return ReturnValue::failure(status);
+            } else if (errno != ENOENT) {
+                return ReturnValue::failure(file_error());
+            }
+        }
         struct stat before { };
         if (::fstatat(source_fd, source_name, &before, AT_SYMLINK_NOFOLLOW) !=
                 0 ||
@@ -1297,6 +1445,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         auto& nodes = shared_state_->unix_socket_nodes;
         const auto socket = nodes.find(key);
         if (socket != nodes.end()) {
+            if (const auto status = check_seatbelt_vnode(label,
+                    change_mode ? "file-write-mode" : change_owner ? "file-write-owner"
+                                                                   : "file-write-unlink",
+                    host, socket->second.mode()))
+                return ReturnValue::failure(status);
             const auto uid = process_->effective_uid;
             const auto gid = process_->effective_gid;
             if (number == 15)
@@ -1342,6 +1495,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     if (truncate &&
         args[1] > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
         return ReturnValue::failure(error::invalid_argument);
+    const std::string_view operation = change_mode ? "file-write-mode"
+        : change_owner ? "file-write-owner" : truncate ? "file-write-data"
+        : (number == 10 || number == 137) ? "file-write-unlink" : "file-write-create";
+    const auto denied = descriptor_form
+        ? check_seatbelt_fd_locked(label, operation, file->second)
+        : check_path(operation, host);
+    if (denied != 0)
+        return ReturnValue::failure(denied);
 
     // Descriptor calls bind to the originally opened inode across renames.
     // Path calls anchor the final component before reading or changing it.
@@ -1417,6 +1578,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     const auto uid = process_->effective_uid;
     if (uid != 0 && uid != metadata->owner)
         return ReturnValue::failure(error::operation_not_permitted);
+    if (change_mode && (static_cast<std::uint32_t>(args[1]) & ~metadata->mode & 06000U) != 0) {
+        const auto status = descriptor_form
+            ? check_seatbelt_fd_locked(label, "file-write-setugid", file->second)
+            : check_seatbelt_vnode(label, "file-write-setugid", host, metadata->mode);
+        if (status != 0)
+            return ReturnValue::failure(status);
+    }
     update.observe(*metadata);
     if (change_mode) {
         update.mode = (metadata->mode & ~07777U) |

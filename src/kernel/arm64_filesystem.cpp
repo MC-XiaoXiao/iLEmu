@@ -5,6 +5,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "bsd/hfs_disk_device.hpp"
+#include "bsd/security/sandbox.hpp"
 #include "bsd/support.hpp"
 #include "filesystem/hfs_metadata.hpp"
 #include "filesystem/hfs_volume_layout.hpp"
@@ -199,6 +200,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::filesystem_control(
     const Arguments& args)
 {
     using namespace darwin::error;
+    if (const auto denied = bsd::sandbox::enforce(
+            *shared_state_, pid(), { .operation = "system-fsctl" }))
+        return ReturnValue::failure(denied);
     constexpr std::uint32_t get_mount_time = 0x4004'6812; // SPOTLIGHT_IOC_GET_MOUNT_TIME
     constexpr std::uint32_t get_last_mtime = 0x4004'6813; // SPOTLIGHT_IOC_GET_LAST_MTIME
     const auto options = static_cast<std::uint32_t>(args[3]);
@@ -291,6 +295,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
         return ReturnValue::failure(no_entry);
 
     const auto guest = guest_path_for(rootfs_, host);
+    const auto label = seatbelt_label();
     const auto mount = request.volume != 0
                            ? mounted_volume_for_path(*shared_state_, guest)
                            : std::nullopt;
@@ -304,6 +309,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
             update != overrides.end()) {
             hfs::MetadataProvider::apply_override(*metadata, update->second);
         }
+        if (const auto denied = check_seatbelt_vnode(
+                label, "file-read-metadata", host, metadata->mode))
+            return ReturnValue::failure(denied);
         if (mount) {
             result = hfs::MetadataProvider::pack_volume_attributes(
                 *metadata, active_volume(hfs_volumes_, *mount), request);
@@ -342,6 +350,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
         return ReturnValue::failure(host_error());
     if (!S_ISDIR(status.st_mode))
         return ReturnValue::failure(invalid_argument);
+    {
+        const auto label = seatbelt_label();
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        if (const auto denied = check_seatbelt_fd_locked(
+                label, "file-read-data", file->second))
+            return ReturnValue::failure(denied);
+    }
 
     const auto initial = ::lseek(host_fd, 0, SEEK_CUR);
     if (initial < 0)
@@ -421,6 +436,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
     std::uint32_t number, const Arguments& args)
 {
     using namespace darwin::error;
+    const auto label = seatbelt_label();
     if (number == 347) { // getfsstat64
         std::vector<KernelSharedState::MountEntry> mounts;
         {
@@ -440,6 +456,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
             return ReturnValue::failure(bad_address);
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
         for (std::size_t index = 0; index < count; ++index) {
+            if (label) {
+                const auto host = rootfs_ / std::filesystem::path(mounts[index].path).relative_path();
+                const auto metadata = guest_vnode_metadata_locked(host, true);
+                if (const auto denied = check_seatbelt_vnode(label, "file-read-metadata", host,
+                        metadata ? std::optional { metadata->mode } : std::nullopt))
+                    return ReturnValue::failure(denied);
+            }
             const auto bytes = mounted_statfs64(hfs_volumes_, mounts[index]);
             if (!memory_.copy_to_user(args[0] + index * statfs64_size, bytes))
                 return ReturnValue::failure(bad_address);
@@ -459,9 +482,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
             return ReturnValue::failure(permission_denied);
         guest = guest_path_for(rootfs_, host);
         struct stat status { };
-        if (!bsd::hfs_disk::partition(guest) &&
+        const auto disk = bsd::hfs_disk::partition(guest);
+        if (!disk &&
             ::stat(host.c_str(), &status) < 0)
             return ReturnValue::failure(host_error());
+        if (label) {
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const auto metadata = disk ? std::nullopt : guest_vnode_metadata_locked(host, true);
+            const auto mode = disk ? bsd::hfs_disk::node_mode
+                : metadata ? metadata->mode : status.st_mode;
+            if (const auto denied = check_seatbelt_vnode(label, "file-read-metadata", host, mode))
+                return ReturnValue::failure(denied);
+        }
     } else { // fstatfs64
         const auto fd = static_cast<int>(args[0]);
         const auto file = files_.find(fd);
@@ -470,6 +502,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
                 return ReturnValue::failure(bad_file_descriptor);
             guest = "/";
         } else {
+            if (label) {
+                const std::scoped_lock lock { shared_state_->filesystem_mutex };
+                if (const auto denied = check_seatbelt_fd_locked(
+                        label, "file-read-metadata", file->second))
+                    return ReturnValue::failure(denied);
+            }
             guest = file->second.guest_path;
         }
     }
@@ -490,6 +528,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mount_filesystem(
     const Arguments& args)
 {
     using namespace darwin::error;
+    if (const auto denied = bsd::sandbox::enforce(
+            *shared_state_, pid(), { .operation = "file-mount" }))
+        return ReturnValue::failure(denied);
     const auto type = memory_.read_c_string(args[0], 16);
     const auto path = memory_.read_c_string(args[1], pathname_size);
     if (!type || !path)
@@ -575,6 +616,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::unmount_filesystem(
     const Arguments& args)
 {
     using namespace darwin::error;
+    if (const auto denied = bsd::sandbox::enforce(
+            *shared_state_, pid(), { .operation = "file-unmount" }))
+        return ReturnValue::failure(denied);
     const auto path = memory_.read_c_string(args[0], pathname_size);
     if (!path)
         return ReturnValue::failure(bad_address);
@@ -633,6 +677,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_file_flags(
         return ReturnValue::failure(permission_denied);
     const auto mount =
         mounted_volume_for_path(*shared_state_, guest_path_for(rootfs_, host));
+    const auto label = seatbelt_label();
     {
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
         struct stat status { };
@@ -648,6 +693,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_file_flags(
         const auto existing = overrides.find(metadata->host_identity);
         if (existing != overrides.end())
             hfs::MetadataProvider::apply_override(*metadata, existing->second);
+        if (const auto denied = check_seatbelt_vnode(label, "file-write-flags", host, metadata->mode))
+            return ReturnValue::failure(denied);
 
         const auto requested = static_cast<std::uint32_t>(args[1]);
         const auto changed = requested ^ metadata->flags;

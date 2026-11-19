@@ -511,10 +511,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
         return positioned ? ReturnValue::failure(error::illegal_seek)
                           : read_socket(fd, address, length);
     }
+    const auto label = seatbelt_label();
     const auto found = files_.find(fd);
     if (found == files_.end()) {
         if (const auto stream = console_fds_.find(fd);
             stream != console_fds_.end() && stream->second == 0) {
+            if (const auto status = check_seatbelt_vnode(label, "file-read-data",
+                    rootfs_ / "dev/console", 0666U))
+                return ReturnValue::failure(status);
             return positioned ? ReturnValue::failure(error::illegal_seek)
                               : ReturnValue { };
         }
@@ -529,6 +533,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
     if (found->second.description->posix_shared_memory ||
         found->second.description->posix_semaphore)
         return ReturnValue::failure(error::not_supported);
+    if (label) {
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        if (const auto status = check_seatbelt_fd_locked(
+                label, "file-read-data", found->second))
+            return ReturnValue::failure(status);
+    }
     const auto host_fd = found->second.descriptor();
     const auto count = positioned ? ::pread(host_fd, data.data(), data.size(),
                                         static_cast<off_t>(offset))
@@ -544,6 +554,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     std::uint32_t number, const Arguments& args)
 {
+    const auto label = seatbelt_label();
     struct stat status { };
     std::filesystem::path host_path;
     std::optional<bsd::hfs_disk::Partition> disk;
@@ -571,6 +582,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             status.st_nlink = 1;
         } else {
             if (const auto& object = found->second.description->posix_shared_memory) {
+                if (const auto denied = bsd::sandbox::evaluate(label,
+                        { .operation = "ipc-posix-shm-read-metadata" }))
+                    return ReturnValue::failure(denied);
                 const std::lock_guard lock { shared_state_->filesystem_mutex };
                 status.st_mode = object->mode;
                 status.st_uid = object->owner;
@@ -584,6 +598,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             }
             descriptor = found->second.descriptor();
             host_path = found->second.path;
+            if (label) {
+                const std::scoped_lock lock { shared_state_->filesystem_mutex };
+                if (const auto denied = check_seatbelt_fd_locked(
+                        label, "file-read-metadata", found->second))
+                    return ReturnValue::failure(denied);
+            }
             if (const auto device =
                     bsd::hfs_disk::partition(found->second.guest_path);
                 device && host_path == device->backing(rootfs_))
@@ -628,6 +648,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         } else if (!disk && (follow ? ::stat(host_path.c_str(), &status)
                                    : ::lstat(host_path.c_str(), &status)) < 0) {
             return ReturnValue::failure(guest_error(errno));
+        }
+        if (label) {
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const auto metadata = !disk && !socket_node
+                ? guest_vnode_metadata_locked(host_path, follow) : std::nullopt;
+            const auto mode = disk ? bsd::hfs_disk::node_mode
+                : metadata ? metadata->mode : status.st_mode;
+            if (const auto denied = check_seatbelt_vnode(label, "file-read-metadata", host_path, mode))
+                return ReturnValue::failure(denied);
         }
     }
     std::array<std::byte, 144> data { };
@@ -723,12 +752,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
     case fcntl_command::set_read_ahead:
     case fcntl_command::set_no_cache:
         return { };
-    case fcntl_command::get_path:
+    case fcntl_command::get_path: {
+        const auto label = seatbelt_label();
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        if (const auto status = check_seatbelt_fd_locked(label, "file-read-metadata", file))
+            return ReturnValue::failure(status);
         return memory_.copy_to_user(
                    args[2], std::as_bytes(std::span { file.guest_path.c_str(),
                                 file.guest_path.size() + 1U }))
                    ? ReturnValue { }
                    : ReturnValue::failure(error::bad_address);
+    }
     case fcntl_command::duplicate_descriptor:
     case fcntl_command::duplicate_descriptor_close_on_exec: {
         const auto minimum = word(args[2]);
@@ -744,6 +778,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         return { static_cast<std::uint64_t>(target) };
     }
     case fcntl_command::add_file_signatures: {
+        const auto label = seatbelt_label();
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        if (const auto status = check_seatbelt_fd_locked(label, "file-read-data", file))
+            return ReturnValue::failure(status);
         if (!memory_.accessible(args[2], 24, MemoryPermission::Read))
             return ReturnValue::failure(error::bad_address);
         const auto start = memory_.read64(args[2]);
@@ -838,12 +876,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
     };
 
     if (shared_object) {
-        const auto access = bsd_vm::Protection { shared_state_->darwin_version }
+        const auto label = seatbelt_label();
+        if (const auto denied = bsd::sandbox::evaluate(label,
+                { .operation = "ipc-posix-shm-read-data" }))
+            return ReturnValue::failure(denied);
+        auto access = bsd_vm::Protection { shared_state_->darwin_version }
             .file_mapping(permissions, found->second.status_flags,
                 sharing == map_shared,
                 bsd_vm::Protection::Object::PosixSharedMemory);
         if (access.error)
             return ReturnValue::failure(access.error);
+        if (const auto denied = bsd::sandbox::evaluate(label,
+                { .operation = "ipc-posix-shm-write-data" })) {
+            if (has_permission(permissions, MemoryPermission::Write))
+                return ReturnValue::failure(denied);
+            access.attributes.maximum_permissions = MemoryPermission::Read;
+        }
         auto backing = bsd::posix_shm::mapping(
             *shared_state_, *shared_object, offset, requested, length);
         if (!backing)
@@ -869,6 +917,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
             has_permission(permissions, MemoryPermission::Write))
             return ReturnValue::failure(error::permission_denied);
         const auto& file = found->second;
+        const auto label = seatbelt_label();
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        if (const auto status = check_seatbelt_fd_locked(label, "file-read-data", file))
+            return ReturnValue::failure(status);
         if (!fixed) {
             mapped = memory_.allocate_file(length, permissions, file.path,
                 offset, address, file.descriptor(), guest_page_size, attributes);
@@ -888,9 +940,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::posix_shared_memory(
     const auto name = memory_.read_c_string(args[0], 256);
     if (!name)
         return ReturnValue::failure(error::bad_address);
-    if (number == 267)
+    const auto label = seatbelt_label();
+    if (number == 267) {
+        if (const auto denied = bsd::sandbox::evaluate(label,
+                { .operation = "ipc-posix-shm-write-unlink" }))
+            return ReturnValue::failure(denied);
         return ReturnValue::failure(
             bsd::posix_shm::unlink(*shared_state_, *process_, *name));
+    }
 
     const auto fd = available_descriptor();
     if (fd < 0)
@@ -898,7 +955,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::posix_shared_memory(
     const auto options = static_cast<std::uint32_t>(args[1]);
     auto description = shared_state_->advisory_file_locks->open(0, -1);
     const auto handle = bsd::posix_shm::open(*shared_state_, *process_,
-        *name, options, static_cast<std::uint32_t>(args[2]));
+        *name, options, static_cast<std::uint32_t>(args[2]), label);
     if (handle.error)
         return ReturnValue::failure(handle.error);
     description->posix_shared_memory = handle.object;
@@ -1493,6 +1550,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return ReturnValue::failure(error::bad_address);
         if (path->empty())
             return ReturnValue::failure(error::no_entry);
+        const auto label = seatbelt_label();
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
         const auto resolved = resolve_guest_path(*path);
         if (resolved.empty())
             return ReturnValue::failure(error::permission_denied);
@@ -1501,6 +1560,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return ReturnValue::failure(guest_error(errno));
         if (!S_ISDIR(status.st_mode))
             return ReturnValue::failure(error::not_directory);
+        if (label) {
+            const auto metadata = guest_vnode_metadata_locked(resolved, true);
+            if (const auto denied = check_seatbelt_vnode(label, "file-read-metadata",
+                    resolved, metadata ? metadata->mode : status.st_mode))
+                return ReturnValue::failure(denied);
+        }
         working_directory_ = "/" / resolved.lexically_relative(rootfs_);
         return { };
     }
@@ -1523,6 +1588,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return ReturnValue::failure(error::bad_address);
         if (path->empty())
             return ReturnValue::failure(error::no_entry);
+        const auto label = seatbelt_label();
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
         const auto host = resolve_guest_path(*path);
         if (host.empty())
@@ -1535,10 +1601,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         auto allowed = static_cast<std::uint32_t>(status.st_mode);
         auto owner = static_cast<std::uint32_t>(status.st_uid);
         auto group = static_cast<std::uint32_t>(status.st_gid);
-        if (const auto metadata = hfs_metadata_.query(host, true, false)) {
+        if (const auto metadata = guest_vnode_metadata_locked(host, true)) {
             allowed = metadata->mode;
             owner = metadata->owner;
             group = metadata->group;
+        }
+        if (const auto denied = check_seatbelt_vnode(label, "file-read-metadata", host, allowed))
+            return ReturnValue::failure(denied);
+        if ((mode & R_OK) != 0) {
+            if (const auto denied = check_seatbelt_vnode(label, "file-read-data", host, allowed))
+                return ReturnValue::failure(denied);
+        }
+        if ((mode & W_OK) != 0) {
+            if (const auto denied = check_seatbelt_vnode(label, "file-write-data", host, allowed))
+                return ReturnValue::failure(denied);
         }
         if (process_->uid == 0U) {
             return (mode & X_OK) == 0U || (allowed & 0111U) != 0U
@@ -1682,12 +1758,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return ReturnValue::failure(error::bad_address);
         if (path->empty())
             return ReturnValue::failure(error::no_entry);
+        const auto label = seatbelt_label();
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
         const auto resolved = resolve_guest_path(*path, false);
         if (resolved.empty())
             return ReturnValue::failure(error::permission_denied);
         const auto count = word(args[2]);
         if (count <= 0)
             return ReturnValue::failure(error::invalid_argument);
+        if (label) {
+            const auto metadata = guest_vnode_metadata_locked(resolved, false);
+            if (!metadata)
+                return ReturnValue::failure(error::no_entry);
+            if (const auto denied = check_seatbelt_vnode(
+                    label, "file-read-data", resolved, metadata->mode))
+                return ReturnValue::failure(denied);
+        }
         std::array<char, pathname_size> data { };
         const auto length = ::readlink(resolved.c_str(), data.data(),
             std::min(data.size(), static_cast<std::size_t>(count)));
@@ -2015,6 +2101,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         const auto found = files_.find(word(args[0]));
         if (found == files_.end())
             return ReturnValue::failure(error::bad_file_descriptor);
+        const auto label = seatbelt_label();
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        if (const auto status = check_seatbelt_fd_locked(
+                label, "file-read-data", found->second))
+            return ReturnValue::failure(status);
         return ReturnValue::failure(shared_region_.map(found->second.path,
             static_cast<std::uint32_t>(args[1]), args[2],
             static_cast<std::uint32_t>(args[3]), args[4],

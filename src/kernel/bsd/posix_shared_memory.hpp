@@ -5,6 +5,7 @@
 #pragma once
 
 #include "device_state/graphics_services_capabilities.hpp"
+#include "security/sandbox.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -59,7 +60,8 @@ namespace posix_shm {
     };
 
     inline OpenResult open(KernelSharedState& state, const ProcessContext& process,
-        std::string name, std::uint32_t options, std::uint32_t mode)
+        std::string name, std::uint32_t options, std::uint32_t mode,
+        const std::shared_ptr<const sandbox::SeatbeltProfile>& label = { })
     {
         if (const auto code = name_error(name))
             return { nullptr, code };
@@ -70,6 +72,30 @@ namespace posix_shm {
         std::lock_guard lock { state.filesystem_mutex };
         auto& objects = state.shared_memory_objects;
         const auto found = objects.find(name);
+        const auto seed = name == graphics_services_capability_object_name &&
+                (options & flags::create) == 0
+            ? std::span<const std::byte>(state.graphics_services_capability_memory)
+            : std::span<const std::byte> { };
+        if (label) {
+            if (found == objects.end() && seed.empty()) {
+                if ((options & flags::create) == 0)
+                    return { nullptr, error::no_entry };
+                if (const auto denied = sandbox::evaluate(
+                        label, { .operation = "ipc-posix-shm-write-create" }))
+                    return { nullptr, denied };
+            } else {
+                if (access != flags::write_only) {
+                    if (const auto denied = sandbox::evaluate(
+                            label, { .operation = "ipc-posix-shm-read-data" }))
+                        return { nullptr, denied };
+                }
+                if (access != flags::read_only || (options & flags::truncate) != 0) {
+                    if (const auto denied = sandbox::evaluate(
+                            label, { .operation = "ipc-posix-shm-write-data" }))
+                        return { nullptr, denied };
+                }
+            }
+        }
         if (found != objects.end()) {
             const auto& object = found->second;
             if ((options & (flags::create | flags::exclusive)) ==
@@ -83,10 +109,6 @@ namespace posix_shm {
                        ? OpenResult { object, 0U }
                        : OpenResult { nullptr, error::permission_denied };
         }
-        const auto seed = name == graphics_services_capability_object_name &&
-                (options & flags::create) == 0
-            ? std::span<const std::byte>(state.graphics_services_capability_memory)
-            : std::span<const std::byte> { };
         if ((options & flags::create) == 0 && seed.empty())
             return { nullptr, error::no_entry };
 

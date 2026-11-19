@@ -41,6 +41,7 @@ struct ProcessContext;
 struct XnuTaskStatistics;
 struct Arm64SpawnResult;
 namespace task_mig { class SpawnWatchports; }
+namespace bsd::sandbox { class SeatbeltProfile; }
 
 struct Arm64ShutdownRequest {
     static constexpr std::uint32_t halt = 0x08U; // RB_HALT
@@ -386,6 +387,13 @@ private:
         const hfs::Metadata& metadata, std::uint32_t mode) const;
     [[nodiscard]] std::optional<hfs::Metadata> guest_vnode_metadata_locked(
         const std::filesystem::path& host, bool follow, int descriptor = -1) const;
+    using SeatbeltLabel = std::shared_ptr<const bsd::sandbox::SeatbeltProfile>;
+    [[nodiscard]] SeatbeltLabel seatbelt_label() const;
+    [[nodiscard]] std::uint32_t check_seatbelt_vnode(const SeatbeltLabel& label,
+        std::string_view operation, const std::filesystem::path& host,
+        std::optional<std::uint32_t> mode, bool known_missing = false) const;
+    [[nodiscard]] std::uint32_t check_seatbelt_fd_locked(const SeatbeltLabel& label,
+        std::string_view operation, const OpenFile& file) const;
     [[nodiscard]] std::uint32_t check_guest_search_locked(
         const std::filesystem::path& host) const;
     [[nodiscard]] std::optional<std::vector<std::byte>> named_attribute_locked(
