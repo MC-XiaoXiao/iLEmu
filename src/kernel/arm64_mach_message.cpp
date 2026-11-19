@@ -15,6 +15,7 @@
 #include "mach/host/information.hpp"
 #include "mach/host/service_ports.hpp"
 #include "mach/support.hpp"
+#include "mach/task/exception_ports.hpp"
 #include "mach/task/semaphore.hpp"
 #include "mach/task/special_ports.hpp"
 #include "mach/transport/copyin_cleanup.hpp"
@@ -282,6 +283,10 @@ namespace {
             task_mig::Semaphore::handles(id))
             return task_mig::Semaphore::dispatch_locked(
                 state, request.destination, request);
+        if (id == xnu::mig::task::id(
+                      xnu::mig::task::Routine::task_get_exception_ports) &&
+            state.task_port_pids.contains(request.destination))
+            return mach_exception_ports::task_get_locked(state, request);
         if (host_mig::ServicePorts::handles(id))
             return host_mig::ServicePorts::dispatch_locked(
                 state, request.destination, request);

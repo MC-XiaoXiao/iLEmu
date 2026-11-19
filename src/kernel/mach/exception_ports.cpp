@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "support.hpp"
+#include "task/exception_ports.hpp"
+#include "transport/kernel_reply.hpp"
 
 namespace ilemu {
 namespace {
@@ -174,7 +176,87 @@ namespace {
         return groups;
     }
 
+    void append_query_reply(std::vector<std::uint32_t>& words,
+        std::span<const ExceptionGroup> groups,
+        std::span<const std::uint32_t> names)
+    {
+        // Darwin MIG reserves all handler descriptors and compacts the
+        // three scalar arrays to the actual number of grouped handlers.
+        words.push_back(maximum_exception_handlers);
+        for (std::size_t index = 0; index < maximum_exception_handlers;
+            ++index) {
+            words.push_back(
+                index < names.size() ? names[index] : xnu::ipc::null_name);
+            words.push_back(0);
+            words.push_back(darwin::mig_wire::port_descriptor_metadata(
+                darwin::mig_wire::disposition_move_send));
+        }
+        words.push_back(0);
+        words.push_back(1);
+        words.push_back(static_cast<std::uint32_t>(groups.size()));
+        for (const auto& group : groups)
+            words.push_back(group.mask);
+        for (const auto& group : groups)
+            words.push_back(group.action.behavior);
+        for (const auto& group : groups)
+            words.push_back(group.action.flavor);
+    }
+
 } // namespace
+
+std::optional<std::uint32_t> mach_exception_ports::task_get_locked(
+    KernelSharedState& state, KernelSharedState::MachMessage& request)
+{
+    using namespace darwin::mig_wire;
+    using namespace mach_support;
+    using namespace xnu::mig::task;
+    const auto identifier = id(Routine::task_get_exception_ports);
+    const auto reply_error = [&](std::uint32_t error) {
+        return mach_ipc::enqueue_kernel_reply_locked(state, request, identifier,
+            std::array<std::uint32_t, 3> { 0, 1, error });
+    };
+    if (request.bytes.size() != task_get_request_size ||
+        (read_little_word(request.bytes, header_bits_offset) &
+            message_complex_bit) != 0)
+        return reply_error(darwin::mig::bad_arguments);
+
+    const auto mask = read_little_word(
+        request.bytes, task_get_exception_ports_arguments[1].request_offset);
+    // XNU 2422's EXC_MASK_VALID includes EXC_CRASH, EXC_RESOURCE and EXC_GUARD.
+    constexpr std::uint32_t valid_arm64_mask = (1U << 13U) - 2U;
+    if ((mask & ~valid_arm64_mask) != 0)
+        return reply_error(darwin::mach::invalid_argument);
+    const auto target = state.task_port_pids.find(request.destination);
+    if (target == state.task_port_pids.end())
+        return reply_error(darwin::mach::invalid_argument);
+    const auto process = state.processes.find(target->second);
+    if (process == state.processes.end() || process->second.exited)
+        return reply_error(darwin::mach::failure);
+
+    const KernelSharedState::TaskExceptionActions defaults { };
+    const auto actions = state.exception_port_actions.find(request.destination);
+    const auto groups = group_exception_actions(
+        actions == state.exception_port_actions.end() ? defaults
+                                                      : actions->second,
+        mask);
+    std::vector<std::uint32_t> names;
+    std::vector<KernelSharedState::MachMessage::PortTransfer> ports;
+    for (const auto& group : groups) {
+        const auto object = group.action.port_object;
+        if (object != xnu::ipc::null_name &&
+            state.mach_port_objects.contains(object)) {
+            ports.push_back({ descriptor_offset(names.size()), 0, std::nullopt,
+                object, xnu::ipc::Right::Send, disposition_move_send });
+            names.push_back(object);
+        } else {
+            names.push_back(xnu::ipc::null_name);
+        }
+    }
+    std::vector<std::uint32_t> payload;
+    append_query_reply(payload, groups, names);
+    return mach_ipc::enqueue_kernel_reply_locked(
+        state, request, identifier, payload, ports, { }, true);
+}
 
 bool CompatibilityKernel::dispatch_mach_exception_ports_message(
     Cpu& cpu, const MachMessageRequest& request)
@@ -409,26 +491,8 @@ bool CompatibilityKernel::dispatch_mach_exception_ports_message(
             0,
             0,
             request.identifier + 100,
-            maximum_exception_handlers,
         };
-        for (std::size_t index = 0; index < maximum_exception_handlers;
-            ++index) {
-            reply.push_back(index < handler_names.size()
-                                ? handler_names[index]
-                                : xnu::ipc::null_name);
-            reply.push_back(0);
-            reply.push_back(darwin::mig_wire::port_descriptor_metadata(
-                darwin::mig_wire::disposition_move_send));
-        }
-        reply.push_back(0);
-        reply.push_back(1);
-        reply.push_back(count);
-        for (const auto& group : groups)
-            reply.push_back(group.mask);
-        for (const auto& group : groups)
-            reply.push_back(group.action.behavior);
-        for (const auto& group : groups)
-            reply.push_back(group.action.flavor);
+        append_query_reply(reply, groups, handler_names);
         registers[0] = write_words(memory_, request.address, reply)
                            ? mach_message_success
                            : mach_receive_invalid_data;
