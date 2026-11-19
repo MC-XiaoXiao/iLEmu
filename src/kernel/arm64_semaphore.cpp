@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -204,11 +205,72 @@ bool Arm64DarwinKernel::take_thread_block() noexcept
     return std::exchange(thread_blocked_, false);
 }
 
+std::uint32_t Arm64DarwinKernel::mach_clock_wait(
+    Cpu64& cpu, std::uint32_t trap, const Arguments& args)
+{
+    const auto now = cpu.counter_ticks();
+    const auto frequency = cpu.counter_frequency();
+    auto deadline = args[0];
+    std::uint64_t wakeup_address = 0;
+    if (trap == 62U) {
+        const auto clock = static_cast<std::uint32_t>(args[0]);
+        if (clock != ipc::null_name) {
+            const auto object = mach_support::resolve_name_with_right(
+                *shared_state_, process_->pid, clock, ipc::Right::Send);
+            if (!object)
+                return mach::invalid_argument;
+            if (*object == mach_task_identity::initial_calendar_clock_name)
+                return mach::failure;
+            if (*object != mach_task_identity::initial_clock_name)
+                return mach::invalid_argument;
+        }
+        const auto type = static_cast<std::uint32_t>(args[1]);
+        const auto seconds = static_cast<std::uint32_t>(args[2]);
+        const auto nanoseconds = static_cast<std::uint32_t>(args[3]);
+        if (type > mach::clock::maximum_sleep_type ||
+            nanoseconds >= nanoseconds_per_second)
+            return mach::invalid_value;
+        deadline = time_to_ticks(
+            seconds * nanoseconds_per_second + nanoseconds, frequency);
+        if (type == mach::clock::time_relative)
+            deadline =
+                now + std::min(deadline,
+                          std::numeric_limits<std::uint64_t>::max() - now);
+        wakeup_address = args[4];
+    }
+    if (deadline <= now) {
+        if (wakeup_address != 0U)
+            copyout_clock_wakeup(wakeup_address, now, frequency);
+        return mach::success;
+    }
+
+    const auto [unused, inserted] = clock_waits_.emplace(current_thread_slot_,
+        ClockWait { deadline, wakeup_address, frequency });
+    if (!inserted)
+        return mach::invalid_argument;
+    thread_blocked_ = true;
+    return mach::success;
+}
+
+void Arm64DarwinKernel::copyout_clock_wakeup(
+    std::uint64_t address, std::uint64_t now, std::uint32_t frequency)
+{
+    // clock_sleep_trap returns the current time and ignores a failing copyout.
+    const auto seconds = static_cast<std::uint32_t>(now / frequency);
+    const auto nanoseconds =
+        (now % frequency) * nanoseconds_per_second / frequency;
+    static_cast<void>(memory_.write64(address, seconds | (nanoseconds << 32U)));
+}
+
 std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
 {
     std::optional<std::uint64_t> deadline;
     for (const auto& [slot, wait] : semaphore_waits_) {
         if (wait.deadline && (!deadline || *wait.deadline < *deadline))
+            deadline = wait.deadline;
+    }
+    for (const auto& [slot, wait] : clock_waits_) {
+        if (!deadline || wait.deadline < *deadline)
             deadline = wait.deadline;
     }
     return deadline;
@@ -219,6 +281,17 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
 {
     std::vector<Arm64ThreadWake> ready;
     std::lock_guard lock { shared_state_->mach_mutex };
+    for (auto entry = clock_waits_.begin(); entry != clock_waits_.end();) {
+        const auto& [slot, wait] = *entry;
+        if (wait.deadline > now) {
+            ++entry;
+            continue;
+        }
+        if (wait.wakeup_address != 0U)
+            copyout_clock_wakeup(wait.wakeup_address, now, wait.frequency);
+        ready.push_back({ slot, mach::success, std::nullopt });
+        entry = clock_waits_.erase(entry);
+    }
     for (auto entry = semaphore_waits_.begin();
         entry != semaphore_waits_.end();) {
         const auto& [slot, wait] = *entry;
@@ -263,6 +336,7 @@ void Arm64DarwinKernel::clear_semaphore_waits()
         shared_state_->semaphore_terminations.erase(key);
     }
     semaphore_waits_.clear();
+    clock_waits_.clear();
     thread_blocked_ = false;
 }
 

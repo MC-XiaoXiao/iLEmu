@@ -97,6 +97,24 @@ private:
         bool close_on_exec;
     };
 
+    struct PreparedFiles {
+        std::map<int, OpenFile> files;
+        std::map<int, int> console;
+
+        ~PreparedFiles();
+        void exchange_with(Arm64DarwinKernel& kernel) noexcept;
+    };
+
+    struct ProcessPreparation {
+        std::unique_ptr<PreparedFiles> descriptors;
+        std::uint32_t error;
+    };
+
+    ProcessPreparation prepare_process_files(
+        const Arm64SpawnAttributes& attributes);
+    std::uint32_t apply_spawn_file_action(const Arm64SpawnFileAction& action);
+    void update_process_image(const Arm64ProcessRequest& request);
+
     ReturnValue dispatch_bsd(
         Cpu64& cpu, std::uint32_t number, const Arguments& args);
     static void return_bsd(Cpu64& cpu, ReturnValue result);
@@ -142,6 +160,10 @@ private:
         std::uint32_t signal_name, std::optional<std::uint64_t> timeout,
         std::uint64_t now, bool bsd_result, bool truncated = false);
     void clear_semaphore_waits();
+    std::uint32_t mach_clock_wait(
+        Cpu64& cpu, std::uint32_t trap, const Arguments& args);
+    void copyout_clock_wakeup(
+        std::uint64_t address, std::uint64_t now, std::uint32_t frequency);
     std::uint32_t mach_vm_allocate(const Arguments& args, bool map);
     std::uint32_t mach_port_allocate(const Arguments& args);
     std::uint32_t mach_self_port(std::uint32_t object);
@@ -163,6 +185,7 @@ private:
     std::map<int, int> console_fds_ { { 0, 0 }, { 1, 1 }, { 2, 2 } };
     std::set<std::int32_t> unknown_calls_;
     std::optional<Arm64ProcessRequest> pending_process_request_;
+    std::unique_ptr<PreparedFiles> prepared_exec_files_;
     struct SemaphoreWait {
         std::uint32_t object;
         std::optional<std::uint64_t> deadline;
@@ -170,6 +193,12 @@ private:
         bool truncated;
     };
     std::map<std::uint32_t, SemaphoreWait> semaphore_waits_;
+    struct ClockWait {
+        std::uint64_t deadline;
+        std::uint64_t wakeup_address;
+        std::uint32_t frequency;
+    };
+    std::map<std::uint32_t, ClockWait> clock_waits_;
     bool thread_blocked_ { };
     struct PthreadRegistration {
         std::uint64_t thread_start;

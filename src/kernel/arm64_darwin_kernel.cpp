@@ -88,15 +88,6 @@ namespace {
         return *device;
     }
 
-    std::uint64_t nanoseconds_to_ticks(
-        std::uint64_t nanoseconds, std::uint64_t frequency)
-    {
-        return (nanoseconds / nanoseconds_per_second) * frequency +
-               ((nanoseconds % nanoseconds_per_second) * frequency +
-                   nanoseconds_per_second - 1U) /
-                   nanoseconds_per_second;
-    }
-
     std::uint32_t guest_error(int value)
     {
         switch (value) {
@@ -400,9 +391,9 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
 {
     const auto ceiling = std::min<std::uint64_t>(maximum_file_descriptors,
         process_->resource_limits[darwin::resource::open_files].current);
-    for (int fd = std::max(3, minimum);
+    for (int fd = std::max(0, minimum);
         static_cast<std::uint64_t>(fd) < ceiling; ++fd) {
-        if (!files_.contains(fd))
+        if (!files_.contains(fd) && !console_fds_.contains(fd))
             return fd;
     }
     return -1;
@@ -410,6 +401,8 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
 {
+    if (console_fds_.erase(fd) != 0U)
+        return { };
     if (const auto found = files_.find(fd); found != files_.end()) {
         const auto host_fd = found->second.descriptor;
         files_.erase(found);
@@ -425,8 +418,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
     bool positioned)
 {
     const auto found = files_.find(fd);
-    if (found == files_.end())
+    if (found == files_.end()) {
+        if (const auto stream = console_fds_.find(fd);
+            stream != console_fds_.end() && stream->second == 0) {
+            return positioned ? ReturnValue::failure(error::illegal_seek)
+                              : ReturnValue { };
+        }
         return ReturnValue::failure(error::bad_file_descriptor);
+    }
     if (length > maximum_io_size || offset > std::numeric_limits<off_t>::max())
         return ReturnValue::failure(error::invalid_argument);
     if (!memory_.accessible(address, length, MemoryPermission::Write))
@@ -449,28 +448,49 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     std::uint32_t number, const Arguments& args)
 {
     struct stat status { };
+    std::filesystem::path host_path;
+    const auto follow = number != 340;
+    int descriptor = -1;
     if (number == 339) {
         const auto found = files_.find(word(args[0]));
-        if (found == files_.end())
-            return ReturnValue::failure(error::bad_file_descriptor);
-        if (::fstat(found->second.descriptor, &status) < 0)
-            return ReturnValue::failure(guest_error(errno));
+        if (found == files_.end()) {
+            if (!console_fds_.contains(word(args[0])))
+                return ReturnValue::failure(error::bad_file_descriptor);
+            status.st_mode = S_IFCHR | 0666;
+            status.st_nlink = 1;
+        } else {
+            descriptor = found->second.descriptor;
+            host_path = found->second.path;
+            if (::fstat(descriptor, &status) < 0)
+                return ReturnValue::failure(guest_error(errno));
+        }
     } else {
         const auto path = memory_.read_c_string(args[0], pathname_size);
         if (!path)
             return ReturnValue::failure(error::bad_address);
         if (path->empty())
             return ReturnValue::failure(error::no_entry);
-        const auto follow = number != 340;
-        const auto resolved = resolve_guest_path(*path, follow);
-        if (resolved.empty())
+        host_path = resolve_guest_path(*path, follow);
+        if (host_path.empty())
             return ReturnValue::failure(error::permission_denied);
-        if ((follow ? ::stat(resolved.c_str(), &status)
-                    : ::lstat(resolved.c_str(), &status)) < 0)
+        if ((follow ? ::stat(host_path.c_str(), &status)
+                    : ::lstat(host_path.c_str(), &status)) < 0)
             return ReturnValue::failure(guest_error(errno));
     }
     std::array<std::byte, 144> data { };
     encode_stat64(data, status);
+    if (path_within(rootfs_, host_path)) {
+        const auto metadata =
+            hfs_metadata_.query(host_path, follow, false, descriptor);
+        if (metadata) {
+            encode(data, 0, hfs::filesystem_identifier);
+            encode(data, 4, static_cast<std::uint16_t>(metadata->mode));
+            encode(data, 8, static_cast<std::uint64_t>(metadata->catalog_id));
+            encode(data, 16, metadata->owner);
+            encode(data, 20, metadata->group);
+            encode(data, 116, metadata->flags);
+        }
+    }
     return memory_.copy_to_user(args[1], data)
                ? ReturnValue { }
                : ReturnValue::failure(error::bad_address);
@@ -788,6 +808,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 6:
     case 399:
         return close(word(args[0]));
+    case 9: // link
+    case 10: // unlink
+    case 15: // chmod
+    case 16: // chown
+    case 57: // symlink
+    case 95: // fsync
+    case 123: // fchown
+    case 124: // fchmod
+    case 128: // rename
+    case 136: // mkdir
+    case 137: // rmdir
+    case 200: // truncate
+    case 201: // ftruncate
+        return mutate_file(number, args);
     case 12: {
         const auto path = memory_.read_c_string(args[0], pathname_size);
         if (!path)
@@ -811,8 +845,74 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { process_->uid };
     case 25:
         return { process_->effective_uid };
+    case 33: { // access
+        const auto mode = static_cast<std::uint32_t>(args[1]);
+        if ((mode & ~7U) != 0)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto path = memory_.read_c_string(args[0], pathname_size);
+        if (!path)
+            return ReturnValue::failure(error::bad_address);
+        if (path->empty())
+            return ReturnValue::failure(error::no_entry);
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const auto host = resolve_guest_path(*path);
+        if (host.empty())
+            return ReturnValue::failure(error::permission_denied);
+        struct stat status { };
+        if (::stat(host.c_str(), &status) < 0)
+            return ReturnValue::failure(guest_error(errno));
+        if ((mode & W_OK) != 0 && !writable_guest_path(host))
+            return ReturnValue::failure(readonly_filesystem);
+        auto allowed = static_cast<std::uint32_t>(status.st_mode);
+        auto owner = static_cast<std::uint32_t>(status.st_uid);
+        auto group = static_cast<std::uint32_t>(status.st_gid);
+        if (const auto metadata = hfs_metadata_.query(host, true, false)) {
+            allowed = metadata->mode;
+            owner = metadata->owner;
+            group = metadata->group;
+        }
+        if (process_->uid == 0U) {
+            return (mode & X_OK) == 0U || (allowed & 0111U) != 0U
+                       ? ReturnValue { }
+                       : ReturnValue::failure(error::permission_denied);
+        }
+        if (process_->uid == owner) {
+            allowed >>= 6U;
+        } else if (process_->gid == group) {
+            allowed >>= 3U;
+        } else {
+            for (std::uint32_t index = 1U; index < process_->groups.count();
+                ++index) {
+                if (process_->groups.at(index, process_->effective_gid) ==
+                    group) {
+                    allowed >>= 3U;
+                    break;
+                }
+            }
+        }
+        return (allowed & mode) == mode
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::permission_denied);
+    }
     case 39:
         return { process_->parent_pid };
+    case 41: // dup
+    case 90: { // dup2
+        const auto descriptor = word(args[0]);
+        if (!files_.contains(descriptor) && !console_fds_.contains(descriptor))
+            return ReturnValue::failure(error::bad_file_descriptor);
+        const auto target =
+            number == 41 ? available_descriptor() : word(args[1]);
+        if (target < 0)
+            return ReturnValue::failure(number == 41
+                                            ? error::too_many_open_files
+                                            : error::bad_file_descriptor);
+        const auto result =
+            apply_spawn_file_action({ Arm64SpawnFileAction::Kind::Duplicate,
+                descriptor, static_cast<std::uint32_t>(target), 0, { } });
+        return result == 0 ? ReturnValue { static_cast<std::uint64_t>(target) }
+                           : ReturnValue::failure(result);
+    }
     case 43:
         return { process_->effective_gid };
     case 46:
@@ -911,6 +1011,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 153:
     case 414:
         return read(word(args[0]), args[1], args[2], args[3], true);
+    case 154:
+    case 415:
+        return write(word(args[0]), args[1], args[2], args[3]);
     case 194: // getrlimit
     case 195: { // setrlimit
         namespace resource = darwin::resource;
@@ -1168,37 +1271,9 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
     case 38:
     case 39:
         return mach_semaphore_trap(cpu, trap, args);
-    case 62: {
-        using namespace darwin::mach::clock;
-        const auto clock = static_cast<std::uint32_t>(args[0]);
-        const auto type = static_cast<std::uint32_t>(args[1]);
-        const auto seconds = static_cast<std::uint32_t>(args[2]);
-        const auto nanoseconds = static_cast<std::uint32_t>(args[3]);
-        if (clock != null_clock_name)
-            return mach::invalid_argument;
-        if (type > maximum_sleep_type || nanoseconds >= nanoseconds_per_second)
-            return mach::invalid_value;
-        if (!memory_.accessible(args[4], 8, MemoryPermission::Write))
-            return mach::invalid_address;
-        const auto requested = seconds * nanoseconds_per_second + nanoseconds;
-        const auto frequency = cpu.counter_frequency();
-        const auto ticks = nanoseconds_to_ticks(requested, frequency);
-        const auto now = cpu.counter_ticks();
-        if (type == time_relative &&
-            ticks > std::numeric_limits<std::uint64_t>::max() - now)
-            return mach::invalid_value;
-        // This kernel has one runnable thread, so a timer wait can advance the
-        // machine clock directly to its next event.
-        cpu.advance_counter_to(type == time_relative ? now + ticks : ticks);
-        const auto woke = cpu.counter_ticks();
-        std::array<std::byte, 8> data { };
-        encode(data, 0, static_cast<std::uint32_t>(woke / frequency));
-        encode(data, 4,
-            static_cast<std::uint32_t>(
-                (woke % frequency) * nanoseconds_per_second / frequency));
-        return memory_.copy_to_user(args[4], data) ? mach::success
-                                                   : mach::invalid_address;
-    }
+    case 62:
+    case 90:
+        return mach_clock_wait(cpu, trap, args);
     case 89: {
         std::array<std::byte, 8> data { };
         const auto divisor =
@@ -1210,9 +1285,6 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
         return memory_.copy_to_user(args[0], data) ? mach::success
                                                    : mach::invalid_address;
     }
-    case 90:
-        cpu.advance_counter_to(args[0]);
-        return mach::success;
     default:
         trace_unknown(-static_cast<std::int32_t>(trap));
         return mach::not_supported;
