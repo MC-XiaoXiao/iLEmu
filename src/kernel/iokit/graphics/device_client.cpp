@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <new>
+#include <numeric>
 #include <string_view>
 #include <utility>
 
@@ -88,11 +90,31 @@ namespace {
     constexpr std::uint32_t sideband_memory_type = 0;
     constexpr std::uint32_t fence_bookkeeping_memory_type = 1;
     constexpr std::uint32_t fence_event_memory_type = 2;
+    // Private arena key in Arm64MemoryMapping, outside the clientMemoryForType ABI.
+    constexpr auto data_buffer_mapping_key = std::numeric_limits<std::uint32_t>::max();
     constexpr std::uint32_t sideband_initial_size = 0x4000;
     constexpr std::uint32_t sideband_maximum_size = 0x40000;
     constexpr std::uint32_t n51_kernel_page_size = 0x1000;
     constexpr std::uint32_t io_map_anywhere = 1;
     constexpr std::uint32_t no_resources = 0xe00002beU;
+    // AGXGLContext initializes fifteen IOAccel data-buffer classes. Mercury
+    // supplies space for sixteen classes on its first, empty submission.
+    constexpr std::array<std::uint32_t, 15> n51_data_buffer_sizes {
+        0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000,
+        0x4000, 0x4000, 0x4000, 0x4000, 0x3000, 0x2000, 0x1000
+    };
+    constexpr std::size_t context_data_input_size = 0x88;
+    constexpr std::size_t context_data_reply_header_size = 0x10;
+    constexpr std::size_t context_data_record_size = 0x30;
+    constexpr std::size_t context_data_reply_size = context_data_reply_header_size +
+        n51_data_buffer_sizes.size() * context_data_record_size;
+    constexpr std::size_t context_data_input_count = 16;
+    constexpr std::size_t resource_metadata_stride = 0x200;
+    constexpr std::size_t resource_shared_offset = 0x100;
+    constexpr std::array<std::uint32_t, 4> empty_sideband_commands {
+        0x00020100U, 0U, 0x00000200U, 0U
+    };
+    static_assert(AddressSpace64::page_size % resource_metadata_stride == 0);
 
     bool owns_device_page(AddressSpace64& memory, const DeviceMemory& mapping,
         std::size_t index)
@@ -152,7 +174,8 @@ namespace {
         // record headers at offsets 0x10 and 0x18 each time it returns type 0.
         constexpr std::array words {
             sideband_initial_size / 4U - 4U, sideband_maximum_size / 4U - 4U,
-            0U, 0U, 0x00020100U, 0U, 0x00000200U, 0U
+            0U, 0U, empty_sideband_commands[0], empty_sideband_commands[1],
+            empty_sideband_commands[2], empty_sideband_commands[3]
         };
         std::array<std::byte, sizeof(words)> header { };
         for (std::size_t index = 0; index < words.size(); ++index) {
@@ -168,6 +191,113 @@ namespace {
         for (std::size_t index = 0; index < sizeof(value); ++index)
             bytes[offset + index] =
                 static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
+    }
+
+    void address(std::vector<std::byte>& bytes, std::size_t offset,
+        std::uint64_t value)
+    {
+        word(bytes, offset, static_cast<std::uint32_t>(value));
+        word(bytes, offset + 4, static_cast<std::uint32_t>(value >> 32U));
+    }
+
+    MethodResult initialize_context_data(AddressSpace64& memory,
+        KernelSharedState& state, std::uint32_t connection_object,
+        std::span<const std::uint64_t> scalars, std::span<const std::byte> input,
+        std::uint32_t scalar_output_capacity, std::uint32_t output_capacity)
+    {
+        if (!scalars.empty() || scalar_output_capacity != 0 ||
+            input.size() != context_data_input_size ||
+            output_capacity < context_data_reply_header_size +
+                context_data_input_count * context_data_record_size)
+            return { iokit_abi::bad_argument, { }, { } };
+        if (mach_support::read_little_word(input, 0) != 0 ||
+            mach_support::read_little_word(input, 4) != context_data_input_count ||
+            !std::ranges::all_of(input.subspan(8), [](std::byte value) {
+                return value == std::byte { };
+            }))
+            return { iokit_abi::unsupported, { }, { } };
+
+        const auto found = state.iokit_graphics_connections.find(connection_object);
+        if (found == state.iokit_graphics_connections.end())
+            return { iokit_abi::bad_argument, { }, { } };
+        auto& context = found->second;
+        const auto shared = state.iokit_graphics_connections.find(
+            context.shared_connection_object);
+        const auto sideband = context.arm64_memory_mappings.find(sideband_memory_type);
+        if (shared == state.iokit_graphics_connections.end() ||
+            sideband == context.arm64_memory_mappings.end() ||
+            !device_mapping_live(memory, sideband->second, sideband_initial_size,
+                MemoryPermission::Read))
+            return { iokit_abi::bad_argument, { }, { } };
+        std::array<std::uint32_t, empty_sideband_commands.size()> commands;
+        if (context.arm64_memory_mappings.contains(data_buffer_mapping_key) ||
+            !memory.copy_out(sideband->second.address + 0x10,
+                std::as_writable_bytes(std::span { commands })) ||
+            commands != empty_sideband_commands)
+            return { iokit_abi::unsupported, { }, { } };
+
+        auto next_id = shared->second.next_arm64_resource_id;
+        if (next_id == 0 || next_id > std::numeric_limits<std::uint32_t>::max() -
+                n51_data_buffer_sizes.size() - 1)
+            return { no_resources, { }, { } };
+        constexpr auto data_bytes = std::accumulate(n51_data_buffer_sizes.begin(),
+            n51_data_buffer_sizes.end(), std::size_t { });
+        constexpr auto metadata_pages = (n51_data_buffer_sizes.size() *
+            resource_metadata_stride + AddressSpace64::page_size - 1) /
+            AddressSpace64::page_size;
+        DeviceMemory mapping;
+        try {
+            std::vector<std::byte> reply(context_data_reply_size);
+            mapping.pages.resize(data_bytes / AddressSpace64::page_size + metadata_pages);
+            for (auto& page : mapping.pages)
+                page = std::make_shared<GuestPageBacking>();
+            std::size_t metadata_offset = data_bytes;
+            for (std::size_t index = 0; index < n51_data_buffer_sizes.size(); ++index) {
+                if (next_id == 0xdeadbeefU)
+                    ++next_id;
+                auto& page = mapping.pages[metadata_offset / AddressSpace64::page_size];
+                auto metadata = std::span { page->bytes }.subspan(
+                    metadata_offset % AddressSpace64::page_size, resource_metadata_stride);
+                initialize_fence_events(metadata.first(0xa0));
+                mach_support::write_little_word(metadata, 0xa0, next_id);
+                metadata[resource_shared_offset + 0xc] = std::byte { 1 };
+                metadata[resource_shared_offset + 0x1c] = std::byte { 1 };
+                const auto record = context_data_reply_header_size +
+                    index * context_data_record_size;
+                word(reply, record + 0x28, next_id++);
+                metadata_offset += resource_metadata_stride;
+            }
+            const auto base = memory.map_page_backings(0, mapping.pages, read_write,
+                AddressSpace64::user_page_size,
+                { .maximum_permissions = read_write, .inheritance = VmInheritance::None },
+                std::nullopt, false);
+            if (!base)
+                return { no_resources, { }, { } };
+            mapping.address = *base;
+            auto data = *base;
+            auto metadata = *base + data_bytes;
+            for (std::size_t index = 0; index < n51_data_buffer_sizes.size(); ++index) {
+                const auto record = context_data_reply_header_size +
+                    index * context_data_record_size;
+                address(reply, record, data);
+                word(reply, record + 8, n51_data_buffer_sizes[index]);
+                address(reply, record + 0x10, data);
+                address(reply, record + 0x18, metadata);
+                address(reply, record + 0x20, metadata + resource_shared_offset);
+                data += n51_data_buffer_sizes[index];
+                metadata += resource_metadata_stride;
+            }
+            word(reply, 0, static_cast<std::uint32_t>(n51_data_buffer_sizes.size()));
+            context.arm64_memory_mappings.try_emplace(data_buffer_mapping_key,
+                std::move(mapping));
+            shared->second.next_arm64_resource_id = next_id;
+            // This request contains neither data nor a GPU job. The returned
+            // buffers are live, and all event records remain unissued.
+            return { iokit_abi::success, { }, std::move(reply) };
+        } catch (const std::bad_alloc&) {
+            unmap_device_memory(memory, mapping);
+            return { no_resources, { }, { } };
+        }
     }
 
     void string(std::vector<std::byte>& bytes, std::size_t offset,
@@ -273,6 +403,9 @@ MethodResult dispatch_arm64_device_method_locked(AddressSpace64& memory,
     if (client->second.type == arm64_shared_connection_type)
         return dispatch_arm64_surface_resource_locked(memory, state,
             client->second.owner_pid, connection_object, selector, scalar_input,
+            inband_input, scalar_output_capacity, inband_output_capacity);
+    if (client->second.type == arm64_gl_context_connection_type && selector == 2)
+        return initialize_context_data(memory, state, connection_object, scalar_input,
             inband_input, scalar_output_capacity, inband_output_capacity);
     if (client->second.type != arm64_device_connection_type)
         return { iokit_abi::unsupported, { }, { } };
@@ -433,6 +566,9 @@ std::uint32_t link_arm64_accelerator_client_locked(KernelSharedState& state,
     if (connection.shared_connection_object != 0 &&
         connection.shared_connection_object != shared_object)
         return iokit_abi::bad_argument;
+    // Context data buffers and IOSurface resources share the namespace owned
+    // by the type 2 client, even before its first resource method.
+    state.iokit_graphics_connections.try_emplace(shared_object);
     connection.shared_connection_object = shared_object;
     return iokit_abi::success;
 }
