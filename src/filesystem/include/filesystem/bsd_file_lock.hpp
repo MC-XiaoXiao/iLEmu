@@ -60,6 +60,7 @@ struct RecordLockConflict : RecordLockRange {
 };
 
 class AdvisoryFileLockRegistry;
+struct PosixSharedMemoryObject;
 
 // XNU attaches flock locks to struct fileglob (the open file description),
 // rather than to a process or an fd-table slot.  This object is consequently
@@ -81,6 +82,7 @@ public:
     }
     [[nodiscard]] int host_descriptor() const { return host_descriptor_; }
     [[nodiscard]] bool is_regular_file() const { return regular_file_; }
+    std::shared_ptr<PosixSharedMemoryObject> posix_shared_memory;
 
 private:
     std::uint64_t identifier_ { };

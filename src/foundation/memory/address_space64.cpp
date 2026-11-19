@@ -173,6 +173,31 @@ std::optional<std::uint64_t> AddressSpace64::allocate_file(std::uint64_t size,
     return address;
 }
 
+std::optional<std::uint64_t> AddressSpace64::map_shared_object(
+    std::uint64_t hint, std::uint64_t size, MemoryPermission permissions,
+    std::shared_ptr<GuestFileBacking> backing, bool fixed,
+    VmMappingAttributes attributes)
+{
+    if (!backing || !backing->shared_anonymous_pages ||
+        !has_permission(attributes.maximum_permissions, permissions) ||
+        (fixed && (hint & (user_page_size - 1U)) != 0))
+        return std::nullopt;
+    const auto length = mapping_end(0, size);
+    if (!length)
+        return std::nullopt;
+    const auto lock = lock_mappings();
+    const auto address = fixed ? std::optional { hint }
+                               : find_free_range_locked(*length, hint, user_page_size);
+    if (!address)
+        return std::nullopt;
+    const auto end = mapping_end(*address, *length);
+    if (!end || !map_locked(*address, *end, permissions,
+                    fixed ? MappingMode::Replace : MappingMode::Exclusive,
+                    attributes, std::move(backing)))
+        return std::nullopt;
+    return address;
+}
+
 bool AddressSpace64::map_locked(std::uint64_t start, std::uint64_t end,
     MemoryPermission permissions, MappingMode mode,
     VmMappingAttributes attributes, std::shared_ptr<GuestFileBacking> file)
@@ -625,8 +650,12 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     auto backing =
         file_cache()->load_page(file, offset, static_cast<std::uint32_t>(size));
     backing->materialize();
+    const bool shared = static_cast<bool>(file->shared_anonymous_pages);
+    if (shared)
+        static_cast<void>(backing->enable_shared_write_tracking());
     return &pages
-                .emplace_hint(resident, base, Page { std::move(backing), true })
+                .emplace_hint(resident, base,
+                    Page { std::move(backing), !shared, shared })
                 ->second;
 }
 

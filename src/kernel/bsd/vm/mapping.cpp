@@ -9,6 +9,7 @@
 #include "foundation/host_file_mapping.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
+#include "../posix_shared_memory.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -98,94 +99,98 @@ void CompatibilityKernel::complete_bsd_mapping(
             // detaches on the first private store. Use the vnode cache whose
             // mutation boundary already reflects completed descriptor I/O.
             mapping.cache = shared_state_->shared_mapping_page_cache;
-            std::shared_ptr<HostFileMappingPreparer> preparer;
-            bool posix_shared_memory;
-            {
-                const std::lock_guard lock { shared_state_->filesystem_mutex };
-                posix_shared_memory =
-                    shared_state_->volatile_shared_memory_backings.contains(
-                        mapping.path);
-                if (shared) {
-                    mapping.mode = posix_shared_memory
-                        ? AddressSpace::PageMappingMode::Shared
-                        : AddressSpace::PageMappingMode::SharedFile;
-                }
-                preparer = shared_state_->file_mapping_preparer;
-            }
-            // posix_shm.c returns before checking sharing or permissions.
-            if (posix_shared_memory && mapped_size == 0U) {
-                bsd_success(cpu, 0U);
+            if (const auto block = virtual_block_descriptors_.find(fd);
+                block != virtual_block_descriptors_.end()) {
+                bsd_error(cpu, block->second.second ? 19U : 22U);
                 return;
             }
-            int source_descriptor = -1;
-            if (!posix_shared_memory) {
-                const auto block = virtual_block_descriptors_.find(fd);
-                if (block != virtual_block_descriptors_.end()) {
-                    bsd_error(cpu, block->second.second ? 19U : 22U);
-                    return;
-                }
-                const auto description = ensure_regular_file_open_description(fd);
-                if (!description || !description->is_regular_file()) {
-                    bsd_error(cpu, bsd_support::invalid_argument);
-                    return;
-                }
-                source_descriptor = description->host_descriptor();
+            const auto description = ensure_regular_file_open_description(fd);
+            if (!description) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+                return;
             }
+            const auto& object = description->posix_shared_memory;
+            if (object && mapped_size == 0U) {
+                bsd_success(cpu, 0);
+                return;
+            }
+            if (!object && !description->is_regular_file()) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+                return;
+            }
+
             const auto access = contract.file_mapping(permissions, descriptor_flags,
-                shared, posix_shared_memory
-                    ? bsd_vm::Protection::Object::PosixSharedMemory
-                    : bsd_vm::Protection::Object::File);
+                shared, object ? bsd_vm::Protection::Object::PosixSharedMemory
+                               : bsd_vm::Protection::Object::File);
             if (access.error != 0U) {
                 bsd_error(cpu, access.error);
                 return;
             }
-            // kern_mman.c validates a vnode and its access mode before the
-            // empty-range no-op, but does not prepare pages or replace memory.
+            // kern_mman.c validates the descriptor before the empty-range
+            // no-op, but does not prepare pages or replace memory.
             if (mapped_size == 0U) {
-                bsd_success(cpu, 0U);
+                bsd_success(cpu, 0);
                 return;
             }
-            // Retain the descriptor's limits across asynchronous preparation;
-            // completion must not re-read a closed or reused descriptor.
             mapping.attributes = access.attributes;
-            if (preparer) {
-                auto request = preparer->prepare(mapping.cache, mapping.path,
-                    range->file_offset, mapped_size, source_descriptor);
-                if (!request) {
-                    bsd_error(cpu, darwin::error::no_memory);
+            if (object) {
+                backing = bsd::posix_shm::mapping(*shared_state_, *object,
+                    range->file_offset, std::uint64_t { size } + range->page_offset,
+                    mapped_size);
+                if (!backing) {
+                    bsd_error(cpu, bsd_support::invalid_argument);
                     return;
                 }
-                mapping.preparation = std::move(*request);
+                mapping.mode = AddressSpace::PageMappingMode::Shared;
             } else {
-                mapping.preparation = FileMappingPreparation::begin(
-                    mapping.cache, mapping.path, range->file_offset,
-                    mapped_size, source_descriptor);
+                if (shared)
+                    mapping.mode = AddressSpace::PageMappingMode::SharedFile;
+                const auto source_descriptor = description->host_descriptor();
+                std::shared_ptr<HostFileMappingPreparer> preparer;
+                {
+                    const std::lock_guard lock { shared_state_->filesystem_mutex };
+                    preparer = shared_state_->file_mapping_preparer;
+                }
+                if (preparer) {
+                    auto request = preparer->prepare(mapping.cache, mapping.path,
+                        range->file_offset, mapped_size, source_descriptor);
+                    if (!request) {
+                        bsd_error(cpu, darwin::error::no_memory);
+                        return;
+                    }
+                    mapping.preparation = *request;
+                } else {
+                    mapping.preparation =
+                        FileMappingPreparation::begin(mapping.cache, mapping.path,
+                            range->file_offset, mapped_size, source_descriptor);
+                    if (mapping.preparation)
+                        mapping.preparation->complete();
+                }
+                if (!mapping.preparation) {
+                    bsd_error(cpu, shared ? bsd_support::invalid_argument
+                                          : darwin::error::no_memory);
+                    return;
+                }
             }
-            if (!preparer && mapping.preparation)
-                mapping.preparation->complete();
-            if (!mapping.preparation) {
+        }
+        if (mapping.preparation) {
+            const auto result = mapping.preparation->result();
+            if (!result) {
+                pending_file_mappings_.insert_or_assign(
+                    cpu.processor_id(), std::move(mapping));
+                process_.waiting_for_events = true;
+                bsd_success(cpu, 0);
+                cpu.halt(Dynarmic::HaltReason::UserDefined5);
+                return;
+            }
+            backing = *result;
+            if (!backing) {
                 bsd_error(cpu, shared ? bsd_support::invalid_argument
                                       : darwin::error::no_memory);
                 return;
             }
+            mapping.preparation->commit();
         }
-        const auto result = mapping.preparation->result();
-        if (!result) {
-            pending_file_mappings_.insert_or_assign(
-                cpu.processor_id(), std::move(mapping));
-            process_.waiting_for_events = true;
-            bsd_success(cpu, 0);
-            cpu.halt(Dynarmic::HaltReason::UserDefined5);
-            return;
-        }
-        backing = *result;
-        if (!backing) {
-            bsd_error(cpu, (flags & darwin::map_flag::shared) != 0
-                               ? bsd_support::invalid_argument
-                               : darwin::error::no_memory);
-            return;
-        }
-        mapping.preparation->commit();
     }
     if (mapped_size == 0U) {
         bsd_success(cpu, 0U);
@@ -238,8 +243,10 @@ void CompatibilityKernel::complete_bsd_mapping(
             bsd_error(cpu, darwin::error::no_memory);
             return;
         }
-        static_cast<void>(install_mapped_user_image(
-            cpu, mapping.path, address, mapped_size, range->file_offset));
+        if (!mapping.path.empty()) {
+            static_cast<void>(install_mapped_user_image(
+                cpu, mapping.path, address, mapped_size, range->file_offset));
+        }
         if (mapping_trace_count_ < 64U) {
             output_.write("[mmap] pid=" + std::to_string(process_.pid) +
                           " address=" + std::to_string(address) +

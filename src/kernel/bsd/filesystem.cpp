@@ -8,6 +8,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/vfs/vfs_syscalls.c
 
 #include "kernel/kernel.hpp"
+#include "posix_shared_memory.hpp"
 #include "filesystem/hfs_path_configuration.hpp"
 
 #include "kernel/baseband_device.hpp"
@@ -1319,6 +1320,17 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
+        if (const auto& object = description->posix_shared_memory) {
+            const auto options = file_status_flags_.contains(fd)
+                ? static_cast<std::uint32_t>(file_status_flags_.at(fd))
+                : darwin::open_flag::read_only;
+            if (const auto error = bsd::posix_shm::truncate(
+                    *shared_state_, *object, options, length, AddressSpace::page_size))
+                bsd_error(cpu, error);
+            else
+                bsd_success(cpu, 0);
+            return;
+        }
         const auto metadata = hfs_volumes_.quotas.active(
             hfs_volumes_.for_host_path(file->second).mount_point)
             ? query_hfs_metadata(file->second, true, false, description->host_descriptor())
@@ -2117,6 +2129,14 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         const auto description =
             ensure_regular_file_open_description(descriptor);
+        if (description && description->posix_shared_memory) {
+            if (!bsd::posix_shm::stat32(memory_, registers[1], true,
+                    *shared_state_, *description->posix_shared_memory))
+                bsd_error(cpu, bsd_support::bad_address);
+            else if (finish_extended_security())
+                bsd_success(cpu, 0);
+            return;
+        }
         if (!write_guest_stat64(registers[1], found->second, true,
                 description ? description->host_descriptor() : -1)) {
             bsd_error(cpu, bsd_support::bad_address);
@@ -2255,6 +2275,14 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         const auto description =
             ensure_regular_file_open_description(descriptor);
+        if (description && description->posix_shared_memory) {
+            if (bsd::posix_shm::stat32(memory_, registers[1], false,
+                    *shared_state_, *description->posix_shared_memory))
+                bsd_success(cpu, 0);
+            else
+                bsd_error(cpu, bsd_support::bad_address);
+            return;
+        }
         if (!write_guest_stat(registers[1], found->second, true,
                 description ? description->host_descriptor() : -1)) {
             bsd_error(cpu, bsd_support::bad_address);

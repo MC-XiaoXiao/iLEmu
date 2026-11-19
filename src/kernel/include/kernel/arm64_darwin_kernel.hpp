@@ -346,6 +346,7 @@ private:
         std::uint32_t type, std::uint32_t mode);
     ReturnValue fcntl(const Arguments& args);
     ReturnValue mmap(const Arguments& args);
+    ReturnValue posix_shared_memory(std::uint32_t number, const Arguments& args);
     ReturnValue sysctl(const Arguments& args);
     ReturnValue sysctl_network_statistics(const Arguments& args);
     ReturnValue sysctl_process_table(const Arguments& args);

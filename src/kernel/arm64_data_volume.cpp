@@ -5,6 +5,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "bsd/hfs_disk_device.hpp"
+#include "bsd/posix_shared_memory.hpp"
 #include "bsd/support.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
@@ -649,6 +650,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
         if (file == files_.end()) {
             if (console == console_fds_.end() || console->second == 0)
                 return ReturnValue::failure(error::bad_file_descriptor);
+        } else if (file->second.description->posix_shared_memory) {
+            return ReturnValue::failure(error::not_supported);
         } else if ((file->second.status_flags & flags::access_mode) ==
                    flags::read_only) {
             return ReturnValue::failure(error::bad_file_descriptor);
@@ -734,6 +737,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     const auto file = files_.find(fd);
     if (descriptor_form && file == files_.end())
         return ReturnValue::failure(error::bad_file_descriptor);
+    if (descriptor_form && file->second.description->posix_shared_memory) {
+        if (number != 201)
+            return ReturnValue::failure(error::invalid_argument);
+        return ReturnValue::failure(bsd::posix_shm::truncate(*shared_state_,
+            *file->second.description->posix_shared_memory,
+            file->second.status_flags, args[1], AddressSpace64::user_page_size));
+    }
     if (number == 95) // fsync does not require write access to the descriptor.
         return ::fsync(file->second.descriptor()) == 0
                    ? ReturnValue { }

@@ -2022,12 +2022,9 @@ struct KernelSharedState {
     // bind(2) creates an AF_UNIX namespace node. Closing the socket does not
     // unlink that node; the guest must remove it explicitly, just as on XNU.
     std::map<std::string, UnixSocketNode> unix_socket_nodes;
-    std::uint32_t next_shared_memory_object { 1 };
-    std::map<std::string, std::filesystem::path> shared_memory_objects;
-    // POSIX shared-memory objects use host files only as volatile pager
-    // storage. Keep their backing identity after shm_unlink so inherited/open
-    // descriptors never acquire ordinary-file persistence by accident.
-    std::set<std::filesystem::path> volatile_shared_memory_backings;
+    // Names retain objects independently of guest descriptors and mappings.
+    std::map<std::string, std::shared_ptr<bsd::PosixSharedMemoryObject>>
+        shared_memory_objects;
     // File-backed MAP_SHARED mappings use one physical page cache across tasks.
     // Guest stores become immediately visible through every mapping of the same
     // file identity, and dirty pages are persisted when mappings are released.

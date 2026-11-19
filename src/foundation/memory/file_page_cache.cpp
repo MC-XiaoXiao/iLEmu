@@ -1898,6 +1898,8 @@ void FilePageCache::maintain_pages_locked()
 bool FilePageCache::needs_file_read(const std::shared_ptr<GuestFileBacking>& mapping,
     std::uint64_t file_offset, std::uint32_t byte_count, bool shared_vnode)
 {
+    if (mapping->shared_anonymous_pages)
+        return false;
     // Loader snapshots materialize from retained immutable bytes, not a vnode
     // read. Match GuestPageBacking::needs_file_read even on a cache miss.
     if (mapping->immutable_snapshot || mapping->immutable_file_view)
@@ -2311,10 +2313,22 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
     return preparation;
 }
 
+std::shared_ptr<GuestPageBacking> SharedAnonymousPages::at(std::uint64_t offset)
+{
+    const std::lock_guard lock { mutex_ };
+    const auto page = pages_.lower_bound(offset);
+    if (page != pages_.end() && page->first == offset)
+        return page->second;
+    auto backing = std::make_shared<GuestPageBacking>();
+    return pages_.emplace_hint(page, offset, std::move(backing))->second;
+}
+
 std::shared_ptr<GuestPageBacking> FilePageCache::load_page(
     const std::shared_ptr<GuestFileBacking>& mapping, std::uint64_t file_offset,
     std::uint32_t byte_count, bool shared_vnode)
 {
+    if (mapping->shared_anonymous_pages)
+        return mapping->shared_anonymous_pages->at(file_offset);
     const auto key = file_page_key(*mapping, file_offset, byte_count, shared_vnode);
     {
         const std::scoped_lock lock { mutex_ };

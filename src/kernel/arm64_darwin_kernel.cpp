@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "bsd/posix_shared_memory.hpp"
+#include "bsd/vm/protection.hpp"
 
 #include "bsd/hfs_disk_device.hpp"
 #include "bsd/audit_session.hpp"
@@ -502,6 +504,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
         return ReturnValue::failure(error::bad_address);
 
     std::vector<std::byte> data(static_cast<std::size_t>(length));
+    if (found->second.description->posix_shared_memory)
+        return ReturnValue::failure(error::not_supported);
     const auto host_fd = found->second.descriptor();
     const auto count = positioned ? ::pread(host_fd, data.data(), data.size(),
                                         static_cast<off_t>(offset))
@@ -531,6 +535,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             status.st_mode = S_IFCHR | 0666;
             status.st_nlink = 1;
         } else {
+            if (const auto& object = found->second.description->posix_shared_memory) {
+                const std::lock_guard lock { shared_state_->filesystem_mutex };
+                status.st_mode = object->mode;
+                status.st_uid = object->owner;
+                status.st_gid = object->group;
+                status.st_size = static_cast<off_t>(object->extent.value_or(0));
+                std::array<std::byte, 144> data { };
+                encode_stat64(data, status);
+                return memory_.copy_to_user(args[1], data)
+                           ? ReturnValue { }
+                           : ReturnValue::failure(error::bad_address);
+            }
             descriptor = found->second.descriptor();
             host_path = found->second.path;
             if (const auto device =
@@ -743,12 +759,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
     auto offset = args[5];
     const auto protection = static_cast<std::uint32_t>(args[2]);
     const auto flags = static_cast<std::uint32_t>(args[3]);
+    const bool fixed = (flags & map_fixed) != 0;
+    const bool anonymous = (flags & map_anonymous) != 0;
+    const auto found = anonymous ? files_.end() : files_.find(word(args[4]));
+    const auto shared_object = found == files_.end() ? nullptr
+        : found->second.description->posix_shared_memory;
+    if (length == 0 && shared_object)
+        return { };
     if (length == 0 || offset > std::numeric_limits<off_t>::max() ||
         (protection & ~all_protections) != 0)
         return ReturnValue::failure(error::invalid_argument);
     const auto permissions = static_cast<MemoryPermission>(protection);
-    const bool fixed = (flags & map_fixed) != 0;
-    const bool anonymous = (flags & map_anonymous) != 0;
     if (anonymous && offset != 0)
         return ReturnValue::failure(error::invalid_argument);
     const auto page_offset = offset & page_mask;
@@ -763,7 +784,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
     if (length > std::numeric_limits<std::uint64_t>::max() - page_offset ||
         !page_range_valid(address, length + page_offset))
         return ReturnValue::failure(error::invalid_argument);
-    length = round_page(length + page_offset);
+    const auto requested = length + page_offset;
+    length = round_page(requested);
     const auto sharing = flags & (map_shared | map_private);
     if (sharing != map_shared && sharing != map_private)
         return ReturnValue::failure(error::invalid_argument);
@@ -771,6 +793,23 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
         .inheritance = sharing == map_shared ? VmInheritance::Share
                                              : VmInheritance::Copy,
     };
+
+    if (shared_object) {
+        const auto access = bsd_vm::Protection { shared_state_->darwin_version }
+            .file_mapping(permissions, found->second.status_flags,
+                sharing == map_shared,
+                bsd_vm::Protection::Object::PosixSharedMemory);
+        if (access.error)
+            return ReturnValue::failure(access.error);
+        auto backing = bsd::posix_shm::mapping(
+            *shared_state_, *shared_object, offset, requested, length);
+        if (!backing)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto mapped = memory_.map_shared_object(address, length,
+            permissions, std::move(backing), fixed, access.attributes);
+        return mapped ? ReturnValue { *mapped + page_offset }
+                      : ReturnValue::failure(error::no_memory);
+    }
 
     std::optional<std::uint64_t> mapped;
     if (anonymous) {
@@ -781,7 +820,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
                      AddressSpace64::MappingMode::Replace, attributes))
             mapped = address;
     } else {
-        const auto found = files_.find(word(args[4]));
         if (found == files_.end())
             return ReturnValue::failure(error::bad_file_descriptor);
         if (sharing == map_shared &&
@@ -799,6 +837,33 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
     }
     return mapped ? ReturnValue { *mapped + page_offset }
                   : ReturnValue::failure(error::no_memory);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::posix_shared_memory(
+    std::uint32_t number, const Arguments& args)
+{
+    const auto name = memory_.read_c_string(args[0], 256);
+    if (!name)
+        return ReturnValue::failure(error::bad_address);
+    if (number == 267)
+        return ReturnValue::failure(
+            bsd::posix_shm::unlink(*shared_state_, *process_, *name));
+
+    const auto fd = available_descriptor();
+    if (fd < 0)
+        return ReturnValue::failure(error::too_many_open_files);
+    const auto options = static_cast<std::uint32_t>(args[1]);
+    auto description = shared_state_->advisory_file_locks->open(0, -1);
+    const auto handle = bsd::posix_shm::open(*shared_state_, *process_,
+        *name, options, static_cast<std::uint32_t>(args[2]));
+    if (handle.error)
+        return ReturnValue::failure(handle.error);
+    description->posix_shared_memory = handle.object;
+    files_.emplace(fd, OpenFile { std::move(description), { },
+        *name, OpenFileStatusFlags { options & darwin::open_flag::access_mode }, true });
+    output_.write("[vfs] arm64 shm_open " + *name + " pid=" +
+        std::to_string(process_->pid) + " fd=" + std::to_string(fd) + "\n");
+    return { .first = static_cast<std::uint64_t>(fd) };
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
@@ -1243,6 +1308,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 200: // truncate
     case 201: // ftruncate
         return mutate_file(number, args);
+    case 266: // shm_open
+    case 267: // shm_unlink
+        return posix_shared_memory(number, args);
     case 12: {
         const auto path = memory_.read_c_string(args[0], pathname_size);
         if (!path)

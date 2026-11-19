@@ -260,6 +260,8 @@ struct GuestFileIoState {
     mutable std::map<std::uint64_t, std::shared_ptr<const GuestPageBytes>> pending_writeback_pages;
 };
 
+class SharedAnonymousPages;
+
 struct GuestFileBacking {
     GuestFileBacking(std::filesystem::path file_path,
         std::uint64_t mapping_start, std::uint64_t mapping_end)
@@ -289,6 +291,7 @@ struct GuestFileBacking {
     // Canonical live vnode owner, independent of path/content generations and
     // page-cache residency. Its retained descriptor prevents inode reuse.
     std::shared_ptr<const GuestFileIoState> object_identity;
+    std::shared_ptr<SharedAnonymousPages> shared_anonymous_pages;
     std::uint64_t first_offset { };
     std::uint64_t end_offset { };
 };
@@ -428,6 +431,17 @@ private:
     std::atomic<bool> shared_write_tracking_ { };
     std::atomic<bool> shared_execution_tracking_ { };
     std::atomic<std::uint64_t> shared_write_generation_ { };
+};
+
+// A volatile VM object owns physical 4 KiB pages for its lifetime, including
+// intervals between mappings. Both guest ABIs fault these pages by offset.
+class SharedAnonymousPages {
+public:
+    [[nodiscard]] std::shared_ptr<GuestPageBacking> at(std::uint64_t offset);
+
+private:
+    std::mutex mutex_;
+    std::map<std::uint64_t, std::shared_ptr<GuestPageBacking>> pages_;
 };
 
 // Process-family cache for immutable firmware file pages. AddressSpace keeps a

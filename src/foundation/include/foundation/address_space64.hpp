@@ -55,6 +55,10 @@ public:
         std::uint64_t file_offset, std::uint64_t hint = 0,
         int source_descriptor = -1, std::uint64_t alignment = page_size,
         VmMappingAttributes attributes = { });
+    [[nodiscard]] std::optional<std::uint64_t> map_shared_object(
+        std::uint64_t hint, std::uint64_t size, MemoryPermission permissions,
+        std::shared_ptr<GuestFileBacking> backing, bool fixed,
+        VmMappingAttributes attributes);
     void clear();
     // Publish a fully prepared exec image without changing the address-space
     // object borrowed by the CPU and kernel. The prepared owner retires the
