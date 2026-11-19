@@ -693,6 +693,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         return file_protection(operation, args);
     if (operation == 51U) // F_FULLFSYNC
         return mutate_file(95U, args);
+    if (operation == fcntl_command::set_record_lock ||
+        operation == fcntl_command::set_record_lock_wait)
+        return record_lock(fd, operation, args[2]);
     if (sockets_.contains(fd))
         return socket_fcntl(args);
     const auto found = files_.find(fd);
@@ -702,9 +705,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
 
     switch (static_cast<std::uint32_t>(args[1])) {
     case fcntl_command::get_status_flags:
-    if (operation == fcntl_command::set_record_lock ||
-        operation == fcntl_command::set_record_lock_wait)
-        return record_lock(fd, operation, args[2]);
         return { file.status_flags };
     case fcntl_command::set_status_flags:
         file.status_flags =
@@ -1328,6 +1328,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 7:
     case 400:
         return wait4(args);
+    case 42: // pipe returns both descriptors in x0/x1
+        return pipe();
     case 9: // link
     case 10: // unlink
     case 15: // chmod
@@ -1439,8 +1441,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             !sockets_.contains(descriptor))
             return ReturnValue::failure(error::bad_file_descriptor);
         const auto target =
-    case 42: // pipe returns both descriptors in x0/x1
-        return pipe();
             number == 41 ? available_descriptor() : word(args[1]);
         if (target < 0)
             return ReturnValue::failure(number == 41

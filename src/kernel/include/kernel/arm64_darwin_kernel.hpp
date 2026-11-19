@@ -165,12 +165,12 @@ private:
     };
     std::map<std::uint32_t, FileLockWait> file_lock_waits_;
     ReturnValue flock(int fd, std::uint32_t operation);
+    ReturnValue record_lock(int fd, std::uint32_t operation, std::uint64_t address);
+    void release_record_locks(std::uint32_t file);
     ReturnValue install_open_file(int fd, OpenFile file, bool truncate);
     void collect_ready_file_locks(std::vector<Arm64ThreadWake>& ready);
 
     using NetworkSocket = Arm64SocketDescription;
-    ReturnValue record_lock(int fd, std::uint32_t operation, std::uint64_t address);
-    void release_record_locks(std::uint32_t file);
     struct Kqueue;
     struct DescriptorTransfer;
     struct OpenSocket {
@@ -185,11 +185,11 @@ private:
         std::map<int, std::shared_ptr<Kqueue>> kqueues;
         std::map<int, DarwinFileGuard> guards;
         std::map<int, std::uint32_t> extra_descriptor_flags;
+        std::vector<std::uint32_t> record_lock_releases;
         std::shared_ptr<task_mig::SpawnWatchports> watchports;
 
         void exchange_with(Arm64DarwinKernel& kernel) noexcept;
     };
-        std::vector<std::uint32_t> record_lock_releases;
 
     struct ProcessPreparation {
         std::unique_ptr<PreparedFiles> descriptors;
@@ -294,6 +294,7 @@ private:
     void collect_ready_socket_messages(std::vector<Arm64ThreadWake>& ready);
     ReturnValue sysctl_route_interfaces(const Arguments& args);
     ReturnValue socket_fcntl(const Arguments& args);
+    ReturnValue pipe();
     struct SocketReady {
         std::int64_t data { };
         bool eof { };
@@ -303,7 +304,6 @@ private:
         int fd, bool read) const;
     ReturnValue socket_pair(const Arguments& args);
     ReturnValue local_bind_or_connect(NetworkSocket& socket, int fd,
-    ReturnValue pipe();
         bool binding, std::vector<std::byte> address);
     ReturnValue listen_local_socket(NetworkSocket& socket, int backlog);
     ReturnValue accept_local_socket(int fd, const Arguments& args);
@@ -497,6 +497,11 @@ private:
     std::function<bool(XnuThreadId)> thread_signal_query_;
     struct MachSendWait;
     std::map<std::uint32_t, std::shared_ptr<MachSendWait>> mach_send_waits_;
+    struct RecordLockWait {
+        std::shared_ptr<bsd::RegularFileOpenDescription> description;
+        bsd::RecordLockRange range;
+    };
+    std::map<std::uint32_t, RecordLockWait> record_lock_waits_;
 };
 
 struct Arm64SpawnResult {
@@ -505,8 +510,3 @@ struct Arm64SpawnResult {
 };
 
 } // namespace ilemu
-    struct RecordLockWait {
-        std::shared_ptr<bsd::RegularFileOpenDescription> description;
-        bsd::RecordLockRange range;
-    };
-    std::map<std::uint32_t, RecordLockWait> record_lock_waits_;

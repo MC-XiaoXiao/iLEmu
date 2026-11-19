@@ -351,8 +351,8 @@ void Arm64DarwinKernel::clear_semaphore_waits()
     socket_message_waits_.clear();
     socket_accept_waits_.clear();
     file_lock_waits_.clear();
+    record_lock_waits_.clear();
     thread_blocked_ = false;
 }
 
 } // namespace ilemu
-    record_lock_waits_.clear();
