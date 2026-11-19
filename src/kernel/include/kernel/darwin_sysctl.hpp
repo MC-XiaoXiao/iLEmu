@@ -48,6 +48,7 @@ inline constexpr std::uint32_t kernel_operating_system_release = 2;
 inline constexpr std::uint32_t kernel_operating_system_revision = 3;
 inline constexpr std::uint32_t kernel_version = 4;
 inline constexpr std::uint32_t kernel_maximum_processes = 6;
+inline constexpr std::uint32_t kernel_argmax = 8;
 inline constexpr std::uint32_t kernel_clock_rate = 12;
 inline constexpr std::uint32_t kernel_security_level = 9;
 inline constexpr std::uint32_t kernel_hostname = 10;
@@ -75,6 +76,13 @@ inline constexpr std::uint32_t kernel_process_lcid = 7;
 inline constexpr std::uint32_t arm32_kernel_process_info_size = 492;
 inline constexpr std::uint32_t arm64_kernel_process_info_size = 648;
 inline constexpr std::uint32_t process_flag_exec = 0x00004000;
+
+inline constexpr std::uint32_t maximum_exec_argument_bytes = 256U * 1024U;
+inline constexpr std::int32_t bsd_clock_hz = 100;
+// XNU bsd/sys/time.h defines five 32-bit int fields for both pointer widths.
+inline constexpr std::array<std::int32_t, 5> clock_rate_words {
+    bsd_clock_hz, 1'000'000 / bsd_clock_hz, 0, bsd_clock_hz, bsd_clock_hz
+};
 
 inline constexpr std::uint32_t hardware_machine = 1;
 inline constexpr std::uint32_t hardware_model = 2;

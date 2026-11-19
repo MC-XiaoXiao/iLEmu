@@ -1989,13 +1989,12 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 // Darwin 11 exposes struct clockinfo for KERN_CLOCKRATE:
                 // hz, tick, tickadj, stathz and profhz. These are stable
                 // kernel timing values, independent of host scheduling.
-                constexpr std::array<std::uint32_t, 5> clock_info {
-                    100U, 10'000U, 0U, 100U, 100U };
+                constexpr auto clock_info = darwin::sysctl::clock_rate_words;
                 std::array<std::byte, clock_info.size() * sizeof(std::uint32_t)>
                     bytes { };
                 for (std::size_t index = 0; index < clock_info.size();
                     ++index) {
-                    const auto value = clock_info[index];
+                    const auto value = static_cast<std::uint32_t>(clock_info[index]);
                     for (std::size_t byte = 0; byte < sizeof(value); ++byte)
                         bytes[index * sizeof(value) + byte] =
                             static_cast<std::byte>(value >> (byte * 8U));
@@ -2142,8 +2141,8 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 case 7:
                     value = 12'288;
                     break; // KERN_MAXFILES
-                case 8:
-                    value = 262'144;
+                case darwin::sysctl::kernel_argmax:
+                    value = darwin::sysctl::maximum_exec_argument_bytes;
                     break; // KERN_ARGMAX
                 case darwin::sysctl::kernel_maximum_files_per_process:
                     value = static_cast<std::uint32_t>(

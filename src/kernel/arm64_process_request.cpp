@@ -11,13 +11,13 @@
 
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
+#include "kernel/darwin_sysctl.hpp"
 
 namespace ilemu {
 namespace {
 
     namespace error = darwin::error;
     constexpr std::size_t darwin_path_max = 1024U;
-    constexpr std::size_t darwin_arg_max = 256U * 1024U;
     constexpr std::size_t darwin_page_size = 16U * 1024U;
     constexpr std::size_t maximum_file_actions = 1024U;
     constexpr std::uint16_t set_process_group = 0x0002U;
@@ -317,7 +317,7 @@ Arm64ProcessRequestResult decode_arm64_process_request(
     if (request.image.path.empty())
         return { std::nullopt, error::no_entry };
 
-    std::size_t capacity = darwin_arg_max;
+    std::size_t capacity = darwin::sysctl::maximum_exec_argument_bytes;
     if (const auto result = read_string_vector(memory,
             arguments[spawning ? 3U : 1U], capacity, request.image.arguments))
         return { std::nullopt, result };

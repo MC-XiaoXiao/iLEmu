@@ -5,6 +5,7 @@
 #pragma once
 
 #include "foundation/darwin_version.hpp"
+#include "kernel/darwin_sysctl.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -193,7 +194,7 @@ private:
     static constexpr std::uint32_t defunct_option = 0x1100;
     static constexpr std::uint32_t no_sigpipe_option = 0x1022;
     // Native BSD hz, also exposed by kern.clockrate.
-    static constexpr std::int32_t ticks_per_second = 100;
+    static constexpr auto ticks_per_second = darwin::sysctl::bsd_clock_hz;
 
     static std::uint32_t socket_flag_mask(std::uint32_t name)
     {

@@ -1144,13 +1144,44 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         *control == vfs_no_remote_hang_oid[0] &&
         *selector == vfs_no_remote_hang_oid[1] &&
         memory_.read32(args[0] + 8U) == vfs_no_remote_hang_oid[2];
+    const bool kernel_limit = args[1] == 2 && *control == sysctl::control_kernel &&
+        (*selector == sysctl::kernel_argmax || *selector == sysctl::kernel_clock_rate);
     // This VFS selector uses newp as the PID argument for both operations.
     const bool writing = args[4] != 0 && !name_lookup &&
-        !(no_remote_hang && args[2] != 0);
+        !(no_remote_hang && args[2] != 0) && (!kernel_limit || args[5] != 0);
     const auto operation = writing ? "sysctl-write" : "sysctl-read";
     if (const auto denied = bsd::sandbox::enforce(
             *shared_state_, process_->pid, { .operation = operation }))
         return ReturnValue::failure(denied);
+    const auto copy_fixed_value = [&](std::span<const std::byte> bytes) {
+        const auto capacity = args[3] != 0 ? memory_.read64(args[3])
+                                          : std::optional<std::uint64_t> { 0 };
+        if (!capacity)
+            return ReturnValue::failure(error::bad_address);
+        const bool short_buffer = args[2] != 0 && *capacity < bytes.size();
+        if (args[2] != 0 && !short_buffer && !memory_.copy_to_user(args[2], bytes))
+            return ReturnValue::failure(error::bad_address);
+        // XNU's fixed-size transfer leaves a short buffer untouched. The
+        // syscall replaces ENOMEM with the status from copying out oldlenp.
+        if (args[3] != 0)
+            return memory_.write64(args[3], short_buffer ? 0 : bytes.size())
+                ? ReturnValue { } : ReturnValue::failure(error::bad_address);
+        return short_buffer ? ReturnValue::failure(error::no_memory) : ReturnValue { };
+    };
+    if (kernel_limit) {
+        if (writing)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (*selector == sysctl::kernel_argmax) {
+            std::array<std::byte, sizeof(std::uint32_t)> bytes { };
+            encode(bytes, 0, sysctl::maximum_exec_argument_bytes);
+            return copy_fixed_value(bytes);
+        }
+        constexpr auto words = sysctl::clock_rate_words;
+        std::array<std::byte, words.size() * sizeof(words[0])> bytes { };
+        for (std::size_t index = 0; index < words.size(); ++index)
+            encode(bytes, index * sizeof(words[0]), words[index]);
+        return copy_fixed_value(bytes);
+    }
     if (*control == sysctl::control_network &&
         *selector == darwin::route::protocol_family)
         return sysctl_route_interfaces(args);
@@ -1186,20 +1217,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         encode(bytes, 0, cache);
         const auto size = *selector == sysctl::hardware_l2_cache_size
             ? sizeof(cache) : bytes.size();
-        const auto capacity = args[3] != 0 ? memory_.read64(args[3])
-                                          : std::optional<std::uint64_t> { 0 };
-        if (!capacity)
-            return ReturnValue::failure(error::bad_address);
-        const bool short_buffer = args[2] != 0 && *capacity < size;
-        if (args[2] != 0 && !short_buffer &&
-            !memory_.copy_to_user(args[2], std::span(bytes).first(size)))
-            return ReturnValue::failure(error::bad_address);
-        // Darwin 13's scalar copyout leaves a short buffer untouched.
-        // BSD sysctl returns the oldlenp copyout status even on ENOMEM.
-        if (args[3] != 0)
-            return memory_.write64(args[3], short_buffer ? 0 : size)
-                ? ReturnValue { } : ReturnValue::failure(error::bad_address);
-        return short_buffer ? ReturnValue::failure(error::no_memory) : ReturnValue { };
+        return copy_fixed_value(std::span(bytes).first(size));
     }
 
     std::array<std::byte, 40> numeric { };
