@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -94,6 +95,108 @@ struct MachSymbolFileLocation {
     std::uint64_t file_offset { };
 };
 
+struct MachSection64 {
+    std::string name;
+    std::string segment;
+    std::uint64_t address { };
+    std::uint64_t size { };
+    std::uint32_t file_offset { };
+    std::uint32_t flags { };
+    std::uint32_t reserved1 { };
+    std::uint32_t reserved2 { };
+    std::uint32_t reserved3 { };
+};
+
+struct MachSegment64 {
+    std::string name;
+    std::uint64_t vm_address { };
+    std::uint64_t vm_size { };
+    std::uint64_t file_offset { };
+    std::uint64_t file_size { };
+    std::int32_t max_protection { };
+    std::int32_t initial_protection { };
+    std::uint32_t flags { };
+    std::vector<MachSection64> sections;
+};
+
+struct MachSymbol64 {
+    std::string name;
+    std::uint64_t value { };
+    std::uint8_t type { };
+    std::uint8_t section { };
+    std::uint16_t description { };
+};
+
+class MachOImage64 {
+public:
+    [[nodiscard]] static bool supports(const std::filesystem::path& path);
+    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+    [[nodiscard]] std::uint32_t cpu_type() const { return cpu_type_; }
+    [[nodiscard]] std::uint32_t cpu_subtype() const { return cpu_subtype_; }
+    [[nodiscard]] std::uint32_t file_type() const { return file_type_; }
+    [[nodiscard]] std::uint32_t flags() const { return flags_; }
+    [[nodiscard]] std::uint32_t command_count() const { return command_count_; }
+    [[nodiscard]] bool fat_container() const { return fat_container_; }
+    [[nodiscard]] const std::optional<std::array<std::byte, 16>>& uuid() const
+    {
+        return uuid_;
+    }
+    [[nodiscard]] const std::vector<MachSegment64>& segments() const
+    {
+        return segments_;
+    }
+    [[nodiscard]] const std::vector<MachDylib>& dylibs() const { return dylibs_; }
+    [[nodiscard]] const std::vector<MachSymbol64>& symbols() const
+    {
+        return symbols_;
+    }
+    [[nodiscard]] const MachSymbol64* find_symbol(std::string_view name) const;
+    [[nodiscard]] const std::optional<std::string>& dynamic_linker() const
+    {
+        return dynamic_linker_;
+    }
+    [[nodiscard]] const std::optional<std::uint64_t>& entry_point() const
+    {
+        return entry_point_;
+    }
+    [[nodiscard]] const std::optional<std::uint64_t>& thread_stack_pointer() const
+    {
+        return thread_stack_pointer_;
+    }
+    [[nodiscard]] const std::optional<std::uint64_t>& stack_size() const
+    {
+        return stack_size_;
+    }
+    // Segment file offsets and load commands are relative to this slice.
+    [[nodiscard]] std::span<const std::byte> bytes() const noexcept
+    {
+        return bytes_ ? std::span<const std::byte> { *bytes_ }.subspan(
+                            slice_offset_, slice_size_)
+                      : std::span<const std::byte> { };
+    }
+
+private:
+    friend class MachOImage;
+    std::filesystem::path path_;
+    std::shared_ptr<const std::vector<std::byte>> bytes_;
+    std::size_t slice_offset_ { };
+    std::size_t slice_size_ { };
+    std::uint32_t cpu_type_ { };
+    std::uint32_t cpu_subtype_ { };
+    std::uint32_t file_type_ { };
+    std::uint32_t flags_ { };
+    std::uint32_t command_count_ { };
+    bool fat_container_ { };
+    std::optional<std::array<std::byte, 16>> uuid_;
+    std::vector<MachSegment64> segments_;
+    std::vector<MachDylib> dylibs_;
+    std::vector<MachSymbol64> symbols_;
+    std::optional<std::string> dynamic_linker_;
+    std::optional<std::uint64_t> entry_point_;
+    std::optional<std::uint64_t> thread_stack_pointer_;
+    std::optional<std::uint64_t> stack_size_;
+};
+
 class MachOImage {
 public:
     using VmStringResolver =
@@ -110,6 +213,8 @@ public:
         std::shared_ptr<const std::vector<std::byte>> immutable_snapshot = { },
         std::optional<GuestFileGeneration> known_generation = std::nullopt,
         std::shared_ptr<const ImmutableFileView> immutable_file_view = { });
+    [[nodiscard]] static MachOImage64 parse_arm64(
+        const std::filesystem::path& path);
 
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
     [[nodiscard]] std::uint32_t cpu_type() const { return cpu_type_; }
