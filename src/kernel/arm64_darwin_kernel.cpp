@@ -576,7 +576,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
-    std::uint32_t number, const Arguments& args)
+    Cpu64& cpu, std::uint32_t number, const Arguments& args)
 {
     const auto label = seatbelt_label();
     struct stat status { };
@@ -596,6 +596,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     const OpenFile* opened = nullptr;
     if (number == 339U || number == 343U) {
         const auto fd = word(args[0]);
+        if (const auto queue = kqueue_stat(
+                fd, cpu.counter_ticks(), cpu.counter_frequency())) {
+            status.st_mode = S_IFIFO;
+            status.st_size = queue->count;
+            status.st_blksize = queue->event_size;
+            std::array<std::byte, 144> data { };
+            encode_stat64(data, status);
+            return finish(data);
+        }
         const auto found = files_.find(fd);
         if (found == files_.end()) {
             if (const auto socket = sockets_.find(fd); socket != sockets_.end()) {
@@ -2315,7 +2324,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 341: // stat64_extended
     case 342: // lstat64_extended
     case 343: // fstat64_extended
-        return stat(number, args);
+        return stat(cpu, number, args);
     case 34:
         return change_file_flags(args);
     case 344:
