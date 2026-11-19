@@ -198,6 +198,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_terminate(
     }
 
     signals_.retire_thread(current_thread_slot_);
+    thread_names_.erase(current_thread_slot_);
     thread_terminated_ = true;
     if (last_thread)
         terminate_process(0);
