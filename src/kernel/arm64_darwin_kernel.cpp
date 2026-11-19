@@ -2105,6 +2105,32 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return port ? ReturnValue { *port }
                     : ReturnValue::failure(error::no_memory);
     }
+    case darwin::syscall::audit_session_port: {
+        const auto requested = static_cast<std::uint32_t>(args[0]);
+        const auto own = process_->audit_session_id;
+        const auto session = requested == UINT32_MAX ? own : requested;
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        if (session != own && process_->effective_uid != 0U)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (session == 0U || (session != own &&
+                !shared_state_->audit_session_port_objects.contains(session) &&
+                !std::ranges::any_of(shared_state_->processes, [session](const auto& entry) {
+                    return !entry.second.exited && entry.second.audit_session_id == session;
+                })))
+            return ReturnValue::failure(error::invalid_argument);
+        if (!memory_.accessible(args[1], sizeof(std::uint32_t), MemoryPermission::Write))
+            return ReturnValue::failure(error::bad_address);
+        const auto port = audit_session::copyout_port_locked(
+            *shared_state_, process_->pid, session);
+        if (!port)
+            return ReturnValue::failure(error::no_memory);
+        if (!memory_.write32(args[1], *port)) {
+            static_cast<void>(mach_support::modify_port_references_locked(
+                *shared_state_, process_->pid, *port, ipc::Right::Send, -1));
+            return ReturnValue::failure(error::bad_address);
+        }
+        return { };
+    }
     case 438: {
         const auto found = files_.find(word(args[0]));
         if (found == files_.end())
