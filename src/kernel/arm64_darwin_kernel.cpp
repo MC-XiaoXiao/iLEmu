@@ -307,7 +307,6 @@ Arm64DarwinKernel::~Arm64DarwinKernel()
 {
     clear_semaphore_waits();
     clear_mach_waits();
-    clear_psynch_waits();
 }
 
 bool Arm64DarwinKernel::exited() const { return process_->exited; }
