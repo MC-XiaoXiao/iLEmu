@@ -181,7 +181,8 @@ private:
     ReturnValue flock(int fd, std::uint32_t operation);
     ReturnValue record_lock(int fd, std::uint32_t operation, std::uint64_t address);
     void release_record_locks(std::uint32_t file);
-    ReturnValue install_open_file(int fd, OpenFile file, bool truncate);
+    ReturnValue install_open_file(int fd, OpenFile file, bool truncate,
+        bool retire_kevents = true);
     void collect_ready_file_locks(std::vector<Arm64ThreadWake>& ready);
 
     using NetworkSocket = Arm64SocketDescription;

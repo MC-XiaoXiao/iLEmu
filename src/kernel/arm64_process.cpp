@@ -113,9 +113,14 @@ Arm64DarwinKernel::duplicate_process_files(bool replacing) const
         if (keep(number))
             prepared->files.emplace(number, file);
     }
+    // XNU's fdcopy drops all kqueue descriptors for a new process.
+    // A same-task exec keeps the live queue until descriptor actions and
+    // close-on-exec commit.
+    if (replacing)
+        prepared->kqueues = kqueues_;
     const auto prepared_descriptor = [&](int fd) {
         return prepared->console.contains(fd) || prepared->sockets.contains(fd) ||
-               prepared->files.contains(fd);
+               prepared->files.contains(fd) || prepared->kqueues.contains(fd);
     };
     for (const auto& [number, flags] : extra_descriptor_flags_) {
         if (prepared_descriptor(number))
@@ -156,6 +161,9 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
             file.close_on_exec = true;
         for (auto& [number, socket] : sockets_)
             socket.close_on_exec = true;
+        for (const auto& [number, queue] : kqueues_)
+            set_descriptor_flags(number,
+                descriptor_flags(number) | DarwinFileGuard::descriptor_close_on_exec);
     }
     std::set<int> inherited_console;
     const auto stage_lock_release = [&](int fd) {
@@ -188,6 +196,9 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
     });
     std::erase_if(
         sockets_, [](const auto& entry) { return entry.second.close_on_exec; });
+    std::erase_if(kqueues_, [&](const auto& entry) {
+        return (descriptor_flags(entry.first) & DarwinFileGuard::descriptor_close_on_exec) != 0U;
+    });
     std::erase_if(console_fds_, [&](const auto& entry) {
         return (descriptor_flags(entry.first) &
                    DarwinFileGuard::descriptor_close_on_exec) != 0U ||
@@ -223,8 +234,9 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
     const auto file = files_.find(fd);
     const auto console = console_fds_.find(fd);
     const auto socket = sockets_.find(fd);
+    const auto queue = kqueues_.find(fd);
     if (file == files_.end() && console == console_fds_.end() &&
-        socket == sockets_.end())
+        socket == sockets_.end() && queue == kqueues_.end())
         return error::bad_file_descriptor;
     if (descriptor_has_guard(fd, DarwinFileGuard::duplicate))
         return error::operation_not_permitted;
@@ -247,6 +259,15 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
             file->second.close_on_exec = false;
         if (socket != sockets_.end())
             socket->second.close_on_exec = false;
+        if (queue != kqueues_.end())
+            set_descriptor_flags(fd, descriptor_flags(fd) & ~DarwinFileGuard::descriptor_close_on_exec);
+        return 0;
+    }
+    if (queue != kqueues_.end()) {
+        const auto description = queue->second;
+        static_cast<void>(close(target, release_locks));
+        kqueues_.emplace(target, description);
+        set_descriptor_flags(target, 0);
         return 0;
     }
     if (socket != sockets_.end()) {
@@ -292,6 +313,23 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     if (!prepared_exec_files_->record_lock_releases.empty())
         shared_state_->note_io_event_transition();
     prepared_exec_files_->exchange_with(*this);
+    for (const auto& action : request.attributes.file_actions) {
+        if (action.kind == FileAction::Open || action.kind == FileAction::Close)
+            forget_kevent_descriptor(action.descriptor);
+        if (action.kind == FileAction::Duplicate &&
+            action.open_flags_or_destination != static_cast<std::uint32_t>(action.descriptor))
+            forget_kevent_descriptor(static_cast<int>(action.open_flags_or_destination));
+    }
+    const auto retire_closed_descriptors = [&](const auto& previous) {
+        for (const auto& [number, description] : previous) {
+            if (!valid_descriptor(number))
+                forget_kevent_descriptor(number);
+        }
+    };
+    retire_closed_descriptors(prepared_exec_files_->files);
+    retire_closed_descriptors(prepared_exec_files_->sockets);
+    retire_closed_descriptors(prepared_exec_files_->console);
+    retire_closed_descriptors(prepared_exec_files_->kqueues);
     prepared_exec_files_.reset();
     kevent_waits_.clear();
     shared_region_.reset();

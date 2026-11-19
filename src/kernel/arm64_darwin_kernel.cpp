@@ -501,14 +501,19 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd, bool release_locks)
 {
-    forget_kevent_descriptor(fd);
+    if (release_locks)
+        forget_kevent_descriptor(fd);
     descriptor_guards_.erase(fd);
     extra_descriptor_flags_.erase(fd);
     if (sockets_.erase(fd) != 0U) {
         shared_state_->note_io_event_transition();
         return { };
     }
-    if (console_fds_.erase(fd) != 0U || kqueues_.erase(fd) != 0U)
+    if (kqueues_.erase(fd) != 0U) {
+        shared_state_->note_io_event_transition();
+        return { };
+    }
+    if (console_fds_.erase(fd) != 0U)
         return { };
     if (const auto file = files_.find(fd); file != files_.end()) {
         if (release_locks)
@@ -776,6 +781,24 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         return record_lock(fd, operation, args[2]);
     if (sockets_.contains(fd))
         return socket_fcntl(args);
+    if (duplicating && kqueues_.contains(fd)) {
+        const auto minimum = word(args[2]);
+        if (minimum < 0 || minimum >= maximum_file_descriptors ||
+            static_cast<std::uint64_t>(minimum) >=
+                process_->resource_limits[darwin::resource::open_files].current)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto target = available_descriptor(minimum);
+        if (target < 0)
+            return ReturnValue::failure(error::too_many_open_files);
+        const auto status = apply_spawn_file_action({
+            Arm64SpawnFileAction::Kind::Duplicate, fd,
+            static_cast<std::uint32_t>(target), 0, { } });
+        if (status != 0)
+            return ReturnValue::failure(status);
+        if (operation == fcntl_command::duplicate_descriptor_close_on_exec)
+            set_descriptor_flags(target, DarwinFileGuard::descriptor_close_on_exec);
+        return { static_cast<std::uint64_t>(target) };
+    }
     const auto found = files_.find(fd);
     if (found == files_.end())
         return ReturnValue::failure(error::bad_file_descriptor);
@@ -1865,9 +1888,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         const auto descriptor = word(args[0]);
         if (reject_guarded_descriptor(descriptor, DarwinFileGuard::duplicate))
             return ReturnValue::failure(error::operation_not_permitted);
-        if (!files_.contains(descriptor) &&
-            !console_fds_.contains(descriptor) &&
-            !sockets_.contains(descriptor))
+        if (!valid_descriptor(descriptor))
             return ReturnValue::failure(error::bad_file_descriptor);
         const auto target =
             number == 41 ? available_descriptor() : word(args[1]);
@@ -1875,8 +1896,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return ReturnValue::failure(number == 41
                                             ? error::too_many_open_files
                                             : error::bad_file_descriptor);
-        if (descriptor != target &&
-            reject_guarded_descriptor(target, DarwinFileGuard::close))
+        if (target == descriptor)
+            return { static_cast<std::uint64_t>(target) };
+        if (reject_guarded_descriptor(target, DarwinFileGuard::close))
             return ReturnValue::failure(error::operation_not_permitted);
         const auto result =
             apply_spawn_file_action({ Arm64SpawnFileAction::Kind::Duplicate,
