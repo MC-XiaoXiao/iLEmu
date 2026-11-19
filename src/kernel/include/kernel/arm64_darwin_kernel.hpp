@@ -184,6 +184,7 @@ private:
     ReturnValue write(int fd, std::uint64_t address, std::uint64_t length,
         std::optional<std::uint64_t> offset = std::nullopt);
     ReturnValue stat(std::uint32_t number, const Arguments& args);
+    ReturnValue disk_ioctl(const Arguments& args);
     ReturnValue getattrlist(const Arguments& args);
     ReturnValue getdirentries64(const Arguments& args);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);

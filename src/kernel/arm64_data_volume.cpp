@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "bsd/hfs_disk_device.hpp"
 #include "bsd/support.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
@@ -11,6 +12,7 @@
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <fcntl.h>
@@ -102,6 +104,38 @@ namespace {
     private:
         int fd_;
     };
+
+    bool valid_hfs_partition(int fd)
+    {
+        // A raw HFS+/HFSX partition stores its big-endian volume header at
+        // byte 1024. Use the actual image length for the BSD media geometry.
+        using bsd::hfs_disk::sector_size;
+        struct stat status { };
+        if (::fstat(fd, &status) < 0 || !S_ISREG(status.st_mode) ||
+            status.st_size < 3 * sector_size || status.st_size % sector_size)
+            return false;
+
+        std::array<std::uint8_t, sector_size> header { };
+        if (::pread(fd, header.data(), header.size(), 2 * sector_size) !=
+            static_cast<ssize_t>(header.size()))
+            return false;
+        const auto big_endian_word = [&](std::size_t offset) {
+            return (std::uint32_t { header[offset] } << 24U) |
+                   (std::uint32_t { header[offset + 1U] } << 16U) |
+                   (std::uint32_t { header[offset + 2U] } << 8U) |
+                   header[offset + 3U];
+        };
+        const auto signature_and_version = big_endian_word(0);
+        if (signature_and_version != 0x482b0004U &&
+            signature_and_version != 0x48580005U)
+            return false;
+        const auto block_size = big_endian_word(40);
+        const auto blocks = big_endian_word(44);
+        return block_size >= sector_size && std::has_single_bit(block_size) &&
+               blocks != 0 &&
+               std::uint64_t { block_size } * blocks <=
+                   static_cast<std::uint64_t>(status.st_size);
+    }
 
     struct AnchoredPath {
         Descriptor parent;
@@ -247,7 +281,32 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         guest == "/dev/random" || guest == "/dev/urandom";
     auto where = host;
     Descriptor descriptor;
-    if (virtual_null || virtual_random) {
+    if (const auto disk = bsd::hfs_disk::partition(guest.generic_string());
+        disk && hfs_volumes_.for_mounted_device(disk->block_name())
+                        .mounted_device == disk->block_name()) {
+        if (exclusive)
+            return ReturnValue::failure(error::file_exists);
+        if ((guest_flags & open_directory) != 0)
+            return ReturnValue::failure(error::not_directory);
+        if (writes)
+            return ReturnValue::failure(readonly_filesystem);
+        bool wheel = process_->effective_uid == 0;
+        for (std::uint32_t index = 0; !wheel && index < process_->groups.count();
+             ++index) {
+            wheel = process_->groups.at(index, process_->effective_gid) == 0;
+        }
+        if (!wheel)
+            return ReturnValue::failure(error::permission_denied);
+
+        where = disk->backing(rootfs_);
+        descriptor.reset(::open(
+            where.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        if (!descriptor)
+            return ReturnValue::failure(
+                errno == ENOENT ? error::no_such_device_or_address : file_error());
+        if (!valid_hfs_partition(descriptor.get()))
+            return ReturnValue::failure(error::io);
+    } else if (virtual_null || virtual_random) {
         if (exclusive)
             return ReturnValue::failure(error::file_exists);
         if (virtual_random && writes)
@@ -310,6 +369,52 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     sockets_.erase(fd);
     kqueues_.erase(fd);
     return { .first = static_cast<std::uint64_t>(fd) };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::disk_ioctl(
+    const Arguments& args)
+{
+    using bsd::hfs_disk::sector_size;
+    const auto file = files_.find(signed_word(args[0]));
+    if (file == files_.end())
+        return ReturnValue::failure(error::inappropriate_ioctl);
+    const auto disk = bsd::hfs_disk::partition(file->second.guest_path);
+    if (!disk || file->second.path != disk->backing(rootfs_))
+        return ReturnValue::failure(error::inappropriate_ioctl);
+
+    // XNU 2422 bsd/sys/disk.h. Image-backed media use fixed 512-byte sectors.
+    bool copied;
+    switch (static_cast<std::uint32_t>(args[1])) {
+    case 0x20006416U: // DKIOCSYNCHRONIZECACHE
+        return { }; // This descriptor cannot dirty the backing media.
+    case 0x40046417U: // DKIOCISFORMATTED
+        copied = memory_.write32(args[2], 1U);
+        break;
+    case 0x40046418U: // DKIOCGETBLOCKSIZE
+    case 0x4004644dU: // DKIOCGETPHYSICALBLOCKSIZE
+        copied = memory_.write32(args[2], sector_size);
+        break;
+    case 0x40086419U: { // DKIOCGETBLOCKCOUNT
+        struct stat status { };
+        if (::fstat(file->second.descriptor, &status) < 0)
+            return ReturnValue::failure(file_error());
+        copied = memory_.write64(args[2], status.st_size / sector_size);
+        break;
+    }
+    case 0x4004641dU: // DKIOCISWRITABLE
+    case 0x4004644cU: // DKIOCGETFEATURES
+        copied = memory_.write32(args[2], 0U);
+        break;
+    case 0x40086440U: // DKIOCGETMAXBLOCKCOUNTREAD
+        copied = memory_.write64(args[2], maximum_io_size / sector_size);
+        break;
+    case 0x40086446U: // DKIOCGETMAXBYTECOUNTREAD
+        copied = memory_.write64(args[2], maximum_io_size);
+        break;
+    default:
+        return ReturnValue::failure(error::inappropriate_ioctl);
+    }
+    return copied ? ReturnValue { } : ReturnValue::failure(error::bad_address);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,

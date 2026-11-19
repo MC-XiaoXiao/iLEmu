@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "bsd/hfs_disk_device.hpp"
 #include "bsd/audit_session.hpp"
 #include "bsd/process/io_policy.hpp"
 #include "bsd/security/sandbox.hpp"
@@ -499,6 +500,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
 {
     struct stat status { };
     std::filesystem::path host_path;
+    std::optional<bsd::hfs_disk::Partition> disk;
     const auto follow = number != 340;
     int descriptor = -1;
     if (number == 339) {
@@ -511,7 +513,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         } else {
             descriptor = found->second.descriptor;
             host_path = found->second.path;
-            if (::fstat(descriptor, &status) < 0)
+            if (const auto device =
+                    bsd::hfs_disk::partition(found->second.guest_path);
+                device && host_path == device->backing(rootfs_))
+                disk = device;
+            if (!disk && ::fstat(descriptor, &status) < 0)
                 return ReturnValue::failure(guest_error(errno));
         }
     } else {
@@ -523,17 +529,44 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         host_path = resolve_guest_path(*path, follow);
         if (host_path.empty())
             return ReturnValue::failure(error::permission_denied);
-        if ((follow ? ::stat(host_path.c_str(), &status)
-                    : ::lstat(host_path.c_str(), &status)) < 0)
+        const auto guest = "/" / host_path.lexically_relative(rootfs_);
+        if (const auto device =
+                bsd::hfs_disk::partition(guest.generic_string())) {
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const auto& volume =
+                hfs_volumes_.for_mounted_device(device->block_name());
+            if (volume.mounted_device == device->block_name())
+                disk = device;
+        }
+        if (!disk && (follow ? ::stat(host_path.c_str(), &status)
+                            : ::lstat(host_path.c_str(), &status)) < 0)
             return ReturnValue::failure(guest_error(errno));
     }
     std::array<std::byte, 144> data { };
-    encode_stat64(data, status);
-    if (path_within(rootfs_, host_path)) {
+    if (disk) {
+        // Darwin devfs bdev/cdev nodes share the media identifier in st_rdev.
+        // fsck compares the mounted filesystem's st_dev with this value.
+        encode(data, 0, std::uint32_t { 1U });
+        encode(data, 4, static_cast<std::uint16_t>(
+                            (disk->character ? S_IFCHR : S_IFBLK) |
+                            bsd::hfs_disk::node_mode));
+        encode(data, 6, std::uint16_t { 1U });
+        const auto inode = 0x100U + 2U * disk->minor + disk->character;
+        encode(data, 8, static_cast<std::uint64_t>(inode));
+        encode(data, 24, disk->device());
+        encode(data, 112, bsd::hfs_disk::sector_size);
+    } else {
+        encode_stat64(data, status);
+    }
+    if (!disk && path_within(rootfs_, host_path)) {
         const auto metadata =
             hfs_metadata_.query(host_path, follow, false, descriptor);
         if (metadata) {
-            encode(data, 0, hfs::filesystem_identifier);
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const auto& volume = hfs_volumes_.for_host_path(host_path);
+            const auto mounted = bsd::hfs_disk::partition(volume.mounted_device);
+            encode(data, 0,
+                mounted ? mounted->device() : hfs::filesystem_identifier);
             encode(data, 4, static_cast<std::uint16_t>(metadata->mode));
             encode(data, 8, static_cast<std::uint64_t>(metadata->catalog_id));
             encode(data, 16, metadata->owner);
@@ -1220,7 +1253,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 423:
         return bsd_semwait_signal(cpu, args);
     case 54:
-        return ReturnValue::failure(error::inappropriate_ioctl);
+        return disk_ioctl(args);
     case 58: {
         const auto path = memory_.read_c_string(args[0], pathname_size);
         if (!path)
