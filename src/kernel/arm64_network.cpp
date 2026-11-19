@@ -46,6 +46,7 @@ namespace {
     constexpr std::size_t unix_address_size = 106; // Darwin sockaddr_un.
     constexpr int maximum_listen_backlog = 128;  // Darwin SOMAXCONN.
     constexpr std::uint32_t readonly_filesystem = 30;
+    constexpr std::uint32_t mount_read_only = 1;
     constexpr std::array<std::byte, 16> unnamed_unix_peer {
         std::byte { 16 }, static_cast<std::byte>(socket_abi::local)
     };
@@ -394,7 +395,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
         return ReturnValue::failure(binding ? error::invalid_argument : error::no_entry);
     address[0] = static_cast<std::byte>(address.size());
 
-    const std::scoped_lock filesystem_lock { shared_state_->filesystem_mutex };
+    const std::scoped_lock path_lock {
+        shared_state_->filesystem_mutex, shared_state_->mach_mutex
+    };
     const auto host = resolve_guest_path(path, !binding);
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
@@ -405,7 +408,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
             return ReturnValue::failure(error::not_supported);
         if (socket.unix_listener || socket.local_endpoint)
             return ReturnValue::failure(error::invalid_argument);
-        if (!writable_guest_path(host))
+        const auto mount = std::ranges::find_if(shared_state_->mounts,
+            [](const auto& entry) { return entry.path == "/private/var"; });
+        if (mount == shared_state_->mounts.end() ||
+            (mount->flags & mount_read_only) != 0 || !writable_guest_path(host))
             return ReturnValue::failure(readonly_filesystem);
         std::error_code ec;
         const auto parent = host.parent_path();
