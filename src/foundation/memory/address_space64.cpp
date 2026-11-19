@@ -517,35 +517,59 @@ bool AddressSpace64::map_page_backings(std::uint64_t address,
     std::span<const std::shared_ptr<GuestPageBacking>> backings,
     MemoryPermission permissions)
 {
+    return map_page_backings(address, backings, permissions, page_size,
+        { .inheritance = VmInheritance::Share }, MappingMode::Exclusive, false)
+        .has_value();
+}
+
+std::optional<std::uint64_t> AddressSpace64::map_page_backings(
+    std::uint64_t hint, std::span<const std::shared_ptr<GuestPageBacking>> backings,
+    MemoryPermission permissions, std::uint64_t alignment,
+    VmMappingAttributes attributes, std::optional<MappingMode> fixed_mode, bool copy)
+{
     if (backings.empty() || backings.size() > address_limit / page_size ||
-        (address & page_mask) != 0)
-        return false;
-    const auto end = mapping_end(address, backings.size() * page_size);
+        alignment < page_size || !std::has_single_bit(alignment) ||
+        (fixed_mode && (hint & (alignment - 1U)) != 0))
+        return std::nullopt;
+    const auto length = backings.size() * page_size;
+    const auto lock = lock_mappings();
+    const auto address = fixed_mode ? std::optional { hint }
+                                    : find_free_range_locked(length, hint, alignment);
+    if (!address)
+        return std::nullopt;
+    const auto end = mapping_end(*address, length);
     if (!end ||
         std::ranges::any_of(backings, [](const auto& page) { return !page; }))
-        return false;
-    const auto lock = lock_mappings();
-    if (mappings_->map.overlaps(address, *end))
-        return false;
+        return std::nullopt;
+    const auto mode = fixed_mode.value_or(MappingMode::Exclusive);
+    if (mode == MappingMode::Exclusive && mappings_->map.overlaps(*address, *end))
+        return std::nullopt;
 
     PageMap pages;
-    auto base = address;
+    auto base = *address;
     for (const auto& backing : backings) {
         backing->materialize();
-        pages.emplace_hint(pages.end(), base, Page { backing, false, true });
+        if (copy) {
+            const auto read = backing->lock_instruction_read();
+            pages.emplace_hint(pages.end(), base,
+                Page { std::make_shared<GuestPageBacking>(*backing) });
+        } else {
+            pages.emplace_hint(pages.end(), base, Page { backing, false, true });
+        }
         base += page_size;
     }
-    if (!map_locked(address, *end, permissions, MappingMode::Exclusive,
-            { .inheritance = VmInheritance::Share }))
-        return false;
-    for (const auto& backing : backings) {
-        if (has_permission(permissions, MemoryPermission::Execute))
-            backing->enable_shared_execution_tracking();
-        else
-            static_cast<void>(backing->enable_shared_write_tracking());
+    if (!map_locked(*address, *end, permissions, mode, attributes))
+        return std::nullopt;
+    if (!copy) {
+        for (const auto& backing : backings) {
+            if (has_permission(permissions, MemoryPermission::Execute))
+                backing->enable_shared_execution_tracking();
+            else
+                static_cast<void>(backing->enable_shared_write_tracking());
+        }
     }
     mappings_->pages.merge(pages);
-    return true;
+    return address;
 }
 
 void AddressSpace64::clear()

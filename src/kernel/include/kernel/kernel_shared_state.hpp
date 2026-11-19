@@ -109,6 +109,8 @@
 
 namespace ilemu {
 
+class AddressSpace64;
+
 class HostFileRenameRequest;
 class HostFileRenamer;
 class HostFileSyncRequest;
@@ -1548,6 +1550,8 @@ struct KernelSharedState {
     // caller's task-local Mach name. Keep task identity separate from generic
     // receive ownership so pid_for_task cannot mistake a service for a task.
     std::map<std::uint32_t, std::uint32_t> task_port_pids;
+    // Published by each ARM64 kernel for the lifetime of its guest map.
+    std::map<std::uint32_t, AddressSpace64*> arm64_task_address_spaces;
     std::map<std::uint32_t, std::uint32_t> task_resume_port_pids;
     std::function<void(std::uint32_t, bool)> task_runnable_handler;
     // XNU exposes itk_nself as a distinct, read-only task-name capability.

@@ -36,6 +36,8 @@
 #include "mach/transport/port_copyin.hpp"
 #include "mach/transport/port_copyout.hpp"
 #include "mach/transport/user_header.hpp"
+#include "mach/vm/arm64_transfer.hpp"
+#include "mach/vm/arm64_memory_entry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -291,6 +293,10 @@ namespace {
     {
         const auto id =
             read_little_word(request.bytes, header_identifier_offset);
+        if (vm_mig::arm64_transfer::handles(id))
+            return vm_mig::arm64_transfer::dispatch_locked(state, request, id);
+        if (vm_mig::arm64_memory_entry::handles(id))
+            return vm_mig::arm64_memory_entry::dispatch_locked(state, request, id);
         if (state.task_port_pids.contains(request.destination) &&
             port_mig::Membership::handles(id))
             return port_mig::Membership::dispatch_locked(

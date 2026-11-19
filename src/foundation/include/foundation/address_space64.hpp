@@ -43,6 +43,12 @@ public:
     [[nodiscard]] bool map_page_backings(std::uint64_t address,
         std::span<const std::shared_ptr<GuestPageBacking>> backings,
         MemoryPermission permissions);
+    [[nodiscard]] std::optional<std::uint64_t> map_page_backings(
+        std::uint64_t hint,
+        std::span<const std::shared_ptr<GuestPageBacking>> backings,
+        MemoryPermission permissions, std::uint64_t alignment,
+        VmMappingAttributes attributes, std::optional<MappingMode> fixed_mode,
+        bool copy);
 
     // Private mappings use the common file-page cache until a write detaches
     // a page. The source descriptor, if supplied, pins the opened file.

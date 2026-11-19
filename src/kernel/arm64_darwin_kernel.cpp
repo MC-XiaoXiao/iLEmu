@@ -308,6 +308,7 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
             };
         }
     }
+    shared_state_->arm64_task_address_spaces.insert_or_assign(process_->pid, &memory_);
 }
 
 Arm64DarwinKernel::~Arm64DarwinKernel()
@@ -315,6 +316,11 @@ Arm64DarwinKernel::~Arm64DarwinKernel()
     clear_semaphore_waits();
     clear_mach_waits();
     clear_psynch_waits();
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    const auto registered = shared_state_->arm64_task_address_spaces.find(process_->pid);
+    if (registered != shared_state_->arm64_task_address_spaces.end() &&
+        registered->second == &memory_)
+        shared_state_->arm64_task_address_spaces.erase(registered);
 }
 
 bool Arm64DarwinKernel::exited() const { return process_->exited; }
