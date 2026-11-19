@@ -518,7 +518,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
         return ReturnValue::failure(error::bad_address);
 
     std::vector<std::byte> data(static_cast<std::size_t>(length));
-    if (found->second.description->posix_shared_memory)
+    if (found->second.description->posix_shared_memory ||
+        found->second.description->posix_semaphore)
         return ReturnValue::failure(error::not_supported);
     const auto host_fd = found->second.descriptor();
     const auto count = positioned ? ::pread(host_fd, data.data(), data.size(),
@@ -1347,6 +1348,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 266: // shm_open
     case 267: // shm_unlink
         return posix_shared_memory(number, args);
+    case darwin::syscall::posix_semaphore_open:
+    case darwin::syscall::posix_semaphore_close:
+    case darwin::syscall::posix_semaphore_unlink:
+    case darwin::syscall::posix_semaphore_wait:
+    case darwin::syscall::posix_semaphore_try_wait:
+    case darwin::syscall::posix_semaphore_post:
+    case darwin::syscall::posix_semaphore_get_value:
+    case 420: // sem_wait_nocancel
+        return bsd_named_semaphore(number, args);
     case 12: {
         const auto path = memory_.read_c_string(args[0], pathname_size);
         if (!path)

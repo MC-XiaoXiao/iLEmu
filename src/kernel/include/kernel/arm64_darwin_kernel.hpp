@@ -467,7 +467,10 @@ private:
         std::optional<std::uint64_t> deadline;
         bool bsd_result;
         bool truncated;
+        std::shared_ptr<SemaphoreState> named { };
     };
+    ReturnValue bsd_named_semaphore(std::uint32_t number, const Arguments& args);
+    SemaphoreState* semaphore_for_wait_locked(const SemaphoreWait& wait);
     std::map<std::uint32_t, SemaphoreWait> semaphore_waits_;
     struct MachReceiveWait {
         std::uint64_t address;

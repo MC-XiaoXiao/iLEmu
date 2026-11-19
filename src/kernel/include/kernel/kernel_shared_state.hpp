@@ -110,6 +110,9 @@
 namespace ilemu {
 
 class AddressSpace64;
+namespace bsd {
+struct PosixSemaphoreObject;
+}
 
 class HostFileRenameRequest;
 class HostFileRenamer;
@@ -1916,7 +1919,8 @@ struct KernelSharedState {
     std::map<std::uint32_t, MachSemaphore> mach_semaphores;
     // POSIX named semaphores use file descriptors in Darwin userland while
     // sharing the same kernel semaphore primitive underneath.
-    std::map<std::string, std::shared_ptr<SemaphoreState>> posix_named_semaphore_objects;
+    std::map<std::string, std::shared_ptr<bsd::PosixSemaphoreObject>>
+        posix_named_semaphore_objects;
     std::map<std::uint32_t, MachTimer> mach_timers;
     // Armed timers only; maintained with mach_timers under mach_mutex.
     DeadlineQueue<std::uint32_t, std::uint64_t> mach_timer_deadlines;

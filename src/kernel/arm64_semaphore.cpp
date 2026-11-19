@@ -4,14 +4,17 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "bsd/named_semaphore.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
+#include "foundation/output.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_clock_abi.hpp"
 #include "mach/support.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <utility>
 
@@ -58,6 +61,93 @@ namespace {
         return object && state.mach_semaphores.contains(*object) ? object
                                                                  : std::nullopt;
     }
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_named_semaphore(
+    std::uint32_t number, const Arguments& args)
+{
+    using namespace darwin::syscall;
+    namespace named = bsd::named_semaphore;
+    if (number == posix_semaphore_get_value)
+        return ReturnValue::failure(error::no_syscall);
+
+    if (number == posix_semaphore_open || number == posix_semaphore_unlink) {
+        const auto name = memory_.read_c_string(args[0], 256);
+        if (!name)
+            return ReturnValue::failure(error::bad_address);
+        if (number == posix_semaphore_unlink) {
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            return ReturnValue::failure(
+                named::unlink_locked(*shared_state_, *process_, *name));
+        }
+        const auto fd = available_descriptor();
+        if (fd < 0)
+            return ReturnValue::failure(error::too_many_open_files);
+        const auto flags = static_cast<std::uint32_t>(args[1]);
+        auto description = shared_state_->advisory_file_locks->open(0, -1);
+        {
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            const auto opened = named::open_locked(*shared_state_, *process_,
+                *name, flags, static_cast<std::uint32_t>(args[2]),
+                static_cast<std::uint32_t>(args[3]));
+            if (opened.error)
+                return ReturnValue::failure(opened.error);
+            description->posix_semaphore = opened.semaphore;
+        }
+        files_.emplace(fd, OpenFile { std::move(description), {}, *name,
+            OpenFileStatusFlags { flags & darwin::open_flag::access_mode }, false });
+        output_.write("[posix-semaphore] arm64 open pid=" +
+            std::to_string(process_->pid) + " fd=" + std::to_string(fd) +
+            " name=" + *name + "\n");
+        return { .first = static_cast<std::uint64_t>(fd) };
+    }
+
+    const auto fd = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[0]));
+    const auto file = files_.find(fd);
+    if (file == files_.end() || !file->second.description->posix_semaphore)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    if (number == posix_semaphore_close) {
+        if (reject_guarded_descriptor(fd, DarwinFileGuard::close))
+            return ReturnValue::failure(error::operation_not_permitted);
+        return close(fd);
+    }
+
+    const auto& semaphore = file->second.description->posix_semaphore;
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    if (number == posix_semaphore_post) {
+        static_cast<void>(mach_support::signal_one_semaphore_locked(
+            *shared_state_, *semaphore, true));
+        shared_state_->note_io_event_transition();
+        return { };
+    }
+    if (semaphore->count > 0) {
+        --semaphore->count;
+        return { };
+    }
+    if (number == posix_semaphore_try_wait)
+        return ReturnValue::failure(error::would_block);
+
+    const auto [wait, inserted] = semaphore_waits_.emplace(current_thread_slot_,
+        SemaphoreWait { 0, std::nullopt, true, false, semaphore });
+    if (!inserted)
+        return ReturnValue::failure(error::invalid_argument);
+    try {
+        semaphore->waiters.emplace_back(process_->pid, current_thread_slot_);
+    } catch (const std::bad_alloc&) {
+        semaphore_waits_.erase(wait);
+        return ReturnValue::failure(error::no_memory);
+    }
+    thread_blocked_ = true;
+    return { };
+}
+
+SemaphoreState* Arm64DarwinKernel::semaphore_for_wait_locked(
+    const SemaphoreWait& wait)
+{
+    if (wait.named)
+        return wait.named.get();
+    const auto found = shared_state_->mach_semaphores.find(wait.object);
+    return found != shared_state_->mach_semaphores.end() ? &found->second : nullptr;
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_semwait_signal(
@@ -299,9 +389,8 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
         const auto signaled = shared_state_->semaphore_wakeups.erase(key) != 0U;
         const auto destroyed =
             shared_state_->semaphore_terminations.erase(key) != 0U;
-        const auto semaphore = shared_state_->mach_semaphores.find(wait.object);
-        const auto terminated =
-            destroyed || semaphore == shared_state_->mach_semaphores.end();
+        auto* semaphore = semaphore_for_wait_locked(wait);
+        const auto terminated = destroyed || semaphore == nullptr;
         if (!signaled && !terminated &&
             (!wait.deadline || *wait.deadline > now)) {
             ++entry;
@@ -311,8 +400,8 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
         const auto result = signaled     ? mach::success
                             : terminated ? mach::terminated
                                          : mach::operation_timed_out;
-        if (semaphore != shared_state_->mach_semaphores.end())
-            std::erase(semaphore->second.waiters, key);
+        if (semaphore)
+            std::erase(semaphore->waiters, key);
         if (wait.bsd_result) {
             const auto error = bsd_wait_error(result, wait.truncated);
             ready.push_back({ slot, error, error != 0U });
@@ -337,9 +426,8 @@ void Arm64DarwinKernel::clear_semaphore_waits()
     std::lock_guard lock { shared_state_->mach_mutex };
     for (const auto& [slot, wait] : semaphore_waits_) {
         const std::pair key { process_->pid, slot };
-        const auto semaphore = shared_state_->mach_semaphores.find(wait.object);
-        if (semaphore != shared_state_->mach_semaphores.end())
-            std::erase(semaphore->second.waiters, key);
+        if (auto* semaphore = semaphore_for_wait_locked(wait))
+            std::erase(semaphore->waiters, key);
         shared_state_->semaphore_wakeups.erase(key);
         shared_state_->semaphore_terminations.erase(key);
     }

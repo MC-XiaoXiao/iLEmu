@@ -19,6 +19,10 @@
 #include <set>
 #include <vector>
 
+namespace ilemu {
+struct SemaphoreState;
+}
+
 namespace ilemu::bsd {
 
 enum class AdvisoryLockKind : std::uint8_t {
@@ -83,6 +87,7 @@ public:
     [[nodiscard]] int host_descriptor() const { return host_descriptor_; }
     [[nodiscard]] bool is_regular_file() const { return regular_file_; }
     std::shared_ptr<PosixSharedMemoryObject> posix_shared_memory;
+    std::shared_ptr<SemaphoreState> posix_semaphore;
 
 private:
     std::uint64_t identifier_ { };

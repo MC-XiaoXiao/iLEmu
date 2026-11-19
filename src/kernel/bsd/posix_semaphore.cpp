@@ -9,6 +9,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/posix_sem.c
 
 #include "kernel/kernel.hpp"
+#include "named_semaphore.hpp"
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_file_flags.hpp"
@@ -22,10 +23,7 @@
 namespace ilemu {
 namespace {
 
-    constexpr std::size_t maximum_name_bytes = 31;
-    constexpr std::int32_t maximum_value = 32767;
     constexpr std::uint32_t too_many_open_files = 24;
-    constexpr std::uint32_t name_too_long = 63;
     constexpr std::string_view descriptor_kind { "posix-semaphore" };
 
 } // namespace
@@ -35,61 +33,32 @@ void CompatibilityKernel::dispatch_bsd_posix_semaphore(
 {
     const auto& registers = cpu.registers();
     if (number == darwin::syscall::posix_semaphore_open) {
-        const auto name =
-            memory_.read_c_string(registers[0], maximum_name_bytes + 1U);
+        const auto name = memory_.read_c_string(registers[0], 256);
         if (!name) {
             bsd_error(cpu, darwin::error::bad_address);
             return;
         }
-        if (name->empty()) {
-            bsd_error(cpu, darwin::error::invalid_argument);
-            return;
-        }
-        if (name->size() + 1U > maximum_name_bytes) {
-            bsd_error(cpu, name_too_long);
-            return;
-        }
         const auto flags = registers[1];
-        const auto create = (flags & darwin::open_flag::create) != 0U;
-        const auto exclusive = (flags & darwin::open_flag::exclusive) != 0U;
-        const auto initial_value = static_cast<std::int32_t>(registers[3]);
-        if (create && (initial_value < 0 || initial_value > maximum_value)) {
-            bsd_error(cpu, darwin::error::invalid_argument);
-            return;
-        }
+        const auto initial_value = registers[3];
         const auto descriptor = allocate_file_descriptor();
         if (!descriptor) {
             bsd_error(cpu, too_many_open_files);
             return;
         }
 
-        std::shared_ptr<SemaphoreState> object;
-        {
+        const auto opened = [&] {
             std::lock_guard mach_lock { shared_state_->mach_mutex };
-            const auto existing =
-                shared_state_->posix_named_semaphore_objects.find(*name);
-            if (existing !=
-                shared_state_->posix_named_semaphore_objects.end()) {
-                if (create && exclusive) {
-                    bsd_error(cpu, darwin::error::file_exists);
-                    return;
-                }
-                object = existing->second;
-            } else {
-                if (!create) {
-                    bsd_error(cpu, darwin::error::no_entry);
-                    return;
-                }
-                object = std::make_shared<SemaphoreState>(
-                    SemaphoreState { initial_value, 0U, { } });
-                shared_state_->posix_named_semaphore_objects.emplace(
-                    *name, object);
-            }
+            return bsd::named_semaphore::open_locked(*shared_state_, process_,
+                *name, flags, registers[2], initial_value);
+        }();
+        if (opened.error) {
+            bsd_error(cpu, opened.error);
+            return;
         }
         virtual_descriptors_[*descriptor] = std::string { descriptor_kind };
         const DarwinFileFlags file_flags { shared_state_->darwin_version };
         file_status_flags_[*descriptor] = file_flags.status(flags);
-        posix_semaphore_descriptors_[*descriptor] = object;
+        posix_semaphore_descriptors_[*descriptor] = opened.semaphore;
         output_.write("[posix-semaphore] open pid=" +
                       std::to_string(process_.pid) + " fd=" +
                       std::to_string(*descriptor) + " name=" + *name +
@@ -111,17 +80,17 @@ void CompatibilityKernel::dispatch_bsd_posix_semaphore(
 
     if (number == darwin::syscall::posix_semaphore_unlink) {
         const auto name =
-            memory_.read_c_string(registers[0], maximum_name_bytes + 1U);
+            memory_.read_c_string(registers[0], 256);
         if (!name) {
             bsd_error(cpu, darwin::error::bad_address);
             return;
         }
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        if (shared_state_->posix_named_semaphore_objects.erase(*name) == 0U) {
-            bsd_error(cpu, darwin::error::no_entry);
-            return;
-        }
-        bsd_success(cpu, 0);
+        if (const auto result = bsd::named_semaphore::unlink_locked(
+                *shared_state_, process_, *name))
+            bsd_error(cpu, result);
+        else
+            bsd_success(cpu, 0);
         return;
     }
 
