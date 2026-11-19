@@ -820,6 +820,7 @@ struct KernelSharedState {
         ChildWaitStatus child_wait_status;
         std::string command;
         std::string executable_path;
+        bool vfs_no_remote_hang { };
         std::vector<std::string> arguments;
         std::vector<std::string> environment;
         GraphicsInputAbi graphics_input_abi { GraphicsInputAbi::Darwin9_0 };

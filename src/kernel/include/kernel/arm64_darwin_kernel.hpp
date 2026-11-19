@@ -222,6 +222,7 @@ private:
     ReturnValue fcntl(const Arguments& args);
     ReturnValue mmap(const Arguments& args);
     ReturnValue sysctl(const Arguments& args);
+    ReturnValue sysctl_vfs_no_remote_hang(const Arguments& args);
     ReturnValue sysctl_thread_name(const Arguments& args);
     ReturnValue iopolicysys(const Arguments& args);
     ReturnValue set_thread_name(std::uint64_t address, std::uint64_t length);

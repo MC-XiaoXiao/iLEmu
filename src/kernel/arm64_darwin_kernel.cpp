@@ -57,6 +57,9 @@ namespace {
     constexpr std::uint32_t no_mac_policy = 103;
     constexpr std::uint32_t kernel_user_stack64 = 59;
     constexpr std::uint32_t kernel_thread_name = 71;
+    // Stable local OID for XNU's dynamically registered VFS policy leaf.
+    constexpr std::array vfs_no_remote_hang_oid { darwin::sysctl::control_vfs,
+        darwin::sysctl::vfs_generic, 1000U };
     constexpr std::uint32_t proc_set_control = 5;
     constexpr std::uint32_t proc_set_thread_name = 2;
     constexpr std::size_t thread_name_size = 64;
@@ -715,6 +718,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (*control == sysctl::control_kernel && *selector == kernel_thread_name &&
         args[1] == 2)
         return sysctl_thread_name(args);
+    if (args[1] == vfs_no_remote_hang_oid.size() &&
+        *control == vfs_no_remote_hang_oid[0] &&
+        *selector == vfs_no_remote_hang_oid[1] &&
+        memory_.read32(args[0] + 8U) == vfs_no_remote_hang_oid[2])
+        return sysctl_vfs_no_remote_hang(args);
 
     std::array<std::byte, 16> numeric { };
     std::span<const std::byte> value;
@@ -736,6 +744,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         name.resize(name.find('\0') == std::string::npos ? name.size()
                                                          : name.find('\0'));
         auto oid = sysctl::resolve_name(name);
+        if (name.ends_with('.'))
+            name.pop_back();
         if (name == "hw.cputype")
             oid = sysctl::ObjectIdentifier { { sysctl::control_hardware, 1005 },
                 2 };
@@ -750,15 +760,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             oid = sysctl::ObjectIdentifier {
                 { sysctl::control_kernel, kernel_thread_name }, 2
             };
-        if (oid) {
-            for (std::size_t index = 0; index < oid->size; ++index)
-                encode(numeric, 4 * index, oid->components[index]);
-            value = std::span { numeric }.first(4 * oid->size);
-        } else {
+        std::span<const std::uint32_t> components;
+        if (name == "vfs.generic.noremotehang")
+            components = vfs_no_remote_hang_oid;
+        else if (oid)
+            components = std::span { oid->components }.first(oid->size);
+        if (components.empty()) {
             if (output_.enabled("[arm64]"))
                 output_.line("[arm64] Unknown sysctl name " + name);
             return ReturnValue::failure(error::no_entry);
         }
+        for (std::size_t index = 0; index < components.size(); ++index)
+            encode(numeric, 4 * index, components[index]);
+        value = std::span { numeric }.first(4 * components.size());
     } else if (args[4] != 0) {
         return ReturnValue::failure(error::operation_not_permitted);
     } else if (*control == sysctl::control_hardware && args[1] == 2) {
@@ -873,6 +887,48 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         return ReturnValue::failure(error::bad_address);
     return capacity >= value.size() ? ReturnValue { }
                                     : ReturnValue::failure(error::no_memory);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_vfs_no_remote_hang(
+    const Arguments& args)
+{
+    if (args[4] == 0U || args[5] < sizeof(std::uint32_t))
+        return ReturnValue::failure(error::invalid_argument);
+    const auto raw = memory_.read32(args[4]);
+    if (!raw)
+        return ReturnValue::failure(error::bad_address);
+    const auto signed_pid = static_cast<std::int64_t>(word(*raw));
+    const auto pid = static_cast<std::uint32_t>(
+        signed_pid < 0 ? -signed_pid : signed_pid);
+    const auto reading = args[2] != 0U;
+    bool enabled;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto target = shared_state_->processes.find(pid);
+        if (target == shared_state_->processes.end() || target->second.exited)
+            return ReturnValue::failure(error::no_such_process);
+        auto& record = target->second;
+        if (!reading) {
+            if (pid != process_->pid && process_->effective_uid != 0U)
+                return ReturnValue::failure(error::operation_not_permitted);
+            record.vfs_no_remote_hang = signed_pid >= 0;
+        }
+        enabled = record.vfs_no_remote_hang;
+    }
+
+    if (reading) {
+        const auto capacity = memory_.read64(args[3]);
+        if (!capacity)
+            return ReturnValue::failure(error::bad_address);
+        if (*capacity < sizeof(std::uint32_t))
+            return ReturnValue::failure(error::no_memory);
+        if (!memory_.write32(args[2], enabled ? 1U : 0U))
+            return ReturnValue::failure(error::bad_address);
+    }
+    if (args[3] != 0U &&
+        !memory_.write64(args[3], reading ? sizeof(std::uint32_t) : 0U))
+        return ReturnValue::failure(error::bad_address);
+    return { };
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_thread_name(
