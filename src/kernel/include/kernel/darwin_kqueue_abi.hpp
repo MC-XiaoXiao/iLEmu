@@ -13,7 +13,7 @@
 
 namespace ilemu::darwin::kqueue {
 
-enum class WireFormat { Legacy32, Extended64, QualityOfService };
+enum class WireFormat { Legacy32, Legacy64, Extended64, QualityOfService };
 
 // Process-private kqueue selected by KEVENT_FLAG_WORKQ (no descriptor).
 inline constexpr std::uint32_t workqueue_descriptor = UINT32_MAX;

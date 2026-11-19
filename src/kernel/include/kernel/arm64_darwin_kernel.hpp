@@ -107,6 +107,7 @@ private:
     };
 
     struct NetworkSocket;
+    struct Kqueue;
     struct OpenSocket {
         std::shared_ptr<NetworkSocket> socket;
         bool close_on_exec { };
@@ -116,6 +117,7 @@ private:
         std::map<int, OpenFile> files;
         std::map<int, int> console;
         std::map<int, OpenSocket> sockets;
+        std::map<int, std::shared_ptr<Kqueue>> kqueues;
 
         ~PreparedFiles();
         void exchange_with(Arm64DarwinKernel& kernel) noexcept;
@@ -161,6 +163,15 @@ private:
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
     ReturnValue socket_fcntl(const Arguments& args);
+    [[nodiscard]] std::optional<std::int64_t> socket_kevent_ready(int fd, bool read) const;
+    ReturnValue kqueue();
+    ReturnValue kevent(Cpu64& cpu, const Arguments& args);
+    ReturnValue collect_kevents(Kqueue& queue, std::uint64_t address,
+        std::uint32_t capacity, std::uint64_t now, std::uint32_t frequency);
+    void collect_ready_kevents_locked(std::uint64_t now,
+        std::vector<Arm64ThreadWake>& ready);
+    [[nodiscard]] std::optional<std::uint64_t> next_kevent_deadline() const;
+    void forget_kevent_descriptor(int fd);
     ReturnValue mutate_file(std::uint32_t number, const Arguments& args);
     // The caller holds the shared filesystem mutex.
     [[nodiscard]] bool writable_guest_path(
@@ -211,6 +222,15 @@ private:
     std::map<int, OpenFile> files_;
     HostNetworkPolicy network_policy_ { HostNetworkPolicy::Isolated };
     std::map<int, OpenSocket> sockets_;
+    std::map<int, std::shared_ptr<Kqueue>> kqueues_;
+    struct KeventWait {
+        std::weak_ptr<Kqueue> queue;
+        std::uint64_t address;
+        std::uint32_t capacity;
+        std::uint32_t frequency;
+        std::optional<std::uint64_t> deadline;
+    };
+    std::map<std::uint32_t, KeventWait> kevent_waits_;
     std::map<int, int> console_fds_ { { 0, 0 }, { 1, 1 }, { 2, 2 } };
     std::map<std::uint32_t, std::string> thread_names_;
     std::uint64_t user_stack_top_ { };

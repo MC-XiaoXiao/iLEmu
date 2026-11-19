@@ -1,0 +1,469 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "kernel/arm64_darwin_kernel.hpp"
+
+#include "foundation/address_space64.hpp"
+#include "foundation/cpu64.hpp"
+#include "foundation/darwin_errno.hpp"
+#include "kernel/kernel_shared_state.hpp"
+#include "kernel/kevent_wire.hpp"
+#include "mach/support.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <limits>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+namespace ilemu {
+
+struct Arm64DarwinKernel::Kqueue {
+    std::vector<KeventRegistration> registrations;
+};
+
+namespace {
+
+    using namespace darwin::kqueue;
+    namespace error = darwin::error;
+    constexpr KeventWireFormat wire { WireFormat::Legacy64 };
+    constexpr std::uint32_t maximum_events = 4096;
+    constexpr auto maximum_time = std::numeric_limits<std::uint64_t>::max();
+
+    std::uint64_t add_time(std::uint64_t left, std::uint64_t right)
+    {
+        return left + std::min(right, maximum_time - left);
+    }
+
+    std::uint64_t convert_time(std::uint64_t value, std::uint64_t source,
+        std::uint64_t destination, bool round_up = false)
+    {
+        const auto seconds = value / source;
+        if (seconds > maximum_time / destination)
+            return maximum_time;
+        const auto fraction =
+            ((value % source) * destination + (round_up ? source - 1U : 0U)) /
+            source;
+        return add_time(seconds * destination, fraction);
+    }
+
+    std::optional<std::uint32_t> ready_mach_name(
+        KernelSharedState& state, std::uint32_t pid, std::uint32_t name)
+    {
+        const auto object =
+            mach_support::resolve_receive_object(state, pid, name);
+        if (!object)
+            return std::nullopt;
+        const auto queued = [&](std::uint32_t candidate) {
+            const auto queue = state.mach_queues.find(candidate);
+            return queue != state.mach_queues.end() && !queue->second.empty();
+        };
+        if (state.mach_port_sets.contains(*object)) {
+            const auto ready = state.mach_port_set_preposts.find(*object);
+            if (ready != state.mach_port_set_preposts.end()) {
+                for (const auto member : ready->second) {
+                    if (queued(member)) {
+                        if (const auto member_name =
+                                state.mach_namespaces.name_for(pid, member))
+                            return member_name;
+                    }
+                }
+            }
+            return std::nullopt;
+        }
+        return queued(*object) ? std::optional { name } : std::nullopt;
+    }
+
+} // namespace
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kqueue()
+{
+    const auto fd = available_descriptor();
+    if (fd < 0)
+        return ReturnValue::failure(error::too_many_open_files);
+    kqueues_.emplace(fd, std::make_shared<Kqueue>());
+    return { .first = static_cast<std::uint64_t>(fd) };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
+    Cpu64& cpu, const Arguments& args)
+{
+    const auto fd =
+        std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[0]));
+    const auto queue = kqueues_.find(fd);
+    if (queue == kqueues_.end())
+        return ReturnValue::failure(error::bad_file_descriptor);
+    const auto nchanges = static_cast<std::uint32_t>(args[2]);
+    const auto capacity = static_cast<std::uint32_t>(args[4]);
+    if (nchanges > maximum_events || capacity > maximum_events)
+        return ReturnValue::failure(error::invalid_argument);
+    if ((nchanges != 0 && !memory_.accessible(args[1], nchanges * wire.size(),
+                              MemoryPermission::Read)) ||
+        (capacity != 0 && !memory_.accessible(args[3], capacity * wire.size(),
+                              MemoryPermission::Write))) {
+        return ReturnValue::failure(error::bad_address);
+    }
+    const auto now = cpu.counter_ticks();
+    const auto frequency = cpu.counter_frequency();
+    std::optional<std::uint64_t> deadline;
+    if (args[5] != 0 && capacity != 0) {
+        if (!memory_.accessible(args[5], 16, MemoryPermission::Read))
+            return ReturnValue::failure(error::bad_address);
+        const auto seconds = memory_.read64(args[5]);
+        const auto nanoseconds = memory_.read64(args[5] + 8);
+        if (!seconds || !nanoseconds)
+            return ReturnValue::failure(error::bad_address);
+        if ((*seconds >> 63U) != 0 || *nanoseconds >= nanoseconds_per_second)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto duration =
+            *seconds > maximum_time / nanoseconds_per_second
+                ? maximum_time
+                : add_time(*seconds * nanoseconds_per_second, *nanoseconds);
+        deadline = add_time(now,
+            convert_time(duration, nanoseconds_per_second, frequency, true));
+    }
+
+    std::vector<KeventValue> changes;
+    changes.reserve(nchanges);
+    for (std::uint32_t index = 0; index < nchanges; ++index) {
+        const auto change = wire.read(memory_, args[1] + index * wire.size());
+        if (!change)
+            return ReturnValue::failure(error::bad_address);
+        changes.push_back(*change);
+    }
+
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    auto& notes = queue->second->registrations;
+    const auto apply_change = [&](const KeventValue& event) -> std::uint32_t {
+        const auto flags = event.flags;
+        if (event.filter != filter_timer && event.filter != filter_user &&
+            event.ident > UINT32_MAX)
+            return error::invalid_argument;
+        const auto ident = static_cast<std::uint32_t>(event.ident);
+        auto note = std::ranges::find_if(notes, [&](const auto& current) {
+            return current.ident == event.ident &&
+                   current.filter == event.filter;
+        });
+        if ((flags & event_delete) != 0) {
+            if (note == notes.end())
+                return error::no_entry;
+            notes.erase(note);
+            return 0;
+        }
+        if ((flags & event_add) != 0) {
+            KeventRegistration update { };
+            update.ident = event.ident;
+            update.filter = event.filter;
+            update.flags = flags;
+            update.filter_flags = event.filter_flags;
+            update.data = event.data;
+            update.user_data = event.user_data;
+            switch (event.filter) {
+            case filter_mach_port:
+                if (event.filter_flags != 0)
+                    return error::invalid_argument;
+                if (!mach_support::resolve_receive_object(
+                        *shared_state_, process_->pid, ident))
+                    return error::no_entry;
+                break;
+            case filter_read:
+            case filter_write:
+            case filter_vnode: {
+                const auto file = files_.find(static_cast<int>(ident));
+                if (file == files_.end() &&
+                    !sockets_.contains(static_cast<int>(ident)) &&
+                    !console_fds_.contains(static_cast<int>(ident)))
+                    return error::bad_file_descriptor;
+                if (event.filter == filter_vnode && file != files_.end()) {
+                    update.vnode_watch.emplace(file->second.path,
+                        *shared_state_->guest_file_generation_registry);
+                }
+                break;
+            }
+            case filter_process:
+                if (!shared_state_->processes.contains(ident))
+                    return error::no_such_process;
+                break;
+            case filter_timer: {
+                if (event.data < 0)
+                    return error::invalid_argument;
+                const auto now_ns =
+                    convert_time(now, frequency, nanoseconds_per_second);
+                VirtualClock clock(now_ns);
+                clock.synchronize_wall_time(
+                    add_time(shared_state_->clock.boot_time(), now_ns));
+                update.timer = KeventTimer::create(event.data,
+                    event.filter_flags, clock, (flags & event_one_shot) != 0);
+                if (!update.timer)
+                    return error::invalid_argument;
+                update.flags |= event_clear;
+                if ((event.filter_flags & timer_note_absolute) != 0)
+                    update.flags |= event_one_shot;
+                break;
+            }
+            case filter_user:
+                update.filter_flags &= user_note_flags_mask;
+                update.user_triggered =
+                    (event.filter_flags & user_note_trigger) != 0;
+                break;
+            default:
+                return error::invalid_argument;
+            }
+            if (note == notes.end()) {
+                notes.push_back(std::move(update));
+                note = std::prev(notes.end());
+            } else {
+                update.enabled = note->enabled;
+                *note = std::move(update);
+            }
+        } else if (note == notes.end()) {
+            return error::no_entry;
+        } else if (event.filter == filter_user) {
+            if ((event.filter_flags & user_note_trigger) != 0)
+                note->user_triggered = true;
+            const auto mask = event.filter_flags & user_note_flags_mask;
+            switch (event.filter_flags & user_note_ff_control_mask) {
+            case user_note_ff_and:
+                note->filter_flags &= mask;
+                break;
+            case user_note_ff_or:
+                note->filter_flags |= mask;
+                break;
+            case user_note_ff_copy:
+                note->filter_flags = mask;
+                break;
+            }
+        }
+        if ((flags & event_disable) != 0)
+            note->enabled = false;
+        else if ((flags & event_enable) != 0)
+            note->enabled = true;
+        return 0;
+    };
+
+    std::uint32_t receipts = 0;
+    for (auto change : changes) {
+        const auto status = apply_change(change);
+        if (status == 0 && (change.flags & event_receipt) == 0)
+            continue;
+        if (receipts == capacity)
+            return ReturnValue::failure(
+                status == 0 ? error::bad_address : status);
+        change.flags = event_error;
+        change.data = status;
+        if (!wire.write(memory_, args[3] + receipts * wire.size(), change))
+            return ReturnValue::failure(error::bad_address);
+        ++receipts;
+    }
+    if (receipts != 0 || capacity == 0)
+        return { .first = receipts };
+    const auto result =
+        collect_kevents(*queue->second, args[3], capacity, now, frequency);
+    if (result.error != 0 || result.first != 0 || deadline == now)
+        return result;
+    kevent_waits_.emplace(current_thread_slot_,
+        KeventWait { queue->second, args[3], capacity, frequency, deadline });
+    thread_blocked_ = true;
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
+    std::uint64_t address, std::uint32_t capacity, std::uint64_t now,
+    std::uint32_t frequency)
+{
+    const auto now_ns = convert_time(now, frequency, nanoseconds_per_second);
+    std::uint32_t count = 0;
+    for (auto note = queue.registrations.begin();
+        note != queue.registrations.end() && count < capacity;) {
+        if (!note->enabled) {
+            ++note;
+            continue;
+        }
+        KeventValue event { note->ident, note->filter,
+            static_cast<std::uint16_t>(
+                note->flags & (event_one_shot | event_clear | event_dispatch)),
+            0, 0, note->user_data };
+        const auto ident = static_cast<std::uint32_t>(note->ident);
+        bool ready = false;
+        std::uint64_t source_generation = 0;
+        switch (note->filter) {
+        case filter_mach_port: {
+            const auto name =
+                ready_mach_name(*shared_state_, process_->pid, ident);
+            if (name) {
+                const auto object = mach_support::resolve_receive_object(
+                    *shared_state_, process_->pid, ident);
+                source_generation =
+                    shared_state_->mach_receive_generation_snapshot(*object);
+                event.data = *name;
+                ready = true;
+            }
+            break;
+        }
+        case filter_process: {
+            const auto process = shared_state_->processes.find(ident);
+            if (process != shared_state_->processes.end() &&
+                process->second.exited &&
+                (note->filter_flags & process_note_exit) != 0) {
+                constexpr std::uint32_t note_exit_status = 0x04000000;
+                event.flags |= event_end_of_file | event_one_shot | event_clear;
+                event.filter_flags = process_note_exit;
+                if ((note->filter_flags & note_exit_status) != 0 &&
+                    process->second.parent_pid == process_->pid) {
+                    event.filter_flags |= note_exit_status;
+                    event.data = process->second.termination_signal != 0
+                                     ? process->second.termination_signal
+                                     : (process->second.exit_status & 255U)
+                                           << 8U;
+                }
+                ready = true;
+            }
+            break;
+        }
+        case filter_vnode:
+            if (note->vnode_watch) {
+                event.filter_flags =
+                    note->vnode_watch->pending(
+                        *shared_state_->guest_file_generation_registry) &
+                    note->filter_flags;
+                ready = event.filter_flags != 0;
+            }
+            break;
+        case filter_timer:
+            event.data = note->timer->expirations(now_ns);
+            ready = event.data != 0;
+            break;
+        case filter_user:
+            ready = note->user_triggered;
+            event.data = note->data;
+            event.filter_flags = note->filter_flags;
+            break;
+        case filter_read:
+        case filter_write: {
+            const auto fd = static_cast<int>(ident);
+            const auto file = files_.find(fd);
+            if (file != files_.end()) {
+                const auto poll_event = static_cast<short>(
+                    note->filter == filter_read ? POLLIN : POLLOUT);
+                pollfd status { file->second.descriptor, poll_event, 0 };
+                if (::poll(&status, 1, 0) > 0 &&
+                    (status.revents & (poll_event | POLLHUP)) != 0) {
+                    ready = true;
+                    if ((status.revents & POLLHUP) != 0)
+                        event.flags |= event_end_of_file;
+                    int pending = 0;
+                    if (note->filter == filter_read &&
+                        ::ioctl(status.fd, FIONREAD, &pending) == 0)
+                        event.data = pending;
+                }
+            } else if (const auto available = socket_kevent_ready(
+                           fd, note->filter == filter_read)) {
+                event.data = *available;
+                ready = true;
+            } else if (note->filter == filter_write) {
+                const auto console = console_fds_.find(fd);
+                ready = console != console_fds_.end() && console->second != 0;
+            }
+            break;
+        }
+        }
+        if (!ready) {
+            note->clear_delivered = false;
+            ++note;
+            continue;
+        }
+        const bool clear = (event.flags & event_clear) != 0;
+        const bool level = note->filter == filter_mach_port ||
+                           note->filter == filter_read ||
+                           note->filter == filter_write;
+        if (clear && level && note->clear_delivered &&
+            note->clear_source_generation == source_generation &&
+            note->clear_available == static_cast<std::uint32_t>(event.data)) {
+            ++note;
+            continue;
+        }
+        if (!wire.write(memory_, address + count * wire.size(), event))
+            return ReturnValue::failure(error::bad_address);
+        ++count;
+        if ((event.flags & event_one_shot) != 0) {
+            note = queue.registrations.erase(note);
+            continue;
+        }
+        if ((event.flags & event_dispatch) != 0)
+            note->enabled = false;
+        if (clear) {
+            if (note->timer)
+                note->timer->consume(now_ns);
+            if (note->vnode_watch)
+                note->vnode_watch->acknowledge(event.filter_flags);
+            if (note->filter == filter_user)
+                note->user_triggered = false;
+            if (level) {
+                note->clear_delivered = true;
+                note->clear_source_generation = source_generation;
+                note->clear_available = static_cast<std::uint32_t>(event.data);
+            }
+        }
+        ++note;
+    }
+    return { .first = count };
+}
+
+void Arm64DarwinKernel::collect_ready_kevents_locked(
+    std::uint64_t now, std::vector<Arm64ThreadWake>& ready)
+{
+    for (auto entry = kevent_waits_.begin(); entry != kevent_waits_.end();) {
+        const auto& [slot, wait] = *entry;
+        const auto queue = wait.queue.lock();
+        const auto result =
+            queue ? collect_kevents(*queue, wait.address, wait.capacity, now,
+                        wait.frequency)
+                  : ReturnValue::failure(error::bad_file_descriptor);
+        if (result.error == 0 && result.first == 0 &&
+            (!wait.deadline || *wait.deadline > now)) {
+            ++entry;
+            continue;
+        }
+        ready.push_back({ slot, result.error != 0 ? result.error : result.first,
+            result.error != 0 });
+        entry = kevent_waits_.erase(entry);
+    }
+}
+
+std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
+{
+    std::optional<std::uint64_t> deadline;
+    const auto consider = [&](std::uint64_t candidate) {
+        if (!deadline || candidate < *deadline)
+            deadline = candidate;
+    };
+    for (const auto& [slot, wait] : kevent_waits_) {
+        if (wait.deadline)
+            consider(*wait.deadline);
+        if (const auto queue = wait.queue.lock()) {
+            for (const auto& note : queue->registrations) {
+                if (note.enabled && note.timer) {
+                    if (const auto timer = note.timer->deadline())
+                        consider(convert_time(*timer, nanoseconds_per_second,
+                            wait.frequency, true));
+                }
+            }
+        }
+    }
+    return deadline;
+}
+
+void Arm64DarwinKernel::forget_kevent_descriptor(int fd)
+{
+    for (auto& [number, queue] : kqueues_) {
+        std::erase_if(queue->registrations, [&](const auto& note) {
+            return note.ident == static_cast<std::uint64_t>(fd) &&
+                   (note.filter == filter_read || note.filter == filter_write ||
+                       note.filter == filter_vnode);
+        });
+    }
+}
+
+} // namespace ilemu

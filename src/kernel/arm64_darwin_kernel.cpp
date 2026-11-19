@@ -412,7 +412,7 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
     for (int fd = std::max(0, minimum);
         static_cast<std::uint64_t>(fd) < ceiling; ++fd) {
         if (!files_.contains(fd) && !console_fds_.contains(fd) &&
-            !sockets_.contains(fd))
+            !sockets_.contains(fd) && !kqueues_.contains(fd))
             return fd;
     }
     return -1;
@@ -420,7 +420,9 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
 {
-    if (console_fds_.erase(fd) != 0U || sockets_.erase(fd) != 0U)
+    forget_kevent_descriptor(fd);
+    if (console_fds_.erase(fd) != 0U || sockets_.erase(fd) != 0U ||
+        kqueues_.erase(fd) != 0U)
         return { };
     if (const auto found = files_.find(fd); found != files_.end()) {
         const auto host_fd = found->second.descriptor;
@@ -1243,6 +1245,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return bsdthread_create(args);
     case 361:
         return bsdthread_terminate(args);
+    case 362:
+        return kqueue();
+    case 363:
+        return kevent(cpu, args);
     case 366:
         return bsdthread_register(args);
     case 372:

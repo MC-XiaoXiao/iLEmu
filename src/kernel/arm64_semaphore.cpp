@@ -273,6 +273,9 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
         if (!deadline || wait.deadline < *deadline)
             deadline = wait.deadline;
     }
+    if (const auto event = next_kevent_deadline();
+        event && (!deadline || *event < *deadline))
+        deadline = event;
     return deadline;
 }
 
@@ -322,6 +325,7 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
         entry = semaphore_waits_.erase(entry);
     }
     collect_ready_mach_receives_locked(now, ready);
+    collect_ready_kevents_locked(now, ready);
     return ready;
 }
 
@@ -338,6 +342,7 @@ void Arm64DarwinKernel::clear_semaphore_waits()
     }
     semaphore_waits_.clear();
     clock_waits_.clear();
+    kevent_waits_.clear();
     thread_blocked_ = false;
 }
 

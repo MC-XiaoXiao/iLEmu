@@ -53,6 +53,7 @@ void Arm64DarwinKernel::PreparedFiles::exchange_with(
     files.swap(kernel.files_);
     console.swap(kernel.console_fds_);
     sockets.swap(kernel.sockets_);
+    kqueues.swap(kernel.kqueues_);
 }
 
 Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
@@ -211,6 +212,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
 
     prepared_exec_files_->exchange_with(*this);
     prepared_exec_files_.reset();
+    kevent_waits_.clear();
     shared_region_.reset();
     clear_semaphore_waits();
     clear_mach_waits();

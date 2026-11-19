@@ -57,6 +57,7 @@ target_sources(ilemu_kernel PRIVATE
     arm64_darwin_kernel.cpp
     arm64_data_volume.cpp
     arm64_filesystem.cpp
+    arm64_kevent.cpp
     arm64_mach_message.cpp
     arm64_network.cpp
     arm64_process.cpp

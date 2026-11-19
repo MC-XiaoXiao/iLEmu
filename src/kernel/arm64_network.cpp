@@ -57,6 +57,26 @@ namespace {
 
 } // namespace
 
+std::optional<std::int64_t> Arm64DarwinKernel::socket_kevent_ready(int fd, bool read) const
+{
+    const auto found = sockets_.find(fd);
+    if (found == sockets_.end())
+        return std::nullopt;
+    const auto& socket = *found->second.socket;
+    if (socket.host) {
+        if (read && socket.host->readable())
+            return static_cast<std::int64_t>(socket.host->pending_bytes().transferred);
+        if (!read && socket.host->writable())
+            return 0;
+    } else if (socket.udp) {
+        if (read && socket.udp->readable())
+            return static_cast<std::int64_t>(socket.udp->pending_bytes());
+        if (!read && socket.udp->writable())
+            return 0;
+    }
+    return std::nullopt;
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_fcntl(
     const Arguments& args)
 {

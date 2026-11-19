@@ -38,10 +38,11 @@ public:
 
     constexpr std::uint32_t size() const
     {
-        return qos() ? 72U : wide() ? 48U : 20U;
+        return qos() ? 72U : format_ == Format::Extended64 ? 48U : wide() ? 32U : 20U;
     }
+    template <typename Memory, typename Address>
     std::optional<KeventValue> read(
-        const AddressSpace& memory, std::uint32_t address) const
+        const Memory& memory, Address address) const
     {
         if (!memory.accessible(address, size(), MemoryPermission::Read))
             return std::nullopt;
@@ -65,7 +66,8 @@ public:
                 *memory.read64(address + extension_offset() + i * 8U);
         return value;
     }
-    bool write(AddressSpace& memory, std::uint32_t address,
+    template <typename Memory, typename Address>
+    bool write(Memory& memory, Address address,
         const KeventValue& value) const
     {
         if (!memory.accessible(address, size(), MemoryPermission::Write))
@@ -122,7 +124,10 @@ private:
     {
         return qos() ? 40U : 32U;
     }
-    constexpr std::uint32_t extension_count() const { return wide() ? 2U : 0U; }
+    constexpr std::uint32_t extension_count() const
+    {
+        return qos() || format_ == Format::Extended64 ? 2U : 0U;
+    }
     Format format_;
 };
 
