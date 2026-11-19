@@ -25,6 +25,7 @@
 #include "foundation/rootfs_path_resolver.hpp"
 #include "foundation/vm_purgable.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_memorystatus_abi.hpp"
 #include "kernel/darwin_process_policy_abi.hpp"
 #include "kernel/darwin_proc_info_abi.hpp"
 #include "kernel/darwin_sysctl.hpp"
@@ -314,6 +315,8 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         record.execution_policy = process_->execution_policy;
         publish_credentials_locked();
         record.nice_value = process_->nice_value;
+        record.memory_status =
+            darwin::memorystatus::initial_state(shared_state_->darwin_version);
         record.incarnation = shared_state_->next_process_incarnation++;
         if (const auto parent =
                 shared_state_->processes.find(process_->parent_pid);
@@ -1737,6 +1740,68 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::iopolicysys(
     return { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::memorystatus_control(
+    const Arguments& args)
+{
+    namespace status = darwin::memorystatus;
+    const auto command = static_cast<std::uint32_t>(args[0]);
+    const auto buffer = args[3];
+    const auto size = args[4];
+    if (process_->effective_uid != 0)
+        return ReturnValue::failure(error::operation_not_permitted);
+    if (size > status::maximum_buffer_size || command != status::get_priority_list)
+        return ReturnValue::failure(error::invalid_argument);
+
+    struct PriorityEntry {
+        std::uint32_t pid;
+        status::ProcessState priority;
+        std::uint32_t flags;
+    };
+    std::vector<PriorityEntry> entries;
+    std::size_t required;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto& processes = shared_state_->processes;
+        required = std::ranges::count_if(processes, [](const auto& entry) {
+            return !entry.second.exited;
+        }) * status::priority_entry_size;
+        if (buffer == 0)
+            return { required };
+        if (size < required)
+            return ReturnValue::failure(error::invalid_argument);
+        entries.reserve(required / status::priority_entry_size);
+        for (const auto& [pid, record] : processes) {
+            if (record.exited)
+                continue;
+            auto flags = record.pid_suspended ? status::state_suspended : 0U;
+            if (record.dirty_tracking_flags & darwin::proc_info::dirty_track)
+                flags |= status::state_tracked;
+            if (record.dirty_tracking_flags & darwin::proc_info::dirty_allow_idle_exit)
+                flags |= status::state_supports_idle_exit;
+            if (record.dirty_self || record.dirty_shutdown)
+                flags |= status::state_dirty;
+            entries.push_back({ pid, record.memory_status, flags });
+        }
+    }
+
+    std::ranges::stable_sort(entries, {}, [](const auto& entry) {
+        return entry.priority.priority;
+    });
+    std::vector<std::byte> bytes(required);
+    std::size_t offset = 0;
+    for (const auto& entry : entries) {
+        encode(bytes, offset, entry.pid);
+        encode(bytes, offset + 4U, entry.priority.priority);
+        encode(bytes, offset + 8U, entry.priority.user_data);
+        // No guest task has an installed physical-footprint limit.
+        encode(bytes, offset + 16U, std::int32_t { -1 });
+        encode(bytes, offset + 20U, entry.flags);
+        offset += status::priority_entry_size;
+    }
+    return memory_.copy_to_user(buffer, bytes) ? ReturnValue { required }
+                                              : ReturnValue::failure(error::bad_address);
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     Cpu64& cpu, std::uint32_t number, const Arguments& args)
 {
@@ -2437,6 +2502,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case darwin::syscall::fileport_makeport:
     case darwin::syscall::fileport_makefd:
         return fileport(number, args);
+    case darwin::memorystatus::syscall_number:
+        return memorystatus_control(args);
     case 441: // guarded_open_np
     case 442: // guarded_close_np
     case 443: // guarded_kqueue_np

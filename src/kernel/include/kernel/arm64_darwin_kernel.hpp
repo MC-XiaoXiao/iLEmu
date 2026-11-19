@@ -248,6 +248,7 @@ private:
     ReturnValue code_signing_operations(const Arguments& args,
         bool require_audit_token);
     ReturnValue process_priority(std::uint32_t number, const Arguments& args);
+    ReturnValue memorystatus_control(const Arguments& args);
     void publish_credentials_locked();
     ReturnValue get_login(std::uint64_t address, std::uint32_t length);
     ReturnValue set_login(std::uint64_t address);
