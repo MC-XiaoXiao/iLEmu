@@ -1162,6 +1162,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         working_directory_ = "/" / resolved.lexically_relative(rootfs_);
         return { };
     }
+    case 13: // fchdir
+        return fchdir(word(args[0]));
     case 20:
         return { process_->pid };
     case 24:

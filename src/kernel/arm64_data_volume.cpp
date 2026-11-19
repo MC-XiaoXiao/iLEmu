@@ -372,6 +372,65 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     return { .first = static_cast<std::uint64_t>(fd) };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
+{
+    const auto file = files_.find(fd);
+    if (file == files_.end()) {
+        if (sockets_.contains(fd) || kqueues_.contains(fd))
+            return ReturnValue::failure(error::invalid_argument);
+        return ReturnValue::failure(console_fds_.contains(fd)
+                                        ? error::not_directory
+                                        : error::bad_file_descriptor);
+    }
+
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const auto descriptor = file->second.descriptor;
+    struct stat opened { };
+    if (::fstat(descriptor, &opened) < 0)
+        return ReturnValue::failure(file_error());
+    if (!S_ISDIR(opened.st_mode))
+        return ReturnValue::failure(error::not_directory);
+
+    // Resolve the open vnode if a rename changed the name saved at open().
+    std::error_code ec;
+    const auto target = std::filesystem::read_symlink(
+        std::filesystem::path { "/proc/self/fd" } / std::to_string(descriptor), ec);
+    if (ec)
+        return ReturnValue::failure(bsd_support::darwin_filesystem_error(ec));
+    const auto relative = target.lexically_relative(rootfs_);
+    if (relative.empty() || *relative.begin() == "..")
+        return ReturnValue::failure(error::permission_denied);
+    struct stat linked { };
+    if (::lstat(target.c_str(), &linked) < 0)
+        return ReturnValue::failure(file_error());
+    if (opened.st_dev != linked.st_dev || opened.st_ino != linked.st_ino)
+        return ReturnValue::failure(error::no_entry);
+
+    if (process_->effective_uid != 0) {
+        const auto metadata = hfs_metadata_.query(target, true, false, descriptor);
+        const auto mode = metadata ? metadata->mode : opened.st_mode;
+        const auto owner = metadata ? metadata->owner : opened.st_uid;
+        const auto group = metadata ? metadata->group : opened.st_gid;
+        auto search = S_IXOTH;
+        if (process_->effective_uid == owner) {
+            search = S_IXUSR;
+        } else {
+            for (std::uint32_t index = 0; index < process_->groups.count();
+                 ++index) {
+                if (process_->groups.at(index, process_->effective_gid) == group) {
+                    search = S_IXGRP;
+                    break;
+                }
+            }
+        }
+        if ((mode & static_cast<std::uint32_t>(search)) == 0)
+            return ReturnValue::failure(error::permission_denied);
+    }
+
+    working_directory_ = ("/" / relative).lexically_normal();
+    return { };
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::disk_ioctl(
     const Arguments& args)
 {

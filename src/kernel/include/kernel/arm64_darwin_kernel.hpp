@@ -205,6 +205,7 @@ private:
     ReturnValue disk_ioctl(const Arguments& args);
     ReturnValue getattrlist(const Arguments& args);
     ReturnValue getdirentries64(const Arguments& args);
+    ReturnValue fchdir(int fd);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
     ReturnValue mount_filesystem(const Arguments& args);
     [[nodiscard]] std::uint32_t mounted_device_for_path(
