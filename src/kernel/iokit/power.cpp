@@ -9,6 +9,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/iokit/Kernel/IOPMrootDomain.cpp
 
 #include "power.hpp"
+#include "seatbelt.hpp"
 
 #include "foundation/address_space.hpp"
 #include "kernel/darwin_abi.hpp"
@@ -149,26 +150,33 @@ namespace {
 
         std::uint32_t connection_object = 0;
         std::uint32_t connection_name = 0;
+        auto result = iokit_abi::success;
         {
             std::lock_guard lock { state.mach_mutex };
             if (!is_power_root_locked(state, process, remote_object))
                 return std::nullopt;
-            static_cast<void>(state.mach_port_objects.create(remote_object));
-            auto [service, inserted] = state.iokit_services.try_emplace(
-                remote_object, KernelSharedState::IOKitService {
-                    std::string { power_root_class },
-                    { std::string { io_service_class } } });
-            static_cast<void>(inserted);
-            populate_power_root_properties(service->second);
-            connection_object = state.allocate_mach_object();
-            static_cast<void>(
-                state.mach_port_objects.create(connection_object));
-            state.mach_queues.try_emplace(connection_object);
-            state.iokit_connections.emplace(connection_object,
-                KernelSharedState::IOKitConnection { remote_object, process.pid,
-                    iokit_abi::power_root_service_type });
-            connection_name =
-                copyout_send_locked(state, process.pid, connection_object);
+            if (!seatbelt::can_open_locked(state, process.pid,
+                    KernelSharedState::IOKitUserClientKind::PowerRoot))
+                result = iokit_abi::not_permitted;
+            else {
+                static_cast<void>(
+                    state.mach_port_objects.create(remote_object));
+                auto [service, inserted] = state.iokit_services.try_emplace(
+                    remote_object, KernelSharedState::IOKitService {
+                                       std::string { power_root_class },
+                                       { std::string { io_service_class } } });
+                static_cast<void>(inserted);
+                populate_power_root_properties(service->second);
+                connection_object = state.allocate_mach_object();
+                static_cast<void>(
+                    state.mach_port_objects.create(connection_object));
+                state.mach_queues.try_emplace(connection_object);
+                state.iokit_connections.emplace(connection_object,
+                    KernelSharedState::IOKitConnection { remote_object,
+                        process.pid, iokit_abi::power_root_service_type });
+                connection_name =
+                    copyout_send_locked(state, process.pid, connection_object);
+            }
         }
 
         using namespace darwin::mig_wire;
@@ -185,7 +193,7 @@ namespace {
             port_descriptor_metadata(disposition_move_send),
             ndr_native,
             ndr_little_endian,
-            iokit_abi::success,
+            result,
         };
         output.write("[iokit-power] open pid=" + std::to_string(process.pid) +
                      " connection-name=" + std::to_string(connection_name) +

@@ -468,6 +468,7 @@ add_library(iLEmu::kernel_iokit_power ALIAS
     ilemu_kernel_iokit_power)
 ilemu_configure_module(ilemu_kernel_iokit_power)
 target_link_libraries(ilemu_kernel_iokit_power PRIVATE
+    iLEmu::kernel_bsd_security
     iLEmu::foundation)
 if(TARGET iLEmu::plist)
     target_link_libraries(ilemu_kernel_iokit_power PRIVATE iLEmu::plist)
