@@ -148,6 +148,12 @@ void Arm64SignalState::initialize_thread(std::size_t thread, std::size_t parent)
     masks_.initialize(thread, masks_.inherited_mask(parent));
 }
 
+void Arm64SignalState::reset_workqueue_thread(std::size_t thread)
+{
+    static_cast<void>(masks_.update(thread, 3,
+        DarwinSignalState::workqueue_mask, DarwinSignalState::Scope::Thread));
+}
+
 bool Arm64SignalState::suppress_child_exit_signal() const
 {
     const auto& action = actions_[signal::child];

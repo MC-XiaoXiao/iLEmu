@@ -14,6 +14,7 @@ struct Arm64ThreadStart {
     Arm64State state;
     std::int32_t priority { xnu::scheduler::default_base_priority };
     bool timeshare { true };
+    bool reuse { };
 };
 
 struct Arm64ThreadSchedule {

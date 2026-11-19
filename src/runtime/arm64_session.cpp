@@ -302,6 +302,12 @@ namespace {
                     wake.slot, process->cpu, wake.x0, wake.carry);
                 static_cast<void>(scheduler_.wake_thread(thread));
             }
+            while (const auto start = process->kernel->take_workqueue_start(scheduler_)) {
+                if (start->reuse)
+                    process->threads.restart(*start, process->cpu);
+                else
+                    process->threads.add(*start);
+            }
         }
     }
 

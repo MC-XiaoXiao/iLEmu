@@ -29,6 +29,7 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> take_default_action();
 
     void initialize_thread(std::size_t thread, std::size_t parent);
+    void reset_workqueue_thread(std::size_t thread);
     void retire_thread(std::size_t thread);
     void inherit_for_image(const Arm64SignalState& parent, std::size_t thread,
         bool replace, const Arm64SpawnAttributes& attributes);

@@ -42,6 +42,18 @@ void Arm64ThreadContexts::activate(std::uint32_t slot, Cpu64& cpu)
     active_ = slot;
 }
 
+void Arm64ThreadContexts::restart(const Arm64ThreadStart& start, Cpu64& cpu)
+{
+    auto& state = active_ == start.slot ? cpu.state() : states_.at(start.slot);
+    auto next = start.state;
+    next.tpidr_el0 = state.tpidr_el0;
+    next.tpidrro_el0 = state.tpidrro_el0;
+    state = next;
+    if (active_ == start.slot)
+        cpu.clear_exclusive_state();
+    static_cast<void>(scheduler_.wake_thread({ pid_, start.slot }));
+}
+
 void Arm64ThreadContexts::deactivate(Cpu64& cpu)
 {
     if (!active_)

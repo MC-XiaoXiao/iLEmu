@@ -64,37 +64,67 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_register(
     const Arguments& args)
 {
     const auto pthread_size = static_cast<std::uint32_t>(args[2]);
-    if (pthread_registration_ || pthread_size == 0 ||
-        pthread_size > DarwinPthreadRuntime::maximum_pthread_size)
+    if (pthread_size == 0 || !pthread_runtime_.register_process(
+            { .thread_start = args[0], .workqueue_thread_start = args[1],
+                .pthread_size = pthread_size }))
         return ReturnValue::failure(error::invalid_argument);
-    pthread_registration_ = PthreadRegistration { args[0], pthread_size };
     return { };
+}
+
+std::optional<Arm64DarwinKernel::PthreadStack>
+Arm64DarwinKernel::allocate_pthread_stack(std::uint64_t stack_size)
+{
+    constexpr auto guard_size = AddressSpace64::user_page_size;
+    const auto size = guard_size + stack_size +
+                      pthread_runtime_.registration()->pthread_size;
+    const auto base = memory_.allocate(size, rw, arm64_stack_hint, guard_size);
+    if (!base)
+        return std::nullopt;
+    if (!memory_.protect(*base, guard_size, MemoryPermission::None)) {
+        static_cast<void>(memory_.unmap(*base, size));
+        return std::nullopt;
+    }
+    return PthreadStack { *base, size, *base + guard_size,
+        *base + guard_size + stack_size };
+}
+
+std::uint32_t Arm64DarwinKernel::create_pthread_port(std::uint32_t slot)
+{
+    const std::scoped_lock lock { shared_state_->mach_mutex };
+    const auto object = shared_state_->allocate_mach_object();
+    if (!shared_state_->mach_port_objects.create(object))
+        return ipc::null_name;
+    const auto port = mach_self_port(object);
+    if (port != ipc::null_name)
+        shared_state_->task_thread_port_objects.set(process_->pid, slot, object);
+    else
+        mach_support::remove_port_object_locked(*shared_state_, object);
+    return port;
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_create(
     const Arguments& args)
 {
-    if (!pthread_registration_)
+    const auto& registration = pthread_runtime_.registration();
+    if (!registration)
         return ReturnValue::failure(error::invalid_argument);
     if (started_thread_ || next_thread_slot_ == 0)
         return ReturnValue::failure(error::would_block);
 
-    const auto registration = *pthread_registration_;
-    if (registration.thread_start % sizeof(std::uint32_t) != 0 ||
-        !memory_.accessible(registration.thread_start, sizeof(std::uint32_t),
+    if (registration->thread_start % sizeof(std::uint32_t) != 0 ||
+        !memory_.accessible(registration->thread_start, sizeof(std::uint32_t),
             MemoryPermission::Execute))
         return ReturnValue::failure(error::invalid_argument);
 
     const auto flags = static_cast<std::uint32_t>(args[4]);
     std::uint64_t pthread_address = args[3];
     std::uint64_t stack_pointer = args[2] & ~(stack_alignment - 1U);
-    std::uint64_t allocation_size { };
-    std::optional<std::uint64_t> allocation;
+    std::optional<PthreadStack> allocation;
     if ((flags & custom_stack_flag) != 0) {
         if (stack_pointer < stack_alignment || pthread_address == 0 ||
             !memory_.accessible(stack_pointer - stack_alignment,
                 stack_alignment, MemoryPermission::Write) ||
-            !memory_.accessible(pthread_address, registration.pthread_size,
+            !memory_.accessible(pthread_address, registration->pthread_size,
                 MemoryPermission::Write))
             return ReturnValue::failure(error::invalid_argument);
     } else {
@@ -102,42 +132,25 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_create(
         constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
         const auto stack_size = args[2];
         if (stack_size < stack_alignment ||
-            stack_size > maximum - guard_size - registration.pthread_size)
+            stack_size > maximum - guard_size - registration->pthread_size)
             return ReturnValue::failure(error::invalid_argument);
-        allocation_size = guard_size + stack_size + registration.pthread_size;
-        allocation = memory_.allocate(
-            allocation_size, rw, arm64_stack_hint, guard_size);
+        allocation = allocate_pthread_stack(stack_size);
         if (!allocation)
             return ReturnValue::failure(error::no_memory);
-        if (!memory_.protect(*allocation, guard_size, MemoryPermission::None)) {
-            static_cast<void>(memory_.unmap(*allocation, allocation_size));
-            return ReturnValue::failure(error::no_memory);
-        }
-        pthread_address = *allocation + guard_size + stack_size;
+        pthread_address = allocation->pthread;
         stack_pointer = pthread_address & ~(stack_alignment - 1U);
     }
 
     const auto slot = next_thread_slot_;
-    auto port = ipc::null_name;
-    {
-        std::lock_guard lock { shared_state_->mach_mutex };
-        const auto object = shared_state_->allocate_mach_object();
-        if (shared_state_->mach_port_objects.create(object)) {
-            port = mach_self_port(object);
-            if (port != ipc::null_name)
-                shared_state_->task_thread_port_objects.set(process_->pid, slot, object);
-            else
-                mach_support::remove_port_object_locked(*shared_state_, object);
-        }
-    }
+    const auto port = create_pthread_port(slot);
     if (port == ipc::null_name) {
         if (allocation)
-            static_cast<void>(memory_.unmap(*allocation, allocation_size));
+            static_cast<void>(memory_.unmap(allocation->base, allocation->size));
         return ReturnValue::failure(error::no_memory);
     }
 
     Arm64ThreadStart start { .slot = slot, .state = { } };
-    start.state.pc = registration.thread_start;
+    start.state.pc = registration->thread_start;
     start.state.sp = stack_pointer;
     start.state.x[0] = pthread_address;
     start.state.x[1] = port;
@@ -199,6 +212,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_terminate(
     }
 
     signals_.retire_thread(current_thread_slot_);
+    pthread_runtime_.remove_worker(current_thread_slot_);
     thread_names_.erase(current_thread_slot_);
     thread_terminated_ = true;
     if (last_thread)

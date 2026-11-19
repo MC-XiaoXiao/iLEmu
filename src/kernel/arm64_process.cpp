@@ -233,7 +233,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     clear_semaphore_waits();
     clear_mach_waits();
     child_waits_.clear();
-    pthread_registration_.reset();
+    pthread_runtime_.prepare_exec();
     started_thread_.reset();
     user_stack_top_ = 0;
     std::erase_if(thread_names_,
@@ -379,7 +379,7 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     child.working_directory_.swap(directory);
     child.thread_names_.swap(names);
     child.signals_.inherit_for_fork(signals_, current_thread_slot_);
-    child.pthread_registration_ = pthread_registration_;
+    child.pthread_runtime_.inherit_from(pthread_runtime_, true);
     child.shared_region_.inherit_from(shared_region_);
     child.user_stack_top_ = user_stack_top_;
     const std::lock_guard lock { shared_state_->mach_mutex };

@@ -1610,6 +1610,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return kevent(cpu, args, number == 369U);
     case 366:
         return bsdthread_register(args);
+    case 367:
+        return workqueue_open();
+    case 368:
+        return workqueue_return(args);
     case 372:
         return { current_thread_id() };
     case darwin::syscall::audit_session_self: {

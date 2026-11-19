@@ -20,6 +20,7 @@ namespace runtime_detail {
             const Arm64State& initial);
 
         void add(const Arm64ThreadStart& start);
+        void restart(const Arm64ThreadStart& start, Cpu64& cpu);
         void activate(std::uint32_t slot, Cpu64& cpu);
         void deactivate(Cpu64& cpu);
         void complete_wait(std::uint32_t slot, Cpu64& cpu, std::uint64_t x0,

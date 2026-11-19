@@ -11,6 +11,7 @@
 #include "kernel/arm64_signals.hpp"
 #include "kernel/darwin_file_guard.hpp"
 #include "kernel/arm64_threads.hpp"
+#include "kernel/darwin_pthread_runtime.hpp"
 #include "kernel/open_file_status.hpp"
 #include "mach/mach_namespace.hpp"
 #include "network/host_network.hpp"
@@ -109,6 +110,8 @@ public:
     void complete_fork(Cpu64& cpu, std::uint32_t child_pid, std::uint32_t error);
     void terminate_process(std::uint32_t status, std::uint32_t signal = 0);
     void finalize_exit(const XnuTaskStatistics& statistics);
+    [[nodiscard]] std::optional<Arm64ThreadStart> take_workqueue_start(
+        const XnuScheduler& scheduler);
 
 private:
     using Arguments = std::array<std::uint64_t, 8>;
@@ -311,6 +314,17 @@ private:
     ReturnValue bsdthread_create(const Arguments& args);
     ReturnValue bsdthread_terminate(const Arguments& args);
     ReturnValue bsdthread_register(const Arguments& args);
+    struct PthreadStack {
+        std::uint64_t base;
+        std::uint64_t size;
+        std::uint64_t bottom;
+        std::uint64_t pthread;
+    };
+    [[nodiscard]] std::optional<PthreadStack> allocate_pthread_stack(
+        std::uint64_t stack_size);
+    [[nodiscard]] std::uint32_t create_pthread_port(std::uint32_t slot);
+    ReturnValue workqueue_open();
+    ReturnValue workqueue_return(const Arguments& args);
     [[nodiscard]] std::uint64_t current_thread_id() const;
     // The caller holds the shared Mach lock.
     [[nodiscard]] std::uint32_t current_thread_object() const;
@@ -400,11 +414,7 @@ private:
     bool thread_blocked_ { };
     std::function<bool()> scheduler_runnable_query_;
     std::optional<Arm64ThreadSchedule> scheduler_request_;
-    struct PthreadRegistration {
-        std::uint64_t thread_start;
-        std::uint32_t pthread_size;
-    };
-    std::optional<PthreadRegistration> pthread_registration_;
+    DarwinPthreadRuntime pthread_runtime_;
     std::optional<Arm64ThreadStart> started_thread_;
     std::uint32_t current_thread_slot_ { };
     std::uint32_t next_thread_slot_ { 1 };
