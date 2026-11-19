@@ -812,6 +812,27 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         const auto eof_padding = (0U - size) & file_page_mask;
         if (*signature_size > available + eof_padding)
             return ReturnValue::failure(error::invalid_argument);
+
+        // A signed execution source must be a firmware vnode on the guest
+        // system volume. The compatibility fcntl still checks other files'
+        // signatures, but those requests grant no executable provenance.
+        const auto generation = path_within(rootfs_, file.path) &&
+                hfs_volumes_.for_host_path(file.path).mount_point == "/" &&
+                !writable_guest_path(file.path) && shared_state_->platform_trust_cache
+            ? file_descriptor_generation(file.descriptor()) : std::nullopt;
+        auto& retained = file.description->verified_code;
+        if (retained && generation != retained->view->generation())
+            retained.reset();
+        std::optional<KernelSharedState::VerifiedCodeKey> key;
+        if (generation && generation->file_size == size) {
+            key.emplace(*generation, std::array { *start, *signature_offset, *signature_size });
+            const auto& records = shared_state_->verified_code_files;
+            if (const auto existing = records.find(*key); existing != records.end()) {
+                retained = existing->second;
+                return { };
+            }
+        }
+
         const auto mapping = ::mmap(nullptr, static_cast<std::size_t>(size),
             PROT_READ, MAP_PRIVATE, file.descriptor(), 0);
         if (mapping == MAP_FAILED)
@@ -824,6 +845,26 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
                 static_cast<std::size_t>(std::min(*signature_size, available)));
         const auto verified = CodeSignature::inspect(
             image, signature, /*allow_contiguous_scatter=*/true);
+        if (verified && key &&
+            shared_state_->platform_trust_cache->contains(verified->hash)) {
+            const auto identity = sha256(file_data);
+            if (file_descriptor_generation(file.descriptor()) == generation) {
+                auto view = ImmutableFileView::open(file.path, *generation, identity, size);
+                // A persistent immutable-cache entry must match the bytes
+                // just inspected as well as the inspected vnode generation.
+                if (view && sha256(view->bytes()) == identity) {
+                    auto record = std::make_shared<const GuestVerifiedCodeFile>(
+                        GuestVerifiedCodeFile { std::move(view), *start,
+                            *start + verified->covered_bytes });
+                    retained = record;
+                    auto& records = shared_state_->verified_code_files;
+                    constexpr std::size_t maximum_records = 64;
+                    if (records.size() >= maximum_records)
+                        records.erase(records.begin());
+                    records.emplace(*key, std::move(record));
+                }
+            }
+        }
         ::munmap(mapping, static_cast<std::size_t>(size));
         return verified ? ReturnValue { }
                         : ReturnValue::failure(error_bad_executable);

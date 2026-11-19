@@ -250,7 +250,7 @@ std::optional<CodeSignature> CodeSignature::inspect(
     }
     CodeSignature result {
         .hash = { }, .flags = be32(directory, 12), .identifier = { },
-        .entitlements = std::move(entitlements)
+        .entitlements = std::move(entitlements), .covered_bytes = code_limit
     };
     const auto identifier_offset = be32(directory, 20);
     if (identifier_offset < directory.size()) {

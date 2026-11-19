@@ -20,6 +20,7 @@
 #include <vector>
 
 namespace ilemu {
+struct GuestVerifiedCodeFile;
 struct SemaphoreState;
 }
 
@@ -88,6 +89,8 @@ public:
     [[nodiscard]] bool is_regular_file() const { return regular_file_; }
     std::shared_ptr<PosixSharedMemoryObject> posix_shared_memory;
     std::shared_ptr<SemaphoreState> posix_semaphore;
+    // ARM64 registration and mmap access hold KernelSharedState's VFS lock.
+    std::shared_ptr<const GuestVerifiedCodeFile> verified_code;
 
 private:
     std::uint64_t identifier_ { };

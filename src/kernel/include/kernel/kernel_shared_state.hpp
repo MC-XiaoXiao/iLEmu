@@ -830,6 +830,10 @@ struct KernelSharedState {
         Darwin11_0,
     };
     std::optional<PlatformTrustCache> platform_trust_cache;
+    // Read-only firmware vnode generation and exact fsignatures_t request.
+    // Protected by filesystem_mutex and scoped to this VM's trust cache.
+    using VerifiedCodeKey = std::pair<GuestFileGeneration, std::array<std::uint64_t, 3>>;
+    std::map<VerifiedCodeKey, std::shared_ptr<const GuestVerifiedCodeFile>> verified_code_files;
     std::uint32_t seatbelt_enforcement { };
     struct ProcessRecord {
         std::uint32_t parent_pid { };

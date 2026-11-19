@@ -7,12 +7,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace ilemu {
+
+class ImmutableFileView;
 
 using CodeDirectoryHash = std::array<std::byte, 20>;
 
@@ -21,6 +24,8 @@ struct CodeSignature {
     std::uint32_t flags;
     std::string identifier;
     std::vector<std::byte> entitlements;
+    // Exact file bytes whose page hashes were verified by inspect().
+    std::uint64_t covered_bytes { };
     // Validates the embedded directory and its executable page hashes.
     // Trust is determined separately by the firmware's trust cache.
     [[nodiscard]] static std::optional<CodeSignature> inspect(
@@ -32,6 +37,17 @@ struct CodeSignature {
         std::span<const std::byte> signature);
     [[nodiscard]] static bool has_boolean_entitlement(
         std::span<const std::byte> entitlements, const char* name);
+};
+
+struct GuestVerifiedCodeFile {
+    std::shared_ptr<const ImmutableFileView> view;
+    std::uint64_t start { };
+    std::uint64_t end { };
+
+    [[nodiscard]] bool contains(std::uint64_t offset, std::uint64_t size) const
+    {
+        return view && offset >= start && offset < end && size <= end - offset;
+    }
 };
 
 class PlatformTrustCache {
