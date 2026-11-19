@@ -42,8 +42,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::psynch_call(
     const auto word = [&](std::size_t index) {
         return static_cast<std::uint32_t>(args[index]);
     };
-    constexpr std::array<std::size_t, 5> flag_slots { 4, 4, 3, 7, 5 };
-    if (number != 312U && (number < 301U || number > 305U))
+    constexpr std::array<std::size_t, 8> flag_slots { 4, 4, 3, 7, 5, 4, 4, 4 };
+    if (number != 312U && (number < 301U || number > 308U))
         return ReturnValue::failure(invalid_argument);
     const auto flags = word(number == 312U ? 6U : flag_slots[number - 301U]);
     const auto resolve = [&](std::uint64_t address)
@@ -138,6 +138,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::psynch_call(
                         mutex_drop, flags),
             deadline);
     }
+    case 306:
+    case 307:
+        return wait(psynch.wait_rwlock(current, *object, word(1), word(2),
+            word(3), flags, number == 306U ? DarwinPsynchWaitKind::ReadLock
+                                           : DarwinPsynchWaitKind::WriteLock));
+    case 308:
+        return notify(psynch.unlock_rwlock(pid, *object, word(1), word(2),
+            word(3), flags));
     case 312:
         psynch.clear_preposts(pid, *object, flags, (flags & mutex_object_flag) != 0);
         return { };

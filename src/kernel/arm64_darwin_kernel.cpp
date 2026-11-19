@@ -1695,6 +1695,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 303: // psynch_cvbroad
     case 304: // psynch_cvsignal
     case 305: // psynch_cvwait
+    case 306: // psynch_rw_rdlock
+    case 307: // psynch_rw_wrlock
+    case 308: // psynch_rw_unlock
     case 312: // psynch_cvclrprepost
         return psynch_call(cpu, number, args);
     case darwin::proc_info::syscall_number: {
