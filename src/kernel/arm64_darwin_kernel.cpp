@@ -691,7 +691,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         args[1] == 2)
         return sysctl_thread_name(args);
 
-    std::array<std::byte, 8> numeric { };
+    std::array<std::byte, 16> numeric { };
     std::span<const std::byte> value;
     auto set_number = [&]<class Number>(Number number) {
         encode(numeric, 0, number);
@@ -781,9 +781,31 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             set_string(shared_state_->darwin_kernel_identity
                     .operating_system_release.c_str());
             break;
+        case sysctl::kernel_operating_system_revision:
+            set_number(
+                shared_state_->darwin_kernel_identity.operating_system_revision);
+            break;
         case sysctl::kernel_version:
             set_string(shared_state_->darwin_kernel_identity.version.c_str());
             break;
+        case sysctl::kernel_boot_arguments:
+            // The userspace boot session has no platform boot arguments.
+            set_string("");
+            break;
+        case sysctl::kernel_boot_session_uuid:
+            set_string(shared_state_->boot_session_uuid.c_str());
+            break;
+        case sysctl::kernel_monotonic_clock_usecs:
+            set_number(shared_state_->clock.now() / 1000U);
+            break;
+        case sysctl::kernel_boot_time: {
+            const auto boot = shared_state_->clock.boot_time();
+            encode(numeric, 0, boot / nanoseconds_per_second);
+            encode(numeric, 8, static_cast<std::uint32_t>(
+                                   boot % nanoseconds_per_second / 1000U));
+            value = numeric;
+            break;
+        }
         case kernel_user_stack64:
             set_number(user_stack_top_);
             break;
