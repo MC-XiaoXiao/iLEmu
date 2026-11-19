@@ -51,6 +51,12 @@ struct Arm64DeviceMemoryResult {
 void close_arm64_device_locked(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t connection_object);
 
+bool release_arm64_data_resource_locked(AddressSpace64& memory,
+    KernelSharedState& state, std::uint32_t connection, std::uint32_t resource);
+
+AddressSpace64* arm64_data_resource_owner_locked(const KernelSharedState& state,
+    std::uint32_t connection);
+
 std::uint32_t link_arm64_accelerator_client_locked(KernelSharedState& state,
     std::uint32_t context_object, std::uint32_t shared_object);
 

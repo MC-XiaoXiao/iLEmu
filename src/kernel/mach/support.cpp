@@ -12,6 +12,7 @@
 #include "port/rights.hpp"
 #include "host/calendar_notifications.hpp"
 #include "task/suspension.hpp"
+#include "../iokit/graphics/device_client.hpp"
 #include "mach/bootstrap_mig_ids.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
@@ -702,6 +703,8 @@ namespace mach_support {
         // connection so a closed user client cannot keep scheduling VSync
         // callbacks indefinitely.
         kernel_iokit::display::close_connection_locked(state, object);
+        if (auto* owner = kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object))
+            kernel_iokit::graphics::close_arm64_device_locked(*owner, state, object);
         state.iokit_connections.erase(object);
         state.iokit_audio_connections.erase(object);
         state.iokit_mbx_connections.erase(object);
@@ -1032,6 +1035,14 @@ namespace mach_support {
         }
     }
 
+    bool tracks_iokit_last_sender_locked(const KernelSharedState& state,
+        std::uint32_t object)
+    {
+        return state.iokit_interest_notifications.contains(object) ||
+               kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, object) ||
+               kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object) != nullptr;
+    }
+
     void release_unreferenced_iokit_object_locked(
         KernelSharedState& state, std::uint32_t object)
     {
@@ -1195,8 +1206,7 @@ namespace mach_support {
             state.mach_inflight_send_rights.erase(inflight);
         static_cast<void>(
             enqueue_no_senders_notification_locked(state, object));
-        if (state.iokit_interest_notifications.contains(object) ||
-            kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, object))
+        if (tracks_iokit_last_sender_locked(state, object))
             release_unreferenced_iokit_object_locked(state, object);
         release_unreferenced_fileport_locked(state, object);
         release_unreferenced_voucher_locked(state, object);
@@ -1304,8 +1314,7 @@ namespace mach_support {
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
             release_unreferenced_surface_transport_locked(state, entry->object);
-            if (state.iokit_interest_notifications.contains(entry->object) ||
-                kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, entry->object))
+            if (tracks_iokit_last_sender_locked(state, entry->object))
                 release_unreferenced_iokit_object_locked(state, entry->object);
         }
         return true;
@@ -1396,8 +1405,7 @@ namespace mach_support {
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
             release_unreferenced_surface_transport_locked(state, entry->object);
-            if (state.iokit_interest_notifications.contains(entry->object) ||
-                kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, entry->object))
+            if (tracks_iokit_last_sender_locked(state, entry->object))
                 release_unreferenced_iokit_object_locked(state, entry->object);
         }
         return kern_success;

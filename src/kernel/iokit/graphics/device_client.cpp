@@ -550,6 +550,36 @@ void close_arm64_device_locked(AddressSpace64& memory, KernelSharedState& state,
     state.iokit_graphics_connections.erase(found);
 }
 
+bool release_arm64_data_resource_locked(AddressSpace64& memory,
+    KernelSharedState& state, std::uint32_t connection, std::uint32_t resource)
+{
+    const auto found = state.iokit_graphics_connections.find(connection);
+    if (found == state.iokit_graphics_connections.end())
+        return false;
+    auto& mappings = found->second.arm64_memory_mappings;
+    const auto mapping = mappings.find(resource);
+    if (mapping == mappings.end())
+        return false;
+    unmap_device_memory(memory, mapping->second);
+    mappings.erase(mapping);
+    return true;
+}
+
+AddressSpace64* arm64_data_resource_owner_locked(const KernelSharedState& state,
+    std::uint32_t connection)
+{
+    const auto found = state.iokit_graphics_connections.find(connection);
+    if (found == state.iokit_graphics_connections.end() ||
+        found->second.arm64_memory_mappings.empty())
+        return nullptr;
+    const auto client = state.iokit_connections.find(connection);
+    if (client == state.iokit_connections.end() ||
+        client->second.type != arm64_shared_connection_type)
+        return nullptr;
+    const auto owner = state.arm64_task_address_spaces.find(client->second.owner_pid);
+    return owner == state.arm64_task_address_spaces.end() ? nullptr : owner->second;
+}
+
 std::uint32_t link_arm64_accelerator_client_locked(KernelSharedState& state,
     std::uint32_t context_object, std::uint32_t shared_object)
 {
