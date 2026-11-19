@@ -122,6 +122,13 @@ void Arm64SignalState::initialize_thread(std::size_t thread, std::size_t parent)
     masks_.initialize(thread, masks_.inherited_mask(parent));
 }
 
+bool Arm64SignalState::suppress_child_exit_signal() const
+{
+    const auto& action = actions_[signal::child];
+    return action.handler == signal::ignore_action ||
+           (action.flags & signal::no_child_wait_flag) != 0;
+}
+
 void Arm64SignalState::retire_thread(std::size_t thread)
 {
     masks_.retire(thread);

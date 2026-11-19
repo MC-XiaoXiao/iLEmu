@@ -20,6 +20,7 @@
 #include "kernel/darwin_resource_abi.hpp"
 #include "network/darwin_route_socket.hpp"
 #include "kernel/kernel_network.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "kernel/null_device.hpp"
 #include "kernel/offline_serial_device.hpp"
 #include "filesystem/guest_file_security.hpp"
@@ -1125,6 +1126,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
+        const std::lock_guard lock { shared_state_->mach_mutex };
         const auto found = std::find_if(shared_state_->mounts.begin(),
             shared_state_->mounts.end(),
             [&](const KernelSharedState::MountEntry& mount) {
@@ -1135,6 +1137,10 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         shared_state_->mounts.erase(found);
+        if (const auto& notes = shared_state_->kevent_notifications) {
+            notes->post_filesystem(darwin::kqueue::filesystem_note_unmount);
+            shared_state_->note_io_event_transition();
+        }
         bsd_success(cpu, 0);
         return;
     }
@@ -1158,17 +1164,29 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 source = memory_.read_c_string(*source_pointer).value_or("");
             }
         }
-        const auto existing = std::find_if(shared_state_->mounts.begin(),
-            shared_state_->mounts.end(),
-            [&](const KernelSharedState::MountEntry& mount) {
-                return mount.path == *path;
-            });
         const KernelSharedState::MountEntry entry { *type, *path, source,
             registers[2] };
-        if (existing == shared_state_->mounts.end())
-            shared_state_->mounts.push_back(entry);
-        else
-            *existing = entry;
+        {
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            auto& mounts = shared_state_->mounts;
+            const auto existing = std::find_if(mounts.begin(), mounts.end(),
+                [&](const auto& mount) { return mount.path == *path; });
+            std::uint32_t event = 0;
+            if (existing == mounts.end()) {
+                mounts.push_back(entry);
+                event = darwin::kqueue::filesystem_note_mount;
+            } else if (existing->type != entry.type ||
+                       existing->source != entry.source ||
+                       existing->flags != entry.flags) {
+                *existing = entry;
+                event = darwin::kqueue::filesystem_note_update;
+            }
+            if (const auto& notes = shared_state_->kevent_notifications;
+                notes && event != 0) {
+                notes->post_filesystem(event);
+                shared_state_->note_io_event_transition();
+            }
+        }
         output_.write(
             "[vfs] mount " + *type + " " + source + " on " + *path + "\n");
         bsd_success(cpu, 0);

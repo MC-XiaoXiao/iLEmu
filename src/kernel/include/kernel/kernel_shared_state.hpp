@@ -116,6 +116,7 @@ class HostFileSynchronizer;
 class HostFileMappingPreparer;
 
 class HostSocket;
+class KeventNotifications;
 class KeyStore;
 class SurfaceTransportLease;
 class TaskSyscallCounters;
@@ -834,6 +835,7 @@ struct KernelSharedState {
         std::uint64_t incarnation { };
         std::uint64_t parent_incarnation { };
         std::uint64_t child_wait_generation { };
+        bool suppress_child_exit_signal { };
         std::uint32_t voluntary_context_switches { };
         ProcessResourceUsage children_resource_usage;
         ProcessResourceUsage exit_resource_usage;
@@ -871,6 +873,7 @@ struct KernelSharedState {
     struct ProcessKeventState {
         std::uint64_t exec_generation { };
         std::uint64_t exit_generation { };
+        std::uint64_t fork_generation { };
         std::uint32_t wait_status { };
     };
     struct IOKitNotification {
@@ -2016,6 +2019,7 @@ struct KernelSharedState {
     // Retain compact per-PID generations so an exec/exit between kevent
     // registration and the next scheduler poll cannot be lost.
     std::unordered_map<std::uint32_t, ProcessKeventState> process_kevent_states;
+    std::shared_ptr<KeventNotifications> kevent_notifications;
     std::shared_ptr<bsd::AdvisoryFileLockRegistry> advisory_file_locks {
         std::make_shared<bsd::AdvisoryFileLockRegistry>()
     };

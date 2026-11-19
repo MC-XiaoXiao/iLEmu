@@ -8,6 +8,7 @@
 #include "foundation/cpu64.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "kernel/kevent_wire.hpp"
 #include "mach/support.hpp"
 
@@ -21,7 +22,12 @@
 namespace ilemu {
 
 struct Arm64DarwinKernel::Kqueue {
-    std::vector<KeventRegistration> registrations;
+    struct Registration : KeventRegistration {
+        std::shared_ptr<KeventNotifications::Signal> signal;
+        std::shared_ptr<KeventNotifications::Filesystem> filesystem;
+        std::uint64_t process_fork_generation { };
+    };
+    std::vector<Registration> registrations;
 };
 
 namespace {
@@ -138,9 +144,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     auto& notes = queue->second->registrations;
     const auto apply_change = [&](const KeventValue& event) -> std::uint32_t {
         const auto flags = event.flags;
-        if (event.filter != filter_timer && event.filter != filter_user &&
-            event.ident > UINT32_MAX)
-            return error::invalid_argument;
         const auto ident = static_cast<std::uint32_t>(event.ident);
         auto note = std::ranges::find_if(notes, [&](const auto& current) {
             return current.ident == event.ident &&
@@ -153,7 +156,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             return 0;
         }
         if ((flags & event_add) != 0) {
-            KeventRegistration update { };
+            Kqueue::Registration update { };
             update.ident = event.ident;
             update.filter = event.filter;
             update.flags = flags;
@@ -162,7 +165,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             update.user_data = event.user_data;
             switch (event.filter) {
             case filter_mach_port:
-                if (event.filter_flags != 0)
+                if (event.filter_flags != 0 || event.ident > UINT32_MAX)
                     return error::invalid_argument;
                 if (!mach_support::resolve_receive_object(
                         *shared_state_, process_->pid, ident))
@@ -171,6 +174,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             case filter_read:
             case filter_write:
             case filter_vnode: {
+                if (event.ident > std::numeric_limits<int>::max())
+                    return error::bad_file_descriptor;
                 const auto file = files_.find(static_cast<int>(ident));
                 if (file == files_.end() &&
                     !sockets_.contains(static_cast<int>(ident)) &&
@@ -182,10 +187,52 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
                 }
                 break;
             }
-            case filter_process:
-                if (!shared_state_->processes.contains(ident))
+            case filter_process: {
+                const auto process = shared_state_->processes.find(ident);
+                if (event.ident > UINT32_MAX ||
+                    process == shared_state_->processes.end() ||
+                    process->second.exited)
                     return error::no_such_process;
+                constexpr auto wait_status = process_note_exit | process_note_exit_status;
+                if ((event.filter_flags & wait_status) == wait_status &&
+                    process->second.parent_pid != process_->pid)
+                    return error::permission_denied;
+                update.flags |= event_clear;
+                if (const auto state = shared_state_->process_kevent_states.find(ident);
+                    state != shared_state_->process_kevent_states.end()) {
+                    update.process_exec_generation = state->second.exec_generation;
+                    update.process_fork_generation = state->second.fork_generation;
+                    update.process_exit_generation = state->second.exit_generation;
+                }
+                if (note != notes.end()) {
+                    const auto retained = event.filter_flags & note->filter_flags;
+                    if ((retained & process_note_exec) != 0)
+                        update.process_exec_generation = note->process_exec_generation;
+                    if ((retained & process_note_fork) != 0)
+                        update.process_fork_generation = note->process_fork_generation;
+                    if ((retained & process_note_exit) != 0)
+                        update.process_exit_generation = note->process_exit_generation;
+                }
                 break;
+            }
+            case filter_signal:
+            case filter_filesystem: {
+                auto& notifications = shared_state_->kevent_notifications;
+                if (!notifications)
+                    notifications = std::make_shared<KeventNotifications>();
+                update.flags |= event_clear;
+                if (event.filter == filter_signal) {
+                    update.signal = note == notes.end()
+                        ? notifications->watch_signal(process_->pid, event.ident)
+                        : note->signal;
+                } else if (note == notes.end()) {
+                    update.filesystem = notifications->watch_filesystem(event.filter_flags);
+                } else {
+                    update.filesystem = note->filesystem;
+                    update.filesystem->interest = event.filter_flags;
+                }
+                break;
+            }
             case filter_timer: {
                 if (event.data < 0)
                     return error::invalid_argument;
@@ -303,25 +350,36 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
             break;
         }
         case filter_process: {
-            const auto process = shared_state_->processes.find(ident);
-            if (process != shared_state_->processes.end() &&
-                process->second.exited &&
+            const auto state = shared_state_->process_kevent_states.find(ident);
+            if (state == shared_state_->process_kevent_states.end())
+                break;
+            const auto& process = state->second;
+            if (process.exec_generation != note->process_exec_generation &&
+                (note->filter_flags & process_note_exec) != 0)
+                event.filter_flags |= process_note_exec;
+            if (process.fork_generation != note->process_fork_generation &&
+                (note->filter_flags & process_note_fork) != 0)
+                event.filter_flags |= process_note_fork;
+            if (process.exit_generation != note->process_exit_generation &&
                 (note->filter_flags & process_note_exit) != 0) {
-                constexpr std::uint32_t note_exit_status = 0x04000000;
                 event.flags |= event_end_of_file | event_one_shot | event_clear;
-                event.filter_flags = process_note_exit;
-                if ((note->filter_flags & note_exit_status) != 0 &&
-                    process->second.parent_pid == process_->pid) {
-                    event.filter_flags |= note_exit_status;
-                    event.data = process->second.termination_signal != 0
-                                     ? process->second.termination_signal
-                                     : (process->second.exit_status & 255U)
-                                           << 8U;
-                }
-                ready = true;
+                event.filter_flags |= process_note_exit |
+                    (note->filter_flags &
+                        (process_note_exit_detail | process_note_exit_status));
+                if ((event.filter_flags & process_note_exit_status) != 0)
+                    event.data = process.wait_status;
             }
+            ready = event.filter_flags != 0;
             break;
         }
+        case filter_signal:
+            event.data = note->signal->pending;
+            ready = event.data != 0;
+            break;
+        case filter_filesystem:
+            event.filter_flags = note->filesystem->pending;
+            ready = event.filter_flags != 0;
+            break;
         case filter_vnode:
             if (note->vnode_watch) {
                 event.filter_flags =
@@ -402,6 +460,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
                 note->vnode_watch->acknowledge(event.filter_flags);
             if (note->filter == filter_user)
                 note->user_triggered = false;
+            if (note->signal)
+                note->signal->pending = 0;
+            if (note->filesystem)
+                note->filesystem->pending = 0;
+            if (note->filter == filter_process) {
+                const auto& process = shared_state_->process_kevent_states.at(ident);
+                note->process_exec_generation = process.exec_generation;
+                note->process_fork_generation = process.fork_generation;
+            }
             if (level) {
                 note->clear_delivered = true;
                 note->clear_source_generation = source_generation;

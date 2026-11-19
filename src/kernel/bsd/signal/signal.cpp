@@ -12,6 +12,7 @@
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_signal_context.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "../../mach/support.hpp"
 #include <algorithm>
 #include <bit>
@@ -143,6 +144,16 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
         return signal == 0 ? 0U : darwin::error::invalid_argument;
     if (process_.exited)
         return 0;
+
+    // Process-directed psignal posts NOTE_SIGNAL even for ignored or masked
+    // signals. Thread-directed signals do not reach the process's knotes.
+    if (!processor) {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        if (const auto& notes = shared_state_->kevent_notifications) {
+            notes->post_signal(process_.pid, signal);
+            shared_state_->note_io_event_transition();
+        }
+    }
 
     const auto handler = signal_actions_[signal][0];
     if (signal != darwin::signal::resume &&

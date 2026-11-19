@@ -22,6 +22,7 @@ public:
     [[nodiscard]] std::uint32_t sigmask(AddressSpace64& memory,
         std::size_t thread, bool thread_only, std::uint64_t how,
         std::uint64_t input, std::uint64_t output);
+    [[nodiscard]] bool suppress_child_exit_signal() const;
 
     void initialize_thread(std::size_t thread, std::size_t parent);
     void retire_thread(std::size_t thread);

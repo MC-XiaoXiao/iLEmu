@@ -9,6 +9,7 @@
 #include "foundation/address_space64.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "mach/support.hpp"
 
 #include <algorithm>
@@ -274,6 +275,8 @@ Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,
     if (result.kernel) {
         result.kernel->inherit_signals_for_image(*this, false, request.attributes);
         result.kernel->update_process_image(request);
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        ++shared_state_->process_kevent_states[process_->pid].fork_generation;
     }
     return result;
 }
@@ -370,6 +373,7 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     const std::lock_guard lock { shared_state_->mach_mutex };
     auto& record = shared_state_->processes.at(child_pid);
     record.parent_incarnation = parent.incarnation;
+    record.suppress_child_exit_signal = child.signals_.suppress_child_exit_signal();
     record.audit_session_id = parent.audit_session_id;
     record.nice_value = parent.nice_value;
     record.command = std::move(parent.command);
@@ -381,6 +385,7 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
         std::move(parent.code_signature_entitlements);
     record.code_signing_flags = parent.code_signing_flags;
     record.code_signing_identity = std::move(parent.code_signing_identity);
+    ++shared_state_->process_kevent_states[process_->pid].fork_generation;
     return result;
 }
 
@@ -483,8 +488,14 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
     record.exit_status = process_->exit_status;
     record.termination_signal = process_->termination_signal;
     if (const auto parent = shared_state_->processes.find(record.parent_pid);
-        parent != shared_state_->processes.end())
+        parent != shared_state_->processes.end()) {
         ++parent->second.child_wait_generation;
+        if (const auto& notes = shared_state_->kevent_notifications;
+            notes && !parent->second.exited &&
+            !parent->second.suppress_child_exit_signal) {
+            notes->post_signal(parent->first, darwin::signal::child);
+        }
+    }
     auto& events = shared_state_->process_kevent_states[process_->pid];
     if (++events.exit_generation == 0)
         events.exit_generation = 1;
@@ -523,6 +534,8 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
     record.effective_uid = process_->effective_uid;
     record.effective_gid = process_->effective_gid;
     record.has_executed = true;
+    record.suppress_child_exit_signal = signals_.suppress_child_exit_signal();
+    ++shared_state_->process_kevent_states[process_->pid].exec_generation;
 }
 
 } // namespace ilemu

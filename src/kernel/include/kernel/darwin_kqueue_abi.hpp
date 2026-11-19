@@ -30,8 +30,10 @@ inline constexpr std::int16_t filter_read = -1;
 inline constexpr std::int16_t filter_write = -2;
 inline constexpr std::int16_t filter_vnode = -4;
 inline constexpr std::int16_t filter_process = -5;
+inline constexpr std::int16_t filter_signal = -6;
 inline constexpr std::int16_t filter_timer = -7;
 inline constexpr std::int16_t filter_mach_port = -8;
+inline constexpr std::int16_t filter_filesystem = -9;
 inline constexpr std::int16_t filter_user = -10;
 
 inline constexpr std::uint16_t event_add = 0x0001;
@@ -52,7 +54,15 @@ inline constexpr std::uint32_t timer_note_seconds = 0x00000001U;
 inline constexpr std::uint32_t timer_note_microseconds = 0x00000002U;
 inline constexpr std::uint32_t timer_note_nanoseconds = 0x00000004U;
 inline constexpr std::uint32_t timer_note_absolute = 0x00000008U;
+inline constexpr std::uint32_t process_note_fork = 0x40000000U;
 inline constexpr std::uint32_t process_note_exit = 0x80000000U;
+inline constexpr std::uint32_t process_note_exit_status = 0x04000000U;
+inline constexpr std::uint32_t process_note_exit_detail = 0x02000000U;
+
+// VQ_MOUNT, VQ_UNMOUNT and VQ_UPDATE from XNU bsd/sys/mount.h.
+inline constexpr std::uint32_t filesystem_note_mount = 0x0008U;
+inline constexpr std::uint32_t filesystem_note_unmount = 0x0010U;
+inline constexpr std::uint32_t filesystem_note_update = 0x0100U;
 
 inline constexpr std::uint32_t vnode_note_delete = 0x00000001U;
 inline constexpr std::uint32_t vnode_note_write = 0x00000002U;
