@@ -15,6 +15,7 @@ class AddressSpace64 {
 public:
     static constexpr std::uint64_t page_size = guest_memory_page_size;
     static constexpr std::uint64_t user_page_size = 0x4000;
+    static constexpr std::uint64_t user_address_end = 0x1'a000'0000;
     using MappingRegion = VmMap64::MappingRegion;
     enum class MappingMode { Exclusive, Replace };
 
@@ -54,6 +55,11 @@ public:
         MemoryPermission permissions, std::uint64_t alignment,
         VmMappingAttributes attributes, std::optional<MappingMode> fixed_mode,
         bool copy, std::shared_ptr<VmPurgableObject> purgable = { });
+    // Region bounds are offsets within the supplied backing range.
+    [[nodiscard]] std::optional<std::uint64_t> map_page_backings(
+        std::uint64_t hint, std::span<const std::shared_ptr<GuestPageBacking>> backings,
+        std::span<const MappingRegion> regions, std::uint64_t alignment,
+        std::optional<MappingMode> fixed_mode, bool copy);
 
     // Private mappings use the common file-page cache until a write detaches
     // a page. The source descriptor, if supplied, pins the opened file.

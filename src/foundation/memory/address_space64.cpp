@@ -21,7 +21,6 @@ namespace {
     // Mach-O __PAGEZERO and keep dyld's images representable in libobjc's
     // compact isa pointer. Fixed system mappings include the high commpage.
     constexpr std::uint64_t allocation_base = 0x1'0000'0000;
-    constexpr std::uint64_t user_address_end = 0x1'a000'0000;
     constexpr auto all_permissions = MemoryPermission::Read |
                                      MemoryPermission::Write |
                                      MemoryPermission::Execute;
@@ -596,11 +595,33 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
     VmMappingAttributes attributes, std::optional<MappingMode> fixed_mode, bool copy,
     std::shared_ptr<VmPurgableObject> purgable)
 {
+    const MappingRegion region { 0, backings.size() * page_size, permissions,
+        attributes.inheritance, attributes.maximum_permissions, std::move(purgable) };
+    return map_page_backings(hint, backings, std::span { &region, 1 },
+        alignment, fixed_mode, copy);
+}
+
+std::optional<std::uint64_t> AddressSpace64::map_page_backings(
+    std::uint64_t hint, std::span<const std::shared_ptr<GuestPageBacking>> backings,
+    std::span<const MappingRegion> regions, std::uint64_t alignment,
+    std::optional<MappingMode> fixed_mode, bool copy)
+{
     if (backings.empty() || backings.size() > address_limit / page_size ||
         alignment < page_size || !std::has_single_bit(alignment) ||
         (fixed_mode && (hint & (alignment - 1U)) != 0))
         return std::nullopt;
     const auto length = backings.size() * page_size;
+    std::uint64_t extent = 0;
+    for (const auto& region : regions) {
+        if (region.address != extent || region.end <= extent ||
+            region.end > length || (region.end & page_mask) != 0 ||
+            !has_permission(all_permissions, region.maximum_permissions) ||
+            !has_permission(region.maximum_permissions, region.permissions))
+            return std::nullopt;
+        extent = region.end;
+    }
+    if (extent != length)
+        return std::nullopt;
     const auto lock = lock_mappings();
     const auto address = fixed_mode ? std::optional { hint }
                                     : find_free_range_locked(length, hint, alignment);
@@ -627,14 +648,25 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
         }
         base += page_size;
     }
-    if (!map_locked(*address, *end, permissions, mode, attributes, {}, std::move(purgable)))
-        return std::nullopt;
-    if (!copy) {
-        for (const auto& backing : backings) {
-            if (has_permission(permissions, MemoryPermission::Execute))
-                backing->enable_shared_execution_tracking();
-            else
-                static_cast<void>(backing->enable_shared_write_tracking());
+    if (mode == MappingMode::Replace)
+        unmap_locked(*address, *end);
+    for (const auto& region : regions) {
+        mappings_->map.map_or(*address + region.address, *address + region.end,
+            region.permissions, { region.maximum_permissions, region.inheritance },
+            copy ? nullptr : region.purgable);
+        const auto executable =
+            has_permission(region.permissions, MemoryPermission::Execute);
+        if (executable)
+            invalidate_executable();
+        if (!copy) {
+            const auto range = backings.subspan(region.address / page_size,
+                (region.end - region.address) / page_size);
+            for (const auto& backing : range) {
+                if (executable)
+                    backing->enable_shared_execution_tracking();
+                else
+                    static_cast<void>(backing->enable_shared_write_tracking());
+            }
         }
     }
     mappings_->pages.merge(pages);

@@ -21,18 +21,24 @@ inline bool handles(std::uint32_t identifier)
 
 // The caller has copied in the destination right and holds mach_mutex.
 // Resolve only live guest task-control objects and their registered maps.
-inline AddressSpace64* target_memory_locked(const KernelSharedState& state,
-    const KernelSharedState::MachMessage& request)
+inline AddressSpace64* task_memory_for_object_locked(const KernelSharedState& state,
+    std::uint32_t object)
 {
-    const auto task = state.task_port_pids.find(request.destination);
-    if (request.destination_send_object != request.destination ||
-        task == state.task_port_pids.end())
+    const auto task = state.task_port_pids.find(object);
+    if (task == state.task_port_pids.end())
         return nullptr;
     const auto process = state.processes.find(task->second);
     const auto memory = state.arm64_task_address_spaces.find(task->second);
     return process != state.processes.end() && !process->second.exited &&
             memory != state.arm64_task_address_spaces.end()
         ? memory->second : nullptr;
+}
+
+inline AddressSpace64* target_memory_locked(const KernelSharedState& state,
+    const KernelSharedState::MachMessage& request)
+{
+    return request.destination_send_object == request.destination
+        ? task_memory_for_object_locked(state, request.destination) : nullptr;
 }
 
 inline std::uint64_t wide_argument(
