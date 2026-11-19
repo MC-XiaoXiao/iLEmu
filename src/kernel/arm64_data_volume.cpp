@@ -984,13 +984,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             return { };
         }
     }
-    // A fixed descriptor is installed in the staged exec table. Its live
-    // knotes are retired only when that table commits.
-    return install_open_file(fd, std::move(opened), truncate_after_lock, target_fd < 0);
+    return install_open_file(fd, std::move(opened), truncate_after_lock);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
-    int fd, OpenFile opened, bool truncate, bool retire_kevents)
+    int fd, OpenFile opened, bool truncate)
 {
     if (truncate) {
         if (::ftruncate(opened.descriptor(), 0) < 0)
@@ -1001,8 +999,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
                     GuestFileMutationKind::Truncate));
     }
     files_.insert_or_assign(fd, std::move(opened));
-    if (retire_kevents)
-        forget_kevent_descriptor(fd);
+    forget_kevent_descriptor(fd);
     console_fds_.erase(fd);
     sockets_.erase(fd);
     kqueues_.erase(fd);
