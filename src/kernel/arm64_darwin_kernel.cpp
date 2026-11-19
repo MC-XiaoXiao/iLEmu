@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "bsd/audit_session.hpp"
 #include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/code_signature.hpp"
@@ -1196,6 +1197,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 345:
     case 346:
         return statfs(number, args);
+    case darwin::syscall::get_audit_address: {
+        // Darwin auditinfo_addr_t uses the same fixed-width fields in LP64:
+        // audit user, two masks, terminal identity, session ID, and flags.
+        std::array<std::byte, 48> info { };
+        if (process_->effective_uid != 0U) {
+            encode(info, 4, UINT32_MAX);
+            encode(info, 8, UINT32_MAX);
+        }
+        encode(info, 36, process_->audit_session_id);
+        const auto count = std::min<std::size_t>(
+            static_cast<std::uint32_t>(args[1]), info.size());
+        if (count != 0U &&
+            !memory_.copy_to_user(args[0], std::span { info }.first(count)))
+            return ReturnValue::failure(error::bad_address);
+        return { };
+    }
     case 360:
         return bsdthread_create(args);
     case 361:
@@ -1204,6 +1221,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return bsdthread_register(args);
     case 372:
         return { current_thread_id() };
+    case darwin::syscall::audit_session_self: {
+        if (process_->audit_session_id == 0U)
+            return ReturnValue::failure(error::invalid_argument);
+        std::lock_guard lock { shared_state_->mach_mutex };
+        const auto port = audit_session::copyout_port_locked(
+            *shared_state_, process_->pid, process_->audit_session_id);
+        return port ? ReturnValue { *port }
+                    : ReturnValue::failure(error::no_memory);
+    }
     case 438: {
         const auto found = files_.find(word(args[0]));
         if (found == files_.end())

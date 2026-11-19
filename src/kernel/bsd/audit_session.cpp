@@ -9,6 +9,7 @@
 #include "kernel/darwin_abi.hpp"
 
 #include "../mach/support.hpp"
+#include "audit_session.hpp"
 #include "support.hpp"
 
 #include <algorithm>
@@ -20,23 +21,21 @@
 #include <span>
 
 namespace ilemu {
-namespace {
+namespace audit_session {
 
-    constexpr auto send_right =
-        xnu::ipc::type_mask(xnu::ipc::Right::Send);
+    constexpr auto send_right = xnu::ipc::type_mask(xnu::ipc::Right::Send);
 
-    std::optional<std::uint32_t> copyout_audit_session_port_locked(
-        KernelSharedState& state, std::uint32_t process_id,
-        std::uint32_t session_id)
+    std::optional<std::uint32_t> copyout_port_locked(KernelSharedState& state,
+        std::uint32_t process_id, std::uint32_t session_id)
     {
         auto session = state.audit_session_port_objects.find(session_id);
         if (session == state.audit_session_port_objects.end()) {
             const auto object = state.allocate_mach_object();
             if (!state.mach_port_objects.create(object))
                 return std::nullopt;
-            session = state.audit_session_port_objects
-                          .emplace(session_id, object)
-                          .first;
+            session =
+                state.audit_session_port_objects.emplace(session_id, object)
+                    .first;
         }
         const auto name = state.mach_namespaces.copyout(
             process_id, session->second, send_right);
@@ -47,7 +46,7 @@ namespace {
         return name;
     }
 
-} // namespace
+} // namespace audit_session
 
 void CompatibilityKernel::dispatch_bsd_audit_session(
     Cpu& cpu, std::uint32_t number)
@@ -74,8 +73,8 @@ void CompatibilityKernel::dispatch_bsd_audit_session(
     std::lock_guard mach_lock { shared_state_->mach_mutex };
 
     if (number == darwin::syscall::audit_session_self) {
-        const auto name = copyout_audit_session_port_locked(*shared_state_,
-            process_.pid, process_.audit_session_id);
+        const auto name = audit_session::copyout_port_locked(
+            *shared_state_, process_.pid, process_.audit_session_id);
         if (!name) {
             bsd_error(cpu, darwin::error::no_memory);
             return;
@@ -86,8 +85,7 @@ void CompatibilityKernel::dispatch_bsd_audit_session(
 
     if (number == darwin::syscall::audit_session_join) {
         const auto object = mach_support::resolve_name_with_right(
-            *shared_state_, process_.pid, registers[0],
-            xnu::ipc::Right::Send);
+            *shared_state_, process_.pid, registers[0], xnu::ipc::Right::Send);
         auto session_id = std::optional<std::uint32_t> { };
         if (object) {
             for (const auto& [candidate, session_object] :
@@ -119,7 +117,7 @@ void CompatibilityKernel::dispatch_bsd_audit_session(
         bsd_error(cpu, bsd_support::invalid_argument);
         return;
     }
-    const auto name = copyout_audit_session_port_locked(
+    const auto name = audit_session::copyout_port_locked(
         *shared_state_, process_.pid, session_id);
     if (!name) {
         bsd_error(cpu, darwin::error::no_memory);
