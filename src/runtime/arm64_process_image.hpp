@@ -1,0 +1,23 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#pragma once
+
+#include <cstdint>
+
+namespace ilemu {
+
+class AddressSpace64;
+struct BootOptions;
+
+struct Arm64ProcessStart {
+    std::uint64_t pc { };
+    std::uint64_t sp { };
+    std::uint64_t main_header { };
+};
+
+[[nodiscard]] Arm64ProcessStart load_arm64_process(
+    AddressSpace64& memory, const BootOptions& options);
+
+} // namespace ilemu
