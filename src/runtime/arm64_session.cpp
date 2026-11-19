@@ -144,7 +144,7 @@ namespace {
             const Arm64ProcessStart& mapped);
         bool advance_to_next_thread_deadline();
         void wake_threads();
-        void install_scheduler_query(Arm64DarwinKernel& kernel);
+        void configure_kernel(Arm64DarwinKernel& kernel);
 
         const BootOptions& options_;
         SessionHost& host_;
@@ -185,7 +185,7 @@ namespace {
         process->kernel =
             std::make_unique<Arm64DarwinKernel>(*process->memory, output,
                 options.rootfs, shared_, ProcessContext { }, options.device);
-        install_scheduler_query(*process->kernel);
+        configure_kernel(*process->kernel);
         auto& record = shared_->processes.at(initial_pid);
         record.command =
             std::filesystem::path(options.binary).filename().string();
@@ -219,8 +219,9 @@ namespace {
         }
     }
 
-    void Arm64Session::install_scheduler_query(Arm64DarwinKernel& kernel)
+    void Arm64Session::configure_kernel(Arm64DarwinKernel& kernel)
     {
+        kernel.set_host_network_policy(options_.network);
         kernel.set_scheduler_runnable_query([this] {
             return scheduler_.peek_next_for_processor(0).has_value();
         });
@@ -268,7 +269,7 @@ namespace {
             if (inherited.error != 0)
                 return discard(inherited.error);
             child.kernel = std::move(inherited.kernel);
-            install_scheduler_query(*child.kernel);
+            configure_kernel(*child.kernel);
         } catch (const std::bad_alloc&) {
             return discard(darwin::error::no_memory);
         }
