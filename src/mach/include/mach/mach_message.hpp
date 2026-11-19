@@ -70,6 +70,8 @@ struct MachMessage {
     };
 
     std::vector<std::byte> bytes;
+    // An ipc_mqueue msgcount reservation follows the accepted message.
+    bool queue_reserved { };
     std::uint32_t destination { };
     std::uint32_t sender_pid { };
     std::array<std::uint32_t, 8> sender_audit_token { };

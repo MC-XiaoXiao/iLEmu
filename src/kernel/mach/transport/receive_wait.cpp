@@ -7,101 +7,28 @@
 
 namespace ilemu {
 
-bool KernelSharedState::handoff_mach_message_locked(
-    std::uint32_t destination, MachMessage& message, bool queued)
+std::shared_ptr<KernelSharedState::MachMqueue> KernelSharedState::make_mach_queue(
+    std::uint32_t object, bool set)
 {
-    using State = MachReceiveWaiters::State;
-    // An older queued message must win over a newly arriving one.
-    if (!queued) {
-        const auto queue = message_queue(destination);
-        if (queue != nullptr && !queue->empty())
-            return false;
-    }
-    for (;;) {
-        auto* selected = mach_receive_waiters.first(destination);
-        auto position =
-            selected ? selected->receive.wait_queue_sequence : UINT64_MAX;
-        if (const auto links = mach_port_set_links_by_member.find(destination);
-            links != mach_port_set_links_by_member.end()) {
-            for (const auto& link : links->second) {
-                if (link.wait_queue_sequence >= position)
-                    continue;
-                if (auto* receiver =
-                        mach_receive_waiters.first(link.set_object)) {
-                    selected = receiver;
-                    position = link.wait_queue_sequence;
-                }
-            }
-        }
-        if (!selected)
-            return false;
-        const auto& receive = selected->receive;
-        const auto object = *receive.receive_object;
-        const auto right = receive.receive_is_port_set
-                               ? xnu::ipc::Right::PortSet
-                               : xnu::ipc::Right::Receive;
-        if (!(receive.receive_is_port_set
-                    ? mach_port_sets.contains(object)
-                    : mach_port_objects.contains(object)) ||
-            !mach_namespaces.owns_right(selected->task, object, right)) {
-            mach_receive_waiters.complete(*selected, State::PortChanged);
-            mach_queue_generation.note_enqueue(object);
-            continue;
-        }
-        if (receive.deadline && clock.now() >= *receive.deadline) {
-            mach_receive_waiters.complete(*selected, State::TimedOut);
-            mach_queue_generation.note_enqueue(object);
-            continue;
-        }
-        selected->message_size =
-            static_cast<std::uint32_t>(message.bytes.size());
-        if ((receive.options & darwin::mach_message::option_receive_large) !=
-                0 &&
-            receive.receive_size <
-                mach_ipc::receive_buffer_size(
-                    message.bytes.size(), receive.options, darwin_version)) {
-            // LARGE reports size without consuming. Continue with the next
-            // waiter before publishing this message to the port queue.
-            mach_receive_waiters.complete(*selected, State::TooLarge);
-            mach_queue_generation.note_enqueue(object);
-            continue;
-        }
-        selected->destination = destination;
-        selected->sequence_number =
-            mach_port_objects.sequence_number(destination).value_or(0);
-        static_cast<void>(
-            mach_port_objects.increment_sequence_number(destination));
-        selected->message.emplace(std::move(message));
-        mach_receive_waiters.complete(*selected, State::MessageReady);
-        mach_queue_generation.note_enqueue(object);
-        // Direct delivery releases the slot now, even when the receiver is
-        // suspended. Existing sender reservations and notifications share it.
-        if (!queued)
-            note_mach_message_dequeued_locked(destination);
-        return true;
-    }
+    return std::make_shared<MachMqueue>(object, set,
+        [version = darwin_version](const MachMessage& message, const PendingMachReceive& receive) {
+            return static_cast<std::uint32_t>(mach_ipc::receive_buffer_size(
+                message.bytes.size(), receive.options, version));
+        },
+        [this](std::uint32_t changed) { mach_queue_generation.note_enqueue(changed); });
 }
 
 void KernelSharedState::service_mach_receivers_locked(std::uint32_t object)
 {
-    const auto drain = [&](std::uint32_t port) {
-        for (;;) {
-            const auto queue = message_queue(port);
-            if (queue == nullptr || queue->empty() ||
-                !handoff_mach_message_locked(port, queue->front(), true))
-                return;
-            queue->pop_front();
-            queue.unlock();
-            note_mach_message_dequeued_locked(port);
-        }
-    };
-    if (const auto set = mach_port_set_preposts.find(object);
-        set != mach_port_set_preposts.end()) {
-        const auto ports = set->second;
-        for (const auto port : ports)
-            drain(port);
-    } else
-        drain(object);
+    const auto queue = mach_queue_locked(object);
+    if (!queue)
+        return;
+    queue->service(clock.now());
+    if (!queue->is_set)
+        notify_send_possible_locked(object);
+    else
+        for (const auto member : mach_ready_members_locked(object))
+            notify_send_possible_locked(member);
 }
 
 void KernelSharedState::cancel_mach_receives_locked(

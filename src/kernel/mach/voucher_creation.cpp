@@ -34,7 +34,7 @@ KernelSharedState::InternedVoucher KernelSharedState::intern_mach_voucher_locked
 CompatibilityKernel::MachVoucherCreation CompatibilityKernel::create_mach_voucher(
     std::uint32_t host_name, std::span<const std::byte> recipes)
 {
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
+
     const auto host_object = mach_support::resolve_name_with_right(
         *shared_state_, process_.pid, host_name, xnu::ipc::Right::Send);
     if (!host_object ||

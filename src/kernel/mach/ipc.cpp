@@ -267,7 +267,6 @@ std::optional<std::size_t> CompatibilityKernel::pending_mach_receiver_processor(
     std::uint32_t object)
 {
     std::lock_guard kernel_lock { mutex_ };
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
     return preferred_pending_mach_receiver_locked(object);
 }
 
@@ -355,7 +354,6 @@ std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(
 std::vector<std::uint32_t> CompatibilityKernel::queued_mach_dependency_providers()
 {
     std::lock_guard kernel_lock { mutex_ };
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
     return mach_ipc_dependency_providers_locked(*shared_state_, process_.pid);
 }
 
@@ -364,7 +362,6 @@ bool CompatibilityKernel::deliver_pending_mach_if_ready_locked(
 {
     if (thread_wait_kind(cpu.processor_id()) != WaitKind::MachReceive)
         return false;
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
     auto& record = *thread_waits_[cpu.processor_id()];
     const auto& receive = std::get<PendingMachReceive>(record.continuation);
     const auto* ticket = shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence);
@@ -460,7 +457,7 @@ bool CompatibilityKernel::deliver_pending_mach_locked(
 {
     auto& record = *thread_waits_[cpu.processor_id()];
     auto& pending = std::get<PendingMachReceive>(record.continuation);
-    const auto outcome = receive_mach_message_locked(pending, true, waking_blocked_receiver);
+    const auto outcome = receive_mach_message_locked(pending, waking_blocked_receiver);
     if (!outcome)
         return false;
     cpu.registers()[0] = outcome->status;
@@ -485,7 +482,7 @@ bool CompatibilityKernel::deliver_pending_mach_locked(
 
 std::optional<CompatibilityKernel::MachReceiveResult>
 CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
-    bool queued_receiver, bool waking_blocked_receiver)
+    bool waking_blocked_receiver)
 {
     MachReceiveResult outcome;
     using ReceiveState = KernelSharedState::MachReceiveWaiters::State;
@@ -514,89 +511,47 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         outcome.status = darwin::mach_message::receive_port_changed;
         return outcome;
     }
-    auto queued_port = delivery ? delivery->destination : *receive.receive_object;
-    xnu::ipc::LockedMessageQueue queue;
-    std::optional<std::uint32_t> selected_port_set;
-    const auto select_queue = [&](std::uint32_t candidate_port) {
-        auto candidate = shared_state_->message_queue(candidate_port);
-        if (candidate == nullptr ||
-            candidate->empty()) {
-            return false;
-        }
-        const auto receiver =
-            preferred_pending_mach_receiver_locked(candidate_port, false);
-        if (queued_receiver ? (!receiver || *receiver != receive.processor)
-                            : receiver.has_value())
-            return false;
-        queued_port = candidate_port;
-        queue = std::move(candidate);
-        return true;
-    };
-
-    if (!delivery && !select_queue(queued_port)) {
-        const auto port_set_object = queued_port;
-        if (const auto port_set =
-                shared_state_->mach_port_set_preposts.find(port_set_object);
-            port_set != shared_state_->mach_port_set_preposts.end()) {
-            for (const auto member : port_set->second) {
-                if (select_queue(member)) {
-                    selected_port_set = port_set_object;
-                    break;
-                }
+    std::optional<KernelSharedState::MachMqueue::Selection> selected;
+    if (!delivery) {
+        const auto queue = shared_state_->mach_queue_locked(*receive.receive_object);
+        assert(queue);
+        selected = queue->select(receive, shared_state_->clock.now());
+        if (!selected) {
+            if (receive.deadline && shared_state_->clock.now() >= *receive.deadline) {
+                outcome.status = darwin::mach_message::receive_timed_out;
+                return outcome;
             }
+            return std::nullopt;
         }
-    }
-    if (!delivery && (queue == nullptr || queue->empty())) {
-        if (receive.deadline &&
-            shared_state_->clock.now() >= *receive.deadline) {
-            outcome.status = darwin::mach_message::receive_timed_out;
+        if (selected->state == ReceiveState::PortChanged) {
+            outcome.status = darwin::mach_message::receive_port_changed;
             return outcome;
         }
-        return std::nullopt;
+        if (selected->state == ReceiveState::TooLarge) {
+            outcome.message_size = selected->message_size;
+            outcome.status = darwin::mach_message::receive_too_large;
+            if (receive.receive_size >= darwin::mig_wire::header_remote_port_offset &&
+                !memory_.write32(receive.message_address + darwin::mig_wire::header_size_offset,
+                    selected->message_size))
+                outcome.status = darwin::mach_message::receive_invalid_data;
+            return outcome;
+        }
+        shared_state_->note_mach_message_dequeued_locked(selected->destination);
     }
-
-    if (!delivery)
-        shared_state_->mach_receive_waiters.retire(receive.wait_queue_sequence);
-    auto& queued_message = delivery ? *delivery->message : queue->front();
+    const auto queued_port = delivery ? delivery->destination : selected->destination;
+    const auto sequence_number = delivery ? delivery->sequence_number : selected->sequence_number;
+    const auto context = delivery ? delivery->context : selected->context;
+    auto& queued_message = delivery ? *delivery->message : *selected->message;
     const auto remove_selected = [&] {
         if (delivery)
             delivery->message.reset();
-        else {
-            queue->pop_front();
-            queue.unlock();
-            shared_state_->note_mach_message_dequeued_locked(queued_port);
-        }
+        else
+            selected->message.reset();
     };
-    if (selected_port_set) {
-        // XNU's prepost linkage is a FIFO. Keep the selected member at the
-        // tail while the message is being copied out so the next receive on
-        // this set starts at the following ready source.
-        const auto preposts =
-            shared_state_->mach_port_set_preposts.find(*selected_port_set);
-        if (preposts != shared_state_->mach_port_set_preposts.end() &&
-            preposts->second.size() > 1U) {
-            const auto member = std::find(preposts->second.begin(),
-                preposts->second.end(), queued_port);
-            if (member != preposts->second.end()) {
-                const auto selected_member = *member;
-                preposts->second.erase(member);
-                preposts->second.push_back(selected_member);
-            }
-        }
-    }
-    const auto sequence_number = delivery ? delivery->sequence_number :
-        shared_state_->mach_port_objects.sequence_number(queued_port)
-            .value_or(0);
-    const auto context = shared_state_->mach_port_contexts.find(queued_port);
     auto received = mach_ipc::prepare_received_message(queued_message,
-        queued_port, receive.options, sequence_number,
-        context != shared_state_->mach_port_contexts.end() ? context->second
-                                                           : 0U,
+        queued_port, receive.options, sequence_number, context,
         shared_state_->darwin_version);
     if (!received) {
-        if (!delivery)
-            static_cast<void>(shared_state_->mach_port_objects.increment_sequence_number(queued_port));
-
         auto discarded = std::move(queued_message);
         remove_selected();
         if (discarded.destination_send_once_object) {
@@ -634,8 +589,6 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             // Without MACH_RCV_LARGE XNU consumes and destroys the oversized
             // message, returning only the receive error. Leaving it queued
             // would make a caller retry forever with the same capacity.
-            if (!delivery)
-                static_cast<void>(shared_state_->mach_port_objects.increment_sequence_number(queued_port));
             auto discarded = std::move(queued_message);
             remove_selected();
             if (discarded.destination_send_once_object) {
@@ -648,12 +601,6 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         }
         return outcome;
     }
-
-    // XNU assigns the receive sequence when it removes a message, even if
-    // subsequent right or user-buffer copyout fails. LARGE probing above
-    // does not consume the message and therefore keeps the sequence.
-    if (!delivery)
-        static_cast<void>(shared_state_->mach_port_objects.increment_sequence_number(queued_port));
 
     auto pending_message = std::move(queued_message);
     remove_selected();
@@ -675,12 +622,6 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         outcome.status = error;
         return outcome;
     };
-
-    if (!delivery && !shared_state_->mach_port_objects.contains(queued_port)) {
-        // A stale queue entry must not be copied out through a dead
-        // destination.
-        return fail_receive(0x10004008U); // MACH_RCV_INVALID_DATA
-    }
 
     const auto send_bits = read_little_word(pending_message.bytes, 0);
     const auto sender_reply_name = read_little_word(pending_message.bytes, 12);
@@ -721,10 +662,10 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     // A committed receive survives destruction or transfer of its port.
     // Destination copyout reports DEAD or NULL; it must never recreate a
     // receive capability in a task that no longer owns the port.
-    const auto destination_name = delivery &&
+    const auto destination_name =
             !shared_state_->mach_port_objects.contains(queued_port)
         ? std::optional { xnu::ipc::dead_name }
-        : delivery && !shared_state_->mach_namespaces.owns_right(
+        : !shared_state_->mach_namespaces.owns_right(
               process_.pid, queued_port, xnu::ipc::Right::Receive)
         ? std::optional { xnu::ipc::null_name }
         : shared_state_->mach_namespaces.copyout(process_.pid, queued_port,
@@ -1031,6 +972,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         memory_.copy_in(receive.message_address, received->bytes);
     if (copied) {
         importance.commit();
+        const std::lock_guard device_lock { shared_state_->mach_mutex };
         // Publish bootstrap services after successful copyout. In particular,
         // pending input must use the process that now owns the receive right.
         if (delivered_sender_pid == 1U) {

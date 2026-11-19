@@ -146,7 +146,7 @@ bool CompatibilityKernel::dispatch_mach_task_vm_message(
                     }
                 }
                 if (valid) {
-                    std::lock_guard mach_lock { shared_state_->mach_mutex };
+
                     const auto target = target_task_for_object(*shared_state_, request.target_object);
                     valid = target.has_value();
                     const auto source_right = xnu::ipc::Right::Send;
@@ -171,7 +171,7 @@ bool CompatibilityKernel::dispatch_mach_task_vm_message(
                             if (move_send) {
                                 // Preflight every duplicate before changing any
                                 // uref. The commit below runs under the same
-                                // mach_mutex, so a valid plan cannot fail
+                                // serial kernel dispatch, so a valid plan cannot fail
                                 // halfway through and leave the old stash or
                                 // caller namespace partially changed.
                                 std::uint32_t occurrences = 1;
@@ -221,7 +221,7 @@ bool CompatibilityKernel::dispatch_mach_task_vm_message(
                             }
                         }
                         if (!commit_succeeded) {
-                            // The preflight and commit share mach_mutex, so
+                            // The preflight and commit share serial kernel dispatch, so
                             // this is an invariant failure rather than an
                             // expected path. Still restore every successful
                             // MOVE_SEND and release all temporary holds so the
@@ -248,7 +248,7 @@ bool CompatibilityKernel::dispatch_mach_task_vm_message(
                             valid = false;
                         } else {
                             // Every MOVE_SEND was preflighted while holding
-                            // mach_mutex; COPY_SEND deliberately leaves the
+                            // serial kernel dispatch; COPY_SEND deliberately leaves the
                             // caller's uref untouched.
                             if (previous !=
                                 shared_state_->mach_registered_ports.end()) {
@@ -400,7 +400,7 @@ bool CompatibilityKernel::dispatch_mach_task_vm_message(
                     memory_.unmap(ports_address, AddressSpace::page_size));
                 ports_mapped = false;
             }
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
+
             for (auto& name : port_names) {
                 if (name != xnu::ipc::null_name &&
                     name != xnu::ipc::dead_name)
@@ -415,7 +415,7 @@ bool CompatibilityKernel::dispatch_mach_task_vm_message(
             return true;
         };
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
+
             if (const auto target = target_task_for_object(*shared_state_, request.target_object)) {
                 result = darwin::mach::success;
                 if (const auto registered =

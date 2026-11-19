@@ -8,7 +8,7 @@
 
 namespace ilemu::mach_transport {
 
-// These operations share the transport's mach_mutex transaction. The model's
+// These operations run on the serial kernel boundary. The model's
 // importance lock never calls back into the kernel or namespace tables.
 inline void copyin_message_importance(KernelSharedState& state,
     const ProcessContext& sender, MachMessage& message,

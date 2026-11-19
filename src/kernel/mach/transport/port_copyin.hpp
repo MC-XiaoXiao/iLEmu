@@ -7,7 +7,7 @@
 
 namespace ilemu::mach_transport {
 
-// Resolve a message capability under mach_mutex without consuming its uref.
+// Resolve a message capability on the serial kernel boundary without consuming its uref.
 // XNU ipc_right_copyin accepts dead names for COPY/MOVE_SEND and
 // MOVE_SEND_ONCE; MAKE and MOVE_RECEIVE require a live right.
 class PortCopyin {

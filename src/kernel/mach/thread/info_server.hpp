@@ -25,38 +25,6 @@ public:
             state, request, identifier, result.payload());
     }
 
-    template <typename Query>
-    static std::optional<std::uint32_t> try_synchronous_locked(AddressSpace& memory,
-        KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers, std::uint32_t bits,
-        std::uint32_t reply_name, std::uint32_t receive_address, const Query& query)
-    {
-        std::optional<std::pair<std::uint32_t, std::uint32_t>> owner;
-        const auto destination = mach_ipc::validate_kernel_rpc_locked(state,
-            process, target_object, registers, bits, reply_name, 40U, 44U, false,
-            [&](std::uint32_t object) {
-                owner = mach_support::find_thread_owner(state, object);
-                return owner.has_value();
-            });
-        if (!destination)
-            return std::nullopt;
-        std::array<std::byte, 40> bytes;
-        if (!memory.copy_out(registers[0], bytes) ||
-            mach_support::read_little_word(bytes, 16U) != 0U)
-            return std::nullopt;
-        const auto capacity = mach_support::read_little_word(bytes, 36U);
-        const auto count = mach_support::ThreadInformation::word_count(
-            mach_support::read_little_word(bytes, 32U));
-        const auto size = count != 0U && capacity >= count ? 48U + 4U * count : 44U;
-        if (registers[3] < size ||
-            !memory.accessible(receive_address, size, MemoryPermission::Write))
-            return std::nullopt;
-        state.mach_port_objects.make_send_once(destination->reply_object);
-        const auto result = evaluate_locked(state, destination->task_object, bytes, query, owner);
-        return mach_ipc::copyout_kernel_reply_locked<14>(memory, state, receive_address,
-            reply_name, destination->reply_object, identifier, result.payload());
-    }
-
 private:
     struct Result {
         std::array<std::uint32_t, 14> words { 0U, 1U };

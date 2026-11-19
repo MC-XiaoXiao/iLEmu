@@ -149,12 +149,9 @@ bool CompatibilityKernel::dispatch_mach_vm_remap_message(
         0xffU;
     std::optional<std::uint32_t> target_pid;
     std::optional<std::uint32_t> source_pid;
-    {
-        std::lock_guard lock { shared_state_->mach_mutex };
-        target_pid = target_task_for_object(*shared_state_, request.target_object);
-        source_pid = target_task_for_port(
-            *shared_state_, process_.pid, *source_task_name);
-    }
+    target_pid = target_task_for_object(*shared_state_, request.target_object);
+    source_pid = target_task_for_port(
+        *shared_state_, process_.pid, *source_task_name);
 
     std::uint32_t result = kern_success;
     if (*body_count != descriptor_count || descriptor_type != 0U ||

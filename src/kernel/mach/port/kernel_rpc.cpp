@@ -34,7 +34,6 @@ bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
     }
 
     auto& registers = cpu.registers();
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
     const auto target = target_task_for_port(
         *shared_state_, process_.pid, registers[0]);
     if (guarded) {

@@ -5,6 +5,7 @@
 // Schedule virtual vertical-sync notifications and display callback
 // delivery.
 
+#include "../../mach/support.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 
 #include "foundation/address_space.hpp"
@@ -103,20 +104,20 @@ namespace {
         std::uint32_t notification_port, std::uint32_t connection_object,
         std::uint64_t registration_generation)
     {
-        const auto queue = state.message_queue(notification_port);
-        if (queue == nullptr)
+        const auto queue = state.mach_port_objects.queue(notification_port);
+        if (!queue)
             return;
-
-        auto& messages = *queue;
-        const auto old_size = messages.size();
-        std::erase_if(messages, [&](const auto& message) {
+        auto discarded = queue->remove_messages([&](const auto& message) {
             return state.device_mach_messages.metadata(message).display_vsync_connection_object ==
                        connection_object &&
                    state.device_mach_messages.metadata(message).display_vsync_registration_generation ==
                        registration_generation;
-        });
-        if (messages.size() != old_size)
-            state.note_mach_queue_topology_change_locked();
+        }, state.clock.now());
+        // Device observer removal can recursively destroy other queue rights.
+        // remove_messages has released its port/set locks before this cleanup.
+        for (const auto& message : discarded)
+            mach_support::discard_mach_message_rights_locked(state, message);
+
     }
 
     MachMessage make_vsync_message(

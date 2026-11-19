@@ -13,7 +13,7 @@ namespace ilemu::mach_transport {
 
 // ipc_kmsg_copyout_pseudo returns a failed send to its sender. Header ports
 // are treated as body rights, without swapping; errors do not stop copyout.
-// Hold mach_mutex and transfer CopyinCleanup ownership before calling restore.
+// Own serial kernel dispatch and transfer CopyinCleanup ownership before calling restore.
 class PseudoCopyout {
 public:
     PseudoCopyout(KernelSharedState& state, AddressSpace& memory, std::uint32_t task)

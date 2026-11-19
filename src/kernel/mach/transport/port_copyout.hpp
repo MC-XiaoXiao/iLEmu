@@ -5,7 +5,7 @@
 #include "../support.hpp"
 
 namespace ilemu::mach_transport {
-// Hold mach_mutex; callers release or destroy their captured rights.
+// On the serial kernel boundary; callers release or destroy their captured rights.
 class PortCopyout {
 public:
     PortCopyout(KernelSharedState& state, std::uint32_t task)

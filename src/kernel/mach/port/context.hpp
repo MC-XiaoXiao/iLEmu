@@ -20,13 +20,6 @@ public:
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
         MachMessage& request);
-    static std::optional<std::uint32_t> try_synchronous_locked(
-        AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers,
-        std::uint32_t bits, std::uint32_t reply_name,
-        std::uint32_t receive_address);
-
 private:
     struct Result {
         std::array<std::uint32_t, 5> words { 0U, 1U };

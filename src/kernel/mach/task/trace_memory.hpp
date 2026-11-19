@@ -13,7 +13,7 @@
 #include <new>
 
 namespace ilemu::task_mig {
-// Callers hold mach_mutex, serializing registration with process teardown.
+// Registration and process teardown share the serial kernel boundary.
 class TraceMemory {
 public:
     static bool handles(std::uint32_t identifier)

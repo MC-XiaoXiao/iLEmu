@@ -20,7 +20,6 @@ void CompatibilityKernel::dispatch_mach_task_trap(Cpu& cpu, std::uint32_t trap)
     auto& registers = cpu.registers();
     switch (trap) {
     case 26: { // mach_reply_port
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto port = shared_state_->allocate_mach_object();
         static_cast<void>(
             shared_state_->mach_port_objects.create(port, process_.pid));
@@ -33,7 +32,6 @@ void CompatibilityKernel::dispatch_mach_task_trap(Cpu& cpu, std::uint32_t trap)
     }
     case 28: // task_self_trap
     case 29: { // host_self_trap
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto task = mach_task_identity::control_port_locked(*shared_state_, process_);
         const auto object = mach_task_identity::special_port_locked(
             *shared_state_, task, trap == 28 ? 1U : 2U);
@@ -53,7 +51,6 @@ void CompatibilityKernel::dispatch_mach_task_trap(Cpu& cpu, std::uint32_t trap)
         std::uint32_t result_port = 0; // MACH_PORT_NULL on failure
         std::uint32_t result = kern_failure;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto caller_task_object =
                 resolve_name_with_right(*shared_state_, process_.pid,
                     target_task, xnu::ipc::Right::Send);
@@ -97,7 +94,6 @@ void CompatibilityKernel::dispatch_mach_task_trap(Cpu& cpu, std::uint32_t trap)
         std::uint32_t result_port = 0; // MACH_PORT_NULL on failure
         std::uint32_t result = kern_failure;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto caller_task_object =
                 resolve_name_with_right(*shared_state_, process_.pid,
                     target_task, xnu::ipc::Right::Send);
@@ -142,7 +138,6 @@ void CompatibilityKernel::dispatch_mach_task_trap(Cpu& cpu, std::uint32_t trap)
         std::uint32_t pid = std::numeric_limits<std::uint32_t>::max();
         std::uint32_t result = kern_failure;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto task_object = resolve_name_with_right(*shared_state_,
                 process_.pid, task_name, xnu::ipc::Right::Send);
             if (const auto task =

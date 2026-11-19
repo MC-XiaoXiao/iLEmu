@@ -141,30 +141,4 @@ std::optional<std::uint32_t> Information::dispatch_locked(AddressSpace& memory,
     return mach_ipc::enqueue_kernel_reply_locked(state, request, identifier, result.payload());
 }
 
-std::optional<std::uint32_t> Information::try_synchronous_locked(AddressSpace& memory,
-    KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
-    std::span<const std::uint32_t> registers, std::uint32_t bits,
-    std::uint32_t reply_name, std::uint32_t receive_address,
-    const TaskMemoryStatisticsQuery& query, const TaskStatisticsQuery& time_query)
-{
-    const auto destination = mach_ipc::validate_task_rpc_locked(state,
-        process, target_object, registers, bits, reply_name, 40U, 44U);
-    if (!destination)
-        return std::nullopt;
-    std::array<std::byte, 40> bytes;
-    if (!memory.copy_out(registers[0], bytes) || read_little_word(bytes, 16U) != 0U)
-        return std::nullopt;
-    const auto capacity = read_little_word(bytes, 36U);
-    const auto count = word_count(
-        state.darwin_version, read_little_word(bytes, 32U), capacity);
-    const auto size = count != 0U && capacity >= count ? 48U + 4U * count : 44U;
-    if (registers[3] < size ||
-        !memory.accessible(receive_address, size, MemoryPermission::Write))
-        return std::nullopt;
-    state.mach_port_objects.make_send_once(destination->reply_object);
-    const auto result = evaluate_locked(memory, state, process.pid,
-        destination->task_object, bytes, query, time_query);
-    return mach_ipc::copyout_kernel_reply_locked<16>(memory, state, receive_address,
-        reply_name, destination->reply_object, identifier, result.payload());
-}
 } // namespace ilemu::task_mig

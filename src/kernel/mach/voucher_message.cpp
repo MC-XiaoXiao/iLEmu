@@ -72,7 +72,7 @@ bool CompatibilityKernel::dispatch_mach_voucher_message(
     std::vector<std::byte> recipe;
     auto result = darwin::mach::invalid_argument;
     {
-        const std::lock_guard lock { shared_state_->mach_mutex };
+
         const auto object = request.target_object;
         if (object) {
             const auto found = shared_state_->mach_vouchers.find(*object);

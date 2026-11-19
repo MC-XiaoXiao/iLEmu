@@ -41,41 +41,4 @@ std::optional<std::uint32_t> Membership::dispatch_locked(
         read_little_word(request.bytes, 20U), std::array { 0U, 1U, result });
 }
 
-std::optional<Membership::SynchronousReply> Membership::try_synchronous_locked(
-    AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers,
-    std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
-{
-    const auto destination = mach_ipc::validate_task_rpc_locked(state,
-        process, target_object, registers, bits, reply_name, 40U, 44U);
-    if (!destination)
-        return std::nullopt;
-    std::array<std::byte, 40> bytes;
-    if (!memory.copy_out(registers[0], bytes) || read_little_word(bytes, 16U) != 0U)
-        return std::nullopt;
-    state.mach_port_objects.make_send_once(destination->reply_object);
-    const auto result = evaluate_locked(state, destination->task_object, bytes);
-    const std::array payload { 0U, 1U, result };
-    // The operation may attach the reply port to a set with waiting receivers.
-    // Recheck its links after evaluation and preserve normal ready-queue order.
-    const auto queue_empty = [&] {
-        const auto queue = state.message_queue(destination->reply_object);
-        return queue != nullptr && queue->empty();
-    }();
-    if (queue_empty &&
-        !state.mach_port_set_links_by_member.contains(destination->reply_object) &&
-        memory.accessible(receive_address, 44U, MemoryPermission::Write)) {
-        return SynchronousReply { mach_ipc::copyout_kernel_reply_locked<3>(
-            memory, state, receive_address, reply_name, destination->reply_object,
-            read_little_word(bytes, 20U), payload) };
-    }
-    MachMessage request;
-    request.bytes.assign(bytes.begin(), bytes.end());
-    request.reply_object = destination->reply_object;
-    request.reply_right = xnu::ipc::Right::SendOnce;
-    static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
-        state, request, read_little_word(bytes, 20U), payload));
-    return SynchronousReply { };
-}
 } // namespace ilemu::port_mig

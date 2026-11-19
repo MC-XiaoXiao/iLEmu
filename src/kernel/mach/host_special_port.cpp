@@ -34,7 +34,7 @@ bool CompatibilityKernel::dispatch_mach_host_special_port_message(
     // MIG routine numbers are scoped to their destination service. Bootstrap
     // uses the same range, so leave non-host messages on the normal IPC path.
     {
-        const std::lock_guard lock { shared_state_->mach_mutex };
+
         const auto object = request.target_object;
         if (!object ||
             *object != mach_task_identity::initial_host_self_name)
@@ -97,7 +97,7 @@ bool CompatibilityKernel::dispatch_mach_host_special_port_message(
     std::uint32_t result = darwin::mach::success;
     std::uint32_t port_name = 0;
     {
-        const std::lock_guard lock { shared_state_->mach_mutex };
+
         const auto host_object = request.target_object;
         if (!host_object ||
             *host_object != mach_task_identity::initial_host_self_name) {

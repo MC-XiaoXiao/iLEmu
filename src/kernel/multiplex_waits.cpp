@@ -107,7 +107,7 @@ void CompatibilityKernel::collect_kevent_sources(const KeventRegistration& regis
         std::lock_guard lock { shared_state_->mach_mutex };
         if (const auto object = shared_state_->mach_namespaces.resolve(
                 process_.pid, static_cast<std::uint32_t>(registration.ident)))
-            add(shared_state_->mach_queue_events[*object]);
+            add(shared_state_->mach_queue_event_locked(*object));
         break;
     }
     default:

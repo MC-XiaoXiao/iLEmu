@@ -140,7 +140,7 @@ MachExceptionDelivery::Completion MachExceptionDelivery::begin(
     KernelSharedState& state, const ProcessContext& process, Cpu& cpu,
     Exception exception)
 {
-    const std::lock_guard lock { state.mach_mutex };
+
     auto& pending = pending_[cpu.processor_id()];
     retire_reply_locked(state, pending);
     pending = Pending { exception };
@@ -153,17 +153,17 @@ MachExceptionDelivery::Completion MachExceptionDelivery::begin(
 MachExceptionDelivery::Completion MachExceptionDelivery::complete_reply(
     KernelSharedState& state, const ProcessContext& process, Cpu& cpu)
 {
-    const std::lock_guard lock { state.mach_mutex };
+
     auto& pending = pending_.at(cpu.processor_id());
     const auto exception = pending.exception;
-    auto queue = state.message_queue(pending.reply_object);
-    assert(!state.mach_port_objects.contains(pending.reply_object) ||
-        (queue != nullptr && !queue->empty()));
-    bool handled = !state.mach_port_objects.contains(pending.reply_object);
+    const auto queue = state.mach_port_objects.queue(pending.reply_object);
+    bool handled = !queue;
     if (!handled) {
-        auto reply = std::move(queue->front());
-        queue->pop_front();
-        queue.unlock();
+        PendingMachReceive receive { };
+        receive.receive_size = UINT32_MAX;
+        auto selected = queue->select(receive, state.clock.now());
+        assert(selected && selected->message);
+        auto reply = std::move(*selected->message);
         state.note_mach_message_dequeued_locked(pending.reply_object);
         const auto word = [&](std::size_t offset) {
             return read_little_word(reply.bytes, offset);
@@ -207,13 +207,13 @@ void MachExceptionDelivery::cancel(KernelSharedState& state, std::size_t slot)
     const auto it = pending_.find(slot);
     if (it == pending_.end())
         return;
-    const std::lock_guard lock { state.mach_mutex };
+
     retire_reply_locked(state, it->second);
     pending_.erase(it);
 }
 void MachExceptionDelivery::clear(KernelSharedState& state)
 {
-    const std::lock_guard lock { state.mach_mutex };
+
     for (auto& [slot, pending] : pending_)
         retire_reply_locked(state, pending);
     pending_.clear();

@@ -11,8 +11,8 @@
 
 namespace ilemu::host_mig {
 
-// XNU host_notify.c's one-shot calendar change/set registrations. Callers
-// hold mach_mutex, as for all other shared Mach port state.
+// XNU host_notify.c's one-shot calendar change/set registrations, owned by
+// the serial kernel boundary.
 class CalendarNotifications {
 public:
     static constexpr std::uint32_t calendar_change = 0U;

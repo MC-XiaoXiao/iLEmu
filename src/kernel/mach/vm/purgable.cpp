@@ -77,12 +77,8 @@ bool CompatibilityKernel::dispatch_mach_vm_purgable_message(
 
     std::uint32_t result = kern_success;
     std::uint32_t output_state = *input_state;
-    bool targets_current_task = false;
-    {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        targets_current_task =
-            target_task_for_object(*shared_state_, request.target_object) == process_.pid;
-    }
+    const auto targets_current_task =
+        target_task_for_object(*shared_state_, request.target_object) == process_.pid;
 
     if (!targets_current_task) {
         result = kern_invalid_argument;

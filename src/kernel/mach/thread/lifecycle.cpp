@@ -42,14 +42,9 @@ bool CompatibilityKernel::dispatch_mach_thread_lifecycle_message(
         return false;
     }
 
-    std::optional<std::uint32_t> target_object;
-    std::optional<std::pair<std::uint32_t, std::uint32_t>> target;
-    {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        target_object = request.target_object;
-        if (target_object)
-            target = find_thread_owner(*shared_state_, *target_object);
-    }
+    const auto target_object = request.target_object;
+    const auto target = target_object
+        ? find_thread_owner(*shared_state_, *target_object) : std::nullopt;
 
     std::uint32_t kernel_result = darwin::mach::invalid_argument;
     // thread_resume only releases user_stop_count. A valid thread with no
@@ -122,7 +117,6 @@ bool CompatibilityKernel::dispatch_mach_thread_lifecycle_message(
                 process_.thread_disk_io_policies.erase(*target_object);
                 thread_ports_.erase(target->second);
             }
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             shared_state_->cancel_mach_sends_locked(target->first, target->second);
             shared_state_->task_thread_port_objects.erase_slot(
                 target->first, target->second);

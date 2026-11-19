@@ -9,82 +9,6 @@
 namespace ilemu::port_mig {
 using namespace mach_support;
 
-std::optional<Notifications::SynchronousReply> Notifications::try_synchronous_locked(AddressSpace& memory,
-    KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
-    std::span<const std::uint32_t> registers, std::uint32_t bits,
-    std::uint32_t reply_name, std::uint32_t receive_address)
-{
-    std::optional<SynchronousReply> reply;
-    mach_ipc::try_task_rpc_locked(memory, state, process, target_object, registers,
-        bits, reply_name, 60U, 48U,
-        [&](std::uint32_t object, MachMessage& request)
-            -> std::optional<std::uint32_t> {
-            if (read_little_word(request.bytes, 16U) != 0U ||
-                read_little_word(request.bytes, 24U) != 1U)
-                return std::nullopt;
-            const auto descriptor = read_little_word(request.bytes, 36U);
-            const auto name = read_little_word(request.bytes, 28U);
-            if (name == xnu::ipc::null_name || name == xnu::ipc::dead_name) {
-                if (descriptor != (18U << 16U) && descriptor != (21U << 16U))
-                    return std::nullopt;
-            } else {
-                if (descriptor != (21U << 16U))
-                    return std::nullopt;
-                const auto notify = resolve_name_with_right(
-                    state, process.pid, name, xnu::ipc::Right::Receive);
-                if (!notify || !state.mach_port_objects.contains(*notify))
-                    return std::nullopt;
-                // MAKE_SEND_ONCE creates a token in transit without changing
-                // sender urefs. The shared service retains or destroys it.
-                state.mach_port_objects.make_send_once(*notify);
-                request.port_transfers.push_back({ 28U, name, std::nullopt,
-                    *notify, xnu::ipc::Right::SendOnce, 21U });
-            }
-            const auto result = evaluate_locked(state, object, request);
-            const auto receive = *request.reply_object;
-            const auto queue_empty = [&] {
-                const auto queue = state.message_queue(receive);
-                return queue != nullptr && queue->empty();
-            }();
-            const bool cleanup_to_reply = result.error != 0U &&
-                std::any_of(request.port_transfers.begin(),
-                    request.port_transfers.end(), [&](const auto& port) {
-                        return port.object == receive;
-                    });
-            // Immediate notification delivery and error cleanup may precede
-            // the RPC reply. Only bypass receive when neither can intervene.
-            if (!cleanup_to_reply && queue_empty &&
-                memory.accessible(receive_address, 48U, MemoryPermission::Write)) {
-                std::optional<std::uint32_t> previous { result.previous };
-                if (result.error == 0U && result.previous != 0U)
-                    previous = mach_transport::PortCopyout { state, process.pid }(
-                        result.previous, xnu::ipc::Right::SendOnce);
-                if (previous) {
-                    const auto identifier = read_little_word(request.bytes, 20U);
-                    const std::array<std::uint32_t, 4> payload {
-                        result.error == 0U ? 1U : 0U,
-                        result.error == 0U ? *previous : 1U,
-                        result.error, 18U << 16U };
-                    request.reply_object.reset();
-                    request.reply_right.reset();
-                    discard_mach_message_rights_locked(state, request);
-                    const auto status = mach_ipc::copyout_kernel_reply_locked(
-                        memory, state, receive_address, reply_name, receive,
-                        identifier,
-                        std::span { payload }.first(result.error == 0U ? 4U : 3U),
-                        result.error == 0U);
-                    reply = SynchronousReply { status };
-                    return status;
-                }
-            }
-            const auto destination = reply_locked(state, request, result);
-            if (destination)
-                reply = SynchronousReply { };
-            return destination;
-        }, true);
-    return reply;
-}
-
 std::optional<std::uint32_t> Notifications::dispatch_locked(
     KernelSharedState& state, std::uint32_t object,
     MachMessage& request)
@@ -219,8 +143,7 @@ Notifications::Result Notifications::register_locked(KernelSharedState& state,
         return { };
     }
     const auto port = state.mach_port_objects.lookup(entry->object);
-    auto* table = state.mach_port_objects.request_table(entry->object);
-    if (!port || !table)
+    if (!port)
         return { darwin::mach::invalid_right };
     const bool immediate = send_possible && sync != 0U &&
         ((entry->type & xnu::ipc::type_mask(xnu::ipc::Right::SendOnce)) != 0U ||
@@ -228,15 +151,18 @@ Notifications::Result Notifications::register_locked(KernelSharedState& state,
             state.mach_message_count_locked(entry->object) < port->queue_limit);
     const bool needs_slot = notify != 0U && !immediate;
     Result result;
-    if (old != state.mach_dead_name_notifications.end()) {
-        result.previous = old->second.notify_object;
-        state.mach_dead_name_notifications.erase(old);
-        if (!needs_slot)
-            table->release();
-    } else if (needs_slot) {
-        const auto allocated = table->allocate();
-        if (allocated != xnu::ipc::PortRequestTable::Result::Success)
-            return { static_cast<std::uint32_t>(allocated) };
+    {
+        const auto locked = state.mach_port_objects.lock(entry->object);
+        if (old != state.mach_dead_name_notifications.end()) {
+            result.previous = old->second.notify_object;
+            state.mach_dead_name_notifications.erase(old);
+            if (!needs_slot)
+                locked->requests.release();
+        } else if (needs_slot) {
+            const auto allocated = locked->requests.allocate();
+            if (allocated != xnu::ipc::PortRequestTable::Result::Success)
+                return { static_cast<std::uint32_t>(allocated) };
+        }
     }
     if (notify != 0U && immediate) {
         enqueue_send_possible_notification_locked(state, notify, name);

@@ -11,56 +11,6 @@
 namespace ilemu::task_mig {
 class SpecialPorts {
 public:
-    static std::optional<std::uint32_t> try_synchronous_locked(
-        AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers,
-        std::uint32_t bits, std::uint32_t reply_name,
-        std::uint32_t receive_address)
-    {
-        // Faulting buffers retain ordinary IPC copyout and cleanup semantics.
-        if (!memory.accessible(receive_address, 48U, MemoryPermission::Write))
-            return std::nullopt;
-        std::optional<std::uint32_t> status;
-        mach_ipc::try_task_rpc_locked(memory, state, process, target_object, registers, bits,
-            reply_name, 36U, 48U,
-            [&](std::uint32_t object, MachMessage& request)
-                -> std::optional<std::uint32_t> {
-                const auto which =
-                    mach_support::read_little_word(request.bytes, 32U);
-                const auto result = query_locked(state, object, which);
-                const auto identifier =
-                    mach_support::read_little_word(request.bytes, 20U);
-                if (result.error != darwin::mach::success) {
-                    const std::array<std::uint32_t, 3> payload { 0U, 1U,
-                        result.error };
-                    status = mach_ipc::copyout_kernel_reply_locked(memory,
-                        state, receive_address, reply_name,
-                        *request.reply_object, identifier, payload);
-                } else {
-                    auto name = result.port;
-                    if (valid(name)) {
-                        const auto copied =
-                            state.mach_namespaces.copyout(process.pid, name,
-                                xnu::ipc::type_mask(xnu::ipc::Right::Send));
-                        if (!copied)
-                            return std::nullopt;
-                        name = *copied;
-                        if (which == 3U)
-                            static_cast<void>(state.mach_port_objects
-                                    .increment_make_send_count(result.port));
-                    }
-                    const std::array<std::uint32_t, 4> payload { 1U, name, 0U,
-                        17U << 16U };
-                    status = mach_ipc::copyout_kernel_reply_locked(memory,
-                        state, receive_address, reply_name,
-                        *request.reply_object, identifier, payload, true);
-                }
-                return status;
-            });
-        return status;
-    }
-
     static bool handles(std::uint32_t identifier)
     {
         using namespace xnu::mig::task;

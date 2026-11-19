@@ -19,7 +19,6 @@
 #include "protect.hpp"
 
 #include <cstdint>
-#include <mutex>
 
 namespace ilemu {
 
@@ -51,14 +50,11 @@ bool CompatibilityKernel::dispatch_mach_vm_kernel_rpc_trap(
         registers[0] = darwin::mach_message::send_invalid_destination;
         return true;
     }
-    {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        const auto target = target_task_for_port(
-            *shared_state_, process_.pid, registers[0]);
-        if (!target || *target != process_.pid) {
-            registers[0] = darwin::mach_message::send_invalid_destination;
-            return true;
-        }
+    const auto target = target_task_for_port(
+        *shared_state_, process_.pid, registers[0]);
+    if (!target || *target != process_.pid) {
+        registers[0] = darwin::mach_message::send_invalid_destination;
+        return true;
     }
 
     if (trap == 10U || trap == 11U) {

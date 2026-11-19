@@ -24,7 +24,7 @@ inline bool flow_for_process(KernelSharedState& state, std::uint32_t pid)
     return state.foreground_application_attempt_process_id == pid;
 }
 
-// Called under mach_mutex. Trace only traffic to/from the current physical
+// Trace only traffic to/from the current physical
 // launch target during an explicitly enabled CPU diagnostic window.
 inline void trace_foreground_message(KernelSharedState& state, Output& output,
     const MachMessage& message, std::uint32_t actor,
@@ -32,6 +32,7 @@ inline void trace_foreground_message(KernelSharedState& state, Output& output,
 {
     if (!performance_counters().cpu_source_diagnostics_enabled())
         return;
+    const std::lock_guard device_lock { state.mach_mutex };
     const auto foreground = state.foreground_application_attempt_process_id;
     if (!foreground)
         return;

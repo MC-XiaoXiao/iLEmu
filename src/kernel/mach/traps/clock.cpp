@@ -55,7 +55,6 @@ void CompatibilityKernel::dispatch_mach_clock_trap(Cpu& cpu, std::uint32_t trap)
         if (deadline > now) {
             std::optional<PendingTimer::BootstrapRetry> bootstrap_retry;
             {
-                std::lock_guard mach_lock { shared_state_->mach_mutex };
                 const auto pending =
                     shared_state_->pending_bootstrap_retries.find(process_.pid);
                 if (pending != shared_state_->pending_bootstrap_retries.end()) {
@@ -91,7 +90,6 @@ void CompatibilityKernel::dispatch_mach_clock_trap(Cpu& cpu, std::uint32_t trap)
 
         bool calendar_clock = false;
         if (clock_name != null_clock_name) {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto object = shared_state_->mach_namespaces.resolve(
                 process_.pid, clock_name);
             const auto system_object = shared_state_->mach_namespaces.resolve(

@@ -14,7 +14,6 @@
 #include "mach/vm_map_mig_ids.hpp"
 
 #include <cstdint>
-#include <mutex>
 #include <optional>
 #include <string>
 
@@ -60,11 +59,8 @@ bool CompatibilityKernel::dispatch_mach_vm_inherit_message(
     if (!address || !size || !inheritance)
         return fail_transport();
 
-    std::optional<std::uint32_t> target_pid;
-    {
-        std::lock_guard lock { shared_state_->mach_mutex };
-        target_pid = target_task_for_object(*shared_state_, request.target_object);
-    }
+    const auto target_pid =
+        target_task_for_object(*shared_state_, request.target_object);
 
     std::uint32_t result = kern_success;
     if (!target_pid || *target_pid != process_.pid ||

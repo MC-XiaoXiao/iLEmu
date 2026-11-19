@@ -42,11 +42,11 @@ Context::Result Context::evaluate_locked(KernelSharedState& state,
     if (get) {
         Result result;
         result.count += width / 4U;
-        const auto context = state.mach_port_contexts.find(entry->object);
-        if (!port->strict_guard && context != state.mach_port_contexts.end()) {
-            result.words[3] = static_cast<std::uint32_t>(context->second);
+        const auto context = state.mach_port_context_locked(entry->object);
+        if (!port->strict_guard) {
+            result.words[3] = static_cast<std::uint32_t>(context);
             if (width == 8U)
-                result.words[4] = static_cast<std::uint32_t>(context->second >> 32U);
+                result.words[4] = static_cast<std::uint32_t>(context >> 32U);
         }
         return result;
     }
@@ -54,7 +54,7 @@ Context::Result Context::evaluate_locked(KernelSharedState& state,
         return Result { darwin::mach::invalid_argument };
     const auto context = static_cast<std::uint64_t>(read_little_word(bytes, 36U)) |
         (width == 8U ? static_cast<std::uint64_t>(read_little_word(bytes, 40U)) << 32U : 0U);
-    state.mach_port_contexts[entry->object] = context;
+    state.set_mach_port_context_locked(entry->object, context);
     if (port->guard)
         static_cast<void>(state.mach_port_objects.set_guard(entry->object, context));
     return Result { };
@@ -69,33 +69,4 @@ std::optional<std::uint32_t> Context::dispatch_locked(
         read_little_word(request.bytes, 20U), result.payload());
 }
 
-std::optional<std::uint32_t> Context::try_synchronous_locked(
-    AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers,
-    std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
-{
-    const auto identifier = memory.read32(registers[0] + 20U).value_or(0U);
-    const bool get = identifier == get_identifier;
-    const auto width = mach_vm_support::MachVmWireFormat::for_port_context(
-        state.darwin_version)
-                           .address_size();
-    const auto request_size = get ? 36U : 36U + width;
-    const auto reply_capacity = get ? 44U + width : 44U;
-    const auto destination = mach_ipc::validate_task_rpc_locked(state,
-        process, target_object, registers, bits, reply_name, request_size, reply_capacity);
-    if (!destination ||
-        !memory.accessible(receive_address, reply_capacity, MemoryPermission::Write))
-        return std::nullopt;
-    std::array<std::byte, 44> storage;
-    const auto bytes = std::span { storage }.first(request_size);
-    if (!memory.copy_out(registers[0], bytes) || read_little_word(bytes, 16U) != 0U)
-        return std::nullopt;
-    // No state changes precede the last fallback check. Non-default headers,
-    // trailers, small/read-only output or queued replies use normal IPC.
-    state.mach_port_objects.make_send_once(destination->reply_object);
-    const auto result = evaluate_locked(state, destination->task_object, bytes);
-    return mach_ipc::copyout_kernel_reply_locked<5>(memory, state, receive_address,
-        reply_name, destination->reply_object, identifier, result.payload());
-}
 } // namespace ilemu::port_mig

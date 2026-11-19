@@ -880,8 +880,6 @@ private:
         Cpu& cpu, const MachMessageRequest& request);
     [[nodiscard]] bool dispatch_mach_exception_ports_message(
         Cpu& cpu, const MachMessageRequest& request);
-    [[nodiscard]] bool dispatch_mach_thread_state_message(
-        Cpu& cpu, const MachMessageRequest& request);
     [[nodiscard]] bool dispatch_mach_thread_lifecycle_message(
         Cpu& cpu, const MachMessageRequest& request);
     void dispatch_mach_thread_self_trap(Cpu& cpu);
@@ -984,7 +982,7 @@ private:
     void post_mach_send(Cpu& cpu, MachMessage&& message,
         std::uint32_t caller_header_size, mach_ipc::KobjectRoutine routine,
         bool kernel_service,
-        std::optional<std::uint32_t> receive_address, std::unique_lock<std::mutex>& mach_lock,
+        std::optional<std::uint32_t> receive_address,
         bool scheduler_completion = false);
     bool complete_pending_mach_send(Cpu& cpu);
     bool complete_thread_abort(Cpu& cpu);
@@ -1006,8 +1004,7 @@ private:
         std::uint32_t remaining { };
     };
     [[nodiscard]] std::optional<MachReceiveResult> receive_mach_message_locked(
-        PendingMachReceive& receive, bool queued_receiver,
-        bool waking_blocked_receiver);
+        PendingMachReceive& receive, bool waking_blocked_receiver);
     [[nodiscard]] std::optional<MachReceiveResult> receive_kevent_mach_message(
         const KeventRegistration& registration, std::size_t processor,
         bool waking_blocked_receiver, std::uint32_t data_address = 0U,

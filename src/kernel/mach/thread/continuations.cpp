@@ -19,7 +19,6 @@ void CompatibilityKernel::retire_thread_continuations(std::size_t processor)
     apply_psynch_mutex_qos(shared_state_->psynch_runtime->cancel_wait(
         DarwinPsynchThread { process_.pid, slot }, true));
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         shared_state_->cancel_mach_sends_locked(process_.pid, slot);
         if (thread_wait_kind(processor) == WaitKind::MachReceive) {
             auto& pending = std::get<PendingMachReceive>(thread_waits_[processor]->continuation);
@@ -30,7 +29,7 @@ void CompatibilityKernel::retire_thread_continuations(std::size_t processor)
                 // therefore installs its rights even when the thread never
                 // returns to user instructions. Only unselected waits abort.
                 static_cast<void>(receive_mach_message_locked(
-                    pending, true, false));
+                    pending, false));
             }
         }
         shared_state_->cancel_mach_receives_locked(process_.pid, slot);

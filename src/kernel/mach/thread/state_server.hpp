@@ -41,46 +41,6 @@ public:
         return mach_ipc::enqueue_kernel_reply_locked(state, request, id, result.payload());
     }
 
-    template <typename Processor, typename Query, typename Update>
-    static std::optional<std::uint32_t> try_synchronous_locked(AddressSpace& memory,
-        Processor& cpu, KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers, std::uint32_t bits,
-        std::uint32_t reply_name, std::uint32_t receive_address, std::uint32_t id,
-        const Query& query, const Update& update)
-    {
-        const auto size = registers[2];
-        if (size < 40U || size > maximum_request_size)
-            return std::nullopt;
-        std::optional<Owner> owner;
-        const auto destination = mach_ipc::validate_kernel_rpc_locked(state,
-            process, target_object, registers, bits, reply_name, size, 44U, false,
-            [&](std::uint32_t object) {
-                owner = mach_support::find_thread_owner(state, object);
-                return owner.has_value();
-            });
-        if (!destination)
-            return std::nullopt;
-        std::array<std::byte, maximum_request_size> storage;
-        const auto bytes = std::span { storage }.first(size);
-        if (!memory.copy_out(registers[0], bytes) ||
-            mach_support::read_little_word(bytes, 16U) != 0U)
-            return std::nullopt;
-        const auto flavor = mach_support::read_little_word(bytes, 32U);
-        const auto count = mach_support::read_little_word(bytes, 36U);
-        const auto output_count = gets_state(id) && size == 40U
-            ? darwin::arm_thread::reply_word_count(flavor, count) : 0U;
-        const auto reply_size = output_count ? 48U + 4U * output_count : 44U;
-        // Preflight before any update: falling back must not apply it twice.
-        if (registers[3] < reply_size ||
-            !memory.accessible(receive_address, reply_size, MemoryPermission::Write))
-            return std::nullopt;
-        state.mach_port_objects.make_send_once(destination->reply_object);
-        const auto result = evaluate_locked(cpu, state, process,
-            destination->task_object, id, bytes, query, update, owner);
-        return mach_ipc::copyout_kernel_reply_locked<payload_words>(memory, state,
-            receive_address, reply_name, destination->reply_object, id, result.payload());
-    }
-
 private:
     struct Result {
         std::array<std::uint32_t, payload_words> words { 0U, 1U };

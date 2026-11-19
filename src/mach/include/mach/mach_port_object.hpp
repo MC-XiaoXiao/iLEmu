@@ -86,290 +86,271 @@ struct PortObjectInfo {
 
 using PortReceiveWaiters =
     MachReceiveWaitQueue<MachMessage, PendingMachReceive>;
+using PortMqueue = IpcMqueue<MachMessage, PendingMachReceive>;
 
-// ipc_mqueue data is protected by the owning port lock. IPC-space and
-// port-set topology transactions acquire mach_mutex before a queue lock.
-template <class Queue> class LockedMachQueue {
+// A queue guard retains its mqueue independently of the object registry.
+// This view is read-only; dequeue and destruction use mqueue transactions.
+class LockedMessageQueue {
 public:
-    LockedMachQueue() = default;
-    LockedMachQueue(Queue* queue, std::mutex* mutex)
-        : queue_ { queue }
+    LockedMessageQueue() = default;
+    explicit LockedMessageQueue(std::shared_ptr<PortMqueue> queue)
+        : queue_ { std::move(queue) }
     {
         if (queue_)
-            lock_ = std::unique_lock { *mutex };
+            lock_ = std::unique_lock { queue_->mutex };
     }
-    LockedMachQueue(LockedMachQueue&&) = default;
-    LockedMachQueue& operator=(LockedMachQueue&&) = default;
-    Queue* operator->() const { return queue_; }
-    Queue& operator*() const { return *queue_; }
+    LockedMessageQueue(LockedMessageQueue&&) = default;
+    const std::deque<MachMessage>* operator->() const { return &queue_->messages; }
+    const std::deque<MachMessage>& operator*() const { return queue_->messages; }
     bool operator==(std::nullptr_t) const { return queue_ == nullptr; }
-    void unlock() const
-    {
-        lock_.unlock();
-        queue_ = nullptr;
-    }
-
+    void unlock() const { lock_.unlock(); queue_.reset(); }
 private:
-    mutable Queue* queue_ { };
+    mutable std::shared_ptr<PortMqueue> queue_;
     mutable std::unique_lock<std::mutex> lock_;
 };
-using LockedMessageQueue = LockedMachQueue<std::deque<MachMessage>>;
 
 struct PortObject : PortObjectInfo {
-    explicit PortObject(TaskIdentity owner)
+    PortObject(TaskIdentity owner, std::shared_ptr<PortMqueue> messages)
+        : queue { std::move(messages) }
     {
         receive_owner = owner;
         kernel_owned = owner == 0U;
     }
-    mutable std::mutex mutex;
-    std::deque<MachMessage> messages;
-    PortReceiveWaiters::WaitingReceivers receivers;
+    bool active { true };
+    std::shared_ptr<PortMqueue> queue;
 };
 
 struct PortSet {
     std::vector<std::uint32_t> members;
-    PortReceiveWaiters::WaitingReceivers receivers;
+    std::shared_ptr<PortMqueue> queue;
 };
 
 class PortObjectTable {
 public:
+    using Handle = std::shared_ptr<PortObject>;
+    using QueueFactory = std::function<std::shared_ptr<PortMqueue>(PortObjectId, bool)>;
     using ImportanceTaskResolver =
         std::function<std::shared_ptr<TaskImportance>(TaskIdentity)>;
+
+    class LockedPort {
+    public:
+        explicit LockedPort(Handle port) : port_ { std::move(port) }
+        {
+            if (port_) {
+                lock_ = std::unique_lock { port_->queue->mutex };
+                if (!port_->active) {
+                    lock_.unlock();
+                    port_.reset();
+                }
+            }
+        }
+        [[nodiscard]] explicit operator bool() const { return port_ != nullptr; }
+        PortObject* operator->() const { return port_.get(); }
+    private:
+        Handle port_;
+        std::unique_lock<std::mutex> lock_;
+    };
+
+    void set_queue_factory(QueueFactory factory) { make_queue_ = std::move(factory); }
     void set_importance_task_resolver(ImportanceTaskResolver resolve)
     {
         importance_task_ = std::move(resolve);
     }
-    [[nodiscard]] bool create(
-        PortObjectId object, TaskIdentity receive_owner = 0)
+    [[nodiscard]] Handle find(PortObjectId object) const
+    {
+        const std::lock_guard lock { registry_mutex_ };
+        const auto found = objects_.find(object);
+        return found == objects_.end() ? nullptr : found->second;
+    }
+    [[nodiscard]] LockedPort lock(PortObjectId object) const
+    {
+        return LockedPort { find(object) };
+    }
+    [[nodiscard]] std::shared_ptr<PortMqueue> queue(PortObjectId object) const
+    {
+        const auto port = find(object);
+        return port ? port->queue : nullptr;
+    }
+    [[nodiscard]] bool create(PortObjectId object, TaskIdentity receive_owner = 0)
     {
         if (object == 0 || object == 0xffff'ffffU)
             return false;
-        const auto [found, created] =
-            objects_.try_emplace(object, receive_owner);
-        if (created && receive_owner != 0 && importance_task_)
-            found->second.importance->set_owner(
-                importance_task_(receive_owner));
-        return created;
+        assert(make_queue_);
+        auto port = std::make_shared<PortObject>(receive_owner, make_queue_(object, false));
+        if (receive_owner != 0 && importance_task_)
+            port->importance->set_owner(importance_task_(receive_owner));
+        const std::lock_guard lock { registry_mutex_ };
+        return objects_.emplace(object, std::move(port)).second;
     }
-
     [[nodiscard]] bool contains(PortObjectId object) const
     {
-        return objects_.contains(object);
+        return static_cast<bool>(lock(object));
     }
-
-    [[nodiscard]] PortObject* find(PortObjectId object)
+    [[nodiscard]] std::optional<PortObjectInfo> lookup(PortObjectId object) const
     {
-        const auto found = objects_.find(object);
-        return found == objects_.end() ? nullptr : &found->second;
+        const auto port = lock(object);
+        if (!port)
+            return std::nullopt;
+        auto result = static_cast<const PortObjectInfo&>(*port.operator->());
+        result.sequence_number = port->queue->sequence_number;
+        result.queue_limit = port->queue->queue_limit;
+        return result;
     }
-    [[nodiscard]] const PortObject* find(PortObjectId object) const
+    [[nodiscard]] bool set_receive_owner(PortObjectId object, TaskIdentity owner)
     {
-        const auto found = objects_.find(object);
-        return found == objects_.end() ? nullptr : &found->second;
-    }
-
-    // Hold mach_mutex while changing native request-table occupancy.
-    [[nodiscard]] PortRequestTable* request_table(PortObjectId object)
-    {
-        const auto found = objects_.find(object);
-        return found == objects_.end() ? nullptr : &found->second.requests;
-    }
-
-    [[nodiscard]] std::optional<PortObjectInfo> lookup(
-        PortObjectId object) const
-    {
-        const auto found = objects_.find(object);
-        return found == objects_.end()
-                   ? std::nullopt
-                   : std::optional { static_cast<const PortObjectInfo&>(
-                         found->second) };
-    }
-
-    [[nodiscard]] bool set_receive_owner(
-        PortObjectId object, TaskIdentity receive_owner)
-    {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        const std::lock_guard chain_lock { transit_mutex_ };
+        const auto task = owner != 0 && importance_task_ ? importance_task_(owner) : nullptr;
+        const auto port = lock(object);
+        if (!port)
             return false;
-        found->second.receive_owner = receive_owner;
-        found->second.transit_destination = 0;
-        if (receive_owner != 0) {
-            found->second.temporary_owner = false;
-            found->second.importance->set_owner(
-                importance_task_ ? importance_task_(receive_owner) : nullptr);
+        port->receive_owner = owner;
+        port->transit_destination = 0;
+        if (owner != 0) {
+            port->temporary_owner = false;
+            port->importance->set_owner(task);
         } else {
-            found->second.importance->clear_receiver();
+            port->importance->clear_receiver();
         }
         return true;
     }
-
     [[nodiscard]] bool set_temporary_owner(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end() || found->second.kernel_owned)
+        const auto port = lock(object);
+        if (!port || port->kernel_owned)
             return false;
-        found->second.temporary_owner = true;
-        found->second.importance_receiver = true;
-        found->second.importance->set_temporary_owner();
+        port->temporary_owner = true;
+        port->importance_receiver = true;
+        port->importance->set_temporary_owner();
         return true;
     }
-
     [[nodiscard]] bool set_importance_receiver(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end() || found->second.kernel_owned)
+        const auto port = lock(object);
+        if (!port || port->kernel_owned)
             return false;
-        found->second.importance_receiver = true;
-        if (!found->second.temporary_owner && importance_task_)
-            found->second.importance->set_owner(
-                importance_task_(found->second.receive_owner));
+        port->importance_receiver = true;
+        if (!port->temporary_owner && importance_task_)
+            port->importance->set_owner(importance_task_(port->receive_owner));
         return true;
     }
-
     [[nodiscard]] bool clear_receiver(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
+        const std::lock_guard chain_lock { transit_mutex_ };
+        const auto port = lock(object);
+        if (!port)
             return false;
-        auto& port = found->second;
-        port.receive_owner = 0;
-        port.transit_destination = 0;
-        port.make_send_count = 0;
-        port.sequence_number = 0;
-        port.guard.reset();
-        port.strict_guard = false;
-        port.importance->clear_receiver();
+        port->receive_owner = 0;
+        port->transit_destination = 0;
+        port->make_send_count = 0;
+        port->queue->sequence_number = 0;
+        port->queue->context = 0;
+        port->guard.reset();
+        port->strict_guard = false;
+        port->importance->clear_receiver();
         return true;
     }
-
-    // Caller serializes the entire chain with mach_mutex. Match
-    // ipc_port_check_circularity: leave a cyclic right in limbo; otherwise
-    // link it to the message destination. Existing chains are acyclic, so
-    // this needs no visited set or scan of unrelated queues/namespaces.
-    [[nodiscard]] bool check_circularity(
-        PortObjectId object, PortObjectId destination)
+    // ipc_port_check_circularity serializes destination-chain edits, without
+    // retaining registry or unrelated queue locks while following a chain.
+    [[nodiscard]] bool check_circularity(PortObjectId object, PortObjectId destination)
     {
-        const auto source = objects_.find(object);
-        if (source == objects_.end())
-            return false;
+        const std::lock_guard chain_lock { transit_mutex_ };
         auto base = destination;
         for (;;) {
             if (base == object)
                 return true;
-            const auto found = objects_.find(base);
-            if (found == objects_.end() || found->second.receive_owner != 0 ||
-                found->second.transit_destination == 0)
+            const auto port = lookup(base);
+            if (!port || port->receive_owner != 0 || port->transit_destination == 0)
                 break;
-            base = found->second.transit_destination;
+            base = port->transit_destination;
         }
-        source->second.transit_destination = destination;
-        source->second.importance->set_transit(
-            objects_.at(destination).importance);
+        const auto target = lookup(destination);
+        const auto port = lock(object);
+        if (!port)
+            return false;
+        port->transit_destination = destination;
+        port->importance->set_transit(target->importance);
         return false;
     }
-
-    [[nodiscard]] bool set_make_send_count(
-        PortObjectId object, std::uint32_t count)
+    [[nodiscard]] bool set_make_send_count(PortObjectId object, std::uint32_t count)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
-            return false;
-        found->second.make_send_count = count;
+        const auto port = lock(object);
+        if (!port) return false;
+        port->make_send_count = count;
         return true;
     }
-
     [[nodiscard]] bool set_guard(PortObjectId object,
         std::optional<std::uint64_t> guard, bool strict = false)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
-            return false;
-        found->second.guard = guard;
-        found->second.strict_guard = guard.has_value() && strict;
+        const auto port = lock(object);
+        if (!port) return false;
+        port->guard = guard;
+        port->strict_guard = guard.has_value() && strict;
         return true;
     }
-
     [[nodiscard]] bool increment_make_send_count(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
-            return false;
-        ++found->second.make_send_count;
+        const auto port = lock(object);
+        if (!port) return false;
+        ++port->make_send_count;
         return true;
     }
-
-    // Hold mach_mutex. MAKE creates one token; MOVE and namespace copyout
-    // preserve it. Only destination consumption releases it. Dead ports no
-    // longer have observable status and their tokens may finish cleanup later.
     void make_send_once(PortObjectId object)
     {
-        if (const auto found = objects_.find(object); found != objects_.end())
-            ++found->second.send_once_rights;
+        if (const auto port = lock(object))
+            ++port->send_once_rights;
     }
-
     void release_send_once(PortObjectId object)
     {
-        if (const auto found = objects_.find(object); found != objects_.end()) {
-            assert(found->second.send_once_rights != 0U);
-            --found->second.send_once_rights;
+        if (const auto port = lock(object)) {
+            assert(port->send_once_rights != 0U);
+            --port->send_once_rights;
         }
     }
-
-    [[nodiscard]] std::optional<std::uint32_t> sequence_number(
-        PortObjectId object) const
+    [[nodiscard]] std::optional<std::uint32_t> sequence_number(PortObjectId object) const
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
-            return std::nullopt;
-        return found->second.sequence_number;
+        const auto port = lock(object);
+        return port ? std::optional { port->queue->sequence_number } : std::nullopt;
     }
-
-    // ipc_mqueue_set_seqno changes the next receive sequence, including
-    // messages already queued. The caller holds mach_mutex.
-    [[nodiscard]] bool set_sequence_number(
-        PortObjectId object, std::uint32_t sequence)
+    [[nodiscard]] bool set_sequence_number(PortObjectId object, std::uint32_t sequence)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
-            return false;
-        found->second.sequence_number = sequence;
+        const auto port = lock(object);
+        if (!port) return false;
+        port->queue->sequence_number = sequence;
         return true;
     }
-
-    [[nodiscard]] bool increment_sequence_number(PortObjectId object)
+    [[nodiscard]] bool set_queue_limit(PortObjectId object, std::uint32_t limit)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
-            return false;
-        ++found->second.sequence_number;
+        const auto port = lock(object);
+        if (!port || limit > maximum_queue_limit) return false;
+        port->queue->queue_limit = limit;
         return true;
     }
-
-    [[nodiscard]] bool set_queue_limit(
-        PortObjectId object, std::uint32_t queue_limit)
-    {
-        const auto found = objects_.find(object);
-        if (found == objects_.end() || queue_limit > maximum_queue_limit)
-            return false;
-        found->second.queue_limit = queue_limit;
-        return true;
-    }
-
     [[nodiscard]] bool erase(PortObjectId object)
     {
-        const auto found = objects_.find(object);
-        if (found == objects_.end())
-            return false;
-        found->second.importance->deactivate();
-        objects_.erase(found);
+        const std::lock_guard chain_lock { transit_mutex_ };
+        auto port = find(object);
+        if (!port) return false;
+        {
+            const std::lock_guard lock { port->queue->mutex };
+            if (!port->active) return false;
+            port->active = false;
+            port->importance->deactivate();
+        }
+        const std::lock_guard lock { registry_mutex_ };
+        objects_.erase(object);
         return true;
     }
-
-    [[nodiscard]] std::size_t size() const { return objects_.size(); }
-
+    [[nodiscard]] std::size_t size() const
+    {
+        const std::lock_guard lock { registry_mutex_ };
+        return objects_.size();
+    }
 private:
-    std::unordered_map<PortObjectId, PortObject> objects_;
+    mutable std::mutex registry_mutex_;
+    std::mutex transit_mutex_;
+    std::unordered_map<PortObjectId, Handle> objects_;
     ImportanceTaskResolver importance_task_;
+    QueueFactory make_queue_;
 };
 
 } // namespace ilemu::xnu::ipc

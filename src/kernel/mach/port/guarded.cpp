@@ -38,7 +38,7 @@ GuardedPorts::Result GuardedPorts::construct_locked(KernelSharedState& state,
         return { darwin::mach::no_space };
     static_cast<void>(state.mach_port_objects.create(object, task));
 
-    state.mach_port_contexts[object] = context;
+    state.set_mach_port_context_locked(object, context);
     if ((flags & context_as_guard) != 0)
         static_cast<void>(state.mach_port_objects.set_guard(
             object, context, (flags & strict) != 0));
@@ -73,11 +73,11 @@ std::uint32_t GuardedPorts::change_locked(KernelSharedState& state,
     if (!port)
         return darwin::mach::invalid_right;
     if (operation == Operation::Guard) { // mach_port_guard
-        if (state.mach_port_contexts[entry->object] != 0)
+        if (state.mach_port_context_locked(entry->object) != 0)
             return darwin::mach::invalid_argument;
         static_cast<void>(
             state.mach_port_objects.set_guard(entry->object, guard, strict));
-        state.mach_port_contexts[entry->object] = guard;
+        state.set_mach_port_context_locked(entry->object, guard);
         return darwin::mach::success;
     }
     if ((port->guard && *port->guard != guard) ||
@@ -86,7 +86,7 @@ std::uint32_t GuardedPorts::change_locked(KernelSharedState& state,
     if (operation == Operation::Unguard) { // mach_port_unguard
         static_cast<void>(
             state.mach_port_objects.set_guard(entry->object, std::nullopt));
-        state.mach_port_contexts[entry->object] = 0;
+        state.set_mach_port_context_locked(entry->object, 0U);
         return darwin::mach::success;
     }
 

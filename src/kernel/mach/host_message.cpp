@@ -88,7 +88,7 @@ bool CompatibilityKernel::dispatch_mach_host_message(
         }
         std::uint32_t result;
         {
-            const std::lock_guard lock { shared_state_->mach_mutex };
+
             const auto host = request.target_object;
             result = host && *host == mach_task_identity::initial_host_self_name
                          ? host_mig::CalendarNotifications::register_locked(

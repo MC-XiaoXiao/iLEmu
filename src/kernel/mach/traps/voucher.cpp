@@ -34,7 +34,7 @@ void CompatibilityKernel::dispatch_mach_voucher_trap(
         }
         std::uint64_t activity_id;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
+
             activity_id = shared_state_->next_activity_id +
                 static_cast<std::uint32_t>(count) - 1U;
             shared_state_->next_activity_id = activity_id + 1U;
@@ -62,7 +62,7 @@ void CompatibilityKernel::dispatch_mach_voucher_trap(
 
         std::vector<std::byte> recipe;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
+
             const auto object = mach_support::resolve_name_with_right(
                 *shared_state_, process_.pid, registers[0],
                 xnu::ipc::Right::Send);
@@ -99,7 +99,7 @@ void CompatibilityKernel::dispatch_mach_voucher_trap(
     }
 
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
+
         const auto host = mach_support::resolve_name_with_right(
             *shared_state_, process_.pid, registers[0], xnu::ipc::Right::Send);
         if (!host || *host != mach_task_identity::initial_host_self_name) {

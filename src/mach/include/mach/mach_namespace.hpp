@@ -13,8 +13,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ilemu::xnu::ipc {
@@ -62,10 +66,56 @@ struct NamedEntry {
 
 // Models the ipc_space/ipc_entry boundary from XNU. A Mach name is only
 // meaningful in one task; queues and receive ownership use the separate port
-// object identifier. Callers serialize access with
-// KernelSharedState::mach_mutex.
+// object identifier.
 class MachNamespaceTable {
+    struct Space;
+
 public:
+    class LockedSpace {
+    public:
+        LockedSpace(LockedSpace&&) = default;
+        LockedSpace& operator=(LockedSpace&& other) noexcept;
+        [[nodiscard]] explicit operator bool() const;
+        [[nodiscard]] TaskId task() const { return task_; }
+
+        bool install(MachName name, MachObject object, MachTypeMask type,
+            std::uint32_t user_references = 1);
+        [[nodiscard]] std::optional<MachName> allocate(
+            MachObject object, MachTypeMask type);
+        [[nodiscard]] std::optional<MachName> copyout(
+            MachObject object, MachTypeMask type);
+        [[nodiscard]] std::optional<MachName> copyout_at_name(
+            MachObject object, MachTypeMask type, MachName preferred_name);
+        [[nodiscard]] std::optional<NameEntry> lookup(MachName name) const;
+        [[nodiscard]] std::optional<MachObject> resolve(MachName name) const;
+        [[nodiscard]] std::optional<MachName> name_for(MachObject object) const;
+        [[nodiscard]] std::optional<MachName> name_for(
+            MachObject object, Right right) const;
+        [[nodiscard]] std::optional<MachTypeMask> type(MachName name) const;
+        [[nodiscard]] bool owns_right(MachObject object, Right right) const;
+        [[nodiscard]] std::vector<NamedEntry> entries() const;
+        [[nodiscard]] bool contains(MachName name) const;
+        [[nodiscard]] std::size_t right_reference_count(
+            MachObject object, Right right) const;
+        [[nodiscard]] std::optional<std::uint32_t> user_references(
+            MachName name, Right right) const;
+        bool rename(MachName old_name, MachName new_name);
+        bool modify_references(MachName name, Right right, std::int32_t delta);
+        [[nodiscard]] std::optional<NameEntry> destroy_name(MachName name);
+        [[nodiscard]] std::vector<NamedEntry> mark_object_dead(MachObject object);
+        bool remove_type(MachName name, MachTypeMask type);
+        bool deallocate(MachName name);
+
+    private:
+        friend class MachNamespaceTable;
+        LockedSpace(TaskId task, std::shared_ptr<Space> space);
+        TaskId task_;
+        std::shared_ptr<Space> space_;
+        std::unique_lock<std::mutex> lock_;
+    };
+
+    [[nodiscard]] LockedSpace lock(TaskId task) const;
+    [[nodiscard]] std::vector<LockedSpace> lock(std::span<const TaskId> tasks) const;
     void create_task(TaskId task);
     void destroy_task(TaskId task);
 
@@ -121,6 +171,8 @@ private:
             std::uint8_t generation { 3U };
             std::optional<std::size_t> free_position;
         };
+        std::mutex mutex;
+        bool active { true };
         std::uint32_t next_index { first_dynamic_name >> 8U };
         std::size_t entry_count {};
         std::vector<Slot> entries;
@@ -144,7 +196,10 @@ private:
     [[nodiscard]] static const std::vector<MachName>* indexed_names(
         const Space& space, MachObject object);
     [[nodiscard]] static bool valid_name(MachName name);
-    std::unordered_map<TaskId, Space> spaces_;
+    using SpaceHandle = std::pair<TaskId, std::shared_ptr<Space>>;
+    [[nodiscard]] std::vector<SpaceHandle> spaces_snapshot() const;
+    mutable std::mutex registry_mutex_;
+    std::unordered_map<TaskId, std::shared_ptr<Space>> spaces_;
 };
 
 } // namespace ilemu::xnu::ipc

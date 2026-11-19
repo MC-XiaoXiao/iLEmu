@@ -88,56 +88,6 @@ public:
         return payload;
     }
 
-    static std::optional<std::uint32_t> try_synchronous_locked(
-        AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::uint32_t clock,
-        std::span<const std::uint32_t> registers, std::uint32_t bits,
-        std::uint32_t reply_name, std::uint32_t receive_address)
-    {
-        using namespace mach_support;
-        // COPY_SEND has no net right mutation; MAKE_SEND_ONCE is consumed by
-        // the immediate receive. Other dispositions use full generic copyin.
-        constexpr auto send_receive = darwin::mach_message::option_send |
-                                      darwin::mach_message::option_receive;
-        constexpr auto rpc_options =
-            send_receive | darwin::mach_message::option_receive_timeout |
-            darwin::mach_message::option_receive_large;
-        if (bits != (darwin::mig_wire::disposition_copy_send |
-                        (darwin::mig_wire::disposition_make_send_once << 8U)) ||
-            (registers[1] & send_receive) != send_receive ||
-            (registers[1] & ~rpc_options) != 0U ||
-            (registers[2] != 24U && registers[2] != 40U) ||
-            registers[3] < 52U || registers[4] != reply_name)
-            return std::nullopt;
-        const auto reply = resolve_name_with_right(
-            state, process.pid, reply_name, xnu::ipc::Right::Receive);
-        if (!reply || !state.mach_port_objects.contains(*reply) ||
-            state.mach_port_set_links_by_member.contains(*reply))
-            return std::nullopt;
-        const auto queue_empty = [&] {
-            const auto queue = state.message_queue(*reply);
-            return queue != nullptr && queue->empty();
-        }();
-        if (!queue_empty ||
-            state.mach_receive_waiters.first(*reply))
-            return std::nullopt;
-        std::array<std::byte, 40> request;
-        const auto bytes = std::span { request }.first(registers[2]);
-        if (!memory.copy_out(registers[0], bytes))
-            return darwin::mach_message::send_invalid_data;
-        state.mach_port_objects.make_send_once(*reply);
-        const auto payload = evaluate(state, clock, bytes);
-        return mach_ipc::copyout_kernel_reply_locked(memory, state,
-            receive_address, reply_name, *reply, read_little_word(bytes, 20U),
-            std::span { payload }.first(payload[2] == 0U ? 5U : 3U));
-    }
-
-    static std::optional<std::uint32_t> try_alarm_synchronous_locked(
-        AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::uint32_t clock,
-        std::span<const std::uint32_t> registers, std::uint32_t bits,
-        std::uint32_t reply_name, std::uint32_t receive_address);
-
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t clock,
         MachMessage& request)

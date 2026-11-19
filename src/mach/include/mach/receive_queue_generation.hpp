@@ -10,11 +10,12 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace ilemu::xnu::ipc {
 
 // Conservative empty-receive invalidation without a per-poll object lookup.
-// Writers hold the IPC lock; readers can check snapshots without that lock.
+// Writers serialize only journal publication; readers check snapshots without a lock.
 // Hash collisions only cause extra polling. Rights and topology changes
 // invalidate every bucket so a cached empty receive cannot hide invalid rights.
 class ReceiveQueueGeneration {
@@ -23,6 +24,7 @@ public:
     using DependencyMask = std::bitset<bucket_count>;
     void note_enqueue(std::uint32_t object)
     {
+        const std::lock_guard lock { writer_mutex_ };
         const auto next = global_.load(std::memory_order_relaxed) + 1U;
         const auto changed_bucket = bucket(object);
         // One atomic record includes sequence identity and bucket. A reader
@@ -36,6 +38,7 @@ public:
 
     void note_topology_change()
     {
+        const std::lock_guard lock { writer_mutex_ };
         const auto next = global_.load(std::memory_order_relaxed) + 1U;
         topology_.store(next, std::memory_order_release);
         global_.store(next, std::memory_order_release);
@@ -98,6 +101,7 @@ private:
         return (object ^ (object >> 8U) ^ (object >> 18U)) & (bucket_count - 1U);
     }
 
+    std::mutex writer_mutex_;
     std::atomic_uint64_t global_ { 1 };
     std::atomic_uint64_t topology_ { 1 };
     std::array<std::atomic_uint64_t, bucket_count> objects_ { };

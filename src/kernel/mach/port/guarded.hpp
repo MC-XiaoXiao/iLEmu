@@ -11,7 +11,7 @@ namespace ilemu {
 class AddressSpace;
 struct KernelSharedState;
 
-// Shared IPC-space operations; callers hold mach_mutex and resolve a live task.
+// Shared IPC-space operations; callers own serial kernel dispatch and resolve a live task.
 class GuardedPorts {
 public:
     static constexpr std::uint32_t options_size = 24U;
@@ -31,7 +31,7 @@ public:
         std::uint64_t guard, std::int32_t delta = 0, bool strict = false);
 };
 
-// Caller holds mach_mutex. A zero task requests native remote-task fallback.
+// Caller owns serial kernel dispatch. A zero task requests native remote-task fallback.
 std::uint32_t dispatch_guarded_port_trap(KernelSharedState& state,
     AddressSpace& memory, std::uint32_t task,
     const std::array<std::uint32_t, 16>& registers, std::uint32_t trap);

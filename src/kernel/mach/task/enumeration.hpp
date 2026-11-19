@@ -14,11 +14,6 @@
 namespace ilemu::task_mig {
 class Enumeration {
 public:
-    static bool try_synchronous_enqueue_locked(AddressSpace& memory,
-        KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers, std::uint32_t bits,
-        std::uint32_t reply_name);
-
     static bool handles(std::uint32_t identifier)
     {
         return identifier == xnu::mig::task::id(

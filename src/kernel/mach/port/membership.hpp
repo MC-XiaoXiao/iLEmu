@@ -10,9 +10,6 @@
 namespace ilemu::port_mig {
 class Membership {
 public:
-    struct SynchronousReply {
-        std::optional<std::uint32_t> received_status;
-    };
     static bool handles(std::uint32_t identifier)
     {
         using namespace xnu::mig::mach_port;
@@ -23,13 +20,6 @@ public:
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
         MachMessage& request);
-    static std::optional<SynchronousReply> try_synchronous_locked(
-        AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers,
-        std::uint32_t bits, std::uint32_t reply_name,
-        std::uint32_t receive_address);
-
 private:
     static std::uint32_t evaluate_locked(KernelSharedState& state,
         std::uint32_t object, std::span<const std::byte> bytes);

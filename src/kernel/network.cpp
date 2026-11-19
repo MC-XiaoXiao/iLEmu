@@ -1557,13 +1557,7 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
     if ((entry->type & xnu::ipc::type_mask(Right::PortSet)) != 0U) {
         // XNU ipc_mqueue_set_peek walks preposts, not the full membership.
         // Reuse the ready-member order maintained for Mach receive.
-        const auto preposts =
-            shared_state_->mach_port_set_preposts.find(entry->object);
-        if (preposts == shared_state_->mach_port_set_preposts.end() ||
-            preposts->second.empty()) {
-            return std::nullopt;
-        }
-        for (const auto member_object : preposts->second) {
+        for (const auto member_object : shared_state_->mach_ready_members_locked(entry->object)) {
             if (!queue_has_message(member_object))
                 continue;
             if (const auto member_name =

@@ -82,7 +82,6 @@ bool CompatibilityKernel::dispatch_mach_processor_message(
         // MIG identifiers are local to a destination's subsystem. The host
         // privilege range overlaps launchd's vproc protocol, so a matching
         // number alone must not intercept messages to a user-space server.
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto destination = request.target_object;
         if (destination != mach_task_identity::initial_host_self_name)
             return false;
@@ -93,7 +92,6 @@ bool CompatibilityKernel::dispatch_mach_processor_message(
         std::uint32_t name = 0;
         std::uint32_t result = mach_message_success;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             ensure_default_processor_set(*shared_state_);
             name = shared_state_->mach_namespaces
                        .copyout(process_.pid,
@@ -155,7 +153,6 @@ bool CompatibilityKernel::dispatch_mach_processor_message(
                 .request_offset);
         std::uint32_t control_name = 0;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             ensure_default_processor_set(*shared_state_);
             const auto object = set_name
                                     ? shared_state_->mach_namespaces.resolve(
@@ -194,7 +191,6 @@ bool CompatibilityKernel::dispatch_mach_processor_message(
         std::vector<std::uint32_t> task_names;
         std::uint32_t result = mach_message_success;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             ensure_default_processor_set(*shared_state_);
             const auto destination = request.target_object;
             if (destination !=

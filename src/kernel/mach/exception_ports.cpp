@@ -222,7 +222,7 @@ bool CompatibilityKernel::dispatch_mach_exception_ports_message(
         std::uint32_t target_object = 0;
         std::uint32_t port_object = 0;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
+
             const auto target = target_for_name(
                 *shared_state_, process_.pid, request.remote_port);
             target_object = target.value_or(0);
@@ -310,7 +310,7 @@ bool CompatibilityKernel::dispatch_mach_exception_ports_message(
     std::vector<ExceptionGroup> groups;
     std::vector<std::uint32_t> handler_names;
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
+
         const auto target = target_for_name(
                 *shared_state_, process_.pid, request.remote_port);
         target_object = target.value_or(0);

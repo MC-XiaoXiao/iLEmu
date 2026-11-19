@@ -1,4 +1,6 @@
 #include "kernel/kernel.hpp"
+#include "kernel/kernel_mach_task_identity.hpp"
+#include "mach/clock_mig_ids.hpp"
 #include "mach/support.hpp"
 #include <cassert>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -71,6 +73,31 @@ int main()
     assert(state.mach_namespaces.owns_right(
         kernel.process().pid, carried, Right::Send));
     assert(state.mach_inflight_send_rights.at(carried) == 0U);
+
+    // The combined clock RPC must receive an older ordinary message before
+    // its own reply. The reply remains queued and owns its send-once token.
+    const auto clock_object = mach_task_identity::initial_clock_name;
+    const auto clock_name = *state.mach_namespaces.copyout(
+        kernel.process().pid, clock_object, type_mask(Right::Send));
+    constexpr auto clock_get_time = xnu::mig::clock::id(
+        xnu::mig::clock::Routine::clock_get_time);
+    state.enqueue_mach_message_locked(destination, message());
+    const std::array<std::uint32_t, 6> request {
+        19U | (21U << 8U), 24U, clock_name, name, 0U, clock_get_time };
+    assert(memory.copy_in(0x1000U, std::as_bytes(std::span { request })));
+    cpu.registers()[0] = 0x1000U;
+    cpu.registers()[1] = darwin::mach_message::option_send |
+        darwin::mach_message::option_receive;
+    cpu.registers()[2] = 24U;
+    cpu.registers()[3] = 256U;
+    cpu.registers()[4] = name;
+    kernel.dispatch_mach_message(cpu, { });
+    assert(cpu.registers()[0] == 0U && memory.read32(0x1014U) == 1234U);
+    assert(state.message_queue(destination)->size() == 1U);
+    assert(state.mach_port_objects.lookup(destination)->send_once_rights == 1U);
+    assert(receive(256U, false) == 0U);
+    assert(memory.read32(0x1014U) == clock_get_time + 100U);
+    assert(state.mach_port_objects.lookup(destination)->send_once_rights == 0U);
     kernel.retire_waits();
     std::filesystem::remove_all(root);
 }

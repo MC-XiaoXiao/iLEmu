@@ -578,6 +578,10 @@ namespace mach_support {
         if (!state.mach_ports_being_removed.insert(object).second)
             return;
         // ipc_mqueue_changed: unselected receivers restart on right loss.
+        // Inactivate before dropping topology/global registry references: a
+        // retained producer may still finish after this transaction unlocks.
+        if (const auto queue = state.mach_port_objects.queue(object))
+            queue->deactivate(state.clock.now());
         state.mach_receive_waiters.changed(object);
         state.note_mach_queue_topology_change_locked(object);
         state.mach_send_waiters.destroy(object, state.clock.now());
@@ -600,17 +604,12 @@ namespace mach_support {
             state.mach_notifications.erase(no_senders);
             enqueue_send_once_notification_locked(state, notify);
         }
-        if (auto queue = state.message_queue(object);
-            queue != nullptr) {
-            auto discarded = std::move(*queue);
-            queue->clear();
-            queue.unlock();
-            for (const auto& message : discarded) {
+        if (const auto queue = state.mach_port_objects.queue(object)) {
+            auto discarded = queue->take_messages(state.clock.now(), true);
+            // Carrying a receive right can recursively destroy this or another
+            // queue. All mqueue locks are released before rights destruction.
+            for (const auto& message : discarded)
                 discard_mach_message_rights_locked(state, message);
-            }
-            // A send-once notification aimed back at the dying object is itself
-            // undeliverable and must not recreate the receive queue.
-            state.message_queue(object)->clear();
         }
         state.mach_graphics_input_queue_candidates.erase(object);
         if (const auto surface =
@@ -625,7 +624,6 @@ namespace mach_support {
             state.surface_transport_port_surfaces.erase(surface);
         }
         state.surface_transport_port_leases.erase(object);
-        state.mach_port_contexts.erase(object);
         std::erase_if(state.audit_session_port_objects,
             [object](const auto& session) { return session.second == object; });
         static_cast<void>(state.mach_port_objects.erase(object));
@@ -1003,8 +1001,11 @@ namespace mach_support {
         const auto request = state.mach_dead_name_notifications.find(key);
         if (request == state.mach_dead_name_notifications.end())
             return;
-        if (auto* table = state.mach_port_objects.request_table(request->second.target_object))
-            table->release();
+        {
+            const auto port = state.mach_port_objects.lock(request->second.target_object);
+            if (port)
+                port->requests.release();
+        }
         if (request->second.notify_object != xnu::ipc::null_name) {
             enqueue_port_deleted_notification_locked(
                 state, request->second.notify_object, name);
@@ -1016,17 +1017,28 @@ namespace mach_support {
         std::uint32_t task, std::uint32_t name, xnu::ipc::Right right,
         bool remains_in_flight)
     {
-        const auto entry = state.mach_namespaces.lookup(task, name);
-        if (!entry || (entry->type & xnu::ipc::type_mask(right)) == 0) {
-            return false;
-        }
-        if (right == xnu::ipc::Right::Receive) {
-            if (!state.mach_namespaces.remove_type(
-                    task, name, xnu::ipc::type_mask(right))) {
+        std::optional<xnu::ipc::NameEntry> entry;
+        bool name_removed;
+        {
+            auto space = state.mach_namespaces.lock(task);
+            entry = space.lookup(name);
+            if (!entry || (entry->type & xnu::ipc::type_mask(right)) == 0)
                 return false;
+            if (right == xnu::ipc::Right::Receive) {
+                if (!space.remove_type(name, xnu::ipc::type_mask(right)))
+                    return false;
+            } else {
+                if (right != xnu::ipc::Right::Send &&
+                    right != xnu::ipc::Right::SendOnce)
+                    return false;
+                if (!space.modify_references(name, right, -1))
+                    return false;
             }
-            if (!state.mach_namespaces.contains(task, name))
-                cancel_dead_name_notification_locked(state, task, name);
+            name_removed = !space.contains(name);
+        }
+        if (name_removed)
+            cancel_dead_name_notification_locked(state, task, name);
+        if (right == xnu::ipc::Right::Receive) {
             // A standalone port has no set topology to invalidate, but its
             // old blocked receiver must still observe MACH_RCV_PORT_CHANGED.
             state.note_mach_queue_topology_change_locked(entry->object);
@@ -1035,20 +1047,10 @@ namespace mach_support {
             // XNU ipc_port_clear_receiver discards receiver-local state when
             // MOVE_RECEIVE puts the port in transit. The next receiver may
             // install its own context/guard without inheriting the old one.
-            state.mach_port_contexts.erase(entry->object);
+            state.set_mach_port_context_locked(entry->object, 0U);
             static_cast<void>(
                 state.mach_port_objects.clear_receiver(entry->object));
             return true;
-        }
-        if (right != xnu::ipc::Right::Send &&
-            right != xnu::ipc::Right::SendOnce) {
-            return false;
-        }
-        if (!state.mach_namespaces.modify_references(task, name, right, -1)) {
-            return false;
-        }
-        if (!state.mach_namespaces.contains(task, name)) {
-            cancel_dead_name_notification_locked(state, task, name);
         }
         if (right == xnu::ipc::Right::Send && !remains_in_flight) {
             static_cast<void>(
@@ -1081,8 +1083,7 @@ namespace mach_support {
             // same backup. Clear the old transit edge before linking the new
             // notification (ipc_port_destroy puts the right in limbo).
             state.mach_notifications.erase(destroyed_request);
-            state.mach_port_contexts.erase(object);
-            static_cast<void>(state.mach_port_objects.clear_receiver(object));
+                static_cast<void>(state.mach_port_objects.clear_receiver(object));
             if (enqueue_port_destroyed_notification_locked(state, notify, object))
                 return;
             // Dead or circular notification destinations cannot consume the
@@ -1206,12 +1207,13 @@ namespace mach_support {
     bool destroy_port_name_locked(
         KernelSharedState& state, std::uint32_t task, std::uint32_t name)
     {
-        const auto entry = state.mach_namespaces.lookup(task, name);
+        const auto entry = [&] {
+            auto space = state.mach_namespaces.lock(task);
+            return space.destroy_name(name);
+        }();
         if (!entry)
             return false;
         cancel_dead_name_notification_locked(state, task, name);
-        if (!state.mach_namespaces.destroy_name(task, name))
-            return false;
 
         const auto has = [&](xnu::ipc::Right right) {
             return (entry->type & xnu::ipc::type_mask(right)) != 0;
@@ -1251,70 +1253,64 @@ namespace mach_support {
                        ? kern_success
                        : kern_invalid_name;
         }
-        const auto entry = state.mach_namespaces.lookup(task, name);
-        if (!entry)
-            return kern_invalid_name;
-        const auto mask = xnu::ipc::type_mask(right);
-        if ((entry->type & mask) == 0)
-            return kern_invalid_right;
-        const auto references =
-            state.mach_namespaces.user_references(task, name, right)
-                .value_or(0);
+        std::optional<xnu::ipc::NameEntry> entry;
+        bool name_removed = false;
+        bool last_send_reference = false;
+        {
+            auto space = state.mach_namespaces.lock(task);
+            entry = space.lookup(name);
+            if (!entry)
+                return kern_invalid_name;
+            const auto mask = xnu::ipc::type_mask(right);
+            if ((entry->type & mask) == 0)
+                return kern_invalid_right;
 
-        if (right == xnu::ipc::Right::Receive ||
-            right == xnu::ipc::Right::PortSet) {
-            if (delta == 0)
-                return kern_success;
-            if (delta != -1)
-                return kern_invalid_value;
-            const auto remaining_type = entry->type & ~mask;
-            if (right == xnu::ipc::Right::Receive && remaining_type == 0) {
-                cancel_dead_name_notification_locked(state, task, name);
-            }
-            static_cast<void>(
-                state.mach_namespaces.remove_type(task, name, mask));
-            if (right == xnu::ipc::Right::Receive) {
-                terminate_receive_object_locked(state, entry->object);
+            if (right == xnu::ipc::Right::Receive ||
+                right == xnu::ipc::Right::PortSet) {
+                if (delta == 0)
+                    return kern_success;
+                if (delta != -1)
+                    return kern_invalid_value;
+                static_cast<void>(space.remove_type(name, mask));
+                name_removed = right == xnu::ipc::Right::Receive &&
+                               !space.contains(name);
+            } else if (right == xnu::ipc::Right::SendOnce) {
+                if (delta == 0)
+                    return kern_success;
+                if (delta != -1)
+                    return kern_invalid_value;
+                static_cast<void>(space.remove_type(name, mask));
+                // A receive name may temporarily be composite with a send-once
+                // right when it is also used as a notification endpoint.  Releasing
+                // only that send-once right does not delete the name, so its
+                // dead-name request must remain registered.
+                name_removed = !space.contains(name);
             } else {
-                remove_port_object_locked(state, entry->object);
+                const auto references =
+                    space.user_references(name, right).value_or(0);
+                const auto updated = static_cast<std::int64_t>(references) + delta;
+                if (updated < 0)
+                    return kern_invalid_value;
+                const auto maximum = right == xnu::ipc::Right::Send
+                                         ? xnu::ipc::maximum_send_user_references
+                                         : xnu::ipc::maximum_user_references;
+                if (updated > maximum)
+                    return kern_urefs_overflow;
+                if (!space.modify_references(name, right, delta))
+                    return kern_invalid_value;
+                name_removed = updated == 0 && !space.contains(name);
+                last_send_reference = right == xnu::ipc::Right::Send && updated == 0;
             }
-            return kern_success;
         }
-
-        if (right == xnu::ipc::Right::SendOnce) {
-            if (delta == 0)
-                return kern_success;
-            if (delta != -1)
-                return kern_invalid_value;
-            static_cast<void>(
-                state.mach_namespaces.remove_type(task, name, mask));
-            // A receive name may temporarily be composite with a send-once
-            // right when it is also used as a notification endpoint.  Releasing
-            // only that send-once right does not delete the name, so its
-            // dead-name request must remain registered.
-            if (!state.mach_namespaces.contains(task, name)) {
-                cancel_dead_name_notification_locked(state, task, name);
-            }
-            enqueue_send_once_notification_locked(state, entry->object);
-            return kern_success;
-        }
-
-        const auto updated = static_cast<std::int64_t>(references) + delta;
-        if (updated < 0)
-            return kern_invalid_value;
-        const auto maximum = right == xnu::ipc::Right::Send
-                                 ? xnu::ipc::maximum_send_user_references
-                                 : xnu::ipc::maximum_user_references;
-        if (updated > maximum)
-            return kern_urefs_overflow;
-        if (!state.mach_namespaces.modify_references(
-                task, name, right, delta)) {
-            return kern_invalid_value;
-        }
-        if (updated == 0 && !state.mach_namespaces.contains(task, name)) {
+        if (name_removed)
             cancel_dead_name_notification_locked(state, task, name);
-        }
-        if (right == xnu::ipc::Right::Send && updated == 0) {
+        if (right == xnu::ipc::Right::Receive) {
+            terminate_receive_object_locked(state, entry->object);
+        } else if (right == xnu::ipc::Right::PortSet) {
+            remove_port_object_locked(state, entry->object);
+        } else if (right == xnu::ipc::Right::SendOnce) {
+            enqueue_send_once_notification_locked(state, entry->object);
+        } else if (last_send_reference) {
             static_cast<void>(
                 enqueue_no_senders_notification_locked(state, entry->object));
             release_unreferenced_fileport_locked(state, entry->object);

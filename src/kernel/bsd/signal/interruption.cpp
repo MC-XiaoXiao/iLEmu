@@ -51,14 +51,15 @@ bool CompatibilityKernel::interrupt_thread_wait(Cpu& cpu, bool restart)
     bool completed = false;
     if (thread_wait_kind(processor) == WaitKind::MachSend) {
         {
-            std::lock_guard lock { shared_state_->mach_mutex };
             using State = KernelSharedState::MachSendWaiters::State;
             auto& record = *thread_waits_[processor];
             if (record.result == WaitResult::Waiting) {
                 const auto& ticket = std::get<PendingMachSend>(record.continuation).ticket;
-                shared_state_->mach_send_waiters.interrupt(ticket,
+                const bool interrupted = shared_state_->mach_send_waiters.interrupt(ticket,
                     record.deadline && shared_state_->clock.now() >= *record.deadline
-                        ? State::TimedOut : State::Interrupted);
+                        ? State::TimedOut : State::Interrupted, shared_state_->clock.now());
+                shared_state_->waitq.clear_wait(record,
+                    interrupted ? WaitResult::Interrupted : WaitResult::Awakened);
             }
         }
         completed = complete_pending_mach_send(cpu);

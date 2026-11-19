@@ -2,159 +2,80 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
-#include "kernel/wait_queue.hpp"
-#include <algorithm>
-#include <cstdint>
-#include <list>
-#include <map>
-#include <memory>
-#include <optional>
-#include <utility>
-#include <vector>
+#include "mach/ipc_mqueue.hpp"
+#include "mach/mach_message.hpp"
 
 namespace ilemu {
-
-// ipc_mqueue gives an awakened sender a slot before it runs. Keep that
-// reservation separate from posted messages so a new sender cannot steal it.
-// All mutation requires mach_mutex.
+// Serial cancellation index. Admission, FIFO and reservations belong to the
+// destination mqueue; producer completion only publishes a host token.
 template <class Message> class MachSendWaitQueue {
 public:
-    enum class State { Waiting, Granted, TimedOut, Interrupted, Destroyed, Cancelled };
-    struct Ticket {
-        Message message;
-        std::uint32_t task, processor, destination;
-        WaitNode& node;
-        WaitQueue& waitq;
-        std::uint64_t generation;
-        State state { State::Waiting };
-        Ticket(Message&& value, std::uint32_t pid, std::uint32_t cpu,
-            std::uint32_t object, WaitNode& wait, WaitQueue& queue)
-            : message(std::move(value))
-            , task(pid)
-            , processor(cpu)
-            , destination(object)
-            , node(wait)
-            , waitq(queue)
-            , generation(wait.generation)
-        {
-        }
-    };
-    using Handle = std::shared_ptr<Ticket>;
+    using Queue = IpcMqueue<Message, PendingMachReceive>;
+    using State = typename Queue::SendState;
+    using Ticket = typename Queue::Sender;
+    using Handle = typename Queue::SenderHandle;
+    using QueueResolver = std::function<std::shared_ptr<Queue>(std::uint32_t)>;
+    void set_queue_resolver(QueueResolver resolve) { queues_ = std::move(resolve); }
     Handle wait(Message&& message, std::uint32_t task, std::uint32_t processor,
-        std::uint32_t destination, WaitNode& node, WaitQueue& waitq)
+        std::uint32_t destination, std::optional<std::uint64_t> deadline,
+        std::shared_ptr<HostCompletionQueue> completions, HostCompletionToken token,
+        std::uint64_t now)
     {
-        auto ticket = std::make_shared<Ticket>(
-            std::move(message), task, processor, destination, node, waitq);
-        queues_[destination].tickets.push_back(ticket);
+        auto ticket = std::make_shared<Ticket>();
+        ticket->message = std::move(message);
+        ticket->task = task;
+        ticket->processor = processor;
+        ticket->destination = destination;
+        ticket->queue = queues_(destination);
+        assert(ticket->queue);
+        ticket->deadline = deadline;
+        ticket->completions = std::move(completions);
+        ticket->completion = token;
+        tickets_.push_back(ticket);
+        ticket->queue->add_sender(ticket, now);
         return ticket;
     }
-    std::size_t reserved(std::uint32_t object) const
+    bool empty() const { return tickets_.empty(); }
+    void grant(std::uint32_t object, std::uint64_t now)
     {
-        if (queues_.empty())
-            return 0;
-        const auto found = queues_.find(object);
-        return found == queues_.end() ? 0 : found->second.reserved;
+        const auto queue = queues_(object);
+        if (queue)
+            queue->grant(now);
     }
-    bool empty() const { return queues_.empty(); }
-    bool grant(std::uint32_t object, std::size_t count, std::uint64_t now)
+    bool interrupt(const Handle& ticket, State state, std::uint64_t now)
     {
-        const auto found = queues_.find(object);
-        if (found == queues_.end())
-            return false;
-        bool changed = false;
-        for (const auto& ticket : found->second.tickets) {
-            if (ticket->state != State::Waiting)
-                continue;
-            if (ticket->node.deadline && now >= *ticket->node.deadline) {
-                complete(*ticket, State::TimedOut, WaitResult::TimedOut);
-                changed = true;
-            } else if (count != 0) {
-                --count;
-                ++found->second.reserved;
-                complete(*ticket, State::Granted, WaitResult::Awakened);
-                changed = true;
-            } else
-                break;
-        }
-        return changed;
-    }
-    void interrupt(const Handle& ticket, State state)
-    {
-        assert(ticket->state == State::Waiting);
         assert(state == State::TimedOut || state == State::Interrupted);
-        complete(*ticket, state, state == State::TimedOut
-                ? WaitResult::TimedOut : WaitResult::Interrupted);
+        return ticket->queue->interrupt_sender(*ticket, state, now);
     }
     void retire(const Handle& ticket)
     {
-        const auto found = queues_.find(ticket->destination);
-        if (found == queues_.end())
-            return;
-        if (ticket->state == State::Granted)
-            --found->second.reserved;
-        found->second.tickets.remove(ticket);
-        if (found->second.tickets.empty())
-            queues_.erase(found);
+        assert(ticket->state.load(std::memory_order_acquire) != State::Waiting);
+        tickets_.remove(ticket);
+        // Granted ownership follows ticket.message into post. Never expose
+        // its slot to a younger sender between retirement and publication.
     }
     void destroy(std::uint32_t object, std::uint64_t now)
     {
-        const auto found = queues_.find(object);
-        if (found == queues_.end())
-            return;
-        for (const auto& ticket : found->second.tickets) {
-            const auto state = ticket->state;
-            if (state == State::Waiting || state == State::Granted) {
-                const auto expired = state == State::Waiting &&
-                    ticket->node.deadline && now >= *ticket->node.deadline;
-                complete(*ticket, expired ? State::TimedOut : State::Destroyed,
-                    expired ? WaitResult::TimedOut : WaitResult::Awakened);
-            }
+        for (const auto& ticket : tickets_) {
+            if (ticket->destination == object)
+                ticket->queue->cancel_sender(*ticket, State::Destroyed, now);
         }
-        // Keep ownership until the sender copies out or discards its message.
-        found->second.reserved = 0;
     }
-    template <class Discard>
-    void cancel(std::uint32_t task, std::optional<std::uint32_t> processor,
-        Discard discard)
+    template <class Discard> void cancel(std::uint32_t task,
+        std::optional<std::uint32_t> processor, std::uint64_t now, Discard discard)
     {
-        std::vector<Handle> cancelled;
-        for (auto queue = queues_.begin(); queue != queues_.end();) {
-            for (auto it = queue->second.tickets.begin();
-                it != queue->second.tickets.end();) {
-                const auto& ticket = *it;
-                if (ticket->task != task ||
-                    (processor && ticket->processor != *processor)) {
-                    ++it;
-                    continue;
-                }
-                if (ticket->state == State::Granted)
-                    --queue->second.reserved;
-                complete(*ticket, State::Cancelled, WaitResult::Aborted);
-                // Discard outside iteration: destroying a transferred receive
-                // right may recursively mutate this queue collection.
-                cancelled.push_back(ticket);
-                it = queue->second.tickets.erase(it);
-            }
-            if (queue->second.tickets.empty())
-                queue = queues_.erase(queue);
-            else
-                ++queue;
+        std::vector<Handle> discarded;
+        for (auto it = tickets_.begin(); it != tickets_.end();) {
+            auto ticket = *it;
+            if (ticket->task != task || (processor && ticket->processor != *processor)) { ++it; continue; }
+            ticket->queue->cancel_sender(*ticket, State::Cancelled, now);
+            discarded.push_back(ticket);
+            it = tickets_.erase(it);
         }
-        for (const auto& ticket : cancelled)
-            discard(*ticket);
+        for (const auto& ticket : discarded) discard(*ticket);
     }
-
 private:
-    static void complete(Ticket& ticket, State state, WaitResult result)
-    {
-        ticket.state = state;
-        static_cast<void>(ticket.waitq.clear_wait(ticket.node, ticket.generation, result));
-    }
-    struct Queue {
-        std::list<Handle> tickets;
-        std::size_t reserved { };
-    };
-    std::map<std::uint32_t, Queue> queues_;
+    QueueResolver queues_;
+    std::list<Handle> tickets_;
 };
-
 } // namespace ilemu

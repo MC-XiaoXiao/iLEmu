@@ -15,7 +15,6 @@
 
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -89,11 +88,8 @@ bool CompatibilityKernel::dispatch_mach_vm_region_message(
         *flavor == basic_info_64_flavor
             ? basic_info_64_word_count
             : (*flavor == basic_info_flavor ? basic_info_word_count : 0U);
-    std::optional<std::uint32_t> target_pid;
-    {
-        std::lock_guard lock { shared_state_->mach_mutex };
-        target_pid = target_task_for_object(*shared_state_, request.target_object);
-    }
+    const auto target_pid =
+        target_task_for_object(*shared_state_, request.target_object);
     const auto fail_kernel = [&](std::uint32_t result) {
         if (!write_simple_reply(memory_, request.address, request.local_port,
                 request.identifier, result)) {

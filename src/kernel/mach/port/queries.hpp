@@ -40,42 +40,6 @@ public:
             reply.payload(), { }, { }, true, std::move(reply.memory));
     }
 
-    static std::optional<std::uint32_t> try_synchronous_locked(
-        AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers,
-        std::uint32_t bits, std::uint32_t reply_name, std::uint32_t identifier)
-    {
-        using namespace xnu::mig::mach_port;
-        const auto capacity =
-            identifier == id(Routine::mach_port_names) ? 76U :
-            identifier == id(Routine::mach_port_get_set_status) ? 60U : 48U;
-        if (!memory.accessible(registers[0], capacity, MemoryPermission::Write))
-            return std::nullopt;
-        std::optional<std::uint32_t> status;
-        mach_ipc::try_task_rpc_locked(memory, state, process, target_object, registers, bits,
-            reply_name, request_size(identifier), capacity,
-            [&](std::uint32_t object, MachMessage& message) {
-                const auto result =
-                    evaluate_locked(state, object, message.bytes);
-                if (is_array_query(identifier) &&
-                    result.error == 0U) {
-                    auto reply = make_array_reply(result, identifier);
-                    status = mach_ipc::copyout_kernel_reply_locked(memory,
-                        state, registers[0], reply_name, *message.reply_object,
-                        identifier, reply.payload(), true, reply.memory);
-                    return status;
-                }
-                const std::array<std::uint32_t, 4> payload { 0U, 1U,
-                    result.error, result.value };
-                status = mach_ipc::copyout_kernel_reply_locked(memory, state,
-                    registers[0], reply_name, *message.reply_object, identifier,
-                    std::span { payload }.first(result.error == 0U ? 4U : 3U));
-                return status;
-            });
-        return status;
-    }
-
 private:
     struct Result {
         std::uint32_t error { };

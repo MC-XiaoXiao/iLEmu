@@ -257,12 +257,16 @@ int main()
     assert(state.insert_mach_port_set_member_locked(set_object, object));
     pump(); finish(a, 1); assert(wire.read(memory, 0x4000U)->data == name);
     kevent(a, mach_queue, true); finish(a, 1);
-    state.message_queue(object)->pop_front(); state.note_mach_message_dequeued_locked(object);
+    assert(state.mach_queue_locked(object)->select(
+        PendingMachReceive { }, state.clock.now()));
+    state.note_mach_message_dequeued_locked(object);
     kevent(a, mach_queue); assert(waiting(a));
     message = {}; message.bytes.resize(24U); message.destination = object;
     state.enqueue_mach_message_locked(object, std::move(message));
     pump(); finish(a, 1); assert(wire.read(memory, 0x4000U)->data == name);
-    state.message_queue(object)->pop_front(); state.note_mach_message_dequeued_locked(object);
+    assert(state.mach_queue_locked(object)->select(
+        PendingMachReceive { }, state.clock.now()));
+    state.note_mach_message_dequeued_locked(object);
     assert(state.extract_mach_port_set_member_locked(set_object, object)); pump();
     change(mach_queue, name, filter_mach_port, event_add | event_one_shot);
     kevent(a, mach_queue); assert(waiting(a));

@@ -112,58 +112,6 @@ std::uint32_t kernel_clock::Server::register_alarm_locked(
     return success;
 }
 
-std::optional<std::uint32_t> kernel_clock::Server::try_alarm_synchronous_locked(
-    AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::uint32_t clock_id,
-    std::span<const std::uint32_t> registers, std::uint32_t bits,
-    std::uint32_t reply_name, std::uint32_t receive_address)
-{
-    using namespace mach_support;
-    constexpr auto rpc_options = darwin::mach_message::option_send |
-                                 darwin::mach_message::option_receive |
-                                 darwin::mach_message::option_receive_timeout |
-                                 darwin::mach_message::option_receive_large;
-    if (clock_id != darwin::mach::clock::system_clock_id ||
-        bits != 0x80001513U || (registers[1] & 3U) != 3U ||
-        (registers[1] & ~rpc_options) != 0U || registers[2] != 60U ||
-        registers[3] < 44U || registers[4] != reply_name)
-        return std::nullopt;
-    const auto reply = resolve_name_with_right(
-        state, process.pid, reply_name, xnu::ipc::Right::Receive);
-    if (!reply || !state.mach_port_objects.contains(*reply) ||
-        state.mach_port_set_links_by_member.contains(*reply))
-        return std::nullopt;
-    const auto queue_empty = [&] {
-        const auto queue = state.message_queue(*reply);
-        return queue != nullptr && queue->empty();
-    }();
-    if (!queue_empty ||
-        state.mach_receive_waiters.first(*reply))
-        return std::nullopt;
-    std::array<std::byte, 60> bytes;
-    if (!memory.copy_out(registers[0], bytes))
-        return darwin::mach_message::send_invalid_data;
-    if (read_little_word(bytes, 24U) != 1U ||
-        (read_little_word(bytes, 36U) >> 16U) != 21U)
-        return std::nullopt;
-    const auto alarm_port = resolve_name_with_right(state, process.pid,
-        read_little_word(bytes, 28U), xnu::ipc::Right::Receive);
-    if (!alarm_port || *alarm_port == *reply ||
-        !state.mach_port_objects.contains(*alarm_port))
-        return std::nullopt;
-    // ipc_mqueue.c: an existing reply receiver precedes the combined receive.
-    state.mach_port_objects.make_send_once(*reply);
-    state.mach_port_objects.make_send_once(*alarm_port);
-    schedule_alarm_locked(state,
-        KernelSharedState::ClockAlarm { read_little_word(bytes, 48U),
-            *alarm_port, xnu::ipc::Right::SendOnce },
-        read_little_word(bytes, 52U), read_little_word(bytes, 56U));
-    constexpr std::array<std::uint32_t, 3> payload { 0U, 1U, 0U };
-    return mach_ipc::copyout_kernel_reply_locked(memory, state,
-        receive_address, reply_name, *reply, read_little_word(bytes, 20U),
-        payload);
-}
-
 std::optional<std::uint64_t> next_clock_alarm_deadline_locked(
     const KernelSharedState& state)
 {

@@ -66,7 +66,7 @@ Attributes::Result Attributes::evaluate_locked(KernelSharedState& state,
     if (!get) {
         if (flavor == 3U)
             return { static_cast<std::uint32_t>(
-                state.mach_port_objects.request_table(entry->object)->grow(value)) };
+                state.mach_port_objects.lock(entry->object)->requests.grow(value)) };
         if (flavor == 5U || flavor == 6U) {
             if (!state.mach_port_objects.set_importance_receiver(entry->object))
                 return { darwin::mach::invalid_argument };
@@ -76,7 +76,7 @@ Attributes::Result Attributes::evaluate_locked(KernelSharedState& state,
         } else {
             static_cast<void>(state.mach_port_objects.set_queue_limit(entry->object, value));
             if (value > port->queue_limit)
-                state.grant_mach_send_slots_locked(entry->object, value - port->queue_limit);
+                state.grant_mach_send_slots_locked(entry->object);
             state.notify_send_possible_locked(entry->object);
         }
         return result;
@@ -114,61 +114,4 @@ std::optional<std::uint32_t> Attributes::dispatch_locked(
         state, request, identifier, result.payload());
 }
 
-std::optional<Attributes::SynchronousReply> Attributes::try_synchronous_locked(
-    AddressSpace& memory, KernelSharedState& state,
-    const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers,
-    std::uint32_t bits, std::uint32_t reply_name, std::uint32_t receive_address)
-{
-    // The largest native inline input is17 words; most calls need only44/48
-    // bytes. Keep uncontended requests and replies on the stack.
-    constexpr std::uint32_t maximum_request_size = 44U + 17U * 4U;
-    const auto size = registers[2];
-    if (size < 44U || size > maximum_request_size)
-        return std::nullopt;
-    const auto identifier = memory.read32(registers[0] + 20U).value_or(0U);
-    const auto flavor = memory.read32(registers[0] + 36U).value_or(0U);
-    const auto capacity =
-        identifier == id(Routine::mach_port_get_attributes)
-            ? (flavor == 2U ? 88U
-                  : flavor == 3U
-                      ? 48U + 4U * std::min(memory.read32(registers[0] + 40U)
-                                                .value_or(0U),
-                                       (state.darwin_version >=
-                                           DarwinGeneration::Ios7)
-                                           ? 17U
-                                           : 10U)
-                      : 52U)
-            : 44U;
-    const auto destination = mach_ipc::validate_task_rpc_locked(state,
-        process, target_object, registers, bits, reply_name, size, capacity);
-    if (!destination)
-        return std::nullopt;
-    std::array<std::byte, maximum_request_size> storage;
-    const auto bytes = std::span { storage }.first(size);
-    if (!memory.copy_out(registers[0], bytes) || read_little_word(bytes, 16U) != 0U)
-        return std::nullopt;
-    state.mach_port_objects.make_send_once(destination->reply_object);
-    const auto result = evaluate_locked(state, destination->task_object, bytes);
-    // Raising a limit may wake blocked senders or produce SEND_POSSIBLE on
-    // this reply port. Preserve their order by falling back to its queue.
-    const auto queue_empty = [&] {
-        const auto queue = state.message_queue(destination->reply_object);
-        return queue != nullptr && queue->empty();
-    }();
-    const auto output_size = 32U + static_cast<std::uint32_t>(result.payload().size_bytes());
-    if (queue_empty &&
-        memory.accessible(receive_address, output_size, MemoryPermission::Write)) {
-        return SynchronousReply { mach_ipc::copyout_kernel_reply_locked<21>(
-            memory, state, receive_address, reply_name, destination->reply_object,
-            identifier, result.payload()) };
-    }
-    MachMessage request;
-    request.bytes.assign(bytes.begin(), bytes.end());
-    request.reply_object = destination->reply_object;
-    request.reply_right = xnu::ipc::Right::SendOnce;
-    static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
-        state, request, identifier, result.payload()));
-    return SynchronousReply { };
-}
 } // namespace ilemu::port_mig

@@ -8,7 +8,7 @@
 namespace ilemu::mach_transport {
 
 // After atomic header copyin, body errors destroy already copied rights.
-// Hold mach_mutex for this scope, including its destructor.
+// Run this scope, including its destructor, on the serial kernel boundary.
 class CopyinCleanup {
 public:
     CopyinCleanup(KernelSharedState& state,

@@ -12,7 +12,6 @@
 
 #include <array>
 #include <cstdint>
-#include <mutex>
 #include <optional>
 
 #include "../support.hpp"
@@ -39,20 +38,17 @@ CompatibilityKernel::create_guest_thread(
     // A reused slot must not inherit any previous syscall continuation.
     retire_thread_continuations(*processor);
     thread_ports_.erase(*processor);
-    {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        if (auto task =
-                shared_state_->task_thread_port_objects.find(process_.pid);
-            task != shared_state_->task_thread_port_objects.end()) {
-            if (const auto old_thread =
-                    task->second.find(static_cast<std::uint32_t>(*processor));
-                old_thread != task->second.end()) {
-                process_.thread_disk_io_policies.erase(old_thread->second);
-            }
+    if (auto task =
+            shared_state_->task_thread_port_objects.find(process_.pid);
+        task != shared_state_->task_thread_port_objects.end()) {
+        if (const auto old_thread =
+                task->second.find(static_cast<std::uint32_t>(*processor));
+            old_thread != task->second.end()) {
+            process_.thread_disk_io_policies.erase(old_thread->second);
         }
-        shared_state_->task_thread_port_objects.erase_slot(
-            process_.pid, static_cast<std::uint32_t>(*processor));
     }
+    shared_state_->task_thread_port_objects.erase_slot(
+        process_.pid, static_cast<std::uint32_t>(*processor));
 
     if (start_suspended && thread_runnable_handler_ &&
         !thread_runnable_handler_(
@@ -64,30 +60,22 @@ CompatibilityKernel::create_guest_thread(
         return std::nullopt;
     }
 
-    std::uint32_t port_object { };
+    const auto port_object = shared_state_->allocate_mach_object();
     std::uint32_t port_name { };
-    {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        port_object = shared_state_->allocate_mach_object();
-        if (shared_state_->mach_port_objects.create(port_object)) {
-
-            port_name =
-                shared_state_->mach_namespaces
-                    .copyout(process_.pid, port_object,
-                        xnu::ipc::type_mask(xnu::ipc::Right::Send))
-                    .value_or(0);
-            if (port_name != 0) {
-                shared_state_->task_thread_port_objects.set(process_.pid,
-                    static_cast<std::uint32_t>(*processor), port_object);
-            }
+    if (shared_state_->mach_port_objects.create(port_object)) {
+        port_name =
+            shared_state_->mach_namespaces
+                .copyout(process_.pid, port_object,
+                    xnu::ipc::type_mask(xnu::ipc::Right::Send))
+                .value_or(0);
+        if (port_name != 0) {
+            shared_state_->task_thread_port_objects.set(process_.pid,
+                static_cast<std::uint32_t>(*processor), port_object);
         }
     }
     if (port_name == 0) {
-        {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
-            if (port_object != 0)
-                remove_port_object_locked(*shared_state_, port_object);
-        }
+        if (port_object != 0)
+            remove_port_object_locked(*shared_state_, port_object);
         if (thread_terminate_handler_)
             static_cast<void>(
                 thread_terminate_handler_(process_.pid, *processor));

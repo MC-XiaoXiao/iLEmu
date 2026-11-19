@@ -8,15 +8,6 @@
 namespace ilemu::port_mig {
 class Rights {
 public:
-    struct SynchronousReply {
-        std::optional<std::uint32_t> received_status;
-    };
-    static std::optional<SynchronousReply> try_synchronous_locked(
-        AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers,
-        std::uint32_t bits, std::uint32_t reply_name,
-        std::uint32_t receive_address);
     static bool handles(std::uint32_t identifier);
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,

@@ -103,22 +103,18 @@ bool CompatibilityKernel::dispatch_mach_vm_memory_entry_message(
         return fail_kernel(kern_invalid_value);
     }
 
-    bool targets_current_task = false;
+    const auto targets_current_task =
+        target_task_for_object(*shared_state_, request.target_object) == process_.pid;
     std::optional<KernelSharedState::MachMemoryEntry> parent;
-    {
-        std::lock_guard lock { shared_state_->mach_mutex };
-        targets_current_task =
-            target_task_for_object(*shared_state_, request.target_object) == process_.pid;
-        if (*parent_name != 0) {
-            const auto object = resolve_name_with_right(*shared_state_,
-                process_.pid, *parent_name, xnu::ipc::Right::Send);
-            const auto entry =
-                object ? shared_state_->mach_memory_entries.find(*object)
-                       : shared_state_->mach_memory_entries.end();
-            if (entry == shared_state_->mach_memory_entries.end())
-                return fail_kernel(kern_invalid_argument);
-            parent = entry->second;
-        }
+    if (*parent_name != 0) {
+        const auto object = resolve_name_with_right(*shared_state_,
+            process_.pid, *parent_name, xnu::ipc::Right::Send);
+        const auto entry =
+            object ? shared_state_->mach_memory_entries.find(*object)
+                   : shared_state_->mach_memory_entries.end();
+        if (entry == shared_state_->mach_memory_entries.end())
+            return fail_kernel(kern_invalid_argument);
+        parent = entry->second;
     }
     if (!targets_current_task)
         return fail_kernel(kern_invalid_argument);
@@ -166,23 +162,18 @@ bool CompatibilityKernel::dispatch_mach_vm_memory_entry_message(
     if (registers[3] < success_reply_size)
         return fail_transport();
 
-    std::uint32_t object_name = 0;
-    std::uint32_t object_identifier = 0;
-    {
-        std::lock_guard lock { shared_state_->mach_mutex };
-        object_identifier = shared_state_->allocate_mach_object();
-        if (!shared_state_->mach_port_objects.create(object_identifier))
-            return fail_kernel(kern_resource_shortage);
+    const auto object_identifier = shared_state_->allocate_mach_object();
+    if (!shared_state_->mach_port_objects.create(object_identifier))
+        return fail_kernel(kern_resource_shortage);
 
-        shared_state_->mach_memory_entries.emplace(object_identifier, entry);
-        object_name = shared_state_->mach_namespaces
-                          .copyout(process_.pid, object_identifier,
-                              xnu::ipc::type_mask(xnu::ipc::Right::Send))
-                          .value_or(0);
-        if (object_name == 0) {
-            remove_port_object_locked(*shared_state_, object_identifier);
-            return fail_kernel(kern_resource_shortage);
-        }
+    shared_state_->mach_memory_entries.emplace(object_identifier, entry);
+    const auto object_name = shared_state_->mach_namespaces
+                                 .copyout(process_.pid, object_identifier,
+                                     xnu::ipc::type_mask(xnu::ipc::Right::Send))
+                                 .value_or(0);
+    if (object_name == 0) {
+        remove_port_object_locked(*shared_state_, object_identifier);
+        return fail_kernel(kern_resource_shortage);
     }
 
     const std::array<std::uint32_t, success_reply_size / sizeof(std::uint32_t)>

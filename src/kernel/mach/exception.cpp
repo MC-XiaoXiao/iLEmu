@@ -57,9 +57,9 @@ bool CompatibilityKernel::complete_cpu_exception(
     const auto processor = cpu.processor_id();
     if (completion.outcome == MachExceptionDelivery::Outcome::Waiting) {
         auto& record = thread_wait_record(processor);
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        auto& source = shared_state_->mach_queue_events[
-            exception_delivery_.reply_object(processor)];
+
+        const auto source = shared_state_->mach_queue_event_locked(
+            exception_delivery_.reply_object(processor));
         source.bind(shared_state_->io_events);
         record.service = [](WaitNode& node) {
             auto& waiting = static_cast<WaitRecord&>(node);

@@ -14,7 +14,6 @@
 #include "mach/mach_namespace.hpp"
 
 #include <cstdint>
-#include <mutex>
 
 namespace ilemu {
 
@@ -22,18 +21,15 @@ void CompatibilityKernel::dispatch_mach_thread_self_trap(Cpu& cpu)
 {
     const auto slot = static_cast<std::uint32_t>(cpu.processor_id());
     std::uint32_t name = xnu::ipc::null_name;
-    {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
-        const auto task =
-            shared_state_->task_thread_port_objects.find(process_.pid);
-        if (task != shared_state_->task_thread_port_objects.end()) {
-            const auto thread = task->second.find(slot);
-            if (thread != task->second.end()) {
-                name = shared_state_->mach_namespaces
-                           .copyout(process_.pid, thread->second,
-                               xnu::ipc::type_mask(xnu::ipc::Right::Send))
-                           .value_or(xnu::ipc::null_name);
-            }
+    const auto task =
+        shared_state_->task_thread_port_objects.find(process_.pid);
+    if (task != shared_state_->task_thread_port_objects.end()) {
+        const auto thread = task->second.find(slot);
+        if (thread != task->second.end()) {
+            name = shared_state_->mach_namespaces
+                       .copyout(process_.pid, thread->second,
+                           xnu::ipc::type_mask(xnu::ipc::Right::Send))
+                       .value_or(xnu::ipc::null_name);
         }
     }
     if (name != xnu::ipc::null_name)

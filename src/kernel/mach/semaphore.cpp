@@ -219,7 +219,6 @@ void CompatibilityKernel::wait_on_semaphore(Cpu& cpu, std::uint32_t wait_name,
     std::optional<std::uint32_t> wait_object;
     std::optional<std::uint32_t> signal_object;
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         wait_object = resolve_name_with_right(
             *shared_state_, process_.pid, wait_name, xnu::ipc::Right::Send);
         signal_object =

@@ -13,22 +13,12 @@ public:
         std::uint32_t error { };
         std::uint32_t name { };
     };
-    struct SynchronousReply {
-        std::optional<std::uint32_t> received_status;
-    };
 
     static bool handles(std::uint32_t identifier);
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
         MachMessage& request);
-    static std::optional<SynchronousReply> try_synchronous_locked(
-        AddressSpace& memory, KernelSharedState& state,
-        const ProcessContext& process, std::optional<std::uint32_t> target_object,
-        std::span<const std::uint32_t> registers,
-        std::uint32_t bits, std::uint32_t reply_name,
-        std::uint32_t receive_address);
-
-    // Hold mach_mutex and supply an active IPC space. Shared with direct traps.
+    // Own serial kernel dispatch and supply an active IPC space. Shared with direct traps.
     static Result allocate_locked(KernelSharedState& state, std::uint32_t task,
         std::uint32_t right, std::optional<std::uint32_t> name = std::nullopt);
     static std::uint32_t deallocate_locked(

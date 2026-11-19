@@ -19,7 +19,7 @@ public:
         std::optional<std::uint32_t> object;
     };
 
-    // Caller holds mach_mutex. A zero disposition leaves the opaque header
+    // Caller owns serial kernel dispatch. A zero disposition leaves the opaque header
     // word alone (including the pre-voucher ABI's reserved field).
     [[nodiscard]] static Result validate_locked(const KernelSharedState& state,
         std::uint32_t task, std::uint32_t destination, std::uint32_t reply,

@@ -57,7 +57,7 @@ void CompatibilityKernel::service_host_wait_completions()
             }
             assert(operation->committed);
         } else {
-            assert(record.kind == WaitKind::MachReceive || record.kind == WaitKind::ProcessImage || record.kind == WaitKind::FilePageFault ||
+            assert(record.kind == WaitKind::MachSend || record.kind == WaitKind::MachReceive || record.kind == WaitKind::ProcessImage || record.kind == WaitKind::FilePageFault ||
                 record.kind == WaitKind::AioSuspend || record.kind == WaitKind::FileRename);
         }
         shared_state_->waitq.clear_wait(record, WaitResult::Awakened);
@@ -154,14 +154,14 @@ void CompatibilityKernel::expire_thread_waits(std::uint64_t now)
             }
         }
         if (record->kind == WaitKind::MachSend) {
-            std::lock_guard lock { shared_state_->mach_mutex };
             const auto& ticket = std::get<PendingMachSend>(thread_waits_[record->processor]->continuation).ticket;
-            shared_state_->mach_send_waiters.interrupt(ticket,
-                KernelSharedState::MachSendWaiters::State::TimedOut);
+            const bool expired = shared_state_->mach_send_waiters.interrupt(ticket,
+                KernelSharedState::MachSendWaiters::State::TimedOut, now);
+            shared_state_->waitq.clear_wait(*record,
+                expired ? WaitResult::TimedOut : WaitResult::Awakened);
             continue;
         }
         if (record->kind == WaitKind::MachReceive) {
-            std::lock_guard lock { shared_state_->mach_mutex };
             const auto& receive = std::get<PendingMachReceive>(thread_waits_[record->processor]->continuation);
             auto& ticket = *shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence);
             if (ticket.state == KernelSharedState::MachReceiveWaiters::State::Waiting)
@@ -187,7 +187,6 @@ bool CompatibilityKernel::clear_thread_wait(std::size_t processor, WaitResult re
     const bool waiting = record.result == WaitResult::Waiting;
     if (record.kind == WaitKind::MachReceive) {
         // ipc_mqueue.c: only the selected IPC result wins an interrupted receive.
-        std::lock_guard lock { shared_state_->mach_mutex };
         const auto& receive = std::get<PendingMachReceive>(record.continuation);
         auto& ticket = *shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence);
         using State = KernelSharedState::MachReceiveWaiters::State;
@@ -209,12 +208,12 @@ bool CompatibilityKernel::clear_thread_wait(std::size_t processor, WaitResult re
         if (record.kind == WaitKind::Ulock)
             detach_ulock_wait(record);
         if (record.kind == WaitKind::MachSend) {
-            std::lock_guard lock { shared_state_->mach_mutex };
             shared_state_->mach_send_waiters.interrupt(
                 std::get<PendingMachSend>(record.continuation).ticket,
                 record.deadline && shared_state_->clock.now() >= *record.deadline
                     ? KernelSharedState::MachSendWaiters::State::TimedOut
-                    : KernelSharedState::MachSendWaiters::State::Interrupted);
+                    : KernelSharedState::MachSendWaiters::State::Interrupted,
+                shared_state_->clock.now());
         } else if (record.kind == WaitKind::SignalWait)
             finish_signal_wait(record, std::nullopt, darwin::error::interrupted);
         else

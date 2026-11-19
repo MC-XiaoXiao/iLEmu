@@ -19,7 +19,7 @@ public:
         return port && port->kernel_owned;
     }
 
-    // Caller holds mach_mutex. This is a read-only classification; ordinary
+    // Caller owns serial kernel dispatch. This is a read-only classification; ordinary
     // transport remains responsible for consuming rights and reporting errors.
     static bool matches_locked(const KernelSharedState& state,
         std::uint32_t pid, std::uint32_t name, std::uint32_t bits)

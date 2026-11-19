@@ -58,7 +58,15 @@ Mach RPC 不再因同进程其他线程存在挂起 receive 而一律进入慢�
 
 <!-- STAGE5_LOCK_REFINEMENT -->
 
-阶段 5 锁细化补充：待实现和验证后填写。
+阶段 5 锁细化补充：`NamespaceTable` 将 registry 和每个 task 的稳定 Space 分开；`LockedSpace` 保留 Space 所有权，多 task 按 PID 排序去重上锁，销毁后旧句柄不会附着到复用同一 PID 的新 Space。rights 的 lookup/change/contains 在同一 namespace 临界区完成，再释放 guard 产生通知或访问其他 namespace。对应 XNU `ipc_space.c:93` 的空间归属。
+
+每个 PortObject 与 IpcMqueue 共享 port mutex，短 registry 锁只取稳定对象；端口元数据、request table、FIFO 发送额度及 receive ticket 各自有明确归属。port set 保有 ready member 索引，生产者按 port→set 顺序发布；set 接收反向 try-lock 失败即释放并重试，不持 set 锁阻塞等待 port。receive 选取、移除和结果先提交，释放队列锁后再发布唤醒、rights copyout 或通知。拓扑校验先快照 ticket，再在队列锁外按 namespace→port 完成，消除旧的 port→namespace 反向路径。重复 deactivate、空 remove 和没有新增额度的 grant 不再递增 generation 或产生唤醒。
+
+普通 Mach send/receive、MIG、task/thread/VM 与名字解析 trap 已移除全局 `mach_mutex` 事务锁。串行内核边界继续拥有跨对象生命周期；宿主生产者只向保留的 mqueue 发布消息。线程 promotion、信号量状态、timer、graphics/device observer 仍使用各自既有保护域，设备观察仅在短作用域内持 `mach_mutex`。删除重复的直接 MIG response 编码及旧 receive-wait 路径，统一使用排队 transport。
+
+namespace/mqueue/port 定向测试覆盖不同对象并发、反向多空间锁序、销毁/重建与旧句柄、FIFO admission、精确 generation 和回调重入。独立 Release/IPO 构建（`../goal-stage5-build`）及 Mach transport、FileTable、multiplex、workqueue、HID、exception 产品链接回归全部通过；namespace/routes/mqueue/ports 独立套件也通过。日志为 `../runs/goal-stage5-build-{fixed,final}.log`、`goal-stage5-{transport,bundle,mach-suite}.log`。新增的 Release unused 与 mqueue aggregate 告警已修复，其余告警位于既有代码。
+
+`goal-stage5-iphone51-1` 120 秒正常退出，ready 请求 175，fork/vfork=95/4，spawn-setexec=90，svc=480924，cpu-ticks=8526265543，fsck/SpringBoard/151 请求=4.092/15.468/51.845 秒，RSS 峰值 4299712 KiB。对照保存基线的 98/4、93，差额是 CommCenter、backupd 和 mDNSResponderHelper 各一次；没有缺少基线服务名，另有三个 itunescloudd APS 名称。共同的 assistantd SIGKILL 和 fud SIGSEGV 仍在，未把工作量差异解释为确定提速。kernel-event-poll p95 均为 10 us 桶；event-delivery 样本由基线 2940945 降至 58923，说明来源驱动的完成减少了无效尝试。此处为单轮验证，最终统一参数中位数另列。
 
 ## XNU 语义对应
 

@@ -495,8 +495,7 @@ add_library(ilemu_kernel_mach_thread STATIC
     mach/thread/abort.cpp
     mach/thread/creation.cpp
     mach/thread/lifecycle.cpp
-    mach/thread/self.cpp
-    mach/thread/state.cpp)
+    mach/thread/self.cpp)
 add_library(iLEmu::kernel_mach_thread ALIAS
     ilemu_kernel_mach_thread)
 ilemu_configure_module(ilemu_kernel_mach_thread)

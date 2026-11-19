@@ -100,7 +100,7 @@ void CompatibilityKernel::begin_mach_receive(
                        : now + interval;
     }
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
+
         const auto receive_object =
             resolve_receive_object(*shared_state_, process_.pid, registers[4]);
         if (!receive_object) {
@@ -114,7 +114,7 @@ void CompatibilityKernel::begin_mach_receive(
             static_cast<std::int32_t>(registers[12]) == -31 && registers[2] == 0U &&
                 (registers[1] & darwin::mach_message::option_receive) != 0U &&
                 hid_event_system_hle_.is_event_consumer(process_.pid, cpu.processor_id()) };
-        if (const auto outcome = receive_mach_message_locked(pending, false, false)) {
+        if (const auto outcome = receive_mach_message_locked(pending, false)) {
             registers[0] = outcome->status;
             return;
         }
@@ -123,7 +123,7 @@ void CompatibilityKernel::begin_mach_receive(
         shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::MachReceive,
             { WaitKind::MachReceive, *receive_object }, deadline);
         shared_state_->mach_receive_waiters.wait(process_.pid, pending,
-            host_completions_, { record.processor, record.generation });
+            host_completions_, { record.processor, record.generation }, shared_state_->clock.now());
         subscribe_mach_receive_hid(record);
         if (pending.hid_delivery)
             shared_state_->hid_event_queue.notify_pending(record.pid, record.processor);
@@ -157,10 +157,20 @@ bool CompatibilityKernel::complete_mach_receive_wait(Cpu& cpu)
     const bool prepared = hid_event_system_hle_.prepare_pending_event(cpu, process_.pid, 0x80U);
     bool callback = false;
     {
-        std::lock_guard lock { shared_state_->mach_mutex };
-        auto& ticket = *shared_state_->mach_receive_waiters.find(receive.wait_queue_sequence);
-        if (ticket.state != KernelSharedState::MachReceiveWaiters::State::Waiting)
-            return deliver_pending_mach_locked(cpu, true);
+
+        auto ticket = shared_state_->mach_receive_waiters.handle(receive.wait_queue_sequence);
+        assert(ticket);
+        {
+            std::unique_lock queue_lock { ticket->queue->mutex };
+            if (ticket->state.load(std::memory_order_acquire) != KernelSharedState::MachReceiveWaiters::State::Waiting) {
+                queue_lock.unlock();
+                return deliver_pending_mach_locked(cpu, true);
+            }
+            // HID HLE competes with native delivery for the same waiter.
+            // Claim its FIFO entry before entering the guest callback.
+            ticket->queue->receivers.erase(receive.wait_queue_sequence);
+            ticket->state.store(KernelSharedState::MachReceiveWaiters::State::HidReserved, std::memory_order_release);
+        }
         if (prepared)
             callback = userland_hle_.dispatch(cpu, process_.pid, 0x80U);
         if (!callback) {
@@ -169,7 +179,12 @@ bool CompatibilityKernel::complete_mach_receive_wait(Cpu& cpu)
             wait_completions_.consume(record);
             shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::MachReceive,
                 event, deadline);
-            ticket.completion = { record.processor, record.generation };
+            {
+                const std::lock_guard queue_lock { ticket->queue->mutex };
+                ticket->completion = { record.processor, record.generation };
+                ticket->state.store(KernelSharedState::MachReceiveWaiters::State::Waiting, std::memory_order_release);
+            }
+            ticket->queue->add_receiver(ticket, shared_state_->clock.now());
             subscribe_mach_receive_hid(record);
         }
     }
@@ -183,7 +198,7 @@ bool CompatibilityKernel::complete_mach_receive_wait(Cpu& cpu)
 void CompatibilityKernel::post_mach_send(Cpu& cpu,
     MachMessage&& queued, std::uint32_t caller_header_size,
     mach_ipc::KobjectRoutine routine, bool kernel_service, std::optional<std::uint32_t> receive_address,
-    std::unique_lock<std::mutex>& mach_lock, bool scheduler_completion)
+    bool scheduler_completion)
 {
     auto& registers = cpu.registers();
     const auto wants_receive =
@@ -191,7 +206,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     auto remote_object = queued.destination;
     if (scheduler_completion && !shared_state_->mach_port_objects.contains(remote_object)) {
         discard_mach_message_rights_locked(*shared_state_, queued);
-        mach_lock.unlock();
+
         if (wants_receive)
             begin_mach_receive(cpu, receive_address);
         else
@@ -219,7 +234,10 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     for (const auto& transfer : queued.port_transfers)
         if (transfer.right == xnu::ipc::Right::Receive)
             transferred_receive = transfer.object;
-    bootstrap_service_name = observe_graphics_mach_send_locked(queued);
+    {
+        const std::lock_guard device_lock { shared_state_->mach_mutex };
+        bootstrap_service_name = observe_graphics_mach_send_locked(queued);
+    }
     service_source_create_path = audio_mach_source_path(message_id, ool_payloads);
     queued.destination = remote_object;
     queued.sender_pid = process_.pid;
@@ -332,8 +350,19 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         }
         mach_transport::trace_foreground_message(*shared_state_, output_, queued,
             process_.pid, cpu.processor_id(), registers[1], "send");
-        shared_state_->enqueue_mach_message_locked(
-            remote_object, std::move(queued));
+        const auto queue = shared_state_->mach_port_objects.queue(remote_object);
+        assert(queue);
+        if (queued.observer_key) {
+            const std::lock_guard device_lock { shared_state_->mach_mutex };
+            shared_state_->note_mach_graphics_message_locked(remote_object, queued);
+        }
+
+        const bool posted = queue->post(queued, shared_state_->clock.now());
+
+        if (!posted)
+            discard_mach_message_rights_locked(*shared_state_, queued);
+        else
+            shared_state_->notify_send_possible_locked(remote_object);
     }
     remote_owner = shared_state_->mach_port_objects.lookup(remote_object)
                        .value_or(xnu::ipc::PortObjectInfo { })
@@ -346,7 +375,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         local_pending_receiver =
             preferred_pending_mach_receiver_locked(remote_object);
     }
-    mach_lock.unlock();
+
 
     XnuThreadWakeResult receiver_wake_result { };
     // During event polling the candidate list is already a snapshot. A newly
@@ -413,10 +442,10 @@ bool CompatibilityKernel::complete_pending_mach_send(Cpu& cpu)
 {
     auto& record = *thread_waits_[cpu.processor_id()];
     assert(record.kind == WaitKind::MachSend && record.result != WaitResult::Waiting);
-    std::unique_lock mach_lock { shared_state_->mach_mutex };
+
     using State = KernelSharedState::MachSendWaiters::State;
     auto pending = std::get<PendingMachSend>(std::move(record.continuation));
-    const auto state = pending.ticket->state;
+    const auto state = pending.ticket->state.load(std::memory_order_acquire);
     wait_completions_.consume(record);
     record.continuation = std::monostate {};
     shared_state_->mach_send_waiters.retire(pending.ticket);
@@ -459,30 +488,25 @@ bool CompatibilityKernel::complete_pending_mach_send(Cpu& cpu)
     if (state == State::Cancelled)
         return true;
     post_mach_send(cpu, std::move(message), pending.caller_header_size, pending.routine, false,
-        pending.receive_address, mach_lock, true);
+        pending.receive_address, true);
     const auto receive_pending = thread_wait_kind(cpu.processor_id()) == WaitKind::MachReceive;
     return !receive_pending;
 }
 
 void KernelSharedState::grant_mach_send_slots_locked(
-    std::uint32_t object, std::size_t slots)
+    std::uint32_t object)
 {
-    if (mach_send_waiters.grant(object, slots, clock.now()))
-        mach_queue_generation.note_enqueue(object);
+    mach_send_waiters.grant(object, clock.now());
 }
 
 void KernelSharedState::cancel_mach_sends_locked(
     std::uint32_t task, std::optional<std::uint32_t> processor)
 {
-    mach_send_waiters.cancel(task, processor, [&](auto& ticket) {
+    mach_send_waiters.cancel(task, processor, clock.now(), [&](auto& ticket) {
         discard_mach_message_rights_locked(*this, ticket.message);
         ticket.message = { };
         const auto port = mach_port_objects.lookup(ticket.destination);
         if (port && !mach_ports_being_removed.contains(ticket.destination)) {
-            const auto count = mach_message_count_locked(ticket.destination);
-            if (count < port->queue_limit)
-                grant_mach_send_slots_locked(
-                    ticket.destination, port->queue_limit - count);
             notify_send_possible_locked(ticket.destination);
         }
     });

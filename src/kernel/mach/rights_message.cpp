@@ -102,7 +102,7 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
             if (!valid_wire) {
                 kernel_result = darwin::mach::invalid_argument;
             } else {
-                std::lock_guard mach_lock { shared_state_->mach_mutex };
+
                 const auto target = target_task_for_object(*shared_state_, request.target_object);
                 const auto semaphore_object =
                     resolve_name_with_right(*shared_state_, process_.pid,
@@ -179,7 +179,7 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
                                 .request_offset)
                     .value_or(0xffffffffU));
             if (policy <= 7 && initial_value >= 0) {
-                std::lock_guard mach_lock { shared_state_->mach_mutex };
+
                 // semaphore_create(task, ...) charges the semaphore to the
                 // named task, not necessarily to the caller. Keep the owner
                 // identity in sync with XNU so task teardown can terminate
@@ -217,7 +217,7 @@ bool CompatibilityKernel::dispatch_mach_rights_message(
             }
         }
         if (port != 0 && !port_already_copied_out) {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
+
             port = shared_state_->mach_namespaces
                        .copyout(process_.pid, port,
                            xnu::ipc::type_mask(xnu::ipc::Right::Send))
@@ -433,94 +433,4 @@ std::optional<std::uint32_t> Rights::reply_extracted_locked(
 } // namespace ilemu::port_mig
 
 namespace ilemu::port_mig {
-std::optional<Rights::SynchronousReply> Rights::try_synchronous_locked(
-    AddressSpace& memory, KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
-    std::span<const std::uint32_t> registers, std::uint32_t bits,
-    std::uint32_t reply_name, std::uint32_t receive_address)
-{
-    const auto identifier = memory.read32(registers[0] + 20U).value_or(0U);
-    const auto inserting = identifier == id(Routine::mach_port_insert_right);
-    const auto size = inserting ? 52U : 40U;
-    const auto capacity = inserting ? 44U : 48U;
-    const auto destination = mach_ipc::validate_task_rpc_locked(state,
-        process, target_object, registers, bits, reply_name, size, capacity, inserting);
-    if (!destination)
-        return std::nullopt;
-    std::array<std::byte, 52> storage;
-    const auto bytes = std::span { storage }.first(size);
-    if (!memory.copy_out(registers[0], bytes) || read_little_word(bytes, 16U) != 0U)
-        return std::nullopt;
-    const auto task = state.task_port_pids.at(destination->task_object);
-    const auto target = state.processes.find(task);
-    if (target == state.processes.end() || target->second.exited ||
-        !state.mach_namespaces.contains_task(task))
-        return std::nullopt;
-    const auto disposition = inserting
-        ? (read_little_word(bytes, 36U) >> 16U) & 0xffU
-        : read_little_word(bytes, 36U);
-    // Keep destructive transfers and malformed descriptors on ordinary IPC.
-    // COPY/MAKE cover the frequent synchronous calls without heap messages.
-    if (disposition != 19U && disposition != 20U && disposition != 21U)
-        return std::nullopt;
-    const auto name = read_little_word(bytes, inserting ? 28U : 32U);
-    if (inserting && (read_little_word(bytes, 24U) != 1U ||
-                         (read_little_word(bytes, 36U) >> 24U) != 0U ||
-                         !mach_transport::PortCopyin { state, process.pid }.capture(
-                             name, disposition, 28U)))
-        return std::nullopt;
-    state.mach_port_objects.make_send_once(destination->reply_object);
-    const auto copied = inserting ? Copyin { }
-        : name == xnu::ipc::null_name || name == xnu::ipc::dead_name
-            ? Copyin { darwin::mach::invalid_right, { } }
-            : copyin_locked(state, task, name, disposition);
-    const auto error = inserting
-        ? insert_locked(state, process.pid, task, read_little_word(bytes, 48U),
-              name, disposition)
-        : copied.error;
-    const auto complex = !inserting && error == 0U;
-    const auto reply_object = destination->reply_object;
-    const auto queue_empty = [&] {
-        const auto queue = state.message_queue(reply_object);
-        return queue != nullptr && queue->empty();
-    }();
-    if (resolve_name_with_right(state, process.pid, reply_name,
-            xnu::ipc::Right::Receive) == reply_object &&
-        state.mach_port_objects.contains(reply_object) &&
-        queue_empty &&
-        memory.accessible(receive_address, capacity, MemoryPermission::Write)) {
-        std::optional<std::uint32_t> result_name { 0U };
-        if (complex) {
-            const auto& token = *copied.right;
-            result_name = token.right == xnu::ipc::Right::DeadName
-                ? xnu::ipc::dead_name
-                : mach_transport::PortCopyout { state, process.pid }(
-                      token.object, token.right);
-        }
-        if (result_name) {
-            const std::array<std::uint32_t, 4> payload = complex
-                ? std::array<std::uint32_t, 4> { 1U, *result_name, 0U,
-                      darwin::mig_wire::port_descriptor_metadata(
-                          darwin::mig_wire::received_port_disposition(disposition)) }
-                : std::array<std::uint32_t, 4> { 0U, 1U, error, 0U };
-            if (complex) release_locked(state, *copied.right, true);
-            return SynchronousReply { mach_ipc::copyout_kernel_reply_locked(
-                memory, state, receive_address, reply_name, reply_object,
-                identifier, std::span { payload }.first(complex ? 4U : 3U), complex) };
-        }
-    }
-    // Notification delivery can populate the reply queue during mutation.
-    // Never overtake it; retain the same captured result in the queued reply.
-    MachMessage request;
-    request.bytes.assign(bytes.begin(), bytes.end());
-    request.reply_object = reply_object;
-    request.reply_right = xnu::ipc::Right::SendOnce;
-    if (complex) {
-        static_cast<void>(reply_extracted_locked(state, request, identifier, *copied.right));
-    } else {
-        const std::uint32_t payload[] { 0U, 1U, error };
-        static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
-            state, request, identifier, payload));
-    }
-    return SynchronousReply { };
-}
 } // namespace ilemu::port_mig

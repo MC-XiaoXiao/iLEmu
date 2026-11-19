@@ -96,34 +96,5 @@ std::optional<std::uint32_t> Deallocation::dispatch_locked(AddressSpace& memory,
         state, request, identifier, std::array { 0U, 1U, result });
 }
 
-std::optional<std::uint32_t> Deallocation::try_synchronous_locked(AddressSpace& memory,
-    Cpu& cpu, KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
-    std::span<const std::uint32_t> registers, std::uint32_t bits,
-    std::uint32_t reply_name, std::uint32_t receive_address, std::uint32_t identifier)
-{
-    const auto width = mach_vm_support::MachVmWireFormat::for_interface(
-        identifier == 4801U, state.darwin_version)
-                           .address_size();
-    const auto request_size = 32U + 2U * width;
-    constexpr auto reply_with_trailer = 44U;
-    const auto destination = mach_ipc::validate_task_rpc_locked(state,
-        process, target_object, registers, bits, reply_name, request_size, reply_with_trailer);
-    if (!destination || !memory.accessible(
-            receive_address, reply_with_trailer, MemoryPermission::Write))
-        return std::nullopt;
-    std::array<std::byte, 48> storage;
-    const auto bytes = std::span { storage }.first(request_size);
-    if (!memory.copy_out(registers[0], bytes))
-        return darwin::mach_message::send_invalid_data;
-    if (read_little_word(bytes, 16U) != 0U)
-        return std::nullopt;
-    // Deallocation can remove the reply buffer itself. Once it executes,
-    // return copyout's error without dispatching the operation a second time.
-    const auto result = evaluate_locked(
-        memory, cpu, state, process.pid, destination->task_object, bytes);
-    state.mach_port_objects.make_send_once(destination->reply_object);
-    return mach_ipc::copyout_kernel_reply_locked<3>(memory, state, receive_address,
-        reply_name, destination->reply_object, identifier, std::array { 0U, 1U, result });
-}
 } // namespace vm_mig
 } // namespace ilemu

@@ -24,7 +24,6 @@ CompatibilityKernel::receive_kevent_mach_message(
         registration.extension[1] > UINT32_MAX)
         return MachReceiveResult { darwin::mach_message::receive_invalid_data };
 
-    const std::lock_guard mach_lock { shared_state_->mach_mutex };
     const auto name = static_cast<std::uint32_t>(registration.ident);
     const auto object = mach_support::resolve_receive_object(
         *shared_state_, process_.pid, name);
@@ -54,7 +53,7 @@ CompatibilityKernel::receive_kevent_mach_message(
     };
     // Leave an older blocked Mach receiver's FIFO position intact. An empty
     // queue returns no kevent; this transient receive never enters the wait map.
-    return receive_mach_message_locked(receive, false, waking_blocked_receiver);
+    return receive_mach_message_locked(receive, waking_blocked_receiver);
 }
 
 } // namespace ilemu

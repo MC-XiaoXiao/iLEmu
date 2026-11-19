@@ -51,34 +51,4 @@ std::optional<std::uint32_t> Allocation::dispatch_locked(AddressSpace& memory,
         state, request, identifier, result.payload());
 }
 
-std::optional<std::uint32_t> Allocation::try_synchronous_locked(
-    AddressSpace& memory, KernelSharedState& state, const ProcessContext& process, std::optional<std::uint32_t> target_object,
-    std::span<const std::uint32_t> registers, std::uint32_t bits,
-    std::uint32_t reply_name, std::uint32_t receive_address, std::uint32_t identifier)
-{
-    const auto width = mach_vm_support::MachVmWireFormat::for_interface(
-        identifier == 4800U, state.darwin_version)
-                           .address_size();
-    const auto request_size = 36U + 2U * width;
-    const auto reply_with_trailer = 44U + width;
-    const auto destination = mach_ipc::validate_task_rpc_locked(state,
-        process, target_object, registers, bits, reply_name, request_size, reply_with_trailer);
-    if (!destination || !memory.accessible(
-            receive_address, reply_with_trailer, MemoryPermission::Write))
-        return std::nullopt;
-    std::array<std::byte, 52> storage;
-    const auto bytes = std::span { storage }.first(request_size);
-    if (!memory.copy_out(registers[0], bytes))
-        return darwin::mach_message::send_invalid_data;
-    if (read_little_word(bytes, 16U) != 0U)
-        return std::nullopt;
-    // No fallback is possible after allocation: a short/unwritable receive
-    // buffer uses queued IPC from the outset and must not allocate twice.
-    const auto result = evaluate_locked(
-        memory, state, process.pid, destination->task_object, bytes);
-    state.mach_port_objects.make_send_once(destination->reply_object);
-    return mach_ipc::copyout_kernel_reply_locked<5>(memory, state,
-        receive_address, reply_name, destination->reply_object,
-        identifier, result.payload());
-}
 } // namespace ilemu::vm_mig

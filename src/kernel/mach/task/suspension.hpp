@@ -12,8 +12,8 @@
 namespace ilemu::task_mig {
 // XNU task.c: task_suspend/task_resume (792, 1699, 2050, 2422, 2782),
 // and ipc_kmsg.c: ipc_kmsg_copyout_object (2782).
-// Caller holds mach_mutex. All user holds together own one scheduler hold;
-// SIGSTOP and individual thread suspensions remain independent.
+// Caller owns serial kernel dispatch. All user holds together own one
+// scheduler hold; SIGSTOP and individual thread suspensions remain independent.
 class Suspension {
 public:
     enum class Hold { Legacy, Pid, Token };

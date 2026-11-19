@@ -156,7 +156,6 @@ bool CompatibilityKernel::dispatch_mach_vm_map_message(
     bool targets_current_task = false;
     std::optional<KernelSharedState::MachMemoryEntry> entry;
     if (result == kern_success) {
-        std::lock_guard lock { shared_state_->mach_mutex };
         targets_current_task =
             target_task_for_object(*shared_state_, request.target_object) == process_.pid;
         if (*object_name != 0) {

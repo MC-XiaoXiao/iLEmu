@@ -168,9 +168,7 @@ void CompatibilityKernel::dispatch_mach_message(
     }
     const auto routine = mach_ipc::kobject_routine(*message_id);
     std::optional<std::uint32_t> target_object;
-    std::unique_lock rpc_lock { shared_state_->mach_mutex, std::defer_lock };
     if (routine != mach_ipc::KobjectRoutine::Unknown) {
-        rpc_lock.lock();
         const auto destination_disposition = *bits & 0xffU;
         const auto destination_right = right_for_disposition(destination_disposition);
         const auto source_right = source_right_for_disposition(destination_disposition);
@@ -190,229 +188,38 @@ void CompatibilityKernel::dispatch_mach_message(
     // below until those providers expose separate reply storage.
     const auto separate_receive = wants_receive && receive_address &&
         *receive_address != message_address;
-    bool clock_service_request = false;
-    if (wants_send && (routine == mach_ipc::KobjectRoutine::Clock)) {
-        const auto object = target_object;
-        const auto clock =
-            object ? kernel_clock::Server::identify(*object, *message_id)
-                   : std::nullopt;
-        clock_service_request = clock.has_value();
-        if (clock) {
-            const auto result =
-                *message_id == xnu::mig::clock::id(
-                                   xnu::mig::clock::Routine::clock_alarm)
-                    ? kernel_clock::Server::try_alarm_synchronous_locked(
-                          memory_, *shared_state_, process_, *clock, registers,
-                          *bits, *local_port,
-                          receive_address.value_or(message_address))
-                    : kernel_clock::Server::try_synchronous_locked(memory_,
-                          *shared_state_, process_, *clock, registers, *bits,
-                          *local_port,
-                          receive_address.value_or(message_address));
-            if (result) {
-                registers[0] = *result;
-                return;
-            }
-        }
-    }
-    const auto host_service_request = (routine == mach_ipc::KobjectRoutine::HostServices);
-    if (wants_send && host_service_request) {
-        const auto object = target_object;
-        if (object == mach_task_identity::initial_host_self_name) {
-            const auto result = host_mig::ServicePorts::try_synchronous_locked(
-                memory_, *shared_state_, process_, target_object, registers, *bits, *local_port,
-                receive_address.value_or(message_address));
-            if (result) {
-                registers[0] = *result;
-                return;
-            }
-        }
-    }
-    const bool special_port_query = *message_id ==
-        xnu::mig::task::id(xnu::mig::task::Routine::task_get_special_port);
-    if ((routine == mach_ipc::KobjectRoutine::TaskEnumeration) || special_port_query) {
-        bool enqueued = false;
-        {
-            if (special_port_query) {
-                const auto result = task_mig::SpecialPorts::try_synchronous_locked(
-                    memory_, *shared_state_, process_, target_object, registers, *bits, *local_port,
-                    receive_address.value_or(message_address));
-                if (result) {
-                    registers[0] = *result;
-                    return;
-                }
-            } else {
-                enqueued = task_mig::Enumeration::try_synchronous_enqueue_locked(
-                    memory_, *shared_state_, process_, target_object, registers, *bits, *local_port);
-            }
-        }
-        if (enqueued) {
-            rpc_lock.unlock();
-            begin_mach_receive(cpu, receive_address);
-            return;
-        }
-    }
-    const bool vm_memory_request = (routine == mach_ipc::KobjectRoutine::VmAllocate) ||
-                                   (routine == mach_ipc::KobjectRoutine::VmDeallocate) ||
-                                   (routine == mach_ipc::KobjectRoutine::VmProtect);
-    if (vm_memory_request) {
-        const auto result = (routine == mach_ipc::KobjectRoutine::VmAllocate)
-            ? vm_mig::Allocation::try_synchronous_locked(memory_, *shared_state_,
-                  process_, target_object, registers, *bits, *local_port,
-                  receive_address.value_or(message_address), *message_id)
-            : (routine == mach_ipc::KobjectRoutine::VmProtect)
-            ? vm_mig::Protection::try_synchronous_locked(memory_, cpu, *shared_state_,
-                  process_, target_object, registers, *bits, *local_port,
-                  receive_address.value_or(message_address), *message_id)
-            : vm_mig::Deallocation::try_synchronous_locked(memory_, cpu, *shared_state_,
-                  process_, target_object, registers, *bits, *local_port,
-                  receive_address.value_or(message_address), *message_id);
-        if (result) {
-            registers[0] = *result;
-            return;
-        }
-    }
-    const bool task_service_request = (routine == mach_ipc::KobjectRoutine::TaskTrace) ||
-                                      (routine == mach_ipc::KobjectRoutine::TaskLifecycle) ||
-                                      (routine == mach_ipc::KobjectRoutine::TaskEnumeration) ||
-                                      (routine == mach_ipc::KobjectRoutine::TaskSpecial);
-    const bool thread_policy_request = (routine == mach_ipc::KobjectRoutine::ThreadPolicy);
-    const bool thread_information_request = (routine == mach_ipc::KobjectRoutine::ThreadInformation);
-    if (thread_information_request) {
-        const auto result = thread_mig::Information::try_synchronous_locked(memory_,
-            *shared_state_, process_, target_object, registers, *bits, *local_port,
-            receive_address.value_or(message_address), thread_statistics_query_);
-        if (result) {
-            registers[0] = *result;
-            return;
-        }
-    }
-    const bool port_query_request = (routine == mach_ipc::KobjectRoutine::PortQueries);
-    const bool port_notification_request = (routine == mach_ipc::KobjectRoutine::PortNotifications);
-    const bool port_rights_request = (routine == mach_ipc::KobjectRoutine::PortRights);
-    const bool port_lifecycle_request = (routine == mach_ipc::KobjectRoutine::PortLifecycle);
-    const bool port_attributes_request = (routine == mach_ipc::KobjectRoutine::PortAttributes);
-    if (port_attributes_request) {
-        std::optional<port_mig::Attributes::SynchronousReply> reply;
-        {
-            reply = port_mig::Attributes::try_synchronous_locked(memory_,
-                *shared_state_, process_, target_object, registers, *bits, *local_port,
-                receive_address.value_or(message_address));
-        }
-        if (reply) {
-            if (reply->received_status) registers[0] = *reply->received_status;
-            else { rpc_lock.unlock(); begin_mach_receive(cpu, receive_address); }
-            return;
-        }
-    }
-    if (port_rights_request) {
-        std::optional<port_mig::Rights::SynchronousReply> reply;
-        {
-            reply = port_mig::Rights::try_synchronous_locked(memory_,
-                *shared_state_, process_, target_object, registers, *bits, *local_port,
-                receive_address.value_or(message_address));
-        }
-        if (reply) {
-            if (reply->received_status) registers[0] = *reply->received_status;
-            else { rpc_lock.unlock(); begin_mach_receive(cpu, receive_address); }
-            return;
-        }
-    }
-    if (port_lifecycle_request) {
-        std::optional<port_mig::Lifecycle::SynchronousReply> reply;
-        {
-            reply = port_mig::Lifecycle::try_synchronous_locked(memory_,
-                *shared_state_, process_, target_object, registers, *bits, *local_port,
-                receive_address.value_or(message_address));
-        }
-        if (reply) {
-            if (reply->received_status) registers[0] = *reply->received_status;
-            else { rpc_lock.unlock(); begin_mach_receive(cpu, receive_address); }
-            return;
-        }
-    }
-    if (port_notification_request) {
-        std::optional<port_mig::Notifications::SynchronousReply> reply;
-        {
-            reply = port_mig::Notifications::try_synchronous_locked(
-                memory_, *shared_state_, process_, target_object, registers, *bits, *local_port,
-                receive_address.value_or(message_address));
-        }
-        if (reply) {
-            if (reply->received_status)
-                registers[0] = *reply->received_status;
-            else {
-                rpc_lock.unlock();
-                begin_mach_receive(cpu, receive_address);
-            }
-            return;
-        }
-    }
-    if (!separate_receive && port_query_request) {
-        const auto result = port_mig::Queries::try_synchronous_locked(memory_,
-            *shared_state_, process_, target_object, registers, *bits,
-            *local_port, *message_id);
-        if (result) {
-            registers[0] = *result;
-            return;
-        }
-    }
-    const auto host_information_request = (routine == mach_ipc::KobjectRoutine::HostInformation);
-    if (wants_send && host_information_request) {
-        const auto result = host_mig::Information::try_synchronous_locked(
-            memory_, *shared_state_, process_, target_object, virtual_processor_count_,
-            device_model_.memory.usable_ram_bytes, registers, *bits, *local_port,
-            receive_address.value_or(message_address));
-        if (result) {
-            registers[0] = *result;
-            return;
-        }
-    }
-    const bool port_membership_request = (routine == mach_ipc::KobjectRoutine::PortMembership);
-    if (port_membership_request) {
-        std::optional<port_mig::Membership::SynchronousReply> reply;
-        {
-            reply = port_mig::Membership::try_synchronous_locked(memory_,
-                *shared_state_, process_, target_object, registers, *bits, *local_port,
-                receive_address.value_or(message_address));
-        }
-        if (reply) {
-            if (reply->received_status) registers[0] = *reply->received_status;
-            else { rpc_lock.unlock(); begin_mach_receive(cpu, receive_address); }
-            return;
-        }
-    }
-    const bool port_context_request = (routine == mach_ipc::KobjectRoutine::PortContext);
-    if (port_context_request) {
-        const auto result = port_mig::Context::try_synchronous_locked(memory_,
-            *shared_state_, process_, target_object, registers, *bits, *local_port,
-            receive_address.value_or(message_address));
-        if (result) {
-            registers[0] = *result;
-            return;
-        }
-    }
-    const bool task_information_request = (routine == mach_ipc::KobjectRoutine::TaskInformation);
-    if (task_information_request) {
-        const auto result = task_mig::Information::try_synchronous_locked(memory_,
-            *shared_state_, process_, target_object, registers, *bits, *local_port,
-            receive_address.value_or(message_address), task_memory_statistics_query_, task_statistics_query_);
-        if (result) {
-            registers[0] = *result;
-            return;
-        }
-    }
-    if (rpc_lock.owns_lock())
-        rpc_lock.unlock();
-    // Every optimized RPC above requires an exact voucher-free header. Keep
-    // voucher preflight off those hot paths, but before the legacy providers
-    // and before ordinary IPC commits any destination or reply rights.
+    // All kernel MIG replies enter the same mqueue transaction as ordinary
+    // sends. Separate empty-queue probes followed by direct scalar copyout can
+    // overtake a producer between queue selection and copyout.
+    const bool clock_service_request = target_object &&
+        kernel_clock::Server::identify(*target_object, *message_id).has_value();
+    const bool host_service_request = routine == mach_ipc::KobjectRoutine::HostServices;
+    const bool vm_memory_request = routine == mach_ipc::KobjectRoutine::VmAllocate ||
+        routine == mach_ipc::KobjectRoutine::VmDeallocate ||
+        routine == mach_ipc::KobjectRoutine::VmProtect;
+    const bool task_service_request = routine == mach_ipc::KobjectRoutine::TaskTrace ||
+        routine == mach_ipc::KobjectRoutine::TaskLifecycle ||
+        routine == mach_ipc::KobjectRoutine::TaskEnumeration ||
+        routine == mach_ipc::KobjectRoutine::TaskSpecial;
+    const bool thread_policy_request = routine == mach_ipc::KobjectRoutine::ThreadPolicy;
+    const bool thread_information_request = routine == mach_ipc::KobjectRoutine::ThreadInformation;
+    const bool port_query_request = routine == mach_ipc::KobjectRoutine::PortQueries;
+    const bool port_notification_request = routine == mach_ipc::KobjectRoutine::PortNotifications;
+    const bool port_rights_request = routine == mach_ipc::KobjectRoutine::PortRights;
+    const bool port_lifecycle_request = routine == mach_ipc::KobjectRoutine::PortLifecycle;
+    const bool port_attributes_request = routine == mach_ipc::KobjectRoutine::PortAttributes;
+    const bool host_information_request = routine == mach_ipc::KobjectRoutine::HostInformation;
+    const bool port_membership_request = routine == mach_ipc::KobjectRoutine::PortMembership;
+    const bool port_context_request = routine == mach_ipc::KobjectRoutine::PortContext;
+    const bool task_information_request = routine == mach_ipc::KobjectRoutine::TaskInformation;
+    // Voucher preflight precedes legacy providers and ordinary IPC before
+    // any destination or reply right is committed.
     if (wants_send && (*bits & 0x001f0000U) != 0U) {
         const auto voucher_name = memory_.read32(
             message_address + darwin::mig_wire::header_voucher_offset);
         std::uint32_t error = darwin::mach_message::send_invalid_data;
         if (voucher_name) {
-            const std::lock_guard lock { shared_state_->mach_mutex };
+
             error = mach_transport::VoucherHeader::validate_locked(*shared_state_,
                 process_.pid, *remote_port, *local_port, *bits, *voucher_name).error;
         }
@@ -428,7 +235,7 @@ void CompatibilityKernel::dispatch_mach_message(
         !port_notification_request && !port_lifecycle_request && !port_rights_request &&
         !(routine == mach_ipc::KobjectRoutine::PortGuarded) && !port_attributes_request && !port_membership_request && !port_context_request && !task_information_request) {
         const auto is_bootstrap_port = [&] {
-            std::lock_guard lock { shared_state_->mach_mutex };
+
             const auto task = mach_task_identity::control_port_locked(*shared_state_, process_);
             const auto bootstrap = mach_task_identity::special_port_locked(*shared_state_, task, 4U);
             return bootstrap != xnu::ipc::null_name &&
@@ -438,7 +245,7 @@ void CompatibilityKernel::dispatch_mach_message(
             *local_port, *message_id, target_object };
         const auto kernel_destination = [&] {
             if (!wants_send) return false;
-            const std::lock_guard lock { shared_state_->mach_mutex };
+
             if (routine != mach_ipc::KobjectRoutine::Unknown)
                 return mach_transport::KernelDestination::matches_target_locked(
                     *shared_state_, target_object);
@@ -460,8 +267,6 @@ void CompatibilityKernel::dispatch_mach_message(
                     return dispatch_mach_exception_ports_message(cpu, request);
                 case mach_ipc::KobjectRoutine::ThreadLifecycle:
                     return dispatch_mach_thread_lifecycle_message(cpu, request);
-                case mach_ipc::KobjectRoutine::ThreadState:
-                    return dispatch_mach_thread_state_message(cpu, request);
                 case mach_ipc::KobjectRoutine::TaskLegacy:
                     return dispatch_mach_task_vm_message(cpu, request);
                 case mach_ipc::KobjectRoutine::Semaphore:
@@ -558,7 +363,7 @@ void CompatibilityKernel::dispatch_mach_message(
             // self-owned case; child requests continue to route to their provider.
             std::uint32_t job_name = 0U;
             {
-                std::lock_guard mach_lock { shared_state_->mach_mutex };
+
                 const auto object = shared_state_->mach_namespaces.resolve(
                     process_.pid, *remote_port);
                 const auto port = object
@@ -632,7 +437,7 @@ void CompatibilityKernel::dispatch_mach_message(
                 std::uint32_t service_name_in_task = 0;
                 std::uint32_t service_object = 0;
                 {
-                    std::lock_guard mach_lock { shared_state_->mach_mutex };
+
                     const auto generation =
                         shared_state_->bootstrap_service_generations.find(
                             *service_name);
@@ -697,7 +502,7 @@ void CompatibilityKernel::dispatch_mach_message(
         if (media_library_service::is_request_identifier(*message_id)) {
             bool media_service = false;
             {
-                std::lock_guard mach_lock { shared_state_->mach_mutex };
+
                 const auto destination = shared_state_->mach_namespaces.resolve(
                     process_.pid, *remote_port);
                 const auto service = shared_state_->bootstrap_service_objects.find(
@@ -806,7 +611,7 @@ void CompatibilityKernel::dispatch_mach_message(
         if (bytes && mach_ipc::normalize_send_header(*bytes, registers[2], *bits)) {
             const auto descriptor_table = mach_transport::preflight_copyin_descriptors(*bytes);
             const auto& descriptors = descriptor_table.descriptors;
-            std::unique_lock mach_lock { shared_state_->mach_mutex };
+
             const auto voucher_name =
                 read_little_word(*bytes, darwin::mig_wire::header_voucher_offset);
             const auto voucher = mach_transport::VoucherHeader::validate_locked(
@@ -872,9 +677,8 @@ void CompatibilityKernel::dispatch_mach_message(
                     (registers[1] & darwin::mach_message::option_send_timeout) == 0 ||
                     registers[5] != 0)
                     return false;
-                const auto port = shared_state_->mach_port_objects.lookup(remote_object);
-                const auto depth = shared_state_->mach_message_count_locked(remote_object);
-                return port && depth >= port->queue_limit;
+                const auto queue = shared_state_->mach_port_objects.queue(remote_object);
+                return queue && queue->full();
             };
             const auto arm_send_possible = [&] {
                 if ((registers[1] & darwin::mach_message::option_send_notify) == 0U)
@@ -895,7 +699,7 @@ void CompatibilityKernel::dispatch_mach_message(
                 *local_port == xnu::ipc::null_name &&
                 read_little_word(*bytes, darwin::mig_wire::header_voucher_offset) == 0U;
             if (simple_copy_send && immediate_send_timeout()) {
-                // Admission just validated the live destination under mach_mutex.
+                // Admission just validated the live destination in the sender namespace.
                 const auto name = shared_state_->mach_namespaces.copyout(
                     process_.pid, remote_object, xnu::ipc::type_mask(xnu::ipc::Right::Send));
                 write_little_word(*bytes, darwin::mig_wire::header_bits_offset,
@@ -1244,7 +1048,7 @@ void CompatibilityKernel::dispatch_mach_message(
                     // send timeout, and proceeds with any requested receive.
                     if (circular) {
                         cleanup.discard();
-                        mach_lock.unlock();
+
                         if (wants_receive)
                             begin_mach_receive(cpu, receive_address);
                         else
@@ -1270,13 +1074,9 @@ void CompatibilityKernel::dispatch_mach_message(
                         *shared_state_, queued, registers[1], registers[6]);
                     mach_transport::copyin_message_importance(
                         *shared_state_, process_, queued, registers[1]);
-                    // Simple copyin cannot change the destination under this lock.
-                    const auto send_destination = simple_copy_send ? destination_port :
-                        shared_state_->mach_port_objects.lookup(remote_object);
-                    if (send_destination && !kernel_service && !clock_service &&
-                        *destination_right != xnu::ipc::Right::SendOnce &&
-                        shared_state_->mach_message_count_locked(remote_object) >=
-                            send_destination->queue_limit) {
+                    const auto send_queue = shared_state_->mach_port_objects.queue(remote_object);
+                    if (send_queue && !kernel_service && !clock_service &&
+                        !send_queue->reserve(queued, *destination_right == xnu::ipc::Right::SendOnce)) {
                         std::optional<std::uint64_t> deadline;
                         if ((registers[1] & darwin::mach_message::option_send_timeout) != 0U)
                             deadline = shared_state_->clock.now() +
@@ -1294,14 +1094,15 @@ void CompatibilityKernel::dispatch_mach_message(
                             { WaitKind::MachSend, remote_object }, deadline);
                         auto ticket = shared_state_->mach_send_waiters.wait(std::move(queued),
                             process_.pid, static_cast<std::uint32_t>(cpu.processor_id()),
-                            remote_object, record, shared_state_->waitq);
+                            remote_object, deadline, host_completions_,
+                            { record.processor, record.generation }, shared_state_->clock.now());
                         record.continuation = PendingMachSend {
                             std::move(ticket), arguments, receive_address, caller_header_size, routine };
                         cpu.halt(Dynarmic::HaltReason::UserDefined5);
                         return;
                     }
                     post_mach_send(cpu, std::move(queued), caller_header_size,
-                        routine, kernel_service, receive_address, mach_lock);
+                        routine, kernel_service, receive_address);
                     return;
                 }
             }
@@ -1312,7 +1113,7 @@ void CompatibilityKernel::dispatch_mach_message(
     std::uint32_t unsupported_owner = 0;
     bool unsupported_known_right = false;
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
+
         if (const auto object = shared_state_->mach_namespaces.resolve(
                 process_.pid, *remote_port)) {
             unsupported_object = *object;
