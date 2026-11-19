@@ -562,11 +562,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         const auto metadata =
             hfs_metadata_.query(host_path, follow, false, descriptor);
         if (metadata) {
-            const std::scoped_lock lock { shared_state_->filesystem_mutex };
-            const auto& volume = hfs_volumes_.for_host_path(host_path);
-            const auto mounted = bsd::hfs_disk::partition(volume.mounted_device);
-            encode(data, 0,
-                mounted ? mounted->device() : hfs::filesystem_identifier);
+            encode(data, 0, mounted_device_for_path(host_path));
             encode(data, 4, static_cast<std::uint16_t>(metadata->mode));
             encode(data, 8, static_cast<std::uint64_t>(metadata->catalog_id));
             encode(data, 16, metadata->owner);
@@ -1466,7 +1462,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return getdirentries64(args);
     case 345:
     case 346:
+    case 347:
         return statfs(number, args);
+    case 167:
+        return mount_filesystem(args);
     case darwin::syscall::get_audit_address: {
         // Darwin auditinfo_addr_t uses the same fixed-width fields in LP64:
         // audit user, two masks, terminal identity, session ID, and flags.

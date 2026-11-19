@@ -188,6 +188,9 @@ private:
     ReturnValue getattrlist(const Arguments& args);
     ReturnValue getdirentries64(const Arguments& args);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
+    ReturnValue mount_filesystem(const Arguments& args);
+    [[nodiscard]] std::uint32_t mounted_device_for_path(
+        const std::filesystem::path& host) const;
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
     ReturnValue sysctl_route_interfaces(const Arguments& args);
     ReturnValue socket_fcntl(const Arguments& args);

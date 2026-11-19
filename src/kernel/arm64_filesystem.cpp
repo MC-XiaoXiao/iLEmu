@@ -4,15 +4,20 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "bsd/hfs_disk_device.hpp"
 #include "bsd/support.hpp"
 #include "filesystem/hfs_metadata.hpp"
 #include "filesystem/hfs_volume_layout.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
+#include "foundation/output.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_kqueue_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/kevent_notifications.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstring>
@@ -32,6 +37,19 @@ namespace {
     constexpr std::uint64_t fsopt_no_follow = 1;
     constexpr std::uint64_t fsopt_report_full_size = 4;
     constexpr std::uint64_t fsopt_pack_invalid = 8;
+    constexpr std::size_t statfs64_size = 2168;
+    constexpr std::size_t hfs_mount_arguments_size = 48;
+    constexpr std::uint32_t mount_local = 0x00001000U;
+    constexpr std::uint32_t mount_quota = 0x00002000U;
+    constexpr std::uint32_t mount_root = 0x00004000U;
+    constexpr std::uint32_t mount_update = 0x00010000U;
+    constexpr std::uint32_t mount_reload = 0x00040000U;
+    constexpr std::uint32_t mount_union = 0x00000020U;
+    constexpr std::uint32_t not_block_device = 15U;
+    constexpr std::uint32_t no_such_device = 19U;
+    // Darwin 13 flags selectable by mount(2), excluding transient commands.
+    constexpr std::uint32_t mount_user_flags =
+        0x000000dfU | 0x03700400U | 0x10000000U;
 
     struct AttributeList {
         std::uint16_t bitmap_count;
@@ -53,6 +71,49 @@ namespace {
         return ("/" / host.lexically_relative(root))
             .lexically_normal()
             .generic_string();
+    }
+
+    // fstab describes available volumes. Only mounted entries are visible to
+    // statfs and getfsstat64.
+    std::optional<KernelSharedState::MountEntry> mounted_volume_for_path(
+        KernelSharedState& state, std::string_view path)
+    {
+        const std::scoped_lock lock { state.mach_mutex };
+        const KernelSharedState::MountEntry* selected = nullptr;
+        for (const auto& mount : state.mounts) {
+            const auto contains = mount.path == "/" || path == mount.path ||
+                                  (path.starts_with(mount.path) &&
+                                      path.size() > mount.path.size() &&
+                                      path[mount.path.size()] == '/');
+            if (contains &&
+                (!selected || selected->path.size() < mount.path.size()))
+                selected = &mount;
+        }
+        return selected ? std::optional { *selected } : std::nullopt;
+    }
+
+    hfs::VolumeMetadata active_volume(const hfs::VolumeLayout& layout,
+        const KernelSharedState::MountEntry& mount)
+    {
+        auto volume = layout.for_guest_path(mount.path);
+        volume.mount_flags = mount.flags | (volume.mount_flags & mount_quota);
+        volume.mounted_device = mount.source;
+        return volume;
+    }
+
+    std::array<std::byte, statfs64_size> mounted_statfs64(
+        const hfs::VolumeLayout& layout,
+        const KernelSharedState::MountEntry& mount)
+    {
+        const auto volume = active_volume(layout, mount);
+        auto bytes = hfs::pack_statfs64(volume);
+        if (const auto partition = bsd::hfs_disk::partition(mount.source)) {
+            const auto fsid =
+                std::array { partition->device(), volume.filesystem_type };
+            std::ranges::copy(
+                std::as_bytes(std::span { fsid }), bytes.begin() + 48);
+        }
+        return bytes;
     }
 
     struct CloseDirectory {
@@ -91,6 +152,16 @@ namespace {
 
 } // namespace
 
+std::uint32_t Arm64DarwinKernel::mounted_device_for_path(
+    const std::filesystem::path& host) const
+{
+    const auto mount =
+        mounted_volume_for_path(*shared_state_, guest_path_for(rootfs_, host));
+    const auto partition =
+        mount ? bsd::hfs_disk::partition(mount->source) : std::nullopt;
+    return partition ? partition->device() : hfs::filesystem_identifier;
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
     const Arguments& args)
 {
@@ -126,6 +197,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
         return ReturnValue::failure(no_entry);
 
     const auto guest = guest_path_for(rootfs_, host);
+    const auto mount = request.volume != 0
+                           ? mounted_volume_for_path(*shared_state_, guest)
+                           : std::nullopt;
+    if (request.volume != 0 && (!mount || mount->path != guest))
+        return ReturnValue::failure(invalid_argument);
     std::vector<std::byte> result;
     {
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
@@ -134,11 +210,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
             update != overrides.end()) {
             hfs::MetadataProvider::apply_override(*metadata, update->second);
         }
-        if (request.volume != 0) {
-            if (!hfs_volumes_.is_mount_root(guest))
-                return ReturnValue::failure(invalid_argument);
+        if (mount) {
             result = hfs::MetadataProvider::pack_volume_attributes(
-                *metadata, hfs_volumes_.for_guest_path(guest), request);
+                *metadata, active_volume(hfs_volumes_, *mount), request);
         }
     }
     if (request.volume == 0) {
@@ -253,6 +327,32 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
     std::uint32_t number, const Arguments& args)
 {
     using namespace darwin::error;
+    if (number == 347) { // getfsstat64
+        std::vector<KernelSharedState::MountEntry> mounts;
+        {
+            const std::scoped_lock lock { shared_state_->mach_mutex };
+            if (args[0] == 0)
+                return { .first = shared_state_->mounts.size() };
+            mounts = shared_state_->mounts;
+        }
+        const auto size =
+            std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[1]));
+        if (size < 0)
+            return ReturnValue::failure(invalid_argument);
+        const auto count = std::min(
+            mounts.size(), static_cast<std::size_t>(size) / statfs64_size);
+        if (count * statfs64_size >
+            std::numeric_limits<std::uint64_t>::max() - args[0])
+            return ReturnValue::failure(bad_address);
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto bytes = mounted_statfs64(hfs_volumes_, mounts[index]);
+            if (!memory_.copy_to_user(args[0] + index * statfs64_size, bytes))
+                return ReturnValue::failure(bad_address);
+        }
+        return { .first = count };
+    }
+
     std::string guest;
     if (number == 345) { // statfs64
         const auto path = memory_.read_c_string(args[0], pathname_size);
@@ -263,15 +363,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
         const auto host = resolve_guest_path(*path);
         if (host.empty())
             return ReturnValue::failure(permission_denied);
-        struct stat status { };
-        if (::stat(host.c_str(), &status) < 0)
-            return ReturnValue::failure(host_error());
         guest = guest_path_for(rootfs_, host);
+        struct stat status { };
+        if (!bsd::hfs_disk::partition(guest) &&
+            ::stat(host.c_str(), &status) < 0)
+            return ReturnValue::failure(host_error());
     } else { // fstatfs64
         const auto fd = static_cast<int>(args[0]);
         const auto file = files_.find(fd);
         if (file == files_.end()) {
-            if (fd < 0 || fd > STDERR_FILENO)
+            if (!console_fds_.contains(fd))
                 return ReturnValue::failure(bad_file_descriptor);
             guest = "/";
         } else {
@@ -279,12 +380,99 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::statfs(
         }
     }
 
+    const auto mount = mounted_volume_for_path(*shared_state_, guest);
+    if (!mount)
+        return ReturnValue::failure(no_entry);
     const auto bytes = [&] {
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
-        return hfs::pack_statfs64(hfs_volumes_.for_guest_path(guest));
+        return mounted_statfs64(hfs_volumes_, *mount);
     }();
     if (!memory_.copy_to_user(args[1], bytes))
         return ReturnValue::failure(bad_address);
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mount_filesystem(
+    const Arguments& args)
+{
+    using namespace darwin::error;
+    const auto type = memory_.read_c_string(args[0], 16);
+    const auto path = memory_.read_c_string(args[1], pathname_size);
+    if (!type || !path)
+        return ReturnValue::failure(bad_address);
+    if (*type != "hfs")
+        return ReturnValue::failure(no_such_device);
+    if (path->empty())
+        return ReturnValue::failure(no_entry);
+    if (process_->effective_uid != 0)
+        return ReturnValue::failure(operation_not_permitted);
+
+    const auto host = resolve_guest_path(*path);
+    if (host.empty())
+        return ReturnValue::failure(permission_denied);
+    struct stat status { };
+    if (::stat(host.c_str(), &status) < 0)
+        return ReturnValue::failure(host_error());
+    if (!S_ISDIR(status.st_mode))
+        return ReturnValue::failure(not_directory);
+    const auto target = guest_path_for(rootfs_, host);
+    const auto flags = static_cast<std::uint32_t>(args[2]);
+    if ((flags & (mount_reload | mount_union)) != 0)
+        return ReturnValue::failure(operation_not_supported);
+    if (!memory_.accessible(
+            args[3], hfs_mount_arguments_size, MemoryPermission::Read))
+        return ReturnValue::failure(bad_address);
+    const auto device_pointer = memory_.read64(args[3]);
+    if (!device_pointer)
+        return ReturnValue::failure(bad_address);
+    const auto source = memory_.read_c_string(*device_pointer, pathname_size);
+    if (!source)
+        return ReturnValue::failure(bad_address);
+    const auto partition = bsd::hfs_disk::partition(*source);
+    if (!partition)
+        return ReturnValue::failure(no_entry);
+    if (partition->character)
+        return ReturnValue::failure(not_block_device);
+    {
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const auto& volume =
+            hfs_volumes_.for_mounted_device(partition->block_name());
+        if (volume.mounted_device != partition->block_name() ||
+            volume.mount_point != target)
+            return ReturnValue::failure(invalid_argument);
+    }
+
+    using namespace darwin::kqueue;
+    const auto new_flags = (flags & mount_user_flags) | mount_local |
+                           (target == "/" ? mount_root : 0U);
+    const auto update = (flags & mount_update) != 0 || target == "/";
+    {
+        const std::scoped_lock lock { shared_state_->mach_mutex };
+        auto& mounts = shared_state_->mounts;
+        const auto current = std::ranges::find(
+            mounts, target, &KernelSharedState::MountEntry::path);
+        std::uint32_t event;
+        if (current == mounts.end()) {
+            if (update)
+                return ReturnValue::failure(invalid_argument);
+            mounts.push_back({ *type, target, *source, new_flags });
+            event = filesystem_note_mount;
+        } else {
+            if (!update)
+                return ReturnValue::failure(device_busy);
+            if (current->type != *type || current->source != *source)
+                return ReturnValue::failure(invalid_argument);
+            if (current->flags == new_flags)
+                return { };
+            current->flags = new_flags;
+            event = filesystem_note_update;
+        }
+        if (const auto& notes = shared_state_->kevent_notifications)
+            notes->post_filesystem(event);
+        shared_state_->note_io_event_transition();
+    }
+    output_.line("[vfs] arm64 " + std::string(update ? "remount " : "mount ") +
+                 *source + " on " + target);
     return { };
 }
 
