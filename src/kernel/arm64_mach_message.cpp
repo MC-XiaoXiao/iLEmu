@@ -1,0 +1,691 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "kernel/arm64_darwin_kernel.hpp"
+
+#include "foundation/address_space64.hpp"
+#include "foundation/output.hpp"
+#include "kernel/darwin_abi.hpp"
+#include "kernel/kernel_mach_ipc.hpp"
+#include "kernel/mach_descriptor_transport.hpp"
+#include "mach/mig_wire_abi.hpp"
+
+#include "mach/host/service_ports.hpp"
+#include "mach/support.hpp"
+#include "mach/task/special_ports.hpp"
+#include "mach/transport/copyin_cleanup.hpp"
+#include "mach/transport/port_copyin.hpp"
+#include "mach/transport/port_copyout.hpp"
+#include "mach/transport/user_header.hpp"
+
+#include <algorithm>
+#include <array>
+#include <span>
+#include <string>
+
+namespace ilemu {
+namespace {
+
+    using namespace mach_support;
+    using namespace darwin::mig_wire;
+    using namespace darwin::mach_message;
+    namespace ipc = xnu::ipc;
+    using Message = KernelSharedState::MachMessage;
+    using Transfer = Message::PortTransfer;
+    using mach_transport::DescriptorKind;
+
+    // XNU 2422 osfmk/mach/message.h packs AArch64 descriptors to four
+    // bytes. Port descriptors retain their 12-byte width, while OOL memory
+    // and port array descriptors each have a full-width address.
+    constexpr std::size_t wide_descriptor_size = 16;
+    constexpr auto user_page_mask = AddressSpace64::user_page_size - 1;
+
+    struct UserDescriptor {
+        mach_transport::Descriptor canonical;
+        std::uint64_t address;
+    };
+
+    struct UserDescriptors {
+        std::vector<UserDescriptor> entries;
+        std::uint32_t error { };
+    };
+
+    std::uint64_t read_little_address(
+        std::span<const std::byte> bytes, std::size_t offset)
+    {
+        return std::uint64_t { read_little_word(bytes, offset) } |
+               (std::uint64_t { read_little_word(bytes, offset + 4U) } << 32U);
+    }
+
+    void write_little_address(
+        std::span<std::byte> bytes, std::size_t offset, std::uint64_t address)
+    {
+        write_little_word(bytes, offset, static_cast<std::uint32_t>(address));
+        write_little_word(
+            bytes, offset + 4U, static_cast<std::uint32_t>(address >> 32U));
+    }
+
+    UserDescriptors canonicalize_descriptors(std::vector<std::byte>& bytes)
+    {
+        if ((read_little_word(bytes, header_bits_offset) &
+                message_complex_bit) == 0)
+            return { };
+        if (bytes.size() < complex_descriptor_base)
+            return { { }, send_message_too_small };
+
+        const auto count =
+            read_little_word(bytes, complex_descriptor_count_offset);
+        UserDescriptors result;
+        result.entries.reserve(std::min<std::size_t>(
+            count, (bytes.size() - complex_descriptor_base) / descriptor_size));
+        std::size_t source = complex_descriptor_base;
+        for (std::uint32_t index = 0; index < count; ++index) {
+            if (bytes.size() - source < descriptor_size)
+                return { { }, send_message_too_small };
+            const auto metadata = read_little_word(bytes, source + 8U);
+            const auto type = metadata >> descriptor_type_shift;
+            if (type > ool_volatile_descriptor_type)
+                return { { }, send_invalid_type };
+            const auto offset = descriptor_offset(index);
+            if (type == port_descriptor_type) {
+                const auto name = read_little_word(bytes, source);
+                result.entries.push_back(
+                    { { DescriptorKind::Port, offset, name, 0, metadata }, 0 });
+                source += descriptor_size;
+                continue;
+            }
+            if (bytes.size() - source < wide_descriptor_size)
+                return { { }, send_message_too_small };
+            const auto kind = type == ool_ports_descriptor_type
+                                  ? DescriptorKind::OutOfLinePorts
+                                  : DescriptorKind::OutOfLineMemory;
+            if (kind == DescriptorKind::OutOfLineMemory &&
+                ((metadata >> descriptor_copy_shift) & 0xffU) >
+                    ool_copy_virtual)
+                return { { }, send_invalid_type };
+            const auto size = read_little_word(bytes, source + 12U);
+            result.entries.push_back({ { kind, offset, 0, size, metadata },
+                read_little_address(bytes, source) });
+            source += wide_descriptor_size;
+        }
+
+        const auto canonical_end = descriptor_offset(count);
+        // Copy the trailing inline payload before overwriting the wire
+        // descriptors with the common queue's compact descriptor records.
+        if (canonical_end != source)
+            std::copy(bytes.begin() + static_cast<std::ptrdiff_t>(source),
+                bytes.end(), bytes.begin() + canonical_end);
+        bytes.resize(canonical_end + (bytes.size() - source));
+        write_little_word(bytes, header_size_offset,
+            static_cast<std::uint32_t>(bytes.size()));
+        for (const auto& entry : result.entries) {
+            const auto& descriptor = entry.canonical;
+            write_little_word(
+                bytes, descriptor.offset, descriptor.address_or_name);
+            write_little_word(
+                bytes, descriptor.offset + 4U, descriptor.count_or_size);
+            write_little_word(
+                bytes, descriptor.offset + 8U, descriptor.metadata);
+        }
+        return result;
+    }
+
+    bool is_moved(std::uint32_t disposition)
+    {
+        return disposition >= disposition_move_receive &&
+               disposition <= disposition_move_send_once;
+    }
+
+    bool can_move_header_rights(KernelSharedState& state, std::uint32_t pid,
+        std::span<const Transfer> transfers)
+    {
+        // Header copyin is atomic. A name used twice with MOVE_SEND requires
+        // two urefs, whereas two different rights on one name are independent.
+        std::map<std::pair<std::uint32_t, ipc::Right>, std::uint32_t> moves;
+        for (const auto& transfer : transfers) {
+            if (!is_moved(transfer.disposition))
+                continue;
+            const auto count =
+                ++moves[{ transfer.sender_name, transfer.right }];
+            const auto entry =
+                state.mach_namespaces.lookup(pid, transfer.sender_name);
+            if (!entry || entry->user_references[static_cast<std::size_t>(
+                              transfer.right)] < count)
+                return false;
+        }
+        return true;
+    }
+
+    bool retain_message_right(
+        KernelSharedState& state, std::uint32_t pid, const Transfer& transfer)
+    {
+        if (is_moved(transfer.disposition)) {
+            if (transfer.right == ipc::Right::DeadName) {
+                return modify_port_references_locked(state, pid,
+                           transfer.sender_name, ipc::Right::DeadName,
+                           -1) == darwin::mach::success;
+            }
+            if (!consume_moved_right_locked(
+                    state, pid, transfer.sender_name, transfer.right, true))
+                return false;
+        }
+        if (transfer.right == ipc::Right::Send)
+            ++state.mach_inflight_send_rights[transfer.object];
+        if (transfer.disposition == disposition_make_send)
+            static_cast<void>(state.mach_port_objects.increment_make_send_count(
+                transfer.object));
+        if (transfer.disposition == disposition_make_send_once)
+            state.mach_port_objects.make_send_once(transfer.object);
+        return true;
+    }
+
+    std::uint32_t copyin_body(KernelSharedState& state, AddressSpace64& memory,
+        std::uint32_t pid, std::span<const UserDescriptor> descriptors,
+        Message& message, mach_transport::CopyinCleanup& cleanup)
+    {
+        const mach_transport::PortCopyin copyin { state, pid };
+        bool circular = false;
+        for (const auto& entry : descriptors) {
+            const auto& descriptor = entry.canonical;
+            const auto copy_port = [&](std::uint32_t name,
+                                       std::optional<std::uint32_t> index) {
+                if (name == ipc::null_name)
+                    return true;
+                const auto mark_dead = [&] {
+                    if (index)
+                        message.ool_port_arrays.back().dead_elements.push_back(
+                            *index);
+                    else
+                        write_little_word(
+                            message.bytes, descriptor.offset, ipc::dead_name);
+                };
+                if (name == ipc::dead_name) {
+                    mark_dead();
+                    return true;
+                }
+                const auto transfer = copyin.capture(
+                    name, descriptor.disposition(), descriptor.offset, index);
+                if (!transfer || !retain_message_right(state, pid, *transfer))
+                    return false;
+                if (transfer->right == ipc::Right::DeadName) {
+                    mark_dead();
+                    return true;
+                }
+                message.port_transfers.push_back(*transfer);
+                if (transfer->right == ipc::Right::Receive &&
+                    state.mach_port_objects.check_circularity(
+                        transfer->object, message.destination))
+                    circular = true;
+                return true;
+            };
+            if (descriptor.kind == DescriptorKind::Port) {
+                if (!copy_port(descriptor.address_or_name, std::nullopt))
+                    return send_invalid_right;
+                continue;
+            }
+
+            const auto ports =
+                descriptor.kind == DescriptorKind::OutOfLinePorts;
+            const auto element_size = ports ? word_size : 1U;
+            const auto limit = ports ? maximum_message_io : maximum_ool_payload;
+            if (descriptor.count_or_size > limit / element_size)
+                return send_too_large;
+            std::vector<std::byte> payload(
+                descriptor.count_or_size * element_size);
+            if (!memory.copy_out(entry.address, payload))
+                return send_invalid_memory;
+            if (descriptor.deallocate() && !payload.empty()) {
+                const auto start = entry.address & ~user_page_mask;
+                const auto size = (payload.size() + (entry.address - start) +
+                                      user_page_mask) &
+                                  ~user_page_mask;
+                if (!memory.unmap(start, size))
+                    return send_invalid_memory;
+            }
+            if (!ports) {
+                message.ool_payloads.push_back(
+                    { descriptor.offset, std::move(payload) });
+                continue;
+            }
+            message.ool_port_arrays.push_back(
+                { descriptor.offset, descriptor.count_or_size, { } });
+            for (std::uint32_t index = 0; index < descriptor.count_or_size;
+                ++index) {
+                if (!copy_port(
+                        read_little_word(payload, index * word_size), index)) {
+                    cleanup.failed_array(descriptor.offset);
+                    return send_invalid_right;
+                }
+            }
+        }
+        if (circular)
+            cleanup.discard();
+        return 0;
+    }
+
+    std::optional<std::uint32_t> dispatch_kernel_message(
+        KernelSharedState& state, Output& output, Message& request)
+    {
+        const auto id =
+            read_little_word(request.bytes, header_identifier_offset);
+        if (state.task_port_pids.contains(request.destination) &&
+            task_mig::SpecialPorts::handles(id))
+            return task_mig::SpecialPorts::dispatch_locked(
+                state, request.destination, request);
+        if (host_mig::ServicePorts::handles(id))
+            return host_mig::ServicePorts::dispatch_locked(
+                state, request.destination, request);
+        output.line(
+            "[arm64] unimplemented kernel MIG id=" + std::to_string(id));
+        const std::array<std::uint32_t, 3> reply { 0, 1, darwin::mig::bad_id };
+        return mach_ipc::enqueue_kernel_reply_locked(state, request, id, reply);
+    }
+
+    std::uint32_t send_message(KernelSharedState& state, AddressSpace64& memory,
+        Output& output, const ProcessContext& process, std::uint64_t address,
+        std::uint32_t size, std::uint32_t options, std::uint32_t timeout)
+    {
+        if (size < message_header_size || size % word_size != 0)
+            return send_message_too_small;
+        if (size > maximum_message_io)
+            return send_too_large;
+        Message message;
+        message.bytes.resize(size);
+        if (!memory.copy_out(address, message.bytes))
+            return send_invalid_data;
+        const auto destination_name =
+            read_little_word(message.bytes, header_remote_port_offset);
+        const auto reply_name =
+            read_little_word(message.bytes, header_local_port_offset);
+        const auto bits = mach_transport::UserHeader::copyin_bits(
+            read_little_word(message.bytes, header_bits_offset), reply_name,
+            state.darwin_version);
+        if (!bits ||
+            !mach_ipc::normalize_send_header(message.bytes, size, *bits))
+            return send_invalid_header;
+
+        const mach_transport::PortCopyin copyin { state, process.pid };
+        const auto destination = copyin.capture(
+            destination_name, *bits & 0xffU, header_remote_port_offset);
+        if (!destination || (destination->right != ipc::Right::Send &&
+                                destination->right != ipc::Right::SendOnce))
+            return send_invalid_destination;
+        const auto port = state.mach_port_objects.lookup(destination->object);
+        if (!port)
+            return send_invalid_destination;
+        std::array<Transfer, 2> header_rights { *destination, { } };
+        std::size_t rights_count = 1;
+        if (reply_name != ipc::null_name && reply_name != ipc::dead_name) {
+            const auto reply = copyin.capture(
+                reply_name, (*bits >> 8U) & 0xffU, header_local_port_offset);
+            if (!reply)
+                return send_invalid_reply;
+            header_rights[rights_count++] = *reply;
+        }
+        const auto transfers = std::span { header_rights }.first(rights_count);
+        if (!can_move_header_rights(state, process.pid, transfers))
+            return send_invalid_right;
+        if (!port->kernel_owned && destination->right != ipc::Right::SendOnce &&
+            state.mach_message_count_locked(destination->object) >=
+                port->queue_limit) {
+            return (options & option_send_timeout) != 0U && timeout == 0U
+                       ? send_timed_out
+                       : send_interrupted;
+        }
+        if (!retain_message_right(state, process.pid, *destination))
+            return send_invalid_right;
+        if (destination->right == ipc::Right::Send)
+            message.destination_send_object = destination->object;
+        else
+            message.destination_send_once_object = destination->object;
+        mach_transport::CopyinCleanup cleanup { state, message,
+            message.destination_send_once_object };
+
+        if (rights_count == 2) {
+            const auto& reply = header_rights[1];
+            if (!retain_message_right(state, process.pid, reply))
+                return send_invalid_right;
+            if (reply.right == ipc::Right::DeadName) {
+                write_little_word(
+                    message.bytes, header_local_port_offset, ipc::dead_name);
+            } else {
+                message.reply_object = reply.object;
+                message.reply_right = reply.right;
+            }
+        }
+        const auto descriptors = canonicalize_descriptors(message.bytes);
+        if (descriptors.error != 0U)
+            return descriptors.error;
+        message.destination = destination->object;
+        message.sender_pid = process.pid;
+        message.sender_uid = process.effective_uid;
+        message.sender_gid = process.effective_gid;
+        if (const auto sender = state.processes.find(process.pid);
+            sender != state.processes.end())
+            message.sender_audit_token =
+                sender->second.audit_token(process.pid);
+        if (const auto error = copyin_body(state, memory, process.pid,
+                descriptors.entries, message, cleanup))
+            return error;
+        // A circular receive capability was already destroyed during copyin.
+        if (!message.destination_send_object &&
+            !message.destination_send_once_object)
+            return 0;
+        cleanup.commit();
+        if (port->kernel_owned) {
+            if (message.destination_send_once_object) {
+                state.mach_port_objects.release_send_once(
+                    *message.destination_send_once_object);
+                message.destination_send_once_object.reset();
+            }
+            static_cast<void>(dispatch_kernel_message(state, output, message));
+        } else {
+            state.enqueue_mach_message_locked(
+                message.destination, std::move(message));
+        }
+        return 0;
+    }
+
+    struct ReceiveDescriptor {
+        mach_transport::Descriptor canonical;
+        std::size_t offset;
+        std::uint64_t address { };
+    };
+
+    struct WireReceive {
+        std::vector<ReceiveDescriptor> descriptors;
+        std::vector<std::byte> bytes;
+        std::size_t message_size;
+    };
+
+    std::optional<WireReceive> make_receive_wire(const Message& message,
+        std::uint32_t name, std::uint32_t options, std::uint32_t sequence,
+        std::uint64_t context, DarwinVersion version)
+    {
+        auto received = mach_ipc::prepare_received_message(
+            message, name, options, sequence, context, version);
+        const auto descriptors =
+            mach_transport::parse_descriptors(message.bytes);
+        if (!received || !descriptors ||
+            !message.receive_pointer_fixups.empty())
+            return std::nullopt;
+        WireReceive result { { }, { }, received->message_size };
+        if (descriptors->empty()) {
+            result.bytes = std::move(received->bytes);
+            write_little_word(result.bytes, header_size_offset,
+                static_cast<std::uint32_t>(result.message_size));
+            return result;
+        }
+        result.descriptors.reserve(descriptors->size());
+        result.bytes.insert(result.bytes.end(), received->bytes.begin(),
+            received->bytes.begin() + complex_descriptor_base);
+        for (const auto& descriptor : *descriptors) {
+            const auto port = descriptor.kind == DescriptorKind::Port;
+            const auto offset = result.bytes.size();
+            result.descriptors.push_back({ descriptor, offset });
+            result.bytes.resize(
+                offset + (port ? descriptor_size : wide_descriptor_size));
+            if (port)
+                write_little_word(
+                    result.bytes, offset, descriptor.address_or_name);
+            else {
+                result.message_size += wide_descriptor_size - descriptor_size;
+                write_little_word(
+                    result.bytes, offset + 12U, descriptor.count_or_size);
+            }
+            auto metadata = descriptor.metadata;
+            if (port || descriptor.kind == DescriptorKind::OutOfLinePorts) {
+                metadata = replace_descriptor_disposition(metadata,
+                    received_port_disposition(descriptor.disposition()));
+            }
+            if (descriptor.kind == DescriptorKind::OutOfLineMemory) {
+                const auto copy = (metadata >> descriptor_copy_shift) & 0xffU;
+                metadata = (metadata & ~descriptor_deallocate_mask) |
+                           (copy == ool_copy_virtual ? 1U : 0U);
+            }
+            write_little_word(result.bytes, offset + 8U, metadata);
+        }
+        const auto body = descriptor_offset(descriptors->size());
+        result.bytes.insert(result.bytes.end(), received->bytes.begin() + body,
+            received->bytes.end());
+        write_little_word(result.bytes, header_size_offset,
+            static_cast<std::uint32_t>(result.message_size));
+        return result;
+    }
+
+    class ReceiveMappings {
+    public:
+        explicit ReceiveMappings(AddressSpace64& memory)
+            : memory_(memory)
+        {
+        }
+        ~ReceiveMappings()
+        {
+            if (!committed_)
+                for (const auto& [address, size] : allocations_)
+                    static_cast<void>(memory_.unmap(address, size));
+        }
+
+        std::optional<std::uint64_t> allocate(std::size_t size)
+        {
+            if (size == 0)
+                return 0;
+            const auto rounded = (size + user_page_mask) & ~user_page_mask;
+            const auto permissions =
+                MemoryPermission::Read | MemoryPermission::Write;
+            const auto address = memory_.allocate(
+                rounded, permissions, 0, AddressSpace64::user_page_size);
+            if (address)
+                allocations_.emplace_back(*address, rounded);
+            return address;
+        }
+
+        void commit() { committed_ = true; }
+
+    private:
+        AddressSpace64& memory_;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> allocations_;
+        bool committed_ { };
+    };
+
+    std::optional<std::uint32_t> copyout_right(KernelSharedState& state,
+        std::uint32_t pid, std::uint32_t object, ipc::Right right)
+    {
+        const auto name =
+            mach_transport::PortCopyout { state, pid }(object, right);
+        if (!name)
+            return std::nullopt;
+        if (right == ipc::Right::Send)
+            release_inflight_send_right_locked(state, object);
+        if (right == ipc::Right::Receive) {
+            state.note_mach_queue_topology_change_locked(object);
+            static_cast<void>(
+                state.remove_mach_port_set_member_from_all_locked(object));
+            static_cast<void>(
+                state.mach_port_objects.set_receive_owner(object, pid));
+        }
+        return name;
+    }
+
+    bool copyout_descriptors(KernelSharedState& state, AddressSpace64& memory,
+        std::uint32_t pid, Message& message, WireReceive& received,
+        ReceiveMappings& mappings)
+    {
+        for (auto& wire : received.descriptors) {
+            const auto& d = wire.canonical;
+            if (d.kind == DescriptorKind::Port)
+                continue;
+            const auto ports = d.kind == DescriptorKind::OutOfLinePorts;
+            const auto limit =
+                ports ? maximum_message_io / word_size : maximum_ool_payload;
+            if (d.count_or_size > limit)
+                return false;
+            const auto address =
+                mappings.allocate(d.count_or_size * (ports ? word_size : 1U));
+            if (!address)
+                return false;
+            wire.address = *address;
+            write_little_address(received.bytes, wire.offset, *address);
+            if (d.count_or_size == 0)
+                continue;
+            if (ports) {
+                const auto array = std::ranges::find(message.ool_port_arrays,
+                    d.offset, &Message::OolPortArray::descriptor_offset);
+                if (array == message.ool_port_arrays.end() ||
+                    array->count != d.count_or_size)
+                    return false;
+                for (const auto index : array->dead_elements) {
+                    if (index >= array->count ||
+                        !memory.write32(
+                            *address + std::uint64_t { index } * word_size,
+                            ipc::dead_name))
+                        return false;
+                }
+            } else {
+                const auto payload = std::ranges::find(message.ool_payloads,
+                    d.offset, &Message::OolPayload::descriptor_offset);
+                if (payload == message.ool_payloads.end() ||
+                    payload->bytes.size() != d.count_or_size ||
+                    !memory.copy_to_user(*address, payload->bytes))
+                    return false;
+            }
+        }
+        for (auto& transfer : message.port_transfers) {
+            const auto wire = std::ranges::find_if(
+                received.descriptors, [&](const auto& entry) {
+                    return entry.canonical.offset == transfer.descriptor_offset;
+                });
+            if (wire == received.descriptors.end())
+                return false;
+            const auto name =
+                copyout_right(state, pid, transfer.object, transfer.right);
+            if (!name)
+                return false;
+            transfer.right = ipc::Right::DeadName;
+            if (transfer.array_index) {
+                if (*transfer.array_index >= wire->canonical.count_or_size ||
+                    !memory.write32(
+                        wire->address +
+                            std::uint64_t { *transfer.array_index } * word_size,
+                        *name))
+                    return false;
+            } else {
+                write_little_word(received.bytes, wire->offset, *name);
+            }
+        }
+        return true;
+    }
+
+    std::uint32_t receive_message(KernelSharedState& state,
+        AddressSpace64& memory, std::uint32_t pid, std::uint32_t receive_name,
+        std::uint64_t address, std::uint32_t capacity, std::uint32_t options,
+        std::uint32_t timeout)
+    {
+        const auto object = resolve_receive_object(state, pid, receive_name);
+        if (!object)
+            return receive_invalid_name;
+        const auto queued = [&](std::uint32_t candidate) {
+            const auto queue = state.mach_queues.find(candidate);
+            return queue != state.mach_queues.end() && !queue->second.empty() &&
+                   !state.mach_receive_waiters.first(candidate);
+        };
+        auto destination = *object;
+        if (const auto set = state.mach_port_set_preposts.find(*object);
+            set != state.mach_port_set_preposts.end()) {
+            const auto member = std::ranges::find_if(set->second, queued);
+            if (member != set->second.end())
+                destination = *member;
+        }
+        if (!queued(destination)) {
+            return (options & option_receive_timeout) != 0U && timeout == 0U
+                       ? receive_timed_out
+                       : receive_interrupted;
+        }
+
+        auto& queue = state.mach_queues.at(destination);
+        const auto context = state.mach_port_contexts.find(destination);
+        const auto sequence =
+            state.mach_port_objects.sequence_number(destination).value_or(0);
+        const auto local_name = state.mach_namespaces.copyout(
+            pid, destination, ipc::type_mask(ipc::Right::Receive));
+        if (!local_name)
+            return receive_invalid_name;
+        auto received =
+            make_receive_wire(queue.front(), *local_name, options, sequence,
+                context == state.mach_port_contexts.end() ? 0 : context->second,
+                state.darwin_version);
+        if (received && received->bytes.size() > capacity &&
+            (options & option_receive_large) != 0) {
+            if (capacity >= header_remote_port_offset &&
+                !memory.write32(address + header_size_offset,
+                    static_cast<std::uint32_t>(received->message_size)))
+                return receive_invalid_data;
+            return receive_too_large;
+        }
+
+        auto message = std::move(queue.front());
+        queue.pop_front();
+        state.note_mach_message_dequeued_locked(destination);
+        static_cast<void>(
+            state.mach_port_objects.increment_sequence_number(destination));
+        if (message.destination_send_once_object) {
+            state.mach_port_objects.release_send_once(
+                *message.destination_send_once_object);
+            message.destination_send_once_object.reset();
+        }
+        const auto finish = [&](std::uint32_t status) {
+            discard_mach_message_rights_locked(state, message);
+            return status;
+        };
+        if (!received)
+            return finish(receive_invalid_data);
+        if (received->bytes.size() > capacity)
+            return finish(receive_too_large);
+        if (!memory.accessible(
+                address, received->bytes.size(), MemoryPermission::Write))
+            return finish(receive_invalid_data);
+
+        ReceiveMappings mappings { memory };
+        if (!copyout_descriptors(
+                state, memory, pid, message, *received, mappings))
+            return finish(receive_invalid_data);
+        if (message.reply_object && message.reply_right) {
+            const auto sender = copyout_right(
+                state, pid, *message.reply_object, *message.reply_right);
+            if (!sender)
+                return finish(receive_invalid_data);
+            write_little_word(
+                received->bytes, header_remote_port_offset, *sender);
+            message.reply_object.reset();
+            message.reply_right.reset();
+        }
+        if (!memory.copy_to_user(address, received->bytes))
+            return finish(receive_invalid_data);
+        mappings.commit();
+        return finish(0);
+    }
+
+} // namespace
+
+std::uint32_t Arm64DarwinKernel::mach_message(
+    std::uint32_t trap, const Arguments& args)
+{
+    const auto options = static_cast<std::uint32_t>(args[1]);
+    const auto timeout = static_cast<std::uint32_t>(args[5]);
+    if ((options & option_send) != 0) {
+        const auto error =
+            send_message(*shared_state_, memory_, output_, *process_, args[0],
+                static_cast<std::uint32_t>(args[2]), options, timeout);
+        if (error)
+            return error;
+    }
+    if ((options & option_receive) == 0)
+        return 0;
+    const auto address = trap == 32 && args[7] != 0 ? args[7] : args[0];
+    return receive_message(*shared_state_, memory_, process_->pid,
+        static_cast<std::uint32_t>(args[4]), address,
+        static_cast<std::uint32_t>(args[3]), options, timeout);
+}
+
+} // namespace ilemu

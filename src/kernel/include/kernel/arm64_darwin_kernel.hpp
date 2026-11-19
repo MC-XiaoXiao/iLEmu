@@ -6,7 +6,10 @@
 
 #include "filesystem/hfs_volume_layout.hpp"
 #include "foundation/device_model.hpp"
+#include "kernel/arm64_process_request.hpp"
 #include "kernel/arm64_shared_region.hpp"
+#include "kernel/arm64_signals.hpp"
+#include "kernel/arm64_threads.hpp"
 #include "mach/mach_namespace.hpp"
 
 #include <array>
@@ -14,9 +17,11 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ilemu {
 
@@ -25,6 +30,13 @@ class Cpu64;
 class Output;
 struct KernelSharedState;
 struct ProcessContext;
+struct Arm64SpawnResult;
+
+struct Arm64ThreadWake {
+    std::uint32_t slot;
+    std::uint64_t x0;
+    std::optional<bool> carry;
+};
 
 class Arm64DarwinKernel {
 public:
@@ -41,8 +53,27 @@ public:
     Arm64DarwinKernel& operator=(const Arm64DarwinKernel&) = delete;
 
     void dispatch(Cpu64& cpu, std::uint32_t svc_immediate);
+    void select_thread(std::uint32_t slot) noexcept;
+    [[nodiscard]] std::optional<Arm64ThreadStart>
+    take_started_thread() noexcept;
+    [[nodiscard]] bool take_thread_termination() noexcept;
+    [[nodiscard]] bool take_thread_block() noexcept;
+    [[nodiscard]] std::optional<std::uint64_t> next_thread_deadline() const;
+    [[nodiscard]] std::vector<Arm64ThreadWake> collect_ready_threads(
+        std::uint64_t now);
+    void inherit_signals_for_image(const Arm64DarwinKernel& caller,
+        bool replace, const Arm64SpawnAttributes& attributes);
     [[nodiscard]] bool exited() const;
     [[nodiscard]] int exit_status() const;
+    [[nodiscard]] std::uint32_t pid() const;
+    [[nodiscard]] std::optional<Arm64ProcessRequest> take_process_request();
+    void complete_process_request(Cpu64& cpu, std::uint32_t error);
+    [[nodiscard]] std::uint32_t prepare_exec(
+        const Arm64ProcessRequest& request);
+    void finish_exec(const Arm64ProcessRequest& request);
+    [[nodiscard]] Arm64SpawnResult spawn_process(AddressSpace64& child_memory,
+        std::uint32_t child_pid, const Arm64ProcessRequest& request);
+    void terminate_process(std::uint32_t status, std::uint32_t signal = 0);
 
 private:
     using Arguments = std::array<std::uint64_t, 8>;
@@ -66,9 +97,12 @@ private:
         bool close_on_exec;
     };
 
-    ReturnValue dispatch_bsd(std::uint32_t number, const Arguments& args);
+    ReturnValue dispatch_bsd(
+        Cpu64& cpu, std::uint32_t number, const Arguments& args);
+    static void return_bsd(Cpu64& cpu, ReturnValue result);
     std::uint64_t dispatch_mach(
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
+    std::uint32_t mach_message(std::uint32_t trap, const Arguments& args);
     void dispatch_platform(Cpu64& cpu);
 
     [[nodiscard]] std::filesystem::path resolve_guest_path(
@@ -86,6 +120,19 @@ private:
     ReturnValue fcntl(const Arguments& args);
     ReturnValue mmap(const Arguments& args);
     ReturnValue sysctl(const Arguments& args);
+    ReturnValue bsdthread_create(const Arguments& args);
+    ReturnValue bsdthread_terminate(const Arguments& args);
+    ReturnValue bsdthread_register(const Arguments& args);
+    [[nodiscard]] std::uint64_t current_thread_id() const;
+    // The caller holds the shared Mach lock.
+    [[nodiscard]] std::uint32_t current_thread_object() const;
+    ReturnValue bsd_semwait_signal(Cpu64& cpu, const Arguments& args);
+    std::uint32_t mach_semaphore_trap(
+        Cpu64& cpu, std::uint32_t trap, const Arguments& args);
+    std::uint32_t wait_semaphore_locked(std::uint32_t wait_name,
+        std::uint32_t signal_name, std::optional<std::uint64_t> timeout,
+        std::uint64_t now, bool bsd_result, bool truncated = false);
+    void clear_semaphore_waits();
     std::uint32_t mach_vm_allocate(const Arguments& args, bool map);
     std::uint32_t mach_port_allocate(const Arguments& args);
     std::uint32_t mach_self_port(std::uint32_t object);
@@ -102,8 +149,32 @@ private:
     std::shared_ptr<KernelSharedState> shared_state_;
     std::unique_ptr<ProcessContext> process_;
     xnu::ipc::MachNamespaceTable& namespace_;
+    Arm64SignalState signals_;
     std::map<int, OpenFile> files_;
     std::set<std::int32_t> unknown_calls_;
+    std::optional<Arm64ProcessRequest> pending_process_request_;
+    struct SemaphoreWait {
+        std::uint32_t object;
+        std::optional<std::uint64_t> deadline;
+        bool bsd_result;
+        bool truncated;
+    };
+    std::map<std::uint32_t, SemaphoreWait> semaphore_waits_;
+    bool thread_blocked_ { };
+    struct PthreadRegistration {
+        std::uint64_t thread_start;
+        std::uint32_t pthread_size;
+    };
+    std::optional<PthreadRegistration> pthread_registration_;
+    std::optional<Arm64ThreadStart> started_thread_;
+    std::uint32_t current_thread_slot_ { };
+    std::uint32_t next_thread_slot_ { 1 };
+    bool thread_terminated_ { };
+};
+
+struct Arm64SpawnResult {
+    std::unique_ptr<Arm64DarwinKernel> kernel;
+    std::uint32_t error;
 };
 
 } // namespace ilemu

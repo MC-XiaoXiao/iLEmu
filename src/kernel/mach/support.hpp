@@ -90,6 +90,9 @@ namespace mach_support {
     [[nodiscard]] std::optional<std::uint32_t> resolve_name_with_right(
         const KernelSharedState& state, std::uint32_t task, std::uint32_t name,
         xnu::ipc::Right right);
+    [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    signal_one_semaphore_locked(KernelSharedState& state,
+        SemaphoreState& semaphore, bool prepost);
     // mach_msg receive accepts only a task-local receive right or port-set
     // right. A generic namespace resolve is intentionally insufficient because
     // send-only names resolve to the same global object but are not receive

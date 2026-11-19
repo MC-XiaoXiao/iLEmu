@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace ilemu {
@@ -279,6 +280,7 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
 
 Arm64DarwinKernel::~Arm64DarwinKernel()
 {
+    clear_semaphore_waits();
     for (const auto& [number, file] : files_)
         ::close(file.descriptor);
 }
@@ -288,6 +290,32 @@ bool Arm64DarwinKernel::exited() const { return process_->exited; }
 int Arm64DarwinKernel::exit_status() const
 {
     return static_cast<int>(process_->exit_status);
+}
+
+std::uint32_t Arm64DarwinKernel::pid() const { return process_->pid; }
+
+std::optional<Arm64ProcessRequest> Arm64DarwinKernel::take_process_request()
+{
+    return std::exchange(pending_process_request_, std::nullopt);
+}
+
+void Arm64DarwinKernel::complete_process_request(
+    Cpu64& cpu, std::uint32_t error)
+{
+    return_bsd(cpu, ReturnValue::failure(error));
+}
+
+void Arm64DarwinKernel::terminate_process(
+    std::uint32_t status, std::uint32_t signal)
+{
+    process_->exited = true;
+    process_->exit_status = status & 0xffU;
+    process_->termination_signal = signal;
+    std::lock_guard lock { shared_state_->mach_mutex };
+    auto& record = shared_state_->processes.at(process_->pid);
+    record.exited = true;
+    record.exit_status = process_->exit_status;
+    record.termination_signal = signal;
 }
 
 void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
@@ -314,8 +342,13 @@ void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
     // x1 through x8. XNU treats its selector as BSD even if x0 is negative.
     const auto selector = number == 0 ? word(state.x[0]) : number;
     std::copy_n(state.x.begin() + (number == 0), args.size(), args.begin());
-    const auto result =
-        dispatch_bsd(static_cast<std::uint32_t>(selector), args);
+    return_bsd(
+        cpu, dispatch_bsd(cpu, static_cast<std::uint32_t>(selector), args));
+}
+
+void Arm64DarwinKernel::return_bsd(Cpu64& cpu, ReturnValue result)
+{
+    auto& state = cpu.state();
     state.x[0] = result.error == 0 ? result.first : result.error;
     state.x[1] = result.error == 0 ? result.second : 0;
     state.pstate &= ~carry_flag;
@@ -791,18 +824,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
-    std::uint32_t number, const Arguments& args)
+    Cpu64& cpu, std::uint32_t number, const Arguments& args)
 {
     switch (number) {
-    case 1: {
-        process_->exited = true;
-        process_->exit_status = static_cast<std::uint32_t>(args[0]) & 0xffU;
-        std::lock_guard lock { shared_state_->mach_mutex };
-        auto& record = shared_state_->processes.at(process_->pid);
-        record.exited = true;
-        record.exit_status = process_->exit_status;
+    case 1:
+        terminate_process(static_cast<std::uint32_t>(args[0]));
         return { };
-    }
     case 3:
     case 396:
         return read(word(args[0]), args[1], args[2], 0, false);
@@ -842,10 +869,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { process_->parent_pid };
     case 43:
         return { process_->effective_gid };
+    case 46:
+        return ReturnValue::failure(
+            signals_.sigaction(memory_, args[0], args[1], args[2]));
     case 47:
         return { process_->gid };
+    case 48:
+    case darwin::syscall::pthread_sigmask:
+        return ReturnValue::failure(signals_.sigmask(memory_,
+            current_thread_slot_, number == darwin::syscall::pthread_sigmask,
+            args[0], args[1], args[2]));
     case 327: // issetugid
         return { };
+    case 334:
+    case 423:
+        return bsd_semwait_signal(cpu, args);
     case 54:
         return ReturnValue::failure(error::inappropriate_ioctl);
     case 58: {
@@ -870,6 +908,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                              static_cast<std::size_t>(length)))))
             return ReturnValue::failure(error::bad_address);
         return { static_cast<std::uint64_t>(length) };
+    }
+    case 59:
+    case 244: {
+        auto result = decode_arm64_process_request(memory_,
+            number == 59 ? Arm64ProcessOperation::Exec
+                         : Arm64ProcessOperation::Spawn,
+            args, working_directory_);
+        pending_process_request_ = std::move(result.request);
+        return ReturnValue::failure(result.error);
     }
     case 60: {
         const auto previous = process_->file_creation_mask;
@@ -973,14 +1020,27 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     }
     case 202:
         return sysctl(args);
+    case 220:
+        return getattrlist(args);
     case 294:
         return ReturnValue::failure(shared_region_.check(args[0]));
     case 338:
     case 339:
     case 340:
         return stat(number, args);
+    case 344:
+        return getdirentries64(args);
+    case 345:
+    case 346:
+        return statfs(number, args);
+    case 360:
+        return bsdthread_create(args);
+    case 361:
+        return bsdthread_terminate(args);
+    case 366:
+        return bsdthread_register(args);
     case 372:
-        return { 1 };
+        return { current_thread_id() };
     case 438: {
         const auto found = files_.find(word(args[0]));
         if (found == files_.end())
@@ -1142,15 +1202,8 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
         return allocated.error == mach::success ? allocated.name
                                                 : ipc::null_name;
     }
-    case 27: {
-        const auto task =
-            shared_state_->task_thread_port_objects.find(process_->pid);
-        if (task == shared_state_->task_thread_port_objects.end())
-            return ipc::null_name;
-        const auto thread = task->second.find(0);
-        return thread == task->second.end() ? ipc::null_name
-                                            : mach_self_port(thread->second);
-    }
+    case 27:
+        return mach_self_port(current_thread_object());
     case 28:
     case 29: {
         const auto task =
@@ -1158,6 +1211,17 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
         return mach_self_port(mach_task_identity::special_port_locked(
             *shared_state_, task, trap == 28 ? 1U : 2U));
     }
+    case 31:
+    case 32:
+        return mach_message(trap, args);
+    case 33:
+    case 34:
+    case 35:
+    case 36:
+    case 37:
+    case 38:
+    case 39:
+        return mach_semaphore_trap(cpu, trap, args);
     case 62: {
         using namespace darwin::mach::clock;
         const auto clock = static_cast<std::uint32_t>(args[0]);
