@@ -326,10 +326,29 @@ namespace {
             port_mig::Queries::handles(id))
             return port_mig::Queries::dispatch_locked(
                 state, request.destination, request);
-        if (state.task_port_pids.contains(request.destination) &&
-            task_mig::SpecialPorts::handles(id))
+        if (const auto task = state.task_port_pids.find(request.destination);
+            task != state.task_port_pids.end() && task_mig::SpecialPorts::handles(id)) {
+            using namespace xnu::mig::task;
+            if (id == xnu::mig::task::id(Routine::task_get_special_port) &&
+                request.bytes.size() == 36U &&
+                (read_little_word(request.bytes, 0U) & message_complex_bit) == 0) {
+                const auto selector = read_little_word(request.bytes, 32U);
+                std::string_view operation;
+                if (selector == 4U)
+                    operation = "mach-bootstrap";
+                else if (selector == 3U)
+                    operation = "mach-task-name";
+                else if (selector == 1U && task->second != request.sender_pid)
+                    operation = "mach-priv-task-port";
+                if (!operation.empty() && bsd::sandbox::enforce_locked(
+                        state, request.sender_pid, { .operation = operation })) {
+                    return mach_ipc::enqueue_kernel_reply_locked(state, request, id,
+                        std::array { 0U, 1U, 8U }); // KERN_NO_ACCESS
+                }
+            }
             return task_mig::SpecialPorts::dispatch_locked(
                 state, request.destination, request);
+        }
         if (state.task_port_pids.contains(request.destination) &&
             task_mig::RegisteredPorts::handles(id))
             return task_mig::RegisteredPorts::dispatch_locked(
@@ -418,6 +437,11 @@ namespace {
                     };
                     return mach_ipc::enqueue_kernel_reply_locked(
                         state, request, id, reply);
+                }
+                if (bsd::sandbox::enforce_locked(state, request.sender_pid,
+                        { .operation = "mach-priv-host-port" })) {
+                    return mach_ipc::enqueue_kernel_reply_locked(state, request, id,
+                        std::array { 0U, 1U, 8U }); // KERN_NO_ACCESS
                 }
                 return set_special
                     ? host_mig::set_special_port_locked(state, request)

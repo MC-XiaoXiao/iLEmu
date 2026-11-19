@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "security/sandbox.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
@@ -36,6 +37,12 @@ namespace named_semaphore {
 namespace error = darwin::error;
 inline constexpr std::uint32_t maximum_value = 32767;
 
+inline std::uint32_t authorize_locked(
+    const KernelSharedState& state, std::uint32_t pid)
+{
+    return sandbox::enforce_locked(state, pid, { .operation = "ipc-posix-sem" });
+}
+
 inline std::uint32_t validate_name(std::string_view name)
 {
     if (name.empty())
@@ -64,12 +71,16 @@ inline OpenResult open_locked(KernelSharedState& state,
     if (found != objects.end()) {
         if (create && (flags & darwin::open_flag::exclusive) != 0)
             return { nullptr, error::file_exists };
+        if (const auto denied = authorize_locked(state, process.pid))
+            return { nullptr, denied };
         if (!found->second->permits(process, (flags + 1U) & 3U))
             return { nullptr, error::permission_denied };
         return { { found->second, &found->second->semaphore }, 0 };
     }
     if (!create)
         return { nullptr, error::no_entry };
+    if (const auto denied = authorize_locked(state, process.pid))
+        return { nullptr, denied };
 
     auto created = std::make_shared<PosixSemaphoreObject>(
         PosixSemaphoreObject { { initial_value, 0, { } }, process.effective_uid,
@@ -87,6 +98,8 @@ inline std::uint32_t unlink_locked(KernelSharedState& state,
     const auto found = objects.find(name);
     if (found == objects.end())
         return error::no_entry;
+    if (const auto denied = authorize_locked(state, process.pid))
+        return denied;
     // XNU's unlink applies psem_access to the stored mode.
     if (!found->second->permits(process, found->second->mode))
         return error::permission_denied;

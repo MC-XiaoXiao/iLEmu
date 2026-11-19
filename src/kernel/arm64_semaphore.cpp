@@ -114,6 +114,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_named_semaphore(
 
     const auto& semaphore = file->second.description->posix_semaphore;
     const std::lock_guard lock { shared_state_->mach_mutex };
+    if (const auto denied = named::authorize_locked(*shared_state_, process_->pid))
+        return ReturnValue::failure(denied);
     if (number == posix_semaphore_post) {
         static_cast<void>(mach_support::signal_one_semaphore_locked(
             *shared_state_, *semaphore, true));

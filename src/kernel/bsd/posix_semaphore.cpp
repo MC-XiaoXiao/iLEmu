@@ -110,6 +110,14 @@ void CompatibilityKernel::dispatch_bsd_posix_semaphore(
         return;
     }
     const auto semaphore_object = descriptor_entry->second;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        if (const auto denied = bsd::named_semaphore::authorize_locked(
+                *shared_state_, process_.pid)) {
+            bsd_error(cpu, denied);
+            return;
+        }
+    }
 
     if (number == darwin::syscall::posix_semaphore_wait) {
         // Darwin represents sem_t as the descriptor returned by sem_open().
