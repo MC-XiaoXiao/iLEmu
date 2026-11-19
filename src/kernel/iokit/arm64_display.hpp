@@ -15,6 +15,8 @@ namespace kernel_iokit {
     // Callers hold state.mach_mutex.
     std::deque<std::uint32_t> matching_services_locked(
         KernelSharedState& state, std::span<const std::byte> matching);
+    std::vector<std::byte> serialize_service_property_locked(
+        const KernelSharedState::IOKitService& service, std::string_view name);
 
     bool dispatch_arm64_display_locked(AddressSpace64& memory,
         KernelSharedState& state, const ProcessContext& process,

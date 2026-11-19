@@ -81,6 +81,42 @@ namespace {
                    KernelSharedState::IOKitUserClientKind::Display;
     }
 
+    void registry_property(KernelSharedState& state, Message& request,
+        const KernelSharedState::IOKitService& service, std::uint32_t id)
+    {
+        constexpr std::size_t name_count_offset = 36;
+        constexpr std::size_t name_offset = 40;
+        constexpr std::uint32_t maximum_name = 128;
+        if (request.bytes.size() < name_offset) {
+            status_reply(state, request, id, darwin::mig::bad_arguments);
+            return;
+        }
+        const auto size = read_little_word(request.bytes, name_count_offset);
+        if (size == 0 || size > maximum_name ||
+            name_offset + ((size + 3U) & ~3U) != request.bytes.size() ||
+            request.bytes[name_offset + size - 1U] != std::byte { }) {
+            status_reply(state, request, id, darwin::mig::bad_arguments);
+            return;
+        }
+        const std::string_view name {
+            reinterpret_cast<const char*>(request.bytes.data() + name_offset),
+            size - 1U
+        };
+        auto contents = serialize_service_property_locked(service, name);
+        if (contents.empty()) {
+            status_reply(state, request, id, iokit_abi::not_found);
+            return;
+        }
+
+        const auto bytes = static_cast<std::uint32_t>(contents.size());
+        const std::array payload { 1U, 0U, bytes,
+            ool_descriptor_metadata(false, ool_copy_physical), 0U, 1U, bytes };
+        std::vector<Message::OolPayload> buffers;
+        buffers.push_back({ complex_descriptor_base, std::move(contents) });
+        static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
+            state, request, id, payload, { }, { }, true, std::move(buffers)));
+    }
+
     void open_display(KernelSharedState& state, const ProcessContext& process,
         Message& request, std::uint32_t id)
     {
@@ -201,14 +237,18 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         }
         return true;
     }
-    if (id == static_cast<std::uint32_t>(Routine::ServiceOpenExtended)) {
-        const auto service = state.iokit_services.find(object);
-        if (service == state.iokit_services.end() ||
-            service->second.user_client_kind !=
-                KernelSharedState::IOKitUserClientKind::Display)
-            return false;
-        open_display(state, process, request, id);
-        return true;
+    const auto service = state.iokit_services.find(object);
+    if (service != state.iokit_services.end()) {
+        if (id == static_cast<std::uint32_t>(Routine::RegistryEntryGetProperty)) {
+            registry_property(state, request, service->second, id);
+            return true;
+        }
+        if (id == static_cast<std::uint32_t>(Routine::ServiceOpenExtended) &&
+            service->second.user_client_kind ==
+                KernelSharedState::IOKitUserClientKind::Display) {
+            open_display(state, process, request, id);
+            return true;
+        }
     }
     if (!display_connection(state, process, object))
         return false;

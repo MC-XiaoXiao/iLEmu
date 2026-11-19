@@ -1119,6 +1119,15 @@ std::deque<std::uint32_t> kernel_iokit::matching_services_locked(
     return services;
 }
 
+std::vector<std::byte> kernel_iokit::serialize_service_property_locked(
+    const KernelSharedState::IOKitService& service, std::string_view name)
+{
+    const auto found = service.properties.find(std::string { name });
+    return found == service.properties.end()
+               ? std::vector<std::byte> { }
+               : serialize_property(found->second);
+}
+
 std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
     Output& output, KernelSharedState& shared_state, ProcessContext& process,
     std::uint32_t message_id, std::uint32_t message_address,
