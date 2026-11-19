@@ -1062,6 +1062,7 @@ struct KernelSharedState {
     };
     struct IOKitDisplayConnectionState {
         std::uint32_t requested_power_state { };
+        std::uint32_t pending_swap_token { };
     };
     struct IOKitAudioConnectionState {
         struct MemoryMapping {

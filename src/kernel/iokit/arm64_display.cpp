@@ -242,6 +242,55 @@ namespace {
             mach_support::terminate_receive_object_locked(state, object);
     }
 
+    std::optional<display::MethodResult> framebuffer_method(
+        KernelSharedState& state, const ProcessContext& process,
+        std::uint32_t connection, const ConnectMethodCodec::Request& request)
+    {
+        using Selector = iokit_abi::MobileFramebufferSelector;
+        const auto no_inputs =
+            request.scalar_input_count == 0 && request.inband_input.empty();
+        const auto error = [](std::uint32_t value) {
+            return display::MethodResult { value, { }, { } };
+        };
+        switch (static_cast<Selector>(request.selector)) {
+        case Selector::GetLayerDefaultSurface:
+            if (!no_inputs || request.scalar_output_capacity < 1)
+                return error(iokit_abi::bad_argument);
+            if (!state.arm64_display->allocate_default_surface())
+                return error(iokit_abi::no_memory);
+            return display::MethodResult { iokit_abi::success,
+                { iokit_abi::mobile_framebuffer_default_surface_id }, { } };
+        case Selector::SwapBegin: {
+            if (!no_inputs || request.scalar_output_capacity < 1)
+                return error(iokit_abi::bad_argument);
+            const auto token = state.arm64_display->next_swap_token();
+            state.iokit_display_connections[connection].pending_swap_token =
+                token;
+            return display::MethodResult { iokit_abi::success, { token }, { } };
+        }
+        case Selector::SwapEnd: {
+            constexpr std::size_t packed_swap_size = 0x138;
+            constexpr std::size_t swap_token_offset = 0x18;
+            const auto current =
+                state.iokit_display_connections.find(connection);
+            if (request.scalar_input_count != 0 ||
+                request.inband_input.size() != packed_swap_size ||
+                current == state.iokit_display_connections.end() ||
+                current->second.pending_swap_token == 0 ||
+                read_little_word(request.inband_input, swap_token_offset) !=
+                    current->second.pending_swap_token)
+                return error(iokit_abi::bad_argument);
+            const auto result = state.arm64_display->submit_swap(
+                process.pid, request.inband_input);
+            if (result == iokit_abi::success)
+                current->second.pending_swap_token = 0;
+            return error(result);
+        }
+        default:
+            return std::nullopt;
+        }
+    }
+
     void user_client_method(AddressSpace64& memory, KernelSharedState& state,
         const ProcessContext& process, Message& message, std::uint32_t id,
         UserClient kind)
@@ -285,17 +334,18 @@ namespace {
             result = state.arm64_display->surface_method(memory, process.pid,
                 message.destination, request->selector, scalars,
                 request->inband_input, output_capacity);
-        } else if (request->selector == 5 && state.arm64_display) {
-            const auto status = scalars.empty()
-                                    ? state.arm64_display->submit_swap(
-                                          process.pid, request->inband_input)
-                                    : iokit_abi::bad_argument;
-            result = display::MethodResult { status, { }, { } };
         } else {
-            result = display::dispatch_connect_method_locked(state, process,
-                message.destination, request->selector, scalars,
-                request->inband_input, request->scalar_output_capacity,
-                output_capacity);
+            const auto main =
+                state.iokit_connections.at(message.destination).service_port ==
+                state.mobile_framebuffer_service;
+            if (main && state.arm64_display)
+                result = framebuffer_method(
+                    state, process, message.destination, *request);
+            if (!result)
+                result = display::dispatch_connect_method_locked(state, process,
+                    message.destination, request->selector, scalars,
+                    request->inband_input, request->scalar_output_capacity,
+                    output_capacity);
         }
         if (!result) {
             status_reply(state, message, id, iokit_abi::unsupported);

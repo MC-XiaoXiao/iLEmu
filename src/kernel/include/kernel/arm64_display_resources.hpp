@@ -20,6 +20,8 @@ public:
     explicit Arm64DisplayResources(DisplayGeometry geometry);
 
     [[nodiscard]] DisplayState& display() noexcept { return display_; }
+    [[nodiscard]] bool allocate_default_surface();
+    [[nodiscard]] std::uint32_t next_swap_token() noexcept;
     [[nodiscard]] kernel_iokit::display::MethodResult surface_method(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
         std::uint32_t selector, std::span<const std::uint64_t> scalars,
@@ -54,6 +56,9 @@ private:
 
     DisplayState display_;
     SurfaceStore surfaces_;
+    std::shared_ptr<SurfaceTransportLease> default_surface_;
+    std::shared_ptr<SurfaceState> default_surface_state_;
+    std::uint32_t next_swap_token_ { 1 };
     std::map<Client, std::map<std::uint32_t, Mapping>> clients_;
     std::map<std::uint32_t, std::weak_ptr<SurfaceState>> surface_states_;
 };

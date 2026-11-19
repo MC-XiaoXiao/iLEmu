@@ -169,6 +169,50 @@ namespace {
 Arm64DisplayResources::Arm64DisplayResources(DisplayGeometry geometry)
     : display_ { geometry }
 {
+    surfaces_.reserve_identifier(abi::mobile_framebuffer_default_surface_id);
+}
+
+bool Arm64DisplayResources::allocate_default_surface()
+{
+    if (default_surface_)
+        return true;
+    const auto width = display_.width();
+    const auto height = display_.height();
+    if (width > maximum_surface_dimension || height > maximum_surface_dimension)
+        return false;
+    constexpr auto pitch_mask = native_pitch_alignment - 1U;
+    constexpr auto page_mask = AddressSpace64::user_page_size - 1U;
+    SurfaceStore::Backing backing;
+    backing.id = abi::mobile_framebuffer_default_surface_id;
+    backing.width = width;
+    backing.height = height;
+    backing.pixel_format = surface_pixel_format_bgra;
+    backing.bytes_per_row = (width * 4U + pitch_mask) & ~pitch_mask;
+    backing.allocation_size = backing.bytes_per_row * height;
+    const auto mapping_size =
+        (backing.allocation_size + page_mask) & ~page_mask;
+    std::vector<std::shared_ptr<GuestPageBacking>> pages;
+    pages.reserve(mapping_size / AddressSpace64::page_size);
+    for (std::size_t page = 0; page < mapping_size / AddressSpace64::page_size;
+        ++page)
+        pages.push_back(std::make_shared<GuestPageBacking>());
+
+    auto lease = surfaces_.publish_shared_pages(backing, 0, std::move(pages));
+    if (!lease)
+        return false;
+    auto state = std::make_shared<SurfaceState>(SurfaceState { 0, true });
+    surface_states_[backing.id] = state;
+    default_surface_ = std::move(lease);
+    default_surface_state_ = std::move(state);
+    return true;
+}
+
+std::uint32_t Arm64DisplayResources::next_swap_token() noexcept
+{
+    const auto token = next_swap_token_++;
+    if (next_swap_token_ == 0)
+        next_swap_token_ = 1;
+    return token;
 }
 
 kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
