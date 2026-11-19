@@ -74,9 +74,9 @@ ExecutionMemory::arm_instruction_profile() const noexcept
 execution::AluPcWriteProfile
 ExecutionMemory::alu_pc_write_profile() const noexcept
 {
-    return impl_->model_.architecture_version() == ArmArchitectureVersion::Armv7
-               ? execution::AluPcWriteProfile::Interworking
-               : execution::AluPcWriteProfile::Branch;
+    return impl_->model_.architecture_version() == ArmArchitectureVersion::Armv6K
+               ? execution::AluPcWriteProfile::Branch
+               : execution::AluPcWriteProfile::Interworking;
 }
 execution::IntegerDivideProfile
 ExecutionMemory::integer_divide_profile() const noexcept

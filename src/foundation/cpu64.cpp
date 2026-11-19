@@ -1,0 +1,383 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "foundation/cpu64.hpp"
+
+#include "foundation/address_space64.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <limits>
+#include <span>
+#include <stdexcept>
+
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+
+namespace ilemu {
+namespace {
+
+    constexpr std::size_t instruction_size = sizeof(std::uint32_t);
+    constexpr std::size_t instruction_cache_line_size = 64;
+    static_assert(std::endian::native == std::endian::little);
+
+} // namespace
+
+class Cpu64::Impl final : public Dynarmic::A64::UserCallbacks {
+public:
+    Impl(AddressSpace64& memory, std::uint32_t counter_frequency)
+        : memory_ { memory }
+        , counter_frequency_ { counter_frequency }
+        , executable_generation_ { memory.executable_generation() }
+        , jit_ { config() }
+    {
+    }
+
+    Arm64State state;
+
+    [[nodiscard]] std::uint64_t counter_ticks() const noexcept
+    {
+        return counter_ticks_;
+    }
+    [[nodiscard]] std::uint32_t counter_frequency() const noexcept
+    {
+        return counter_frequency_;
+    }
+    void advance_counter_to(std::uint64_t ticks) noexcept
+    {
+        counter_ticks_ = std::max(counter_ticks_, ticks);
+    }
+
+    Cpu64RunResult execute(std::uint64_t ticks, bool single_step)
+    {
+        result_ = { };
+        if (ticks == 0)
+            return result_;
+
+        const auto generation = memory_.executable_generation();
+        if (generation != executable_generation_) {
+            executable_generation_ = generation;
+            jit_.ClearCache();
+        }
+
+        if (state.pc % instruction_size != 0) {
+            result_.fault = Cpu64MemoryFault { state.pc, instruction_size,
+                MemoryPermission::Execute };
+            result_.reason = Dynarmic::HaltReason::MemoryAbort;
+            return result_;
+        }
+
+        // Dynarmic's generated code tests the remaining budget as a signed
+        // value.
+        ticks_remaining_ =
+            std::min(ticks, static_cast<std::uint64_t>(
+                                std::numeric_limits<std::int64_t>::max()));
+        jit_.SetRegisters(state.x);
+        jit_.SetVectors(state.v);
+        jit_.SetSP(state.sp);
+        jit_.SetPC(state.pc);
+        jit_.SetPstate(state.pstate);
+        jit_.SetFpcr(state.fpcr);
+        jit_.SetFpsr(state.fpsr);
+
+        result_.reason = single_step ? jit_.Step() : jit_.Run();
+
+        state.x = jit_.GetRegisters();
+        state.v = jit_.GetVectors();
+        state.sp = jit_.GetSP();
+        state.pc = jit_.GetPC();
+        state.pstate = jit_.GetPstate();
+        state.fpcr = jit_.GetFpcr();
+        state.fpsr = jit_.GetFpsr();
+        if (result_.svc || result_.fault || result_.exception)
+            clear_exclusive_state();
+        return result_;
+    }
+
+    void clear_cache() { jit_.ClearCache(); }
+
+    void invalidate_cache_range(std::uint64_t address, std::size_t length)
+    {
+        if (length == 0)
+            return;
+        if (length - 1 > std::numeric_limits<std::uint64_t>::max() - address) {
+            jit_.ClearCache();
+            return;
+        }
+        jit_.InvalidateCacheRange(address, length);
+    }
+
+    void clear_exclusive_state()
+    {
+        jit_.ClearExclusiveState();
+        monitor_.ClearProcessor(0);
+    }
+
+private:
+    using Vector = Dynarmic::A64::Vector;
+    using VAddr = Dynarmic::A64::VAddr;
+    using Exception = Dynarmic::A64::Exception;
+    using InstructionCacheOperation = Dynarmic::A64::InstructionCacheOperation;
+
+    Dynarmic::A64::UserConfig config()
+    {
+        if (counter_frequency_ == 0)
+            throw std::invalid_argument {
+                "ARM64 counter frequency must be non-zero"
+            };
+
+        Dynarmic::A64::UserConfig config;
+        config.callbacks = this;
+        config.global_monitor = &monitor_;
+        config.cntfrq_el0 = counter_frequency_;
+        config.tpidr_el0 = &state.tpidr_el0;
+        config.tpidrro_el0 = &state.tpidrro_el0;
+        config.check_halt_on_memory_access = true;
+        config.code_cache_size = 16 * 1024 * 1024;
+        return config;
+    }
+
+    std::optional<std::uint32_t> MemoryReadCode(VAddr address) override
+    {
+        if (address % instruction_size != 0)
+            return std::nullopt;
+
+        return memory_.read32(address, MemoryPermission::Execute);
+    }
+
+    template <typename T> T read(VAddr address)
+    {
+        std::array<std::byte, sizeof(T)> bytes { };
+        if (!memory_.copy_out(address, bytes)) {
+            memory_fault(address, bytes.size(), MemoryPermission::Read);
+            return { };
+        }
+        return std::bit_cast<T>(bytes);
+    }
+
+    template <typename T> void write(VAddr address, T value)
+    {
+        const auto bytes =
+            std::bit_cast<std::array<std::byte, sizeof(T)>>(value);
+        if (!memory_.write(address, bytes)) {
+            memory_fault(address, bytes.size(), MemoryPermission::Write);
+            return;
+        }
+        check_executable_write();
+    }
+
+    template <typename T>
+    bool write_exclusive(VAddr address, T value, T expected)
+    {
+        const auto before =
+            std::bit_cast<std::array<std::byte, sizeof(T)>>(expected);
+        const auto after =
+            std::bit_cast<std::array<std::byte, sizeof(T)>>(value);
+        if (!memory_.accessible(
+                address, after.size(), MemoryPermission::Write)) {
+            memory_fault(address, after.size(), MemoryPermission::Write);
+            return false;
+        }
+        const bool written = memory_.compare_exchange(address, before, after);
+        if (written)
+            check_executable_write();
+        return written;
+    }
+
+    void check_executable_write()
+    {
+        const auto generation = memory_.executable_generation();
+        if (generation != executable_generation_) {
+            executable_generation_ = generation;
+            jit_.ClearCache();
+        }
+    }
+
+    std::uint8_t MemoryRead8(VAddr address) override
+    {
+        return read<std::uint8_t>(address);
+    }
+    std::uint16_t MemoryRead16(VAddr address) override
+    {
+        return read<std::uint16_t>(address);
+    }
+    std::uint32_t MemoryRead32(VAddr address) override
+    {
+        return read<std::uint32_t>(address);
+    }
+    std::uint64_t MemoryRead64(VAddr address) override
+    {
+        return read<std::uint64_t>(address);
+    }
+    Vector MemoryRead128(VAddr address) override
+    {
+        return read<Vector>(address);
+    }
+
+    void MemoryWrite8(VAddr address, std::uint8_t value) override
+    {
+        write(address, value);
+    }
+    void MemoryWrite16(VAddr address, std::uint16_t value) override
+    {
+        write(address, value);
+    }
+    void MemoryWrite32(VAddr address, std::uint32_t value) override
+    {
+        write(address, value);
+    }
+    void MemoryWrite64(VAddr address, std::uint64_t value) override
+    {
+        write(address, value);
+    }
+    void MemoryWrite128(VAddr address, Vector value) override
+    {
+        write(address, value);
+    }
+
+    bool MemoryWriteExclusive8(
+        VAddr address, std::uint8_t value, std::uint8_t expected) override
+    {
+        return write_exclusive(address, value, expected);
+    }
+
+    bool MemoryWriteExclusive16(
+        VAddr address, std::uint16_t value, std::uint16_t expected) override
+    {
+        return write_exclusive(address, value, expected);
+    }
+
+    bool MemoryWriteExclusive32(
+        VAddr address, std::uint32_t value, std::uint32_t expected) override
+    {
+        return write_exclusive(address, value, expected);
+    }
+
+    bool MemoryWriteExclusive64(
+        VAddr address, std::uint64_t value, std::uint64_t expected) override
+    {
+        return write_exclusive(address, value, expected);
+    }
+
+    bool MemoryWriteExclusive128(
+        VAddr address, Vector value, Vector expected) override
+    {
+        return write_exclusive(address, value, expected);
+    }
+
+    void memory_fault(VAddr address, std::size_t width, MemoryPermission access)
+    {
+        if (!result_.fault)
+            result_.fault = Cpu64MemoryFault { address, width, access };
+        jit_.HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+    }
+
+    void stop_at_instruction(VAddr pc, Cpu64Exception::Kind kind)
+    {
+        result_.exception = Cpu64Exception { kind, pc };
+        jit_.SetPC(pc);
+        jit_.HaltExecution(Dynarmic::HaltReason::UserDefined2);
+    }
+
+    void InterpreterFallback(VAddr pc, std::size_t) override
+    {
+        stop_at_instruction(pc, Cpu64Exception::Kind::UnsupportedInstruction);
+    }
+
+    void CallSVC(std::uint32_t immediate) override
+    {
+        result_.svc = immediate;
+        jit_.HaltExecution(Dynarmic::HaltReason::UserDefined1);
+    }
+
+    void ExceptionRaised(VAddr pc, Exception exception) override
+    {
+        switch (exception) {
+        case Exception::NoExecuteFault:
+            jit_.SetPC(pc);
+            memory_fault(pc, instruction_size, MemoryPermission::Execute);
+            return;
+        case Exception::UnallocatedEncoding:
+        case Exception::ReservedValue:
+            stop_at_instruction(pc, Cpu64Exception::Kind::UndefinedInstruction);
+            return;
+        case Exception::UnpredictableInstruction:
+            stop_at_instruction(
+                pc, Cpu64Exception::Kind::UnpredictableInstruction);
+            return;
+        case Exception::Breakpoint:
+            stop_at_instruction(pc, Cpu64Exception::Kind::Breakpoint);
+            return;
+        case Exception::WaitForInterrupt:
+        case Exception::WaitForEvent:
+        case Exception::SendEvent:
+        case Exception::SendEventLocal:
+        case Exception::Yield:
+            return; // Hints do not block the serial execution context.
+        }
+    }
+
+    void InstructionCacheOperationRaised(
+        InstructionCacheOperation operation, VAddr address) override
+    {
+        if (operation == InstructionCacheOperation::InvalidateByVAToPoU) {
+            const auto start = address & ~(instruction_cache_line_size - 1U);
+            invalidate_cache_range(start, instruction_cache_line_size);
+            return;
+        }
+        jit_.ClearCache();
+    }
+
+    void AddTicks(std::uint64_t ticks) override
+    {
+        result_.ticks_consumed += ticks;
+        ticks_remaining_ -= std::min(ticks_remaining_, ticks);
+        counter_ticks_ += ticks;
+    }
+
+    std::uint64_t GetTicksRemaining() override { return ticks_remaining_; }
+    std::uint64_t GetCNTPCT() override { return counter_ticks_; }
+
+    AddressSpace64& memory_;
+    const std::uint32_t counter_frequency_;
+    std::uint64_t executable_generation_;
+    Dynarmic::ExclusiveMonitor monitor_ { 1 };
+    Cpu64RunResult result_;
+    std::uint64_t ticks_remaining_ { };
+    std::uint64_t counter_ticks_ { };
+    Dynarmic::A64::Jit jit_;
+};
+
+Cpu64::Cpu64(AddressSpace64& memory, std::uint32_t counter_frequency)
+    : impl_ { std::make_unique<Impl>(memory, counter_frequency) }
+{
+}
+
+Cpu64::~Cpu64() = default;
+
+Arm64State& Cpu64::state() noexcept { return impl_->state; }
+const Arm64State& Cpu64::state() const noexcept { return impl_->state; }
+std::uint64_t Cpu64::counter_ticks() const noexcept
+{
+    return impl_->counter_ticks();
+}
+std::uint32_t Cpu64::counter_frequency() const noexcept
+{
+    return impl_->counter_frequency();
+}
+void Cpu64::advance_counter_to(std::uint64_t ticks) noexcept
+{
+    impl_->advance_counter_to(ticks);
+}
+Cpu64RunResult Cpu64::run(std::uint64_t ticks)
+{
+    return impl_->execute(ticks, false);
+}
+Cpu64RunResult Cpu64::step() { return impl_->execute(1, true); }
+void Cpu64::clear_cache() { impl_->clear_cache(); }
+void Cpu64::clear_exclusive_state() { impl_->clear_exclusive_state(); }
+
+void Cpu64::invalidate_cache_range(std::uint64_t address, std::size_t length)
+{
+    impl_->invalidate_cache_range(address, length);
+}
+
+} // namespace ilemu

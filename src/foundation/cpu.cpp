@@ -147,6 +147,8 @@ namespace {
             return Dynarmic::A32::ArchVersion::v6K;
         case ArmArchitectureVersion::Armv7:
             return Dynarmic::A32::ArchVersion::v7;
+        case ArmArchitectureVersion::Armv8:
+            return Dynarmic::A32::ArchVersion::v8;
         }
         throw std::invalid_argument { "unsupported ARM architecture version" };
     }
