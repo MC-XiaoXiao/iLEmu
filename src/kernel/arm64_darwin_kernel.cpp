@@ -15,6 +15,7 @@
 #include "kernel/kernel_mach_task_identity.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_clock_abi.hpp"
+#include "kernel/mach_scheduler_abi.hpp"
 #include "mach/port/lifecycle.hpp"
 #include "mach/support.hpp"
 
@@ -1271,6 +1272,10 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
     case 38:
     case 39:
         return mach_semaphore_trap(cpu, trap, args);
+    case mach::scheduler::swtch_pri_trap:
+    case mach::scheduler::swtch_trap:
+    case mach::scheduler::thread_switch_trap:
+        return mach_scheduler_trap(cpu, trap, args);
     case 62:
     case 90:
         return mach_clock_wait(cpu, trap, args);

@@ -15,6 +15,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -58,6 +59,9 @@ public:
     take_started_thread() noexcept;
     [[nodiscard]] bool take_thread_termination() noexcept;
     [[nodiscard]] bool take_thread_block() noexcept;
+    void set_scheduler_runnable_query(std::function<bool()> query);
+    [[nodiscard]] std::optional<Arm64ThreadSchedule>
+    take_scheduler_request() noexcept;
     [[nodiscard]] std::optional<std::uint64_t> next_thread_deadline() const;
     [[nodiscard]] std::vector<Arm64ThreadWake> collect_ready_threads(
         std::uint64_t now);
@@ -156,6 +160,8 @@ private:
     ReturnValue bsd_semwait_signal(Cpu64& cpu, const Arguments& args);
     std::uint32_t mach_semaphore_trap(
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
+    std::uint32_t mach_scheduler_trap(
+        Cpu64& cpu, std::uint32_t trap, const Arguments& args);
     std::uint32_t wait_semaphore_locked(std::uint32_t wait_name,
         std::uint32_t signal_name, std::optional<std::uint64_t> timeout,
         std::uint64_t now, bool bsd_result, bool truncated = false);
@@ -200,6 +206,8 @@ private:
     };
     std::map<std::uint32_t, ClockWait> clock_waits_;
     bool thread_blocked_ { };
+    std::function<bool()> scheduler_runnable_query_;
+    std::optional<Arm64ThreadSchedule> scheduler_request_;
     struct PthreadRegistration {
         std::uint64_t thread_start;
         std::uint32_t pthread_size;

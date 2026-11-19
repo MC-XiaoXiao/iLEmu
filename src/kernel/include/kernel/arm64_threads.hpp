@@ -5,6 +5,7 @@
 #include "mach/xnu_scheduler.hpp"
 
 #include <cstdint>
+#include <optional>
 
 namespace ilemu {
 
@@ -13,6 +14,11 @@ struct Arm64ThreadStart {
     Arm64State state;
     std::int32_t priority { xnu::scheduler::default_base_priority };
     bool timeshare { true };
+};
+
+struct Arm64ThreadSchedule {
+    std::optional<XnuThreadId> handoff;
+    std::optional<std::uint64_t> depression_ticks;
 };
 
 } // namespace ilemu
