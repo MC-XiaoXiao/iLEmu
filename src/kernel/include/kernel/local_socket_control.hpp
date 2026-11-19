@@ -14,7 +14,8 @@ namespace ilemu {
 // it does not walk or merge a chain of user-supplied cmsghdrs.
 class LocalSocketControl {
 public:
-    std::uint32_t copy_from(AddressSpace& memory, std::uint32_t address,
+    template <typename Memory, typename Address>
+    std::uint32_t copy_from(Memory& memory, Address address,
         std::uint32_t size)
     {
         return buffer_.copy_from(memory, address, size);

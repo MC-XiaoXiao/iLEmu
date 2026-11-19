@@ -62,6 +62,7 @@ target_sources(ilemu_kernel PRIVATE
     arm64_kevent.cpp
     arm64_mach_message.cpp
     arm64_network.cpp
+    arm64_socket_message.cpp
     arm64_process.cpp
     arm64_process_identity.cpp
     arm64_process_information.cpp

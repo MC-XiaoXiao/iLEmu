@@ -11,17 +11,18 @@
 #include <vector>
 
 namespace ilemu {
-// ARM32 sendit/sockargs copyin precedes payload copying. Protocol-specific
+// sendit/sockargs copyin precedes payload copying. Protocol-specific
 // ancillary validation happens later and must not change that error order.
 class SocketControlBuffer {
 public:
-    std::uint32_t copy_from(AddressSpace& memory, std::uint32_t address,
+    template <typename Memory, typename Address>
+    std::uint32_t copy_from(Memory& memory, Address address,
         std::uint32_t size)
     {
         bytes_.clear();
         if (address == 0)
             return 0; // sendit ignores msg_controllen without msg_control
-        // K32 sockargs permits at most one MCLBYTES cluster. This is a
+        // sockargs permits at most one MCLBYTES cluster. This is a
         // guest kernel limit, independent of the host's pointer/mbuf sizes.
         constexpr std::uint32_t maximum_size = 2048;
         constexpr std::uint32_t header_size = 12;
@@ -29,10 +30,10 @@ public:
             return 22; // EINVAL before copyin
         if (!memory.accessible(address, size, MemoryPermission::Read))
             return 14; // EFAULT
-        auto bytes = memory.read_bytes(address, size);
-        if (!bytes)
+        std::vector<std::byte> bytes(size);
+        if (!memory.copy_out(address, bytes))
             return 14;
-        bytes_ = std::move(*bytes);
+        bytes_ = std::move(bytes);
         return 0;
     }
     [[nodiscard]] bool present() const { return !bytes_.empty(); }

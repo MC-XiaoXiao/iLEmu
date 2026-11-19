@@ -117,6 +117,7 @@ class HostFileMappingPreparer;
 
 class Arm64DisplayResources;
 class HostSocket;
+struct Arm64SocketDescription;
 class KeventNotifications;
 class KeyStore;
 class SurfaceTransportLease;
@@ -782,6 +783,9 @@ struct KernelSharedState {
         std::string bound_name;
         bool listening { };
         std::vector<KeventRegistration> kqueue_registrations;
+        std::shared_ptr<Arm64SocketDescription> arm64_socket;
+        std::string guest_file_path;
+        std::optional<int> arm64_console;
 
         [[nodiscard]] bool sendable_file_type() const
         {

@@ -1434,6 +1434,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return select(cpu, args);
     case darwin::syscall::accept:
     case 404: // accept_nocancel
+    case 27: // recvmsg
+    case 28: // sendmsg
+    case 401: // recvmsg_nocancel
+    case 402: // sendmsg_nocancel
+        return socket_message(number, args);
     case 31: // getpeername
     case 32: // getsockname
     case 97: // socket

@@ -230,6 +230,12 @@ private:
     [[nodiscard]] std::uint32_t mounted_device_for_path(
         const std::filesystem::path& host) const;
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
+    ReturnValue socket_message(std::uint32_t number, const Arguments& args);
+    struct SocketMessage;
+    ReturnValue send_socket_message(NetworkSocket& socket, const SocketMessage& message);
+    [[nodiscard]] std::optional<ReturnValue> receive_socket_message(
+        NetworkSocket& socket, const SocketMessage& message);
+    void collect_ready_socket_messages(std::vector<Arm64ThreadWake>& ready);
     ReturnValue sysctl_route_interfaces(const Arguments& args);
     ReturnValue socket_fcntl(const Arguments& args);
     struct SocketReady {
@@ -354,6 +360,11 @@ private:
         std::size_t length;
     };
     std::map<std::uint32_t, SocketReadWait> socket_read_waits_;
+    struct SocketMessageWait {
+        std::shared_ptr<NetworkSocket> socket;
+        std::shared_ptr<const SocketMessage> message;
+    };
+    std::map<std::uint32_t, SocketMessageWait> socket_message_waits_;
     std::map<std::uint32_t, SocketAcceptWait> socket_accept_waits_;
     std::map<int, int> console_fds_ { { 0, 0 }, { 1, 1 }, { 2, 2 } };
     std::map<std::uint32_t, std::string> thread_names_;
