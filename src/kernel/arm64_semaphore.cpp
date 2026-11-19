@@ -12,7 +12,6 @@
 #include "mach/support.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <limits>
 #include <utility>
 
@@ -78,12 +77,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsd_semwait_signal(
             return ReturnValue::failure(error::invalid_argument);
         auto duration = seconds * nanoseconds_per_second + nanoseconds;
         if (static_cast<std::uint32_t>(args[3]) == 0U) {
-            const auto current_time =
-                std::chrono::system_clock::now().time_since_epoch();
-            const auto wall_time = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    current_time)
-                    .count());
+            const auto wall_time = shared_state_->clock.wall_time();
             duration = duration > wall_time ? duration - wall_time : 0U;
         }
         timeout = time_to_ticks(duration, cpu.counter_frequency());

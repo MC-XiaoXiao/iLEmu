@@ -21,9 +21,11 @@
 #include "runtime/session_host.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <memory>
 #include <new>
@@ -39,9 +41,24 @@ namespace {
 
     constexpr std::uint64_t run_quantum = 16'384;
     constexpr std::uint32_t counter_frequency = 24'000'000U;
+    constexpr auto nanoseconds_per_second =
+        VirtualClock::nanoseconds_per_second;
     constexpr std::uint32_t initial_pid = 1U;
     constexpr std::uint32_t bad_executable = 85U;
     constexpr std::uint32_t bad_architecture = 86U;
+
+    std::uint64_t counter_nanoseconds(std::uint64_t ticks)
+    {
+        constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+        const auto seconds = ticks / counter_frequency;
+        if (seconds > maximum / nanoseconds_per_second)
+            return maximum;
+        const auto whole = seconds * nanoseconds_per_second;
+        const auto fraction =
+            (ticks % counter_frequency) * nanoseconds_per_second /
+            counter_frequency;
+        return whole + std::min(fraction, maximum - whole);
+    }
 
     struct SupervisorCall {
         std::int32_t number;
@@ -156,7 +173,8 @@ namespace {
             counter_frequency };
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
         std::uint32_t next_pid_ { initial_pid + 1U };
-        std::uint64_t clock_ { };
+        std::uint64_t clock_ { VirtualClock::default_initial_time *
+            counter_frequency / nanoseconds_per_second };
     };
 
     Arm64Session::Arm64Session(const BootOptions& options,
@@ -170,6 +188,13 @@ namespace {
               configuration.version_name) }
     {
         shared_->darwin_kernel_identity = configuration.identity;
+        const auto host_wall_time =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        if (host_wall_time > 0)
+            shared_->clock.set_wall_time(
+                static_cast<std::uint64_t>(host_wall_time));
         shared_->task_runnable_handler = [this](
                                              std::uint32_t pid, bool runnable) {
             if (runnable)
@@ -239,6 +264,7 @@ namespace {
         if (earliest && *earliest > clock_) {
             scheduler_.advance_time(*earliest - clock_);
             clock_ = *earliest;
+            shared_->clock.advance_to(counter_nanoseconds(clock_));
         }
         wake_threads();
         return scheduler_.runnable_count() != 0;
@@ -372,6 +398,7 @@ namespace {
                                : slice_limit;
             const auto result = cpu.run(quantum);
             ticks += result.ticks_consumed;
+            shared_->clock.advance_to(counter_nanoseconds(cpu.counter_ticks()));
             if (result.fault || result.exception ||
                 (!result.svc && result.ticks_consumed == 0)) {
                 const auto error = describe_cpu_error(

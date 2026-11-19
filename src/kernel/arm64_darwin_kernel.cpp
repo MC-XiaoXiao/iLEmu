@@ -25,7 +25,6 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
-#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -1109,13 +1108,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 413: // sendto_nocancel
         return socket_call(number, args);
     case 116: {
-        auto now = std::chrono::system_clock::now().time_since_epoch();
-        auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now);
-        auto useconds = std::chrono::duration_cast<std::chrono::microseconds>(
-            now - seconds);
+        const auto now = shared_state_->clock.wall_time();
         std::array<std::byte, 16> data { };
-        encode(data, 0, static_cast<std::int64_t>(seconds.count()));
-        encode(data, 8, static_cast<std::int32_t>(useconds.count()));
+        encode(data, 0, now / nanoseconds_per_second);
+        encode(data, 8, static_cast<std::uint32_t>(
+                            now % nanoseconds_per_second / 1000U));
         std::array<std::byte, 8> timezone { };
         if ((args[0] != 0 && !memory_.copy_to_user(args[0], data)) ||
             (args[1] != 0 && !memory_.copy_to_user(args[1], timezone)))
