@@ -13,8 +13,11 @@
 #include "foundation/output.hpp"
 #include "foundation/process_loader.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
+#include "graphics/display_presenter.hpp"
+#include "graphics/frame_file_presenter.hpp"
 #include "kernel/arm64_commpage.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "kernel/arm64_display_resources.hpp"
 #include "kernel/kernel_clock.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/xnu_scheduler.hpp"
@@ -174,11 +177,15 @@ namespace {
         bool advance_to_next_thread_deadline();
         void wake_threads();
         void configure_kernel(Arm64DarwinKernel& kernel);
+        void present_frame();
 
         const BootOptions& options_;
         SessionHost& host_;
         Output& output_;
         std::shared_ptr<KernelSharedState> shared_;
+        std::optional<DisplayFrame> pending_frame_;
+        std::unique_ptr<DisplayPresenter> display_presenter_;
+        std::unique_ptr<FrameFilePresenter> frame_file_presenter_;
         XnuScheduler scheduler_ { counter_frequency /
                                       xnu::scheduler::default_preemption_rate,
             counter_frequency / xnu::scheduler::scheduler_ticks_per_second, 1,
@@ -200,6 +207,21 @@ namespace {
               configuration.version_name) }
     {
         shared_->darwin_kernel_identity = configuration.identity;
+        auto device = options.device;
+        if (options.display_geometry) {
+            const auto previous = device.screen.panel;
+            device.screen.panel = *options.display_geometry;
+            if (device.screen.user_interface.width == previous.width &&
+                device.screen.user_interface.height == previous.height)
+                device.screen.user_interface = device.screen.panel;
+        }
+        shared_->arm64_display =
+            std::make_shared<Arm64DisplayResources>(device.screen.panel);
+        if (options.windowed || options.frame_output) {
+            shared_->arm64_display->display().set_presenter(
+                [this](
+                    DisplayFrame frame) { pending_frame_ = std::move(frame); });
+        }
         const auto host_wall_time =
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
@@ -219,9 +241,8 @@ namespace {
         initialize_arm64_commpage(*memory, options.device);
         auto process = std::make_unique<Arm64Process>(
             scheduler_, initial_pid, std::move(memory), initial_state(mapped));
-        process->kernel =
-            std::make_unique<Arm64DarwinKernel>(*process->memory, output,
-                options.rootfs, shared_, ProcessContext { }, options.device);
+        process->kernel = std::make_unique<Arm64DarwinKernel>(*process->memory,
+            output, options.rootfs, shared_, ProcessContext { }, device);
         configure_kernel(*process->kernel);
         auto& record = shared_->processes.at(initial_pid);
         record.command =
@@ -267,6 +288,33 @@ namespace {
         kernel.set_scheduler_runnable_query([this] {
             return scheduler_.peek_next_for_processor(0).has_value();
         });
+    }
+
+    void Arm64Session::present_frame()
+    {
+        if (!pending_frame_)
+            return;
+        if (options_.frame_output) {
+            if (!frame_file_presenter_)
+                frame_file_presenter_ = std::make_unique<FrameFilePresenter>(
+                    *options_.frame_output);
+            frame_file_presenter_->present(*pending_frame_);
+        }
+        if (options_.windowed) {
+            if (!display_presenter_) {
+                auto device = options_.device;
+                device.screen.panel =
+                    shared_->arm64_display->display().geometry();
+                device.screen.user_interface = shared_->user_interface_geometry;
+                display_presenter_ = host_.create_display(device);
+                if (!display_presenter_)
+                    throw std::runtime_error {
+                        "host did not provide a display presenter"
+                    };
+            }
+            display_presenter_->present(std::move(*pending_frame_));
+        }
+        pending_frame_.reset();
     }
 
     bool Arm64Session::advance_to_next_thread_deadline()
@@ -417,6 +465,7 @@ namespace {
         if (error != 0)
             return error;
         parent.memory->replace_contents(*memory);
+        shared_->arm64_display->retire_process(caller.process);
         parent.kernel->finish_exec(request);
         {
             const std::lock_guard lock { shared_->mach_mutex };
@@ -445,6 +494,8 @@ namespace {
         std::optional<XnuThreadId> preferred;
         while ((!options_.ticks || ticks < *options_.ticks) &&
                !host_.stop_requested() && !root.kernel->exited()) {
+            if (display_presenter_ && !display_presenter_->poll_events())
+                break;
             const auto slice =
                 scheduler_.choose_next(std::exchange(preferred, std::nullopt));
             if (!slice) {
@@ -504,6 +555,7 @@ namespace {
                     .thread = slot,
                 };
                 kernel.dispatch(cpu, *result.svc);
+                present_frame();
                 if (const auto started = kernel.take_started_thread())
                     process.threads.add(*started);
                 thread_exited = kernel.take_thread_termination();
@@ -547,6 +599,7 @@ namespace {
                     kernel.complete_process_request(cpu, error);
             }
             if (kernel.exited()) {
+                shared_->arm64_display->retire_process(pid);
                 kernel.finalize_exit(scheduler_.task_statistics(pid, true)
                                          .value_or(XnuTaskStatistics { }));
             }
@@ -561,6 +614,8 @@ namespace {
             wake_threads();
         }
 
+        if (display_presenter_)
+            display_presenter_->flush_presentation();
         std::string_view stop_reason = "host-request";
         if (root.kernel->exited())
             stop_reason = "exit";

@@ -7,6 +7,7 @@
 #include "../mach/transport/kernel_reply.hpp"
 
 #include "foundation/address_space64.hpp"
+#include "kernel/arm64_display_resources.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
 
@@ -17,6 +18,7 @@ namespace {
 
     using Message = KernelSharedState::MachMessage;
     using Routine = iokit_abi::Message;
+    using UserClient = KernelSharedState::IOKitUserClientKind;
     using mach_support::read_little_word;
     using namespace darwin::mig_wire;
 
@@ -67,18 +69,18 @@ namespace {
         return std::span { request.bytes }.subspan(matching_offset, size);
     }
 
-    bool display_connection(KernelSharedState& state,
+    UserClient connection_kind(KernelSharedState& state,
         const ProcessContext& process, std::uint32_t object)
     {
         const auto connection = state.iokit_connections.find(object);
         if (connection == state.iokit_connections.end() ||
             connection->second.owner_pid != process.pid)
-            return false;
+            return UserClient::None;
         const auto service =
             state.iokit_services.find(connection->second.service_port);
-        return service != state.iokit_services.end() &&
-               service->second.user_client_kind ==
-                   KernelSharedState::IOKitUserClientKind::Display;
+        return service == state.iokit_services.end()
+                   ? UserClient::None
+                   : service->second.user_client_kind;
     }
 
     void registry_property(KernelSharedState& state, Message& request,
@@ -117,8 +119,9 @@ namespace {
             state, request, id, payload, { }, { }, true, std::move(buffers)));
     }
 
-    void open_display(KernelSharedState& state, const ProcessContext& process,
-        Message& request, std::uint32_t id)
+    void open_user_client(KernelSharedState& state,
+        const ProcessContext& process, Message& request, std::uint32_t id,
+        UserClient kind)
     {
         using namespace iokit_abi::service_open_extended;
         if (request.bytes.size() < connect_type_offset + connect_type_size ||
@@ -138,8 +141,10 @@ namespace {
                        task != state.task_port_pids.end() &&
                        port.object == task->first;
             });
-        if (owner == request.port_transfers.end() ||
-            type != iokit_abi::mobile_framebuffer_service_type) {
+        const auto expected = kind == UserClient::Display
+                                  ? iokit_abi::mobile_framebuffer_service_type
+                                  : iokit_abi::core_surface_root_service_type;
+        if (owner == request.port_transfers.end() || type != expected) {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
             return;
         }
@@ -152,12 +157,14 @@ namespace {
         state.iokit_connections.emplace(
             object, KernelSharedState::IOKitConnection {
                         request.destination, process.pid, type });
-        display::open_connection_locked(state, object, type);
+        if (kind == UserClient::Display)
+            display::open_connection_locked(state, object, type);
         port_reply(state, request, id, object, iokit_abi::success);
     }
 
-    void display_method(AddressSpace64& memory, KernelSharedState& state,
-        const ProcessContext& process, Message& message, std::uint32_t id)
+    void user_client_method(AddressSpace64& memory, KernelSharedState& state,
+        const ProcessContext& process, Message& message, std::uint32_t id,
+        UserClient kind)
     {
         std::uint32_t error = 0;
         auto request = ConnectMethodCodec::decode(
@@ -180,15 +187,36 @@ namespace {
                 return;
             }
         }
-        const auto result = display::dispatch_connect_method_locked(state,
-            process, message.destination, request->selector,
-            std::span { request->scalar_input }.first(
-                request->scalar_input_count),
-            request->inband_input, request->scalar_output_capacity,
+        const auto scalars = std::span { request->scalar_input }.first(
+            request->scalar_input_count);
+        const auto output_capacity =
             output.address != 0
                 ? static_cast<std::uint32_t>(
                       std::min<std::uint64_t>(output.size, maximum))
-                : request->inband_output_capacity);
+                : request->inband_output_capacity;
+        if (output.address != 0 &&
+            !memory.accessible(
+                output.address, output_capacity, MemoryPermission::Write)) {
+            status_reply(state, message, id, iokit_abi::ipc_error);
+            return;
+        }
+        std::optional<display::MethodResult> result;
+        if (kind == UserClient::CoreSurface) {
+            result = state.arm64_display->surface_method(memory, process.pid,
+                message.destination, request->selector, scalars,
+                request->inband_input, output_capacity);
+        } else if (request->selector == 5 && state.arm64_display) {
+            const auto status = scalars.empty()
+                                    ? state.arm64_display->submit_swap(
+                                          process.pid, request->inband_input)
+                                    : iokit_abi::bad_argument;
+            result = display::MethodResult { status, { }, { } };
+        } else {
+            result = display::dispatch_connect_method_locked(state, process,
+                message.destination, request->selector, scalars,
+                request->inband_input, request->scalar_output_capacity,
+                output_capacity);
+        }
         if (!result) {
             status_reply(state, message, id, iokit_abi::unsupported);
             return;
@@ -243,21 +271,28 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             registry_property(state, request, service->second, id);
             return true;
         }
+        const auto kind = service->second.user_client_kind;
         if (id == static_cast<std::uint32_t>(Routine::ServiceOpenExtended) &&
-            service->second.user_client_kind ==
-                KernelSharedState::IOKitUserClientKind::Display) {
-            open_display(state, process, request, id);
+            (kind == UserClient::Display ||
+                (kind == UserClient::CoreSurface && state.arm64_display))) {
+            open_user_client(state, process, request, id, kind);
             return true;
         }
     }
-    if (!display_connection(state, process, object))
+    const auto kind = connection_kind(state, process, object);
+    if (kind != UserClient::Display &&
+        !(kind == UserClient::CoreSurface && state.arm64_display))
         return false;
     if (id == static_cast<std::uint32_t>(Routine::ConnectMethod)) {
-        display_method(memory, state, process, request, id);
+        user_client_method(memory, state, process, request, id, kind);
         return true;
     }
     if (id == static_cast<std::uint32_t>(Routine::ServiceClose)) {
-        display::close_connection_locked(state, object);
+        if (kind == UserClient::Display)
+            display::close_connection_locked(state, object);
+        else
+            state.arm64_display->close_surface_client(
+                memory, process.pid, object);
         state.iokit_connections.erase(object);
         status_reply(state, request, id, iokit_abi::success);
         return true;

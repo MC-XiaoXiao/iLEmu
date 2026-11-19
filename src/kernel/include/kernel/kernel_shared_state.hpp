@@ -115,6 +115,7 @@ class HostFileSyncRequest;
 class HostFileSynchronizer;
 class HostFileMappingPreparer;
 
+class Arm64DisplayResources;
 class HostSocket;
 class KeventNotifications;
 class KeyStore;
@@ -1908,6 +1909,7 @@ struct KernelSharedState {
         mach_task_identity::initial_io_registry_options_name
     };
     std::map<std::uint32_t, IOKitConnection> iokit_connections;
+    std::shared_ptr<Arm64DisplayResources> arm64_display;
     DisplayConsole display_console;
     std::map<std::uint32_t, IOKitInterestNotification>
         iokit_interest_notifications;

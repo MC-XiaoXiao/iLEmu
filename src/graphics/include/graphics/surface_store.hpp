@@ -163,6 +163,15 @@ public:
         std::uint32_t mapping_size { };
     };
 
+    // Shared CPU-backed surfaces have no process-local address in the store.
+    // Each VM can map the pages at the address required by its client ABI.
+    struct SharedPages {
+        SharedMapping mapping;
+        std::uint32_t data_offset;
+        std::vector<std::shared_ptr<GuestPageBacking>> pages;
+        std::shared_ptr<SurfaceTransportLease> lease;
+    };
+
     void reset();
     void inherit_state(const SurfaceStore& parent);
     // A fresh exec address space has no process-local CoreSurface mappings,
@@ -176,6 +185,13 @@ public:
     [[nodiscard]] std::uint32_t allocate_identifier();
     [[nodiscard]] std::uint64_t publication_watermark() const;
     [[nodiscard]] bool publish(AddressSpace& memory, Backing backing);
+    [[nodiscard]] std::shared_ptr<SurfaceTransportLease> publish_shared_pages(
+        Backing backing, std::uint32_t data_offset,
+        std::vector<std::shared_ptr<GuestPageBacking>> pages);
+    [[nodiscard]] std::optional<SharedPages> shared_pages(
+        std::uint32_t id) const;
+    [[nodiscard]] static std::optional<std::vector<std::uint32_t>>
+    read_shared_argb(const SharedPages& surface);
     [[nodiscard]] std::optional<SharedMapping> shared_mapping(
         std::uint32_t id) const;
     // A kernel transport port retains its shared backing independently of

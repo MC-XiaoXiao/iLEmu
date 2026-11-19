@@ -336,6 +336,104 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
     return true;
 }
 
+std::shared_ptr<SurfaceTransportLease> SurfaceStore::publish_shared_pages(
+    Backing backing, std::uint32_t data_offset,
+    std::vector<std::shared_ptr<GuestPageBacking>> pages)
+{
+    if (backing.id == 0 || backing.base != 0 || backing.allocation_size == 0 ||
+        pages.size() >
+            std::numeric_limits<std::uint32_t>::max() / guest_memory_page_size)
+        return { };
+    const auto mapping_size =
+        static_cast<std::uint32_t>(pages.size() * guest_memory_page_size);
+    if (data_offset >= mapping_size ||
+        backing.allocation_size > mapping_size - data_offset ||
+        std::ranges::any_of(pages, [](const auto& page) { return !page; }))
+        return { };
+
+    const auto registry = registry_;
+    const auto sequence = allocate_host_surface_sequence();
+    const auto id = backing.id;
+    auto lease = std::shared_ptr<SurfaceTransportLease> {
+        new SurfaceTransportLease { registry, id, sequence }
+    };
+    std::lock_guard lock { registry->mutex };
+    if (registry->objects.contains(id))
+        return { };
+
+    backing.provenance.publication_sequence = sequence;
+    SharedObject object;
+    object.metadata = std::move(backing);
+    object.page_offset = data_offset;
+    object.mapping_size = mapping_size;
+    object.pages = std::move(pages);
+    object.sync_state = std::make_shared<SyncState>();
+    object.store_references = 1;
+    registry->objects.emplace(id, std::move(object));
+    registry->publication_watermark = sequence;
+    return lease;
+}
+
+std::optional<SurfaceStore::SharedPages> SurfaceStore::shared_pages(
+    std::uint32_t id) const
+{
+    auto lease = acquire_transport_lease(id);
+    if (!lease)
+        return std::nullopt;
+    const auto registry = registry_;
+    std::lock_guard lock { registry->mutex };
+    const auto& object = registry->objects.at(id);
+    return SharedPages { { object.metadata, object.mapping_size },
+        object.page_offset, object.pages, std::move(lease) };
+}
+
+std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
+    const SharedPages& surface)
+{
+    const auto& metadata = surface.mapping.metadata;
+    const auto row_bytes = std::uint64_t { metadata.width } * 4U;
+    if (!surface_is_32bit(metadata.pixel_format) || metadata.width == 0 ||
+        metadata.height == 0 || row_bytes > metadata.bytes_per_row ||
+        std::uint64_t { metadata.height - 1U } * metadata.bytes_per_row +
+                row_bytes >
+            metadata.allocation_size ||
+        surface.data_offset > surface.mapping.mapping_size ||
+        metadata.allocation_size >
+            surface.mapping.mapping_size - surface.data_offset ||
+        surface.pages.size() !=
+            surface.mapping.mapping_size / guest_memory_page_size)
+        return std::nullopt;
+
+    std::vector<std::uint32_t> pixels(
+        std::size_t { metadata.width } * metadata.height);
+    std::vector<std::byte> buffer(static_cast<std::size_t>(row_bytes));
+    for (std::uint32_t row = 0; row < metadata.height; ++row) {
+        auto offset = std::uint64_t { surface.data_offset } +
+                      std::uint64_t { row } * metadata.bytes_per_row;
+        auto destination = std::span { buffer };
+        while (!destination.empty()) {
+            const auto& page = surface.pages[offset / guest_memory_page_size];
+            if (!page)
+                return std::nullopt;
+            const auto in_page = offset % guest_memory_page_size;
+            const auto bytes = std::min<std::size_t>(
+                destination.size(), guest_memory_page_size - in_page);
+            const auto lock = page->lock_instruction_read();
+            page->materialize();
+            std::memcpy(
+                destination.data(), page->bytes.data() + in_page, bytes);
+            destination = destination.subspan(bytes);
+            offset += bytes;
+        }
+        for (std::uint32_t column = 0; column < metadata.width; ++column) {
+            pixels[std::size_t { row } * metadata.width + column] =
+                decode_32bit_pixel(
+                    metadata.pixel_format, buffer.data() + column * 4U);
+        }
+    }
+    return pixels;
+}
+
 std::optional<SurfaceStore::SharedMapping> SurfaceStore::shared_mapping(
     std::uint32_t id) const
 {

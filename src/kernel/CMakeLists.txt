@@ -382,6 +382,7 @@ target_link_libraries(ilemu_kernel_iokit_camera PRIVATE
     iLEmu::foundation)
 
 add_library(ilemu_kernel_iokit_display STATIC
+    iokit/display/arm64_resources.cpp
     iokit/display/backlight.cpp
     iokit/display/vsync.cpp
     iokit/display/frame_info.cpp)
@@ -389,7 +390,8 @@ add_library(iLEmu::kernel_iokit_display ALIAS
     ilemu_kernel_iokit_display)
 ilemu_configure_module(ilemu_kernel_iokit_display)
 target_link_libraries(ilemu_kernel_iokit_display PRIVATE
-    iLEmu::foundation)
+    iLEmu::foundation
+    iLEmu::graphics)
 if(TARGET iLEmu::plist)
     target_link_libraries(ilemu_kernel_iokit_display PRIVATE iLEmu::plist)
     target_compile_definitions(ilemu_kernel_iokit_display PRIVATE ILEMU_HAS_LIBPLIST=1)

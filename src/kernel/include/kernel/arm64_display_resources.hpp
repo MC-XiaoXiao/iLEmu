@@ -1,0 +1,61 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#pragma once
+
+#include "graphics/display.hpp"
+#include "graphics/surface_store.hpp"
+#include "kernel/kernel_iokit_display.hpp"
+#include <map>
+
+namespace ilemu {
+
+class AddressSpace64;
+
+// The LCD and IOSurface registry are shared by the session. Each client
+// maps the same backing pages at an address in its own task.
+class Arm64DisplayResources {
+public:
+    explicit Arm64DisplayResources(DisplayGeometry geometry);
+
+    [[nodiscard]] DisplayState& display() noexcept { return display_; }
+    [[nodiscard]] kernel_iokit::display::MethodResult surface_method(
+        AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
+        std::uint32_t selector, std::span<const std::uint64_t> scalars,
+        std::span<const std::byte> input, std::uint32_t output_capacity);
+    [[nodiscard]] std::uint32_t submit_swap(
+        std::uint32_t pid, std::span<const std::byte> packet);
+    void close_surface_client(
+        AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection);
+    void retire_process(std::uint32_t pid);
+
+private:
+    struct SurfaceState {
+        std::uint32_t seed;
+        bool globally_visible;
+    };
+
+    struct Mapping {
+        std::uint64_t address;
+        std::uint32_t size;
+        std::uint32_t references;
+        std::shared_ptr<SurfaceTransportLease> lease;
+        std::shared_ptr<SurfaceState> state;
+    };
+    using Client = std::pair<std::uint32_t, std::uint32_t>;
+
+    kernel_iokit::display::MethodResult create_surface(AddressSpace64& memory,
+        Client client, std::span<const std::byte> input);
+    kernel_iokit::display::MethodResult lookup_surface(
+        AddressSpace64& memory, Client client, std::uint32_t id);
+    [[nodiscard]] bool may_access_surface(
+        std::uint32_t pid, std::uint32_t id) const;
+
+    DisplayState display_;
+    SurfaceStore surfaces_;
+    std::map<Client, std::map<std::uint32_t, Mapping>> clients_;
+    std::map<std::uint32_t, std::weak_ptr<SurfaceState>> surface_states_;
+};
+
+} // namespace ilemu
