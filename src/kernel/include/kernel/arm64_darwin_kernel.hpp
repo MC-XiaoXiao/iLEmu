@@ -185,8 +185,15 @@ private:
     ReturnValue close(int fd);
     ReturnValue read(int fd, std::uint64_t address, std::uint64_t length,
         std::uint64_t offset, bool positioned);
+    struct WriteVector {
+        std::uint64_t address;
+        std::uint64_t length;
+    };
     ReturnValue write(int fd, std::uint64_t address, std::uint64_t length,
         std::optional<std::uint64_t> offset = std::nullopt);
+    ReturnValue write_vectors(const Arguments& args);
+    ReturnValue write(int fd, std::span<const WriteVector> vectors,
+        std::uint64_t length, std::optional<std::uint64_t> offset = std::nullopt);
     ReturnValue stat(std::uint32_t number, const Arguments& args);
     ReturnValue disk_ioctl(const Arguments& args);
     ReturnValue getattrlist(const Arguments& args);
@@ -207,7 +214,7 @@ private:
         int fd, bool read) const;
     ReturnValue socket_pair(const Arguments& args);
     ReturnValue read_socket(int fd, std::uint64_t address, std::uint64_t length);
-    ReturnValue write_socket(int fd, std::uint64_t address, std::uint64_t length);
+    ReturnValue write_socket(int fd, std::vector<std::byte> bytes);
     [[nodiscard]] std::optional<ReturnValue> receive_socket(NetworkSocket& socket,
         std::uint64_t address, std::size_t length);
     ReturnValue send_local_socket(NetworkSocket& socket, std::vector<std::byte> bytes);

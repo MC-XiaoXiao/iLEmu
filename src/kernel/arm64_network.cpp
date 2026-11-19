@@ -272,20 +272,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_local_socket(
     return { .first = count };
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write_socket(int fd,
-    std::uint64_t address, std::uint64_t length)
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write_socket(
+    int fd, std::vector<std::byte> bytes)
 {
     auto& socket = *sockets_.at(fd).socket;
     if (!socket.local_endpoint)
         return ReturnValue::failure(error::not_supported);
-    if (length > bsd_support::maximum_io)
-        return ReturnValue::failure(error::invalid_argument);
-    if (length == 0 && socket.type == socket_abi::stream)
+    if (bytes.empty() && socket.type == socket_abi::stream)
         return { };
-
-    std::vector<std::byte> bytes(static_cast<std::size_t>(length));
-    if (!memory_.copy_out(address, bytes))
-        return ReturnValue::failure(error::bad_address);
     return send_local_socket(socket, std::move(bytes));
 }
 

@@ -12,6 +12,7 @@
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -421,33 +422,90 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
     std::uint64_t address, std::uint64_t length,
     std::optional<std::uint64_t> offset)
 {
-    if (sockets_.contains(fd)) {
-        return offset ? ReturnValue::failure(error::illegal_seek)
-                      : write_socket(fd, address, length);
+    const WriteVector vector { address, length };
+    return write(fd, std::span { &vector, 1 }, length, offset);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write_vectors(
+    const Arguments& args)
+{
+    const auto count = static_cast<std::uint32_t>(args[2]);
+    if (count == 0 || count > darwin::io::maximum_vector_count)
+        return ReturnValue::failure(error::invalid_argument);
+    // Darwin's user64_iovec is two 64-bit words.
+    constexpr std::uint64_t length_offset = sizeof(std::uint64_t);
+    constexpr std::uint64_t vector_size = 2 * length_offset;
+    if (!memory_.accessible(args[1], count * vector_size, MemoryPermission::Read))
+        return ReturnValue::failure(error::bad_address);
+
+    std::vector<WriteVector> vectors;
+    vectors.reserve(count);
+    std::uint64_t residual = 0;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto at = args[1] + index * vector_size;
+        const auto base = memory_.read64(at);
+        const auto length = memory_.read64(at + length_offset);
+        if (!base || !length)
+            return ReturnValue::failure(error::bad_address);
+        vectors.push_back({ *base, *length });
+        // XNU's uio_calculateresid excludes null bases. A null vector still
+        // faults if the transfer runs into it before the residual is drained.
+        if (*base == 0)
+            continue;
+        if (*length > maximum_io_size - residual)
+            return ReturnValue::failure(error::invalid_argument);
+        residual += *length;
     }
+    return write(signed_word(args[0]), vectors, residual);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
+    std::span<const WriteVector> vectors, std::uint64_t length,
+    std::optional<std::uint64_t> offset)
+{
+    const auto socket = sockets_.contains(fd);
     const auto file = files_.find(fd);
     const auto console = console_fds_.find(fd);
-    if (file == files_.end()) {
-        if (console == console_fds_.end() || console->second == 0)
+    if (!socket) {
+        if (file == files_.end()) {
+            if (console == console_fds_.end() || console->second == 0)
+                return ReturnValue::failure(error::bad_file_descriptor);
+        } else if ((file->second.status_flags & flags::access_mode) ==
+                   flags::read_only) {
             return ReturnValue::failure(error::bad_file_descriptor);
-        if (offset)
-            return ReturnValue::failure(error::illegal_seek);
-    } else if ((file->second.status_flags & flags::access_mode) ==
-               flags::read_only) {
-        return ReturnValue::failure(error::bad_file_descriptor);
+        }
     }
+    const auto guest_console = !socket &&
+        (file == files_.end() || file->second.guest_path == "/dev/console");
+    if (offset && (socket || guest_console))
+        return ReturnValue::failure(error::illegal_seek);
     if (length > maximum_io_size ||
         (offset && *offset > static_cast<std::uint64_t>(
                                  std::numeric_limits<off_t>::max()))) {
         return ReturnValue::failure(error::invalid_argument);
     }
-    std::string bytes(static_cast<std::size_t>(length), '\0');
-    if (!memory_.copy_out(address, std::as_writable_bytes(std::span(bytes))))
-        return ReturnValue::failure(error::bad_address);
-    if (file == files_.end() || file->second.guest_path == "/dev/console") {
-        if (offset)
-            return ReturnValue::failure(error::illegal_seek);
-        output_.write(bytes);
+
+    // Copy the guest payload before submitting one backend write. This keeps
+    // append and shared descriptor position updates atomic across vectors.
+    std::vector<std::byte> bytes(static_cast<std::size_t>(length));
+    std::size_t copied = 0;
+    for (const auto& vector : vectors) {
+        if (copied == bytes.size())
+            break;
+        const auto amount = static_cast<std::size_t>(
+            std::min<std::uint64_t>(vector.length, bytes.size() - copied));
+        const auto destination = std::span(bytes).subspan(copied, amount);
+        if (!memory_.copy_out(vector.address, destination))
+            return ReturnValue::failure(error::bad_address);
+        copied += amount;
+    }
+    if (socket)
+        return write_socket(fd, std::move(bytes));
+    if (guest_console) {
+        if (!bytes.empty()) {
+            output_.write(std::string_view(
+                reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        }
         return { .first = length };
     }
 

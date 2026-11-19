@@ -1106,6 +1106,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 4:
     case 397:
         return write(word(args[0]), args[1], args[2]);
+    case darwin::syscall::write_vector:
+    case 412: // writev_nocancel
+        return write_vectors(args);
     case 5:
     case 398:
         return open(args);
