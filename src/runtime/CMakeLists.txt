@@ -3,6 +3,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 add_library(ilemu_runtime STATIC
+    arm64_gles_bridge.cpp
     arm64_process_image.cpp
     arm64_session.cpp
     arm64_thread_contexts.cpp

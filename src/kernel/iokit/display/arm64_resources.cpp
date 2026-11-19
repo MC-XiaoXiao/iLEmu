@@ -245,6 +245,49 @@ Arm64DisplayResources::retain_surface_pages(
     return pages;
 }
 
+bool Arm64DisplayResources::write_surface_argb(AddressSpace64& memory,
+    std::uint32_t pid, std::uint32_t id, std::span<const std::uint32_t> pixels)
+{
+    const auto surface = surfaces_.shared_pages(id);
+    if (!surface)
+        return false;
+    const auto& info = surface->mapping.metadata;
+    if (!surface_is_32bit(info.pixel_format) ||
+        pixels.size() != std::size_t { info.width } * info.height)
+        return false;
+    const auto begin = clients_.lower_bound({ pid, 0 });
+    for (auto it = begin; it != clients_.end() && it->first.first == pid;
+        ++it) {
+        const auto found = it->second.find(id);
+        if (found == it->second.end())
+            continue;
+        const auto address = found->second.address + surface->data_offset;
+        if (!memory.accessible(
+                address, info.allocation_size, MemoryPermission::Write))
+            continue;
+        const auto current = memory.share_pages(
+            found->second.address, found->second.size);
+        if (!current || *current != surface->pages)
+            continue;
+        std::vector<std::byte> row(std::size_t { info.width } * 4U);
+        for (std::uint32_t y = 0; y < info.height; ++y) {
+            for (std::uint32_t x = 0; x < info.width; ++x) {
+                auto pixel = pixels[std::size_t { y } * info.width + x];
+                if (info.pixel_format == surface_pixel_format_rgba)
+                    pixel = (pixel & 0xff00ff00U) | ((pixel & 0xffU) << 16U) |
+                            ((pixel >> 16U) & 0xffU);
+                write_integer(row, x * 4U, pixel);
+            }
+            if (!memory.write(
+                    address + std::uint64_t { y } * info.bytes_per_row, row))
+                return false;
+        }
+        ++found->second.state->seed;
+        return true;
+    }
+    return false;
+}
+
 kernel_iokit::display::MethodResult Arm64DisplayResources::import_surface(
     AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
     std::uint32_t id, std::uint32_t output_capacity)

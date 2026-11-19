@@ -229,9 +229,11 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
         return symbol && symbol->section != 0 ? symbol->value : 0;
     };
     Functions functions { entry(*gli, "_gliCreateContextWithShared"),
-        entry(*gli, "_gliDestroyContext"), entry(*gli, "_gliGetInteger"), { } };
+        entry(*gli, "_gliDestroyContext"), entry(*gli, "_gliGetInteger"),
+        entry(*gli, "_gliSetInteger"), { } };
     if (functions.create_context_with_shared == 0 ||
-        functions.destroy_context == 0 || functions.get_integer == 0)
+        functions.destroy_context == 0 || functions.get_integer == 0 ||
+        functions.set_integer == 0)
         return std::nullopt;
 
     constexpr auto wrapper_limit = 192U;

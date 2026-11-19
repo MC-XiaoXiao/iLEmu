@@ -28,6 +28,9 @@ public:
         std::uint32_t pid, std::uint32_t id) const;
     [[nodiscard]] std::optional<SurfaceStore::SharedPages> retain_surface_pages(
         std::uint32_t pid, std::uint32_t id) const;
+    [[nodiscard]] bool write_surface_argb(AddressSpace64& memory,
+        std::uint32_t pid, std::uint32_t id,
+        std::span<const std::uint32_t> pixels);
     [[nodiscard]] kernel_iokit::display::MethodResult import_surface(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
         std::uint32_t id, std::uint32_t output_capacity);

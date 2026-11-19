@@ -1,0 +1,356 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "arm64_gles_bridge.hpp"
+
+#include "foundation/address_space64.hpp"
+#include "foundation/cpu64.hpp"
+#include "graphics/gles_abi.hpp"
+#include "graphics/gles_renderer.hpp"
+#include "kernel/arm64_display_resources.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <exception>
+#include <utility>
+
+namespace ilemu::runtime_detail {
+namespace {
+    using Profile = EaglContextFirstArm64Profile;
+    constexpr std::uint32_t graphics_svc = 0xa7;
+    constexpr std::uint32_t trap = 0xd4000001U | (graphics_svc << 5U);
+    constexpr std::uint32_t native_prologue = 0xa9bf7bfd;
+    constexpr std::uint32_t iosurface_texture = 0x38e;
+    constexpr std::uint64_t instruction_size = 4;
+    constexpr std::uint64_t veneer_size = 24;
+    constexpr std::uint64_t veneers_offset = 64;
+    constexpr auto read_execute =
+        MemoryPermission::Read | MemoryPermission::Execute;
+
+    bool clear_surface(AddressSpace64& memory, Arm64DisplayResources& display,
+        std::uint32_t pid, std::uint32_t id, std::uint32_t argb)
+    {
+        const auto pages = display.retain_surface_pages(pid, id);
+        if (!pages)
+            return false;
+        const auto& info = pages->mapping.metadata;
+        try {
+            const auto renderer = shared_gles_renderer();
+            const HostSurfaceKey key { allocate_gles_renderer_owner(), id };
+            const auto surface = renderer->create_surface(
+                key, { info.width, info.height, info.width * 4U,
+                         info.pixel_format });
+            if (!surface)
+                return false;
+            auto encoder = renderer->create_command_encoder();
+            DisplayFrame frame;
+            const auto completed =
+                encoder &&
+                encoder->fill(
+                    surface, { 0, 0, info.width, info.height }, argb) &&
+                encoder->finish() && renderer->read_surface(*surface, frame);
+            static_cast<void>(renderer->release(std::span { &key, 1 }));
+            return completed &&
+                   display.write_surface_argb(memory, pid, id, frame.pixels);
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    std::uint32_t channel(std::uint64_t register_value)
+    {
+        const auto value =
+            std::bit_cast<float>(static_cast<std::uint32_t>(register_value));
+        return std::isnan(value) ? 0
+                                 : static_cast<std::uint32_t>(std::lround(
+                                       std::clamp(value, 0.0F, 1.0F) * 255.0F));
+    }
+} // namespace
+
+std::optional<Arm64GlesBridge::Functions> Arm64GlesBridge::resolve(
+    const DyldSharedCache& cache)
+{
+    constexpr std::array<std::string_view, gl_count> names { "_glClear",
+        "_glClearColor", "_glBindFramebuffer", "_glBindRenderbuffer",
+        "_glFramebufferRenderbuffer", "_glFramebufferTexture2D",
+        "_glCheckFramebufferStatus", "_glRenderbufferStorage",
+        "_glRenderbufferStorageMultisampleAPPLE", "_glDeleteFramebuffers",
+        "_glDeleteRenderbuffers", "_glEnable", "_glDisable", "_glColorMask" };
+    const auto profile = Profile::from_dispatch_bytes(Profile::dispatch_bytes);
+    return profile->resolve_functions(cache, names);
+}
+
+void Arm64GlesBridge::install(
+    AddressSpace64& memory, const Functions& functions, std::uint32_t slide)
+{
+    if (gateway_ != 0 || functions.slots.size() != gl_count)
+        return;
+    const std::array entries { functions.create_context_with_shared + slide,
+        functions.set_integer + slide, functions.destroy_context + slide };
+    for (const auto entry : entries) {
+        if (memory.read32(entry, MemoryPermission::Execute) != native_prologue)
+            return;
+    }
+    const auto page = memory.allocate(AddressSpace64::user_page_size,
+        read_execute, 0, AddressSpace64::user_page_size);
+    if (!page)
+        return;
+
+    std::array<std::uint32_t, gl_count + 1> gateways;
+    gateways.fill(trap);
+    if (!memory.copy_in(*page, std::as_bytes(std::span { gateways }))) {
+        static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
+        return;
+    }
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        // Replay the validated native first instruction and branch to its
+        // continuation. X16 is the AAPCS64 intra-procedure scratch register.
+        const std::array<std::uint32_t, 6> veneer {
+            native_prologue, 0x58000070, 0xd61f0200, 0xd503201f,
+            static_cast<std::uint32_t>(entries[i] + instruction_size),
+            static_cast<std::uint32_t>((entries[i] + instruction_size) >> 32U)
+        };
+        if (!memory.copy_in(*page + veneers_offset + i * veneer_size,
+                std::as_bytes(std::span { veneer }))) {
+            static_cast<void>(
+                memory.unmap(*page, AddressSpace64::user_page_size));
+            return;
+        }
+    }
+    std::size_t installed = 0;
+    for (const auto entry : entries) {
+        if (!memory.copy_in(entry, std::as_bytes(std::span { &trap, 1 }))) {
+            for (std::size_t i = 0; i < installed; ++i)
+                static_cast<void>(memory.copy_in(entries[i],
+                    std::as_bytes(std::span { &native_prologue, 1 })));
+            static_cast<void>(
+                memory.unmap(*page, AddressSpace64::user_page_size));
+            return;
+        }
+        ++installed;
+    }
+    gateway_ = *page;
+    native_entries_ = entries;
+    std::ranges::copy(functions.slots, slots_.begin());
+}
+
+bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,
+    std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
+    Arm64DisplayResources& display)
+{
+    if (gateway_ == 0 || svc != graphics_svc)
+        return false;
+    const auto pc = state.pc - instruction_size;
+    if (pc == gateway_) {
+        if (!calls_.contains(thread))
+            return false;
+        finish(memory, state, thread);
+        return true;
+    }
+    const auto entry = std::ranges::find(native_entries_, pc);
+    if (entry != native_entries_.end()) {
+        invoke(memory, state, pid, thread, display,
+            static_cast<Native>(entry - native_entries_.begin()));
+        return true;
+    }
+    if (pc <= gateway_ || pc > gateway_ + gl_count * instruction_size ||
+        !contexts_.contains(state.x[0]))
+        return false;
+    issue(memory, state, pid, thread, display,
+        static_cast<Gl>((pc - gateway_) / instruction_size - 1U));
+    return true;
+}
+
+void Arm64GlesBridge::invoke(AddressSpace64& memory, Arm64State& state,
+    std::uint32_t pid, std::uint32_t thread, Arm64DisplayResources& display,
+    Native entry)
+{
+    auto& x = state.x;
+    std::optional<Continuation> next;
+    if (entry == Native::Create && (x[5] & 0x78U) == 0x20U &&
+        x[3] == x[0] + sizeof(std::uint64_t) &&
+        x[4] == x[3] + Profile::dispatch_bytes) {
+        next =
+            Continuation { Continuation::Kind::Create, x[30], x[0], x[3], 0 };
+    } else if (entry == Native::SetInteger && x[1] == iosurface_texture &&
+               contexts_.contains(x[0]) &&
+               memory.read32(x[2] + 4U) == gles_abi::renderbuffer) {
+        auto& context = contexts_.at(x[0]);
+        context.renderbuffers.erase(context.renderbuffer);
+        context.complete = false;
+        if (const auto id = memory.read32(x[2]);
+            id && *id != 0 && memory.read32(x[2] + 28U) == 0U) {
+            const auto pages = display.retain_surface_pages(pid, *id);
+            if (pages &&
+                memory.read32(x[2] + 12U) == pages->mapping.metadata.width &&
+                memory.read32(x[2] + 16U) == pages->mapping.metadata.height)
+                next = Continuation { Continuation::Kind::Attach, x[30], x[0],
+                    0, *id };
+        }
+    } else if (entry == Native::Destroy) {
+        const auto removed = contexts_.extract(x[0]);
+        if (!removed.empty()) {
+            const auto& context = removed.mapped();
+            for (std::size_t i = 0; i < slots_.size(); ++i)
+                static_cast<void>(memory.write64(
+                    context.table + slots_[i] * sizeof(std::uint64_t),
+                    context.original[i]));
+        }
+    }
+    if (next) {
+        calls_[thread].push_back(*next);
+        x[30] = gateway_;
+    }
+    state.pc = gateway_ + veneers_offset +
+               static_cast<std::size_t>(entry) * veneer_size;
+}
+
+void Arm64GlesBridge::finish(
+    AddressSpace64& memory, Arm64State& state, std::uint32_t thread)
+{
+    auto& calls = calls_.at(thread);
+    const auto call = calls.back();
+    calls.pop_back();
+    if (calls.empty())
+        calls_.erase(thread);
+    const auto result = static_cast<std::uint32_t>(state.x[0]);
+    if (call.kind == Continuation::Kind::Create && result == 0) {
+        const auto context = memory.read64(call.context);
+        if (context && *context != 0)
+            install_context(memory, *context, call.table);
+    }
+    if (const auto found = contexts_.find(call.context);
+        found != contexts_.end()) {
+        auto& context = found->second;
+        if (call.kind == Continuation::Kind::Attach && result == 0 &&
+            context.renderbuffer != 0) {
+            context.renderbuffers[context.renderbuffer] = call.surface;
+            context.complete = false;
+        }
+        if (call.kind == Continuation::Kind::FramebufferStatus)
+            context.complete = result == gles_abi::framebuffer_complete;
+    }
+    state.pc = call.return_address;
+    state.x[30] = call.return_address;
+}
+
+void Arm64GlesBridge::install_context(
+    AddressSpace64& memory, std::uint64_t context, std::uint64_t table)
+{
+    if (!memory.accessible(
+            table, Profile::dispatch_bytes, MemoryPermission::Write))
+        return;
+    Context entry;
+    entry.table = table;
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        const auto original =
+            memory.read64(table + slots_[i] * sizeof(std::uint64_t));
+        if (!original || !memory.read32(*original, MemoryPermission::Execute))
+            return;
+        entry.original[i] = *original;
+    }
+    contexts_.insert_or_assign(context, entry);
+    for (std::size_t i = 0; i < slots_.size(); ++i)
+        static_cast<void>(
+            memory.write64(table + slots_[i] * sizeof(std::uint64_t),
+                gateway_ + (i + 1U) * instruction_size));
+}
+
+void Arm64GlesBridge::issue(AddressSpace64& memory, Arm64State& state,
+    std::uint32_t pid, std::uint32_t thread, Arm64DisplayResources& display,
+    Gl command)
+{
+    auto& x = state.x;
+    auto& context = contexts_.at(x[0]);
+    state.pc = context.original[static_cast<std::size_t>(command)];
+    switch (command) {
+    case Gl::Clear: {
+        const auto layer = context.attachments.find(context.framebuffer);
+        if (x[1] != gles_abi::color_buffer_bit || !context.complete ||
+            context.scissor || !context.color_mask ||
+            layer == context.attachments.end())
+            break;
+        const auto surface = context.renderbuffers.find(layer->second);
+        if (surface != context.renderbuffers.end() &&
+            clear_surface(memory, display, pid, surface->second, context.color))
+            state.pc = x[30];
+        break;
+    }
+    case Gl::ClearColor:
+        // Context uses X0 while the four GLfloat arguments stay in V0-V3.
+        context.color = (channel(state.v[3][0]) << 24U) |
+                        (channel(state.v[0][0]) << 16U) |
+                        (channel(state.v[1][0]) << 8U) | channel(state.v[2][0]);
+        break;
+    case Gl::BindFramebuffer:
+        if (x[1] == gles_abi::framebuffer)
+            context.framebuffer = static_cast<std::uint32_t>(x[2]);
+        context.complete = false;
+        break;
+    case Gl::BindRenderbuffer:
+        if (x[1] == gles_abi::renderbuffer)
+            context.renderbuffer = static_cast<std::uint32_t>(x[2]);
+        break;
+    case Gl::FramebufferRenderbuffer:
+        if (x[1] == gles_abi::framebuffer &&
+            x[2] == gles_abi::color_attachment0 &&
+            x[3] == gles_abi::renderbuffer && context.framebuffer != 0)
+            context.attachments[context.framebuffer] =
+                static_cast<std::uint32_t>(x[4]);
+        context.complete = false;
+        break;
+    case Gl::FramebufferTexture:
+        if (x[1] == gles_abi::framebuffer &&
+            x[2] == gles_abi::color_attachment0)
+            context.attachments.erase(context.framebuffer);
+        context.complete = false;
+        break;
+    case Gl::CheckFramebufferStatus:
+        if (x[1] == gles_abi::framebuffer) {
+            calls_[thread].push_back(
+                { Continuation::Kind::FramebufferStatus, x[30], x[0], 0, 0 });
+            x[30] = gateway_;
+        }
+        break;
+    case Gl::RenderbufferStorage:
+    case Gl::RenderbufferStorageMultisample:
+        context.renderbuffers.erase(context.renderbuffer);
+        context.complete = false;
+        break;
+    case Gl::DeleteFramebuffers:
+        context.attachments.clear();
+        context.complete = false;
+        break;
+    case Gl::DeleteRenderbuffers:
+        context.renderbuffers.clear();
+        context.complete = false;
+        break;
+    case Gl::Enable:
+    case Gl::Disable:
+        if (x[1] == gles_abi::scissor_test)
+            context.scissor = command == Gl::Enable;
+        break;
+    case Gl::ColorMask:
+        context.color_mask = std::ranges::all_of(std::span { x }.subspan(1, 4),
+            [](auto word) { return static_cast<std::uint8_t>(word) != 0; });
+        break;
+    case Gl::Count:
+        break;
+    }
+}
+
+void Arm64GlesBridge::forget_thread(std::uint32_t slot) { calls_.erase(slot); }
+
+void Arm64GlesBridge::inherit_call(std::uint32_t caller)
+{
+    auto call = calls_.extract(caller);
+    calls_.clear();
+    if (!call.empty()) {
+        call.key() = 0;
+        calls_.insert(std::move(call));
+    }
+}
+
+} // namespace ilemu::runtime_detail

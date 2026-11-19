@@ -47,6 +47,7 @@ public:
         std::uint64_t create_context_with_shared;
         std::uint64_t destroy_context;
         std::uint64_t get_integer;
+        std::uint64_t set_integer;
         // One slot per requested GL symbol, in request order.
         std::vector<std::uint32_t> slots;
     };

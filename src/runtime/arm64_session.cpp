@@ -4,6 +4,7 @@
 
 #include "arm64_session.hpp"
 
+#include "arm64_gles_bridge.hpp"
 #include "arm64_process_image.hpp"
 #include "arm64_thread_contexts.hpp"
 #include "debug/control_channel.hpp"
@@ -11,6 +12,7 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
 #include "foundation/darwin_errno.hpp"
+#include "foundation/dyld_shared_cache.hpp"
 #include "foundation/output.hpp"
 #include "foundation/process_loader.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
@@ -55,6 +57,7 @@ namespace {
     constexpr auto nanoseconds_per_second =
         VirtualClock::nanoseconds_per_second;
     constexpr std::uint32_t initial_pid = 1U;
+    constexpr std::uint32_t shared_region_map_and_slide = 438U;
     constexpr std::uint32_t bad_executable = 85U;
     constexpr std::uint32_t bad_architecture = 86U;
     constexpr std::uint32_t carry_flag = 1U << 29U;
@@ -154,6 +157,7 @@ namespace {
         std::unique_ptr<AddressSpace64> memory;
         Cpu64 cpu;
         Arm64ThreadContexts threads;
+        Arm64GlesBridge gles;
         std::unique_ptr<Arm64DarwinKernel> kernel;
         std::optional<SupervisorCall> last_svc;
         std::optional<XnuThreadId> vfork_caller;
@@ -179,6 +183,7 @@ namespace {
         bool advance_to_next_thread_deadline();
         void wake_threads();
         void configure_kernel(Arm64DarwinKernel& kernel);
+        void install_gles(Arm64Process& process, std::uint32_t slide);
         void present_frame();
         void deliver_input(const kernel_iokit::hid::Arm64Input& input);
         void press(SystemButton button);
@@ -190,6 +195,8 @@ namespace {
         SessionHost& host_;
         Output& output_;
         std::shared_ptr<KernelSharedState> shared_;
+        std::optional<Arm64GlesBridge::Functions> gles_functions_;
+        bool gles_profile_probed_ { };
         std::optional<DisplayFrame> pending_frame_;
         std::unique_ptr<DisplayPresenter> display_presenter_;
         std::unique_ptr<FrameFilePresenter> frame_file_presenter_;
@@ -280,6 +287,23 @@ namespace {
                 << mapped.pc << " sp=0x" << mapped.sp << " mh=0x"
                 << mapped.main_header;
         output_.marker(startup.str());
+    }
+
+    void Arm64Session::install_gles(Arm64Process& process, std::uint32_t slide)
+    {
+        if (shared_->graphics_accelerator !=
+            GraphicsAcceleratorKind::PowerVrG6430)
+            return;
+        if (!gles_profile_probed_) {
+            gles_profile_probed_ = true;
+            const auto cache = DyldSharedCache::parse(
+                options_.rootfs /
+                "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64");
+            if (cache)
+                gles_functions_ = Arm64GlesBridge::resolve(*cache);
+        }
+        if (gles_functions_)
+            process.gles.install(*process.memory, *gles_functions_, slide);
     }
 
     void Arm64Session::wake_threads()
@@ -617,6 +641,8 @@ namespace {
                 return;
             }
             child.kernel = std::move(inherited.kernel);
+            child.gles = parent.gles;
+            child.gles.inherit_call(caller.thread);
             configure_kernel(*child.kernel);
             if (vfork)
                 child.vfork_caller = caller;
@@ -701,6 +727,7 @@ namespace {
         if (error != 0)
             return error;
         parent.memory->replace_contents(*memory);
+        parent.gles = { };
         shared_->arm64_display->retire_process(caller.process);
         kernel_iokit::hid::retire_arm64_input(*shared_, caller.process);
         parent.kernel->finish_exec(request);
@@ -791,7 +818,10 @@ namespace {
             std::optional<Arm64ForkKind> fork_request;
             std::optional<Arm64ProcessRequest> request;
             std::optional<Arm64ThreadSchedule> schedule_request;
-            if (result.svc && !kernel.exited()) {
+            if (result.svc && !kernel.exited() &&
+                !process.gles.dispatch(*process.memory, state, *result.svc, pid,
+                    slot, *shared_->arm64_display)) {
+                const auto slide = static_cast<std::uint32_t>(state.x[3]);
                 process.last_svc = SupervisorCall {
                     .number = static_cast<std::int32_t>(state.x[16]),
                     .immediate = *result.svc,
@@ -799,6 +829,9 @@ namespace {
                     .thread = slot,
                 };
                 kernel.dispatch(cpu, *result.svc);
+                if (process.last_svc->number == shared_region_map_and_slide &&
+                    (state.pstate & carry_flag) == 0)
+                    install_gles(process, slide);
                 shutdown = kernel.take_shutdown_request();
                 present_frame();
                 if (const auto started = kernel.take_started_thread())
@@ -823,8 +856,10 @@ namespace {
                                         : XnuSliceCompletion::Continue;
             scheduler_.complete_slice(
                 slice->thread, result.ticks_consumed, completion);
-            if (thread_exited)
+            if (thread_exited) {
+                process.gles.forget_thread(slot);
                 process.threads.retire(slot, cpu);
+            }
             const auto elapsed = cpu.counter_ticks() - clock_;
             if (elapsed > result.ticks_consumed)
                 scheduler_.advance_time(elapsed - result.ticks_consumed);
