@@ -102,6 +102,8 @@ public:
     void set_task_priority_handler(
         std::function<void(std::uint32_t, std::int32_t)> handler);
     [[nodiscard]] std::int32_t task_base_priority() const;
+    [[nodiscard]] bool task_backgrounded() const noexcept;
+    [[nodiscard]] bool gpu_denied() const noexcept;
     [[nodiscard]] std::optional<Arm64ThreadSchedule>
     take_scheduler_request() noexcept;
     [[nodiscard]] std::optional<std::uint64_t> next_thread_deadline() const;
@@ -248,6 +250,8 @@ private:
     ReturnValue code_signing_operations(const Arguments& args,
         bool require_audit_token);
     ReturnValue process_priority(std::uint32_t number, const Arguments& args);
+    ReturnValue set_resource_priority(std::uint32_t selector,
+        std::uint32_t target_pid, std::int32_t requested);
     ReturnValue memorystatus_control(const Arguments& args);
     void publish_credentials_locked();
     ReturnValue get_login(std::uint64_t address, std::uint32_t length);

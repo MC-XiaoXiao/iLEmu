@@ -27,6 +27,7 @@ namespace {
     constexpr auto read_write = MemoryPermission::Read | MemoryPermission::Write;
     constexpr auto read_execute = MemoryPermission::Read | MemoryPermission::Execute;
     constexpr std::uint32_t host_svc = 0xa8;
+    constexpr std::uint32_t iosurface_attachment = 0x38e;
     constexpr std::uint32_t trap = 0xd4000001U | (host_svc << 5U);
     constexpr std::uint32_t bad_attribute = 10000;
     constexpr std::uint32_t bad_context = 10004;
@@ -137,7 +138,8 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
 }
 
 bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
-    std::uint32_t svc, std::uint32_t pid, Arm64DisplayResources& display)
+    std::uint32_t svc, std::uint32_t pid, Arm64DisplayResources& display,
+    bool gpu_denied)
 {
     if (svc != host_svc)
         return false;
@@ -145,8 +147,13 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
     const auto entry = std::ranges::find(entries_, pc);
     if (entry != entries_.end()) {
         const auto operation = static_cast<Entry>(entry - entries_.begin());
+        const bool needs_gpu = operation == Entry::Create ||
+            operation == Entry::CreateWithShared ||
+            (operation == Entry::SetInteger &&
+                static_cast<std::uint32_t>(cpu.x[1]) == iosurface_attachment);
         try {
-            cpu.x[0] = native(memory, cpu, operation, pid, display);
+            cpu.x[0] = gpu_denied && needs_gpu ? bad_renderer
+                : native(memory, cpu, operation, pid, display);
         } catch (const std::bad_alloc&) {
             cpu.x[0] = operation == Entry::CreateShared ? 0 : bad_renderer;
         }
@@ -160,7 +167,10 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
             report_slot(pid, slot);
         const auto context = contexts_.find(cpu.x[0]);
         if (context != contexts_.end()) {
-            if (operation == Gl::Count) {
+            const bool needs_gpu = operation == Gl::Clear ||
+                operation == Gl::RenderbufferStorage || operation == Gl::Flush ||
+                operation == Gl::Finish || operation == Gl::ReadPixels;
+            if (operation == Gl::Count || (gpu_denied && needs_gpu)) {
                 set_error(context->second, gles_abi::invalid_operation);
                 cpu.x[0] = 0;
                 cpu.v[0] = { };
@@ -461,7 +471,7 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
         context.parameters.insert_or_assign(parameter, *value);
         return 0;
     }
-    if (parameter != 0x38e)
+    if (parameter != iosurface_attachment)
         return bad_attribute;
     std::array<std::uint32_t, 9> words;
     if (!memory.copy_out(values, std::as_writable_bytes(std::span { words })))

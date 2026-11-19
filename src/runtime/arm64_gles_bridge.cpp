@@ -149,10 +149,10 @@ void Arm64GlesBridge::install(
 
 bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,
     std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
-    Arm64DisplayResources& display)
+    Arm64DisplayResources& display, bool gpu_denied)
 {
     if (host_)
-        return host_->dispatch(memory, state, svc, pid, display);
+        return host_->dispatch(memory, state, svc, pid, display, gpu_denied);
     if (gateway_ == 0 || svc != graphics_svc)
         return false;
     const auto pc = state.pc - instruction_size;
@@ -171,8 +171,12 @@ bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,
     if (pc <= gateway_ || pc > gateway_ + gl_count * instruction_size ||
         !contexts_.contains(state.x[0]))
         return false;
-    issue(memory, state, pid, thread, display,
-        static_cast<Gl>((pc - gateway_) / instruction_size - 1U));
+    const auto command = static_cast<Gl>((pc - gateway_) / instruction_size - 1U);
+    if (gpu_denied && command == Gl::Clear) {
+        state.pc = contexts_.at(state.x[0]).original[static_cast<std::size_t>(command)];
+    } else {
+        issue(memory, state, pid, thread, display, command);
+    }
     return true;
 }
 

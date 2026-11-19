@@ -6,6 +6,7 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "mach/xnu_scheduler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,13 @@ namespace ilemu {
 namespace {
     namespace error = darwin::error;
     constexpr std::size_t maximum_login_name = 255U;
+    // Selectors present in the N51 Darwin setpriority implementation.
+    constexpr std::uint32_t prio_darwin_process = 4U;
+    constexpr std::uint32_t prio_darwin_gpu = 5U;
+    constexpr std::int32_t darwin_background = 0x1000;
+    constexpr std::int32_t darwin_background_nonui = 0x1001;
+    constexpr std::int32_t darwin_gpu_allow = 1;
+    constexpr std::int32_t darwin_gpu_deny = 2;
 
     std::uint32_t change_process_id(std::uint32_t requested,
         bool privileged, bool replace_ids, std::uint32_t& real,
@@ -198,13 +206,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_priority(
     constexpr auto prio_user = 2U;
     const auto selector = static_cast<std::uint32_t>(args[0]);
     auto who = static_cast<std::uint32_t>(args[1]);
-    if (selector > prio_user ||
-        who > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
+    if (who > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
+        return ReturnValue::failure(error::invalid_argument);
+    const auto value = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[2]));
+    const bool writing = number != darwin::syscall::get_priority;
+    if (writing && (selector == prio_darwin_process || selector == prio_darwin_gpu))
+        return set_resource_priority(selector, who != 0 ? who : process_->pid, value);
+    if (selector > prio_user)
         return ReturnValue::failure(error::invalid_argument);
     const auto requested =
-        std::clamp(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[2])),
+        std::clamp(value,
             darwin::resource::priority_minimum, darwin::resource::priority_maximum);
-    const bool writing = number != darwin::syscall::get_priority;
     std::vector<std::uint32_t> updated;
     std::uint32_t result = error::no_such_process;
     auto best = darwin::resource::priority_maximum;
@@ -270,6 +282,53 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_priority(
         return ReturnValue::failure(result);
     return writing ? ReturnValue { }
                    : ReturnValue { std::bit_cast<std::uint32_t>(best) };
+}
+
+bool Arm64DarwinKernel::task_backgrounded() const noexcept
+{
+    return process_->execution_policy->darwin_backgrounded();
+}
+
+bool Arm64DarwinKernel::gpu_denied() const noexcept
+{
+    return process_->execution_policy->gpu_denied();
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_resource_priority(
+    std::uint32_t selector, std::uint32_t target_pid, std::int32_t requested)
+{
+    bool background;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto target = shared_state_->processes.find(target_pid);
+        if (target == shared_state_->processes.end() || target->second.exited)
+            return ReturnValue::failure(error::no_such_process);
+        const auto uid = process_->uid;
+        const auto euid = process_->effective_uid;
+        const auto owner = target->second.effective_uid;
+        if (uid != 0 && euid != 0 && uid != owner && euid != owner)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (const auto denied = bsd::sandbox::enforce_locked(*shared_state_,
+                process_->pid, { .operation = "system-sched" }))
+            return ReturnValue::failure(denied);
+
+        auto& policy = *target->second.execution_policy;
+        const bool external = target_pid != process_->pid;
+        if (selector == prio_darwin_gpu) {
+            if (requested != darwin_gpu_allow && requested != darwin_gpu_deny)
+                return ReturnValue::failure(error::invalid_argument);
+            policy.set_gpu_denied(external, requested == darwin_gpu_deny);
+            return { };
+        }
+        // N51 reserves NONUI here. GPU requests use their own selector.
+        if (requested == darwin_background_nonui)
+            return { };
+        policy.set_darwin_background(external, requested == darwin_background);
+        background = policy.darwin_backgrounded();
+    }
+    if (scheduler_)
+        scheduler_->set_task_background(target_pid, background);
+    return { };
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::create_session()

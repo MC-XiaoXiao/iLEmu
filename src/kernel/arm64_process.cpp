@@ -402,6 +402,7 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
     child.membership =
         std::make_shared<ProcessMembership>(*process_->membership);
     child.execution_policy = std::make_shared<ProcessExecutionPolicy>();
+    child.execution_policy->inherit_darwin_background(*process_->execution_policy);
     child.waiting_for_events = false;
     child.exited = false;
     child.exit_status = 0;

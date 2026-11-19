@@ -485,6 +485,7 @@ namespace {
                     target->second->threads.set_task_priority(priority);
             });
         process.threads.set_task_priority(kernel.task_base_priority());
+        scheduler_.set_task_background(kernel.pid(), kernel.task_backgrounded());
     }
 
     void Arm64Session::present_frame()
@@ -977,7 +978,7 @@ namespace {
             std::optional<Arm64ThreadSchedule> schedule_request;
             if (result.svc && !kernel.exited() &&
                 !process.gles.dispatch(*process.memory, state, *result.svc, pid,
-                    slot, *shared_->arm64_display)) {
+                    slot, *shared_->arm64_display, kernel.gpu_denied())) {
                 // Stock dyld invokes these calls through BSD __syscall.
                 const auto number = static_cast<std::int32_t>(state.x[16]);
                 const auto bsd_selector = number == 0

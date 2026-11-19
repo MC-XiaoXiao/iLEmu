@@ -253,6 +253,7 @@ public:
         std::int32_t task_priority, std::int32_t priority);
     bool set_requested_qos(XnuThreadId thread, XnuThreadQosPolicy policy);
     void set_task_qos_policy(std::uint32_t process, XnuTaskQosPolicy policy);
+    void set_task_background(std::uint32_t process, bool background);
     bool set_qos_override_priority(
         XnuThreadId thread, std::optional<std::int32_t> priority);
     bool promote_user_thread(XnuThreadId owner, XnuThreadId donor,

@@ -669,6 +669,18 @@ void XnuScheduler::set_task_qos_policy(std::uint32_t process, XnuTaskQosPolicy p
     }
 }
 
+void XnuScheduler::set_task_background(std::uint32_t process, bool background)
+{
+    XnuTaskQosPolicy policy;
+    if (const auto current = task_qos_policies_.find(process);
+        current != task_qos_policies_.end())
+        policy = current->second;
+    if (policy.background != background) {
+        policy.background = background;
+        set_task_qos_policy(process, policy);
+    }
+}
+
 bool XnuScheduler::set_qos_override_priority(
     XnuThreadId thread, std::optional<std::int32_t> priority)
 {

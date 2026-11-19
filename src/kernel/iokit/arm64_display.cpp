@@ -820,6 +820,14 @@ namespace {
                 std::move(control.scalar_output),
                 std::move(control.inband_output) };
         } else if (kind == UserClient::GraphicsAccelerator) {
+            const auto type = state.iokit_connections.at(message.destination).type;
+            const bool acquires_gpu_resources =
+                (type == graphics::arm64_gl_context_connection_type && request->selector == 2) ||
+                (type == graphics::arm64_shared_connection_type && request->selector == 0);
+            if (acquires_gpu_resources && process.execution_policy->gpu_denied()) {
+                status_reply(state, message, id, iokit_abi::not_permitted);
+                return;
+            }
             auto device_result = graphics::dispatch_arm64_device_method_locked(
                 memory, state, message.destination, request->selector, scalars,
                 request->inband_input, request->scalar_output_capacity,

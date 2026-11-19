@@ -33,7 +33,7 @@ namespace runtime_detail {
         void inherit_call(std::uint32_t caller);
         [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&,
             std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
-            Arm64DisplayResources&);
+            Arm64DisplayResources&, bool gpu_denied = false);
 
     private:
         enum class Gl : std::size_t {

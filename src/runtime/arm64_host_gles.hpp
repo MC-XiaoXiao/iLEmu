@@ -36,7 +36,7 @@ public:
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
         Output*);
     [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&, std::uint32_t svc,
-        std::uint32_t pid, Arm64DisplayResources&);
+        std::uint32_t pid, Arm64DisplayResources&, bool gpu_denied = false);
     [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts() const;
 
 private:
