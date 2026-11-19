@@ -57,6 +57,33 @@ namespace {
         3U * sizeof(std::uint32_t);
     constexpr std::size_t first_exception_type = 1;
     constexpr std::uint32_t mach_exception_codes = 0x80000000U;
+    // XNU 2422 includes EXC_CRASH, EXC_RESOURCE and EXC_GUARD.
+    constexpr std::uint32_t valid_arm64_mask = (1U << 13U) - 2U;
+
+    bool valid_exception_behavior(std::uint32_t behavior)
+    {
+        const auto mode = behavior & ~mach_exception_codes;
+        return mode >= 1U && mode <= 3U;
+    }
+
+    void replace_exception_actions_locked(KernelSharedState& state,
+        KernelSharedState::TaskExceptionActions& actions, std::uint32_t mask,
+        const KernelSharedState::TaskExceptionAction& replacement)
+    {
+        for (std::size_t type = first_exception_type;
+            type < KernelSharedState::task_exception_type_count; ++type) {
+            if ((mask & (1U << type)) == 0)
+                continue;
+            auto& action = actions[type];
+            const auto previous_port = action.port_object;
+            const bool changed = previous_port != replacement.port_object;
+            if (changed && replacement.port_object != xnu::ipc::dead_name)
+                retain_kernel_send_right_locked(state, replacement.port_object);
+            action = replacement;
+            if (changed)
+                release_kernel_send_right_locked(state, previous_port);
+        }
+    }
 
     [[nodiscard]] std::uint32_t valid_exception_mask(
         DarwinVersion version) noexcept
@@ -222,8 +249,6 @@ std::optional<std::uint32_t> mach_exception_ports::task_get_locked(
 
     const auto mask = read_little_word(
         request.bytes, task_get_exception_ports_arguments[1].request_offset);
-    // XNU 2422's EXC_MASK_VALID includes EXC_CRASH, EXC_RESOURCE and EXC_GUARD.
-    constexpr std::uint32_t valid_arm64_mask = (1U << 13U) - 2U;
     if ((mask & ~valid_arm64_mask) != 0)
         return reply_error(darwin::mach::invalid_argument);
     const auto target = state.task_port_pids.find(request.destination);
@@ -249,13 +274,73 @@ std::optional<std::uint32_t> mach_exception_ports::task_get_locked(
                 object, xnu::ipc::Right::Send, disposition_move_send });
             names.push_back(object);
         } else {
-            names.push_back(xnu::ipc::null_name);
+            names.push_back(object == xnu::ipc::dead_name ? object
+                                                        : xnu::ipc::null_name);
         }
     }
     std::vector<std::uint32_t> payload;
     append_query_reply(payload, groups, names);
     return mach_ipc::enqueue_kernel_reply_locked(
         state, request, identifier, payload, ports, { }, true);
+}
+
+std::optional<std::uint32_t> mach_exception_ports::task_set_locked(
+    KernelSharedState& state, KernelSharedState::MachMessage& request)
+{
+    using namespace darwin::mig_wire;
+    using namespace xnu::mig::task;
+    namespace ipc = xnu::ipc;
+
+    const auto reply = [&](std::uint32_t status) {
+        return mach_ipc::enqueue_kernel_reply_locked(state, request,
+            id(Routine::task_set_exception_ports),
+            std::array<std::uint32_t, 3> { 0, 1, status });
+    };
+    constexpr auto& arguments = task_set_exception_ports_arguments;
+    constexpr auto port_offset = arguments[2].request_offset;
+    const auto& bytes = request.bytes;
+    const auto metadata = read_little_word(bytes, port_offset + 8U);
+    if (bytes.size() != task_set_request_size ||
+        (read_little_word(bytes, header_bits_offset) & message_complex_bit) == 0 ||
+        read_little_word(bytes, complex_descriptor_count_offset) != 1U ||
+        metadata >> descriptor_type_shift != port_descriptor_type)
+        return reply(darwin::mig::bad_arguments);
+    const auto disposition = (metadata >> descriptor_disposition_shift) & 0xffU;
+    if (right_for_disposition(disposition) != ipc::Right::Send)
+        return reply(darwin::mig::type_error);
+
+    const auto mask = read_little_word(bytes, arguments[1].request_offset);
+    const auto behavior = read_little_word(bytes, arguments[3].request_offset);
+    const auto flavor = read_little_word(bytes, arguments[4].request_offset);
+    const auto target = state.task_port_pids.find(request.destination);
+    if (target == state.task_port_pids.end() || (mask & ~valid_arm64_mask) != 0)
+        return reply(darwin::mach::invalid_argument);
+    const auto process = state.processes.find(target->second);
+    if (process == state.processes.end() || process->second.exited)
+        return reply(darwin::mach::failure);
+
+    const auto name = read_little_word(bytes, port_offset);
+    auto object = name;
+    if (name != ipc::null_name && name != ipc::dead_name) {
+        // Mach copyin already consumed moved user references and retained
+        // this right in the message. Install a distinct send reference for
+        // every selected action before reply construction drops copyin.
+        const auto& transfers = request.port_transfers;
+        if (transfers.size() != 1U ||
+            transfers.front().descriptor_offset != port_offset ||
+            transfers.front().array_index ||
+            transfers.front().right != ipc::Right::Send ||
+            !state.mach_port_objects.contains(transfers.front().object))
+            return reply(kernel_invalid_capability);
+        if (!valid_exception_behavior(behavior))
+            return reply(darwin::mach::invalid_argument);
+        object = transfers.front().object;
+    }
+    if (mask != 0U)
+        replace_exception_actions_locked(state,
+            state.exception_port_actions[request.destination], mask,
+            { object, behavior, flavor });
+    return reply(darwin::mach::success);
 }
 
 bool CompatibilityKernel::dispatch_mach_exception_ports_message(
@@ -361,8 +446,7 @@ bool CompatibilityKernel::dispatch_mach_exception_ports_message(
                 descriptor_type == darwin::mig_wire::port_descriptor_type;
             const auto valid_behavior =
                 port_object == xnu::ipc::null_name ||
-                (behavior && (*behavior & ~mach_exception_codes) >= 1U &&
-                    (*behavior & ~mach_exception_codes) <= 3U);
+                (behavior && valid_exception_behavior(*behavior));
             const auto valid_port_right =
                 port_object == xnu::ipc::null_name ||
                 (received_right && source_right &&
@@ -383,23 +467,8 @@ bool CompatibilityKernel::dispatch_mach_exception_ports_message(
                 auto& actions = is_host
                                     ? shared_state_->host_exception_actions
                                     : shared_state_->exception_port_actions[*target];
-                for (std::size_t type = first_exception_type;
-                    type < KernelSharedState::task_exception_type_count;
-                    ++type) {
-                    if ((*exception_mask & (1U << type)) == 0)
-                        continue;
-                    auto& action = actions[type];
-                    if (action.port_object != port_object) {
-                        retain_kernel_send_right_locked(
-                            *shared_state_, port_object);
-                        const auto previous_port = action.port_object;
-                        action.port_object = port_object;
-                        release_kernel_send_right_locked(
-                            *shared_state_, previous_port);
-                    }
-                    action.behavior = *behavior;
-                    action.flavor = *flavor;
-                }
+                replace_exception_actions_locked(*shared_state_, actions,
+                    *exception_mask, { port_object, *behavior, *flavor });
                 if (disposition == darwin::mig_wire::disposition_make_send &&
                     port_object != xnu::ipc::null_name) {
                     static_cast<void>(shared_state_->mach_port_objects
@@ -459,8 +528,9 @@ bool CompatibilityKernel::dispatch_mach_exception_ports_message(
             }
             handler_names.reserve(groups.size());
             for (const auto& group : groups) {
-                if (group.action.port_object == xnu::ipc::null_name) {
-                    handler_names.push_back(xnu::ipc::null_name);
+                if (group.action.port_object == xnu::ipc::null_name ||
+                    group.action.port_object == xnu::ipc::dead_name) {
+                    handler_names.push_back(group.action.port_object);
                     continue;
                 }
                 const auto name = shared_state_->mach_namespaces.copyout(

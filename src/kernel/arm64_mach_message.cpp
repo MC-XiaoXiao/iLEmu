@@ -17,6 +17,7 @@
 #include "mach/host/information.hpp"
 #include "mach/host/service_ports.hpp"
 #include "mach/port/attributes.hpp"
+#include "mach/port/context.hpp"
 #include "mach/port/membership.hpp"
 #include "mach/port/notifications.hpp"
 #include "mach/port/queries.hpp"
@@ -296,6 +297,10 @@ namespace {
             return port_mig::Attributes::dispatch_locked(
                 state, request.destination, request);
         if (state.task_port_pids.contains(request.destination) &&
+            port_mig::Context::handles(id))
+            return port_mig::Context::dispatch_locked(
+                state, request.destination, request);
+        if (state.task_port_pids.contains(request.destination) &&
             port_mig::Queries::handles(id))
             return port_mig::Queries::dispatch_locked(
                 state, request.destination, request);
@@ -315,6 +320,10 @@ namespace {
                       xnu::mig::task::Routine::task_get_exception_ports) &&
             state.task_port_pids.contains(request.destination))
             return mach_exception_ports::task_get_locked(state, request);
+        if (id == xnu::mig::task::id(
+                      xnu::mig::task::Routine::task_set_exception_ports) &&
+            state.task_port_pids.contains(request.destination))
+            return mach_exception_ports::task_set_locked(state, request);
         if (host_mig::ServicePorts::handles(id))
             return host_mig::ServicePorts::dispatch_locked(
                 state, request.destination, request);
