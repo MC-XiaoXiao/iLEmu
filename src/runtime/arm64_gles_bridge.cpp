@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "arm64_gles_bridge.hpp"
+#include "arm64_host_gles.hpp"
 
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
@@ -70,7 +71,7 @@ namespace {
 } // namespace
 
 std::optional<Arm64GlesBridge::Functions> Arm64GlesBridge::resolve(
-    const DyldSharedCache& cache)
+    const DyldSharedCache& cache, bool use_host_contexts)
 {
     constexpr std::array<std::string_view, gl_count> names { "_glClear",
         "_glClearColor", "_glBindFramebuffer", "_glBindRenderbuffer",
@@ -79,14 +80,24 @@ std::optional<Arm64GlesBridge::Functions> Arm64GlesBridge::resolve(
         "_glRenderbufferStorageMultisampleAPPLE", "_glDeleteFramebuffers",
         "_glDeleteRenderbuffers", "_glEnable", "_glDisable", "_glColorMask" };
     const auto profile = Profile::from_dispatch_bytes(Profile::dispatch_bytes);
-    return profile->resolve_functions(cache, names);
+    const auto host_symbols = use_host_contexts
+        ? std::span<const std::string_view> { Arm64HostGles::additional_gl_symbols }
+        : std::span<const std::string_view> { };
+    return profile->resolve_functions(cache, names, host_symbols);
 }
 
 void Arm64GlesBridge::install(
-    AddressSpace64& memory, const Functions& functions, std::uint32_t slide)
+    AddressSpace64& memory, const Functions& functions, std::uint32_t slide,
+    bool use_host_contexts, Output* output)
 {
-    if (gateway_ != 0 || functions.slots.size() != gl_count)
+    if (gateway_ != 0 || host_ || functions.slots.size() != gl_count)
         return;
+    if (use_host_contexts) {
+        auto host = std::make_shared<Arm64HostGles>();
+        if (host->install(memory, functions, slide, output))
+            host_ = std::move(host);
+        return;
+    }
     const std::array entries { functions.create_context_with_shared + slide,
         functions.set_integer + slide, functions.destroy_context + slide };
     for (const auto entry : entries) {
@@ -140,6 +151,8 @@ bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,
     std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
     Arm64DisplayResources& display)
 {
+    if (host_)
+        return host_->dispatch(memory, state, svc, pid, display);
     if (gateway_ == 0 || svc != graphics_svc)
         return false;
     const auto pc = state.pc - instruction_size;
@@ -345,6 +358,10 @@ void Arm64GlesBridge::forget_thread(std::uint32_t slot) { calls_.erase(slot); }
 
 void Arm64GlesBridge::inherit_call(std::uint32_t caller)
 {
+    if (host_) {
+        host_ = host_->fork_without_contexts();
+        return;
+    }
     auto call = calls_.extract(caller);
     calls_.clear();
     if (!call.empty()) {

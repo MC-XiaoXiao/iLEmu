@@ -44,12 +44,18 @@ private:
 class EaglContextFirstArm64Profile {
 public:
     struct Functions {
+        struct HostEntries {
+            std::uint64_t choose_pixel_format, destroy_pixel_format, create_context;
+            std::uint64_t create_shared, retain_shared, release_shared;
+            std::vector<std::uint32_t> slots;
+        };
         std::uint64_t create_context_with_shared;
         std::uint64_t destroy_context;
         std::uint64_t get_integer;
         std::uint64_t set_integer;
         // One slot per requested GL symbol, in request order.
         std::vector<std::uint32_t> slots;
+        std::optional<HostEntries> host;
     };
 
     [[nodiscard]] static std::optional<EaglContextFirstArm64Profile>
@@ -66,7 +72,8 @@ public:
         std::span<const std::byte> arm64_wrapper) const;
     [[nodiscard]] std::optional<Functions> resolve_functions(
         const DyldSharedCache& cache,
-        std::span<const std::string_view> gl_symbols) const;
+        std::span<const std::string_view> gl_symbols,
+        std::span<const std::string_view> host_gl_symbols = {}) const;
 };
 
 } // namespace ilemu

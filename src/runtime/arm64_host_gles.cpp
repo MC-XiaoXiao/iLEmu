@@ -1,0 +1,693 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "arm64_host_gles.hpp"
+
+#include "foundation/address_space64.hpp"
+#include "foundation/cpu64.hpp"
+#include "foundation/output.hpp"
+#include "graphics/display.hpp"
+#include "graphics/gles_abi.hpp"
+#include "graphics/gles_renderer.hpp"
+#include "kernel/arm64_display_resources.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <exception>
+#include <limits>
+#include <new>
+#include <utility>
+
+namespace ilemu::runtime_detail {
+namespace {
+    using Profile = EaglContextFirstArm64Profile;
+    constexpr auto read_write = MemoryPermission::Read | MemoryPermission::Write;
+    constexpr auto read_execute = MemoryPermission::Read | MemoryPermission::Execute;
+    constexpr std::uint32_t host_svc = 0xa8;
+    constexpr std::uint32_t trap = 0xd4000001U | (host_svc << 5U);
+    constexpr std::uint32_t bad_attribute = 10000;
+    constexpr std::uint32_t bad_context = 10004;
+    constexpr std::uint32_t bad_value = 10008;
+    constexpr std::uint32_t bad_address = 10014;
+    constexpr std::uint32_t bad_renderer = 10015;
+    constexpr std::uint32_t renderer_id = 0x01020000U;
+    constexpr std::uint32_t rgba8 = 0x8058;
+    constexpr std::uint32_t maximum_target_dimension = 4096;
+
+    std::uint64_t allocate_handle(AddressSpace64& memory)
+    {
+        constexpr auto size = AddressSpace64::page_size;
+        return memory.allocate(size, read_write, 0, size,
+            { .maximum_permissions = read_write, .inheritance = VmInheritance::None })
+            .value_or(0);
+    }
+
+    void release_handle(AddressSpace64& memory, std::uint64_t address)
+    {
+        static_cast<void>(memory.unmap(address, AddressSpace64::page_size));
+    }
+
+    std::uint32_t channel(std::uint64_t value)
+    {
+        const auto f = std::bit_cast<float>(static_cast<std::uint32_t>(value));
+        return std::isnan(f) ? 0U : static_cast<std::uint32_t>(
+            std::lround(std::clamp(f, 0.0F, 1.0F) * 255.0F));
+    }
+}
+
+Arm64HostGles::Storage::~Storage()
+{
+    if (target)
+        static_cast<void>(renderer->release(std::span { &key, 1 }));
+}
+
+bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
+    std::uint32_t slide, Output* output)
+{
+    if (!functions.host || functions.host->slots.size() != gl_count)
+        return false;
+    const auto& host = *functions.host;
+    const std::array addresses { host.choose_pixel_format, host.destroy_pixel_format,
+        host.create_context, functions.create_context_with_shared,
+        functions.destroy_context, functions.get_integer, functions.set_integer,
+        host.create_shared, host.retain_shared, host.release_shared };
+    std::array<std::uint32_t, entry_count> originals;
+    for (std::size_t i = 0; i < addresses.size(); ++i) {
+        if (!addresses[i] || addresses[i] > UINT64_MAX - slide ||
+            std::find(addresses.begin(), addresses.begin() + i, addresses[i]) !=
+                addresses.begin() + i)
+            return false;
+        const auto value = memory.read32(addresses[i] + slide, MemoryPermission::Execute);
+        if (!value || *value == trap)
+            return false;
+        originals[i] = *value;
+    }
+    operations_.fill(Gl::Count);
+    for (std::size_t i = 0; i < host.slots.size(); ++i) {
+        const auto slot = host.slots[i];
+        if (slot >= operations_.size() || operations_[slot] != Gl::Count)
+            return false;
+        operations_[slot] = static_cast<Gl>(i);
+    }
+    const auto page = memory.allocate(AddressSpace64::user_page_size,
+        read_execute, 0, AddressSpace64::user_page_size);
+    if (!page)
+        return false;
+    static_assert(table_length * sizeof(trap) <= AddressSpace64::user_page_size);
+    std::array<std::uint32_t, table_length> gates;
+    gates.fill(trap);
+    if (!memory.copy_in(*page, std::as_bytes(std::span { gates }))) {
+        static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
+        return false;
+    }
+    for (std::size_t i = 0; i < addresses.size(); ++i) {
+        if (!memory.copy_in(addresses[i] + slide, std::as_bytes(std::span { &trap, 1 }))) {
+            for (std::size_t previous = 0; previous < i; ++previous) {
+                static_cast<void>(memory.copy_in(addresses[previous] + slide,
+                    std::as_bytes(std::span { &originals[previous], 1 })));
+            }
+            static_cast<void>(memory.unmap(*page, AddressSpace64::user_page_size));
+            return false;
+        }
+        entries_[i] = addresses[i] + slide;
+    }
+    gateway_ = *page;
+    output_ = output;
+    return true;
+}
+
+std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
+{
+    auto child = std::make_shared<Arm64HostGles>();
+    child->entries_ = entries_;
+    child->operations_ = operations_;
+    child->gateway_ = gateway_;
+    child->output_ = output_;
+    return child;
+}
+
+bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
+    std::uint32_t svc, std::uint32_t pid, Arm64DisplayResources& display)
+{
+    if (svc != host_svc)
+        return false;
+    const auto pc = cpu.pc - 4U;
+    const auto entry = std::ranges::find(entries_, pc);
+    if (entry != entries_.end()) {
+        const auto operation = static_cast<Entry>(entry - entries_.begin());
+        try {
+            cpu.x[0] = native(memory, cpu, operation, pid, display);
+        } catch (const std::bad_alloc&) {
+            cpu.x[0] = operation == Entry::CreateShared ? 0 : bad_renderer;
+        }
+        report_entry(pid, operation, cpu.x[0], static_cast<std::uint32_t>(cpu.x[1]));
+    } else if (pc >= gateway_ && pc < gateway_ + table_length * 4U &&
+               (pc - gateway_) % 4U == 0) {
+        const auto slot = (pc - gateway_) / 4U;
+        const auto operation = operations_[slot];
+        if (operation == Gl::Count || operation == Gl::FramebufferTexture ||
+            operation == Gl::RenderbufferStorageMultisample)
+            report_slot(pid, slot);
+        const auto context = contexts_.find(cpu.x[0]);
+        if (context != contexts_.end()) {
+            if (operation == Gl::Count) {
+                set_error(context->second, gles_abi::invalid_operation);
+                cpu.x[0] = 0;
+                cpu.v[0] = { };
+            } else {
+                try {
+                    gl(memory, cpu, context->second, operation, pid, display);
+                } catch (const std::bad_alloc&) {
+                    set_error(context->second, gles_abi::out_of_memory);
+                }
+            }
+        } else {
+            cpu.x[0] = operation == Gl::GetError ? gles_abi::invalid_operation : 0U;
+            cpu.v[0] = { };
+        }
+    } else {
+        return false;
+    }
+    cpu.pc = cpu.x[30];
+    return true;
+}
+
+std::uint32_t Arm64HostGles::choose_pixel_format(AddressSpace64& memory,
+    std::uint64_t output, std::uint64_t attributes)
+{
+    if (!output || !attributes || attributes > UINT64_MAX - 50U * 4U ||
+        !memory.write64(output, 0))
+        return bad_address;
+    bool terminated = false;
+    for (std::size_t i = 0; i < 50; ++i) {
+        const auto attribute = memory.read32(attributes + 4U * i);
+        if (!attribute)
+            return bad_address;
+        if (*attribute == 0) {
+            terminated = true;
+            break;
+        }
+        if (*attribute == 4 || *attribute == 5 || *attribute == 51 ||
+            *attribute == 52 || *attribute == 73 || *attribute == 74)
+            continue;
+        if (*attribute != 7 && *attribute != 8 && *attribute != 11 &&
+            *attribute != 12 && *attribute != 13 && *attribute != 14)
+            return bad_attribute;
+        if (++i >= 50)
+            return bad_attribute;
+        const auto value = memory.read32(attributes + 4U * i);
+        if (!value)
+            return bad_address;
+        const auto maximum = *attribute == 8 ? 32U : *attribute == 11 ? 8U : 0U;
+        if (*value > maximum)
+            return bad_attribute;
+    }
+    if (!terminated)
+        return bad_attribute;
+    if (!renderer_) {
+        try {
+            renderer_ = shared_gles_renderer();
+        } catch (const std::exception&) {
+            return bad_renderer;
+        }
+    }
+    if (pixel_format_ == 0) {
+        // The first field is the linked format pointer, followed by the
+        // renderer identifier and the color-format fields used by EAGL.
+        constexpr std::array<std::uint32_t, 14> format {
+            0, 0, renderer_id, 0x500U, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+        };
+        const auto address = allocate_handle(memory);
+        if (!address)
+            return bad_renderer;
+        if (!memory.write(address, std::as_bytes(std::span { format }))) {
+            release_handle(memory, address);
+            return bad_address;
+        }
+        pixel_format_ = address;
+    }
+    return memory.write64(output, pixel_format_) ? 0 : bad_address;
+}
+
+std::uint64_t Arm64HostGles::create_sharegroup(AddressSpace64& memory)
+{
+    const auto handle = allocate_handle(memory);
+    if (!handle)
+        return 0;
+    try {
+        sharegroups_.try_emplace(handle);
+    } catch (const std::bad_alloc&) {
+        release_handle(memory, handle);
+        return 0;
+    }
+    return handle;
+}
+
+void Arm64HostGles::retire_sharegroup(AddressSpace64& memory, std::uint64_t handle)
+{
+    const auto group = sharegroups_.find(handle);
+    if (group->second.context_references == 0 && group->second.external_references == 0) {
+        sharegroups_.erase(group);
+        release_handle(memory, handle);
+    }
+}
+
+std::uint32_t Arm64HostGles::create_context(AddressSpace64& memory,
+    const Arm64State& cpu, bool shared_is_context)
+{
+    const auto& x = cpu.x;
+    if (pixel_format_ == 0 || !x[1] || x[1] > UINT64_MAX - 8 ||
+        memory.read32(x[1] + 8) != renderer_id)
+        return bad_renderer;
+    const auto api = Profile::from_dispatch_bytes(Profile::dispatch_bytes)->client_api(x[5]);
+    if (api != 2U)
+        return bad_value;
+    if (!x[0] || x[0] > UINT64_MAX - Profile::dispatch_bytes - 8U ||
+        x[3] != x[0] + 8U || x[4] != x[3] + Profile::dispatch_bytes ||
+        !memory.accessible(x[0], 8, MemoryPermission::Write) ||
+        !memory.accessible(x[3], 2U * Profile::dispatch_bytes, MemoryPermission::Write))
+        return bad_address;
+    auto shared = x[2];
+    if (shared_is_context && shared) {
+        const auto parent = contexts_.find(shared);
+        if (parent == contexts_.end())
+            return bad_context;
+        shared = parent->second.sharegroup;
+    }
+    if (shared && !sharegroups_.contains(shared))
+        return bad_context;
+    const auto handle = allocate_handle(memory);
+    if (!handle)
+        return bad_renderer;
+    const bool owns_new_group = shared == 0;
+    if (owns_new_group)
+        shared = create_sharegroup(memory);
+    if (shared == 0) {
+        release_handle(memory, handle);
+        return bad_renderer;
+    }
+    try {
+        contexts_.try_emplace(handle).first->second.sharegroup = shared;
+    } catch (const std::bad_alloc&) {
+        if (owns_new_group)
+            retire_sharegroup(memory, shared);
+        release_handle(memory, handle);
+        return bad_renderer;
+    }
+    std::array<std::uint64_t, table_length * 2> tables { };
+    for (std::size_t slot = 0; slot < table_length; ++slot)
+        tables[slot] = gateway_ + slot * 4U;
+    if (!memory.write(x[3], std::as_bytes(std::span { tables })) ||
+        !memory.write64(x[0], handle)) {
+        contexts_.erase(handle);
+        if (owns_new_group)
+            retire_sharegroup(memory, shared);
+        release_handle(memory, handle);
+        return bad_address;
+    }
+    ++sharegroups_.at(shared).context_references;
+    return 0;
+}
+
+std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cpu,
+    Entry entry, std::uint32_t pid, Arm64DisplayResources& display)
+{
+    const auto& x = cpu.x;
+    switch (entry) {
+    case Entry::Choose:
+        return choose_pixel_format(memory, x[0], x[1]);
+    case Entry::DestroyFormat:
+        // EAGL may make a copy of the chosen format for each sharegroup.
+        // The immutable format template stays valid for the task lifetime.
+        return x[0] == pixel_format_ && pixel_format_ ? 0 : bad_value;
+    case Entry::Create:
+    case Entry::CreateWithShared:
+        return create_context(memory, cpu, entry == Entry::Create);
+    case Entry::CreateShared: {
+        if (!pixel_format_ || x[1] != 1 || x[2] != 0 || memory.read32(x[0]) != renderer_id)
+            return 0;
+        const auto group = create_sharegroup(memory);
+        if (group)
+            sharegroups_.at(group).external_references = 1;
+        return group;
+    }
+    case Entry::RetainShared:
+    case Entry::ReleaseShared:
+        if (auto group = sharegroups_.find(x[0]); group != sharegroups_.end()) {
+            auto& references = group->second.external_references;
+            if (entry == Entry::RetainShared) {
+                if (references == UINT32_MAX)
+                    return bad_value;
+                ++references;
+            } else {
+                if (references == 0)
+                    return bad_context;
+                --references;
+                retire_sharegroup(memory, x[0]);
+            }
+            return 0;
+        }
+        return bad_context;
+    case Entry::GetInteger:
+        if (x[1] == 0xe0)
+            return memory.write32(x[2], Profile::dispatch_bytes) ? 0 : bad_address;
+        if (const auto context = contexts_.find(x[0]); context != contexts_.end()) {
+            const auto parameter = context->second.parameters.find(static_cast<std::uint32_t>(x[1]));
+            if (parameter != context->second.parameters.end())
+                return memory.write32(x[2], parameter->second) ? 0 : bad_address;
+            return bad_attribute;
+        }
+        return bad_context;
+    case Entry::SetInteger:
+        if (const auto context = contexts_.find(x[0]); context != contexts_.end())
+            return set_integer(memory, context->second, static_cast<std::uint32_t>(x[1]), x[2], pid, display);
+        return bad_context;
+    case Entry::Destroy:
+        if (const auto context = contexts_.extract(x[0]); !context.empty()) {
+            const auto shared = context.mapped().sharegroup;
+            --sharegroups_.at(shared).context_references;
+            retire_sharegroup(memory, shared);
+            release_handle(memory, x[0]);
+            return 0;
+        }
+        return bad_context;
+    case Entry::Count:
+        break;
+    }
+    return bad_attribute;
+}
+
+std::shared_ptr<Arm64HostGles::Storage> Arm64HostGles::make_storage(
+    std::uint32_t width, std::uint32_t height, std::uint32_t format,
+    std::span<const std::uint32_t> pixels) const
+{
+    if (!width || !height || width > maximum_target_dimension ||
+        height > maximum_target_dimension)
+        return nullptr;
+    try {
+        auto storage = std::make_shared<Storage>();
+        storage->renderer = renderer_;
+        storage->key = { allocate_gles_renderer_owner(), 1 };
+        storage->target = renderer_->create_surface(storage->key,
+            { width, height, width * 4U, format }, pixels);
+        if (!storage->target)
+            return nullptr;
+        storage->width = width;
+        storage->height = height;
+        return storage;
+    } catch (const std::exception&) {
+        return nullptr;
+    }
+}
+
+std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& context,
+    std::uint32_t parameter, std::uint64_t values, std::uint32_t pid,
+    Arm64DisplayResources& display)
+{
+    if (parameter == 701) {
+        const auto value = memory.read32(values);
+        if (!value)
+            return bad_address;
+        context.parameters.insert_or_assign(parameter, *value);
+        return 0;
+    }
+    if (parameter != 0x38e)
+        return bad_attribute;
+    std::array<std::uint32_t, 9> words;
+    if (!memory.copy_out(values, std::as_writable_bytes(std::span { words })))
+        return bad_address;
+    auto& buffers = sharegroups_.at(context.sharegroup).renderbuffers;
+    const auto buffer = buffers.find(context.renderbuffer);
+    if (words[1] != gles_abi::renderbuffer || words[7] != 0 || words[8] != 0 ||
+        buffer == buffers.end())
+        return bad_value;
+    auto pages = display.retain_surface_pages(pid, words[0]);
+    if (!pages)
+        return bad_value;
+    const auto& info = pages->mapping.metadata;
+    if (words[3] != info.width || words[4] != info.height ||
+        !surface_is_32bit(info.pixel_format))
+        return bad_value;
+    const auto pixels = SurfaceStore::read_shared_argb(*pages);
+    if (!pixels)
+        return bad_value;
+    auto storage = make_storage(info.width, info.height, info.pixel_format, *pixels);
+    if (!storage)
+        return bad_renderer;
+    storage->iosurface = words[0];
+    storage->iosurface_lease = std::move(pages->lease);
+    buffer->second->storage = std::move(storage);
+    return 0;
+}
+
+void Arm64HostGles::set_error(Context& context, std::uint32_t error)
+{
+    if (context.error == 0)
+        context.error = error;
+}
+
+void Arm64HostGles::report_slot(std::uint32_t pid, std::size_t slot)
+{
+    if (output_ && !reported_slots_.test(slot)) {
+        reported_slots_.set(slot);
+        output_->marker("[gles] ARM64 host unimplemented slot=" + std::to_string(slot) +
+                        " pid=" + std::to_string(pid));
+    }
+}
+
+void Arm64HostGles::report_entry(std::uint32_t pid, Entry entry,
+    std::uint64_t result, std::uint32_t parameter)
+{
+    if (!output_)
+        return;
+    if (entry == Entry::Choose || entry == Entry::Create || entry == Entry::CreateWithShared) {
+        const auto index = (entry == Entry::Choose ? 0U : 2U) + (result == 0 ? 0U : 1U);
+        if (!reported_context_results_.test(index)) {
+            reported_context_results_.set(index);
+            output_->marker(std::string { "[gles] ARM64 host " } +
+                (entry == Entry::Choose ? "choose_pixel_format" : "create_context") +
+                " result=" + std::to_string(result) + " pid=" + std::to_string(pid));
+        }
+    } else if ((entry == Entry::GetInteger || entry == Entry::SetInteger) &&
+               result == bad_attribute && reported_parameters_.size() < 32 &&
+               reported_parameters_.emplace(entry, parameter).second) {
+        output_->marker(std::string { "[gles] ARM64 host unimplemented " } +
+            (entry == Entry::GetInteger ? "get" : "set") + " parameter=" +
+            std::to_string(parameter) + " pid=" + std::to_string(pid));
+    }
+}
+
+void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
+    Context& context, Gl operation, std::uint32_t pid, Arm64DisplayResources& display)
+{
+    using namespace gles_abi;
+    const auto arg = [&](std::size_t index) { return static_cast<std::uint32_t>(cpu.x[index]); };
+    const auto integer = [&](std::size_t index) { return std::bit_cast<std::int32_t>(arg(index)); };
+    auto& group = sharegroups_.at(context.sharegroup);
+    switch (operation) {
+    case Gl::BindFramebuffer:
+        if (arg(1) != framebuffer)
+            return set_error(context, invalid_enum);
+        if (arg(2))
+            context.framebuffers.try_emplace(arg(2));
+        context.framebuffer = arg(2);
+        return;
+    case Gl::BindRenderbuffer:
+        if (arg(1) != renderbuffer)
+            return set_error(context, invalid_enum);
+        if (arg(2) && !group.renderbuffers.contains(arg(2)))
+            group.renderbuffers.emplace(arg(2), std::make_shared<Renderbuffer>());
+        context.renderbuffer = arg(2);
+        return;
+    case Gl::GenFramebuffers:
+    case Gl::GenRenderbuffers: {
+        const auto count = integer(1);
+        if (count < 0)
+            return set_error(context, invalid_value);
+        if (count == 0)
+            return;
+        if (!memory.accessible(cpu.x[2], std::uint64_t { arg(1) } * 4U,
+                MemoryPermission::Write))
+            return set_error(context, invalid_operation);
+        const auto allocate_names = [&](auto& objects, std::uint32_t& next, auto make) {
+            for (std::uint32_t i = 0; i < arg(1); ++i) {
+                while (next && objects.contains(next))
+                    ++next;
+                if (!next) {
+                    set_error(context, out_of_memory);
+                    return;
+                }
+                objects.emplace(next, make());
+                if (!memory.write32(cpu.x[2] + std::uint64_t { i } * 4U, next++)) {
+                    set_error(context, invalid_operation);
+                    return;
+                }
+            }
+        };
+        if (operation == Gl::GenFramebuffers)
+            allocate_names(context.framebuffers, context.next_framebuffer, [] { return Framebuffer { }; });
+        else
+            allocate_names(group.renderbuffers, group.next_renderbuffer,
+                [] { return std::make_shared<Renderbuffer>(); });
+        return;
+    }
+    case Gl::DeleteFramebuffers:
+    case Gl::DeleteRenderbuffers: {
+        if (integer(1) < 0)
+            return set_error(context, invalid_value);
+        for (std::uint32_t i = 0; i < arg(1); ++i) {
+            const auto name = memory.read32(cpu.x[2] + std::uint64_t { i } * 4U);
+            if (!name)
+                return set_error(context, invalid_operation);
+            if (operation == Gl::DeleteFramebuffers) {
+                context.framebuffers.erase(*name);
+                if (context.framebuffer == *name)
+                    context.framebuffer = 0;
+            } else if (const auto found = group.renderbuffers.find(*name);
+                       found != group.renderbuffers.end()) {
+                if (context.renderbuffer == *name)
+                    context.renderbuffer = 0;
+                if (auto fb = context.framebuffers.find(context.framebuffer);
+                    fb != context.framebuffers.end() && fb->second.color == found->second)
+                    fb->second.color.reset();
+                group.renderbuffers.erase(found);
+            }
+        }
+        return;
+    }
+    case Gl::FramebufferRenderbuffer: {
+        if (arg(1) != framebuffer || arg(2) != color_attachment0 || arg(3) != renderbuffer)
+            return set_error(context, invalid_enum);
+        const auto fb = context.framebuffers.find(context.framebuffer);
+        if (fb == context.framebuffers.end())
+            return set_error(context, invalid_operation);
+        if (arg(4) == 0)
+            fb->second.color.reset();
+        else if (const auto rb = group.renderbuffers.find(arg(4)); rb != group.renderbuffers.end())
+            fb->second.color = rb->second;
+        else
+            return set_error(context, invalid_operation);
+        return;
+    }
+    case Gl::RenderbufferStorage: {
+        if (arg(1) != renderbuffer || arg(2) != rgba8)
+            return set_error(context, invalid_enum);
+        const auto rb = group.renderbuffers.find(context.renderbuffer);
+        if (rb == group.renderbuffers.end())
+            return set_error(context, invalid_operation);
+        if (integer(3) < 0 || integer(4) < 0 || arg(3) > maximum_target_dimension ||
+            arg(4) > maximum_target_dimension)
+            return set_error(context, invalid_value);
+        if (!arg(3) || !arg(4)) {
+            rb->second->storage.reset();
+        } else {
+            auto storage = make_storage(arg(3), arg(4), surface_pixel_format_bgra);
+            if (!storage)
+                return set_error(context, out_of_memory);
+            rb->second->storage = std::move(storage);
+        }
+        return;
+    }
+    case Gl::ClearColor:
+        context.color = (channel(cpu.v[3][0]) << 24U) | (channel(cpu.v[0][0]) << 16U) |
+                        (channel(cpu.v[1][0]) << 8U) | channel(cpu.v[2][0]);
+        return;
+    case Gl::Enable:
+    case Gl::Disable:
+        if (arg(1) != scissor_test)
+            return set_error(context, invalid_enum);
+        context.scissor = operation == Gl::Enable;
+        return;
+    case Gl::ColorMask:
+        context.full_color_mask = std::ranges::all_of(std::span { cpu.x }.subspan(1, 4),
+            [](auto word) { return static_cast<std::uint8_t>(word) != 0; });
+        return;
+    case Gl::GetError:
+        cpu.x[0] = std::exchange(context.error, 0);
+        return;
+    case Gl::Viewport:
+        if (integer(3) < 0 || integer(4) < 0)
+            return set_error(context, invalid_value);
+        context.viewport = { integer(1), integer(2), integer(3), integer(4) };
+        return;
+    case Gl::FramebufferTexture:
+    case Gl::RenderbufferStorageMultisample:
+    case Gl::Count:
+        return set_error(context, invalid_operation);
+    default:
+        break;
+    }
+
+    const auto buffer = context.framebuffers.find(context.framebuffer);
+    const auto target = buffer != context.framebuffers.end() && buffer->second.color
+        ? buffer->second.color->storage : nullptr;
+    if (operation == Gl::FramebufferStatus) {
+        if (arg(1) != framebuffer) {
+            cpu.x[0] = 0;
+            return set_error(context, invalid_enum);
+        }
+        constexpr std::uint32_t missing_attachment = 0x8cd7;
+        cpu.x[0] = target ? framebuffer_complete
+            : buffer != context.framebuffers.end() && buffer->second.color
+                  ? framebuffer_incomplete_attachment : missing_attachment;
+        return;
+    }
+    if (operation == Gl::Flush || operation == Gl::Finish) {
+        // Draws in this subset finish synchronously. Renderers still flush or
+        // finish the currently attached target at the corresponding boundary.
+        if (target && !(operation == Gl::Flush ? renderer_->flush(target->key)
+                                               : renderer_->finish(target->key)))
+            set_error(context, invalid_operation);
+        return;
+    }
+    if (operation == Gl::Clear && arg(1) == 0)
+        return;
+    constexpr std::uint32_t invalid_framebuffer_operation = 0x0506;
+    if (!target)
+        return set_error(context, invalid_framebuffer_operation);
+    try {
+        DisplayFrame frame;
+        if (operation == Gl::Clear) {
+            if (arg(1) != color_buffer_bit || context.scissor || !context.full_color_mask)
+                return set_error(context, invalid_operation);
+            auto encoder = renderer_->create_command_encoder();
+            if (!encoder || !encoder->fill(target->target,
+                    { 0, 0, target->width, target->height }, context.color) || !encoder->finish())
+                return set_error(context, invalid_operation);
+            if (target->iosurface && (!renderer_->read_surface(*target->target, frame) ||
+                    !display.write_surface_argb(memory, pid, target->iosurface, frame.pixels)))
+                return set_error(context, invalid_operation);
+            return;
+        }
+        if (arg(5) != rgba || arg(6) != unsigned_byte)
+            return set_error(context, invalid_enum);
+        if (integer(3) < 0 || integer(4) < 0 || integer(1) < 0 || integer(2) < 0 ||
+            std::uint64_t { arg(1) } + arg(3) > target->width ||
+            std::uint64_t { arg(2) } + arg(4) > target->height)
+            return set_error(context, invalid_value);
+        if (!arg(3) || !arg(4))
+            return;
+        if (!renderer_->read_surface(*target->target, frame))
+            return set_error(context, invalid_operation);
+        std::vector<std::byte> pixels(std::size_t { arg(3) } * arg(4) * 4U);
+        for (std::uint32_t y = 0; y < arg(4); ++y) {
+            const auto source = std::size_t { target->height - 1U - arg(2) - y } * target->width + arg(1);
+            for (std::uint32_t x = 0; x < arg(3); ++x) {
+                const auto value = frame.pixels[source + x];
+                const auto destination = (std::size_t { y } * arg(3) + x) * 4U;
+                pixels[destination] = static_cast<std::byte>((value >> 16U) & 255U);
+                pixels[destination + 1U] = static_cast<std::byte>((value >> 8U) & 255U);
+                pixels[destination + 2U] = static_cast<std::byte>(value & 255U);
+                pixels[destination + 3U] = static_cast<std::byte>(value >> 24U);
+            }
+        }
+        if (!memory.write(cpu.x[7], pixels))
+            set_error(context, invalid_operation);
+    } catch (const std::exception&) {
+        set_error(context, out_of_memory);
+    }
+}
+
+} // namespace ilemu::runtime_detail

@@ -210,7 +210,8 @@ std::optional<std::uint32_t> EaglContextFirstArm64Profile::dispatch_slot(
 
 std::optional<EaglContextFirstArm64Profile::Functions>
 EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
-    std::span<const std::string_view> gl_symbols) const
+    std::span<const std::string_view> gl_symbols,
+    std::span<const std::string_view> host_gl_symbols) const
 {
     const auto library = cache.find_image(
         "/System/Library/Frameworks/OpenGLES.framework/OpenGLES");
@@ -230,14 +231,14 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
     };
     Functions functions { entry(*gli, "_gliCreateContextWithShared"),
         entry(*gli, "_gliDestroyContext"), entry(*gli, "_gliGetInteger"),
-        entry(*gli, "_gliSetInteger"), { } };
+        entry(*gli, "_gliSetInteger"), { }, std::nullopt };
     if (functions.create_context_with_shared == 0 ||
         functions.destroy_context == 0 || functions.get_integer == 0 ||
         functions.set_integer == 0)
         return std::nullopt;
 
     constexpr auto wrapper_limit = 192U;
-    for (const auto name : gl_symbols) {
+    const auto slot_for = [&](std::string_view name) -> std::optional<std::uint32_t> {
         const auto address = entry(*gl, name);
         const auto segment = std::ranges::find_if(
             gl->segments(), [address](const auto& candidate) {
@@ -251,11 +252,39 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
         const auto bytes = gl->bytes().subspan(segment->file_offset + offset,
             std::min<std::uint64_t>(
                 segment->file_size - offset, wrapper_limit));
-        const auto slot = dispatch_slot(bytes);
+        return dispatch_slot(bytes);
+    };
+    for (const auto name : gl_symbols) {
+        const auto slot = slot_for(name);
         if (!slot)
             return std::nullopt;
         functions.slots.push_back(*slot);
     }
+    if (host_gl_symbols.empty())
+        return functions;
+    const auto shared_info = cache.find_image(
+        "/System/Library/Frameworks/OpenGLES.framework/libGFXShared.dylib");
+    if (!shared_info)
+        return functions;
+    const auto shared = cache.parse_arm64_image(shared_info->index);
+    if (!shared)
+        return functions;
+    Functions::HostEntries host { entry(*gli, "_gliChoosePixelFormat"),
+        entry(*gli, "_gliDestroyPixelFormat"), entry(*gli, "_gliCreateContext"),
+        entry(*shared, "_gfxCreateSharedState"),
+        entry(*shared, "_gfxRetainSharedStateAndHash"),
+        entry(*shared, "_gfxReleaseSharedStateAndHash"), functions.slots };
+    if (!host.choose_pixel_format || !host.destroy_pixel_format ||
+        !host.create_context || !host.create_shared || !host.retain_shared ||
+        !host.release_shared)
+        return functions;
+    for (const auto name : host_gl_symbols) {
+        const auto slot = slot_for(name);
+        if (!slot)
+            return functions;
+        host.slots.push_back(*slot);
+    }
+    functions.host = std::move(host);
     return functions;
 }
 

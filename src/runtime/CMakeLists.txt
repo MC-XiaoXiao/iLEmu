@@ -4,6 +4,7 @@
 
 add_library(ilemu_runtime STATIC
     arm64_gles_bridge.cpp
+    arm64_host_gles.cpp
     arm64_process_image.cpp
     arm64_session.cpp
     arm64_thread_contexts.cpp

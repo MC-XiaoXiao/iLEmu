@@ -18,6 +18,7 @@
 #include "foundation/rootfs_path_resolver.hpp"
 #include "graphics/display_presenter.hpp"
 #include "graphics/frame_file_presenter.hpp"
+#include "graphics/gles_renderer.hpp"
 #include "kernel/arm64_commpage.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/arm64_display_resources.hpp"
@@ -343,16 +344,21 @@ namespace {
         if (shared_->graphics_accelerator !=
             GraphicsAcceleratorKind::PowerVrG6430)
             return;
+        const bool use_host_contexts = options_.gles_backend != GlesBackend::Auto;
         if (!gles_profile_probed_) {
             gles_profile_probed_ = true;
             const auto cache = DyldSharedCache::parse(
                 options_.rootfs /
                 "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64");
             if (cache)
-                gles_functions_ = Arm64GlesBridge::resolve(*cache);
+                gles_functions_ = Arm64GlesBridge::resolve(*cache, use_host_contexts);
+            if (use_host_contexts &&
+                (!gles_functions_ || !gles_functions_->host))
+                output_.marker("[gles] ARM64 host context ABI unavailable");
         }
         if (gles_functions_)
-            process.gles.install(*process.memory, *gles_functions_, slide);
+            process.gles.install(*process.memory, *gles_functions_, slide,
+                use_host_contexts, &output_);
     }
 
     void Arm64Session::wake_threads()
@@ -1097,6 +1103,10 @@ namespace {
 void run_arm64_session(const BootOptions& options,
     const DarwinConfiguration& configuration, SessionHost& host, Output& output)
 {
+    if (options.gles_backend != GlesBackend::Auto) {
+        host.initialize_graphics();
+        configure_gles_backend(options.gles_backend);
+    }
     Arm64Session { options, configuration, host, output }.run();
 }
 

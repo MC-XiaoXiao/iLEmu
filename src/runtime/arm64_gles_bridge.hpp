@@ -8,13 +8,16 @@
 
 #include <array>
 #include <map>
+#include <memory>
 
 namespace ilemu {
 class AddressSpace64;
 class Arm64DisplayResources;
+class Output;
 struct Arm64State;
 
 namespace runtime_detail {
+    class Arm64HostGles;
 
     // Selectively route a verified context-first GLI dispatch table to the
     // host. Native entries remain callable for everything outside the supported
@@ -23,8 +26,9 @@ namespace runtime_detail {
     public:
         using Functions = EaglContextFirstArm64Profile::Functions;
         [[nodiscard]] static std::optional<Functions> resolve(
-            const DyldSharedCache&);
-        void install(AddressSpace64&, const Functions&, std::uint32_t slide);
+            const DyldSharedCache&, bool use_host_contexts = false);
+        void install(AddressSpace64&, const Functions&, std::uint32_t slide,
+            bool use_host_contexts = false, Output* output = nullptr);
         void forget_thread(std::uint32_t slot);
         void inherit_call(std::uint32_t caller);
         [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&,
@@ -85,6 +89,7 @@ namespace runtime_detail {
         std::array<std::uint32_t, gl_count> slots_ { };
         std::map<std::uint64_t, Context> contexts_;
         std::map<std::uint32_t, std::vector<Continuation>> calls_;
+        std::shared_ptr<Arm64HostGles> host_;
         std::uint64_t gateway_ { };
     };
 
