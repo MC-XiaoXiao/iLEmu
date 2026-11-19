@@ -10,6 +10,7 @@
 #include "bsd/audit_session.hpp"
 #include "bsd/platform.hpp"
 #include "bsd/process/io_policy.hpp"
+#include "bsd/process/policy.hpp"
 #include "bsd/process/resource_monitor.hpp"
 #include "bsd/security/sandbox.hpp"
 #include "device_state/darwin_configuration.hpp"
@@ -19,6 +20,7 @@
 #include "foundation/output.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_process_policy_abi.hpp"
 #include "kernel/darwin_proc_info_abi.hpp"
 #include "kernel/darwin_sysctl.hpp"
 #include "kernel/kernel_display_configuration.hpp"
@@ -1465,6 +1467,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return create_session();
     case 322:
         return iopolicysys(args);
+    case darwin::process_policy::syscall_number:
+        return ReturnValue::failure(kernel_bsd::process_policy::control(
+            *shared_state_, *process_, output_, static_cast<std::uint32_t>(args[0]),
+            static_cast<std::uint32_t>(args[1]), static_cast<std::uint32_t>(args[2]),
+            static_cast<std::uint32_t>(args[3]), word(args[5])));
     case kernel_bsd::resource_monitor::syscall_number:
         return ReturnValue::failure(kernel_bsd::resource_monitor::control(
             memory_, *shared_state_, *process_, static_cast<std::uint32_t>(args[0]),

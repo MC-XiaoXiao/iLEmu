@@ -20,9 +20,15 @@ public:
 
     static std::uint32_t register_locked(KernelSharedState& state,
         std::uint32_t process_id, std::uint32_t name, std::uint32_t type);
+    static std::optional<std::uint32_t> dispatch_locked(
+        KernelSharedState& state, KernelSharedState::MachMessage& request);
     static void clock_set_locked(KernelSharedState& state);
     static void port_destroyed_locked(
         KernelSharedState& state, std::uint32_t object);
+
+private:
+    static std::uint32_t register_object_locked(KernelSharedState& state,
+        std::uint32_t object, std::uint32_t type);
 };
 
 } // namespace ilemu::host_mig

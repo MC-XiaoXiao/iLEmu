@@ -13,10 +13,12 @@
 #include "kernel/mach_descriptor_transport.hpp"
 #include "kernel/mach_scheduler_abi.hpp"
 #include "mach/host_priv_mig_ids.hpp"
+#include "mach/mach_host_mig_ids.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "iokit/arm64_display.hpp"
 
 #include "mach/host/information.hpp"
+#include "mach/host/calendar_notifications.hpp"
 #include "mach/host/service_ports.hpp"
 #include "mach/host/special_port.hpp"
 #include "mach/port/attributes.hpp"
@@ -356,6 +358,9 @@ namespace {
         if (host_mig::ServicePorts::handles(id))
             return host_mig::ServicePorts::dispatch_locked(
                 state, request.destination, request);
+        if (id == xnu::mig::mach_host::id(
+                      xnu::mig::mach_host::Routine::host_request_notification))
+            return host_mig::CalendarNotifications::dispatch_locked(state, request);
         if (host_mig::Information::handles(id))
             return host_mig::Information::dispatch_locked(memory, state,
                 device.processor.topology.logical_cpu_count,
