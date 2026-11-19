@@ -166,7 +166,8 @@ std::optional<std::uint32_t> Arm64SharedRegion::mapped_slide() const
 
 int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t count,
     std::uint64_t records, std::uint32_t slide, std::uint64_t slide_info,
-    std::uint64_t slide_size, int source_descriptor)
+    std::uint64_t slide_size, int source_descriptor,
+    std::shared_ptr<const GuestVerifiedCodeFile> verified)
 {
     using namespace darwin::error;
     if (count == 0)
@@ -214,10 +215,12 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
                 static_cast<MemoryPermission>(mapping.max_protection & permission_bits),
         };
         constexpr auto mode = AddressSpace64::MappingMode::Exclusive;
+        const auto code = has_permission(permissions, MemoryPermission::Execute)
+            ? verified : nullptr;
         const bool mapped = (mapping.protection & zero_fill) != 0
             ? memory_.map(mapping.address, mapping.size, permissions, mode, attributes)
             : memory_.map_file(mapping.address, mapping.size, permissions, file,
-                mapping.file_offset, mode, source_descriptor, attributes);
+                mapping.file_offset, mode, source_descriptor, attributes, code);
         if (!mapped) {
             rollback();
             return invalid_argument;

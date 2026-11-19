@@ -89,10 +89,15 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
             auto region = source->region_at_or_after(cursor);
             if (!region || region->address > cursor)
                 return fail(mach::invalid_address);
+            const auto end = std::min(region->end, source_end);
+            if (has_permission(region->permissions, MemoryPermission::Execute) &&
+                arm64_transfer::requires_verified_execution_locked(state, request, *target) &&
+                !source->verified_code(cursor, end - cursor))
+                return fail(2U); // KERN_PROTECTION_FAILURE
             current &= static_cast<std::uint32_t>(region->permissions);
             maximum &= static_cast<std::uint32_t>(region->maximum_permissions);
             region->address = cursor - source_base;
-            cursor = std::min(region->end, source_end);
+            cursor = end;
             region->end = cursor - source_base;
             region->inheritance = static_cast<VmInheritance>(inheritance);
             regions.push_back(std::move(*region));

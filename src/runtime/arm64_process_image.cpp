@@ -137,7 +137,8 @@ namespace {
     }
 
     std::uint64_t map_image(AddressSpace64& memory, ProcessMappings& mappings,
-        const MachOImage64& image, std::uint64_t slide, bool is_main)
+        const MachOImage64& image, std::uint64_t slide, bool is_main,
+        std::uint64_t verified_file_size)
     {
         std::optional<std::uint64_t> header;
         const auto bytes = image.bytes();
@@ -170,6 +171,13 @@ namespace {
             if (!memory.copy_in(address, data))
                 throw std::runtime_error { "cannot populate ARM64 segment " +
                                            segment.name };
+            if (has_permission(vm_protection(segment.max_protection),
+                    MemoryPermission::Execute) && segment.file_offset < verified_file_size) {
+                const auto verified = std::min(segment.file_size,
+                    verified_file_size - segment.file_offset);
+                if (!memory.mark_verified_code(address, verified))
+                    throw std::runtime_error { "cannot record authenticated ARM64 code" };
+            }
         }
         if (!header)
             throw std::runtime_error { "cannot locate ARM64 Mach-O header" };
@@ -246,16 +254,17 @@ namespace {
 } // namespace
 
 Arm64ProcessStart load_arm64_process(
-    AddressSpace64& memory, const BootOptions& options)
+    AddressSpace64& memory, const BootOptions& options, const PlatformTrustCache* trust)
 {
     return load_arm64_process(memory, options.rootfs,
         ProcessImageRequest { options.binary, options.initial_arguments(),
             { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root",
-                "SHELL=/bin/sh" } });
+                "SHELL=/bin/sh" } }, trust);
 }
 
 Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
-    const std::filesystem::path& rootfs, const ProcessImageRequest& request)
+    const std::filesystem::path& rootfs, const ProcessImageRequest& request,
+    const PlatformTrustCache* trust)
 {
     const RootfsPathResolver resolver { rootfs };
     const auto executable = MachOImage::parse_arm64(
@@ -288,15 +297,22 @@ Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
         throw std::runtime_error { "invalid ARM64 initial stack size" };
     const Range stack { stack_top - stack_size, stack_top };
 
+    const auto verified_size = [trust](const std::optional<CodeSignature>& signed_code) {
+        return trust && signed_code && trust->contains(signed_code->hash)
+            ? signed_code->covered_bytes : 0;
+    };
+    auto signed_code = executable.code_signature();
     ProcessMappings mappings { memory };
-    const auto main_header = map_image(memory, mappings, executable, 0, true);
+    const auto main_header = map_image(memory, mappings, executable, 0, true,
+        verified_size(signed_code));
     mappings.map(stack, stack_permissions, stack_permissions, "initial stack");
 
     auto entry = *executable.entry_point();
     if (dyld) {
         const auto slide = find_dyld_slide(
             memory, image_range(*dyld), image_range(executable).end);
-        static_cast<void>(map_image(memory, mappings, *dyld, slide, false));
+        static_cast<void>(map_image(memory, mappings, *dyld, slide, false,
+            verified_size(trust ? dyld->code_signature() : std::nullopt)));
         entry = checked_add(*dyld->entry_point(), slide);
     }
     if ((entry & 3U) != 0U ||
@@ -310,7 +326,7 @@ Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
     mappings.commit();
     return { entry, stack_pointer, main_header,
         executable.uuid().value_or(std::array<std::byte, 16> { }),
-        executable.code_signature() };
+        std::move(signed_code) };
 }
 
 } // namespace ilemu

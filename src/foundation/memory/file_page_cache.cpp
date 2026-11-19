@@ -1539,6 +1539,8 @@ GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
     other.materialize();
     const std::scoped_lock lock { other.mutex_ };
     bytes = other.bytes;
+    verified_code_range_.store(other.verified_code_range_.load(std::memory_order_acquire),
+        std::memory_order_relaxed);
     reservation_identity_.store(
         next_reservation_identity.fetch_add(1, std::memory_order_relaxed),
         std::memory_order_release);
@@ -1547,6 +1549,27 @@ GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
 GuestPageBacking::~GuestPageBacking()
 {
     delete reservation_granules_.load(std::memory_order_relaxed);
+}
+
+void GuestPageBacking::mark_verified_code(
+    std::uint32_t start, std::uint32_t end) noexcept
+{
+    if (start < end && end <= guest_memory_page_size)
+        verified_code_range_.store(start | (end << 16U), std::memory_order_release);
+}
+
+bool GuestPageBacking::verified_code(
+    std::uint32_t start, std::size_t size) const noexcept
+{
+    const auto range = verified_code_range_.load(std::memory_order_acquire);
+    const auto end = range >> 16U;
+    return range != 0 && start >= (range & 0xffffU) && start <= end &&
+        size <= end - start;
+}
+
+void GuestPageBacking::invalidate_verified_code() noexcept
+{
+    verified_code_range_.store(0, std::memory_order_release);
 }
 
 std::uint64_t GuestPageBacking::reservation_identity(
@@ -1703,6 +1726,7 @@ void GuestPageBacking::mark_shared_write()
 
 void GuestPageBacking::publish_shared_write() noexcept
 {
+    invalidate_verified_code();
     static_cast<void>(
         shared_write_generation_.fetch_add(1, std::memory_order_release));
     if (shared_execution_tracking_.load(std::memory_order_acquire))

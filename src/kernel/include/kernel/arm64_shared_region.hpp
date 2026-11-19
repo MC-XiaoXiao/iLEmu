@@ -6,12 +6,14 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 
 namespace ilemu {
 
 class AddressSpace64;
+struct GuestVerifiedCodeFile;
 
 class Arm64SharedRegion {
 public:
@@ -22,7 +24,8 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> mapped_slide() const;
     [[nodiscard]] int map(const std::filesystem::path& file, std::uint32_t count,
         std::uint64_t records, std::uint32_t slide, std::uint64_t slide_info,
-        std::uint64_t slide_size, int source_descriptor = -1);
+        std::uint64_t slide_size, int source_descriptor = -1,
+        std::shared_ptr<const GuestVerifiedCodeFile> verified = { });
 
 private:
     AddressSpace64& memory_;

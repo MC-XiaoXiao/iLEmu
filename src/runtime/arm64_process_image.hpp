@@ -27,8 +27,10 @@ struct Arm64ProcessStart {
 };
 
 [[nodiscard]] Arm64ProcessStart load_arm64_process(
-    AddressSpace64& memory, const BootOptions& options);
+    AddressSpace64& memory, const BootOptions& options,
+    const PlatformTrustCache* trust = nullptr);
 [[nodiscard]] Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
-    const std::filesystem::path& rootfs, const ProcessImageRequest& request);
+    const std::filesystem::path& rootfs, const ProcessImageRequest& request,
+    const PlatformTrustCache* trust = nullptr);
 
 } // namespace ilemu

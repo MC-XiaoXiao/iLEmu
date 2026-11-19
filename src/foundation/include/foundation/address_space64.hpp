@@ -9,6 +9,8 @@
 
 namespace ilemu {
 
+struct GuestVerifiedCodeFile;
+
 // Sparse AArch64 guest memory. Mapping intervals reserve virtual addresses,
 // and anonymous pages acquire backing only on the first write.
 class AddressSpace64 {
@@ -66,12 +68,14 @@ public:
     [[nodiscard]] bool map_file(std::uint64_t address, std::uint64_t size,
         MemoryPermission permissions, const std::filesystem::path& path,
         std::uint64_t file_offset, MappingMode mode = MappingMode::Exclusive,
-        int source_descriptor = -1, VmMappingAttributes attributes = { });
+        int source_descriptor = -1, VmMappingAttributes attributes = { },
+        std::shared_ptr<const GuestVerifiedCodeFile> verified = { });
     [[nodiscard]] std::optional<std::uint64_t> allocate_file(std::uint64_t size,
         MemoryPermission permissions, const std::filesystem::path& path,
         std::uint64_t file_offset, std::uint64_t hint = 0,
         int source_descriptor = -1, std::uint64_t alignment = page_size,
-        VmMappingAttributes attributes = { });
+        VmMappingAttributes attributes = { },
+        std::shared_ptr<const GuestVerifiedCodeFile> verified = { });
     [[nodiscard]] std::optional<std::uint64_t> map_shared_object(
         std::uint64_t hint, std::uint64_t size, MemoryPermission permissions,
         std::shared_ptr<GuestFileBacking> backing, bool fixed,
@@ -89,6 +93,10 @@ public:
         std::span<const AddressSpace64* const> spaces);
     [[nodiscard]] bool accessible(
         std::uint64_t address, std::size_t size, MemoryPermission access) const;
+    void require_verified_execution(bool required);
+    [[nodiscard]] bool requires_verified_execution() const;
+    [[nodiscard]] bool verified_code(std::uint64_t address, std::size_t size) const;
+    [[nodiscard]] bool mark_verified_code(std::uint64_t address, std::uint64_t size);
 
     // The loader can populate mapped pages regardless of their permissions.
     [[nodiscard]] bool copy_in(
@@ -142,6 +150,7 @@ private:
         std::uint64_t end;
         std::uint64_t file_offset;
         std::shared_ptr<GuestFileBacking> backing;
+        std::shared_ptr<const GuestVerifiedCodeFile> verified { };
     };
 
     struct MappingState {
@@ -165,7 +174,8 @@ private:
         MemoryPermission permissions, MappingMode mode,
         VmMappingAttributes attributes,
         std::shared_ptr<GuestFileBacking> file = { },
-        std::shared_ptr<VmPurgableObject> purgable = { });
+        std::shared_ptr<VmPurgableObject> purgable = { },
+        std::shared_ptr<const GuestVerifiedCodeFile> verified = { });
     void unmap_locked(std::uint64_t start, std::uint64_t end);
     void unmap_file_locked(std::uint64_t start, std::uint64_t end);
     void unmap_shared_locked(std::uint64_t start, std::uint64_t end);
@@ -174,13 +184,16 @@ private:
 
     [[nodiscard]] bool accessible_locked(
         std::uint64_t address, std::size_t size, MemoryPermission access) const;
+    [[nodiscard]] bool verified_code_locked(
+        std::uint64_t address, std::size_t size) const;
     [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
     [[nodiscard]] Page* find_or_fault_page_locked(
         std::uint64_t base, PageMap& resident_pages) const;
     [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
-    void read_locked(std::uint64_t address, std::span<std::byte> data) const;
+    [[nodiscard]] bool read_locked(std::uint64_t address,
+        std::span<std::byte> data, bool verified = false) const;
     void write_locked(std::uint64_t address, std::span<const std::byte> data,
         bool lock_backings = true);
     [[nodiscard]] bool write_checked(std::uint64_t address,
@@ -193,6 +206,7 @@ private:
         std::make_shared<MappingState>()
     };
     std::uint64_t image_generation_ { 1 };
+    bool verified_execution_required_ { };
     static std::atomic<std::uint64_t> executable_generation_source_;
     static std::atomic<std::uint64_t> shared_executable_generation_;
 };

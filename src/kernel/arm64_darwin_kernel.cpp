@@ -906,6 +906,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
         (protection & ~all_protections) != 0)
         return ReturnValue::failure(error::invalid_argument);
     const auto permissions = static_cast<MemoryPermission>(protection);
+    const bool verified_execution = memory_.requires_verified_execution() &&
+        has_permission(permissions, MemoryPermission::Execute);
     if (anonymous && offset != 0)
         return ReturnValue::failure(error::invalid_argument);
     const auto page_offset = offset & page_mask;
@@ -959,6 +961,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
 
     std::optional<std::uint64_t> mapped;
     if (anonymous) {
+        if (verified_execution)
+            return ReturnValue::failure(error::permission_denied);
         if (!fixed)
             mapped = memory_.allocate(
                 length, permissions, address, guest_page_size, attributes);
@@ -976,12 +980,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
         if (const auto status = check_seatbelt_fd_locked(label, "file-read-data", file))
             return ReturnValue::failure(status);
+        const auto& code = file.description->verified_code;
+        if (verified_execution && (!code || !code->contains(offset, length) ||
+                !code->view ||
+                file_descriptor_generation(file.descriptor()) != code->view->generation()))
+            return ReturnValue::failure(error::permission_denied);
         if (!fixed) {
             mapped = memory_.allocate_file(length, permissions, file.path,
-                offset, address, file.descriptor(), guest_page_size, attributes);
+                offset, address, file.descriptor(), guest_page_size, attributes, code);
         } else if (memory_.map_file(address, length, permissions, file.path,
                        offset, AddressSpace64::MappingMode::Replace,
-                       file.descriptor(), attributes)) {
+                       file.descriptor(), attributes, code)) {
             mapped = address;
         }
     }
@@ -2263,7 +2272,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return ReturnValue::failure(shared_region_.map(found->second.path,
             static_cast<std::uint32_t>(args[1]), args[2],
             static_cast<std::uint32_t>(args[3]), args[4],
-            static_cast<std::uint32_t>(args[5]), found->second.descriptor()));
+            static_cast<std::uint32_t>(args[5]), found->second.descriptor(),
+            found->second.description->verified_code));
     }
     case darwin::syscall::fileport_makeport:
     case darwin::syscall::fileport_makefd:
@@ -2304,6 +2314,9 @@ std::uint32_t Arm64DarwinKernel::mach_vm_allocate(
 
     const auto permissions = static_cast<MemoryPermission>(protection);
     std::shared_ptr<VmPurgableObject> purgable;
+    if (has_permission(permissions, MemoryPermission::Execute) &&
+        memory_.requires_verified_execution())
+        return vm_protection_failure;
     if ((flags & mach::vm_flags_purgable) != 0) {
         if (round_page(size) > std::numeric_limits<std::uint32_t>::max())
             return mach::invalid_argument;

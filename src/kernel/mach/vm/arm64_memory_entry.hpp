@@ -208,6 +208,9 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
         return error(protection_failure);
     const VmMappingAttributes attributes { static_cast<MemoryPermission>(ceiling),
         static_cast<VmInheritance>(inheritance) };
+    const bool verified_execution =
+        has_permission(static_cast<MemoryPermission>(permissions), MemoryPermission::Execute) &&
+        arm64_transfer::requires_verified_execution_locked(state, request, *memory);
     const auto mode = (flags & mach::vm_flags_overwrite) != 0
         ? AddressSpace64::MappingMode::Replace : AddressSpace64::MappingMode::Exclusive;
     const bool anywhere = (flags & mach::vm_flags_anywhere) != 0;
@@ -224,12 +227,19 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
             const auto& pages = parent->object->pages;
             if (first > pages.size() || count > pages.size() - first)
                 return error(mach::invalid_argument);
+            const auto backing = std::span(pages).subspan(first, count);
+            if (verified_execution && !std::ranges::all_of(backing, [](const auto& page) {
+                    return page && page->verified_code(0, AddressSpace64::page_size);
+                }))
+                return error(protection_failure);
             mapped = memory->map_page_backings(address,
-                std::span(pages).subspan(first, count),
+                backing,
                 static_cast<MemoryPermission>(permissions), alignment, attributes,
                 anywhere ? std::nullopt : std::optional { mode }, copy,
                 copy ? nullptr : parent->object->purgable);
         } else if (offset == 0) {
+            if (verified_execution)
+                return error(protection_failure);
             std::shared_ptr<VmPurgableObject> purgable;
             if ((flags & mach::vm_flags_purgable) != 0) {
                 if (size > std::numeric_limits<std::uint32_t>::max())

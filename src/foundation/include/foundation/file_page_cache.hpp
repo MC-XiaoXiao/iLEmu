@@ -380,6 +380,10 @@ struct GuestPageBacking {
     void invalidate_reservation_identity(std::uint32_t offset = 0,
         std::size_t size = guest_memory_page_size) noexcept;
 
+    void mark_verified_code(std::uint32_t start, std::uint32_t end) noexcept;
+    [[nodiscard]] bool verified_code(std::uint32_t start, std::size_t size) const noexcept;
+    void invalidate_verified_code() noexcept;
+
     // File-backed mappings are materialized on first guest access. Anonymous
     // and IPC-backed pages have no source and remain ordinary byte arrays.
     void materialize() const;
@@ -419,6 +423,7 @@ private:
     std::shared_ptr<const GuestPageBytes> file_flushed_bytes_;
     std::shared_ptr<FileWritebackRequest> file_writeback_request_;
     std::atomic<std::uint64_t> reservation_identity_ { };
+    std::atomic<std::uint32_t> verified_code_range_ { };
     using ReservationGranules = std::array<std::atomic<std::uint64_t>,
         guest_memory_page_size / guest_exclusive_granule_size>;
     // Most pages never participate in exclusives. Publish this lazily and

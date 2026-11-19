@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "../../bsd/security/sandbox.hpp"
 #include "../transport/kernel_reply.hpp"
 #include "foundation/address_space64.hpp"
 
@@ -39,6 +40,14 @@ inline AddressSpace64* target_memory_locked(const KernelSharedState& state,
 {
     return request.destination_send_object == request.destination
         ? task_memory_for_object_locked(state, request.destination) : nullptr;
+}
+
+inline bool requires_verified_execution_locked(const KernelSharedState& state,
+    const KernelSharedState::MachMessage& request, const AddressSpace64& target)
+{
+    return target.requires_verified_execution() ||
+        bsd::sandbox::enforce_locked(state, request.sender_pid,
+            { .operation = "load-unsigned-code" }) != 0;
 }
 
 inline std::uint64_t wide_argument(
