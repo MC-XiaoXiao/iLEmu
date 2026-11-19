@@ -1393,6 +1393,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return iopolicysys(args);
     case 327: // issetugid
         return { process_->credentials_changed ? 1U : 0U };
+    case darwin::syscall::disable_thread_signal:
+        // Darwin ignores the argument and opts the exiting thread out of
+        // normal process signal selection.
+        signals_.disable_thread_signals(current_thread_slot_);
+        return { };
     case darwin::syscall::set_user_id:
     case CredentialGroups::get_syscall:
     case darwin::syscall::set_groups:

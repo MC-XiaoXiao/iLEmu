@@ -148,6 +148,11 @@ void Arm64SignalState::initialize_thread(std::size_t thread, std::size_t parent)
     masks_.initialize(thread, masks_.inherited_mask(parent));
 }
 
+void Arm64SignalState::disable_thread_signals(std::size_t thread)
+{
+    masks_.disable_thread_signals(thread);
+}
+
 void Arm64SignalState::reset_workqueue_thread(std::size_t thread)
 {
     static_cast<void>(masks_.update(thread, 3,
@@ -182,8 +187,9 @@ void Arm64SignalState::post(std::uint32_t signum)
     if (ignored && signum != signal::resume)
         return;
     const auto bit = 1U << (signum - 1U);
-    if (const auto thread =
-            masks_.select(bit, [](std::size_t) { return true; })) {
+    if (const auto thread = masks_.select(bit, [&](std::size_t slot) {
+            return masks_.thread_signals_enabled(slot);
+        })) {
         masks_.queue(*thread, bit);
         if (ignored)
             masks_.consume(*thread, bit);
