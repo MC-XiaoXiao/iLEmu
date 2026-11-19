@@ -5,6 +5,7 @@
 #pragma once
 
 #include "arm64_transfer.hpp"
+#include "foundation/vm_purgable.hpp"
 #include <limits>
 
 namespace ilemu::vm_mig::arm64_memory_entry {
@@ -89,10 +90,16 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
                 if (parent || offset != 0)
                     return error(mach::invalid_argument);
                 result.object = std::make_shared<KernelSharedState::MachMemoryObject>();
+                if (result.purgable)
+                    result.object->purgable = std::make_shared<VmPurgableObject>();
                 auto& pages = result.object->pages;
                 pages.reserve(size / AddressSpace64::page_size);
-                for (std::uint64_t base = 0; base < size; base += AddressSpace64::page_size)
-                    pages.push_back(std::make_shared<GuestPageBacking>());
+                for (std::uint64_t base = 0; base < size; base += AddressSpace64::page_size) {
+                    auto page = std::make_shared<GuestPageBacking>();
+                    if (result.object->purgable)
+                        result.object->purgable->track_page(page);
+                    pages.push_back(std::move(page));
+                }
             } else if (parent) {
                 if ((offset & page_mask) != 0 || offset > parent->size ||
                     size > parent->size - offset)
@@ -127,6 +134,7 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
                     if (!exported)
                         return error(mach::invalid_address);
                     pages = std::move(*exported);
+                    result.object->purgable = memory->purgable_object_in_range(base, size);
                 }
             }
         } catch (const std::bad_alloc&) {
@@ -196,13 +204,20 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
             mapped = memory->map_page_backings(address,
                 std::span(pages).subspan(first, count),
                 static_cast<MemoryPermission>(permissions), alignment, attributes,
-                anywhere ? std::nullopt : std::optional { mode }, copy);
+                anywhere ? std::nullopt : std::optional { mode }, copy,
+                copy ? nullptr : parent->object->purgable);
         } else if (offset == 0) {
+            std::shared_ptr<VmPurgableObject> purgable;
+            if ((flags & mach::vm_flags_purgable) != 0) {
+                if (size > std::numeric_limits<std::uint32_t>::max())
+                    return error(mach::invalid_argument);
+                purgable = std::make_shared<VmPurgableObject>();
+            }
             const auto access = static_cast<MemoryPermission>(permissions);
             if (anywhere)
-                mapped = memory->allocate(size, access, address, alignment, attributes);
+                mapped = memory->allocate(size, access, address, alignment, attributes, purgable);
             else if ((address & (alignment - 1U)) == 0 &&
-                     memory->map(address, size, access, mode, attributes))
+                     memory->map(address, size, access, mode, attributes, purgable))
                 mapped = address;
         }
     } catch (const std::bad_alloc&) {

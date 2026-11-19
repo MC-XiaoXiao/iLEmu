@@ -62,7 +62,8 @@ void BasicVmMap<Address>::coalesce(Address start, std::uint64_t end)
         if (current->second.end == next->first &&
             current->second.permissions == next->second.permissions &&
             current->second.maximum_permissions == next->second.maximum_permissions &&
-            current->second.inheritance == next->second.inheritance) {
+            current->second.inheritance == next->second.inheritance &&
+            current->second.purgable == next->second.purgable) {
             current->second.end = next->second.end;
             regions_.erase(next);
         } else {
@@ -74,7 +75,7 @@ void BasicVmMap<Address>::coalesce(Address start, std::uint64_t end)
 template <typename Address>
 void BasicVmMap<Address>::map_or(
     Address start, std::uint64_t end, MemoryPermission permissions,
-    VmMappingAttributes attributes)
+    VmMappingAttributes attributes, std::shared_ptr<VmPurgableObject> purgable)
 {
     if (!valid_range(start, end))
         return;
@@ -91,7 +92,7 @@ void BasicVmMap<Address>::map_or(
                     : std::min<std::uint64_t>(end, region->first);
             regions_.emplace_hint(region, static_cast<Address>(cursor),
                 Region { gap_end, permissions, attributes.inheritance,
-                    attributes.maximum_permissions });
+                    attributes.maximum_permissions, purgable });
             cursor = gap_end;
             continue;
         }
@@ -180,6 +181,13 @@ bool BasicVmMap<Address>::inherit(
 }
 
 template <typename Address>
+void BasicVmMap<Address>::clear_purgable_for_copy(Address start)
+{
+    if (const auto region = regions_.find(start); region != regions_.end())
+        region->second.purgable.reset();
+}
+
+template <typename Address>
 bool BasicVmMap<Address>::accessible(
     Address start, std::uint64_t end, MemoryPermission access) const
 {
@@ -234,14 +242,15 @@ BasicVmMap<Address>::region_at_or_after(Address address) const
         if (containing->second.end > address) {
             return MappingRegion { containing->first, containing->second.end,
                 containing->second.permissions,
-                containing->second.inheritance, containing->second.maximum_permissions };
+                containing->second.inheritance, containing->second.maximum_permissions,
+                containing->second.purgable };
         }
     }
     if (region == regions_.end())
         return std::nullopt;
     return MappingRegion { region->first, region->second.end,
         region->second.permissions, region->second.inheritance,
-        region->second.maximum_permissions };
+        region->second.maximum_permissions, region->second.purgable };
 }
 
 template <typename Address>

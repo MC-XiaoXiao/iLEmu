@@ -3,6 +3,7 @@
 // file, you can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "foundation/address_space64.hpp"
+#include "foundation/vm_purgable.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -99,6 +100,61 @@ namespace {
 
 } // namespace
 
+void VmPurgableObject::track_page(
+    const std::shared_ptr<GuestPageBacking>& page)
+{
+    const std::lock_guard lock { mutex_ };
+    pages_.insert(page);
+}
+
+void VmPurgableObject::discard_contents_locked()
+{
+    for (auto entry = pages_.begin(); entry != pages_.end();) {
+        if (const auto page = entry->lock()) {
+            const auto lock = page->lock_instruction_write();
+            page->bytes.fill(std::byte { });
+            page->invalidate_reservation_identity();
+            page->mark_shared_write();
+            ++entry;
+        } else {
+            entry = pages_.erase(entry);
+        }
+    }
+    state_ = vm_purgable::empty;
+}
+
+std::optional<std::uint32_t> VmPurgableObject::control(
+    std::uint32_t command, std::uint32_t argument)
+{
+    using namespace vm_purgable;
+    const std::lock_guard lock { mutex_ };
+    if (state_ == denied)
+        return std::nullopt;
+    if (command == get_state)
+        return state_;
+    if (command != set_state || (argument & ~argument_mask) != 0)
+        return std::nullopt;
+
+    const auto previous = state_;
+    const auto requested = argument & state_mask;
+    discard_when_volatile_ |= (argument & debug_empty) != 0;
+    if (requested == empty ||
+        (requested == volatile_memory && discard_when_volatile_)) {
+        if (previous != empty)
+            discard_contents_locked();
+    } else if (requested != volatile_memory || previous != empty) {
+        state_ = requested;
+    }
+    return previous;
+}
+
+void VmPurgableObject::purge_if_volatile()
+{
+    const std::lock_guard lock { mutex_ };
+    if (state_ == vm_purgable::volatile_memory)
+        discard_contents_locked();
+}
+
 std::atomic<std::uint64_t> AddressSpace64::executable_generation_source_ { 1 };
 std::atomic<std::uint64_t> AddressSpace64::shared_executable_generation_ { };
 
@@ -113,18 +169,19 @@ AddressSpace64::MappingLock AddressSpace64::lock_mappings() const
 
 bool AddressSpace64::map(std::uint64_t address, std::uint64_t size,
     MemoryPermission permissions, MappingMode mode,
-    VmMappingAttributes attributes)
+    VmMappingAttributes attributes, std::shared_ptr<VmPurgableObject> purgable)
 {
     const auto end = mapping_end(address, size);
     if (!end)
         return false;
     const auto lock = lock_mappings();
-    return map_locked(page_base(address), *end, permissions, mode, attributes);
+    return map_locked(page_base(address), *end, permissions, mode,
+        attributes, {}, std::move(purgable));
 }
 
 std::optional<std::uint64_t> AddressSpace64::allocate(std::uint64_t size,
     MemoryPermission permissions, std::uint64_t hint, std::uint64_t alignment,
-    VmMappingAttributes attributes)
+    VmMappingAttributes attributes, std::shared_ptr<VmPurgableObject> purgable)
 {
     const auto rounded_size = mapping_end(0, size);
     if (!rounded_size || alignment < page_size ||
@@ -133,7 +190,7 @@ std::optional<std::uint64_t> AddressSpace64::allocate(std::uint64_t size,
     const auto lock = lock_mappings();
     const auto address = find_free_range_locked(*rounded_size, hint, alignment);
     if (!address || !map_locked(*address, *address + *rounded_size, permissions,
-                        MappingMode::Exclusive, attributes))
+                        MappingMode::Exclusive, attributes, {}, std::move(purgable)))
         return std::nullopt;
     return address;
 }
@@ -201,7 +258,8 @@ std::optional<std::uint64_t> AddressSpace64::map_shared_object(
 
 bool AddressSpace64::map_locked(std::uint64_t start, std::uint64_t end,
     MemoryPermission permissions, MappingMode mode,
-    VmMappingAttributes attributes, std::shared_ptr<GuestFileBacking> file)
+    VmMappingAttributes attributes, std::shared_ptr<GuestFileBacking> file,
+    std::shared_ptr<VmPurgableObject> purgable)
 {
     if (!has_permission(all_permissions, attributes.maximum_permissions) ||
         !has_permission(attributes.maximum_permissions, permissions))
@@ -216,7 +274,7 @@ bool AddressSpace64::map_locked(std::uint64_t start, std::uint64_t end,
         mappings_->files.emplace(
             start, FileMapping { end, offset, std::move(file) });
     }
-    mappings_->map.map_or(start, end, permissions, attributes);
+    mappings_->map.map_or(start, end, permissions, attributes, std::move(purgable));
     if (has_permission(permissions, MemoryPermission::Execute))
         invalidate_executable();
     return true;
@@ -396,6 +454,8 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
             child->unmap_locked(region->address, region->end);
             continue;
         }
+        if (region->inheritance == VmInheritance::Copy && region->purgable)
+            child->mappings_->map.clear_purgable_for_copy(region->address);
         auto cursor = region->address;
         while (cursor < region->end) {
             const auto next = parent_shared.upper_bound(cursor);
@@ -484,12 +544,8 @@ AddressSpace64::share_pages(std::uint64_t address, std::uint64_t size)
         auto* shared = shared_pages_locked(base);
         auto& pages = shared ? shared->resident : mappings_->pages;
         auto* page = find_or_fault_page_locked(base, pages);
-        if (!page) {
-            page = &pages
-                        .emplace(
-                            base, Page { std::make_shared<GuestPageBacking>() })
-                        .first->second;
-        }
+        if (!page)
+            page = allocate_page_locked(base, pages);
         const auto detach =
             page->file_cached ||
             (!page->shared_writable && page->backing.use_count() != 1);
@@ -526,7 +582,8 @@ bool AddressSpace64::map_page_backings(std::uint64_t address,
 std::optional<std::uint64_t> AddressSpace64::map_page_backings(
     std::uint64_t hint, std::span<const std::shared_ptr<GuestPageBacking>> backings,
     MemoryPermission permissions, std::uint64_t alignment,
-    VmMappingAttributes attributes, std::optional<MappingMode> fixed_mode, bool copy)
+    VmMappingAttributes attributes, std::optional<MappingMode> fixed_mode, bool copy,
+    std::shared_ptr<VmPurgableObject> purgable)
 {
     if (backings.empty() || backings.size() > address_limit / page_size ||
         alignment < page_size || !std::has_single_bit(alignment) ||
@@ -559,7 +616,7 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
         }
         base += page_size;
     }
-    if (!map_locked(*address, *end, permissions, mode, attributes))
+    if (!map_locked(*address, *end, permissions, mode, attributes, {}, std::move(purgable)))
         return std::nullopt;
     if (!copy) {
         for (const auto& backing : backings) {
@@ -649,6 +706,35 @@ bool AddressSpace64::accessible_locked(
                mappings_->map.accessible(address, address + size, access));
 }
 
+std::shared_ptr<VmPurgableObject> AddressSpace64::purgable_object_in_range(
+    std::uint64_t address, std::uint64_t size) const
+{
+    if (size == 0 || size > address_limit - address)
+        return { };
+    const auto lock = lock_mappings();
+    const auto first = mappings_->map.region_at_or_after(address);
+    if (!first || first->address > address || !first->purgable)
+        return { };
+    auto end = first->end;
+    while (end < address + size) {
+        const auto next = mappings_->map.region_at_or_after(end);
+        if (!next || next->address != end || next->purgable != first->purgable)
+            return { };
+        end = next->end;
+    }
+    return first->purgable;
+}
+
+void AddressSpace64::purge_volatile_objects()
+{
+    const auto lock = lock_mappings();
+    for (auto region = mappings_->map.region_at_or_after(0); region;
+        region = mappings_->map.region_at_or_after(region->end)) {
+        if (region->purgable)
+            region->purgable->purge_if_volatile();
+    }
+}
+
 AddressSpace64::SharedPages* AddressSpace64::shared_pages_locked(
     std::uint64_t base) const
 {
@@ -703,6 +789,24 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
                 ->second;
 }
 
+AddressSpace64::Page* AddressSpace64::allocate_page_locked(
+    std::uint64_t base, PageMap& pages)
+{
+    const auto region = mappings_->map.region_at_or_after(base);
+    const bool purgable = region && region->address <= base && region->purgable;
+    // The purge tracker retains a weak reference, so keep that reference's
+    // control block apart from an anonymous page's resident storage.
+    auto backing = purgable ? std::shared_ptr<GuestPageBacking>(new GuestPageBacking)
+                            : std::make_shared<GuestPageBacking>();
+    if (purgable) {
+        region->purgable->track_page(backing);
+        if (has_permission(region->permissions, MemoryPermission::Execute))
+            backing->enable_shared_execution_tracking();
+    }
+    return &pages.try_emplace(base, Page { std::move(backing), false, purgable })
+                .first->second;
+}
+
 std::optional<SharedMemoryIdentity> AddressSpace64::shared_memory_identity(
     std::uint64_t address)
 {
@@ -715,8 +819,7 @@ std::optional<SharedMemoryIdentity> AddressSpace64::shared_memory_identity(
     auto& pages = shared ? shared->resident : mappings_->pages;
     auto* page = find_or_fault_page_locked(base, pages);
     if (!page) {
-        page = &pages.try_emplace(
-            base, Page { std::make_shared<GuestPageBacking>() }).first->second;
+        page = allocate_page_locked(base, pages);
     } else if (page->file_cached ||
                (!page->shared_writable && page->backing.use_count() > 1)) {
         // Resolve COW before naming an object, so writes continue to address
@@ -763,10 +866,7 @@ void AddressSpace64::write_locked(
         auto& pages = shared ? shared->resident : mappings_->pages;
         auto* page = find_or_fault_page_locked(base, pages);
         if (!page) {
-            page = &pages
-                        .emplace(
-                            base, Page { std::make_shared<GuestPageBacking>() })
-                        .first->second;
+            page = allocate_page_locked(base, pages);
         } else if (page->file_cached ||
                    (!page->shared_writable && page->backing.use_count() > 1)) {
             page->backing = std::make_shared<GuestPageBacking>(*page->backing);

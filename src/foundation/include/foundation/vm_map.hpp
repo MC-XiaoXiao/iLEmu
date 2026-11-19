@@ -10,11 +10,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 
 #include "foundation/memory_permission.hpp"
 
 namespace ilemu {
+
+class VmPurgableObject;
 
 enum class VmInheritance : std::uint8_t {
     Share = 0,
@@ -43,11 +46,13 @@ public:
         VmInheritance inheritance { VmInheritance::Copy };
         MemoryPermission maximum_permissions { MemoryPermission::Read |
             MemoryPermission::Write | MemoryPermission::Execute };
+        std::shared_ptr<VmPurgableObject> purgable { };
     };
 
     void map_or(Address start, std::uint64_t end,
         MemoryPermission permissions,
-        VmMappingAttributes attributes = {});
+        VmMappingAttributes attributes = {},
+        std::shared_ptr<VmPurgableObject> purgable = {});
     void unmap(Address start, std::uint64_t end);
     enum class ProtectionError { None, Unmapped, ProtectionFailure };
     struct ProtectionResult {
@@ -58,6 +63,7 @@ public:
         MemoryPermission permissions, bool set_maximum = false, bool copy = false);
     [[nodiscard]] bool inherit(Address start, std::uint64_t end,
         VmInheritance inheritance);
+    void clear_purgable_for_copy(Address start);
 
     [[nodiscard]] bool accessible(
         Address start, std::uint64_t end, MemoryPermission access) const;
@@ -76,6 +82,7 @@ private:
         VmInheritance inheritance { VmInheritance::Copy };
         MemoryPermission maximum_permissions { MemoryPermission::Read |
             MemoryPermission::Write | MemoryPermission::Execute };
+        std::shared_ptr<VmPurgableObject> purgable { };
     };
 
     void split_at(std::uint64_t point);

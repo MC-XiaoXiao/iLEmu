@@ -21,11 +21,13 @@ public:
     // Map, unmap, and protect round the interval out to whole guest pages.
     [[nodiscard]] bool map(std::uint64_t address, std::uint64_t size,
         MemoryPermission permissions, MappingMode mode = MappingMode::Exclusive,
-        VmMappingAttributes attributes = { });
+        VmMappingAttributes attributes = { },
+        std::shared_ptr<VmPurgableObject> purgable = { });
     [[nodiscard]] std::optional<std::uint64_t> allocate(std::uint64_t size,
         MemoryPermission permissions, std::uint64_t hint = 0,
         std::uint64_t alignment = page_size,
-        VmMappingAttributes attributes = { });
+        VmMappingAttributes attributes = { },
+        std::shared_ptr<VmPurgableObject> purgable = { });
     [[nodiscard]] bool unmap(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool protect(std::uint64_t address, std::uint64_t size,
         MemoryPermission permissions, bool set_maximum = false,
@@ -36,6 +38,9 @@ public:
     [[nodiscard]] std::unique_ptr<AddressSpace64> borrow_for_vfork();
     [[nodiscard]] std::optional<SharedMemoryIdentity> shared_memory_identity(
         std::uint64_t address);
+    [[nodiscard]] std::shared_ptr<VmPurgableObject> purgable_object_in_range(
+        std::uint64_t address, std::uint64_t size) const;
+    void purge_volatile_objects();
 
     // Share physical pages with another guest mapping or a device consumer.
     [[nodiscard]] std::optional<std::vector<std::shared_ptr<GuestPageBacking>>>
@@ -48,7 +53,7 @@ public:
         std::span<const std::shared_ptr<GuestPageBacking>> backings,
         MemoryPermission permissions, std::uint64_t alignment,
         VmMappingAttributes attributes, std::optional<MappingMode> fixed_mode,
-        bool copy);
+        bool copy, std::shared_ptr<VmPurgableObject> purgable = { });
 
     // Private mappings use the common file-page cache until a write detaches
     // a page. The source descriptor, if supplied, pins the opened file.
@@ -153,7 +158,8 @@ private:
     [[nodiscard]] bool map_locked(std::uint64_t start, std::uint64_t end,
         MemoryPermission permissions, MappingMode mode,
         VmMappingAttributes attributes,
-        std::shared_ptr<GuestFileBacking> file = { });
+        std::shared_ptr<GuestFileBacking> file = { },
+        std::shared_ptr<VmPurgableObject> purgable = { });
     void unmap_locked(std::uint64_t start, std::uint64_t end);
     void unmap_file_locked(std::uint64_t start, std::uint64_t end);
     void unmap_shared_locked(std::uint64_t start, std::uint64_t end);
@@ -165,6 +171,7 @@ private:
     [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
     [[nodiscard]] Page* find_or_fault_page_locked(
         std::uint64_t base, PageMap& resident_pages) const;
+    [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
     void read_locked(std::uint64_t address, std::span<std::byte> data) const;

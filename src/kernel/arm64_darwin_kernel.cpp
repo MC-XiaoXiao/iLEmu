@@ -21,6 +21,7 @@
 #include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
+#include "foundation/vm_purgable.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_process_policy_abi.hpp"
 #include "kernel/darwin_proc_info_abi.hpp"
@@ -2017,10 +2018,20 @@ std::uint32_t Arm64DarwinKernel::mach_vm_allocate(
         return mach::invalid_address;
 
     const auto permissions = static_cast<MemoryPermission>(protection);
+    std::shared_ptr<VmPurgableObject> purgable;
+    if ((flags & mach::vm_flags_purgable) != 0) {
+        if (round_page(size) > std::numeric_limits<std::uint32_t>::max())
+            return mach::invalid_argument;
+        try {
+            purgable = std::make_shared<VmPurgableObject>();
+        } catch (const std::bad_alloc&) {
+            return mach::resource_shortage;
+        }
+    }
     std::optional<std::uint64_t> mapped;
     if ((flags & mach::vm_flags_anywhere) != 0) {
         mapped = memory_.allocate(round_page(size), permissions, *address,
-            std::max(alignment_mask + 1U, guest_page_size));
+            std::max(alignment_mask + 1U, guest_page_size), {}, std::move(purgable));
     } else {
         const auto base = *address & ~page_mask;
         const auto length = round_page(size + (*address - base));
@@ -2028,7 +2039,7 @@ std::uint32_t Arm64DarwinKernel::mach_vm_allocate(
                               ? AddressSpace64::MappingMode::Replace
                               : AddressSpace64::MappingMode::Exclusive;
         if ((base & alignment_mask) == 0 &&
-            memory_.map(base, length, permissions, mode))
+            memory_.map(base, length, permissions, mode, {}, std::move(purgable)))
             mapped = base;
     }
     if (!mapped)

@@ -40,6 +40,7 @@
 #include "mach/transport/user_header.hpp"
 #include "mach/vm/arm64_transfer.hpp"
 #include "mach/vm/arm64_memory_entry.hpp"
+#include "mach/vm/arm64_purgable.hpp"
 
 #include <algorithm>
 #include <array>
@@ -299,6 +300,8 @@ namespace {
             return vm_mig::arm64_transfer::dispatch_locked(state, request, id);
         if (vm_mig::arm64_memory_entry::handles(id))
             return vm_mig::arm64_memory_entry::dispatch_locked(state, request, id);
+        if (id == vm_mig::arm64_purgable::identifier)
+            return vm_mig::arm64_purgable::dispatch_locked(state, request);
         if (state.task_port_pids.contains(request.destination) &&
             port_mig::Membership::handles(id))
             return port_mig::Membership::dispatch_locked(

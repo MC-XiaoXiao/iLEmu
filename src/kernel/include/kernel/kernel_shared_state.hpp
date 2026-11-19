@@ -1306,6 +1306,7 @@ struct KernelSharedState {
     };
     struct MachMemoryObject {
         std::vector<std::shared_ptr<GuestPageBacking>> pages;
+        std::shared_ptr<VmPurgableObject> purgable { };
     };
     struct MachMemoryEntry {
         std::shared_ptr<MachMemoryObject> object;
