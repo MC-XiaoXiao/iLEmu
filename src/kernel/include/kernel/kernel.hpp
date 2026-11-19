@@ -447,6 +447,11 @@ public:
     {
         return shared_state_->display_vsync_pulse_count;
     }
+    [[nodiscard]] KernelSharedState::ProcessTableTiming process_table_timing() const
+    {
+        const ProcessTableBoundary boundary { *shared_state_ };
+        return shared_state_->process_table_timing;
+    }
     [[nodiscard]] std::optional<KernelSharedState::ForegroundTransitionSnapshot>
     foreground_transition_snapshot() const
     {

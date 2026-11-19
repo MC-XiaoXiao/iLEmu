@@ -518,6 +518,10 @@ namespace {
         case PerfLatencyKind::RuntimeDeviceService:
         case PerfLatencyKind::KernelEventPoll:
         case PerfLatencyKind::KernelEventDelivery:
+        case PerfLatencyKind::ProcessTableWait:
+        case PerfLatencyKind::ProcessTableHold:
+        case PerfLatencyKind::KernelLaneDispatch:
+        case PerfLatencyKind::KernelMainDispatch:
         case PerfLatencyKind::RuntimePacing:
         case PerfLatencyKind::RuntimeLifecycle:
         case PerfLatencyKind::RuntimeDispatch:
@@ -3359,6 +3363,14 @@ std::string_view perf_latency_kind_name(PerfLatencyKind kind)
         return "kernel-event-poll";
     case PerfLatencyKind::KernelEventDelivery:
         return "kernel-event-delivery";
+    case PerfLatencyKind::ProcessTableWait:
+        return "process-table-wait";
+    case PerfLatencyKind::ProcessTableHold:
+        return "process-table-hold";
+    case PerfLatencyKind::KernelLaneDispatch:
+        return "kernel-lane-dispatch";
+    case PerfLatencyKind::KernelMainDispatch:
+        return "kernel-main-dispatch";
     case PerfLatencyKind::RuntimePacing:
         return "runtime-pacing";
     case PerfLatencyKind::RuntimeLifecycle:
@@ -3785,6 +3797,10 @@ std::string format_display_performance_summary(
         PerfLatencyKind::RuntimeDeviceService,
         PerfLatencyKind::KernelEventPoll,
         PerfLatencyKind::KernelEventDelivery,
+        PerfLatencyKind::ProcessTableWait,
+        PerfLatencyKind::ProcessTableHold,
+        PerfLatencyKind::KernelLaneDispatch,
+        PerfLatencyKind::KernelMainDispatch,
         PerfLatencyKind::RuntimePacing,
         PerfLatencyKind::RuntimeLifecycle,
         PerfLatencyKind::RuntimeDispatch,

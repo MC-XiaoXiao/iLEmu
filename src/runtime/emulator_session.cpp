@@ -5456,6 +5456,13 @@ void EmulatorSession::run()
             if (commit_fraction_per_mille[i]) fraction_max = i;
             if (cumulative < (rounds * 95 + 99) / 100) fraction_p95 = i + 1;
         }
+        const auto boundary = initial_runtime->kernel->process_table_timing();
+        output.line("[process-table-boundary] longest-hold-ns=" + std::to_string(boundary.hold_ns) +
+            " file=" + boundary.hold_file + ':' + std::to_string(boundary.hold_line) +
+            " function=" + boundary.hold_function +
+            " longest-wait-ns=" + std::to_string(boundary.wait_ns) +
+            " wait-file=" + boundary.wait_file + ':' + std::to_string(boundary.wait_line) +
+            " wait-function=" + boundary.wait_function);
         std::string lane_idle;
         for (std::size_t slot = 0; slot < lane_barrier_idle_ns.size(); ++slot) {
             if (slot) lane_idle += ',';

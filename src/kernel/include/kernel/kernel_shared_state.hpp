@@ -1940,6 +1940,15 @@ struct KernelSharedState {
     // Debug ownership is updated only while holding process_table_mutex.
     // Keep the layout identical for assertion-enabled product-linked tests.
     std::thread::id kernel_commit_owner;
+    // Diagnostic maxima are read/written under the existing table boundary.
+    struct ProcessTableTiming {
+        std::uint64_t hold_ns {}, wait_ns {};
+        const char* hold_function { "" };
+        const char* wait_function { "" };
+        const char* hold_file { "" };
+        const char* wait_file { "" };
+        std::uint_least32_t hold_line {}, wait_line {};
+    } process_table_timing;
     std::map<std::uint32_t, ProcessRecord> processes;
     std::atomic<std::shared_ptr<const ProcessDisplaySnapshot>>
         process_display_snapshot {

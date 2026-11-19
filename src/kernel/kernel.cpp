@@ -66,6 +66,7 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include "foundation/guest_execution_coordinator.hpp"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -2444,6 +2445,10 @@ void CompatibilityKernel::inherit_process_state(
 void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
 {
     assert(GuestKernelPhase::dispatch_allowed());
+    const PerformanceLatencyScope dispatch_timing {
+        GuestExecutionCoordinator::in_execution_channel()
+            ? PerfLatencyKind::KernelLaneDispatch : PerfLatencyKind::KernelMainDispatch,
+        performance_counters().cpu_source_diagnostics_enabled() };
     if (svc_immediate == 0x80U && cpu.registers()[12] == 0xfffffffdU) {
         // locore.s: fleh_swi_trap_tb returns without thread_exception_return.
         dispatch_mach_clock_trap(cpu, 3);
