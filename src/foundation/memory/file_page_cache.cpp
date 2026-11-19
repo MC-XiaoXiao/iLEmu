@@ -8,6 +8,7 @@
 #include "foundation/file_page_cache.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/prepared_file_pages.hpp"
+#include "foundation/shared_file_writeback.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -2505,6 +2506,60 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
         ++updated_pages;
     }
     return updated_pages;
+}
+
+std::vector<std::shared_ptr<GuestPageBacking>> FilePageCache::shared_vnode_pages(
+    int descriptor, std::uint64_t first_offset)
+{
+    struct stat status { };
+    if (::fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode))
+        return { };
+    const auto device = static_cast<std::uint64_t>(status.st_dev);
+    const auto inode = static_cast<std::uint64_t>(status.st_ino);
+    std::vector<std::shared_ptr<GuestPageBacking>> result;
+    const std::scoped_lock lock { mutex_ };
+    auto entry = mutable_pages_.lower_bound(MutablePageKey { device, inode, first_offset });
+    for (; entry != mutable_pages_.end() && entry->first.device == device &&
+        entry->first.inode == inode; ++entry) {
+        if (auto page = entry->second.lock(); page && page->shared_file_vnode())
+            result.push_back(std::move(page));
+    }
+    return result;
+}
+
+bool FilePageCache::flush_shared_vnode(int descriptor,
+    std::uint64_t begin, std::uint64_t end, bool synchronous)
+{
+    std::optional<SharedFileWriteback> writeback;
+    constexpr auto mask = std::uint64_t { guest_memory_page_size } - 1U;
+    for (const auto& page : shared_vnode_pages(descriptor, begin & ~mask)) {
+        if (page->file_offset_ >= end)
+            break;
+        if (page->shared_write_generation() == 0)
+            continue;
+        if (!writeback)
+            writeback.emplace(nullptr);
+        const auto lock = page->lock_instruction_read();
+        writeback->append(page);
+    }
+    return !writeback || writeback->finish(synchronous)->succeeded();
+}
+
+void FilePageCache::reflect_shared_vnode_truncate(int descriptor, std::uint64_t size)
+{
+    constexpr auto mask = std::uint64_t { guest_memory_page_size } - 1U;
+    for (const auto& page : shared_vnode_pages(descriptor, size & ~mask)) {
+        const auto offset = static_cast<std::uint32_t>(size > page->file_offset_
+                ? size - page->file_offset_ : 0U);
+        const auto instruction_lock = page->lock_instruction_write();
+        const std::scoped_lock page_lock { page->mutex_ };
+        if (page->file_backing_)
+            continue;
+        std::fill(page->bytes.begin() + offset, page->bytes.end(), std::byte { });
+        page->file_flushed_bytes_.reset();
+        page->invalidate_reservation_identity(offset, guest_memory_page_size - offset);
+        page->publish_shared_write();
+    }
 }
 
 std::size_t FilePageCache::page_count() const

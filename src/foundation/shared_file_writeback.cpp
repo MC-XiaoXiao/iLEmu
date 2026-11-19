@@ -2,6 +2,7 @@
 #include "foundation/shared_file_writeback.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ilemu {
@@ -12,10 +13,17 @@ namespace {
     {
         const auto& file = range.file;
         const auto descriptor = file->io_state->file_descriptor;
+        struct stat status { };
+        const bool sized = ::fstat(descriptor, &status) == 0 && status.st_size >= 0;
+        const auto size = sized ? static_cast<std::uint64_t>(status.st_size) : 0U;
+        // A mapped page does not own the vnode's length. After truncation,
+        // retire writes in the old page tail without extending the file again.
+        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(
+            range.bytes.size(), range.offset < size ? size - range.offset : 0U));
         std::size_t written = 0;
-        while (written < range.bytes.size()) {
+        while (written < length) {
             const auto result = ::pwrite(descriptor,
-                range.bytes.data() + written, range.bytes.size() - written,
+                range.bytes.data() + written, length - written,
                 static_cast<off_t>(range.offset + written));
             if (result < 0 && errno == EINTR)
                 continue;
@@ -41,7 +49,7 @@ namespace {
                     owner->pending_writeback_pages.erase(entry);
             }
         }
-        return written == range.bytes.size();
+        return sized && written == length;
     }
 }
 

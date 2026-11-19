@@ -4,6 +4,7 @@
 
 #include "foundation/address_space64.hpp"
 #include "foundation/code_signature.hpp"
+#include "foundation/shared_file_writeback.hpp"
 #include "foundation/vm_purgable.hpp"
 
 #include <algorithm>
@@ -187,6 +188,81 @@ AddressSpace64::MappingLock AddressSpace64::lock_mappings() const
     return { std::move(facade), std::move(vfork) };
 }
 
+AddressSpace64::MappingState::~MappingState()
+{
+    try {
+        static_cast<void>(sync_shared_files(0, user_address_end, false));
+    } catch (const std::bad_alloc&) {
+        // Address-space retirement cannot fail during memory pressure.
+    }
+}
+
+bool AddressSpace64::MappingState::sync_shared_files(
+    std::uint64_t start, std::uint64_t end, bool synchronous) const
+{
+    std::optional<SharedFileWriteback> writeback;
+    const auto append = [&](const PageMap& resident,
+                            std::uint64_t lower, std::uint64_t upper) {
+        for (auto page = resident.lower_bound(lower);
+             page != resident.end() && page->first < upper; ++page) {
+            const auto& backing = page->second.backing;
+            if (!backing->shared_file_vnode() || backing->shared_write_generation() == 0)
+                continue;
+            if (!writeback)
+                writeback.emplace(nullptr);
+            const auto lock = backing->lock_instruction_read();
+            writeback->append(backing);
+        }
+    };
+    append(pages, start, end);
+    for (const auto& [address, shared] : shared_mappings) {
+        if (start < shared.end && address < end)
+            append(shared.backing->resident, std::max(address, start), std::min(shared.end, end));
+    }
+    auto success = !writeback || writeback->finish(synchronous)->succeeded();
+    // Another mapping can dirty this vnode before our own mapping faults it.
+    for (const auto& [address, mapping] : files) {
+        if (mapping.shared_vnode && start < mapping.end && address < end) {
+            const auto begin = mapping.file_offset + std::max(address, start) - address;
+            const auto limit = mapping.file_offset + std::min(mapping.end, end) - address;
+            if (!file_cache()->flush_shared_vnode(mapping.backing->io_state->file_descriptor,
+                    begin, limit, synchronous))
+                success = false;
+        }
+    }
+    return success;
+}
+
+AddressSpace64::FileSyncResult AddressSpace64::synchronize_file_mappings(
+    std::uint64_t address, std::uint64_t size, bool synchronous)
+{
+    const auto end = mapping_end(address, size);
+    if (!end)
+        return FileSyncResult::Unmapped;
+    const auto lock = lock_mappings();
+    const auto start = page_base(address);
+    if (!mappings_->map.accessible(start, *end, MemoryPermission::None))
+        return FileSyncResult::Unmapped;
+    return mappings_->sync_shared_files(start, *end, synchronous)
+        ? FileSyncResult::Success : FileSyncResult::IoError;
+}
+
+bool AddressSpace64::flush_shared_file_descriptor(int descriptor)
+{
+    return file_cache()->flush_shared_vnode(descriptor);
+}
+
+void AddressSpace64::reflect_file_descriptor_write(int descriptor,
+    std::uint64_t offset, std::span<const std::byte> bytes)
+{
+    static_cast<void>(file_cache()->reflect_descriptor_write(descriptor, offset, bytes));
+}
+
+void AddressSpace64::reflect_file_descriptor_truncate(int descriptor, std::uint64_t size)
+{
+    file_cache()->reflect_shared_vnode_truncate(descriptor, size);
+}
+
 bool AddressSpace64::map(std::uint64_t address, std::uint64_t size,
     MemoryPermission permissions, MappingMode mode,
     VmMappingAttributes attributes, std::shared_ptr<VmPurgableObject> purgable)
@@ -218,7 +294,8 @@ std::optional<std::uint64_t> AddressSpace64::allocate(std::uint64_t size,
 bool AddressSpace64::map_file(std::uint64_t address, std::uint64_t size,
     MemoryPermission permissions, const std::filesystem::path& path,
     std::uint64_t file_offset, MappingMode mode, int source_descriptor,
-    VmMappingAttributes attributes, std::shared_ptr<const GuestVerifiedCodeFile> verified)
+    VmMappingAttributes attributes, std::shared_ptr<const GuestVerifiedCodeFile> verified,
+    std::shared_ptr<GuestFileGenerationRegistry> live_file_registry)
 {
     const auto end = mapping_end(address, size);
     if (!end || (address & page_mask) != 0)
@@ -226,16 +303,19 @@ bool AddressSpace64::map_file(std::uint64_t address, std::uint64_t size,
     auto file = open_file_mapping(path, file_offset, size, source_descriptor, verified);
     if (!file)
         return false;
+    if (live_file_registry)
+        file->generation_registry = live_file_registry;
     const auto lock = lock_mappings();
     return map_locked(address, *end, permissions, mode, attributes,
-        std::move(file), {}, std::move(verified));
+        std::move(file), {}, std::move(verified), static_cast<bool>(live_file_registry));
 }
 
 std::optional<std::uint64_t> AddressSpace64::allocate_file(std::uint64_t size,
     MemoryPermission permissions, const std::filesystem::path& path,
     std::uint64_t file_offset, std::uint64_t hint, int source_descriptor,
     std::uint64_t alignment, VmMappingAttributes attributes,
-    std::shared_ptr<const GuestVerifiedCodeFile> verified)
+    std::shared_ptr<const GuestVerifiedCodeFile> verified,
+    std::shared_ptr<GuestFileGenerationRegistry> live_file_registry)
 {
     const auto rounded_size = mapping_end(0, size);
     if (!rounded_size || alignment < page_size ||
@@ -244,11 +324,13 @@ std::optional<std::uint64_t> AddressSpace64::allocate_file(std::uint64_t size,
     auto file = open_file_mapping(path, file_offset, size, source_descriptor, verified);
     if (!file)
         return std::nullopt;
+    if (live_file_registry)
+        file->generation_registry = live_file_registry;
     const auto lock = lock_mappings();
     const auto address = find_free_range_locked(*rounded_size, hint, alignment);
     if (!address || !map_locked(*address, *address + *rounded_size, permissions,
                         MappingMode::Exclusive, attributes, std::move(file), {},
-                        std::move(verified)))
+                        std::move(verified), static_cast<bool>(live_file_registry)))
         return std::nullopt;
     return address;
 }
@@ -282,10 +364,13 @@ bool AddressSpace64::map_locked(std::uint64_t start, std::uint64_t end,
     MemoryPermission permissions, MappingMode mode,
     VmMappingAttributes attributes, std::shared_ptr<GuestFileBacking> file,
     std::shared_ptr<VmPurgableObject> purgable,
-    std::shared_ptr<const GuestVerifiedCodeFile> verified)
+    std::shared_ptr<const GuestVerifiedCodeFile> verified, bool shared_vnode)
 {
     if (!has_permission(all_permissions, attributes.maximum_permissions) ||
         !has_permission(attributes.maximum_permissions, permissions))
+        return false;
+    if (shared_vnode && (!file || !file->object_identity || verified ||
+            file->immutable_snapshot || file->immutable_file_view))
         return false;
     if (verified_execution_required_ &&
         has_permission(permissions, MemoryPermission::Execute) &&
@@ -299,7 +384,7 @@ bool AddressSpace64::map_locked(std::uint64_t start, std::uint64_t end,
     if (file) {
         const auto offset = file->first_offset;
         mappings_->files.emplace(
-            start, FileMapping { end, offset, std::move(file), std::move(verified) });
+            start, FileMapping { end, offset, std::move(file), std::move(verified), shared_vnode });
     }
     mappings_->map.map_or(start, end, permissions, attributes, std::move(purgable));
     if (has_permission(permissions, MemoryPermission::Execute))
@@ -335,6 +420,7 @@ bool AddressSpace64::unmap(std::uint64_t address, std::uint64_t size)
 
 void AddressSpace64::unmap_locked(std::uint64_t start, std::uint64_t end)
 {
+    static_cast<void>(mappings_->sync_shared_files(start, end, false));
     const bool was_executable =
         mappings_->map.overlaps(start, end, MemoryPermission::Execute);
     mappings_->map.unmap(start, end);
@@ -357,7 +443,7 @@ void AddressSpace64::unmap_file_locked(std::uint64_t start, std::uint64_t end)
                 mappings_->files.emplace_hint(iter, end,
                     FileMapping { mapping.end,
                         mapping.file_offset + (end - previous->first),
-                        mapping.backing, mapping.verified });
+                        mapping.backing, mapping.verified, mapping.shared_vnode });
             }
             mapping.end = start;
         }
@@ -917,8 +1003,8 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     if (offset >= file->end_offset)
         return nullptr;
     const auto size = std::min(page_size, file->end_offset - offset);
-    auto backing =
-        file_cache()->load_page(file, offset, static_cast<std::uint32_t>(size));
+    auto backing = file_cache()->load_page(file, offset, static_cast<std::uint32_t>(size),
+        mapping->second.shared_vnode);
     backing->materialize();
     if (const auto& verified = mapping->second.verified) {
         const auto first = std::max(offset, verified->start);
@@ -933,7 +1019,7 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
             backing->mark_verified_code(static_cast<std::uint32_t>(first - offset),
                 static_cast<std::uint32_t>(end - offset));
     }
-    const bool shared = static_cast<bool>(file->shared_anonymous_pages);
+    const bool shared = mapping->second.shared_vnode || file->shared_anonymous_pages;
     if (shared)
         static_cast<void>(backing->enable_shared_write_tracking());
     return &pages

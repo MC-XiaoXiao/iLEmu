@@ -403,6 +403,7 @@ struct GuestPageBacking {
     // checked callback path.
     void publish_shared_write() noexcept;
     [[nodiscard]] bool file_backed() const;
+    [[nodiscard]] bool shared_file_vnode() const { return shared_vnode_; }
     [[nodiscard]] std::optional<SharedMemoryIdentity> shared_file_identity(
         std::uint32_t offset) const;
     [[nodiscard]] std::shared_ptr<GuestFileIoState> writeback_io_state() const;
@@ -620,6 +621,9 @@ public:
     [[nodiscard]] std::shared_ptr<const GuestFileIoState> retain_file_object(int descriptor);
     [[nodiscard]] std::size_t reflect_descriptor_write(int file_descriptor,
         std::uint64_t file_offset, std::span<const std::byte> bytes);
+    [[nodiscard]] bool flush_shared_vnode(int file_descriptor,
+        std::uint64_t begin = 0, std::uint64_t end = UINT64_MAX, bool synchronous = false);
+    void reflect_shared_vnode_truncate(int file_descriptor, std::uint64_t size);
 
     [[nodiscard]] std::size_t page_count() const;
     [[nodiscard]] FilePageCacheStats stats() const;
@@ -627,6 +631,8 @@ public:
 private:
     friend class FileMappingPreparation;
     friend class PreparedFilePages;
+    [[nodiscard]] std::vector<std::shared_ptr<GuestPageBacking>>
+        shared_vnode_pages(int file_descriptor, std::uint64_t first_offset);
     void publish_pages(PreparedFilePages& prepared, bool shared_vnode);
     [[nodiscard]] std::shared_ptr<FileMappingPreparation> prepare_mapping(
         const std::filesystem::path& path, std::uint64_t file_offset,

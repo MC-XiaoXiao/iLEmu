@@ -69,18 +69,27 @@ public:
         MemoryPermission permissions, const std::filesystem::path& path,
         std::uint64_t file_offset, MappingMode mode = MappingMode::Exclusive,
         int source_descriptor = -1, VmMappingAttributes attributes = { },
-        std::shared_ptr<const GuestVerifiedCodeFile> verified = { });
+        std::shared_ptr<const GuestVerifiedCodeFile> verified = { },
+        std::shared_ptr<GuestFileGenerationRegistry> live_file_registry = { });
     [[nodiscard]] std::optional<std::uint64_t> allocate_file(std::uint64_t size,
         MemoryPermission permissions, const std::filesystem::path& path,
         std::uint64_t file_offset, std::uint64_t hint = 0,
         int source_descriptor = -1, std::uint64_t alignment = page_size,
         VmMappingAttributes attributes = { },
-        std::shared_ptr<const GuestVerifiedCodeFile> verified = { });
+        std::shared_ptr<const GuestVerifiedCodeFile> verified = { },
+        std::shared_ptr<GuestFileGenerationRegistry> live_file_registry = { });
     [[nodiscard]] std::optional<std::uint64_t> map_shared_object(
         std::uint64_t hint, std::uint64_t size, MemoryPermission permissions,
         std::shared_ptr<GuestFileBacking> backing, bool fixed,
         VmMappingAttributes attributes);
     void clear();
+    enum class FileSyncResult { Success, Unmapped, IoError };
+    [[nodiscard]] FileSyncResult synchronize_file_mappings(
+        std::uint64_t address, std::uint64_t size, bool synchronous);
+    [[nodiscard]] static bool flush_shared_file_descriptor(int descriptor);
+    static void reflect_file_descriptor_write(int descriptor,
+        std::uint64_t offset, std::span<const std::byte> bytes);
+    static void reflect_file_descriptor_truncate(int descriptor, std::uint64_t size);
     // Publish a fully prepared exec image without changing the address-space
     // object borrowed by the CPU and kernel. The prepared owner retires the
     // previous image when it is destroyed.
@@ -151,9 +160,13 @@ private:
         std::uint64_t file_offset;
         std::shared_ptr<GuestFileBacking> backing;
         std::shared_ptr<const GuestVerifiedCodeFile> verified { };
+        bool shared_vnode { };
     };
 
     struct MappingState {
+        ~MappingState();
+        [[nodiscard]] bool sync_shared_files(std::uint64_t start,
+            std::uint64_t end, bool synchronous) const;
         VmMap64 map;
         std::map<std::uint64_t, FileMapping> files;
         mutable PageMap pages;
@@ -175,7 +188,8 @@ private:
         VmMappingAttributes attributes,
         std::shared_ptr<GuestFileBacking> file = { },
         std::shared_ptr<VmPurgableObject> purgable = { },
-        std::shared_ptr<const GuestVerifiedCodeFile> verified = { });
+        std::shared_ptr<const GuestVerifiedCodeFile> verified = { },
+        bool shared_vnode = false);
     void unmap_locked(std::uint64_t start, std::uint64_t end);
     void unmap_file_locked(std::uint64_t start, std::uint64_t end);
     void unmap_shared_locked(std::uint64_t start, std::uint64_t end);

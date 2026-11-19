@@ -554,6 +554,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
             return ReturnValue::failure(status);
     }
     const auto host_fd = found->second.descriptor();
+    if (writable_guest_path(found->second.path) && !memory_.flush_shared_file_descriptor(host_fd))
+        return ReturnValue::failure(error::io);
     const auto count = positioned ? ::pread(host_fd, data.data(), data.size(),
                                         static_cast<off_t>(offset))
                                   : ::read(host_fd, data.data(), data.size());
@@ -929,7 +931,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
     const auto sharing = flags & (map_shared | map_private);
     if (sharing != map_shared && sharing != map_private)
         return ReturnValue::failure(error::invalid_argument);
-    const VmMappingAttributes attributes {
+    VmMappingAttributes attributes {
         .inheritance = sharing == map_shared ? VmInheritance::Share
                                              : VmInheritance::Copy,
     };
@@ -974,25 +976,46 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
     } else {
         if (found == files_.end())
             return ReturnValue::failure(error::bad_file_descriptor);
-        if (sharing == map_shared &&
-            has_permission(permissions, MemoryPermission::Write))
-            return ReturnValue::failure(error::permission_denied);
         const auto& file = found->second;
         const auto label = seatbelt_label();
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
         if (const auto status = check_seatbelt_fd_locked(label, "file-read-data", file))
             return ReturnValue::failure(status);
-        const auto& code = file.description->verified_code;
+        std::shared_ptr<GuestFileGenerationRegistry> live_file_registry;
+        if (sharing == map_shared) {
+            if ((file.status_flags & open_flag::access_mode) == open_flag::write_only)
+                return ReturnValue::failure(error::permission_denied);
+            const auto access = bsd_vm::Protection { shared_state_->darwin_version }
+                .file_mapping(permissions, file.status_flags, true,
+                    bsd_vm::Protection::Object::File);
+            if (access.error)
+                return ReturnValue::failure(access.error);
+            attributes = access.attributes;
+            const bool live = file.description->is_regular_file() && writable_guest_path(file.path);
+            const auto write_denied = live ? check_seatbelt_fd_locked(label, "file-write-data", file)
+                                           : error::permission_denied;
+            if (write_denied != 0) {
+                if (has_permission(permissions, MemoryPermission::Write))
+                    return ReturnValue::failure(write_denied);
+                attributes.maximum_permissions = static_cast<MemoryPermission>(
+                    static_cast<std::uint32_t>(attributes.maximum_permissions) &
+                    ~static_cast<std::uint32_t>(MemoryPermission::Write));
+            }
+            if (live)
+                live_file_registry = shared_state_->guest_file_generation_registry;
+        }
+        const auto code = live_file_registry ? nullptr : file.description->verified_code;
         if (verified_execution && (!code || !code->contains(offset, length) ||
                 !code->view ||
                 file_descriptor_generation(file.descriptor()) != code->view->generation()))
             return ReturnValue::failure(error::permission_denied);
         if (!fixed) {
             mapped = memory_.allocate_file(length, permissions, file.path,
-                offset, address, file.descriptor(), guest_page_size, attributes, code);
+                offset, address, file.descriptor(), guest_page_size, attributes, code,
+                live_file_registry);
         } else if (memory_.map_file(address, length, permissions, file.path,
                        offset, AddressSpace64::MappingMode::Replace,
-                       file.descriptor(), attributes, code)) {
+                       file.descriptor(), attributes, code, live_file_registry)) {
             mapped = address;
         }
     }
@@ -1944,6 +1967,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         process_->file_creation_mask =
             static_cast<std::uint32_t>(args[0]) & 0777U;
         return { previous };
+    }
+    case darwin::syscall::memory_synchronize:
+    case 405: { // msync_nocancel
+        using namespace darwin::memory_sync_flag;
+        const auto flags = args[2];
+        if ((args[0] & page_mask) != 0 || args[1] == 0 ||
+            (flags & (asynchronous | synchronous)) == (asynchronous | synchronous))
+            return ReturnValue::failure(error::invalid_argument);
+        if ((flags & (invalidate | kill_pages | deactivate)) != 0)
+            return ReturnValue::failure(error::operation_not_supported);
+        const auto result = memory_.synchronize_file_mappings(
+            args[0], args[1], (flags & asynchronous) == 0);
+        if (result == AddressSpace64::FileSyncResult::Unmapped)
+            return ReturnValue::failure(error::no_memory);
+        return ReturnValue::failure(result == AddressSpace64::FileSyncResult::Success ? 0 : error::io);
     }
     case 73:
         if ((args[0] & page_mask) != 0 || args[1] == 0 ||

@@ -978,6 +978,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
                     ->publish_descriptor(host, descriptor.get(),
                         created ? GuestFileMutationKind::InstallReplace
                                 : GuestFileMutationKind::Truncate));
+            if (!created)
+                memory_.reflect_file_descriptor_truncate(descriptor.get(), 0);
         }
     }
     if (!descriptor)
@@ -1020,6 +1022,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
     if (truncate) {
         if (::ftruncate(opened.descriptor(), 0) < 0)
             return ReturnValue::failure(file_error());
+        memory_.reflect_file_descriptor_truncate(opened.descriptor(), 0);
         static_cast<void>(shared_state_->guest_file_generation_registry
                 ->publish_descriptor(opened.path, opened.descriptor(),
                     GuestFileMutationKind::Truncate));
@@ -1425,6 +1428,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
     const bool virtual_null = opened.guest_path == "/dev/null";
     if (!virtual_null && !writable_guest_path(opened.path))
         return ReturnValue::failure(readonly_filesystem);
+    if (!virtual_null && !memory_.flush_shared_file_descriptor(host_fd))
+        return ReturnValue::failure(error::io);
     ssize_t count;
     if (offset) {
         const auto status = ::fcntl(host_fd, F_GETFL);
@@ -1446,6 +1451,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
     if (count < 0)
         return ReturnValue::failure(file_error());
     if (count != 0 && !virtual_null) {
+        const auto end = offset ? 0 : ::lseek(host_fd, 0, SEEK_CUR);
+        if (offset || end >= count)
+            memory_.reflect_file_descriptor_write(host_fd,
+                offset.value_or(static_cast<std::uint64_t>(end - count)),
+                std::span { bytes }.first(static_cast<std::size_t>(count)));
         static_cast<void>(
             shared_state_->guest_file_generation_registry->publish_descriptor(
                 opened.path, host_fd, GuestFileMutationKind::Write));
@@ -1475,10 +1485,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             *file->second.description->posix_shared_memory,
             file->second.status_flags, args[1], AddressSpace64::user_page_size));
     }
-    if (number == 95) // fsync does not change guest data or attributes.
+    if (number == 95) { // fsync does not change guest data or attributes.
+        if (!memory_.flush_shared_file_descriptor(file->second.descriptor()))
+            return ReturnValue::failure(error::io);
         return ::fsync(file->second.descriptor()) == 0
                    ? ReturnValue { }
                    : ReturnValue::failure(file_error());
+    }
 
     const auto path_address = number == 57 ? args[1] : args[0];
     const auto path = descriptor_form
@@ -1702,8 +1715,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     }
 
     if (truncate) {
+        if (!memory_.flush_shared_file_descriptor(host_fd))
+            return ReturnValue::failure(error::io);
         if (::ftruncate(host_fd, static_cast<off_t>(args[1])) != 0)
             return ReturnValue::failure(file_error());
+        memory_.reflect_file_descriptor_truncate(host_fd, args[1]);
         static_cast<void>(registry->publish_descriptor(
             host, host_fd, GuestFileMutationKind::Truncate));
         return { };
