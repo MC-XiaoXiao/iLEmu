@@ -5,6 +5,7 @@
 #include "arm64_session.hpp"
 
 #include "arm64_process_image.hpp"
+#include "arm64_thread_contexts.hpp"
 #include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
@@ -111,11 +112,17 @@ void run_arm64_session(const BootOptions& options,
     state.pc = process.pc;
     state.sp = process.sp;
 
-    const auto clock_hz = options.device.processor.frequency_hz();
+    const auto clock_hz = cpu.counter_frequency();
     XnuScheduler scheduler { clock_hz / xnu::scheduler::default_preemption_rate,
         clock_hz / xnu::scheduler::scheduler_ticks_per_second, 1, clock_hz };
-    constexpr XnuThreadId initial_thread { 1U, 0U };
-    scheduler.register_thread(initial_thread);
+    Arm64ThreadContexts threads { scheduler, 1U, state };
+    const auto wake_threads = [&] {
+        for (const auto& wake :
+            kernel.collect_ready_threads(cpu.counter_ticks())) {
+            threads.complete_wait(wake.slot, cpu, wake.x0, wake.carry);
+            static_cast<void>(scheduler.wake_thread({ 1U, wake.slot }));
+        }
+    };
 
     std::ostringstream startup;
     startup << "[boot] architecture=arm64 product="
@@ -126,23 +133,38 @@ void run_arm64_session(const BootOptions& options,
 
     std::uint64_t ticks = 0;
     std::optional<SupervisorCall> last_svc;
+    bool threads_exhausted = false;
     while ((!options.ticks || ticks < *options.ticks) &&
            !host.stop_requested() && !kernel.exited()) {
         const auto slice = scheduler.choose_next();
-        if (!slice)
-            throw std::runtime_error {
-                "ARM64 scheduler has no runnable thread"
-            };
+        if (!slice) {
+            if (const auto deadline = kernel.next_thread_deadline()) {
+                const auto previous_time = cpu.counter_ticks();
+                cpu.advance_counter_to(*deadline);
+                scheduler.advance_time(cpu.counter_ticks() - previous_time);
+                wake_threads();
+                if (scheduler.runnable_count() != 0)
+                    continue;
+            }
+            threads_exhausted = true;
+            break;
+        }
+        const auto slot = slice->thread.thread;
+        threads.activate(slot, cpu);
+        kernel.select_thread(slot);
         const auto slice_limit = std::min(run_quantum, slice->tick_budget);
         const auto quantum = options.ticks
                                  ? std::min(slice_limit, *options.ticks - ticks)
                                  : slice_limit;
+        const auto counter_before_run = cpu.counter_ticks();
         const auto result = cpu.run(quantum);
         ticks += result.ticks_consumed;
         if (result.fault || result.exception ||
             (!result.svc && result.ticks_consumed == 0)) {
             stop_on_cpu_error(output, state, result, last_svc);
         }
+        bool thread_exited = false;
+        bool thread_blocked = false;
         if (result.svc) {
             last_svc = SupervisorCall {
                 .number = static_cast<std::int32_t>(state.x[16]),
@@ -150,19 +172,36 @@ void run_arm64_session(const BootOptions& options,
                 .pc = state.pc - 4U,
             };
             kernel.dispatch(cpu, *result.svc);
+            if (const auto started = kernel.take_started_thread())
+                threads.add(*started);
+            thread_exited = kernel.take_thread_termination();
+            thread_blocked = kernel.take_thread_block();
         }
-        scheduler.complete_slice(slice->thread, result.ticks_consumed,
-            kernel.exited() ? XnuSliceCompletion::Terminate
-                            : XnuSliceCompletion::Continue);
+        const auto terminate = thread_exited || kernel.exited();
+        const auto completion = terminate        ? XnuSliceCompletion::Terminate
+                                : thread_blocked ? XnuSliceCompletion::Block
+                                                 : XnuSliceCompletion::Continue;
+        scheduler.complete_slice(
+            slice->thread, result.ticks_consumed, completion);
+        if (thread_exited)
+            threads.retire(slot, cpu);
+        const auto elapsed = cpu.counter_ticks() - counter_before_run;
+        if (elapsed > result.ticks_consumed)
+            scheduler.advance_time(elapsed - result.ticks_consumed);
+        wake_threads();
     }
 
+    std::string_view stop_reason = "host-request";
+    if (kernel.exited())
+        stop_reason = "exit";
+    else if (threads_exhausted)
+        stop_reason = "no-runnable-threads";
+    else if (options.ticks && ticks >= *options.ticks)
+        stop_reason = "tick-limit";
+
     std::ostringstream stopped;
-    stopped << "[process] arm64 stop="
-            << (kernel.exited()                               ? "exit"
-                   : options.ticks && ticks >= *options.ticks ? "tick-limit"
-                                                              : "host-request")
-            << " ticks=" << ticks << " pc=0x" << std::hex << state.pc
-            << std::dec;
+    stopped << "[process] arm64 stop=" << stop_reason << " ticks=" << ticks
+            << " pc=0x" << std::hex << state.pc << std::dec;
     if (kernel.exited())
         stopped << " status=" << kernel.exit_status();
     output.marker(stopped.str());
