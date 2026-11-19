@@ -319,9 +319,9 @@ void Arm64DarwinKernel::complete_process_request(
     return_bsd(cpu, ReturnValue::failure(error));
 }
 
-bool Arm64DarwinKernel::take_fork_request() noexcept
+std::optional<Arm64ForkKind> Arm64DarwinKernel::take_fork_request() noexcept
 {
-    return std::exchange(fork_requested_, false);
+    return std::exchange(pending_fork_request_, std::nullopt);
 }
 
 void Arm64DarwinKernel::complete_fork(
@@ -1010,8 +1010,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 1:
         terminate_process(static_cast<std::uint32_t>(args[0]));
         return { };
-    case 2:
-        fork_requested_ = true;
+    case 2: // fork
+    case 66: // vfork
+        pending_fork_request_ = number == 2 ? Arm64ForkKind::Fork
+                                             : Arm64ForkKind::Vfork;
         return { };
     case 3:
     case 396:

@@ -36,6 +36,8 @@ struct ProcessContext;
 struct XnuTaskStatistics;
 struct Arm64SpawnResult;
 
+enum class Arm64ForkKind { Fork, Vfork };
+
 struct Arm64ThreadWake {
     std::uint32_t slot;
     std::uint64_t x0;
@@ -84,9 +86,9 @@ public:
     void finish_exec(const Arm64ProcessRequest& request);
     [[nodiscard]] Arm64SpawnResult spawn_process(AddressSpace64& child_memory,
         std::uint32_t child_pid, const Arm64ProcessRequest& request);
-    [[nodiscard]] bool take_fork_request() noexcept;
+    [[nodiscard]] std::optional<Arm64ForkKind> take_fork_request() noexcept;
     [[nodiscard]] Arm64SpawnResult fork_process(AddressSpace64& child_memory,
-        std::uint32_t child_pid);
+        std::uint32_t child_pid, Arm64ForkKind kind);
     void complete_fork(Cpu64& cpu, std::uint32_t child_pid, std::uint32_t error);
     void terminate_process(std::uint32_t status, std::uint32_t signal = 0);
     void finalize_exit(const XnuTaskStatistics& statistics);
@@ -299,7 +301,7 @@ private:
     std::uint64_t user_stack_top_ { };
     std::set<std::int32_t> unknown_calls_;
     std::optional<Arm64ProcessRequest> pending_process_request_;
-    bool fork_requested_ {};
+    std::optional<Arm64ForkKind> pending_fork_request_;
     std::map<std::uint32_t, ChildWait> child_waits_;
     std::unique_ptr<PreparedFiles> prepared_exec_files_;
     struct SemaphoreWait {

@@ -341,7 +341,7 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
 }
 
 Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
-    std::uint32_t child_pid)
+    std::uint32_t child_pid, Arm64ForkKind kind)
 {
     if (child_pid < 2U || child_pid == process_->pid)
         return { nullptr, error::invalid_argument };
@@ -373,6 +373,7 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     const std::lock_guard lock { shared_state_->mach_mutex };
     auto& record = shared_state_->processes.at(child_pid);
     record.parent_incarnation = parent.incarnation;
+    record.in_vfork = kind == Arm64ForkKind::Vfork;
     record.suppress_child_exit_signal = child.signals_.suppress_child_exit_signal();
     record.audit_session_id = parent.audit_session_id;
     record.nice_value = parent.nice_value;
@@ -484,6 +485,7 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
         record.voluntary_context_switches, statistics.context_switches);
     usage.add(record.children_resource_usage);
     record.exit_resource_usage = usage;
+    record.in_vfork = false;
     record.exited = true;
     record.exit_status = process_->exit_status;
     record.termination_signal = process_->termination_signal;
@@ -533,6 +535,7 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
     record.environment = request.image.environment;
     record.effective_uid = process_->effective_uid;
     record.effective_gid = process_->effective_gid;
+    record.in_vfork = false;
     record.has_executed = true;
     record.suppress_child_exit_signal = signals_.suppress_child_exit_signal();
     ++shared_state_->process_kevent_states[process_->pid].exec_generation;

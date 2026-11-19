@@ -158,6 +158,7 @@ namespace {
         Arm64ThreadContexts threads;
         std::unique_ptr<Arm64DarwinKernel> kernel;
         std::optional<SupervisorCall> last_svc;
+        std::optional<XnuThreadId> vfork_caller;
     };
 
     class Arm64Session {
@@ -168,7 +169,8 @@ namespace {
         void run();
 
     private:
-        void fork(Arm64Process& parent);
+        void fork(Arm64Process& parent, XnuThreadId caller, Arm64ForkKind kind);
+        void release_vfork_caller(Arm64Process& child);
         std::uint32_t launch_image(Arm64Process& parent, XnuThreadId caller,
             const Arm64ProcessRequest& request);
         std::uint32_t spawn(Arm64Process& parent,
@@ -393,17 +395,28 @@ namespace {
         return 0;
     }
 
-    void Arm64Session::fork(Arm64Process& parent)
+    void Arm64Session::fork(
+        Arm64Process& parent, XnuThreadId caller, Arm64ForkKind kind)
     {
+        const auto vfork = kind == Arm64ForkKind::Vfork;
+        const auto fail = [&](std::uint32_t error) {
+            parent.kernel->complete_fork(parent.cpu, 0, error);
+            if (vfork)
+                scheduler_.wake_thread(caller);
+        };
+        if (vfork && parent.vfork_caller) {
+            fail(darwin::error::invalid_argument);
+            return;
+        }
         if (next_pid_ <= initial_pid) {
-            parent.kernel->complete_fork(parent.cpu, 0, darwin::error::would_block);
+            fail(darwin::error::would_block);
             return;
         }
         const auto pid = next_pid_++;
         const auto discard = [&](std::uint32_t error) {
             scheduler_.remove_process(pid);
             processes_.erase(pid);
-            parent.kernel->complete_fork(parent.cpu, 0, error);
+            fail(error);
         };
         auto state = parent.cpu.state();
         // Darwin's libsystem wrapper uses x1 to distinguish the child and
@@ -412,25 +425,36 @@ namespace {
         state.x[1] = 1;
         state.pstate &= ~carry_flag;
         try {
-            auto memory = parent.memory->clone();
+            auto memory = vfork ? parent.memory->borrow_for_vfork()
+                                : parent.memory->clone();
             const auto entry = processes_.try_emplace(pid).first;
             entry->second = std::make_unique<Arm64Process>(
                 scheduler_, pid, std::move(memory), state);
             auto& child = *entry->second;
-            auto inherited = parent.kernel->fork_process(*child.memory, pid);
+            auto inherited = parent.kernel->fork_process(*child.memory, pid, kind);
             if (inherited.error != 0) {
                 discard(inherited.error);
                 return;
             }
             child.kernel = std::move(inherited.kernel);
             configure_kernel(*child.kernel);
+            if (vfork)
+                child.vfork_caller = caller;
         } catch (const std::bad_alloc&) {
             discard(darwin::error::no_memory);
             return;
         }
         parent.kernel->complete_fork(parent.cpu, pid, 0);
-        output_.marker("[process] arm64 fork pid=" + std::to_string(pid) +
-                       " parent=" + std::to_string(parent.kernel->pid()));
+        output_.marker(std::string(vfork ? "[process] arm64 vfork pid="
+                                         : "[process] arm64 fork pid=") +
+                       std::to_string(pid) + " parent=" +
+                       std::to_string(caller.process));
+    }
+
+    void Arm64Session::release_vfork_caller(Arm64Process& child)
+    {
+        if (const auto caller = std::exchange(child.vfork_caller, std::nullopt))
+            scheduler_.wake_thread(*caller);
     }
 
     std::uint32_t Arm64Session::launch_image(Arm64Process& parent,
@@ -492,6 +516,7 @@ namespace {
         output_.marker(
             "[process] arm64 exec pid=" + std::to_string(caller.process) +
             " binary=" + request.image.path);
+        release_vfork_caller(parent);
         return 0;
     }
 
@@ -554,7 +579,7 @@ namespace {
 
             bool thread_exited = false;
             bool thread_blocked = false;
-            bool fork_requested = false;
+            std::optional<Arm64ForkKind> fork_request;
             std::optional<Arm64ProcessRequest> request;
             std::optional<Arm64ThreadSchedule> schedule_request;
             if (result.svc && !kernel.exited()) {
@@ -570,7 +595,8 @@ namespace {
                     process.threads.add(*started);
                 thread_exited = kernel.take_thread_termination();
                 thread_blocked = kernel.take_thread_block();
-                fork_requested = kernel.take_fork_request();
+                fork_request = kernel.take_fork_request();
+                thread_blocked |= fork_request == Arm64ForkKind::Vfork;
                 request = kernel.take_process_request();
                 schedule_request = kernel.take_scheduler_request();
             }
@@ -594,8 +620,8 @@ namespace {
                 scheduler_.advance_time(elapsed - result.ticks_consumed);
             clock_ = cpu.counter_ticks();
 
-            if (fork_requested)
-                fork(process);
+            if (fork_request)
+                fork(process, slice->thread, *fork_request);
             if (request) {
                 const auto error =
                     launch_image(process, slice->thread, *request);
@@ -612,6 +638,7 @@ namespace {
                 shared_->arm64_display->retire_process(pid);
                 kernel.finalize_exit(scheduler_.task_statistics(pid, true)
                                          .value_or(XnuTaskStatistics { }));
+                release_vfork_caller(process);
             }
             if (kernel.exited() && pid != initial_pid) {
                 output_.marker(
