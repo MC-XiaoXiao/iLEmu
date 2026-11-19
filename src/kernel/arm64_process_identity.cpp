@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -93,7 +94,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::ptrace(const Arguments& args)
     // Darwin delivers SIGSEGV to the would-be tracer after a failed attempt
     // to attach to a process that declared PT_DENY_ATTACH.
     if (denied)
-        post_process_signal(darwin::signal::segmentation_fault, 0U);
+        post_process_signal(darwin::signal::segmentation_fault, 0U, std::nullopt);
     return ReturnValue::failure(result);
 }
 
