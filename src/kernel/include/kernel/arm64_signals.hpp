@@ -27,6 +27,7 @@ public:
     void retire_thread(std::size_t thread);
     void inherit_for_image(const Arm64SignalState& parent, std::size_t thread,
         bool replace, const Arm64SpawnAttributes& attributes);
+    void inherit_for_fork(const Arm64SignalState& parent, std::size_t thread);
 
 private:
     struct Action {

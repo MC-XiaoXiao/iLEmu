@@ -320,6 +320,7 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
     }
     collect_ready_mach_receives_locked(now, ready);
     collect_ready_kevents_locked(now, ready);
+    collect_ready_child_waits_locked(ready);
     return ready;
 }
 

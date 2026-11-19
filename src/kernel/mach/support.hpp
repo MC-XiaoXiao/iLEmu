@@ -150,6 +150,7 @@ namespace mach_support {
         KernelSharedState& state, std::uint32_t pid);
     void cleanup_exited_process_metadata_locked(
         KernelSharedState& state, std::uint32_t pid);
+    void terminate_task_ipc_space_locked(KernelSharedState& state, std::uint32_t pid);
     void release_unreferenced_iokit_object_locked(
         KernelSharedState& state, std::uint32_t object);
     void cancel_dead_name_notification_locked(

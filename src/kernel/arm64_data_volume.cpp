@@ -296,7 +296,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         return ReturnValue::failure(file_error());
 
     OpenFile opened { descriptor.get(), std::move(where),
-        guest.generic_string(), guest_flags,
+        guest.generic_string(), OpenFileStatusFlags { guest_flags },
         (guest_flags & flags::close_on_exec) != 0 };
     auto [entry, inserted] = files_.try_emplace(fd, std::move(opened));
     if (!inserted) {

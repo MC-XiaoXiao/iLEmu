@@ -131,7 +131,7 @@ bool initialize_root(KernelSharedState& state, ProcessContext& process)
 }
 
 bool inherit_child(KernelSharedState& state, const ProcessContext& parent,
-    ProcessContext& child, bool inherit_registered_ports)
+    ProcessContext& child, bool inherit_registered_ports, bool copyout_child_task)
 {
     const auto parent_task_object = control_port_locked(state, parent);
     if (parent_task_object == xnu::ipc::null_name) {
@@ -215,7 +215,7 @@ bool inherit_child(KernelSharedState& state, const ProcessContext& parent,
 
     // task creation gives the parent a send right named in the parent's own
     // ipc_space. It must not reuse the child's task_self name by convention.
-    return state.mach_namespaces
+    return !copyout_child_task || state.mach_namespaces
         .copyout(parent.pid, child_task_object, send_right)
         .has_value();
 }

@@ -311,17 +311,25 @@ void Arm64DarwinKernel::complete_process_request(
     return_bsd(cpu, ReturnValue::failure(error));
 }
 
+bool Arm64DarwinKernel::take_fork_request() noexcept
+{
+    return std::exchange(fork_requested_, false);
+}
+
+void Arm64DarwinKernel::complete_fork(
+    Cpu64& cpu, std::uint32_t child, std::uint32_t error)
+{
+    return_bsd(cpu, error ? ReturnValue::failure(error) : ReturnValue { child });
+}
+
 void Arm64DarwinKernel::terminate_process(
     std::uint32_t status, std::uint32_t signal)
 {
+    if (process_->exited)
+        return;
     process_->exited = true;
     process_->exit_status = status & 0xffU;
     process_->termination_signal = signal;
-    std::lock_guard lock { shared_state_->mach_mutex };
-    auto& record = shared_state_->processes.at(process_->pid);
-    record.exited = true;
-    record.exit_status = process_->exit_status;
-    record.termination_signal = signal;
 }
 
 void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
@@ -653,14 +661,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
     const auto sharing = flags & (map_shared | map_private);
     if (sharing != map_shared && sharing != map_private)
         return ReturnValue::failure(error::invalid_argument);
+    const VmMappingAttributes attributes {
+        .inheritance = sharing == map_shared ? VmInheritance::Share
+                                             : VmInheritance::Copy,
+    };
 
     std::optional<std::uint64_t> mapped;
     if (anonymous) {
         if (!fixed)
-            mapped =
-                memory_.allocate(length, permissions, address, guest_page_size);
+            mapped = memory_.allocate(
+                length, permissions, address, guest_page_size, attributes);
         else if (memory_.map(address, length, permissions,
-                     AddressSpace64::MappingMode::Replace))
+                     AddressSpace64::MappingMode::Replace, attributes))
             mapped = address;
     } else {
         const auto found = files_.find(word(args[4]));
@@ -672,10 +684,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
         const auto& file = found->second;
         if (!fixed) {
             mapped = memory_.allocate_file(length, permissions, file.path,
-                offset, address, file.descriptor, guest_page_size);
+                offset, address, file.descriptor, guest_page_size, attributes);
         } else if (memory_.map_file(address, length, permissions, file.path,
                        offset, AddressSpace64::MappingMode::Replace,
-                       file.descriptor)) {
+                       file.descriptor, attributes)) {
             mapped = address;
         }
     }
@@ -902,6 +914,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 1:
         terminate_process(static_cast<std::uint32_t>(args[0]));
         return { };
+    case 2:
+        fork_requested_ = true;
+        return { };
     case 3:
     case 396:
         return read(word(args[0]), args[1], args[2], 0, false);
@@ -914,6 +929,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 6:
     case 399:
         return close(word(args[0]));
+    case 7:
+    case 400:
+        return wait4(args);
     case 9: // link
     case 10: // unlink
     case 15: // chmod
@@ -1103,6 +1121,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return memory_.accessible(args[0], args[1], MemoryPermission::None)
                    ? ReturnValue { }
                    : ReturnValue::failure(error::no_memory);
+    case darwin::syscall::memory_inherit: {
+        if (args[2] > static_cast<std::uint64_t>(VmInheritance::None))
+            return ReturnValue::failure(error::invalid_argument);
+        if (args[1] == 0)
+            return { };
+        if (!page_range_valid(args[0], args[1]))
+            return ReturnValue::failure(error::invalid_argument);
+        const auto offset = args[0] & page_mask;
+        return memory_.inherit(args[0] - offset, round_page(args[1] + offset),
+                   static_cast<VmInheritance>(args[2]))
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::invalid_argument);
+    }
     case 92:
     case 406:
         return fcntl(args);

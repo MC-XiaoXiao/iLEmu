@@ -47,6 +47,7 @@ namespace {
     constexpr std::uint32_t initial_pid = 1U;
     constexpr std::uint32_t bad_executable = 85U;
     constexpr std::uint32_t bad_architecture = 86U;
+    constexpr std::uint32_t carry_flag = 1U << 29U;
 
     std::uint64_t counter_nanoseconds(std::uint64_t ticks)
     {
@@ -141,10 +142,10 @@ namespace {
     struct Arm64Process {
         Arm64Process(XnuScheduler& scheduler, std::uint32_t pid,
             std::unique_ptr<AddressSpace64> address_space,
-            const Arm64ProcessStart& start)
+            const Arm64State& state)
             : memory { std::move(address_space) }
             , cpu { *memory, counter_frequency }
-            , threads { scheduler, pid, initial_state(start) }
+            , threads { scheduler, pid, state }
         {
         }
 
@@ -163,6 +164,7 @@ namespace {
         void run();
 
     private:
+        void fork(Arm64Process& parent);
         std::uint32_t launch_image(Arm64Process& parent, XnuThreadId caller,
             const Arm64ProcessRequest& request);
         std::uint32_t spawn(Arm64Process& parent,
@@ -216,7 +218,7 @@ namespace {
         const auto mapped = load_arm64_process(*memory, options);
         initialize_arm64_commpage(*memory, options.device);
         auto process = std::make_unique<Arm64Process>(
-            scheduler_, initial_pid, std::move(memory), mapped);
+            scheduler_, initial_pid, std::move(memory), initial_state(mapped));
         process->kernel =
             std::make_unique<Arm64DarwinKernel>(*process->memory, output,
                 options.rootfs, shared_, ProcessContext { }, options.device);
@@ -307,7 +309,7 @@ namespace {
         try {
             const auto entry = processes_.try_emplace(pid).first;
             entry->second = std::make_unique<Arm64Process>(
-                scheduler_, pid, std::move(memory), mapped);
+                scheduler_, pid, std::move(memory), initial_state(mapped));
             if (request.start_suspended)
                 scheduler_.suspend_process(pid);
             auto& child = *entry->second;
@@ -331,6 +333,46 @@ namespace {
                        " parent=" + std::to_string(parent.kernel->pid()) +
                        " binary=" + request.image.path);
         return 0;
+    }
+
+    void Arm64Session::fork(Arm64Process& parent)
+    {
+        if (next_pid_ <= initial_pid) {
+            parent.kernel->complete_fork(parent.cpu, 0, darwin::error::would_block);
+            return;
+        }
+        const auto pid = next_pid_++;
+        const auto discard = [&](std::uint32_t error) {
+            scheduler_.remove_process(pid);
+            processes_.erase(pid);
+            parent.kernel->complete_fork(parent.cpu, 0, error);
+        };
+        auto state = parent.cpu.state();
+        // Darwin's libsystem wrapper uses x1 to distinguish the child and
+        // rewrites its raw PID result to the POSIX fork() return value zero.
+        state.x[0] = pid;
+        state.x[1] = 1;
+        state.pstate &= ~carry_flag;
+        try {
+            auto memory = parent.memory->clone();
+            const auto entry = processes_.try_emplace(pid).first;
+            entry->second = std::make_unique<Arm64Process>(
+                scheduler_, pid, std::move(memory), state);
+            auto& child = *entry->second;
+            auto inherited = parent.kernel->fork_process(*child.memory, pid);
+            if (inherited.error != 0) {
+                discard(inherited.error);
+                return;
+            }
+            child.kernel = std::move(inherited.kernel);
+            configure_kernel(*child.kernel);
+        } catch (const std::bad_alloc&) {
+            discard(darwin::error::no_memory);
+            return;
+        }
+        parent.kernel->complete_fork(parent.cpu, pid, 0);
+        output_.marker("[process] arm64 fork pid=" + std::to_string(pid) +
+                       " parent=" + std::to_string(parent.kernel->pid()));
     }
 
     std::uint32_t Arm64Session::launch_image(Arm64Process& parent,
@@ -451,6 +493,7 @@ namespace {
 
             bool thread_exited = false;
             bool thread_blocked = false;
+            bool fork_requested = false;
             std::optional<Arm64ProcessRequest> request;
             std::optional<Arm64ThreadSchedule> schedule_request;
             if (result.svc && !kernel.exited()) {
@@ -465,6 +508,7 @@ namespace {
                     process.threads.add(*started);
                 thread_exited = kernel.take_thread_termination();
                 thread_blocked = kernel.take_thread_block();
+                fork_requested = kernel.take_fork_request();
                 request = kernel.take_process_request();
                 schedule_request = kernel.take_scheduler_request();
             }
@@ -488,6 +532,8 @@ namespace {
                 scheduler_.advance_time(elapsed - result.ticks_consumed);
             clock_ = cpu.counter_ticks();
 
+            if (fork_requested)
+                fork(process);
             if (request) {
                 const auto error =
                     launch_image(process, slice->thread, *request);
@@ -499,6 +545,10 @@ namespace {
                 }
                 if (!request->replace || error != 0)
                     kernel.complete_process_request(cpu, error);
+            }
+            if (kernel.exited()) {
+                kernel.finalize_exit(scheduler_.task_statistics(pid, true)
+                                         .value_or(XnuTaskStatistics { }));
             }
             if (kernel.exited() && pid != initial_pid) {
                 output_.marker(

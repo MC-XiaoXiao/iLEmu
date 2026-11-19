@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "kernel/kernel.hpp"
 #include "kernel/process_resource_usage.hpp"
+#include "foundation/address_space64.hpp"
 #include "../../mach/task/cpu_time.hpp"
 
 #include <algorithm>
@@ -74,6 +75,21 @@ bool ProcessResourceUsage::copyout(AddressSpace& memory, std::uint32_t address) 
             return false;
     }
     return true;
+}
+
+bool ProcessResourceUsage::copyout(AddressSpace64& memory, std::uint64_t address) const
+{
+    // Darwin user64_timeval has 64-bit seconds and padded 32-bit microseconds.
+    // The remaining rusage fields are 64-bit longs.
+    std::array<std::byte, darwin::resource::rusage_arm32_word_count * 8U> bytes {};
+    for (std::size_t index = 0; index < words_.size(); ++index) {
+        const auto value = (index == 1 || index == 3)
+            ? static_cast<std::uint64_t>(words_[index])
+            : static_cast<std::uint64_t>(std::bit_cast<std::int32_t>(words_[index]));
+        for (std::size_t byte = 0; byte < 8U; ++byte)
+            bytes[index * 8U + byte] = static_cast<std::byte>(value >> (byte * 8U));
+    }
+    return memory.copy_to_user(address, bytes);
 }
 
 void CompatibilityKernel::record_bsd_sleep()

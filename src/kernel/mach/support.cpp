@@ -781,6 +781,47 @@ namespace mach_support {
         remove_port_object_locked(state, object);
     }
 
+    void terminate_task_ipc_space_locked(KernelSharedState& state, std::uint32_t pid)
+    {
+        auto entries = state.mach_namespaces.entries(pid);
+        // Tear down names without receive rights first. Notification endpoints in
+        // this task therefore remain alive long enough to absorb cancellation and
+        // send-once notifications generated while the ipc_space is dismantled.
+        const auto receive_type =
+            xnu::ipc::type_mask(xnu::ipc::Right::Receive);
+        std::stable_sort(entries.begin(), entries.end(),
+            [receive_type](const auto& left, const auto& right) {
+                const auto left_receives = (left.entry.type & receive_type) != 0;
+                const auto right_receives = (right.entry.type & receive_type) != 0;
+                return !left_receives && right_receives;
+            });
+        for (const auto& entry : entries) {
+            static_cast<void>(destroy_port_name_locked(
+                state, pid, entry.name));
+        }
+        // In XNU a task/thread kernel port is terminated when its task dies. This
+        // converts foreign Send rights to DeadName before the PID indexes go away;
+        // simply erasing the indexes would leave apparently live capabilities in
+        // other ipc_spaces.
+        terminate_exited_task_ports_locked(
+            state, pid);
+        terminate_exited_semaphores_locked(
+            state, pid);
+        if (const auto registered =
+                state.mach_registered_ports.find(pid);
+            registered != state.mach_registered_ports.end()) {
+            for (const auto object : registered->second) {
+                if (object != xnu::ipc::null_name)
+                    release_kernel_send_right_locked(
+                        state, object);
+            }
+            state.mach_registered_ports.erase(registered);
+        }
+        state.mach_namespaces.destroy_task(pid);
+        cleanup_exited_process_metadata_locked(
+            state, pid);
+    }
+
     void terminate_exited_task_ports_locked(
         KernelSharedState& state, std::uint32_t pid)
     {

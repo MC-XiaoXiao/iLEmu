@@ -16,6 +16,15 @@
 #include <vector>
 
 namespace ilemu {
+void Arm64SharedRegion::inherit_from(const Arm64SharedRegion& parent)
+{
+    if (this == &parent)
+        return;
+    const std::scoped_lock lock { mutex_, parent.mutex_ };
+    start_ = parent.start_;
+    slide_ = parent.slide_;
+}
+
 namespace {
 
 constexpr std::uint64_t region_base = 0x1'8000'0000ULL;

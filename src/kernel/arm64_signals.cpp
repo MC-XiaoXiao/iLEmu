@@ -166,4 +166,11 @@ void Arm64DarwinKernel::inherit_signals_for_image(
         caller.signals_, caller.current_thread_slot_, replace, attributes);
 }
 
+void Arm64SignalState::inherit_for_fork(
+    const Arm64SignalState& parent, std::size_t thread)
+{
+    masks_.reset(0, parent.masks_.inherited_mask(thread));
+    actions_ = parent.actions_;
+}
+
 } // namespace ilemu

@@ -10,6 +10,7 @@
 #include "kernel/arm64_shared_region.hpp"
 #include "kernel/arm64_signals.hpp"
 #include "kernel/arm64_threads.hpp"
+#include "kernel/open_file_status.hpp"
 #include "mach/mach_namespace.hpp"
 #include "network/host_network.hpp"
 
@@ -32,6 +33,7 @@ class Cpu64;
 class Output;
 struct KernelSharedState;
 struct ProcessContext;
+struct XnuTaskStatistics;
 struct Arm64SpawnResult;
 
 struct Arm64ThreadWake {
@@ -82,7 +84,12 @@ public:
     void finish_exec(const Arm64ProcessRequest& request);
     [[nodiscard]] Arm64SpawnResult spawn_process(AddressSpace64& child_memory,
         std::uint32_t child_pid, const Arm64ProcessRequest& request);
+    [[nodiscard]] bool take_fork_request() noexcept;
+    [[nodiscard]] Arm64SpawnResult fork_process(AddressSpace64& child_memory,
+        std::uint32_t child_pid);
+    void complete_fork(Cpu64& cpu, std::uint32_t child_pid, std::uint32_t error);
     void terminate_process(std::uint32_t status, std::uint32_t signal = 0);
+    void finalize_exit(const XnuTaskStatistics& statistics);
 
 private:
     using Arguments = std::array<std::uint64_t, 8>;
@@ -102,7 +109,7 @@ private:
         int descriptor;
         std::filesystem::path path;
         std::string guest_path;
-        std::uint32_t status_flags;
+        OpenFileStatusFlags status_flags;
         bool close_on_exec;
     };
 
@@ -130,6 +137,20 @@ private:
 
     ProcessPreparation prepare_process_files(
         const Arm64SpawnAttributes& attributes);
+    [[nodiscard]] ProcessPreparation duplicate_process_files() const;
+    [[nodiscard]] Arm64SpawnResult create_child(AddressSpace64& child_memory,
+        std::uint32_t child_pid, PreparedFiles& files,
+        const Arm64SpawnAttributes* attributes);
+    struct ChildWait {
+        std::int32_t target;
+        std::uint32_t options;
+        std::uint64_t status;
+        std::uint64_t resource_usage;
+        std::optional<std::uint64_t> generation;
+    };
+    ReturnValue wait4(const Arguments& args);
+    [[nodiscard]] std::optional<ReturnValue> try_wait4_locked(ChildWait& wait);
+    void collect_ready_child_waits_locked(std::vector<Arm64ThreadWake>& ready);
     std::uint32_t apply_spawn_file_action(const Arm64SpawnFileAction& action);
     void update_process_image(const Arm64ProcessRequest& request);
     ReturnValue create_session();
@@ -256,6 +277,8 @@ private:
     std::uint64_t user_stack_top_ { };
     std::set<std::int32_t> unknown_calls_;
     std::optional<Arm64ProcessRequest> pending_process_request_;
+    bool fork_requested_ {};
+    std::map<std::uint32_t, ChildWait> child_waits_;
     std::unique_ptr<PreparedFiles> prepared_exec_files_;
     struct SemaphoreWait {
         std::uint32_t object;

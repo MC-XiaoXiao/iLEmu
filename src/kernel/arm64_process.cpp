@@ -4,11 +4,15 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "bsd/security/extensions.hpp"
 #include "foundation/darwin_errno.hpp"
+#include "foundation/address_space64.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/support.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <fcntl.h>
 #include <limits>
@@ -56,8 +60,8 @@ void Arm64DarwinKernel::PreparedFiles::exchange_with(
     kqueues.swap(kernel.kqueues_);
 }
 
-Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
-    const Arm64SpawnAttributes& attributes)
+Arm64DarwinKernel::ProcessPreparation
+Arm64DarwinKernel::duplicate_process_files() const
 {
     auto prepared = std::make_unique<PreparedFiles>();
     prepared->console = console_fds_;
@@ -72,6 +76,15 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
         if (copy.descriptor < 0)
             return { nullptr, duplicate_error() };
     }
+    return { std::move(prepared), 0 };
+}
+
+Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
+    const Arm64SpawnAttributes& attributes)
+{
+    auto [prepared, status] = duplicate_process_files();
+    if (status != 0)
+        return { nullptr, status };
 
     // File actions use the same descriptor operations as a running kernel.
     // Stage them on duplicates so failures preserve the original exec table.
@@ -216,6 +229,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     shared_region_.reset();
     clear_semaphore_waits();
     clear_mach_waits();
+    child_waits_.clear();
     pthread_registration_.reset();
     started_thread_.reset();
     user_stack_top_ = 0;
@@ -253,6 +267,19 @@ Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,
     if (prepared.error != 0)
         return { nullptr, prepared.error };
 
+    auto result = create_child(
+        child_memory, child_pid, *prepared.descriptors, &request.attributes);
+    if (result.kernel) {
+        result.kernel->inherit_signals_for_image(*this, false, request.attributes);
+        result.kernel->update_process_image(request);
+    }
+    return result;
+}
+
+Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
+    std::uint32_t child_pid, PreparedFiles& files,
+    const Arm64SpawnAttributes* attributes)
+{
     ProcessContext child = *process_;
     child.pid = child_pid;
     child.parent_pid = process_->pid;
@@ -263,23 +290,210 @@ Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,
     child.exited = false;
     child.exit_status = 0;
     child.termination_signal = 0;
-    reset_credentials(child, request.attributes);
+    child.thread_disk_io_policies.clear();
+    if (attributes)
+        reset_credentials(child, *attributes);
+    const auto rollback = [&] {
+        const auto parent_entries = namespace_.entries(process_->pid);
+        for (const auto& entry : parent_entries) {
+            const auto task =
+                shared_state_->task_port_pids.find(entry.entry.object);
+            if (task != shared_state_->task_port_pids.end() &&
+                task->second == child_pid)
+                static_cast<void>(mach_support::destroy_port_name_locked(
+                    *shared_state_, process_->pid, entry.name));
+        }
+        mach_support::terminate_task_ipc_space_locked(*shared_state_, child_pid);
+        shared_state_->processes.erase(child_pid);
+    };
     {
         std::lock_guard lock { shared_state_->mach_mutex };
         if (namespace_.contains_task(child_pid))
             return { nullptr, error::would_block };
-        if (!mach_task_identity::inherit_child(
-                *shared_state_, *process_, child, true))
-            return { nullptr, error::no_memory };
+        try {
+            if (!mach_task_identity::inherit_child(
+                    *shared_state_, *process_, child, true, attributes != nullptr)) {
+                rollback();
+                return { nullptr, error::no_memory };
+            }
+        } catch (...) {
+            rollback();
+            throw;
+        }
     }
 
-    auto kernel = std::make_unique<Arm64DarwinKernel>(child_memory, output_,
-        rootfs_, shared_state_, std::move(child), device_);
-    kernel->set_host_network_policy(network_policy_);
-    prepared.descriptors->exchange_with(*kernel);
-    kernel->inherit_signals_for_image(*this, false, request.attributes);
-    kernel->update_process_image(request);
-    return { std::move(kernel), 0 };
+    try {
+        auto kernel = std::make_unique<Arm64DarwinKernel>(child_memory, output_,
+            rootfs_, shared_state_, std::move(child), device_);
+        kernel->set_host_network_policy(network_policy_);
+        files.exchange_with(*kernel);
+        return { std::move(kernel), 0 };
+    } catch (...) {
+        std::lock_guard lock { shared_state_->mach_mutex };
+        rollback();
+        throw;
+    }
+}
+
+Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
+    std::uint32_t child_pid)
+{
+    if (child_pid < 2U || child_pid == process_->pid)
+        return { nullptr, error::invalid_argument };
+    auto prepared = duplicate_process_files();
+    if (prepared.error != 0)
+        return { nullptr, prepared.error };
+
+    const auto name = thread_names_.find(current_thread_slot_);
+    std::map<std::uint32_t, std::string> names;
+    if (name != thread_names_.end())
+        names.emplace(0, name->second);
+    auto directory = working_directory_;
+    KernelSharedState::ProcessRecord parent;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        parent = shared_state_->processes.at(process_->pid);
+    }
+    auto result =
+        create_child(child_memory, child_pid, *prepared.descriptors, nullptr);
+    if (!result.kernel)
+        return result;
+    auto& child = *result.kernel;
+    child.working_directory_.swap(directory);
+    child.thread_names_.swap(names);
+    child.signals_.inherit_for_fork(signals_, current_thread_slot_);
+    child.pthread_registration_ = pthread_registration_;
+    child.shared_region_.inherit_from(shared_region_);
+    child.user_stack_top_ = user_stack_top_;
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    auto& record = shared_state_->processes.at(child_pid);
+    record.parent_incarnation = parent.incarnation;
+    record.audit_session_id = parent.audit_session_id;
+    record.nice_value = parent.nice_value;
+    record.command = std::move(parent.command);
+    record.executable_path = std::move(parent.executable_path);
+    record.arguments = std::move(parent.arguments);
+    record.environment = std::move(parent.environment);
+    record.executable_uuid = parent.executable_uuid;
+    record.code_signature_entitlements =
+        std::move(parent.code_signature_entitlements);
+    record.code_signing_flags = parent.code_signing_flags;
+    record.code_signing_identity = std::move(parent.code_signing_identity);
+    return result;
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::wait4(const Arguments& args)
+{
+    auto target = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[0]));
+    if (target == 0)
+        target = std::bit_cast<std::int32_t>(0U - process_->membership->group());
+    ChildWait wait { target, static_cast<std::uint32_t>(args[2]), args[1],
+        args[3], std::nullopt };
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    if (const auto result = try_wait4_locked(wait))
+        return *result;
+    child_waits_.insert_or_assign(current_thread_slot_, wait);
+    thread_blocked_ = true;
+    return { };
+}
+
+std::optional<Arm64DarwinKernel::ReturnValue>
+Arm64DarwinKernel::try_wait4_locked(ChildWait& wait)
+{
+    auto& processes = shared_state_->processes;
+    auto& parent = processes.at(process_->pid);
+    if (wait.generation == parent.child_wait_generation)
+        return std::nullopt;
+    wait.generation = parent.child_wait_generation;
+    const PendingWait selection { .target_pid = wait.target,
+        .wake_generation = std::nullopt,
+        .information_selector = std::nullopt };
+    bool found = false;
+    for (auto child = processes.begin(); child != processes.end(); ++child) {
+        const auto pid = child->first;
+        auto& record = child->second;
+        if (record.parent_pid != process_->pid ||
+            !selection.matches(pid, record.membership->group()))
+            continue;
+        found = true;
+        const auto status = record.exited
+            ? std::optional { record.termination_signal != 0
+                      ? record.termination_signal & 0x7fU
+                      : (record.exit_status & 0xffU) << 8U }
+            : record.child_wait_status.take(record.signal_stopped, wait.options);
+        if (!status)
+            continue;
+        if (wait.status != 0 && !memory_.write32(wait.status, *status))
+            return ReturnValue::failure(error::bad_address);
+        if (record.exited) {
+            if (wait.resource_usage != 0 &&
+                !record.exit_resource_usage.copyout(
+                    memory_, wait.resource_usage))
+                return ReturnValue::failure(error::bad_address);
+            parent.children_resource_usage.add(record.exit_resource_usage);
+            processes.erase(child);
+            ++parent.child_wait_generation;
+        }
+        return ReturnValue { pid };
+    }
+    if (!found)
+        return ReturnValue::failure(error::no_child_process);
+    if ((wait.options & 1U) != 0) // WNOHANG
+        return ReturnValue { };
+    ++parent.voluntary_context_switches;
+    return std::nullopt;
+}
+
+void Arm64DarwinKernel::collect_ready_child_waits_locked(
+    std::vector<Arm64ThreadWake>& ready)
+{
+    for (auto waiter = child_waits_.begin(); waiter != child_waits_.end();) {
+        const auto result = try_wait4_locked(waiter->second);
+        if (!result) {
+            ++waiter;
+            continue;
+        }
+        const auto error = result->error;
+        ready.push_back(
+            { waiter->first, error ? error : result->first, error != 0 });
+        waiter = child_waits_.erase(waiter);
+    }
+}
+
+void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
+{
+    process_->execution_policy->importance()->retire();
+    clear_semaphore_waits();
+    clear_mach_waits();
+    child_waits_.clear();
+    const auto resident = std::min<std::uint64_t>(
+        memory_.resident_page_count() * AddressSpace64::page_size,
+        std::numeric_limits<std::uint32_t>::max());
+    auto usage = ProcessResourceUsage::from_task(
+        statistics, static_cast<std::uint32_t>(resident));
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    auto& record = shared_state_->processes.at(process_->pid);
+    usage.set_context_switches(
+        record.voluntary_context_switches, statistics.context_switches);
+    usage.add(record.children_resource_usage);
+    record.exit_resource_usage = usage;
+    record.exited = true;
+    record.exit_status = process_->exit_status;
+    record.termination_signal = process_->termination_signal;
+    if (const auto parent = shared_state_->processes.find(record.parent_pid);
+        parent != shared_state_->processes.end())
+        ++parent->second.child_wait_generation;
+    auto& events = shared_state_->process_kevent_states[process_->pid];
+    if (++events.exit_generation == 0)
+        events.exit_generation = 1;
+    events.wait_status = record.termination_signal
+        ? record.termination_signal & 0x7fU
+        : record.exit_status << 8U;
+    if (shared_state_->sandbox_extensions)
+        shared_state_->sandbox_extensions->exit_process(process_->pid);
+    shared_state_->cancel_mach_sends_locked(process_->pid);
+    mach_support::terminate_task_ipc_space_locked(*shared_state_, process_->pid);
+    shared_state_->note_io_event_transition();
 }
 
 void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)

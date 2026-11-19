@@ -77,50 +77,10 @@ void CompatibilityKernel::release_process_mach_rights()
     pending_semaphore_waits_.clear();
     shared_state_->cancel_mach_sends_locked(process_.pid);
     shared_state_->cancel_mach_receives_locked(process_.pid);
-    auto entries = shared_state_->mach_namespaces.entries(process_.pid);
-
-    // An application can relinquish its receive right before calling exit, so
-    // explicit scene ownership must be retired before ipc_space teardown tries
-    // to infer anything from the remaining port objects.
+    // Retire explicit GUI ownership before dismantling the application's names.
     graphics_services_input::release_application_process_locked(
         *shared_state_, process_.pid);
-
-    // Tear down names without receive rights first. Notification endpoints in
-    // this task therefore remain alive long enough to absorb cancellation and
-    // send-once notifications generated while the ipc_space is dismantled.
-    const auto receive_type =
-        xnu::ipc::type_mask(xnu::ipc::Right::Receive);
-    std::stable_sort(entries.begin(), entries.end(),
-        [receive_type](const auto& left, const auto& right) {
-            const auto left_receives = (left.entry.type & receive_type) != 0;
-            const auto right_receives = (right.entry.type & receive_type) != 0;
-            return !left_receives && right_receives;
-        });
-    for (const auto& entry : entries) {
-        static_cast<void>(mach_support::destroy_port_name_locked(
-            *shared_state_, process_.pid, entry.name));
-    }
-    // In XNU a task/thread kernel port is terminated when its task dies. This
-    // converts foreign Send rights to DeadName before the PID indexes go away;
-    // simply erasing the indexes would leave apparently live capabilities in
-    // other ipc_spaces.
-    mach_support::terminate_exited_task_ports_locked(
-        *shared_state_, process_.pid);
-    mach_support::terminate_exited_semaphores_locked(
-        *shared_state_, process_.pid);
-    if (const auto registered =
-            shared_state_->mach_registered_ports.find(process_.pid);
-        registered != shared_state_->mach_registered_ports.end()) {
-        for (const auto object : registered->second) {
-            if (object != xnu::ipc::null_name)
-                mach_support::release_kernel_send_right_locked(
-                    *shared_state_, object);
-        }
-        shared_state_->mach_registered_ports.erase(registered);
-    }
-    shared_state_->mach_namespaces.destroy_task(process_.pid);
-    mach_support::cleanup_exited_process_metadata_locked(
-        *shared_state_, process_.pid);
+    mach_support::terminate_task_ipc_space_locked(*shared_state_, process_.pid);
 }
 
 void CompatibilityKernel::release_process_descriptors()

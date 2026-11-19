@@ -46,12 +46,11 @@ namespace mach_task_identity {
         KernelSharedState& state, ProcessContext& process);
 
     // Creates a child ipc_space. Task/thread self names intentionally reuse the
-    // initial local ABI values; the parent receives a separately copied-out
-    // child task capability, and the bootstrap special-port object is inherited
-    // without treating either task's local name as an object identifier.
+    // initial local ABI values. The bootstrap special-port object is inherited
+    // and a Mach task creation may copy its child capability out to the parent.
     [[nodiscard]] bool inherit_child(KernelSharedState& state,
         const ProcessContext& parent, ProcessContext& child,
-        bool inherit_registered_ports);
+        bool inherit_registered_ports, bool copyout_child_task = true);
 
 } // namespace mach_task_identity
 } // namespace ilemu
