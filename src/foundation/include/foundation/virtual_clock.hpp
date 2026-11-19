@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 
 namespace ilemu {
 
@@ -22,6 +23,18 @@ public:
     static constexpr std::uint64_t default_wall_time_epoch_seconds =
         1'180'000'000;
     static constexpr std::uint64_t nanoseconds_per_second = 1'000'000'000;
+    static constexpr std::uint64_t counter_nanoseconds(
+        std::uint64_t ticks, std::uint32_t frequency)
+    {
+        constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+        const auto seconds = ticks / frequency;
+        if (seconds > maximum / nanoseconds_per_second)
+            return maximum;
+        const auto whole = seconds * nanoseconds_per_second;
+        const auto fraction =
+            (ticks % frequency) * nanoseconds_per_second / frequency;
+        return fraction <= maximum - whole ? whole + fraction : maximum;
+    }
 
     explicit VirtualClock(std::uint64_t initial_time = default_initial_time);
 

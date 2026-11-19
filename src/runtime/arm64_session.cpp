@@ -20,6 +20,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/arm64_display_resources.hpp"
 #include "kernel/kernel_clock.hpp"
+#include "kernel/mach_timer.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_iokit_hid.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -60,15 +61,7 @@ namespace {
 
     std::uint64_t counter_nanoseconds(std::uint64_t ticks)
     {
-        constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
-        const auto seconds = ticks / counter_frequency;
-        if (seconds > maximum / nanoseconds_per_second)
-            return maximum;
-        const auto whole = seconds * nanoseconds_per_second;
-        const auto fraction =
-            (ticks % counter_frequency) * nanoseconds_per_second /
-            counter_frequency;
-        return whole + std::min(fraction, maximum - whole);
+        return VirtualClock::counter_nanoseconds(ticks, counter_frequency);
     }
 
     std::uint64_t clock_deadline_ticks(std::uint64_t nanoseconds)
@@ -293,6 +286,8 @@ namespace {
     {
         {
             std::lock_guard lock { shared_->mach_mutex };
+            mach_timer::deliver_due_locked(
+                *shared_, shared_->clock.now(), output_);
             deliver_due_clock_alarms_locked(*shared_, shared_->clock.now());
             kernel_iokit::display::deliver_due_vsync_locked(
                 *shared_, shared_->clock.now());
@@ -504,15 +499,17 @@ namespace {
         std::optional<std::uint64_t> earliest;
         {
             std::lock_guard lock { shared_->mach_mutex };
-            if (const auto alarm = next_clock_alarm_deadline_locked(*shared_))
-                earliest = clock_deadline_ticks(*alarm);
-            if (const auto vsync =
-                    kernel_iokit::display::next_vsync_receiver_deadline_locked(
-                        *shared_)) {
-                const auto deadline = clock_deadline_ticks(*vsync);
+            const auto consider = [&](std::optional<std::uint64_t> time) {
+                if (!time)
+                    return;
+                const auto deadline = clock_deadline_ticks(*time);
                 if (!earliest || *earliest > deadline)
                     earliest = deadline;
-            }
+            };
+            consider(shared_->mach_timer_deadlines.next_deadline());
+            consider(next_clock_alarm_deadline_locked(*shared_));
+            consider(kernel_iokit::display::next_vsync_receiver_deadline_locked(
+                *shared_));
         }
         for (const auto& [pid, process] : processes_) {
             if (const auto deadline = process->kernel->next_thread_deadline();

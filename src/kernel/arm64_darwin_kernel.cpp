@@ -22,6 +22,7 @@
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_clock_abi.hpp"
 #include "kernel/mach_scheduler_abi.hpp"
+#include "kernel/mach_timer.hpp"
 #include "iokit/device_tree.hpp"
 #include "mach/port/guarded.hpp"
 #include "mach/port/lifecycle.hpp"
@@ -1769,6 +1770,24 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
             static_cast<std::uint32_t>(cpu.counter_frequency() / divisor));
         return memory_.copy_to_user(args[0], data) ? mach::success
                                                    : mach::invalid_address;
+    }
+    case 91: // mk_timer_create
+        return mach_timer::create_locked(*shared_state_, process_->pid, output_);
+    case 92: // mk_timer_destroy
+        return mach_timer::destroy_locked(
+            *shared_state_, process_->pid, static_cast<std::uint32_t>(args[0]));
+    case 93: // mk_timer_arm
+        return mach_timer::arm_locked(*shared_state_, process_->pid,
+            static_cast<std::uint32_t>(args[0]), args[1],
+            VirtualClock::counter_nanoseconds(args[1], cpu.counter_frequency()),
+            output_);
+    case 94: { // mk_timer_cancel
+        const auto [status, time] = mach_timer::cancel_locked(
+            *shared_state_, process_->pid, static_cast<std::uint32_t>(args[0]));
+        if (status == mach::success && args[1] != 0 &&
+            !memory_.write64(args[1], time))
+            return mach::failure;
+        return status;
     }
     default:
         trace_unknown(-static_cast<std::int32_t>(trap));

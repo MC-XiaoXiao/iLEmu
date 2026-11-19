@@ -46,6 +46,7 @@
 #include "kernel/kernel_network.hpp"
 #include "storage/lockdown_hle.hpp"
 #include "kernel/mach_clock_abi.hpp"
+#include "kernel/mach_timer.hpp"
 #include "mach/mach_host_mig_ids.hpp"
 #include "mach/mach_port_mig_ids.hpp"
 #include "kernel/mach_scheduler_abi.hpp"
@@ -3328,32 +3329,7 @@ void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
         return;
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        auto due_ports = shared_state_->mach_timer_deadlines.keys_due(deadline);
-        std::sort(due_ports.begin(), due_ports.end());
-        for (const auto port : due_ports) {
-            auto& timer = shared_state_->mach_timers.at(port);
-            KernelSharedState::MachMessage message;
-            message.bytes.resize(48);
-            const auto put32 = [&](std::size_t offset, std::uint32_t value) {
-                for (std::size_t byte = 0; byte < sizeof(value); ++byte) {
-                    message.bytes[offset + byte] =
-                        static_cast<std::byte>(value >> (byte * 8U));
-                }
-            };
-            put32(0, 19); // MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0)
-            put32(4, static_cast<std::uint32_t>(message.bytes.size()));
-            put32(8, port);
-            put32(12, 0);
-            put32(16, 0);
-            put32(20, 0);
-            message.destination = port;
-            shared_state_->enqueue_mach_message_locked(
-                port, std::move(message));
-            timer.deadline.reset();
-            shared_state_->mach_timer_deadlines.erase(port);
-            output_.write(
-                "[timer] expired port=" + std::to_string(port) + "\n");
-        }
+        mach_timer::deliver_due_locked(*shared_state_, deadline, output_);
         deliver_due_clock_alarms_locked(*shared_state_, deadline);
         kernel_iokit::display::deliver_due_vsync_locked(
             *shared_state_, deadline);
