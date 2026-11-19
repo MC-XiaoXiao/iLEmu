@@ -624,8 +624,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             ++note;
             continue;
         }
-        if (peek)
-            return { .first = 1 };
         if (extended && note->filter == filter_mach_port &&
             (event.flags & event_end_of_file) == 0 &&
             (note->filter_flags & mach_message::option_receive) != 0) {
