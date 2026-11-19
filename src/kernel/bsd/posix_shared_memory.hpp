@@ -46,10 +46,10 @@ namespace posix_shm {
     namespace error = darwin::error;
     namespace flags = darwin::open_flag;
 
-    inline std::uint32_t name_error(std::string& name)
+    inline std::uint32_t name_error(std::string_view& name)
     {
         if (name.starts_with('/'))
-            name.erase(0, 1);
+            name.remove_prefix(1);
         if (name.empty() || name.find('/') != std::string::npos)
             return error::invalid_argument;
         return name.size() > 31 ? error::name_too_long : 0U;
@@ -64,20 +64,27 @@ namespace posix_shm {
         std::string name, std::uint32_t options, std::uint32_t mode,
         const std::shared_ptr<const sandbox::SeatbeltProfile>& label = { })
     {
-        if (const auto code = name_error(name))
+        std::string_view normalized = name;
+        if (const auto code = name_error(normalized))
             return { nullptr, code };
+        auto key = std::string(normalized);
         const auto access = options & flags::access_mode;
         if (access == flags::access_mode)
             return { nullptr, error::invalid_argument };
 
         std::lock_guard lock { state.filesystem_mutex };
         auto& objects = state.shared_memory_objects;
-        const auto found = objects.find(name);
-        const auto seed = name == graphics_services_capability_object_name &&
+        const auto found = objects.find(key);
+        const auto seed = normalized == graphics_services_capability_object_name &&
                 (options & flags::create) == 0
             ? std::span<const std::byte>(state.graphics_services_capability_memory)
             : std::span<const std::byte> { };
         if (label) {
+            // Darwin MAC receives the original IPC object name. Preserve the
+            // existing lookup alias only where it cannot change an evaluation.
+            if ((found != objects.end() && found->second->name != name) ||
+                (!seed.empty() && normalized != name))
+                return { nullptr, error::no_entry };
             if (found == objects.end() && seed.empty()) {
                 if ((options & flags::create) == 0)
                     return { nullptr, error::no_entry };
@@ -122,7 +129,7 @@ namespace posix_shm {
                 seed.empty() ? process.effective_gid : 0U,
                 seed.empty() ? (mode & 0777U & ~process.file_creation_mask)
                              : 0444U, std::make_shared<SharedAnonymousPages>(),
-                std::nullopt, name });
+                std::nullopt, seed.empty() ? std::move(name) : key });
         if (!seed.empty()) {
             object->extent = (seed.size() + seed_mask) & ~seed_mask;
             for (std::size_t offset = 0; offset < seed.size();) {
@@ -133,7 +140,7 @@ namespace posix_shm {
                 offset += count;
             }
         }
-        objects.emplace(std::move(name), object);
+        objects.emplace(std::move(key), object);
         return { std::move(object), 0U };
     }
 
@@ -141,12 +148,13 @@ namespace posix_shm {
         const ProcessContext& process, std::string name,
         const std::shared_ptr<const sandbox::SeatbeltProfile>& label = { })
     {
-        if (const auto code = name_error(name))
+        std::string_view normalized = name;
+        if (const auto code = name_error(normalized))
             return code;
         std::lock_guard lock { state.filesystem_mutex };
         auto& objects = state.shared_memory_objects;
-        const auto found = objects.find(name);
-        if (found == objects.end())
+        const auto found = objects.find(std::string(normalized));
+        if (found == objects.end() || (label && found->second->name != name))
             return error::no_entry;
         if (const auto denied = sandbox::evaluate(label,
                 { .operation = "ipc-posix-shm-write-unlink", .posix_ipc_name = name }))
