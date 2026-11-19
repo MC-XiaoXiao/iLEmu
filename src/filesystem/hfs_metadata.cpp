@@ -939,7 +939,8 @@ std::optional<std::vector<std::byte>> MetadataProvider::named_attribute(
     if (name == "com.apple.ResourceFork") {
         const auto sidecar = resource_sidecar(path);
         std::error_code error;
-        if (std::filesystem::is_regular_file(sidecar, error)) {
+        if (std::filesystem::is_regular_file(
+                std::filesystem::symlink_status(sidecar, error))) {
             const auto size = std::filesystem::file_size(sidecar, error);
             if (error || size == 0 ||
                 size > static_cast<std::uint64_t>(
@@ -962,8 +963,6 @@ std::optional<std::vector<std::byte>> MetadataProvider::named_attribute(
             [](std::byte value) { return value == std::byte { }; })) {
         return std::nullopt;
     }
-    if (result && result->empty())
-        return std::nullopt;
     return result;
 }
 

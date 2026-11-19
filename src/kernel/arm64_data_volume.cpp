@@ -5,6 +5,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "bsd/hfs_disk_device.hpp"
+#include "bsd/filesystem/guest_file_security.hpp"
 #include "bsd/posix_shared_memory.hpp"
 #include "bsd/support.hpp"
 #include "foundation/address_space64.hpp"
@@ -17,6 +18,8 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
 #include <limits>
 #include <span>
@@ -216,6 +219,245 @@ bool Arm64DarwinKernel::writable_guest_path(
     const auto& volume = hfs_volumes_.for_host_path(host);
     return volume.mount_point == "/private/var" &&
            (volume.mount_flags & mount_read_only) == 0;
+}
+
+bool Arm64DarwinKernel::guest_vnode_allows(
+    const hfs::Metadata& metadata, std::uint32_t mode) const
+{
+    if (process_->effective_uid == 0)
+        return (mode & X_OK) == 0 || (metadata.mode & 0111U) != 0;
+    if (process_->effective_uid == metadata.owner)
+        return ((metadata.mode >> 6U) & mode) == mode;
+    if (process_->effective_gid == metadata.group)
+        return ((metadata.mode >> 3U) & mode) == mode;
+    for (std::uint32_t index = 0; index < process_->groups.count(); ++index)
+        if (process_->groups.at(index, process_->effective_gid) == metadata.group)
+            return ((metadata.mode >> 3U) & mode) == mode;
+    return (metadata.mode & mode) == mode;
+}
+
+std::optional<std::vector<std::byte>> Arm64DarwinKernel::named_attribute_locked(
+    const hfs::Metadata& metadata, std::string_view name, bool follow) const
+{
+    const auto& overrides = shared_state_->hfs_named_attribute_overrides;
+    if (const auto inode = overrides.find(metadata.host_identity);
+        inode != overrides.end()) {
+        if (const auto found = inode->second.find(std::string { name });
+            found != inode->second.end())
+            return found->second;
+    }
+    return hfs_metadata_.named_attribute(
+        metadata.host_path, name, follow, metadata.host_descriptor);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
+    std::uint32_t number, const Arguments& args)
+{
+    using namespace darwin::extended_attribute;
+    const bool writing = number == darwin::syscall::set_extended_attribute;
+    const auto options = static_cast<std::uint32_t>(args[5]);
+    const auto permitted_options = writing ? no_follow | create | replace : no_follow;
+    if ((options & ~permitted_options) != 0 ||
+        (options & (create | replace)) == (create | replace))
+        return ReturnValue::failure(error::invalid_argument);
+    const bool follow = (options & no_follow) == 0;
+    const auto path = memory_.read_c_string(args[0], pathname_size);
+    if (!path)
+        return ReturnValue::failure(error::bad_address);
+    if (path->empty())
+        return ReturnValue::failure(error::no_entry);
+    const auto name = memory_.read_c_string(args[1], maximum_name_length + 1U);
+    if (!name)
+        return ReturnValue::failure(memory_.accessible(
+                   args[1], maximum_name_length + 1U, MemoryPermission::Read)
+                ? error::name_too_long : error::bad_address);
+    if (name->empty())
+        return ReturnValue::failure(error::invalid_argument);
+    if (name->starts_with("hfsfuse.") ||
+        (name->starts_with("com.apple.system.") &&
+         (writing || process_->effective_uid != 0 ||
+             *name != "com.apple.system.Security")))
+        return ReturnValue::failure(error::operation_not_permitted);
+
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const auto host = resolve_guest_path(*path, follow);
+    if (host.empty())
+        return ReturnValue::failure(error::permission_denied);
+    const auto apply_metadata = [&](hfs::Metadata& metadata) {
+        const auto& overrides = shared_state_->hfs_metadata_overrides;
+        const auto update = overrides.find(metadata.host_identity);
+        if (update != overrides.end())
+            hfs::MetadataProvider::apply_override(metadata, update->second);
+    };
+    if (process_->effective_uid != 0 && host != rootfs_) {
+        const auto relative = host.lexically_relative(rootfs_);
+        if (relative.empty() || *relative.begin() == "..")
+            return ReturnValue::failure(error::permission_denied);
+        auto parent = rootfs_;
+        for (const auto& component : relative) {
+            auto metadata = hfs_metadata_.query(parent, true, false);
+            if (!metadata)
+                return ReturnValue::failure(error::no_entry);
+            apply_metadata(*metadata);
+            if (!guest_vnode_allows(*metadata, X_OK))
+                return ReturnValue::failure(error::permission_denied);
+            parent /= component;
+        }
+    }
+    auto metadata = hfs_metadata_.query(host, follow, false);
+    if (!metadata)
+        return ReturnValue::failure(error::no_entry);
+    apply_metadata(*metadata);
+    if (writing && !writable_guest_path(host))
+        return ReturnValue::failure(readonly_filesystem);
+    if (!guest_vnode_allows(*metadata, writing ? W_OK : R_OK))
+        return ReturnValue::failure(error::permission_denied);
+
+    const auto existing = named_attribute_locked(*metadata, *name, follow);
+    const auto position = static_cast<std::uint32_t>(args[4]);
+    const auto value = args[2];
+    const auto size = args[3];
+    const bool resource = *name == resource_fork_name;
+    const bool size_query =
+        value == 0 || size == UINT64_MAX || size == UINT32_MAX;
+    if (position != 0 && !resource && (writing || !size_query))
+        return ReturnValue::failure(error::invalid_argument);
+    if (!writing) {
+        if (!existing)
+            return ReturnValue::failure(error::no_attribute);
+        if (size_query)
+            return { existing->size() };
+        if (position >= existing->size())
+            return { };
+        const auto remaining = existing->size() - position;
+        if (!resource && size < remaining)
+            return ReturnValue::failure(error::result_too_large);
+        const auto count = std::min<std::uint64_t>(size, remaining);
+        return memory_.copy_to_user(value, std::span { *existing }.subspan(position, count))
+                   ? ReturnValue { count }
+                   : ReturnValue::failure(error::bad_address);
+    }
+
+    if ((metadata->flags & 0x0006'0006U) != 0)
+        return ReturnValue::failure(error::operation_not_permitted);
+    if (metadata->object_type == 5U)
+        return ReturnValue::failure(error::not_supported);
+    if ((options & create) != 0 && existing)
+        return ReturnValue::failure(error::file_exists);
+    if ((options & replace) != 0 && !existing)
+        return ReturnValue::failure(error::no_attribute);
+    if ((size != 0 && value == 0) || size > maximum_io_size)
+        return ReturnValue::failure(error::invalid_argument);
+    if (*name == finder_info_name && size != 32U)
+        return ReturnValue::failure(error::result_too_large);
+    if (resource && metadata->object_type != 1U)
+        return ReturnValue::failure(error::operation_not_permitted);
+
+    std::vector<std::byte> incoming(static_cast<std::size_t>(size));
+    if (!incoming.empty() && !memory_.copy_out(value, incoming))
+        return ReturnValue::failure(error::bad_address);
+    if (resource) {
+        if (position > maximum_io_size || size > maximum_io_size - position)
+            return ReturnValue::failure(error::argument_list_too_long);
+        auto bytes = existing.value_or(std::vector<std::byte> { });
+        bytes.resize(std::max<std::size_t>(bytes.size(), position + size));
+        std::copy(incoming.begin(), incoming.end(), bytes.begin() + position);
+        const auto sidecar = hfs::MetadataProvider::resource_sidecar(host);
+        auto temporary = sidecar.string() + ".tmp-XXXXXX";
+        const auto fd = ::mkstemp(temporary.data());
+        if (fd < 0)
+            return ReturnValue::failure(file_error());
+        std::size_t written = 0;
+        while (written < bytes.size()) {
+            const auto count = ::write(fd, bytes.data() + written, bytes.size() - written);
+            if (count <= 0)
+                break;
+            written += static_cast<std::size_t>(count);
+        }
+        const auto closed = ::close(fd);
+        if (written != bytes.size() || closed != 0 ||
+            ::rename(temporary.c_str(), sidecar.c_str()) != 0) {
+            static_cast<void>(::unlink(temporary.c_str()));
+            return ReturnValue::failure(error::io);
+        }
+    } else if (!hfs::MetadataProvider::persist_named_attribute(*metadata, *name, incoming)) {
+        return ReturnValue::failure(file_error());
+    }
+
+    auto& named_overrides = shared_state_->hfs_named_attribute_overrides;
+    if (const auto overrides = named_overrides.find(metadata->host_identity);
+        overrides != named_overrides.end()) {
+        overrides->second.erase(*name);
+        if (overrides->second.empty())
+            named_overrides.erase(overrides);
+    }
+    auto& update = shared_state_->hfs_metadata_overrides[metadata->host_identity];
+    update.observe(*metadata);
+    update.change_time = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_stat_descriptor(
+    const Arguments& args)
+{
+    const auto basic = stat(339U, args);
+    if (basic.error != 0 || args[2] == 0)
+        return basic;
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    std::optional<std::vector<std::byte>> security;
+    const auto file = files_.find(signed_word(args[0]));
+    if (file != files_.end() && !file->second.description->posix_shared_memory) {
+        const auto metadata = hfs_metadata_.query(
+            file->second.path, true, false, file->second.descriptor());
+        if (metadata)
+            security = named_attribute_locked(
+                *metadata, bsd::file_security::attribute_name, true);
+    }
+    const auto capacity = security ? memory_.read64(args[3])
+                                   : std::optional<std::uint64_t> { 0 };
+    const auto size = security ? security->size() : 0U;
+    if (!capacity || !memory_.write64(args[3], size))
+        return ReturnValue::failure(error::bad_address);
+    if (security && *capacity >= size && !memory_.copy_to_user(args[2], *security))
+        return ReturnValue::failure(error::bad_address);
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
+    std::uint32_t operation, const Arguments& args)
+{
+    const auto file = files_.find(signed_word(args[0]));
+    if (file == files_.end() || file->second.description->posix_shared_memory)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    const auto& opened = file->second;
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    auto metadata = hfs_metadata_.query(opened.path, true, false, opened.descriptor());
+    if (!metadata)
+        return ReturnValue::failure(error::no_entry);
+    if (metadata->object_type != 1U && !S_ISDIR(metadata->mode))
+        return ReturnValue::failure(error::invalid_argument);
+    auto& overrides = shared_state_->hfs_metadata_overrides;
+    if (const auto update = overrides.find(metadata->host_identity);
+        update != overrides.end())
+        hfs::MetadataProvider::apply_override(*metadata, update->second);
+    if (operation == darwin::fcntl_command::get_protection_class)
+        return { metadata->data_protection_class };
+
+    const auto protection = static_cast<std::uint32_t>(args[2]);
+    if (!writable_guest_path(opened.path) ||
+        !guest_vnode_allows(*metadata, W_OK) || (metadata->flags & 0x0006'0006U) != 0)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    if (protection > 6U)
+        return ReturnValue::failure(error::invalid_argument);
+    hfs::MetadataOverride update;
+    update.data_protection_class = protection;
+    if (!hfs::MetadataProvider::persist_override(*metadata, update))
+        return ReturnValue::failure(file_error());
+    auto& cached = overrides[metadata->host_identity];
+    cached.data_protection_class.reset();
+    cached.observe(*metadata);
+    cached.change_time = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
+    return { };
 }
 
 // The data tree uses the same storage convention as FirmwareStorage: host

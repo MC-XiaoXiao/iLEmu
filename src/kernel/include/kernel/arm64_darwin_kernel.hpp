@@ -351,6 +351,13 @@ private:
         std::uint32_t type, std::uint32_t mode);
     ReturnValue fcntl(const Arguments& args);
     ReturnValue fileport(std::uint32_t number, const Arguments& args);
+    ReturnValue extended_attribute(std::uint32_t number, const Arguments& args);
+    ReturnValue extended_stat_descriptor(const Arguments& args);
+    ReturnValue file_protection(std::uint32_t operation, const Arguments& args);
+    [[nodiscard]] bool guest_vnode_allows(
+        const hfs::Metadata& metadata, std::uint32_t mode) const;
+    [[nodiscard]] std::optional<std::vector<std::byte>> named_attribute_locked(
+        const hfs::Metadata& metadata, std::string_view name, bool follow) const;
     ReturnValue mmap(const Arguments& args);
     ReturnValue posix_shared_memory(std::uint32_t number, const Arguments& args);
     ReturnValue sysctl(const Arguments& args);

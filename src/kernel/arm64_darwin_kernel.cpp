@@ -666,6 +666,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
                 DarwinFileGuard::descriptor_close_on_exec));
         return { };
     }
+    if (operation == fcntl_command::get_protection_class ||
+        operation == fcntl_command::set_protection_class)
+        return file_protection(operation, args);
+    if (operation == 51U) // F_FULLFSYNC
+        return mutate_file(95U, args);
     if (sockets_.contains(fd))
         return socket_fcntl(args);
     const auto found = files_.find(fd);
@@ -1697,6 +1702,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return sysctl(args);
     case 220:
         return getattrlist(args);
+    case darwin::syscall::get_extended_attribute:
+    case darwin::syscall::set_extended_attribute:
+        return extended_attribute(number, args);
     case 294:
         return ReturnValue::failure(shared_region_.check(args[0]));
     case 301: // psynch_mutexwait
@@ -1750,6 +1758,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 339:
     case 340:
         return stat(number, args);
+    case 343: // fstat64_extended
+        return extended_stat_descriptor(args);
     case 34:
         return change_file_flags(args);
     case 344:
