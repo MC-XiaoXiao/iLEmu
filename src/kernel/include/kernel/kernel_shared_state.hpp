@@ -132,7 +132,10 @@ class ProcessMembership {
 public:
     ProcessMembership() = default;
     ProcessMembership(const ProcessMembership& source)
-        : session { source.session }, group_ { source.group() } { }
+        : session { source.session }
+        , group_ { source.group() }
+        , login_name_ { source.login_name_ }
+    { }
     [[nodiscard]] std::uint32_t group() const
     {
         return group_.load(std::memory_order_relaxed);
@@ -141,11 +144,22 @@ public:
     {
         group_.store(group, std::memory_order_relaxed);
     }
+    // Fork shares the session login. setsid copies the current name into
+    // the new session. Callers hold mach_mutex for these operations.
+    const std::string& login_name() const { return *login_name_; }
+    void set_login_name(std::string name) { *login_name_ = std::move(name); }
+    void begin_session(std::uint32_t id)
+    {
+        login_name_ = std::make_shared<std::string>(*login_name_);
+        session = id;
+        join(id);
+    }
     // Session changes only for the calling task, under mach_mutex. Remote
     // group changes share that lock, but getpgrp needs no new lock or scan.
     std::uint32_t session { };
 private:
     std::atomic<std::uint32_t> group_ { };
+    std::shared_ptr<std::string> login_name_ { std::make_shared<std::string>() };
 };
 
 struct ProcessContext {

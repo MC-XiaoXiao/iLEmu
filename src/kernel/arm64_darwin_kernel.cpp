@@ -1446,6 +1446,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             apply_default_signal_actions();
         return ReturnValue::failure(status);
     }
+    case 49: // getlogin
+        return get_login(args[0], static_cast<std::uint32_t>(args[1]));
     case 50: // setlogin
         return set_login(args[0]);
     case 52: // sigpending

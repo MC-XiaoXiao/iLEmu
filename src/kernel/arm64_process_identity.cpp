@@ -21,6 +21,7 @@ namespace ilemu {
 
 namespace {
     namespace error = darwin::error;
+    constexpr std::size_t maximum_login_name = 255U;
 
     std::uint32_t change_process_id(std::uint32_t requested,
         bool privileged, bool replace_ids, std::uint32_t& real,
@@ -275,6 +276,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::create_session()
                              : ReturnValue::failure(result.error);
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::get_login(
+    std::uint64_t address, std::uint32_t length)
+{
+    std::array<std::byte, maximum_login_name> buffer { };
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto& name = process_->membership->login_name();
+        std::ranges::copy(
+            std::as_bytes(std::span { name.data(), name.size() }), buffer.begin());
+    }
+    const auto count = std::min<std::size_t>(length, buffer.size());
+    return memory_.copy_to_user(address, std::span { buffer }.first(count))
+               ? ReturnValue { }
+               : ReturnValue::failure(error::bad_address);
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_login(
     std::uint64_t address)
 {
@@ -283,7 +300,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_login(
         return ReturnValue::failure(error::operation_not_permitted);
 
     // Darwin 13's setlogin passes MAXLOGNAME - 1 bytes to copyinstr.
-    constexpr std::size_t login_buffer_size = 254;
+    constexpr auto login_buffer_size = maximum_login_name - 1U;
     auto name = memory_.read_c_string(address, login_buffer_size);
     if (!name) {
         const auto failure = memory_.accessible(address, login_buffer_size,
@@ -293,7 +310,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_login(
         return ReturnValue::failure(failure);
     }
 
-    process_->login_name = std::move(*name);
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    process_->membership->set_login_name(std::move(*name));
     return { };
 }
 
