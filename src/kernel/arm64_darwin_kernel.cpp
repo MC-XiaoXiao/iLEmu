@@ -1204,9 +1204,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         memory_.read32(args[0] + 8U) == vfs_no_remote_hang_oid[2];
     const bool kernel_limit = args[1] == 2 && *control == sysctl::control_kernel &&
         (*selector == sysctl::kernel_argmax || *selector == sysctl::kernel_clock_rate);
+    const bool process_arguments = *control == sysctl::control_kernel &&
+        *selector == sysctl::kernel_process_arguments2;
     // This VFS selector uses newp as the PID argument for both operations.
     const bool writing = args[4] != 0 && !name_lookup &&
-        !(no_remote_hang && args[2] != 0) && (!kernel_limit || args[5] != 0);
+        !(no_remote_hang && args[2] != 0) &&
+        (!(kernel_limit || process_arguments) || args[5] != 0);
     const auto operation = writing ? "sysctl-write" : "sysctl-read";
     if (const auto denied = bsd::sandbox::enforce(
             *shared_state_, process_->pid, { .operation = operation }))
@@ -1254,6 +1257,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (*control == sysctl::control_kernel) {
         if (*selector == sysctl::kernel_process)
             return sysctl_process_table(args);
+        if (process_arguments)
+            return sysctl_process_arguments(args);
         if (*selector == sysctl::kernel_hostname && args[1] == 2U)
             return sysctl_hostname(args);
     }

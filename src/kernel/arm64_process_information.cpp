@@ -8,6 +8,7 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <limits>
@@ -188,6 +189,70 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_process_table(
     return args[2] != 0U && copied < required
         ? ReturnValue::failure(error::no_memory)
         : ReturnValue { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_process_arguments(
+    const Arguments& args)
+{
+    namespace error = darwin::error;
+    namespace sysctl = darwin::sysctl;
+    constexpr auto argc_size = sizeof(std::uint32_t);
+    constexpr auto maximum_capacity =
+        sysctl::maximum_exec_argument_bytes + argc_size;
+    if (args[4] != 0 && args[5] != 0)
+        return ReturnValue::failure(error::operation_not_permitted);
+    if (args[1] < 3)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto target_pid = memory_.read32(args[0] + 8U);
+    if (!target_pid)
+        return ReturnValue::failure(error::bad_address);
+
+    const bool reading = args[2] != 0;
+    const auto capacity = args[3] != 0 ? memory_.read64(args[3])
+                                       : std::optional<std::uint64_t> { 0 };
+    if (!capacity)
+        return ReturnValue::failure(error::bad_address);
+    if (reading && (*capacity <= argc_size || *capacity > maximum_capacity))
+        return ReturnValue::failure(error::invalid_argument);
+
+    std::vector<std::byte> bytes;
+    std::size_t length = 0;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto target = shared_state_->processes.find(*target_pid);
+        if (target == shared_state_->processes.end() || target->second.exited ||
+            target->second.executable_path.empty())
+            return ReturnValue::failure(error::invalid_argument);
+        const auto& record = target->second;
+        // XNU checks the caller and target effective identities before copying
+        // any process strings. A sizing query returns only their aligned size.
+        const auto effective_uid = current_posix_identity().effective_uid;
+        if (reading && effective_uid != 0 &&
+            effective_uid != record.effective_uid)
+            return ReturnValue::failure(error::invalid_argument);
+        if (reading)
+            bytes = sysctl::encode_process_arguments2_64(
+                record.executable_path, record.arguments, record.environment);
+        else
+            length = sysctl::process_arguments2_64_size(
+                record.executable_path, record.arguments, record.environment);
+    }
+
+    if (reading) {
+        // A short buffer reads the suffix of the argument area below the
+        // downward-growing user stack top, with argc still at byte zero.
+        const auto count = std::min<std::size_t>(
+            *capacity - argc_size, bytes.size() - argc_size);
+        const std::span<const std::byte> data { bytes };
+        if (args[2] > std::numeric_limits<std::uint64_t>::max() - argc_size ||
+            !memory_.copy_to_user(args[2], data.first(argc_size)) ||
+            !memory_.copy_to_user(args[2] + argc_size, data.last(count)))
+            return ReturnValue::failure(error::bad_address);
+        length = argc_size + count;
+    }
+    if (args[3] != 0 && !memory_.write64(args[3], length))
+        return ReturnValue::failure(error::bad_address);
+    return { };
 }
 
 } // namespace ilemu

@@ -157,8 +157,16 @@ struct ObjectMetadata {
     std::string_view executable_path, std::span<const std::string> arguments,
     std::span<const std::string> environment);
 
-// KERN_PROCARGS2 inserts argc between the aligned executable path and argv.
+// Legacy ARM32 layout retained for the older guest profiles.
 [[nodiscard]] std::vector<std::byte> encode_process_arguments2(
+    std::string_view executable_path, std::span<const std::string> arguments,
+    std::span<const std::string> environment);
+
+// Darwin 13 returns a 32-bit argc followed by the aligned launch strings.
+[[nodiscard]] std::size_t process_arguments2_64_size(
+    std::string_view executable_path, std::span<const std::string> arguments,
+    std::span<const std::string> environment);
+[[nodiscard]] std::vector<std::byte> encode_process_arguments2_64(
     std::string_view executable_path, std::span<const std::string> arguments,
     std::span<const std::string> environment);
 

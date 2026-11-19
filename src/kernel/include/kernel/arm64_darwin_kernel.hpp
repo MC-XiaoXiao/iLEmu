@@ -459,6 +459,7 @@ private:
     ReturnValue sysctl(const Arguments& args);
     ReturnValue sysctl_network_statistics(const Arguments& args);
     ReturnValue sysctl_process_table(const Arguments& args);
+    ReturnValue sysctl_process_arguments(const Arguments& args);
     ReturnValue sysctl_hostname(const Arguments& args);
     ReturnValue sysctl_vfs_no_remote_hang(const Arguments& args);
     ReturnValue sysctl_thread_name(const Arguments& args);
