@@ -322,6 +322,7 @@ namespace {
 void CompatibilityKernel::apply_spawn_attributes(
     const SpawnAttributes& attributes)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     if (attributes.persona) {
         const auto& persona = *attributes.persona;
         process_.persona = persona.identity;
@@ -330,7 +331,6 @@ void CompatibilityKernel::apply_spawn_attributes(
         process_.effective_gid = persona.effective_gid;
         process_.groups = persona.groups;
         process_.login_name = persona.login;
-        const std::lock_guard lock { shared_state_->mach_mutex };
         auto& record = shared_state_->processes.at(process_.pid);
         record.persona = persona.identity;
         record.uid = record.effective_uid = persona.uid;

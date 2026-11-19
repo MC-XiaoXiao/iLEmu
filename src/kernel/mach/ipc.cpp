@@ -93,6 +93,7 @@ namespace {
 
 bool CompatibilityKernel::deliver_pending_mach(Cpu& cpu)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     std::lock_guard kernel_lock { mutex_ };
     return deliver_pending_mach_if_ready_locked(cpu, true);
 }
@@ -266,6 +267,7 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
 std::optional<std::size_t> CompatibilityKernel::pending_mach_receiver_processor(
     std::uint32_t object)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     std::lock_guard kernel_lock { mutex_ };
     return preferred_pending_mach_receiver_locked(object);
 }

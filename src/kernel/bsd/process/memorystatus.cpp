@@ -73,7 +73,6 @@ bool CompatibilityKernel::dispatch_bsd_memorystatus(
                     return true;
                 }
             }
-            std::lock_guard lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(pid);
             if (target == shared_state_->processes.end() ||
                 target->second.exited) {
@@ -94,7 +93,6 @@ bool CompatibilityKernel::dispatch_bsd_memorystatus(
     if (command == get_priority_list) {
         std::vector<std::array<std::uint32_t, 6>> entries;
         {
-            std::lock_guard lock { shared_state_->mach_mutex };
             for (const auto& [entry_pid, record] : shared_state_->processes) {
                 if (record.exited)
                     continue;

@@ -68,7 +68,6 @@ void CompatibilityKernel::dispatch_bsd_nexus_options(
             }
             if ((binding.flags & 1U) != 0U || ((binding.flags & 2U) != 0U &&
                     binding.executable == nexus::Identifier { })) {
-                const std::lock_guard lock { shared_state_->mach_mutex };
                 const auto process = shared_state_->processes.find(binding.process);
                 if (process == shared_state_->processes.end() || process->second.exited) {
                     bsd_error(cpu, darwin::error::no_such_process);

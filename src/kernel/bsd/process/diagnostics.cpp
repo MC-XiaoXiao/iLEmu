@@ -13,7 +13,7 @@ namespace ilemu {
 
 std::vector<ProcessSnapshot> CompatibilityKernel::process_snapshots() const
 {
-    const std::lock_guard lock { shared_state_->mach_mutex };
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     std::vector<ProcessSnapshot> snapshots;
     snapshots.reserve(shared_state_->processes.size());
     for (const auto& [pid, process] : shared_state_->processes) {

@@ -39,7 +39,6 @@ bool CompatibilityKernel::dispatch_bsd_process_policy(
         target_pid == 0 ? process_.pid : static_cast<std::uint32_t>(target_pid);
     std::uint32_t result { };
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto target = shared_state_->processes.find(resolved_pid);
         if (target_pid < 0 || target == shared_state_->processes.end() ||
             target->second.exited) {

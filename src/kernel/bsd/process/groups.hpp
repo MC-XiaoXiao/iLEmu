@@ -7,7 +7,7 @@
 
 namespace ilemu::kernel_bsd {
 // XNU792--3248 bsd/kern/kern_prot.c: getpgid and setsid. Callers hold
-// mach_mutex so membership publication and remote queries see one state.
+// ProcessTableBoundary so membership publication and remote queries see one state.
 class ProcessGroups {
 public:
     struct Result { std::uint32_t value { }; std::uint32_t error { }; };

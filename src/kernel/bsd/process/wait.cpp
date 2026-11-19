@@ -95,6 +95,7 @@ CompatibilityKernel::try_wait_locked(const PendingWait& request)
         shared_state_->processes.at(process_.pid).children_resource_usage.add(
             record.exit_resource_usage);
         shared_state_->processes.erase(child);
+        shared_state_->mark_process_display_snapshot_dirty_locked();
         // Reaping the final child wakes other waiters to return ECHILD.
         const bool no_children = std::none_of(shared_state_->processes.begin(),
             shared_state_->processes.end(), [this](const auto& entry) {
@@ -136,7 +137,6 @@ void CompatibilityKernel::dispatch_wait(Cpu& cpu, bool information)
         information ? 0U : registers[3], registers[information ? 3 : 2],
         cpu.processor_id(),
         information ? std::optional { registers[0] } : std::nullopt };
-    std::lock_guard lock { shared_state_->mach_mutex };
     if (const auto result = try_wait_locked(request)) {
         if (result->error)
             bsd_error(cpu, result->error);

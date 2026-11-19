@@ -2,7 +2,7 @@
 
 本记录对应分支 `perf/pseudo-kernel-xnu-20261116`。阶段 5 的 Mach IPC 锁细化、阶段 6 的 FileTable/kqueue、阶段 7 的 GuestCopyWindow/radix/fork COW 均已完成，Release/IPO 构建、定向回归和最终六轮 120 秒固件验收通过。最终中位数显示事件处理成本降低，第 151 个请求提前，但早期启动时间略增、RSS 增加；具体数字、工作量差异及语义边界均在下文保留。
 
-代码与测试仅写入 `/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository`，构建及日志保存在其上层工作树目录。最后将本文单独提交到主仓库 `docs/`；用户已有的键盘/输入文件和 dynarmic 子模块改动保持原样。XNU 源码及原始固件只读，未使用 stash、reset 或 push。
+代码与测试仅写入 `/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository`，构建及日志保存在其上层工作树目录。本文仅保留在本分支 `docs/`；不写入主仓库，用户已有的键盘/输入文件和 dynarmic 子模块改动保持原样。XNU 源码及原始固件只读，未使用 stash、reset 或 push。
 
 ## 提交与实现
 
@@ -273,3 +273,16 @@ profile 脚本保留 command、退出码、events 和 elapsed；当前版本另�
 启动参数为 activated、isolated network、headless、Vulkan、control-stdin、JIT profile off、catalog warming no-enqueue、perf summary/CPU phases。不用 `--ticks` 做功能或性能验收，该模式的 clock RPC 空转不能代表正常启动。scanout 只记录“首次日志记录”，没有真正第一帧计时。
 
 早期阶段原始依据包括 `build/validation/stage3{a,b,c,d}-commit-message.txt`、`stage4-commit-message.txt`、`stage5-commit-message.txt`、`historical-profile-summary.jsonl`，以及 `build/runs/<label>.{log,stdout,timings.json}`。构建和测试日志位于 `build/validation/`。这些构建/运行产物通常被 git 忽略，文档表格保留关键数字，复查时应保留相应本地产物。
+
+
+## V2 收尾：3.2 进程表与 waitq 的锁域
+
+进程表不再隐含地由 `mach_mutex` 保护。`ProcessTableBoundary` 使用独立的 `process_table_mutex`，覆盖 SVC dispatch、串行 runtime completion、信号/退出、fork/exec 发布和诊断快照。同步跨 task 回调继承同一线程已有的表事务，最外层边界发布显示快照。waitq、completion queue、线程等待记录仍只在既有串行内核边界操作；Child 的选择、copyout、reap 和唤醒共享进程表事务，对应 XNU `kern_exit.c` 中 child busy 选择到 reap 的所有权。
+
+锁序为 `process_table_mutex → DisplayState::mutex_ → mach_mutex`。方向 resolver 在持 display mutex 时，边界内直接读已拥有的进程表，边界外只读 atomic immutable snapshot，避免反向取表锁。快照只在进程成员、可执行路径或方向真正改变后重建。host 按钮和 receiver 查询先取表锁，再进入 graphics/device 锁域；host worker 不操作 waitq。`MobileFramebufferHle::finish_swap` 由 guest HLE entry 或串行 pending-call completion 调用；真实 renderer worker 只产生 host token，最后 present/handler 在 commit 侧消费。`replace_pixels/replace_surface/present` 的 resolver 无需依赖调用线程恰好串行。
+
+`set_frame_presented_handler` 先读取 `presented_frames()`，再取 Mach 锁；semantic handler 和 display-submission handler 同样先读取 display 值。全 `src/` Mach guard 作用域核对没有发现其内直接调用 DisplayState 方法。保留的 Mach guard 仅为混合 IPC/device/scheduler 状态；进程表查询自身不再需要它。逐点旧锁、新锁和保留原因见 [V2 锁清单](pseudo-kernel-v2-lock-audit.md)。
+
+初版 3.2 在 `build/validation/product-build` 完成 Release/IPO 产品链接和 `multiplex_waits.cpp`，120 秒 iPhone5,1 10A405 boot exit 0：175 个不同 check-in 请求，fork/vfork=95/4，spawn-setexec=90；fsck/SpringBoard/151 请求分别 2.890/13.653/52.054 秒。该轮仅为功能验证，未作加速结论。日志 `build/runs/goal-stage32-boot.*` 为本机未入库路径。最终表边界扩展后的验证另记。
+
+最终扩展版 3.2 产品链接及 multiplex 回归通过；120 秒 boot exit=0，175 个不同 check-in，fork/vfork=94/4，spawn-setexec=89；fsck/SpringBoard/151 请求为 2.771/13.864/49.730 秒。与初版的 95/4 相比少一次 fork（服务重启次数变化），未将两轮混为同一 workload。日志 `../runs/v2-stage32-final.*` 是本机路径；产品构建 `build/runs/goal-stage32-build4.log`，测试 `build/runs/goal-stage32-multiplex.log` 也为本机路径。

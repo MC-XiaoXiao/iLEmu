@@ -388,29 +388,43 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 // overlay publishes.
                 const auto foreground_scene = scenes->foreground_client_scene();
                 const auto active_scene = scenes->active_client_scene();
-                std::lock_guard lock { state->mach_mutex };
-                const auto owner = state->processes.find(owner_process_id);
+                const auto snapshot =
+                    ProcessTableBoundary::owns(*state)
+                        ? std::shared_ptr<const KernelSharedState::
+                              ProcessDisplaySnapshot> { }
+                        : state->process_display_snapshot.load(
+                              std::memory_order_acquire);
+                const auto process_display_state =
+                    [state, &snapshot](std::uint32_t process_id)
+                    -> std::optional<KernelSharedState::ProcessDisplayState> {
+                    if (snapshot) {
+                        const auto process = snapshot->find(process_id);
+                        if (process == snapshot->end())
+                            return std::nullopt;
+                        return process->second;
+                    }
+                    const auto process = state->processes.find(process_id);
+                    if (process == state->processes.end())
+                        return std::nullopt;
+                    return KernelSharedState::ProcessDisplayState {
+                        process->second.executable_path,
+                        process->second.display_orientation };
+                };
+                const auto owner = process_display_state(owner_process_id);
                 const auto owner_is_application =
-                    owner != state->processes.end() &&
-                    is_application_path(
-                        owner->second.executable_path);
+                    owner && is_application_path(owner->executable_path);
                 if (!owner_is_application && active_scene &&
                     active_scene->state == ClientSceneState::Active) {
-                    if (const auto client = state->processes.find(
-                            active_scene->client_process_id);
-                        client != state->processes.end()) {
-                        return client->second.display_orientation;
-                    }
+                    if (const auto client = process_display_state(
+                            active_scene->client_process_id))
+                        return client->orientation;
                 }
-                if (owner != state->processes.end()) {
-                    return owner->second.display_orientation;
-                }
+                if (owner)
+                    return owner->orientation;
                 if (foreground_scene) {
-                    if (const auto process = state->processes.find(
-                            foreground_scene->client_process_id);
-                        process != state->processes.end()) {
-                        return process->second.display_orientation;
-                    }
+                    if (const auto process = process_display_state(
+                            foreground_scene->client_process_id))
+                        return process->orientation;
                 }
                 return DisplayOrientation::Portrait;
             });
@@ -518,12 +532,13 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     mobile_framebuffer_hle_.set_scene_coordinator(scene_coordinator_);
     mobile_framebuffer_hle_.set_frame_presented_handler(
         [this](std::uint32_t process_id) {
+            const auto frame_sequence = display_state_->presented_frames();
             {
                 std::lock_guard lock { shared_state_->mach_mutex };
                 shared_state_->mark_foreground_transition_locked(
                     KernelSharedState::ForegroundTransitionMilestone::
                         DestinationFirstFrame,
-                    process_id, display_state_->presented_frames());
+                    process_id, frame_sequence);
             }
             graphics_services_input::complete_home_transition_after_present(
                 *shared_state_, process_id, scene_coordinator_.get());
@@ -591,6 +606,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         });
     thread_ports_.emplace(0, process_.thread_port);
     if (!parent) {
+        const ProcessTableBoundary process_table_boundary { *shared_state_ };
         if (!mach_task_identity::initialize_root(*shared_state_, process_)) {
             throw std::runtime_error {
                 "failed to initialize root Mach task identity"
@@ -614,6 +630,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         shared_state_->processes[process_.pid].syscall_counters =
             task_syscalls_;
         shared_state_->processes[process_.pid].vm_events = task_vm_events_;
+        shared_state_->mark_process_display_snapshot_dirty_locked();
+        shared_state_->publish_process_display_snapshot_locked();
     }
     memory_.set_task_vm_events(task_vm_events_);
     install_commpage();
@@ -755,6 +773,7 @@ void CompatibilityKernel::enqueue_system_button(const SystemButtonInput& input)
 std::optional<std::uint32_t>
 CompatibilityKernel::graphics_input_receiver_process_id() const
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     std::lock_guard lock { shared_state_->mach_mutex };
     const auto service = shared_state_->bootstrap_service_objects.find(
         std::string { graphics_services_input::system_event_service });
@@ -773,6 +792,7 @@ CompatibilityKernel::graphics_input_receiver_process_id() const
 void CompatibilityKernel::enqueue_system_button_impl(
     const SystemButtonInput& input, bool force_home_transition)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     const PerformanceLatencyScope latency { PerfLatencyKind::InputEnqueue };
     performance_counters().discard_pending_vsync_callbacks();
     bool wake_button_pressed_while_display_asleep = false;
@@ -971,6 +991,7 @@ std::vector<std::byte> CompatibilityKernel::take_baseband_output()
 
 bool CompatibilityKernel::refresh_display_scanout()
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     bool power_on = false;
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
@@ -1043,6 +1064,7 @@ bool CompatibilityKernel::owns_display_scanout() const
 
 void CompatibilityKernel::prepare_exec(std::size_t processor_id)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     process_.execution_policy->importance()->reset_legacy();
     abandon_file_io();
     signal_state_.exec(processor_id);
@@ -1341,6 +1363,7 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
     std::span<const std::byte> code_signature_entitlements,
     const MachOImage* dynamic_linker, const MachOImage* executable)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     process_image_ = guest_path;
     if (is_application_path(guest_path) &&
         guest_working_directory_ == std::filesystem::path { "/" }) {
@@ -1358,6 +1381,9 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
     if (name.size() > 16)
         name.resize(16);
     auto& record = shared_state_->processes[process_.pid];
+    const KernelSharedState::ProcessDisplayState prior_display_state {
+        record.executable_path, record.display_orientation
+    };
     const auto new_process_incarnation =
         record.incarnation == 0U || record.exited;
     record.parent_pid = process_.parent_pid;
@@ -1466,6 +1492,10 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         KernelSharedState::GraphicsInputAbi::LegacyMouse;
     if (record.arguments.empty())
         record.arguments.push_back(record.executable_path);
+    if (prior_display_state.executable_path != record.executable_path ||
+        prior_display_state.orientation != record.display_orientation) {
+        shared_state_->mark_process_display_snapshot_dirty_locked();
+    }
     {
         std::lock_guard lock { shared_state_->mach_mutex };
         auto& events = shared_state_->process_kevent_states[process_.pid];
@@ -1474,12 +1504,14 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
             events.exec_generation = 1U;
         events.events.signal();
     }
+    shared_state_->publish_process_display_snapshot_locked();
 }
 
 void CompatibilityKernel::set_process_arguments(
     const std::vector<std::string>& arguments,
     const std::vector<std::string>& environment)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     auto& record = shared_state_->processes[process_.pid];
     record.arguments = arguments;
     record.environment = environment;
@@ -1508,6 +1540,7 @@ std::optional<std::uint32_t> CompatibilityKernel::import_descriptor(
 
 bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     const PerformanceLatencyScope latency { PerfLatencyKind::KernelEventDelivery,
         performance_counters().cpu_source_diagnostics_enabled() };
     std::lock_guard lock { mutex_ };
@@ -1548,6 +1581,7 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
 
 void CompatibilityKernel::service_pending_events()
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     const PerformanceLatencyScope latency { PerfLatencyKind::KernelEventPoll,
         performance_counters().cpu_source_diagnostics_enabled() };
     EventPollDiagnostics poll_diagnostics { output_ };
@@ -2045,6 +2079,7 @@ void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
 
 void CompatibilityKernel::service_time_dependent_devices(std::uint64_t deadline)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     const auto next_service_deadline = next_timer_deadline();
     if (!next_service_deadline || *next_service_deadline > deadline)
         return;
@@ -2220,6 +2255,7 @@ void CompatibilityKernel::inherit_process_state(
     const CompatibilityKernel& parent, std::uint32_t child_pid,
     ProcessInheritance inheritance, std::size_t parent_processor)
 {
+    const ProcessTableBoundary process_table_boundary { *parent.shared_state_ };
     const auto inherit_fork_state = inheritance == ProcessInheritance::Fork;
     shared_state_ = parent.shared_state_;
     hfs_metadata_ = parent.hfs_metadata_;
@@ -2346,6 +2382,8 @@ void CompatibilityKernel::inherit_process_state(
             };
         }
     }
+    // The runtime fork/spawn callback runs synchronously under the parent's
+    // ProcessTableBoundary, including this child record publication.
     const auto parent_record =
         shared_state_->processes.find(parent.process_.pid);
     auto child_record = parent_record != shared_state_->processes.end()
@@ -2389,7 +2427,15 @@ void CompatibilityKernel::inherit_process_state(
     if (child_record.command.empty())
         child_record.command = "unknown";
     userland_hle_.set_process_incarnation(child_record.incarnation);
+    const auto previous_child = shared_state_->processes.find(child_pid);
+    const auto display_state_changed =
+        previous_child == shared_state_->processes.end() ||
+        previous_child->second.executable_path != child_record.executable_path ||
+        previous_child->second.display_orientation !=
+            child_record.display_orientation;
     shared_state_->processes[child_pid] = std::move(child_record);
+    if (display_state_changed)
+        shared_state_->mark_process_display_snapshot_dirty_locked();
     if (shared_state_->sandbox_extensions)
         shared_state_->sandbox_extensions->fork_process(parent.process_.pid, child_pid);
 }
@@ -2401,6 +2447,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
         dispatch_mach_clock_trap(cpu, 3);
         return;
     }
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     const SvcDispatchDiagnostics diagnostics { output_, process_.pid, cpu,
         svc_immediate };
     if (svc_immediate == 0x80U &&

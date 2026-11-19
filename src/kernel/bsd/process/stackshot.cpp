@@ -19,7 +19,6 @@ diagnostic_snapshot::Task CompatibilityKernel::capture_diagnostic_task(std::uint
 {
     diagnostic_snapshot::Task result { };
     {
-        const std::lock_guard lock { shared_state_->mach_mutex };
         const auto& record = shared_state_->processes.at(pid);
         result.pid = pid;
         result.unique_id = record.incarnation;

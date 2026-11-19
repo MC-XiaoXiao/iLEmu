@@ -42,7 +42,6 @@ void CompatibilityKernel::complete_fork(Cpu& cpu, bool vfork)
     performance_counters().record_fork();
     if (vfork) {
         // Preserve the existing private-address-space vfork model.
-        const std::lock_guard mach_lock { shared_state_->mach_mutex };
         shared_state_->processes.at(*child).in_vfork = true;
     }
     output_.write(std::string { "[process] " } + (vfork ? "vfork" : "fork") +

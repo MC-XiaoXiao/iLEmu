@@ -143,6 +143,7 @@ void CompatibilityKernel::notify_orphaned_process_groups(
 void CompatibilityKernel::exit_process(
     std::uint32_t status, std::uint32_t signal)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     process_.execution_policy->importance()->retire();
     if (process_.exited)
         return;
@@ -317,7 +318,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         return;
     case darwin::syscall::get_process_group_id:
     case darwin::syscall::get_session_id: {
-        const std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto result = kernel_bsd::ProcessGroups::query(*shared_state_,
             process_.pid, registers[0], number == darwin::syscall::get_session_id);
         if (result.error) bsd_error(cpu, result.error);
@@ -335,7 +335,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         const auto target_is_live = [&](std::uint32_t pid) {
             if (pid == 0 || pid == process_.pid)
                 return true;
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(pid);
             return target != shared_state_->processes.end() &&
                    !target->second.exited;
@@ -343,7 +342,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         const auto target_priority = [&](std::uint32_t pid) {
             if (pid == 0 || pid == process_.pid)
                 return process_.nice_value;
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(pid);
             return target == shared_state_->processes.end()
                        ? std::int32_t { }
@@ -363,7 +361,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
                                   ? process_.membership->group()
                                   : process_.uid)
                          : who;
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             for (const auto& [pid, record] : shared_state_->processes) {
                 const auto matches =
                     which == darwin::resource::priority_process_group
@@ -557,7 +554,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
             process_.thread_base_priority =
                 xnu::scheduler::default_base_priority - process_.nice_value;
             {
-                std::lock_guard mach_lock { shared_state_->mach_mutex };
                 if (const auto record =
                         shared_state_->processes.find(process_.pid);
                     record != shared_state_->processes.end()) {
@@ -624,7 +620,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         if (registers[0] == darwin::resource::rusage_self) {
             usage = collect_resource_usage();
         } else {
-            std::lock_guard lock { shared_state_->mach_mutex };
             usage = shared_state_->processes.at(process_.pid).children_resource_usage;
         }
         if (!usage.copyout(memory_, registers[1])) {
@@ -708,7 +703,6 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         kernel_bsd::ProcessGroups::Result result;
         std::vector<std::uint32_t> orphaned;
         {
-            const std::lock_guard mach_lock { shared_state_->mach_mutex };
             const kernel_bsd::JobControlTransition job_control { *shared_state_ };
             result = number == 147U
                 ? kernel_bsd::ProcessGroups::create_session(*shared_state_, process_)

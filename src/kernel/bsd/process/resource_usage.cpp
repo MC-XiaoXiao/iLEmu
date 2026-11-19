@@ -80,12 +80,12 @@ void CompatibilityKernel::record_bsd_sleep()
 {
     // XNU _sleep charges entry, even if a signal or wake races the block.
     // Host polling and Mach thread_block paths must not call this hook.
-    std::lock_guard lock { shared_state_->mach_mutex };
     ++shared_state_->processes.at(process_.pid).voluntary_context_switches;
 }
 
 ProcessResourceUsage CompatibilityKernel::collect_resource_usage() const
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     const auto statistics = task_statistics_query_
         ? task_statistics_query_(process_.pid, true) : std::nullopt;
     const auto peak =
@@ -96,7 +96,6 @@ ProcessResourceUsage CompatibilityKernel::collect_resource_usage() const
             : 0U;
     auto usage = ProcessResourceUsage::from_task(
         statistics.value_or(XnuTaskStatistics { }), peak);
-    std::lock_guard lock { shared_state_->mach_mutex };
     usage.set_context_switches(
         shared_state_->processes.at(process_.pid).voluntary_context_switches,
         statistics &&

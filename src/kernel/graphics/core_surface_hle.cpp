@@ -87,7 +87,6 @@ namespace {
     {
         if (!shared_state)
             return std::nullopt;
-        std::lock_guard lock { shared_state->mach_mutex };
         const auto process = shared_state->processes.find(process_id);
         return process == shared_state->processes.end()
                    ? std::nullopt

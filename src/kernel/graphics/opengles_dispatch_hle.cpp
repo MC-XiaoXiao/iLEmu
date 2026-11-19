@@ -513,7 +513,6 @@ bool OpenGlesDispatchHle::has_priority_entitlement(UserlandHleCall& call) const
 {
     if (!owner_.shared_state_)
         return false;
-    const std::lock_guard lock { owner_.shared_state_->mach_mutex };
     return CodeSignature::has_boolean_entitlement(
         owner_.shared_state_->processes.at(call.process_id()).code_signature_entitlements,
         "com.apple.private.allow-explicit-graphics-priority");

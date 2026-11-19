@@ -99,7 +99,6 @@ try {
     const auto output_geometry = display_->geometry();
     std::optional<ApplicationDisplay> profile;
     if (shared_state_) {
-        std::lock_guard lock { shared_state_->mach_mutex };
         const auto process = shared_state_->processes.find(call.process_id());
         if (process != shared_state_->processes.end())
             profile = process->second.application_display;

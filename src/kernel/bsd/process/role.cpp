@@ -17,7 +17,6 @@ bool CompatibilityKernel::dispatch_bsd_process_role(Cpu& cpu, std::uint32_t numb
         return true;
     }
     const auto pid = args[1] == 0U ? process_.pid : args[1];
-    std::lock_guard lock { shared_state_->mach_mutex };
     const auto target = shared_state_->processes.find(pid);
     if (target == shared_state_->processes.end() || target->second.exited) {
         bsd_error(cpu, darwin::error::no_such_process);

@@ -43,7 +43,6 @@ void CompatibilityKernel::dispatch_bsd_nexus(Cpu& cpu, std::uint32_t number)
         }
         std::array<bool, 5> privileges;
         {
-            const std::lock_guard lock { shared_state_->mach_mutex };
             const auto& entitlements =
                 shared_state_->processes.at(process_.pid).code_signature_entitlements;
             constexpr std::array entitlement_names {

@@ -80,7 +80,6 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
         std::uint32_t error { };
         std::uint32_t result { };
         {
-            std::lock_guard lock { shared_state_->mach_mutex };
             const auto target = target_pid > 0
                 ? shared_state_->processes.find(static_cast<std::uint32_t>(target_pid))
                 : shared_state_->processes.end();
@@ -170,7 +169,6 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
                 output[offset + byte] = static_cast<std::byte>(value >> (8U * byte));
         };
         {
-            std::lock_guard lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(
                 static_cast<std::uint32_t>(target_pid));
             if (target_pid <= 0 || target == shared_state_->processes.end()) {
@@ -230,7 +228,6 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
                     static_cast<std::byte>(value >> (8U * index));
         };
         {
-            std::lock_guard lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(
                 static_cast<std::uint32_t>(target_pid));
             if (target_pid <= 0 || target == shared_state_->processes.end() ||
@@ -291,7 +288,6 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
 
     std::string executable_path;
     {
-        std::lock_guard lock { shared_state_->mach_mutex };
         const auto target = target_pid > 0
                                 ? shared_state_->processes.find(
                                       static_cast<std::uint32_t>(target_pid))

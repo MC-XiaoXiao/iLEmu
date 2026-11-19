@@ -14,6 +14,32 @@ int main()
 {
     using namespace ilemu;
     using namespace darwin::kqueue;
+    // Nested runtime callbacks share one table transaction. Host readers
+    // cannot take the table lock until its change-published view is ready.
+    {
+        KernelSharedState table { DarwinGeneration::Ios6 };
+        const auto before = table.process_display_snapshot.load();
+        {
+            const ProcessTableBoundary outer { table };
+            table.processes[42].executable_path = "/test";
+            table.mark_process_display_snapshot_dirty_locked();
+            {
+                const ProcessTableBoundary callback { table };
+                assert(ProcessTableBoundary::owns(table));
+            }
+            assert(table.process_display_snapshot.load() == before);
+            std::thread host_reader { [&] {
+                assert(!ProcessTableBoundary::owns(table));
+                assert(!table.process_table_mutex.try_lock());
+                assert(table.process_display_snapshot.load() == before);
+            } };
+            host_reader.join();
+        }
+        const auto published = table.process_display_snapshot.load();
+        assert(published != before && published->at(42).executable_path == "/test");
+        { const ProcessTableBoundary unchanged { table }; }
+        assert(table.process_display_snapshot.load() == published);
+    }
     const auto fixture = std::filesystem::path {"build/validation/multiplex-rootfs"};
     std::filesystem::create_directories(fixture);
     AddressSpace memory;

@@ -32,7 +32,6 @@ std::uint32_t query_ledger(AddressSpace& memory, KernelSharedState& state,
             return darwin::error::invalid_argument;
     }
     if (command != template_info) {
-        std::lock_guard lock { state.mach_mutex };
         const auto target = state.processes.find(argument1);
         if (target == state.processes.end() || target->second.exited)
             return darwin::error::no_such_process;
@@ -50,7 +49,6 @@ std::uint32_t control(AddressSpace& memory, KernelSharedState& state,
 {
     // XNU proc_rlimit_control uses an explicit PID, including for self.
     {
-        std::lock_guard lock { state.mach_mutex };
         const auto target = state.processes.find(pid);
         if (target == state.processes.end() || target->second.exited)
             return darwin::error::no_such_process;

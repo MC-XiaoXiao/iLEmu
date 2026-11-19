@@ -802,6 +802,12 @@ struct KernelSharedState {
             std::make_shared<ProcessExecutionPolicy>()
         };
     };
+    struct ProcessDisplayState {
+        std::string executable_path;
+        DisplayOrientation orientation { DisplayOrientation::Portrait };
+    };
+    using ProcessDisplaySnapshot =
+        std::map<std::uint32_t, ProcessDisplayState>;
     struct ProcessKeventState {
         std::uint64_t exec_generation { };
         std::uint64_t exit_generation { };
@@ -1923,7 +1929,37 @@ struct KernelSharedState {
     std::vector<std::string> package_extensions;
     PersonaRegistry personas;
     nexus::Registry nexus_registry;
+    // Nested locks follow process_table_mutex -> DisplayState::mutex_ ->
+    // mach_mutex. ProcessTableBoundary serializes SVC, runtime completion,
+    // fork/exec and process diagnostics; Child waitq events share this
+    // boundary. Display callbacks outside that boundary use the
+    // immutable view below.
+    std::mutex process_table_mutex;
     std::map<std::uint32_t, ProcessRecord> processes;
+    std::atomic<std::shared_ptr<const ProcessDisplaySnapshot>>
+        process_display_snapshot {
+            std::make_shared<const ProcessDisplaySnapshot>()
+    };
+    bool process_display_snapshot_dirty { };
+    void mark_process_display_snapshot_dirty_locked()
+    {
+        process_display_snapshot_dirty = true;
+    }
+    void publish_process_display_snapshot_locked()
+    {
+        if (!process_display_snapshot_dirty)
+            return;
+        auto snapshot = std::make_shared<ProcessDisplaySnapshot>();
+        for (const auto& [pid, process] : processes) {
+            snapshot->emplace(pid, ProcessDisplayState {
+                process.executable_path, process.display_orientation });
+        }
+        process_display_snapshot.store(
+            std::shared_ptr<const ProcessDisplaySnapshot> {
+                std::move(snapshot) },
+            std::memory_order_release);
+        process_display_snapshot_dirty = false;
+    }
     // EVFILT_PROC is edge-triggered and may outlive the process-table zombie.
     // Retain compact per-PID generations so an exec/exit between kevent
     // registration and the next scheduler poll cannot be lost.
@@ -2256,6 +2292,10 @@ struct KernelSharedState {
             foreground_transition_timestamp_locked();
     }
 
+    // Serializes Mach task/port transactions and the device/scheduler state
+    // that still shares this legacy lock. Process-table and wait-queue access
+    // use the SVC boundary instead. If DisplayState::mutex_ is also needed,
+    // acquire it before mach_mutex.
     std::mutex mach_mutex;
     std::shared_ptr<bsd::sandbox::Extensions> sandbox_extensions;
     mutable std::mutex socket_mutex;

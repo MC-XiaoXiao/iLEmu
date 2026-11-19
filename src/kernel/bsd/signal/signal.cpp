@@ -105,7 +105,6 @@ bool CompatibilityKernel::transition_signal_stop(bool stopped, std::uint32_t sig
 {
     bool changed = false;
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto record = shared_state_->processes.find(process_.pid);
         if (record != shared_state_->processes.end() && !record->second.exited) {
             auto& state = record->second;
@@ -130,6 +129,7 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
     std::uint32_t signal, std::optional<std::size_t> processor,
     std::uint32_t sender_pid, std::uint32_t sender_uid)
 {
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     if (signal == 0 || signal >= darwin::signal::count)
         return signal == 0 ? 0U : darwin::error::invalid_argument;
     if (process_.exited)
@@ -484,7 +484,6 @@ void CompatibilityKernel::dispatch_bsd_signal(Cpu& cpu, std::uint32_t number)
                targets.end()) {
         bool signal_stopped = false;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto record = shared_state_->processes.find(process_.pid);
             signal_stopped = record != shared_state_->processes.end() &&
                              record->second.signal_stopped;

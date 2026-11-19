@@ -63,6 +63,7 @@
 #include "kernel/kernel_control.hpp"
 #include "kernel/kevent_wire.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/process_table_boundary.hpp"
 #include "mach/mig_kobject_routes.hpp"
 #include "kernel/mach_arm_thread_abi.hpp"
 #include "kernel/mach_exception_delivery.hpp"
@@ -455,6 +456,7 @@ public:
     void note_foreground_transition_content_change(
         std::uint32_t process_id, std::uint64_t content_revision)
     {
+        const ProcessTableBoundary process_table_boundary { *shared_state_ };
         std::lock_guard lock { shared_state_->mach_mutex };
         shared_state_->note_foreground_transition_content_change_locked(
             process_id, content_revision);
@@ -462,6 +464,7 @@ public:
     void record_foreground_transition_display_submission(
         std::uint32_t process_id, std::uint64_t frame_sequence)
     {
+        const ProcessTableBoundary process_table_boundary { *shared_state_ };
         if (process_id == 0U)
             return;
         const auto content_revision = display_state_->content_revision();

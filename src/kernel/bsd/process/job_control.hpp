@@ -11,7 +11,7 @@ namespace ilemu::kernel_bsd {
 // XNU kern_proc.c fixjobc/orphanpg: only a transition from a qualified
 // group to an orphaned group signals stopped jobs. Snapshot around the
 // whole mutation, matching enterpgrp's increment-before-decrement ordering.
-// Callers hold mach_mutex; signal delivery happens after releasing it.
+// Callers own ProcessTableBoundary; signal delivery shares that boundary.
 class JobControlTransition {
 public:
     explicit JobControlTransition(const KernelSharedState& state)

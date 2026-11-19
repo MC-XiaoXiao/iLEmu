@@ -36,7 +36,6 @@ void CompatibilityKernel::dispatch_bsd_code_signing(
     }
     std::vector<std::byte> payload;
     {
-        const std::lock_guard lock { shared_state_->mach_mutex };
         const auto target = shared_state_->processes.find(target_pid);
         if (target == shared_state_->processes.end() || target->second.exited) {
             bsd_error(cpu, darwin::error::no_such_process);

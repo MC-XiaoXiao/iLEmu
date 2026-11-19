@@ -26,7 +26,6 @@ void CompatibilityKernel::dispatch_bsd_process_sockets(Cpu& cpu)
         return;
     }
     {
-        std::lock_guard lock { shared_state_->mach_mutex };
         const auto target = shared_state_->processes.find(target_pid);
         if (target == shared_state_->processes.end() || target->second.exited ||
             (process_.effective_uid != 0U && target_pid != process_.pid &&
