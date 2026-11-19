@@ -510,7 +510,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
                                : check_seatbelt_vnode(label, operation, host, metadata->mode);
     if (denied)
         return ReturnValue::failure(denied);
-    if (writing && !writable_guest_path(host))
+    if (writing && (!writable_guest_path(host) || !writable_guest_path(live)))
         return ReturnValue::failure(readonly_filesystem);
     if (!guest_vnode_allows(*metadata, writing ? W_OK : R_OK))
         return ReturnValue::failure(error::permission_denied);
