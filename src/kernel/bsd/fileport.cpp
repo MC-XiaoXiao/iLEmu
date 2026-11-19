@@ -54,6 +54,10 @@ void CompatibilityKernel::dispatch_bsd_fileport(
             bsd_error(cpu, darwin::error::no_memory);
             return;
         }
+        {
+            const auto port = shared_state_->mach_port_objects.lock(object);
+            port->fileport = std::make_shared<Fileport>(Fileport { transfer->glob });
+        }
         const auto name = shared_state_->mach_namespaces.copyout(
             process_.pid, object, send_right);
         if (!name) {
@@ -61,16 +65,11 @@ void CompatibilityKernel::dispatch_bsd_fileport(
             bsd_error(cpu, darwin::error::no_memory);
             return;
         }
-        const auto [fileport, inserted] =
-            shared_state_->mach_fileports.emplace(object, std::move(*transfer));
-        if (!inserted || !memory_.write32(output_address, *name)) {
-            if (inserted)
-                shared_state_->mach_fileports.erase(fileport);
+        if (!memory_.write32(output_address, *name)) {
             static_cast<void>(
                 shared_state_->mach_namespaces.destroy_name(process_.pid, *name));
             static_cast<void>(shared_state_->mach_port_objects.erase(object));
-            bsd_error(cpu, inserted ? bsd_support::bad_address
-                                    : darwin::error::no_memory);
+            bsd_error(cpu, bsd_support::bad_address);
             return;
         }
         bsd_success(cpu, 0);
@@ -83,12 +82,15 @@ void CompatibilityKernel::dispatch_bsd_fileport(
         bsd_error(cpu, bsd_support::invalid_argument);
         return;
     }
-    const auto fileport = shared_state_->mach_fileports.find(entry->object);
-    if (fileport == shared_state_->mach_fileports.end()) {
+    const auto fileport = [&] {
+        const auto port = shared_state_->mach_port_objects.lock(entry->object);
+        return port ? port->fileport : std::shared_ptr<Fileport> { };
+    }();
+    if (!fileport) {
         bsd_error(cpu, bsd_support::invalid_argument);
         return;
     }
-    const auto descriptor = import_descriptor(fileport->second);
+    const auto descriptor = import_descriptor(KernelSharedState::DescriptorTransfer { fileport->glob });
     if (!descriptor) {
         bsd_error(cpu, 24); // EMFILE
         return;

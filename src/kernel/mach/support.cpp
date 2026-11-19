@@ -692,7 +692,6 @@ namespace mach_support {
         cancel_clock_alarms_locked(state, object);
         state.mach_memory_entries.erase(object);
         state.mach_vouchers.erase(object);
-        state.mach_fileports.erase(object);
         state.iokit_iterators.erase(object);
         // Every IOServiceClose and receive-right teardown converges here.
         // Retire display timer registrations before erasing the generic
@@ -750,7 +749,11 @@ namespace mach_support {
     void release_unreferenced_fileport_locked(
         KernelSharedState& state, std::uint32_t object)
     {
-        if (!state.mach_fileports.contains(object) ||
+        const auto is_fileport = [&] {
+            const auto port = state.mach_port_objects.lock(object);
+            return port && static_cast<bool>(port->fileport);
+        }();
+        if (!is_fileport ||
             state.mach_namespaces.right_reference_count(
                 object, xnu::ipc::Right::Send) != 0) {
             return;
@@ -765,7 +768,6 @@ namespace mach_support {
             kernel_hold->second != 0) {
             return;
         }
-        state.mach_fileports.erase(object);
         remove_port_object_locked(state, object);
     }
 

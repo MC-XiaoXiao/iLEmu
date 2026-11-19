@@ -304,3 +304,15 @@ XNU 对照为 `sys_ulock.c::ulock_resolve_owner` 的当前 task thread capabilit
 逐点清单（旧锁 → 新锁均为无局部锁 → 无局部锁，沿用串行内核边界）：`kernel.hpp:1402,1432,1443` 删除集合、补用途注释与目标位查询；`kernel.cpp:1139,1551,1565,2499` 分别清 exec 位和限制三个消费入口；`mach/thread/abort.cpp:33,46` 目标位生产/消费；`mach/thread/continuations.cpp:53` 线程退休清位。回归 `tests/kernel/multiplex_waits.cpp` 检查 entry 尚未发布 continuation 的 abort 能跨另一线程 SVC 保留，随后只中断目标 poll 并清位。
 
 验证：Release/IPO 产品链接及 multiplex 回归通过。120 秒 fresh iPhone5,1 10A405 boot exit=0，175 check-ins，fork/vfork=94/4，spawn=89；fsck/SpringBoard/151=3.157/14.106/48.873s。与 3.1 的 94/4 一致；此单轮只验证功能。`build/runs/goal-stage33-*`、`../runs/v2-stage33-final.*` 为本机路径。
+
+## V2 收尾：3.4 fileport 所有权与 KNOTE 生产者
+
+`DescriptorTransfer::glob` 已是 `shared_ptr<FileGlob>`。本项进一步删除按 Mach object id 索引的并行 `mach_fileports` map：`PortObject::fileport` 的 typed payload 直接持 fileglob，对应 XNU `kern_descrip.c::fileport_makeport` 的 fg_ref/fileport_alloc 与 `fileport_releasefg`。payload 不属于诊断用 `PortObjectInfo`，因此 lookup 快照不会延长文件引用。makeport 在现有 port/mqueue 锁内发布 payload，再释放锁做 namespace copyout；makefd 先做 namespace lookup，再在 port 锁内取得 payload 引用，锁外安装 fd。普通 rights、inflight 与 kernel-held send references 仍决定 port 回收；最终 port 对象释放 payload，已导入 fd 单独保活 fileglob。
+
+逐点锁清单：`bsd/fileport.cpp:57,85` 原来是串行边界上的无局部锁 map 操作，现为既有 port/mqueue 锁内的 payload 写入/快照；namespace 与 port 操作顺序执行，没有 port → namespace 嵌套。`mach/support.cpp:752` 从无局部锁的 map membership 改为短 port 锁查询，释放后再查 namespace/reference 与回收；`:641` 原有 port table erase 现在同时释放 payload，删除原 `:695,:768` 并行表清理。`kernel_shared_state.hpp:1804` 删除并行表、`:2323` 定义 fileglob payload；`mach_port_object.hpp:124` 以现有 mqueue 锁保护 typed payload。没有新 mutex。
+
+六类来源均有 activate 生产者：`host_socket_waits.cpp:23–57` 用 knote activator 订阅 IoEventSource/host sampled 事件，并调度 deadline；`multiplex_waits.cpp:83` 把 socket/pipe endpoint queue、vnode watch、process events 和 Mach mqueue/set 事件接入这些 subscriptions。socket/pipe 的 byte write 在 `bsd/socket.cpp:205,1323` / `bsd/descriptor_memory.cpp:580` signal receive queue，final endpoint close 在 `kernel_shared_state.hpp:2344` signal peer；vnode generation registry publish 驱动 watch；proc 的 exec/exit producer signal process events；timer 由 `KnoteQueue::take_active` 的 deadline index 激活；Mach enqueue/topology change signal port/set 的队列事件。未添加全表扫描。
+
+`file_table_kevent.cpp` 在已有 proc/timer 用例外补上空闲 socket、pipe、vnode、Mach port 的状态转换；fileport 用例验证 close 原 fd 后保活、makefd 的 FD_CLOEXEC 与同一 glob、kernel-held send 延迟销毁、port 销毁后 imported fd 保活，最后 close 激活 pipe reader。host socket sampled 与 Mach port-set topology 另由 multiplex 回归覆盖。
+
+验证：Release/IPO 产品链接和 file-table 回归通过。120 秒 fresh iPhone5,1 10A405 boot exit=0，175 check-ins，fork/vfork=96/4，spawn=91；fsck/SpringBoard/151=2.645/13.450/49.093s。3.3 为 94/4；差异如有来自该轮服务重启，单轮不作性能结论。`build/runs/goal-stage34-*`、`../runs/v2-stage34-final.*` 为本机路径。

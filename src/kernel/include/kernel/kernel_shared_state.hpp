@@ -1801,7 +1801,6 @@ struct KernelSharedState {
     // BSD fileports are send-only Mach objects whose payload is a transferable
     // open-file description. The key is the global object identifier; access
     // belongs to the serial kernel boundary.
-    std::map<std::uint32_t, DescriptorTransfer> mach_fileports;
     // Deadline ordering makes the scheduler lookup constant-time.
     std::multimap<std::uint64_t, ClockAlarm> clock_alarms;
     std::map<std::pair<std::uint32_t, std::uint32_t>, MachNotificationRequest>
@@ -2317,6 +2316,12 @@ struct KernelSharedState {
     std::shared_ptr<HostCompletionQueue> file_rename_host_completions {
         std::make_shared<HostCompletionQueue>() };
     std::shared_ptr<HostFileMappingPreparer> file_mapping_preparer;
+};
+
+// XNU kern_descrip.c: fileport_alloc(fg) takes the reference released by
+// fileport_releasefg when the port's final right/reference is retired.
+struct Fileport {
+    std::shared_ptr<KernelSharedState::FileGlob> glob;
 };
 
 // Queue mutations are protected by KernelSharedState::socket_mutex. Queue

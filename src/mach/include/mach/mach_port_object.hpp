@@ -24,6 +24,8 @@
 #include <optional>
 #include <unordered_map>
 
+namespace ilemu { struct Fileport; }
+
 namespace ilemu::xnu::ipc {
 
 using PortObjectId = std::uint32_t;
@@ -117,6 +119,9 @@ struct PortObject : PortObjectInfo {
         kernel_owned = owner == 0U;
     }
     bool active { true };
+    // IKOT_FILEPORT owns its fileglob through this payload. Diagnostic
+    // PortObjectInfo copies do not extend the payload's lifetime.
+    std::shared_ptr<ilemu::Fileport> fileport;
     std::shared_ptr<PortMqueue> queue;
 };
 
