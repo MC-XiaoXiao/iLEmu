@@ -24,11 +24,15 @@ public:
         VmMappingAttributes attributes = { });
     [[nodiscard]] std::optional<std::uint64_t> allocate(std::uint64_t size,
         MemoryPermission permissions, std::uint64_t hint = 0,
-        std::uint64_t alignment = page_size);
+        std::uint64_t alignment = page_size,
+        VmMappingAttributes attributes = {});
     [[nodiscard]] bool unmap(std::uint64_t address, std::uint64_t size);
     [[nodiscard]] bool protect(std::uint64_t address, std::uint64_t size,
         MemoryPermission permissions, bool set_maximum = false,
         bool copy = false);
+    [[nodiscard]] bool inherit(
+        std::uint64_t address, std::uint64_t size, VmInheritance inheritance);
+    [[nodiscard]] std::unique_ptr<AddressSpace64> clone();
 
     // Private mappings use the common file-page cache until a write detaches
     // a page. The source descriptor, if supplied, pins the opened file.
@@ -39,7 +43,8 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> allocate_file(std::uint64_t size,
         MemoryPermission permissions, const std::filesystem::path& path,
         std::uint64_t file_offset, std::uint64_t hint = 0,
-        int source_descriptor = -1, std::uint64_t alignment = page_size);
+        int source_descriptor = -1, std::uint64_t alignment = page_size,
+        VmMappingAttributes attributes = {});
     void clear();
     // Publish a fully prepared exec image without changing the address-space
     // object borrowed by the CPU and kernel. The prepared owner retires the
@@ -85,13 +90,23 @@ public:
 
     [[nodiscard]] std::uint64_t executable_generation() const noexcept
     {
-        return executable_generation_.load(std::memory_order_acquire);
+        return executable_generation_.load(std::memory_order_acquire) +
+               shared_executable_generation_.load(std::memory_order_acquire);
     }
 
 private:
     struct Page {
         std::shared_ptr<GuestPageBacking> backing;
         bool file_cached { };
+    };
+    using PageMap = std::map<std::uint64_t, Page>;
+    struct SharedPages {
+        PageMap resident;
+        bool executable { };
+    };
+    struct SharedMapping {
+        std::uint64_t end;
+        std::shared_ptr<SharedPages> backing;
     };
     struct FileMapping {
         std::uint64_t end;
@@ -105,12 +120,17 @@ private:
         std::shared_ptr<GuestFileBacking> file = { });
     void unmap_locked(std::uint64_t start, std::uint64_t end);
     void unmap_file_locked(std::uint64_t start, std::uint64_t end);
+    void unmap_shared_locked(std::uint64_t start, std::uint64_t end);
     [[nodiscard]] std::optional<std::uint64_t> find_free_range_locked(
         std::uint64_t size, std::uint64_t hint, std::uint64_t alignment) const;
 
     [[nodiscard]] bool accessible_locked(
         std::uint64_t address, std::size_t size, MemoryPermission access) const;
     [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
+    [[nodiscard]] Page* find_or_fault_page_locked(
+        std::uint64_t base, PageMap& resident_pages) const;
+    [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
+    [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
     void read_locked(std::uint64_t address, std::span<std::byte> data) const;
     void write_locked(std::uint64_t address, std::span<const std::byte> data);
     [[nodiscard]] bool write_checked(std::uint64_t address,
@@ -120,8 +140,12 @@ private:
     mutable std::mutex mutex_;
     VmMap64 vm_map_;
     std::map<std::uint64_t, FileMapping> file_mappings_;
-    mutable std::map<std::uint64_t, Page> pages_;
+    mutable PageMap pages_;
+    std::map<std::uint64_t, SharedMapping> shared_mappings_;
+    // A fork family locks shared backing bytes after locking its local map.
+    std::shared_ptr<std::mutex> shared_pages_mutex_;
     std::atomic<std::uint64_t> executable_generation_ { 1 };
+    static std::atomic<std::uint64_t> shared_executable_generation_;
 };
 
 } // namespace ilemu
