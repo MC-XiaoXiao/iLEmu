@@ -277,6 +277,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     shared_region_.reset();
     clear_semaphore_waits();
     clear_mach_waits();
+    clear_psynch_waits();
     child_waits_.clear();
     pthread_runtime_.prepare_exec();
     started_thread_.reset();
@@ -530,6 +531,7 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
     process_->execution_policy->importance()->retire();
     clear_semaphore_waits();
     clear_mach_waits();
+    clear_psynch_waits();
     child_waits_.clear();
     const auto resident = std::min<std::uint64_t>(
         memory_.resident_page_count() * AddressSpace64::page_size,

@@ -630,6 +630,33 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
                 ->second;
 }
 
+std::optional<SharedMemoryIdentity> AddressSpace64::shared_memory_identity(
+    std::uint64_t address)
+{
+    const auto lock = lock_mappings();
+    if (!accessible_locked(address, 1, MemoryPermission::None))
+        return std::nullopt;
+    const auto shared_lock = lock_shared_pages();
+    const auto base = page_base(address);
+    auto* shared = shared_pages_locked(base);
+    auto& pages = shared ? shared->resident : mappings_->pages;
+    auto* page = find_or_fault_page_locked(base, pages);
+    if (!page) {
+        page = &pages.try_emplace(
+            base, Page { std::make_shared<GuestPageBacking>() }).first->second;
+    } else if (page->file_cached ||
+               (!page->shared_writable && page->backing.use_count() > 1)) {
+        // Resolve COW before naming an object, so writes continue to address
+        // the same synchronization queue.
+        page->backing = std::make_shared<GuestPageBacking>(*page->backing);
+        page->file_cached = false;
+    }
+    const auto offset = static_cast<std::uint32_t>(address - base);
+    if (const auto file = page->backing->shared_file_identity(offset))
+        return file;
+    return SharedMemoryIdentity { page->backing, offset };
+}
+
 void AddressSpace64::read_locked(
     std::uint64_t address, std::span<std::byte> data) const
 {

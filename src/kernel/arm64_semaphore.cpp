@@ -270,6 +270,9 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
     if (const auto event = next_kevent_deadline();
         event && (!deadline || *event < *deadline))
         deadline = event;
+    if (const auto wait = next_psynch_deadline();
+        wait && (!deadline || *wait < *deadline))
+        deadline = wait;
     return deadline;
 }
 
@@ -325,6 +328,7 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
     collect_ready_socket_accepts(ready);
     collect_ready_file_locks(ready);
     collect_ready_child_waits_locked(ready);
+    collect_ready_psynch_waits(now, ready);
     return ready;
 }
 

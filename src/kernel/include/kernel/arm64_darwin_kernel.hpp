@@ -358,6 +358,12 @@ private:
     [[nodiscard]] std::uint32_t create_pthread_port(std::uint32_t slot);
     ReturnValue workqueue_open();
     ReturnValue workqueue_return(const Arguments& args);
+    ReturnValue psynch_call(Cpu64& cpu, std::uint32_t number,
+        const Arguments& args);
+    [[nodiscard]] std::optional<std::uint64_t> next_psynch_deadline() const;
+    void collect_ready_psynch_waits(std::uint64_t now,
+        std::vector<Arm64ThreadWake>& ready);
+    void clear_psynch_waits();
     [[nodiscard]] std::uint64_t current_thread_id() const;
     // The caller holds the shared Mach lock.
     [[nodiscard]] std::uint32_t current_thread_object() const;
@@ -456,6 +462,7 @@ private:
     std::optional<Arm64ProcessSignal> pending_process_signal_;
     std::map<int, DarwinFileGuard> descriptor_guards_;
     std::map<int, std::uint32_t> extra_descriptor_flags_;
+    std::map<std::uint32_t, std::optional<std::uint64_t>> psynch_waits_;
 };
 
 struct Arm64SpawnResult {

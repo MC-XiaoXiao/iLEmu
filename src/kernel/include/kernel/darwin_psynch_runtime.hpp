@@ -32,7 +32,7 @@ struct DarwinPsynchThread {
 
 // An object resolved by the syscall boundary, independently of queue policy.
 struct DarwinPsynchObject {
-    std::uint32_t address { };
+    std::uint64_t address { };
     std::optional<SharedMemoryIdentity> shared;
 };
 
@@ -69,7 +69,7 @@ public:
 
     struct MutexQosUpdate {
         DarwinPsynchThread thread;
-        std::uint32_t address { };
+        std::uint64_t address { };
         std::optional<std::int32_t> priority;
     };
     using MutexQosUpdates = std::vector<MutexQosUpdate>;
@@ -130,7 +130,7 @@ private:
     struct QueueKey {
         bool process_shared { };
         std::uint32_t process_id { };
-        std::uint32_t address { };
+        std::uint64_t address { };
         QueueFamily family { QueueFamily::Mutex };
 
         SharedMemoryIdentity shared_identity;

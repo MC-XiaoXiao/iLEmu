@@ -308,6 +308,7 @@ Arm64DarwinKernel::~Arm64DarwinKernel()
 {
     clear_semaphore_waits();
     clear_mach_waits();
+    clear_psynch_waits();
 }
 
 bool Arm64DarwinKernel::exited() const { return process_->exited; }
@@ -1587,6 +1588,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return getattrlist(args);
     case 294:
         return ReturnValue::failure(shared_region_.check(args[0]));
+    case 301: // psynch_mutexwait
+    case 302: // psynch_mutexdrop
+    case 303: // psynch_cvbroad
+    case 304: // psynch_cvsignal
+    case 305: // psynch_cvwait
+    case 312: // psynch_cvclrprepost
+        return psynch_call(cpu, number, args);
     case darwin::proc_info::syscall_number: {
         const auto call = static_cast<std::uint32_t>(args[0]);
         if (call == darwin::proc_info::call_pid_info ||

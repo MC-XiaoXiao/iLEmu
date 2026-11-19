@@ -34,6 +34,8 @@ public:
         std::uint64_t address, std::uint64_t size, VmInheritance inheritance);
     [[nodiscard]] std::unique_ptr<AddressSpace64> clone();
     [[nodiscard]] std::unique_ptr<AddressSpace64> borrow_for_vfork();
+    [[nodiscard]] std::optional<SharedMemoryIdentity> shared_memory_identity(
+        std::uint64_t address);
 
     // Share physical pages with another guest mapping or a device consumer.
     [[nodiscard]] std::optional<std::vector<std::shared_ptr<GuestPageBacking>>>
