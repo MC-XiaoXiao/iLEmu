@@ -688,6 +688,7 @@ struct KernelSharedState {
         std::string path;
         std::string source;
         std::uint32_t flags { };
+        std::optional<std::uint64_t> mounted_wall_nanoseconds { };
     };
     struct MachMessage {
         enum class GraphicsInputKind {

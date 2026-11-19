@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <limits>
+#include <set>
 #include <span>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -236,6 +237,41 @@ bool Arm64DarwinKernel::guest_vnode_allows(
     return (metadata.mode & mode) == mode;
 }
 
+std::optional<hfs::Metadata> Arm64DarwinKernel::guest_vnode_metadata_locked(
+    const std::filesystem::path& host, bool follow, int descriptor) const
+{
+    auto metadata = hfs_metadata_.query(host, follow, false, descriptor);
+    if (metadata) {
+        const auto& overrides = shared_state_->hfs_metadata_overrides;
+        const auto update = overrides.find(metadata->host_identity);
+        if (update != overrides.end())
+            hfs::MetadataProvider::apply_override(*metadata, update->second);
+    }
+    return metadata;
+}
+
+std::uint32_t Arm64DarwinKernel::check_guest_search_locked(
+    const std::filesystem::path& host) const
+{
+    if (process_->effective_uid == 0 || host == rootfs_)
+        return 0;
+    const auto relative = host.lexically_relative(rootfs_);
+    if (relative.empty() || *relative.begin() == "..")
+        return error::permission_denied;
+    auto parent = rootfs_;
+    for (const auto& component : relative) {
+        const auto metadata = guest_vnode_metadata_locked(parent, true);
+        if (!metadata)
+            return error::no_entry;
+        if (!S_ISDIR(metadata->mode))
+            return error::not_directory;
+        if (!guest_vnode_allows(*metadata, X_OK))
+            return error::permission_denied;
+        parent /= component;
+    }
+    return 0;
+}
+
 std::optional<std::vector<std::byte>> Arm64DarwinKernel::named_attribute_locked(
     const hfs::Metadata& metadata, std::string_view name, bool follow) const
 {
@@ -255,7 +291,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
 {
     using namespace darwin::extended_attribute;
     const bool writing = number == darwin::syscall::set_extended_attribute;
-    const auto options = static_cast<std::uint32_t>(args[5]);
+    const bool listing = number == darwin::syscall::list_extended_attributes;
+    const auto options = static_cast<std::uint32_t>(args[listing ? 3U : 5U]);
     const auto permitted_options = writing ? no_follow | create | replace : no_follow;
     if ((options & ~permitted_options) != 0 ||
         (options & (create | replace)) == (create | replace))
@@ -266,52 +303,66 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
         return ReturnValue::failure(error::bad_address);
     if (path->empty())
         return ReturnValue::failure(error::no_entry);
-    const auto name = memory_.read_c_string(args[1], maximum_name_length + 1U);
-    if (!name)
-        return ReturnValue::failure(memory_.accessible(
-                   args[1], maximum_name_length + 1U, MemoryPermission::Read)
-                ? error::name_too_long : error::bad_address);
-    if (name->empty())
-        return ReturnValue::failure(error::invalid_argument);
-    if (name->starts_with("hfsfuse.") ||
-        (name->starts_with("com.apple.system.") &&
-         (writing || process_->effective_uid != 0 ||
-             *name != "com.apple.system.Security")))
-        return ReturnValue::failure(error::operation_not_permitted);
-
+    const auto hidden = [](std::string_view attribute) {
+        return attribute.starts_with("hfsfuse.") ||
+               attribute.starts_with("com.apple.system.");
+    };
+    std::optional<std::string> name;
+    if (!listing) {
+        name = memory_.read_c_string(args[1], maximum_name_length + 1U);
+        if (!name)
+            return ReturnValue::failure(memory_.accessible(
+                       args[1], maximum_name_length + 1U, MemoryPermission::Read)
+                    ? error::name_too_long : error::bad_address);
+        if (name->empty())
+            return ReturnValue::failure(error::invalid_argument);
+        if (hidden(*name) && (writing || process_->effective_uid != 0 ||
+                                 *name != bsd::file_security::attribute_name))
+            return ReturnValue::failure(error::operation_not_permitted);
+    }
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const auto host = resolve_guest_path(*path, follow);
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
-    const auto apply_metadata = [&](hfs::Metadata& metadata) {
-        const auto& overrides = shared_state_->hfs_metadata_overrides;
-        const auto update = overrides.find(metadata.host_identity);
-        if (update != overrides.end())
-            hfs::MetadataProvider::apply_override(metadata, update->second);
-    };
-    if (process_->effective_uid != 0 && host != rootfs_) {
-        const auto relative = host.lexically_relative(rootfs_);
-        if (relative.empty() || *relative.begin() == "..")
-            return ReturnValue::failure(error::permission_denied);
-        auto parent = rootfs_;
-        for (const auto& component : relative) {
-            auto metadata = hfs_metadata_.query(parent, true, false);
-            if (!metadata)
-                return ReturnValue::failure(error::no_entry);
-            apply_metadata(*metadata);
-            if (!guest_vnode_allows(*metadata, X_OK))
-                return ReturnValue::failure(error::permission_denied);
-            parent /= component;
-        }
-    }
-    auto metadata = hfs_metadata_.query(host, follow, false);
+    if (const auto status = check_guest_search_locked(host))
+        return ReturnValue::failure(status);
+    const auto metadata = guest_vnode_metadata_locked(host, follow);
     if (!metadata)
         return ReturnValue::failure(error::no_entry);
-    apply_metadata(*metadata);
     if (writing && !writable_guest_path(host))
         return ReturnValue::failure(readonly_filesystem);
     if (!guest_vnode_allows(*metadata, writing ? W_OK : R_OK))
         return ReturnValue::failure(error::permission_denied);
+
+    if (listing) {
+        const auto stored = hfs_metadata_.named_attributes(host, follow);
+        std::set<std::string> names(stored.begin(), stored.end());
+        const auto& overrides = shared_state_->hfs_named_attribute_overrides;
+        if (const auto inode = overrides.find(metadata->host_identity);
+            inode != overrides.end()) {
+            for (const auto& [attribute, contents] : inode->second) {
+                if (contents)
+                    names.insert(attribute);
+                else
+                    names.erase(attribute);
+            }
+        }
+        std::vector<std::byte> packed;
+        for (const auto& attribute : names) {
+            if (hidden(attribute))
+                continue;
+            const auto bytes = std::as_bytes(
+                std::span { attribute.c_str(), attribute.size() + 1U });
+            packed.insert(packed.end(), bytes.begin(), bytes.end());
+        }
+        if (args[1] == 0 || args[2] == 0)
+            return { packed.size() };
+        if (args[2] < packed.size())
+            return ReturnValue::failure(error::result_too_large);
+        return memory_.copy_to_user(args[1], packed)
+                   ? ReturnValue { packed.size() }
+                   : ReturnValue::failure(error::bad_address);
+    }
 
     const auto existing = named_attribute_locked(*metadata, *name, follow);
     const auto position = static_cast<std::uint32_t>(args[4]);
@@ -427,19 +478,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
     std::uint32_t operation, const Arguments& args)
 {
     const auto file = files_.find(signed_word(args[0]));
-    if (file == files_.end() || file->second.description->posix_shared_memory)
+    if (file == files_.end() || file->second.description->posix_shared_memory ||
+        file->second.description->posix_semaphore)
         return ReturnValue::failure(error::bad_file_descriptor);
     const auto& opened = file->second;
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
-    auto metadata = hfs_metadata_.query(opened.path, true, false, opened.descriptor());
+    const auto metadata = guest_vnode_metadata_locked(
+        opened.path, true, opened.descriptor());
     if (!metadata)
         return ReturnValue::failure(error::no_entry);
     if (metadata->object_type != 1U && !S_ISDIR(metadata->mode))
         return ReturnValue::failure(error::invalid_argument);
     auto& overrides = shared_state_->hfs_metadata_overrides;
-    if (const auto update = overrides.find(metadata->host_identity);
-        update != overrides.end())
-        hfs::MetadataProvider::apply_override(*metadata, update->second);
     if (operation == darwin::fcntl_command::get_protection_class)
         return { metadata->data_protection_class };
 
@@ -447,7 +497,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
     if (!writable_guest_path(opened.path) ||
         !guest_vnode_allows(*metadata, W_OK) || (metadata->flags & 0x0006'0006U) != 0)
         return ReturnValue::failure(error::bad_file_descriptor);
-    if (protection > 6U)
+    const bool directory = S_ISDIR(metadata->mode);
+    if ((directory && protection > 4U) ||
+        (!directory && (protection == 0 || protection > 6U ||
+                        (protection == 6U && metadata->data_length != 0))))
         return ReturnValue::failure(error::invalid_argument);
     hfs::MetadataOverride update;
     update.data_protection_class = protection;
@@ -462,12 +515,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
 
 // The data tree uses the same storage convention as FirmwareStorage: host
 // owner access keeps it usable, and HFS metadata carries guest mode and owner.
-void Arm64DarwinKernel::create_file_metadata(const std::filesystem::path& host,
-    int descriptor, std::uint32_t type, std::uint32_t mode)
+bool Arm64DarwinKernel::create_file_metadata(const std::filesystem::path& host,
+    int descriptor, std::uint32_t type, std::uint32_t mode,
+    std::optional<std::uint32_t> protection)
 {
     const auto metadata = hfs_metadata_.query(host, true, false, descriptor);
     if (!metadata)
-        return;
+        return false;
     const auto timestamp =
         bsd_support::guest_filesystem_timestamp(shared_state_->clock);
     auto& update =
@@ -479,8 +533,11 @@ void Arm64DarwinKernel::create_file_metadata(const std::filesystem::path& host,
     update.creation_time = timestamp;
     update.modification_time = timestamp;
     update.change_time = timestamp;
-    static_cast<void>(
-        hfs::MetadataProvider::persist_override(*metadata, update));
+    update.data_protection_class = protection;
+    const auto persisted = hfs::MetadataProvider::persist_override(*metadata, update);
+    if (!persisted && protection)
+        shared_state_->hfs_metadata_overrides.erase(metadata->host_identity);
+    return persisted;
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open(const Arguments& args)
@@ -492,9 +549,29 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open(const Arguments& args)
         static_cast<std::uint32_t>(args[2]));
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_data_protected(
+    const Arguments& args)
+{
+    const auto flags = static_cast<std::uint32_t>(args[1]);
+    constexpr std::uint32_t raw_encrypted = 1U;
+    const auto protection_flags = static_cast<std::uint32_t>(args[3]);
+    if ((protection_flags & ~raw_encrypted) != 0)
+        return ReturnValue::failure(error::invalid_argument);
+    const bool raw = (protection_flags & raw_encrypted) != 0;
+    if (raw && (flags & (darwin::open_flag::access_mode |
+                           darwin::open_flag::create |
+                           darwin::open_flag::truncate)) != 0)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto path = memory_.read_c_string(args[0], pathname_size);
+    if (!path)
+        return ReturnValue::failure(error::bad_address);
+    return open_path(*path, flags, static_cast<std::uint32_t>(args[4]), -1,
+        static_cast<std::uint32_t>(args[2]), raw);
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     std::string_view path, std::uint32_t guest_flags, std::uint32_t mode,
-    int target_fd)
+    int target_fd, std::optional<std::uint32_t> protection, bool raw_encrypted)
 {
     if (path.empty())
         return ReturnValue::failure(error::no_entry);
@@ -510,8 +587,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     const std::scoped_lock filesystem_lock { shared_state_->filesystem_mutex };
     const bool exclusive = (guest_flags & (flags::create | flags::exclusive)) ==
                            (flags::create | flags::exclusive);
+    const bool follow = (guest_flags & open_no_follow) == 0 && !exclusive;
     const auto host = resolve_guest_path(
-        path, (guest_flags & open_no_follow) == 0 && !exclusive);
+        path, follow);
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
     {
@@ -526,6 +604,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     }
     const auto guest =
         ("/" / host.lexically_relative(rootfs_)).lexically_normal();
+    if (raw_encrypted) {
+        if (const auto status = check_guest_search_locked(host))
+            return ReturnValue::failure(status);
+        const auto existing = guest_vnode_metadata_locked(host, follow);
+        if (!existing)
+            return ReturnValue::failure(error::no_entry);
+        // Directories have no encrypted file payload. Keep their native
+        // enumeration fd usable without substituting plaintext for ciphertext.
+        if (!S_ISDIR(existing->mode))
+            return ReturnValue::failure(error::not_supported);
+        if (!guest_vnode_allows(*existing, R_OK))
+            return ReturnValue::failure(error::permission_denied);
+        guest_flags |= open_directory;
+    }
     const auto lock_kind = (guest_flags & flags::exclusive_lock) != 0
                                ? std::optional { bsd::AdvisoryLockKind::Exclusive }
                            : (guest_flags & flags::shared_lock) != 0
@@ -582,6 +674,33 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         const bool writable = writable_guest_path(host);
         if (writes && !writable)
             return ReturnValue::failure(readonly_filesystem);
+        std::optional<std::uint32_t> creation_class;
+        if (protection && !raw_encrypted) {
+            if (const auto status = check_guest_search_locked(host))
+                return ReturnValue::failure(status);
+            if (const auto existing = guest_vnode_metadata_locked(host, follow)) {
+                if (exclusive)
+                    return ReturnValue::failure(error::file_exists);
+                const auto permissions = (access != flags::write_only ? R_OK : 0) |
+                                         (writes ? W_OK : 0);
+                if (!guest_vnode_allows(*existing, permissions))
+                    return ReturnValue::failure(error::permission_denied);
+            } else if (creates && writable) {
+                const auto directory = guest_vnode_metadata_locked(host.parent_path(), true);
+                if (!directory)
+                    return ReturnValue::failure(error::no_entry);
+                if (!guest_vnode_allows(*directory, W_OK | X_OK))
+                    return ReturnValue::failure(error::permission_denied);
+                const auto inherited = directory->data_protection_class;
+                // Darwin 13 HFS inherits the directory class, then the
+                // volume default (class D) when the caller supplied none.
+                creation_class = *protection >= 1U && *protection <= 6U
+                                     ? *protection
+                                 : inherited >= 1U && inherited <= 4U
+                                     ? inherited
+                                     : 4U;
+            }
+        }
         const auto anchor = anchor_path(rootfs_, host);
         if (!anchor)
             return ReturnValue::failure(file_error());
@@ -607,8 +726,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
                 ::openat(parent, name, host_flags & ~(O_CREAT | O_EXCL)));
         }
         if (descriptor && (created || (host_flags & O_TRUNC) != 0)) {
-            if (created)
-                create_file_metadata(host, descriptor.get(), S_IFREG, mode);
+            if (created &&
+                !create_file_metadata(host, descriptor.get(), S_IFREG, mode,
+                    creation_class) && creation_class) {
+                static_cast<void>(::unlinkat(parent, name, 0));
+                return ReturnValue::failure(error::io);
+            }
             static_cast<void>(shared_state_->guest_file_generation_registry
                     ->publish_descriptor(host, descriptor.get(),
                         created ? GuestFileMutationKind::InstallReplace

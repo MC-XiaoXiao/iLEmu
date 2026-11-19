@@ -23,6 +23,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <sys/stat.h>
@@ -99,6 +100,31 @@ namespace {
         return selected ? std::optional { *selected } : std::nullopt;
     }
 
+    std::optional<std::uint32_t> read_hfs_volume_mtime(
+        const std::filesystem::path& rootfs, const bsd::hfs_disk::Partition& disk)
+    {
+        std::ifstream image { disk.backing(rootfs), std::ios::binary };
+        if (image) {
+            image.seekg(2 * bsd::hfs_disk::sector_size);
+        } else if (disk.minor == 1U) {
+            image.open(rootfs.parent_path() / "firmware/system.hfsx.header",
+                std::ios::binary);
+        }
+        std::array<std::uint8_t, 24> header { };
+        if (!image.read(reinterpret_cast<char*>(header.data()), header.size()))
+            return std::nullopt;
+        const auto signature = (std::uint32_t { header[0] } << 24U) |
+                               (std::uint32_t { header[1] } << 16U) |
+                               (std::uint32_t { header[2] } << 8U) | header[3];
+        if (signature != 0x482b0004U && signature != 0x48580005U)
+            return std::nullopt;
+        const auto hfs_time = (std::uint32_t { header[20] } << 24U) |
+                              (std::uint32_t { header[21] } << 16U) |
+                              (std::uint32_t { header[22] } << 8U) | header[23];
+        constexpr std::uint32_t hfs_unix_epoch_offset = 2'082'844'800U;
+        return hfs_time >= hfs_unix_epoch_offset ? hfs_time - hfs_unix_epoch_offset : 0U;
+    }
+
     hfs::VolumeMetadata active_volume(const hfs::VolumeLayout& layout,
         const KernelSharedState::MountEntry& mount)
     {
@@ -167,6 +193,67 @@ std::uint32_t Arm64DarwinKernel::mounted_device_for_path(
     const auto partition =
         mount ? bsd::hfs_disk::partition(mount->source) : std::nullopt;
     return partition ? partition->device() : hfs::filesystem_identifier;
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::filesystem_control(
+    const Arguments& args)
+{
+    using namespace darwin::error;
+    constexpr std::uint32_t get_mount_time = 0x4004'6812; // SPOTLIGHT_IOC_GET_MOUNT_TIME
+    constexpr std::uint32_t get_last_mtime = 0x4004'6813; // SPOTLIGHT_IOC_GET_LAST_MTIME
+    const auto options = static_cast<std::uint32_t>(args[3]);
+    if ((options & ~fsopt_no_follow) != 0)
+        return ReturnValue::failure(invalid_argument);
+    const auto path = memory_.read_c_string(args[0], pathname_size);
+    if (!path)
+        return ReturnValue::failure(bad_address);
+    if (path->empty())
+        return ReturnValue::failure(no_entry);
+    const auto follow = (options & fsopt_no_follow) == 0;
+    const auto host = resolve_guest_path(*path, follow);
+    if (host.empty())
+        return ReturnValue::failure(permission_denied);
+    {
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        if (const auto status = check_guest_search_locked(host))
+            return ReturnValue::failure(status);
+        if (!guest_vnode_metadata_locked(host, follow))
+            return ReturnValue::failure(no_entry);
+    }
+    const auto command = args[1];
+    if (command != get_mount_time && command != get_last_mtime)
+        return ReturnValue::failure(not_supported);
+    const auto mount =
+        mounted_volume_for_path(*shared_state_, guest_path_for(rootfs_, host));
+    if (!mount || mount->type != "hfs")
+        return ReturnValue::failure(not_supported);
+
+    std::uint32_t time = 0;
+    if (command == get_mount_time) {
+        const std::scoped_lock lock { shared_state_->mach_mutex };
+        const auto init = shared_state_->processes.find(1U);
+        const auto boot = init == shared_state_->processes.end()
+                              ? 0U : init->second.start_wall_nanoseconds;
+        time = static_cast<std::uint32_t>(
+            mount->mounted_wall_nanoseconds.value_or(boot) / 1'000'000'000U);
+    } else {
+        const auto disk = bsd::hfs_disk::partition(mount->source);
+        const auto mtime = disk ? read_hfs_volume_mtime(rootfs_, *disk)
+                                : std::nullopt;
+        if (mtime) {
+            time = *mtime;
+        } else {
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const auto directory = rootfs_ / std::filesystem::path(mount->path).relative_path();
+            const auto metadata = guest_vnode_metadata_locked(directory, true);
+            if (!metadata)
+                return ReturnValue::failure(io);
+            time = static_cast<std::uint32_t>(
+                std::max<std::int64_t>(0, metadata->modification_time.seconds));
+        }
+    }
+    return memory_.write32(args[2], time) ? ReturnValue { }
+                                          : ReturnValue::failure(bad_address);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
@@ -462,7 +549,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mount_filesystem(
         if (current == mounts.end()) {
             if (update)
                 return ReturnValue::failure(invalid_argument);
-            mounts.push_back({ *type, target, *source, new_flags });
+            mounts.push_back({ *type, target, *source, new_flags,
+                shared_state_->clock.wall_time() });
             event = filesystem_note_mount;
         } else {
             if (!update)

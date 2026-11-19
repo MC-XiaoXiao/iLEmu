@@ -261,8 +261,11 @@ private:
         std::string_view path, bool follow_final_symlink = true) const;
     [[nodiscard]] int available_descriptor(int minimum = 0) const;
     ReturnValue open(const Arguments& args);
+    ReturnValue open_data_protected(const Arguments& args);
     ReturnValue open_path(std::string_view path, std::uint32_t flags,
-        std::uint32_t mode, int target_fd = -1);
+        std::uint32_t mode, int target_fd = -1,
+        std::optional<std::uint32_t> protection = std::nullopt,
+        bool raw_encrypted = false);
     ReturnValue close(int fd, bool release_record_locks = true);
     ReturnValue guarded_descriptor(std::uint32_t number, const Arguments& args);
     ReturnValue change_descriptor_guard(const Arguments& args);
@@ -363,15 +366,21 @@ private:
     // The caller holds the shared filesystem mutex.
     [[nodiscard]] bool writable_guest_path(
         const std::filesystem::path& host) const;
-    void create_file_metadata(const std::filesystem::path& host, int descriptor,
-        std::uint32_t type, std::uint32_t mode);
+    bool create_file_metadata(const std::filesystem::path& host, int descriptor,
+        std::uint32_t type, std::uint32_t mode,
+        std::optional<std::uint32_t> protection = std::nullopt);
     ReturnValue fcntl(const Arguments& args);
     ReturnValue fileport(std::uint32_t number, const Arguments& args);
     ReturnValue extended_attribute(std::uint32_t number, const Arguments& args);
+    ReturnValue filesystem_control(const Arguments& args);
     ReturnValue extended_stat_descriptor(const Arguments& args);
     ReturnValue file_protection(std::uint32_t operation, const Arguments& args);
     [[nodiscard]] bool guest_vnode_allows(
         const hfs::Metadata& metadata, std::uint32_t mode) const;
+    [[nodiscard]] std::optional<hfs::Metadata> guest_vnode_metadata_locked(
+        const std::filesystem::path& host, bool follow, int descriptor = -1) const;
+    [[nodiscard]] std::uint32_t check_guest_search_locked(
+        const std::filesystem::path& host) const;
     [[nodiscard]] std::optional<std::vector<std::byte>> named_attribute_locked(
         const hfs::Metadata& metadata, std::string_view name, bool follow) const;
     ReturnValue mmap(const Arguments& args);

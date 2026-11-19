@@ -1855,9 +1855,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return sysctl(args);
     case 220:
         return getattrlist(args);
+    case 216: // open_dprotected_np
+        return open_data_protected(args);
     case darwin::syscall::get_extended_attribute:
     case darwin::syscall::set_extended_attribute:
+    case darwin::syscall::list_extended_attributes:
         return extended_attribute(number, args);
+    case 242: // fsctl
+        return filesystem_control(args);
     case 294:
         return ReturnValue::failure(shared_region_.check(args[0]));
     case 301: // psynch_mutexwait
