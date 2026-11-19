@@ -740,12 +740,13 @@ HostSocketResult HostSocket::send(std::span<const std::byte> bytes,
 }
 
 HostSocketResult HostSocket::receive(
-    std::size_t capacity, SocketReceiveTarget* target)
+    std::size_t capacity, SocketReceiveTarget* target, bool peek)
 {
     const ReadinessMutation mutation { event_resource_ };
     std::lock_guard lock {receive_mutex_};
     const bool stable_destination = target && target->can_copy_without_fault(capacity);
-    auto result = receive_locked(capacity, target && !stable_destination ? MSG_PEEK : 0);
+    auto result = receive_locked(
+        capacity, peek || (target && !stable_destination) ? MSG_PEEK : 0);
     if (result.status != HostSocketStatus::Success)
         return result;
     if (receive_metadata_consumed_) {
@@ -754,6 +755,11 @@ HostSocketResult HostSocket::receive(
         result.destination_address.clear();
         result.interface_index.reset();
         result.hop_limit.reset();
+    }
+    if (peek) {
+        if (target && !target->copy(result.bytes))
+            return error_result(EFAULT);
+        return result;
     }
     if (!target) {
         receive_metadata_consumed_ = false;
@@ -801,6 +807,13 @@ HostSocketResult HostSocket::receive_locked(std::size_t capacity, int flags)
     result.transferred = static_cast<std::size_t>(transferred);
     result.bytes.resize(result.transferred);
     result.address = to_darwin_address(address, message.msg_namelen);
+    if (address.ss_family == AF_INET6 && result.address.size() == 28) {
+        const auto& source = reinterpret_cast<const sockaddr_in6&>(address);
+        if (source.sin6_scope_id != 0) {
+            const auto index = to_darwin_interface_index(policy_, source.sin6_scope_id);
+            std::memcpy(result.address.data() + 24, &index, sizeof(index));
+        }
+    }
     if (presented_peer_address_)
         result.address = *presented_peer_address_;
     for (auto* control = CMSG_FIRSTHDR(&message); control != nullptr;

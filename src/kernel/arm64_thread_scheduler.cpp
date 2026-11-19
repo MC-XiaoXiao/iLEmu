@@ -28,6 +28,12 @@ void Arm64DarwinKernel::attach_scheduler(XnuScheduler& scheduler) noexcept
     scheduler_ = &scheduler;
 }
 
+void Arm64DarwinKernel::set_thread_cpu_limit_handler(
+    std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t)> handler)
+{
+    thread_cpu_limit_handler_ = std::move(handler);
+}
+
 void Arm64DarwinKernel::set_resident_guest_pages_query(
     std::function<std::size_t()> query)
 {

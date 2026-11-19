@@ -99,6 +99,24 @@ namespace {
                (fraction + nanoseconds_per_second - 1U) / nanoseconds_per_second;
     }
 
+    struct ThreadCpuLedger {
+        std::uint64_t installed_at;
+        std::uint64_t refill_at;
+        std::uint64_t period;
+        std::uint64_t allowance;
+        std::uint64_t charged { };
+        bool held { };
+
+        void refill(std::uint64_t now)
+        {
+            if (now < refill_at || allowance == 0)
+                return;
+            const auto periods = 1 + (now - refill_at) / period;
+            charged = periods > charged / allowance ? 0 : charged - periods * allowance;
+            refill_at = charged == 0 ? now + period : refill_at + periods * period;
+        }
+    };
+
     struct SupervisorCall {
         std::int32_t number;
         std::uint32_t immediate;
@@ -205,6 +223,7 @@ namespace {
             Arm64ProcessStart& mapped);
         bool advance_to_next_thread_deadline();
         void wake_threads();
+        void clear_cpu_limits(std::uint32_t pid);
         std::size_t resident_guest_pages() const;
         void update_vm_pressure_locked();
         void configure_kernel(Arm64Process& process);
@@ -234,6 +253,7 @@ namespace {
             counter_frequency / xnu::scheduler::scheduler_ticks_per_second, 1,
             counter_frequency };
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
+        std::map<XnuThreadId, ThreadCpuLedger> cpu_limits_;
         std::uint64_t vm_pressure_sample_at_ { };
         std::uint32_t next_pid_ { initial_pid + 1U };
         std::uint64_t clock_ { VirtualClock::default_initial_time *
@@ -281,10 +301,10 @@ namespace {
                 scheduler_.suspend_process(pid);
         };
         auto memory = std::make_unique<AddressSpace64>();
-        auto mapped = load_arm64_process(*memory, options);
         shared_->platform_trust_cache.emplace(
             PlatformTrustCache::from_kernel_file(options.rootfs.parent_path() /
                                                  "firmware" / "kernelcache.macho"));
+        auto mapped = load_arm64_process(*memory, options, &*shared_->platform_trust_cache);
         initialize_arm64_commpage(*memory, options.device);
         auto process = std::make_unique<Arm64Process>(
             scheduler_, initial_pid, std::move(memory), initial_state(mapped));
@@ -337,6 +357,16 @@ namespace {
 
     void Arm64Session::wake_threads()
     {
+        for (auto& [thread, ledger] : cpu_limits_) {
+            ledger.refill(clock_);
+            const bool exhausted = ledger.charged >= ledger.allowance;
+            if (exhausted && !ledger.held)
+                ledger.held = scheduler_.suspend_thread(thread, XnuThreadSuspension::CpuLimit);
+            else if (!exhausted && ledger.held) {
+                scheduler_.resume_thread(thread, XnuThreadSuspension::CpuLimit);
+                ledger.held = false;
+            }
+        }
         {
             std::lock_guard lock { shared_->mach_mutex };
             mach_timer::deliver_due_locked(
@@ -363,6 +393,13 @@ namespace {
                     process->threads.add(*start);
             }
         }
+    }
+
+    void Arm64Session::clear_cpu_limits(std::uint32_t pid)
+    {
+        std::erase_if(cpu_limits_, [pid](const auto& entry) {
+            return entry.first.process == pid;
+        });
     }
 
     std::size_t Arm64Session::resident_guest_pages() const
@@ -400,6 +437,27 @@ namespace {
         auto& kernel = *process.kernel;
         kernel.set_host_network_policy(options_.network);
         kernel.attach_scheduler(scheduler_);
+        kernel.set_thread_cpu_limit_handler(
+            [this, &process](std::uint32_t slot, std::uint32_t percent,
+                std::uint32_t interval_ns) {
+                const XnuThreadId thread { process.kernel->pid(), slot };
+                if (!scheduler_.contains(thread))
+                    return false;
+                const auto now = process.cpu.counter_ticks();
+                const auto period = static_cast<std::uint64_t>(interval_ns) *
+                    counter_frequency / nanoseconds_per_second;
+                const auto allowance_ns = static_cast<std::uint64_t>(interval_ns) *
+                    percent / 100U;
+                const auto allowance = allowance_ns *
+                    counter_frequency / nanoseconds_per_second;
+                try {
+                    cpu_limits_.insert_or_assign(thread, ThreadCpuLedger {
+                        now, now + period, period, allowance });
+                } catch (const std::bad_alloc&) {
+                    return false;
+                }
+                return true;
+            });
         kernel.set_resident_guest_pages_query([this] { return resident_guest_pages(); });
         kernel.set_scheduler_runnable_query([this] {
             return scheduler_.peek_next_for_processor(0).has_value();
@@ -566,8 +624,12 @@ namespace {
     bool Arm64Session::wait_for_host_input()
     {
         const bool control_open = control_ && !control_->closed();
+        const bool host_socket_wait = std::ranges::any_of(processes_,
+            [](const auto& entry) {
+                return entry.second->kernel->has_pending_host_socket_reads();
+            });
         if (!control_open && !display_presenter_ && touch_scheduler_.empty() &&
-            button_scheduler_.empty())
+            button_scheduler_.empty() && !host_socket_wait)
             return false;
         const auto now = std::chrono::steady_clock::now();
         auto deadline = now + std::chrono::milliseconds { 16 };
@@ -621,6 +683,11 @@ namespace {
                 deadline && (!earliest || *earliest > *deadline)) {
                 earliest = deadline;
             }
+        }
+        for (const auto& [thread, ledger] : cpu_limits_) {
+            if (ledger.held && ledger.allowance != 0 &&
+                (!earliest || ledger.refill_at < *earliest))
+                earliest = ledger.refill_at;
         }
         const auto time_advanced = earliest && *earliest > clock_;
         if (time_advanced) {
@@ -744,6 +811,7 @@ namespace {
                                  .value_or(XnuTaskStatistics { }));
         release_vfork_caller(process);
         scheduler_.remove_process(pid);
+        clear_cpu_limits(pid);
         if (pid == initial_pid)
             return;
 
@@ -779,8 +847,8 @@ namespace {
                 return bad_architecture;
 
             memory = std::make_unique<AddressSpace64>();
-            mapped =
-                load_arm64_process(*memory, options_.rootfs, request.image);
+            mapped = load_arm64_process(*memory, options_.rootfs, request.image,
+                std::addressof(*shared_->platform_trust_cache));
             initialize_arm64_commpage(*memory, options_.device);
         } catch (const std::bad_alloc&) {
             return darwin::error::no_memory;
@@ -805,6 +873,7 @@ namespace {
         publish_executable_metadata(*shared_, caller.process, mapped);
         scheduler_.replace_process_threads(
             caller, parent.kernel->task_base_priority());
+        clear_cpu_limits(caller.process);
         parent.threads.reset_after_exec(
             caller.thread, parent.cpu, initial_state(mapped));
         parent.last_svc.reset();
@@ -854,7 +923,14 @@ namespace {
             kernel.select_thread(slot);
             cpu.advance_counter_to(clock_);
 
-            const auto slice_limit = std::min(run_quantum, slice->tick_budget);
+            auto slice_limit = std::min(run_quantum, slice->tick_budget);
+            if (const auto ledger = cpu_limits_.find(slice->thread);
+                ledger != cpu_limits_.end()) {
+                const auto& limit = ledger->second;
+                // Credit execution completed before the next refill to this period.
+                slice_limit = std::min({ slice_limit, limit.allowance - limit.charged,
+                    limit.refill_at - clock_ });
+            }
             const auto quantum =
                 options_.ticks ? std::min(slice_limit, *options_.ticks - ticks)
                                : slice_limit;
@@ -931,8 +1007,14 @@ namespace {
             scheduler_.complete_slice(
                 slice->thread, result.ticks_consumed, completion);
             if (thread_exited) {
+                cpu_limits_.erase(slice->thread);
                 process.gles.forget_thread(slot);
                 process.threads.retire(slot, cpu);
+            }
+            if (const auto ledger = cpu_limits_.find(slice->thread);
+                ledger != cpu_limits_.end() && clock_ >= ledger->second.installed_at) {
+                // A sysctl that installed the ledger ended this slice, after its work.
+                ledger->second.charged += result.ticks_consumed;
             }
             const auto elapsed = cpu.counter_ticks() - clock_;
             if (elapsed > result.ticks_consumed)

@@ -88,6 +88,8 @@ public:
     [[nodiscard]] bool take_thread_termination() noexcept;
     [[nodiscard]] bool take_thread_block() noexcept;
     void attach_scheduler(XnuScheduler& scheduler) noexcept;
+    void set_thread_cpu_limit_handler(
+        std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t)> handler);
     void set_resident_guest_pages_query(std::function<std::size_t()> query);
     void set_scheduler_runnable_query(std::function<bool()> query);
     void set_task_priority_handler(
@@ -98,6 +100,7 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> next_thread_deadline() const;
     [[nodiscard]] std::vector<Arm64ThreadWake> collect_ready_threads(
         std::uint64_t now);
+    [[nodiscard]] bool has_pending_host_socket_reads() const;
     void inherit_signals_for_image(const Arm64DarwinKernel& caller,
         bool replace, const Arm64SpawnAttributes& attributes);
     [[nodiscard]] bool exited() const;
@@ -312,6 +315,7 @@ private:
     void collect_ready_socket_messages(std::vector<Arm64ThreadWake>& ready);
     ReturnValue sysctl_route_interfaces(const Arguments& args);
     ReturnValue sysctl_link_interface(const Arguments& args);
+    ReturnValue sysctl_network_protocol(const Arguments& args, bool send_mode);
     ReturnValue socket_fcntl(const Arguments& args);
     ReturnValue pipe();
     struct SocketReady {
@@ -337,9 +341,10 @@ private:
         const SocketAcceptWait& wait);
     void collect_ready_socket_accepts(std::vector<Arm64ThreadWake>& ready);
     ReturnValue read_socket(int fd, std::uint64_t address, std::uint64_t length);
+    ReturnValue read_socket(int fd, const Arguments& args, bool from);
     ReturnValue write_socket(int fd, std::vector<std::byte> bytes);
-    [[nodiscard]] std::optional<ReturnValue> receive_socket_locked(NetworkSocket& socket,
-        std::uint64_t address, std::size_t length);
+    struct SocketReadWait;
+    [[nodiscard]] std::optional<ReturnValue> receive_socket_locked(const SocketReadWait& wait);
     ReturnValue send_local_socket(NetworkSocket& socket, std::vector<std::byte> bytes);
     void collect_ready_socket_reads(std::vector<Arm64ThreadWake>& ready);
     ReturnValue kqueue();
@@ -480,6 +485,10 @@ private:
         std::shared_ptr<NetworkSocket> socket;
         std::uint64_t address;
         std::size_t length;
+        std::uint64_t source_address;
+        std::uint64_t source_length;
+        std::int32_t source_capacity;
+        bool peek;
     };
     std::map<std::uint32_t, SocketReadWait> socket_read_waits_;
     struct SocketMessageWait {
@@ -523,6 +532,8 @@ private:
     bool thread_blocked_ { };
     XnuScheduler* scheduler_ { };
     std::function<std::size_t()> resident_guest_pages_query_;
+    std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t)>
+        thread_cpu_limit_handler_;
     std::function<bool()> scheduler_runnable_query_;
     std::function<void(std::uint32_t, std::int32_t)> task_priority_handler_;
     std::optional<Arm64ThreadSchedule> scheduler_request_;

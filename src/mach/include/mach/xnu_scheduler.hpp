@@ -167,7 +167,7 @@ struct XnuThreadSchedulingInfo {
     bool depressed { };
 };
 
-enum class XnuThreadSuspension : std::uint8_t { User, Process, Preparation };
+enum class XnuThreadSuspension : std::uint8_t { User, Process, Preparation, CpuLimit };
 
 // Mach absolute-time values, independent of execution tick rounding.
 struct XnuRealtimePolicy {
@@ -425,7 +425,8 @@ private:
         std::optional<std::size_t> queued_processor;
         std::optional<std::uint64_t> depression_deadline;
         std::uint32_t suspend_count { };
-        std::array<std::uint32_t, 3> suspension_counts { };
+        std::array<std::uint32_t,
+            static_cast<std::size_t>(XnuThreadSuspension::CpuLimit) + 1> suspension_counts { };
         std::uint64_t user_ticks { };
         bool resume_runnable { };
         bool wake_pending { };

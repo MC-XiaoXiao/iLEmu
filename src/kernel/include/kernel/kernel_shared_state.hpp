@@ -1370,6 +1370,9 @@ struct KernelSharedState {
     std::array<std::uint32_t, 2> task_for_pid_groups { };
     mutable std::mutex network_mutex;
     std::uint32_t network_statistics_collection { 1 };
+    // N51 configures CGA quiet mode. This setting is separate from SEND's
+    // active state, which requires CGA setup in the IPv6 protocol backend.
+    std::uint32_t ipv6_send_configured_mode { 1 };
     std::shared_ptr<darwin::necp::Clients> network_policy_clients {
         std::make_shared<darwin::necp::Clients>()
     };

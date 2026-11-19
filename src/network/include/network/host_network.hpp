@@ -93,7 +93,7 @@ public:
     [[nodiscard]] HostSocketResult send(std::span<const std::byte> bytes,
         std::span<const std::byte> darwin_destination = { });
     [[nodiscard]] HostSocketResult receive(
-        std::size_t capacity, SocketReceiveTarget* target = nullptr);
+        std::size_t capacity, SocketReceiveTarget* target = nullptr, bool peek = false);
     [[nodiscard]] HostSocketResult set_option(std::uint32_t darwin_level,
         std::uint32_t darwin_option, std::span<const std::byte> value);
     [[nodiscard]] HostSocketResult local_address() const;

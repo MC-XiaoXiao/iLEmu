@@ -78,6 +78,24 @@ namespace {
         return (mode & requested) == requested;
     }
 
+    class SocketPayload64 final : public SocketReceiveTarget {
+    public:
+        SocketPayload64(AddressSpace64& memory, std::uint64_t address)
+            : memory_ { memory }, address_ { address } { }
+
+        bool copy(std::span<const std::byte> bytes) override
+        {
+            fault = !memory_.copy_to_user(address_, bytes);
+            return !fault;
+        }
+
+        bool fault { };
+
+    private:
+        AddressSpace64& memory_;
+        std::uint64_t address_;
+    };
+
 } // namespace
 
 std::uint32_t Arm64DarwinKernel::check_socket_endpoint(const NetworkSocket& socket,
@@ -261,10 +279,44 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::pipe()
 }
 
 std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket_locked(
-    NetworkSocket& socket, std::uint64_t address, std::size_t length)
+    const SocketReadWait& wait)
 {
+    auto& socket = *wait.socket;
     if (const auto denied = check_socket_endpoint_locked(socket, "network-inbound", false))
         return ReturnValue::failure(denied);
+    if (socket.options->defunct() || (socket.udp && socket.udp->defunct()))
+        return ReturnValue::failure(error::not_connected);
+    const auto copy_source = [&](std::size_t transferred, std::span<const std::byte> source) {
+        if (wait.source_address != 0 && wait.source_length != 0) {
+            const auto length = wait.source_capacity > 0 ? source.size() : 0;
+            const auto count = length == 0 ? 0 : std::min(
+                length, static_cast<std::size_t>(wait.source_capacity));
+            if ((count != 0 && !memory_.copy_to_user(
+                    wait.source_address, source.first(count))) ||
+                !memory_.write32(wait.source_length, static_cast<std::uint32_t>(length)))
+                return ReturnValue::failure(error::bad_address);
+        }
+        return ReturnValue { .first = transferred };
+    };
+    if (socket.host) {
+        SocketPayload64 target { memory_, wait.address };
+        const auto result = socket.host->receive(wait.length, &target, wait.peek);
+        if (result.status == HostSocketStatus::WouldBlock)
+            return std::nullopt;
+        if (result.status == HostSocketStatus::Error)
+            return ReturnValue::failure(result.darwin_error);
+        return copy_source(result.transferred, result.address);
+    }
+    if (socket.udp) {
+        SocketPayload64 target { memory_, wait.address };
+        const auto datagram = socket.udp->receive(wait.length, &target, wait.peek);
+        if (target.fault)
+            return ReturnValue::failure(error::bad_address);
+        if (!datagram)
+            return std::nullopt;
+        return copy_source(datagram->bytes.size(), datagram->source_address);
+    }
+
     auto& endpoint = *socket.local_endpoint;
     std::lock_guard lock { shared_state_->socket_mutex };
     if (socket.type == socket_abi::datagram) {
@@ -272,53 +324,84 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket_
             return endpoint.local_read_open() ? std::nullopt
                                               : std::optional(ReturnValue { });
         const auto& packet = socket.local_datagrams.front();
-        const auto count = std::min(length, packet.size());
-        if (!memory_.copy_to_user(address, std::span(packet).first(count)))
+        const auto count = std::min(wait.length, packet.size());
+        if (!memory_.copy_to_user(wait.address, std::span(packet).first(count)))
             return ReturnValue::failure(error::bad_address);
-        socket.local_datagrams.pop_front();
-        return ReturnValue { .first = count };
+        if (!wait.peek)
+            socket.local_datagrams.pop_front();
+        return copy_source(count, unnamed_unix_peer);
     }
 
     auto& queue = endpoint.receive_queue();
+    const bool eof = !endpoint.local_read_open() || !endpoint.peer_write_open();
+    if (wait.peek) {
+        const auto count = std::min(wait.length, queue.bytes.size());
+        if (count == 0 && !eof)
+            return std::nullopt;
+        const std::vector payload(queue.bytes.begin(),
+            queue.bytes.begin() + static_cast<std::ptrdiff_t>(count));
+        if (!memory_.copy_to_user(wait.address, payload))
+            return ReturnValue::failure(error::bad_address);
+        return copy_source(count, { });
+    }
     const auto result = LocalSocketReceive::read(queue.bytes, queue.ancillary,
-        queue.read_offset, length,
-        !endpoint.local_read_open() || !endpoint.peer_write_open(),
+        queue.read_offset, wait.length, eof,
         [&](std::span<const std::byte> bytes, std::size_t offset) {
-            return memory_.copy_to_user(address + offset, bytes);
+            return memory_.copy_to_user(wait.address + offset, bytes);
         },
         [](const auto&) { return 0U; });
     if (!result.ready)
         return std::nullopt;
     if (result.error != 0)
         return ReturnValue::failure(result.error);
-    return ReturnValue { .first = result.transferred };
+    return copy_source(result.transferred, { });
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read_socket(int fd,
     std::uint64_t address, std::uint64_t length)
 {
-    const auto socket = sockets_.at(fd).socket;
+    return read_socket(fd, Arguments { 0, address, length }, false);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read_socket(
+    int fd, const Arguments& args, bool from)
+{
+    const auto source = args[5] == 0 ? std::optional<std::uint32_t> { 0 }
+                                     : memory_.read32(args[5]);
+    if (!source)
+        return ReturnValue::failure(error::bad_address);
+    const auto found = sockets_.find(fd);
+    if (found == sockets_.end())
+        return ReturnValue::failure(valid_descriptor(fd) ? not_socket
+                                                        : error::bad_file_descriptor);
+    const auto socket = found->second.socket;
+    if (from && socket->pipe)
+        return ReturnValue::failure(not_socket);
     if (socket->pipe && (socket->status & darwin::open_flag::access_mode) ==
                             darwin::open_flag::write_only)
         return ReturnValue::failure(error::bad_file_descriptor);
-    if (!socket->local_endpoint)
-        return ReturnValue::failure(socket->family == socket_abi::local
-                                       ? error::not_connected
-                                       : error::not_supported);
-    if (length > bsd_support::maximum_io)
+    if (!socket->local_endpoint && !socket->udp && !socket->host)
+        return ReturnValue::failure(error::not_connected);
+    const auto flags = static_cast<std::uint32_t>(args[3]);
+    if ((flags & ~(socket_abi::message_peek | socket_abi::message_dont_wait)) != 0)
+        return ReturnValue::failure(error::not_supported);
+    if (args[2] > bsd_support::maximum_io)
         return ReturnValue::failure(error::invalid_argument);
-    if (length == 0)
+    if (args[2] == 0 && (!from || socket->type != socket_abi::datagram))
         return { };
-    if (!memory_.accessible(address, length, MemoryPermission::Write))
+    if (args[2] != 0 && !memory_.accessible(args[1], args[2], MemoryPermission::Write))
         return ReturnValue::failure(error::bad_address);
 
+    const SocketReadWait wait { socket, args[1], static_cast<std::size_t>(args[2]),
+        args[4], args[5], std::bit_cast<std::int32_t>(*source),
+        (flags & socket_abi::message_peek) != 0 };
     const std::lock_guard lock { shared_state_->mach_mutex };
-    if (const auto result = receive_socket_locked(*socket, address, length))
+    if (const auto result = receive_socket_locked(wait))
         return *result;
-    if ((socket->status & darwin::open_flag::non_block) != 0)
+    if ((flags & socket_abi::message_dont_wait) != 0 ||
+        (socket->status & darwin::open_flag::non_block) != 0)
         return ReturnValue::failure(error::would_block);
-    socket_read_waits_.emplace(current_thread_slot_,
-        SocketReadWait { socket, address, static_cast<std::size_t>(length) });
+    socket_read_waits_.emplace(current_thread_slot_, wait);
     thread_blocked_ = true;
     return { };
 }
@@ -329,7 +412,7 @@ void Arm64DarwinKernel::collect_ready_socket_reads(
     for (auto entry = socket_read_waits_.begin();
         entry != socket_read_waits_.end();) {
         const auto& [slot, wait] = *entry;
-        const auto result = receive_socket_locked(*wait.socket, wait.address, wait.length);
+        const auto result = receive_socket_locked(wait);
         if (!result) {
             ++entry;
             continue;
@@ -338,6 +421,12 @@ void Arm64DarwinKernel::collect_ready_socket_reads(
             result->error != 0 });
         entry = socket_read_waits_.erase(entry);
     }
+}
+
+bool Arm64DarwinKernel::has_pending_host_socket_reads() const
+{
+    return std::ranges::any_of(socket_read_waits_,
+        [](const auto& entry) { return entry.second.socket->host != nullptr; });
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_local_socket(
@@ -769,6 +858,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
     using namespace socket_abi;
     if (number == darwin::syscall::socket_pair)
         return socket_pair(args);
+    if (number == darwin::syscall::receive_from || number == 403)
+        return read_socket(descriptor(args[0]), args, true);
     if (number == 97) {
         if (const auto denied = bsd::sandbox::enforce(
                 *shared_state_, process_->pid, { .operation = "system-socket" }))

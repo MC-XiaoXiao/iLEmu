@@ -1215,7 +1215,8 @@ std::optional<XnuThreadStatistics> XnuScheduler::statistics(
     XnuThreadStatistics result { record.info,
         saturating_add(record.user_ticks, pending_ticks),
         scheduler_tick_ticks_, quantum_ticks_, guest_ticks_per_second_,
-        record.suspend_count,
+        record.suspend_count -
+            record.suspension_counts[static_cast<std::size_t>(XnuThreadSuspension::CpuLimit)],
         record.suspension_counts[static_cast<std::size_t>(XnuThreadSuspension::User)] };
     result.scheduling.scheduler_stamp = scheduler_tick_;
     result.policy = { record.importance, record.realtime_policy,

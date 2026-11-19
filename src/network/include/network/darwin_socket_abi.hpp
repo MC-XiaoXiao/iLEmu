@@ -56,6 +56,7 @@ namespace ilemu::darwin::socket {
         inline constexpr std::uint32_t size = 16;
     } // namespace arm64_iovec
 
+    inline constexpr std::uint32_t message_peek = 0x02;
     inline constexpr std::uint32_t message_control_truncated = 0x20;
     inline constexpr std::uint32_t message_dont_wait = 0x80;
 

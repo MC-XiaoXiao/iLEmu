@@ -77,6 +77,17 @@ namespace {
         darwin::sysctl::vfs_generic, 1000U };
     // N51 starts OID_AUTO at 101. The third CTL_NET entry is statistics.
     constexpr std::uint32_t network_statistics_oid = 103;
+    struct NetworkProtocolSysctl {
+        std::string_view name;
+        std::array<std::uint32_t, 4> oid;
+        bool send_mode { };
+    };
+    // XNU assigns the named leaves and the SEND family node at registration.
+    constexpr std::array network_protocol_sysctls {
+        NetworkProtocolSysctl { "net.inet.ip.scopedroute", { 4, 2, 0, 1000 } },
+        NetworkProtocolSysctl { "net.inet6.ip6.scopedroute", { 4, 30, 41, 1000 } },
+        NetworkProtocolSysctl { "net.inet6.send.opmode", { 4, 30, 1000, 1000 }, true },
+    };
     constexpr std::uint32_t proc_set_control = 5;
     constexpr std::uint32_t proc_set_thread_name = 2;
     constexpr std::size_t thread_name_size = 64;
@@ -1120,6 +1131,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             components = vfs_no_remote_hang_oid;
         else if (oid)
             components = std::span { oid->components }.first(oid->size);
+        else if (n51_kernel) {
+            const auto entry = std::ranges::find(network_protocol_sysctls, name,
+                &NetworkProtocolSysctl::name);
+            if (entry != network_protocol_sysctls.end())
+                components = entry->oid;
+        }
         if (components.empty()) {
             if (output_.enabled("[arm64]"))
                 output_.line("[arm64] Unknown sysctl name " + name);
@@ -1139,10 +1156,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             const auto capacity = memory_.read64(args[3]);
             if (!capacity)
                 return ReturnValue::failure(error::bad_address);
-            if (*capacity < sizeof(std::uint32_t))
-                return ReturnValue::failure(error::no_memory);
-            if (!memory_.write32(args[2], 0))
+            constexpr std::array<std::byte, sizeof(std::uint32_t)> old_value { };
+            const auto copied = std::min<std::uint64_t>(*capacity, old_value.size());
+            if (copied != 0 && !memory_.copy_to_user(
+                    args[2], std::span(old_value).first(copied)))
                 return ReturnValue::failure(error::bad_address);
+            if (copied != old_value.size())
+                return ReturnValue::failure(memory_.write64(args[3], copied)
+                        ? error::no_memory : error::bad_address);
         }
         if (args[5] < sizeof(std::uint32_t))
             return ReturnValue::failure(error::invalid_argument);
@@ -1159,15 +1180,26 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         const auto percent = *limit & 0xffU;
         if (percent > 100U)
             return ReturnValue::failure(error::invalid_argument);
-        // The LP64 scheduler has no per-thread CPU quota enforcement.
-        if (percent != 0) {
-            output_.line("[arm64] Unsupported kern.setthread_cpupercent pid=" +
-                std::to_string(process_->pid) + " percent=" + std::to_string(percent) +
-                " refill_ms=" + std::to_string(*limit >> 8U));
+        // Darwin 13 ARM64 computes the nanoseconds argument with a 32-bit mul.
+        constexpr std::uint32_t nanoseconds_per_millisecond = 1'000'000;
+        const auto interval = (*limit >> 8U) * nanoseconds_per_millisecond;
+        if (interval < nanoseconds_per_millisecond || !thread_cpu_limit_handler_ ||
+            !thread_cpu_limit_handler_(current_thread_slot_, percent, interval))
             return ReturnValue::failure(error::io);
-        }
         return args[3] == 0 || memory_.write64(args[3], sizeof(std::uint32_t))
             ? ReturnValue { } : ReturnValue::failure(error::bad_address);
+    } else if (n51_kernel && *control == sysctl::control_network &&
+        args[1] == 4 && (*selector == darwin::network::address_family_inet ||
+            *selector == darwin::network::address_family_inet6)) {
+        const auto protocol = memory_.read32(args[0] + 8U);
+        const auto leaf = memory_.read32(args[0] + 12U);
+        if (!protocol || !leaf)
+            return ReturnValue::failure(error::bad_address);
+        const auto entry = std::ranges::find(network_protocol_sysctls,
+            std::array { *control, *selector, *protocol, *leaf }, &NetworkProtocolSysctl::oid);
+        if (entry == network_protocol_sysctls.end())
+            return ReturnValue::failure(error::no_entry);
+        return sysctl_network_protocol(args, entry->send_mode);
     } else if (args[4] != 0) {
         return ReturnValue::failure(error::operation_not_permitted);
     } else if (*control == sysctl::control_vm && *selector == sysctl::vm_load_average &&
@@ -1381,6 +1413,49 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_network_statistics(
         collect = *replacement;
     }
     return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_network_protocol(
+    const Arguments& args, bool send_mode)
+{
+    const bool writing = args[4] != 0;
+    if (writing && (!send_mode || process_->effective_uid != 0))
+        return ReturnValue::failure(error::operation_not_permitted);
+    const std::lock_guard lock { shared_state_->network_mutex };
+    auto& configured_mode = shared_state_->ipv6_send_configured_mode;
+    const auto value = send_mode ? configured_mode : std::uint32_t { 1 };
+    constexpr auto size = sizeof(value);
+    if (args[2] != 0) {
+        const auto capacity = memory_.read64(args[3]);
+        if (!capacity)
+            return ReturnValue::failure(error::bad_address);
+        const auto count = std::min<std::uint64_t>(*capacity, size);
+        std::array<std::byte, size> bytes { };
+        encode(bytes, 0, value);
+        if (!memory_.copy_to_user(args[2], std::span(bytes).first(count)))
+            return ReturnValue::failure(error::bad_address);
+        if (count < size) {
+            return ReturnValue::failure(memory_.write64(args[3], count)
+                    ? error::no_memory : error::bad_address);
+        }
+    }
+    if (writing) {
+        if (args[5] < size)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto mode = memory_.read32(args[4]);
+        if (!mode)
+            return ReturnValue::failure(error::bad_address);
+        if (args[5] == sizeof(std::uint64_t)) {
+            const auto wide = memory_.read64(args[4]);
+            if (!wide)
+                return ReturnValue::failure(error::bad_address);
+            if (std::bit_cast<std::int64_t>(*wide) != std::bit_cast<std::int32_t>(*mode))
+                return ReturnValue::failure(error::result_too_large);
+        }
+        configured_mode = *mode;
+    }
+    return args[3] == 0 || memory_.write64(args[3], size)
+        ? ReturnValue { } : ReturnValue::failure(error::bad_address);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_vfs_no_remote_hang(
@@ -1906,6 +1981,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 401: // recvmsg_nocancel
     case 402: // sendmsg_nocancel
         return socket_message(number, args);
+    case darwin::syscall::receive_from:
+    case 403: // recvfrom_nocancel
     case darwin::syscall::accept:
     case 404: // accept_nocancel
     case 31: // getpeername
