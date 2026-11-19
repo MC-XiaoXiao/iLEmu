@@ -1023,6 +1023,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return ReturnValue::failure(signals_.sigmask(memory_,
             current_thread_slot_, number == darwin::syscall::pthread_sigmask,
             args[0], args[1], args[2]));
+    case 50: // setlogin
+        return set_login(args[0]);
+    case 147: // setsid
+        return create_session();
     case 327: // issetugid
         return { };
     case 334:

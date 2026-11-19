@@ -132,6 +132,8 @@ private:
         const Arm64SpawnAttributes& attributes);
     std::uint32_t apply_spawn_file_action(const Arm64SpawnFileAction& action);
     void update_process_image(const Arm64ProcessRequest& request);
+    ReturnValue create_session();
+    ReturnValue set_login(std::uint64_t address);
 
     ReturnValue dispatch_bsd(
         Cpu64& cpu, std::uint32_t number, const Arguments& args);
