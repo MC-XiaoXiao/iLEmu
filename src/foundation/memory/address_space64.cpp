@@ -270,6 +270,19 @@ void AddressSpace64::clear()
     invalidate_executable();
 }
 
+void AddressSpace64::replace_contents(AddressSpace64& prepared)
+{
+    if (this == &prepared)
+        return;
+
+    const std::scoped_lock lock { mutex_, prepared.mutex_ };
+    std::swap(vm_map_, prepared.vm_map_);
+    file_mappings_.swap(prepared.file_mappings_);
+    pages_.swap(prepared.pages_);
+    invalidate_executable();
+    prepared.invalidate_executable();
+}
+
 std::optional<AddressSpace64::MappingRegion> AddressSpace64::region_at_or_after(
     std::uint64_t address) const
 {

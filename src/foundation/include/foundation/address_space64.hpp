@@ -41,6 +41,10 @@ public:
         std::uint64_t file_offset, std::uint64_t hint = 0,
         int source_descriptor = -1, std::uint64_t alignment = page_size);
     void clear();
+    // Publish a fully prepared exec image without changing the address-space
+    // object borrowed by the CPU and kernel. The prepared owner retires the
+    // previous image when it is destroyed.
+    void replace_contents(AddressSpace64& prepared);
 
     [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
         std::uint64_t address) const;
