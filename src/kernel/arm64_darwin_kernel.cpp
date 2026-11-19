@@ -1805,10 +1805,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             static_cast<std::uint32_t>(args[5]), found->second.descriptor()));
     }
     case darwin::syscall::fileport_makeport:
-        if (reject_guarded_descriptor(word(args[0]), DarwinFileGuard::fileport))
-            return ReturnValue::failure(error::operation_not_permitted);
-        trace_unknown(static_cast<std::int32_t>(number));
-        return ReturnValue::failure(no_syscall);
+    case darwin::syscall::fileport_makefd:
+        return fileport(number, args);
     case 441: // guarded_open_np
     case 442: // guarded_close_np
     case 443: // guarded_kqueue_np

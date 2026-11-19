@@ -11,6 +11,7 @@
 #include "kernel/local_socket_control.hpp"
 #include "kernel/local_socket_receive.hpp"
 #include "kernel/socket_rights_control.hpp"
+#include "mach/support.hpp"
 #include "network/darwin_socket_abi.hpp"
 
 #include <algorithm>
@@ -32,6 +33,125 @@ namespace {
     {
         return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(raw));
     }
+}
+
+struct Arm64DarwinKernel::DescriptorTransfer {
+    using Shared = KernelSharedState::DescriptorTransfer;
+
+    static std::optional<Shared> capture(const Arm64DarwinKernel& kernel, int fd)
+    {
+        Shared transfer;
+        if (const auto file = kernel.files_.find(fd); file != kernel.files_.end()) {
+            transfer.kind = Shared::Kind::File;
+            transfer.file_path = file->second.path;
+            transfer.guest_file_path = file->second.guest_path;
+            transfer.file_status_flags = file->second.status_flags;
+            transfer.regular_file_open_description = file->second.description;
+        } else if (const auto socket = kernel.sockets_.find(fd);
+                   socket != kernel.sockets_.end()) {
+            transfer.arm64_socket = socket->second.socket;
+        } else if (const auto stream = kernel.console_fds_.find(fd);
+                   stream != kernel.console_fds_.end()) {
+            transfer.arm64_console = stream->second;
+        } else {
+            return std::nullopt;
+        }
+        return transfer;
+    }
+
+    static bool stage(PreparedFiles& pending, int fd, const Shared& transfer,
+        bool close_on_exec)
+    {
+        if (transfer.arm64_socket) {
+            pending.sockets.emplace(fd, OpenSocket { transfer.arm64_socket, close_on_exec });
+        } else if (transfer.arm64_console) {
+            pending.console.emplace(fd, *transfer.arm64_console);
+            if (close_on_exec)
+                pending.extra_descriptor_flags.emplace(fd,
+                    DarwinFileGuard::descriptor_close_on_exec);
+        } else if (transfer.regular_file_open_description) {
+            pending.files.emplace(fd, OpenFile { transfer.regular_file_open_description,
+                transfer.file_path, transfer.guest_file_path,
+                transfer.file_status_flags, close_on_exec });
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    static void publish(Arm64DarwinKernel& kernel, PreparedFiles& pending)
+    {
+        kernel.files_.merge(pending.files);
+        kernel.sockets_.merge(pending.sockets);
+        kernel.console_fds_.merge(pending.console);
+        kernel.extra_descriptor_flags_.merge(pending.extra_descriptor_flags);
+    }
+};
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fileport(
+    std::uint32_t number, const Arguments& args)
+{
+    constexpr auto send_right = xnu::ipc::type_mask(xnu::ipc::Right::Send);
+    if (number == darwin::syscall::fileport_makeport) {
+        const auto fd = message_descriptor(args[0]);
+        auto transfer = DescriptorTransfer::capture(*this, fd);
+        if (!transfer)
+            return ReturnValue::failure(valid_descriptor(fd)
+                    ? error::invalid_argument : error::bad_file_descriptor);
+        if (!transfer->sendable_file_type())
+            return ReturnValue::failure(error::invalid_argument);
+        if (reject_guarded_descriptor(fd, DarwinFileGuard::fileport))
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (!memory_.accessible(args[1], sizeof(std::uint32_t), MemoryPermission::Write))
+            return ReturnValue::failure(error::bad_address);
+
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto object = shared_state_->allocate_mach_object();
+        const auto remove = [&] {
+            mach_support::remove_port_object_locked(*shared_state_, object);
+        };
+        try {
+            if (!shared_state_->mach_port_objects.create(object))
+                return ReturnValue::failure(error::would_block);
+            shared_state_->mach_fileports.emplace(object, std::move(*transfer));
+        } catch (const std::bad_alloc&) {
+            remove();
+            return ReturnValue::failure(error::would_block);
+        }
+        const auto name =
+            shared_state_->mach_namespaces.copyout(pid(), object, send_right);
+        if (!name) {
+            remove();
+            return ReturnValue::failure(error::invalid_argument);
+        }
+        if (!memory_.write32(args[1], *name)) {
+            static_cast<void>(mach_support::destroy_port_name_locked(
+                *shared_state_, pid(), *name));
+            return ReturnValue::failure(error::bad_address);
+        }
+        return { };
+    }
+
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    const auto entry = shared_state_->mach_namespaces.lookup(
+        pid(), static_cast<std::uint32_t>(args[0]));
+    if (!entry || (entry->type & send_right) == 0)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto port = shared_state_->mach_fileports.find(entry->object);
+    if (port == shared_state_->mach_fileports.end())
+        return ReturnValue::failure(error::invalid_argument);
+    const auto fd = available_descriptor();
+    if (fd < 0)
+        return ReturnValue::failure(error::too_many_open_files);
+    try {
+        PreparedFiles pending;
+        if (!DescriptorTransfer::stage(pending, fd, port->second, true))
+            return ReturnValue::failure(error::invalid_argument);
+        DescriptorTransfer::publish(*this, pending);
+    } catch (const std::bad_alloc&) {
+        return ReturnValue::failure(error::no_memory);
+    }
+    return { static_cast<std::uint64_t>(fd) };
 }
 
 struct Arm64DarwinKernel::SocketMessage {
@@ -164,31 +284,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_socket_message(
     if (const auto failure = control.validate())
         return ReturnValue::failure(failure);
 
-    using Transfer = KernelSharedState::DescriptorTransfer;
+    using Transfer = DescriptorTransfer::Shared;
     std::vector<Transfer> transfers;
     transfers.reserve(control.descriptor_count());
     for (std::size_t index = 0; index < control.descriptor_count(); ++index) {
         const auto fd = message_descriptor(control.descriptor(index));
         if (reject_guarded_descriptor(fd, DarwinFileGuard::socket_ipc))
             return ReturnValue::failure(error::operation_not_permitted);
-        Transfer transfer;
-        if (const auto file = files_.find(fd); file != files_.end()) {
-            transfer.kind = Transfer::Kind::File;
-            transfer.file_path = file->second.path;
-            transfer.guest_file_path = file->second.guest_path;
-            transfer.file_status_flags = file->second.status_flags;
-            transfer.regular_file_open_description = file->second.description;
-        } else if (const auto passed_socket = sockets_.find(fd);
-                   passed_socket != sockets_.end()) {
-            transfer.arm64_socket = passed_socket->second.socket;
-        } else if (const auto stream = console_fds_.find(fd);
-                   stream != console_fds_.end()) {
-            transfer.arm64_console = stream->second;
-        } else {
+        auto transfer = DescriptorTransfer::capture(*this, fd);
+        if (!transfer) {
             return ReturnValue::failure(kqueues_.contains(fd)
                 ? error::invalid_argument : error::bad_file_descriptor);
         }
-        transfers.push_back(std::move(transfer));
+        transfers.push_back(std::move(*transfer));
     }
 
     const auto& endpoint = *socket.local_endpoint;
@@ -244,18 +352,8 @@ Arm64DarwinKernel::receive_socket_message(NetworkSocket& socket,
                 if (fd < 0)
                     return message_too_large;
                 minimum = fd + 1;
-                if (transfer.arm64_socket) {
-                    pending.sockets.emplace(fd, OpenSocket { transfer.arm64_socket });
-                } else if (transfer.arm64_console) {
-                    pending.console.emplace(fd, *transfer.arm64_console);
-                } else if (transfer.regular_file_open_description) {
-                    pending.files.emplace(fd,
-                        OpenFile { transfer.regular_file_open_description,
-                            transfer.file_path, transfer.guest_file_path,
-                            transfer.file_status_flags, false });
-                } else {
+                if (!DescriptorTransfer::stage(pending, fd, transfer, false))
                     return error::not_supported;
-                }
                 descriptors.push_back(static_cast<std::uint32_t>(fd));
             }
             if (message.control != 0) {
@@ -263,9 +361,7 @@ Arm64DarwinKernel::receive_socket_message(NetworkSocket& socket,
                 for (const auto fd : descriptors)
                     control.append(fd);
             }
-            files_.merge(pending.files);
-            sockets_.merge(pending.sockets);
-            console_fds_.merge(pending.console);
+            DescriptorTransfer::publish(*this, pending);
             return 0;
         });
     if (!received.ready)

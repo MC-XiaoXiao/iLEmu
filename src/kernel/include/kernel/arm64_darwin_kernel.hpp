@@ -170,6 +170,7 @@ private:
 
     using NetworkSocket = Arm64SocketDescription;
     struct Kqueue;
+    struct DescriptorTransfer;
     struct OpenSocket {
         std::shared_ptr<NetworkSocket> socket;
         bool close_on_exec { };
@@ -348,6 +349,7 @@ private:
     void create_file_metadata(const std::filesystem::path& host, int descriptor,
         std::uint32_t type, std::uint32_t mode);
     ReturnValue fcntl(const Arguments& args);
+    ReturnValue fileport(std::uint32_t number, const Arguments& args);
     ReturnValue mmap(const Arguments& args);
     ReturnValue posix_shared_memory(std::uint32_t number, const Arguments& args);
     ReturnValue sysctl(const Arguments& args);
