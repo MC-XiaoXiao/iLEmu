@@ -188,7 +188,20 @@ private:
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
     ReturnValue sysctl_route_interfaces(const Arguments& args);
     ReturnValue socket_fcntl(const Arguments& args);
-    [[nodiscard]] std::optional<std::int64_t> socket_kevent_ready(int fd, bool read) const;
+    struct SocketReady {
+        std::int64_t data { };
+        bool eof { };
+        std::uint64_t generation { };
+    };
+    [[nodiscard]] std::optional<SocketReady> socket_kevent_ready(
+        int fd, bool read) const;
+    ReturnValue socket_pair(const Arguments& args);
+    ReturnValue read_socket(int fd, std::uint64_t address, std::uint64_t length);
+    ReturnValue write_socket(int fd, std::uint64_t address, std::uint64_t length);
+    [[nodiscard]] std::optional<ReturnValue> receive_socket(NetworkSocket& socket,
+        std::uint64_t address, std::size_t length);
+    ReturnValue send_local_socket(NetworkSocket& socket, std::vector<std::byte> bytes);
+    void collect_ready_socket_reads(std::vector<Arm64ThreadWake>& ready);
     ReturnValue kqueue();
     ReturnValue kevent(Cpu64& cpu, const Arguments& args);
     ReturnValue collect_kevents(Kqueue& queue, std::uint64_t address,
@@ -275,6 +288,12 @@ private:
     };
     std::map<std::uint32_t, KeventWait> kevent_waits_;
     std::map<std::uint32_t, SelectWait> select_waits_;
+    struct SocketReadWait {
+        std::shared_ptr<NetworkSocket> socket;
+        std::uint64_t address;
+        std::size_t length;
+    };
+    std::map<std::uint32_t, SocketReadWait> socket_read_waits_;
     std::map<int, int> console_fds_ { { 0, 0 }, { 1, 1 }, { 2, 2 } };
     std::map<std::uint32_t, std::string> thread_names_;
     std::uint64_t user_stack_top_ { };

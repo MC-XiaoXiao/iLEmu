@@ -418,7 +418,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
                 }
             } else if (const auto available = socket_kevent_ready(
                            fd, note->filter == filter_read)) {
-                event.data = *available;
+                event.data = available->data;
+                if (available->eof)
+                    event.flags |= event_end_of_file;
+                source_generation = available->generation;
                 ready = true;
             } else if (note->filter == filter_write) {
                 const auto console = console_fds_.find(fd);

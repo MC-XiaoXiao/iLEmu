@@ -316,6 +316,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
     std::uint64_t address, std::uint64_t length,
     std::optional<std::uint64_t> offset)
 {
+    if (sockets_.contains(fd)) {
+        return offset ? ReturnValue::failure(error::illegal_seek)
+                      : write_socket(fd, address, length);
+    }
     const auto file = files_.find(fd);
     const auto console = console_fds_.find(fd);
     if (file == files_.end()) {

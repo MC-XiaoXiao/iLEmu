@@ -443,8 +443,11 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
 {
     forget_kevent_descriptor(fd);
-    if (console_fds_.erase(fd) != 0U || sockets_.erase(fd) != 0U ||
-        kqueues_.erase(fd) != 0U)
+    if (sockets_.erase(fd) != 0U) {
+        shared_state_->note_io_event_transition();
+        return { };
+    }
+    if (console_fds_.erase(fd) != 0U || kqueues_.erase(fd) != 0U)
         return { };
     if (const auto found = files_.find(fd); found != files_.end()) {
         const auto host_fd = found->second.descriptor;
@@ -460,6 +463,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
     std::uint64_t address, std::uint64_t length, std::uint64_t offset,
     bool positioned)
 {
+    if (sockets_.contains(fd)) {
+        return positioned ? ReturnValue::failure(error::illegal_seek)
+                          : read_socket(fd, address, length);
+    }
     const auto found = files_.find(fd);
     if (found == files_.end()) {
         if (const auto stream = console_fds_.find(fd);
@@ -1251,6 +1258,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 118: // getsockopt
     case 133: // sendto
     case 134: // shutdown
+    case darwin::syscall::socket_pair:
     case 409: // connect_nocancel
     case 413: // sendto_nocancel
         return socket_call(number, args);
