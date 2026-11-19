@@ -50,6 +50,7 @@ struct Arm64ShutdownRequest {
 struct Arm64ProcessSignal {
     std::uint32_t number;
     std::vector<std::uint32_t> targets;
+    std::optional<std::uint32_t> target_thread;
 };
 
 enum class Arm64ForkKind { Fork, Vfork };
@@ -102,7 +103,10 @@ public:
     [[nodiscard]] std::optional<Arm64ProcessRequest> take_process_request();
     [[nodiscard]] std::optional<Arm64ShutdownRequest> take_shutdown_request();
     [[nodiscard]] std::optional<Arm64ProcessSignal> take_process_signal();
-    void post_process_signal(std::uint32_t number, std::uint32_t sender);
+    void post_process_signal(std::uint32_t number, std::uint32_t sender,
+        std::optional<std::uint32_t> target_thread);
+    [[nodiscard]] bool accepts_thread_signal(std::uint32_t slot) const;
+    void set_thread_signal_query(std::function<bool(XnuThreadId)> query);
     void complete_process_request(Cpu64& cpu, std::uint32_t error);
     [[nodiscard]] std::uint32_t prepare_exec(
         const Arm64ProcessRequest& request);
@@ -200,6 +204,7 @@ private:
     };
     ReturnValue wait4(const Arguments& args);
     ReturnValue signal_processes(const Arguments& args);
+    ReturnValue signal_thread(const Arguments& args);
     void apply_default_signal_actions();
     void transition_signal_stop(
         bool stopped, std::uint32_t signal, std::uint32_t sender);
@@ -464,6 +469,7 @@ private:
     std::map<int, DarwinFileGuard> descriptor_guards_;
     std::map<int, std::uint32_t> extra_descriptor_flags_;
     std::map<std::uint32_t, std::optional<std::uint64_t>> psynch_waits_;
+    std::function<bool(XnuThreadId)> thread_signal_query_;
 };
 
 struct Arm64SpawnResult {

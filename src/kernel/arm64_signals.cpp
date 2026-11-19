@@ -9,6 +9,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/arm64_process_request.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "mach/support.hpp"
 #include "kernel/kevent_notifications.hpp"
 
 #include <algorithm>
@@ -153,6 +154,11 @@ void Arm64SignalState::disable_thread_signals(std::size_t thread)
     masks_.disable_thread_signals(thread);
 }
 
+bool Arm64SignalState::thread_signals_enabled(std::size_t thread) const
+{
+    return masks_.thread_signals_enabled(thread);
+}
+
 void Arm64SignalState::reset_workqueue_thread(std::size_t thread)
 {
     static_cast<void>(masks_.update(thread, 3,
@@ -176,7 +182,7 @@ std::uint32_t Arm64SignalState::pending(std::size_t thread) const
     return masks_.pending(thread);
 }
 
-void Arm64SignalState::post(std::uint32_t signum)
+void Arm64SignalState::post(std::uint32_t signum, std::optional<std::size_t> target)
 {
     if (signum == 0 || signum >= actions_.size())
         return;
@@ -187,12 +193,15 @@ void Arm64SignalState::post(std::uint32_t signum)
     if (ignored && signum != signal::resume)
         return;
     const auto bit = 1U << (signum - 1U);
-    if (const auto thread = masks_.select(bit, [&](std::size_t slot) {
+    if (!target) {
+        target = masks_.select(bit, [&](std::size_t slot) {
             return masks_.thread_signals_enabled(slot);
-        })) {
-        masks_.queue(*thread, bit);
+        });
+    }
+    if (target) {
+        masks_.queue(*target, bit);
         if (ignored)
-            masks_.consume(*thread, bit);
+            masks_.consume(*target, bit);
     }
 }
 
@@ -281,7 +290,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_processes(
     const auto signum = static_cast<std::uint32_t>(args[1]);
     if (signum >= signal::count)
         return ReturnValue::failure(error::invalid_argument);
-    Arm64ProcessSignal request { signum, { } };
+    Arm64ProcessSignal request { signum, { }, std::nullopt };
     const auto posix = static_cast<std::uint32_t>(args[2]) != 0;
 
     const std::lock_guard lock { shared_state_->mach_mutex };
@@ -326,26 +335,71 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_processes(
     return { };
 }
 
+bool Arm64DarwinKernel::accepts_thread_signal(std::uint32_t slot) const
+{
+    return !exited() && signals_.thread_signals_enabled(slot);
+}
+
+void Arm64DarwinKernel::set_thread_signal_query(
+    std::function<bool(XnuThreadId)> query)
+{
+    thread_signal_query_ = std::move(query);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_thread(
+    const Arguments& args)
+{
+    const auto name = static_cast<std::uint32_t>(args[0]);
+    const auto signum = static_cast<std::uint32_t>(args[1]);
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> thread;
+    {
+        const std::scoped_lock lock { shared_state_->mach_mutex };
+        const auto object = mach_support::resolve_name_with_right(
+            *shared_state_, pid(), name, xnu::ipc::Right::Send);
+        if (object)
+            thread = mach_support::find_thread_owner(*shared_state_, *object);
+    }
+    if (!thread)
+        return ReturnValue::failure(error::no_such_process);
+    if (signum >= signal::count)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto [target, slot] = *thread;
+    const auto available = target == pid() ? accepts_thread_signal(slot)
+        : thread_signal_query_ && thread_signal_query_({ target, slot });
+    if (!available)
+        return ReturnValue::failure(error::no_such_process);
+    if (signum != 0)
+        pending_process_signal_ = Arm64ProcessSignal { signum, { target }, slot };
+    return { };
+}
+
 std::optional<Arm64ProcessSignal> Arm64DarwinKernel::take_process_signal()
 {
     return std::exchange(pending_process_signal_, std::nullopt);
 }
 
 void Arm64DarwinKernel::post_process_signal(
-    std::uint32_t signum, std::uint32_t sender)
+    std::uint32_t signum, std::uint32_t sender,
+    std::optional<std::uint32_t> target_thread)
 {
-    if (exited())
+    if (exited() || (target_thread && !signals_.thread_signals_enabled(*target_thread)))
         return;
+    bool stopped = false;
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
-        if (const auto& notes = shared_state_->kevent_notifications)
+        if (const auto& notes = shared_state_->kevent_notifications;
+            notes && !target_thread)
             notes->post_signal(process_->pid, signum);
+        stopped = target_thread && signum != signal::kill &&
+                  signum != signal::resume &&
+                  shared_state_->processes.at(pid()).signal_stopped;
         shared_state_->note_io_event_transition();
     }
     if (signum == signal::resume)
         transition_signal_stop(false, signum, sender);
-    signals_.post(signum);
-    apply_default_signal_actions();
+    signals_.post(signum, target_thread);
+    if (!stopped)
+        apply_default_signal_actions();
 }
 
 void Arm64DarwinKernel::apply_default_signal_actions()

@@ -25,11 +25,12 @@ public:
         std::uint64_t input, std::uint64_t output);
     [[nodiscard]] bool suppress_child_exit_signal() const;
     [[nodiscard]] std::uint32_t pending(std::size_t thread) const;
-    void post(std::uint32_t signum);
+    void post(std::uint32_t signum, std::optional<std::size_t> target = std::nullopt);
     [[nodiscard]] std::optional<std::uint32_t> take_default_action();
 
     void initialize_thread(std::size_t thread, std::size_t parent);
     void disable_thread_signals(std::size_t thread);
+    [[nodiscard]] bool thread_signals_enabled(std::size_t thread) const;
     void reset_workqueue_thread(std::size_t thread);
     void retire_thread(std::size_t thread);
     void inherit_for_image(const Arm64SignalState& parent, std::size_t thread,

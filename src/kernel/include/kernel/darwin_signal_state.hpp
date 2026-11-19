@@ -71,7 +71,8 @@ public:
     }
     [[nodiscard]] bool thread_signals_enabled(std::size_t processor) const
     {
-        return processor < threads_.size() && !threads_[processor].signals_disabled;
+        return processor < threads_.size() && threads_[processor].active &&
+               !threads_[processor].signals_disabled;
     }
     void reset(std::size_t processor, std::uint32_t value)
     {

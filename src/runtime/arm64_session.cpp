@@ -342,6 +342,11 @@ namespace {
         kernel.set_scheduler_runnable_query([this] {
             return scheduler_.peek_next_for_processor(0).has_value();
         });
+        kernel.set_thread_signal_query([this](XnuThreadId thread) {
+            const auto target = processes_.find(thread.process);
+            return target != processes_.end() &&
+                   target->second->kernel->accepts_thread_signal(thread.thread);
+        });
         kernel.set_task_priority_handler(
             [this](std::uint32_t pid, std::int32_t priority) {
                 const auto target = processes_.find(pid);
@@ -881,7 +886,8 @@ namespace {
                     if (recipient == processes_.end())
                         continue;
                     auto& task = *recipient->second;
-                    task.kernel->post_process_signal(signal->number, pid);
+                    task.kernel->post_process_signal(
+                        signal->number, pid, signal->target_thread);
                     if (target != pid && task.kernel->exited())
                         retire_exited_process(target, task);
                 }
