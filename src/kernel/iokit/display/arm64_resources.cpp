@@ -216,6 +216,13 @@ std::uint32_t Arm64DisplayResources::next_swap_token() noexcept
     return token;
 }
 
+void Arm64DisplayResources::set_powered_on(bool powered_on)
+{
+    if (!powered_on)
+        current_swap_token_.reset();
+    display_.set_powered_on(powered_on);
+}
+
 std::shared_ptr<SurfaceTransportLease> Arm64DisplayResources::export_surface(
     std::uint32_t pid, std::uint32_t id) const
 {
@@ -562,7 +569,8 @@ std::uint32_t Arm64DisplayResources::submit_swap(
     background_argb_ = background;
     display_.replace_pixels(std::move(pixels), pid);
     display_.present(pid);
-    current_swap_token_ = read_word(packet, 0x18);
+    if (display_.powered_on())
+        current_swap_token_ = read_word(packet, 0x18);
     return abi::success;
 }
 

@@ -7,6 +7,7 @@
 #include "arm64_memory_map.hpp"
 #include "connect_method.hpp"
 #include "device_tree.hpp"
+#include "display/arm64_swap_wait.hpp"
 #include "display/backlight.hpp"
 #include "environment.hpp"
 #include "graphics/device_client.hpp"
@@ -23,6 +24,7 @@
 
 #include <array>
 #include <limits>
+#include <utility>
 
 namespace ilemu::kernel_iokit {
 namespace {
@@ -624,17 +626,24 @@ namespace {
             mach_support::terminate_receive_object_locked(state, object);
     }
 
-    std::uint32_t wait_framebuffer_swap(const KernelSharedState& state,
-        std::uint32_t token, std::uint32_t flags)
+    std::optional<std::uint32_t> wait_framebuffer_swap(
+        const KernelSharedState& state, const ConnectMethodCodec::Request& request)
     {
+        if (request.scalar_input_count != 3 || !request.inband_input.empty() ||
+            request.scalar_output_capacity != 0)
+            return iokit_abi::bad_argument;
+        const auto token = static_cast<std::uint32_t>(request.scalar_input[0]);
+        const auto flags = static_cast<std::uint32_t>(request.scalar_input[1]);
         constexpr std::uint32_t nonblocking = 0x80000000U;
         const bool poll = (flags & nonblocking) != 0;
         const auto mode = flags & ~nonblocking;
         switch (mode) {
         case 0: // Wait until the specified swap has left scanout.
-            if (state.arm64_display->current_swap_token() != token)
+            if (!display::arm64_swap_is_live_locked(state, token))
                 return iokit_abi::success;
-            return poll ? iokit_abi::busy : iokit_abi::unsupported;
+            if (poll)
+                return iokit_abi::busy;
+            return std::nullopt;
         case 1: // Wait for the specified submitted swap.
         case 2: // Drain all submitted swaps.
             // SwapEnd completes composition and scanout before replying.
@@ -685,8 +694,9 @@ namespace {
             if (!no_inputs || request.scalar_output_capacity < 1)
                 return error(iokit_abi::bad_argument);
             const auto token = state.arm64_display->next_swap_token();
-            state.iokit_display_connections[connection].pending_swap_token =
-                token;
+            auto& pending = state.iokit_display_connections[connection].pending_swap_token;
+            if (std::exchange(pending, token) != 0)
+                display::complete_arm64_swap_waits_locked(state);
             return display::MethodResult { iokit_abi::success, { token }, { } };
         }
         case Selector::SwapEnd: {
@@ -703,17 +713,12 @@ namespace {
                 return error(iokit_abi::bad_argument);
             const auto result = state.arm64_display->submit_swap(
                 process.pid, request.inband_input);
-            if (result == iokit_abi::success)
+            if (result == iokit_abi::success) {
                 current->second.pending_swap_token = 0;
+                display::complete_arm64_swap_waits_locked(state);
+            }
             return error(result);
         }
-        case Selector::SwapWait:
-            if (request.scalar_input_count != 3 || !request.inband_input.empty() ||
-                request.scalar_output_capacity != 0)
-                return error(iokit_abi::bad_argument);
-            return error(wait_framebuffer_swap(state,
-                static_cast<std::uint32_t>(request.scalar_input[0]),
-                static_cast<std::uint32_t>(request.scalar_input[1])));
         case Selector::GetDotPitch: {
             if (!no_inputs || request.scalar_output_capacity < 1)
                 return error(iokit_abi::bad_argument);
@@ -826,9 +831,21 @@ namespace {
             const auto main =
                 state.iokit_connections.at(message.destination).service_port ==
                 state.mobile_framebuffer_service;
-            if (main && state.arm64_display)
+            constexpr auto swap_wait = static_cast<std::uint32_t>(
+                iokit_abi::MobileFramebufferSelector::SwapWait);
+            if (main && state.arm64_display && request->selector == swap_wait) {
+                const auto status = wait_framebuffer_swap(state, *request);
+                if (!status) {
+                    display::defer_arm64_swap_wait_locked(state, message,
+                        static_cast<std::uint32_t>(request->scalar_input[0]),
+                        static_cast<std::uint32_t>(request->scalar_input[2]));
+                    return;
+                }
+                result = display::MethodResult { *status, { }, { } };
+            } else if (main && state.arm64_display) {
                 result = framebuffer_method(
                     state, process, message.destination, *request);
+            }
             if (!result)
                 result = display::dispatch_connect_method_locked(state, process,
                     message.destination, request->selector, scalars,

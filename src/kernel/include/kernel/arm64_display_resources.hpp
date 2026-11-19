@@ -9,7 +9,13 @@
 #include "graphics/surface_store.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include <array>
+#include <list>
 #include <map>
+#include <optional>
+
+namespace xnu::ipc {
+enum class Right : std::uint32_t;
+}
 
 namespace ilemu {
 
@@ -19,6 +25,20 @@ class AddressSpace64;
 // maps the same backing pages at an address in its own task.
 class Arm64DisplayResources {
 public:
+    struct SwapWait {
+        std::uint32_t connection;
+        std::uint32_t token;
+        std::optional<std::uint64_t> deadline;
+        std::uint32_t reply_object;
+        xnu::ipc::Right reply_right;
+    };
+
+    // Mach reply capabilities and deadlines are protected by mach_mutex.
+    struct SwapWaits {
+        std::list<SwapWait> pending;
+        std::optional<std::uint64_t> earliest;
+    };
+
     explicit Arm64DisplayResources(DisplayGeometry geometry);
 
     [[nodiscard]] DisplayState& display() noexcept { return display_; }
@@ -28,6 +48,8 @@ public:
     {
         return current_swap_token_;
     }
+    void set_powered_on(bool powered_on);
+    [[nodiscard]] SwapWaits& swap_waits() noexcept { return swap_waits_; }
     [[nodiscard]] std::shared_ptr<SurfaceTransportLease> export_surface(
         std::uint32_t pid, std::uint32_t id) const;
     [[nodiscard]] std::optional<SurfaceStore::SharedPages> retain_surface_pages(
@@ -90,6 +112,7 @@ private:
     std::map<std::uint32_t, std::weak_ptr<SurfaceState>> surface_states_;
     std::array<Layer, 4> layers_;
     std::uint32_t background_argb_ { 0xff000000 };
+    SwapWaits swap_waits_;
 };
 
 } // namespace ilemu

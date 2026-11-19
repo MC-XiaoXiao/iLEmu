@@ -396,6 +396,7 @@ target_link_libraries(ilemu_kernel_iokit_camera PRIVATE
 
 add_library(ilemu_kernel_iokit_display STATIC
     iokit/display/arm64_resources.cpp
+    iokit/display/arm64_swap_wait.cpp
     iokit/display/backlight.cpp
     iokit/display/vsync.cpp
     iokit/display/frame_info.cpp)

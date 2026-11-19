@@ -635,6 +635,7 @@ namespace mach_support {
         std::erase_if(state.audit_session_port_objects,
             [object](const auto& session) { return session.second == object; });
         static_cast<void>(state.mach_port_objects.erase(object));
+        kernel_iokit::display::discard_arm64_swap_waits_for_reply_locked(state, object);
         // Keep an in-flight count until every queued message carrying this
         // object is delivered or discarded.
         if (const auto inflight = state.mach_inflight_send_rights.find(object);
@@ -1194,7 +1195,8 @@ namespace mach_support {
             state.mach_inflight_send_rights.erase(inflight);
         static_cast<void>(
             enqueue_no_senders_notification_locked(state, object));
-        if (state.iokit_interest_notifications.contains(object))
+        if (state.iokit_interest_notifications.contains(object) ||
+            kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, object))
             release_unreferenced_iokit_object_locked(state, object);
         release_unreferenced_fileport_locked(state, object);
         release_unreferenced_voucher_locked(state, object);
@@ -1302,7 +1304,8 @@ namespace mach_support {
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
             release_unreferenced_surface_transport_locked(state, entry->object);
-            if (state.iokit_interest_notifications.contains(entry->object))
+            if (state.iokit_interest_notifications.contains(entry->object) ||
+                kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, entry->object))
                 release_unreferenced_iokit_object_locked(state, entry->object);
         }
         return true;
@@ -1393,7 +1396,8 @@ namespace mach_support {
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
             release_unreferenced_surface_transport_locked(state, entry->object);
-            if (state.iokit_interest_notifications.contains(entry->object))
+            if (state.iokit_interest_notifications.contains(entry->object) ||
+                kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, entry->object))
                 release_unreferenced_iokit_object_locked(state, entry->object);
         }
         return kern_success;

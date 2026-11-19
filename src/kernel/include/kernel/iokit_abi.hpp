@@ -127,6 +127,7 @@ inline constexpr std::uint32_t bad_argument = 0xe00002c2U;
 inline constexpr std::uint32_t unsupported = 0xe00002c7U;
 inline constexpr std::uint32_t offline = 0xe00002d7U;
 inline constexpr std::uint32_t busy = 0xe00002d5U;
+inline constexpr std::uint32_t timeout = 0xe00002d6U;
 inline constexpr std::uint32_t not_permitted = 0xe00002e2U;
 inline constexpr std::uint32_t aborted = 0xe00002ebU;
 

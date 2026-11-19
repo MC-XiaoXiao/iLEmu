@@ -77,6 +77,14 @@ namespace kernel_iokit::display {
         KernelSharedState& state, std::uint32_t connection_object);
     void deliver_due_vsync_locked(
         KernelSharedState& state, std::uint64_t deadline);
+    [[nodiscard]] std::optional<std::uint64_t>
+    next_arm64_swap_wait_deadline_locked(const KernelSharedState& state);
+    void deliver_due_arm64_swap_waits_locked(
+        KernelSharedState& state, std::uint64_t now);
+    void discard_arm64_swap_waits_for_reply_locked(
+        KernelSharedState& state, std::uint32_t object);
+    [[nodiscard]] bool has_arm64_swap_waits_for_connection_locked(
+        const KernelSharedState& state, std::uint32_t connection);
     void close_connection_locked(
         KernelSharedState& state, std::uint32_t connection_object);
 

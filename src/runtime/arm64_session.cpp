@@ -374,6 +374,8 @@ namespace {
             deliver_due_clock_alarms_locked(*shared_, shared_->clock.now());
             kernel_iokit::display::deliver_due_vsync_locked(
                 *shared_, shared_->clock.now());
+            kernel_iokit::display::deliver_due_arm64_swap_waits_locked(
+                *shared_, shared_->clock.now());
             update_vm_pressure_locked();
         }
         for (auto& [pid, process] : processes_) {
@@ -679,6 +681,8 @@ namespace {
             consider(shared_->mach_timer_deadlines.next_deadline());
             consider(next_clock_alarm_deadline_locked(*shared_));
             consider(kernel_iokit::display::next_vsync_receiver_deadline_locked(
+                *shared_));
+            consider(kernel_iokit::display::next_arm64_swap_wait_deadline_locked(
                 *shared_));
         }
         for (const auto& [pid, process] : processes_) {

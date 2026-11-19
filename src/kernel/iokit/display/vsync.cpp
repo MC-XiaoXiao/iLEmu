@@ -7,10 +7,12 @@
 
 #include "kernel/kernel_iokit_display.hpp"
 
+#include "arm64_swap_wait.hpp"
 #include "foundation/address_space.hpp"
 #include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
 #include "foundation/performance.hpp"
+#include "kernel/arm64_display_resources.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -22,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <span>
 #include <string>
@@ -404,6 +407,13 @@ std::optional<MethodResult> dispatch_connect_method_locked(
         state.iokit_display_connections[connection_object]
             .requested_power_state = requested_power_state;
         state.requested_display_power_state = requested_power_state;
+        if (state.arm64_display &&
+            selector == static_cast<std::uint32_t>(
+                            iokit_abi::MobileFramebufferSelector::RequestPowerChangeV2)) {
+            state.arm64_display->set_powered_on(requested_power_state != 0 &&
+                requested_power_state != std::numeric_limits<std::uint32_t>::max());
+            complete_arm64_swap_waits_locked(state);
+        }
         return MethodResult { iokit_abi::success, { } };
     }
 
@@ -677,7 +687,10 @@ void close_connection_locked(
             registration->second.registration_generation);
     }
     state.iokit_display_vsync.erase(connection_object);
-    state.iokit_display_connections.erase(connection_object);
+    const auto closed = state.iokit_display_connections.extract(connection_object);
+    cancel_arm64_swap_waits_locked(state, connection_object);
+    if (!closed.empty() && closed.mapped().pending_swap_token != 0)
+        complete_arm64_swap_waits_locked(state);
 }
 
 } // namespace ilemu::kernel_iokit::display
