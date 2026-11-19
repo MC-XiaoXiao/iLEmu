@@ -9,8 +9,7 @@
 
 namespace ilemu::thread_mig {
 
-// XNU thread_act.defs: counted ARM32 thread_state_t, at most 144 words.
-// Both transports validate the complete MIG envelope before touching a thread.
+// XNU thread_act.defs: register state is a counted array of natural_t.
 class State {
     using Owner = std::pair<std::uint32_t, std::uint32_t>;
     using Routine = xnu::mig::thread_act::Routine;
@@ -28,6 +27,56 @@ class State {
 public:
     static bool handles(std::uint32_t id)
     { return gets_state(id) || id == set_id || id == act_id; }
+
+    static bool handles_arm64_get(std::uint32_t id)
+    { return id == get_id; }
+
+    template <typename Query>
+    static std::optional<std::uint32_t> dispatch_arm64_get_locked(
+        KernelSharedState& state, const ProcessContext& process,
+        KernelSharedState::MachMessage& request, const Query& query)
+    {
+        using namespace darwin::arm_thread;
+        using mach_support::read_little_word;
+        const auto reply = [&](const Result& result) {
+            return mach_ipc::enqueue_kernel_reply_locked(
+                state, request, get_id, result.payload());
+        };
+        const auto bytes = std::span { request.bytes };
+        if (!valid_state_envelope(bytes) || bytes.size() != 40U)
+            return reply(Result { darwin::mig::bad_arguments });
+
+        const auto thread = mach_support::find_thread_owner(
+            state, request.destination);
+        const auto reply_port = request.reply_object
+            ? state.mach_port_objects.lookup(*request.reply_object)
+            : std::nullopt;
+        if (read_little_word(bytes, 32U) != general_state64_flavor ||
+            read_little_word(bytes, 36U) < general_state64_word_count ||
+            request.destination_send_object != request.destination ||
+            !thread || thread->first != process.pid ||
+            !reply_port || reply_port->receive_owner != process.pid) {
+            return reply(Result { darwin::mach::invalid_argument });
+        }
+        const auto* registers = query(thread->second);
+        if (!registers)
+            return reply(Result { darwin::mach::invalid_argument });
+
+        Result result;
+        result.words[3] = general_state64_word_count;
+        result.count = 4U + general_state64_word_count;
+        auto word = result.words.begin() + 4U;
+        const auto write_register = [&](std::uint64_t value) {
+            *word++ = static_cast<std::uint32_t>(value);
+            *word++ = static_cast<std::uint32_t>(value >> 32U);
+        };
+        for (const auto value : registers->x)
+            write_register(value);
+        write_register(registers->sp);
+        write_register(registers->pc);
+        *word = registers->pstate;
+        return reply(result);
+    }
 
     template <typename Processor, typename Query, typename Update>
     static std::optional<std::uint32_t> dispatch_locked(Processor& cpu,
@@ -90,6 +139,13 @@ private:
         { return std::span { words }.first(count); }
     };
 
+    static bool valid_state_envelope(std::span<const std::byte> bytes)
+    {
+        return bytes.size() >= 40U &&
+               (mach_support::read_little_word(bytes, 0U) &
+                   darwin::mig_wire::message_complex_bit) == 0U;
+    }
+
     template <typename Processor, typename Query, typename Update>
     static Result evaluate_locked(Processor& cpu, KernelSharedState& state,
         const ProcessContext& process, std::uint32_t object, std::uint32_t id,
@@ -97,8 +153,7 @@ private:
         std::optional<Owner> owner = std::nullopt)
     {
         using namespace mach_support;
-        if (bytes.size() < 40U ||
-            (read_little_word(bytes, 0U) & darwin::mig_wire::message_complex_bit) != 0U)
+        if (!valid_state_envelope(bytes))
             return Result { darwin::mig::bad_arguments };
         const auto count = read_little_word(bytes, 36U);
         if (gets_state(id) ? bytes.size() != 40U

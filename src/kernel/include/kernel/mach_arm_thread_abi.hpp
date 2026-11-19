@@ -23,6 +23,10 @@ inline constexpr std::size_t cpsr_index = general_register_count;
 inline constexpr std::size_t general_state_word_count =
     general_register_count + 1U;
 
+// ARM_THREAD_STATE64 contains X0-X30, SP, PC, CPSR and one padding word.
+inline constexpr std::uint32_t general_state64_flavor = 6U;
+inline constexpr std::uint32_t general_state64_word_count = 68U;
+
 // ARM_VFP_STATE exposes 32 D registers as 64 natural words, then FPSCR.
 // Historical kernels also accept a 33-word prefix containing only D0-D15.
 inline constexpr std::uint32_t floating_state_flavor = 2U;

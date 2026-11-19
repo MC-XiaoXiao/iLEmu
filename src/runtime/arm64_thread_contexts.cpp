@@ -73,6 +73,15 @@ void Arm64ThreadContexts::deactivate(Cpu64& cpu)
     active_.reset();
 }
 
+const Arm64State* Arm64ThreadContexts::saved_state(std::uint32_t slot) const
+{
+    // The active registers are in Cpu64 until the next context switch.
+    if (active_ == slot)
+        return nullptr;
+    const auto saved = states_.find(slot);
+    return saved == states_.end() ? nullptr : &saved->second;
+}
+
 void Arm64ThreadContexts::complete_wait(
     std::uint32_t slot, Cpu64& cpu, std::uint64_t x0, std::optional<bool> carry)
 {

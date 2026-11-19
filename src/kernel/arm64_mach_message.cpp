@@ -36,6 +36,7 @@
 #include "mach/task/special_ports.hpp"
 #include "mach/thread/info_server.hpp"
 #include "mach/thread/policy.hpp"
+#include "mach/thread/state_server.hpp"
 #include "mach/transport/copyin_cleanup.hpp"
 #include "mach/transport/port_copyin.hpp"
 #include "mach/transport/port_copyout.hpp"
@@ -295,7 +296,9 @@ namespace {
     std::optional<std::uint32_t> dispatch_kernel_message(
         KernelSharedState& state, AddressSpace64& memory,
         const DeviceModel& device, Output& output, const ProcessContext& process,
-        Message& request, XnuScheduler* scheduler, const Cpu64& cpu)
+        Message& request, XnuScheduler* scheduler, const Cpu64& cpu,
+        std::uint32_t caller_slot,
+        const Arm64DarwinKernel::ThreadStateQuery& saved_state)
     {
         const auto id =
             read_little_word(request.bytes, header_identifier_offset);
@@ -375,6 +378,14 @@ namespace {
             task_mig::Semaphore::handles(id))
             return task_mig::Semaphore::dispatch_locked(
                 state, request.destination, request);
+        if (thread_mig::State::handles_arm64_get(id)) {
+            return thread_mig::State::dispatch_arm64_get_locked(
+                state, process, request, [&](std::uint32_t slot) {
+                    if (slot == caller_slot)
+                        return &cpu.state();
+                    return saved_state ? saved_state(slot) : nullptr;
+                });
+        }
         if ((thread_mig::Information::handles(id) || thread_mig::Policy::handles(id)) &&
             find_thread_owner(state, request.destination)) {
             const std::function<std::optional<XnuThreadStatistics>(
@@ -517,7 +528,8 @@ namespace {
         const ProcessContext& process, std::uint32_t slot,
         std::uint64_t address, std::uint32_t size, std::uint32_t options,
         std::uint32_t timeout, SendWaiters::Handle& pending,
-        XnuScheduler* scheduler, const Cpu64& cpu)
+        XnuScheduler* scheduler, const Cpu64& cpu,
+        const Arm64DarwinKernel::ThreadStateQuery& saved_state)
     {
         if (size < message_header_size || size % word_size != 0)
             return send_message_too_small;
@@ -606,7 +618,8 @@ namespace {
                 message.destination_send_once_object.reset();
             }
             static_cast<void>(dispatch_kernel_message(
-                state, memory, device, output, process, message, scheduler, cpu));
+                state, memory, device, output, process, message, scheduler, cpu,
+                slot, saved_state));
             return 0;
         }
 
@@ -1132,7 +1145,7 @@ std::uint32_t Arm64DarwinKernel::mach_message(
         const auto error =
             send_message(*shared_state_, memory_, device_, output_, *process_,
                 current_thread_slot_, args[0], static_cast<std::uint32_t>(args[2]),
-                options, timeout, pending, scheduler_, cpu);
+                options, timeout, pending, scheduler_, cpu, thread_state_query_);
         if (error)
             return error;
         if (pending) {

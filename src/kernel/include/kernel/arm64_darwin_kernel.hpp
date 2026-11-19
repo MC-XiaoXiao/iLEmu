@@ -27,6 +27,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ilemu {
@@ -88,6 +89,11 @@ public:
     [[nodiscard]] bool take_thread_termination() noexcept;
     [[nodiscard]] bool take_thread_block() noexcept;
     void attach_scheduler(XnuScheduler& scheduler) noexcept;
+    using ThreadStateQuery = std::function<const Arm64State*(std::uint32_t)>;
+    void set_thread_state_query(ThreadStateQuery query)
+    {
+        thread_state_query_ = std::move(query);
+    }
     void set_thread_cpu_limit_handler(
         std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t)> handler);
     void set_resident_guest_pages_query(std::function<std::size_t()> query);
@@ -559,6 +565,7 @@ private:
         std::uint32_t pid, uid;
     };
     std::map<std::pair<std::uint32_t, std::uint32_t>, SignalSource> signal_sources_;
+    ThreadStateQuery thread_state_query_;
 };
 
 struct Arm64SpawnResult {

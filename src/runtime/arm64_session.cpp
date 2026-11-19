@@ -437,6 +437,9 @@ namespace {
         auto& kernel = *process.kernel;
         kernel.set_host_network_policy(options_.network);
         kernel.attach_scheduler(scheduler_);
+        kernel.set_thread_state_query([&process](std::uint32_t slot) {
+            return process.threads.saved_state(slot);
+        });
         kernel.set_thread_cpu_limit_handler(
             [this, &process](std::uint32_t slot, std::uint32_t percent,
                 std::uint32_t interval_ns) {
