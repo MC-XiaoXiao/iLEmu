@@ -54,19 +54,6 @@ namespace {
         return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
     }
 
-    std::filesystem::path linked_descriptor_path(int descriptor)
-    {
-        std::error_code ec;
-        const auto target = std::filesystem::read_symlink(
-            std::filesystem::path { "/proc/self/fd" } / std::to_string(descriptor), ec);
-        struct stat opened { }, linked { };
-        if (ec || ::fstat(descriptor, &opened) != 0 ||
-            ::lstat(target.c_str(), &linked) != 0 ||
-            opened.st_dev != linked.st_dev || opened.st_ino != linked.st_ino)
-            return { };
-        return target;
-    }
-
     std::uint32_t file_error(int code = errno)
     {
         switch (code) {
@@ -260,6 +247,20 @@ namespace {
 #endif
 
 } // namespace
+
+std::filesystem::path Arm64DarwinKernel::linked_descriptor_path(int descriptor)
+{
+    std::error_code ec;
+    const auto target = std::filesystem::read_symlink(
+        std::filesystem::path { "/proc/self/fd" } / std::to_string(descriptor), ec);
+    struct stat opened { }, linked { };
+    if (ec || ::fstat(descriptor, &opened) != 0 ||
+        ::lstat(target.c_str(), &linked) != 0 ||
+        opened.st_dev != linked.st_dev || opened.st_ino != linked.st_ino)
+        return { };
+    return target;
+}
+
 
 bool Arm64DarwinKernel::writable_guest_path(
     const std::filesystem::path& host) const
@@ -1478,6 +1479,163 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
                 opened.path, host_fd, GuestFileMutationKind::Write));
     }
     return { .first = static_cast<std::uint64_t>(count) };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
+    std::uint32_t number, const Arguments& args)
+{
+    const bool timestamps = number == darwin::syscall::update_file_times_fd;
+    std::array<timespec, 2> times { };
+    std::optional<std::vector<std::byte>> acl;
+    const bool change_acl = !timestamps && args[4] != UINT64_MAX;
+    if (timestamps && args[1] != 0) {
+        // Darwin user64_timeval consists of a signed 64-bit second count,
+        // a signed 32-bit microsecond count and four bytes of alignment.
+        struct UserTimeval {
+            std::int64_t seconds;
+            std::int32_t microseconds;
+            std::uint32_t padding;
+        };
+        static_assert(sizeof(UserTimeval) == 16 &&
+                      std::endian::native == std::endian::little);
+        std::array<UserTimeval, 2> input;
+        if (!memory_.copy_out(args[1], std::as_writable_bytes(std::span { input })))
+            return ReturnValue::failure(error::bad_address);
+        for (std::size_t index = 0; index < input.size(); ++index) {
+            const auto& time = input[index];
+            if (time.microseconds < 0 || time.microseconds >= 1'000'000)
+                return ReturnValue::failure(error::invalid_argument);
+            if (!std::in_range<time_t>(time.seconds))
+                return ReturnValue::failure(error::value_too_large);
+            times[index] = { static_cast<time_t>(time.seconds), time.microseconds * 1000 };
+        }
+    } else if (change_acl && args[4] > 1) {
+        auto supplied = bsd::file_security::GuestFileSecurity::read(memory_, args[4]);
+        if (supplied.error)
+            return ReturnValue::failure(supplied.error);
+        acl = std::move(supplied.bytes);
+    }
+
+    const auto fd = signed_word(args[0]);
+    const auto file = files_.find(fd);
+    if (file == files_.end() || file->second.descriptor() < 0)
+        return ReturnValue::failure(valid_descriptor(fd)
+                ? error::invalid_argument : error::bad_file_descriptor);
+    const auto& opened = file->second;
+    const auto descriptor = opened.descriptor();
+    const auto label = seatbelt_label();
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const auto linked = linked_descriptor_path(descriptor);
+    const auto& host = linked.empty() ? opened.path : linked;
+    if (!writable_guest_path(opened.path) || !writable_guest_path(host))
+        return ReturnValue::failure(readonly_filesystem);
+    const auto metadata = guest_vnode_metadata_locked(host, true, descriptor);
+    if (!metadata)
+        return ReturnValue::failure(file_error());
+
+    const auto uid = process_->effective_uid;
+    const bool owner = uid == 0 || uid == metadata->owner;
+    constexpr std::uint32_t immutable_or_append = 0x0006'0006U;
+    const auto check = [&](std::string_view operation) {
+        return check_seatbelt_fd_locked(label, operation, opened);
+    };
+    auto& overrides = shared_state_->hfs_metadata_overrides;
+    const auto now = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
+    if (timestamps) {
+        if (const auto denied = check("file-write-times"))
+            return ReturnValue::failure(denied);
+        if ((metadata->flags & immutable_or_append) != 0)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (args[1] == 0) {
+            if (!owner && !guest_vnode_allows(*metadata, W_OK))
+                return ReturnValue::failure(error::permission_denied);
+            times.fill({ now.seconds, now.nanoseconds / 1000 * 1000 });
+        } else if (!owner) {
+            return ReturnValue::failure(error::operation_not_permitted);
+        }
+        if (::futimens(descriptor, times.data()) != 0)
+            return ReturnValue::failure(file_error());
+    } else {
+        const auto requested_uid = static_cast<std::uint32_t>(args[1]);
+        const auto requested_gid = static_cast<std::uint32_t>(args[2]);
+        const auto requested_mode = static_cast<std::uint32_t>(args[3]);
+        const bool set_uid = requested_uid != UINT32_MAX && requested_uid != metadata->owner;
+        const bool set_gid = requested_gid != UINT32_MAX && requested_gid != metadata->group;
+        const bool set_mode = requested_mode != UINT32_MAX;
+        auto mode = set_mode ? (metadata->mode & ~07777U) | (requested_mode & 07777U)
+                             : metadata->mode;
+        if (set_mode) {
+            if (const auto denied = check("file-write-mode"))
+                return ReturnValue::failure(denied);
+        }
+        if (set_uid || set_gid) {
+            if (const auto denied = check("file-write-owner"))
+                return ReturnValue::failure(denied);
+        }
+        if ((mode & ~metadata->mode & 06000U) != 0) {
+            if (const auto denied = check("file-write-setugid"))
+                return ReturnValue::failure(denied);
+        }
+        constexpr auto security_name = bsd::file_security::attribute_name;
+        bool set_acl = false;
+        if (change_acl) {
+            if (const auto denied = check("file-write-xattr"))
+                return ReturnValue::failure(denied);
+            const auto current = named_attribute_locked(*metadata, security_name, true);
+            acl = bsd::file_security::GuestFileSecurity::replace_acl(current, std::move(acl));
+            set_acl = acl != current;
+        }
+        if (!set_uid && !set_gid && !set_acl && mode == metadata->mode)
+            return { };
+        if (!owner || (uid != 0 && set_uid) ||
+            (metadata->flags & immutable_or_append) != 0)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (uid != 0) {
+            if (set_gid || (set_mode && (mode & S_ISGID) != 0)) {
+                const auto group = set_gid ? requested_gid : metadata->group;
+                bool member = false;
+                for (std::uint32_t index = 0; index < process_->groups.count(); ++index)
+                    member |= process_->groups.at(index, process_->effective_gid) == group;
+                if (!member)
+                    return ReturnValue::failure(error::operation_not_permitted);
+            }
+            if (set_gid)
+                mode &= ~06000U;
+        }
+
+        auto& update = overrides[metadata->host_identity];
+        update.observe(*metadata);
+        if (mode != metadata->mode)
+            update.mode = mode;
+        if (set_uid)
+            update.owner = requested_uid;
+        if (set_gid)
+            update.group = requested_gid;
+        // The inode-keyed overlays retain valid guest metadata on backing
+        // filesystems that cannot persist an individual HFS attribute.
+        static_cast<void>(hfs::MetadataProvider::persist_override(*metadata, update));
+        if (set_acl) {
+            auto& names = shared_state_->hfs_named_attribute_overrides;
+            if (!hfs::MetadataProvider::persist_named_attribute(*metadata, security_name, acl)) {
+                names[metadata->host_identity][security_name] = std::move(acl);
+            } else if (const auto inode = names.find(metadata->host_identity); inode != names.end()) {
+                inode->second.erase(security_name);
+                if (inode->second.empty())
+                    names.erase(inode);
+            }
+        }
+    }
+
+    auto& update = overrides[metadata->host_identity];
+    const auto after = hfs_metadata_.query(host, true, false, descriptor);
+    update.observe(after ? *after : *metadata);
+    update.change_time = now;
+    if (!linked.empty()) {
+        static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
+            linked, descriptor, GuestFileMutationKind::Metadata));
+    }
+    shared_state_->note_io_event_transition();
+    return { };
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(

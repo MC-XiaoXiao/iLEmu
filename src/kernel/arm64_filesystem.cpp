@@ -734,36 +734,46 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::unmount_filesystem(
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_file_flags(
-    const Arguments& args)
+    std::uint32_t number, const Arguments& args)
 {
     using namespace darwin::error;
-    const auto path = memory_.read_c_string(args[0], pathname_size);
-    if (!path)
-        return ReturnValue::failure(bad_address);
-    if (path->empty())
-        return ReturnValue::failure(no_entry);
-    const auto host = resolve_guest_path(*path);
-    if (host.empty())
-        return ReturnValue::failure(permission_denied);
+    const OpenFile* opened = nullptr;
+    std::filesystem::path host;
+    if (number == darwin::syscall::change_flags_fd) {
+        const auto fd = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[0]));
+        const auto file = files_.find(fd);
+        if (file == files_.end() || file->second.descriptor() < 0)
+            return ReturnValue::failure(valid_descriptor(fd)
+                    ? invalid_argument : bad_file_descriptor);
+        opened = &file->second;
+        host = opened->path;
+    } else {
+        const auto path = memory_.read_c_string(args[0], pathname_size);
+        if (!path)
+            return ReturnValue::failure(bad_address);
+        if (path->empty())
+            return ReturnValue::failure(no_entry);
+        host = resolve_guest_path(*path);
+        if (host.empty())
+            return ReturnValue::failure(permission_denied);
+    }
     const auto mount =
         mounted_volume_for_path(*shared_state_, guest_path_for(rootfs_, host));
     const auto label = seatbelt_label();
     {
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
-        struct stat status { };
-        if (::stat(host.c_str(), &status) < 0)
+        const auto descriptor = opened ? opened->descriptor() : -1;
+        const auto linked = opened ? linked_descriptor_path(descriptor) : host;
+        const auto metadata = guest_vnode_metadata_locked(host, true, descriptor);
+        if (!metadata)
             return ReturnValue::failure(host_error());
         if (!mount || (mount->flags & mount_read_only) != 0 ||
-            !writable_guest_path(host))
+            !writable_guest_path(host) || (!linked.empty() && !writable_guest_path(linked)))
             return ReturnValue::failure(read_only_filesystem);
-        auto metadata = hfs_metadata_.query(host, true, false);
-        if (!metadata)
-            return ReturnValue::failure(io);
-        auto& overrides = shared_state_->hfs_metadata_overrides;
-        const auto existing = overrides.find(metadata->host_identity);
-        if (existing != overrides.end())
-            hfs::MetadataProvider::apply_override(*metadata, existing->second);
-        if (const auto denied = check_seatbelt_vnode(label, "file-write-flags", host, metadata->mode))
+        const auto denied = opened
+            ? check_seatbelt_fd_locked(label, "file-write-flags", *opened)
+            : check_seatbelt_vnode(label, "file-write-flags", host, metadata->mode);
+        if (denied)
             return ReturnValue::failure(denied);
 
         const auto requested = static_cast<std::uint32_t>(args[1]);
@@ -775,17 +785,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_file_flags(
             (uid != metadata->owner || (changed & ~user_settable_file_flags) != 0))
             return ReturnValue::failure(operation_not_permitted);
 
-        auto& update = overrides[metadata->host_identity];
+        auto& update = shared_state_->hfs_metadata_overrides[metadata->host_identity];
         update.observe(*metadata);
         update.flags = requested;
         if (hfs::MetadataProvider::persist_override(*metadata, update)) {
-            if (const auto after = hfs_metadata_.query(host, true, false))
+            if (const auto after = hfs_metadata_.query(host, true, false, descriptor))
                 update.observe(*after);
         }
         update.change_time =
             bsd_support::guest_filesystem_timestamp(shared_state_->clock);
-        static_cast<void>(shared_state_->guest_file_generation_registry->publish(
-            host, GuestFileMutationKind::Metadata));
+        if (!linked.empty()) {
+            static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
+                linked, descriptor, GuestFileMutationKind::Metadata));
+        }
     }
     {
         const std::scoped_lock lock { shared_state_->mach_mutex };

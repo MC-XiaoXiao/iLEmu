@@ -2325,8 +2325,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 342: // lstat64_extended
     case 343: // fstat64_extended
         return stat(cpu, number, args);
-    case 34:
-        return change_file_flags(args);
+    case darwin::syscall::change_flags:
+    case darwin::syscall::change_flags_fd:
+        return change_file_flags(number, args);
+    case darwin::syscall::update_file_times_fd:
+    case darwin::syscall::change_mode_extended_fd:
+        return change_open_file_attributes(number, args);
     case 344:
         return getdirentries64(args);
     case 345:

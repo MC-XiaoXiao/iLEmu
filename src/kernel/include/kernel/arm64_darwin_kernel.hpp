@@ -306,7 +306,8 @@ private:
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
     ReturnValue mount_filesystem(const Arguments& args);
     ReturnValue unmount_filesystem(const Arguments& args);
-    ReturnValue change_file_flags(const Arguments& args);
+    ReturnValue change_file_flags(std::uint32_t number, const Arguments& args);
+    ReturnValue change_open_file_attributes(std::uint32_t number, const Arguments& args);
     [[nodiscard]] std::uint32_t mounted_device_for_path(
         const std::filesystem::path& host) const;
     [[nodiscard]] std::uint32_t check_socket_endpoint(const NetworkSocket& socket,
@@ -416,6 +417,7 @@ private:
     [[nodiscard]] std::uint32_t check_seatbelt_vnode(const SeatbeltLabel& label,
         std::string_view operation, const std::filesystem::path& host,
         std::optional<std::uint32_t> mode, bool known_missing = false) const;
+    [[nodiscard]] static std::filesystem::path linked_descriptor_path(int descriptor);
     [[nodiscard]] std::uint32_t check_seatbelt_fd_locked(const SeatbeltLabel& label,
         std::string_view operation, const OpenFile& file) const;
     [[nodiscard]] std::uint32_t check_guest_search_locked(
