@@ -161,8 +161,6 @@ public:
         }
     }
 
-private:
-    friend class SurfaceStore;
     SurfaceTransportLease(
         std::shared_ptr<SurfaceStore::SharedRegistry> registry,
         std::uint32_t id, std::uint64_t publication_sequence)
@@ -172,6 +170,7 @@ private:
     {
     }
 
+private:
     std::shared_ptr<SurfaceStore::SharedRegistry> registry_;
     std::uint32_t id_ { };
     std::uint64_t publication_sequence_ { };
@@ -354,9 +353,8 @@ std::shared_ptr<SurfaceTransportLease> SurfaceStore::publish_shared_pages(
     const auto registry = registry_;
     const auto sequence = allocate_host_surface_sequence();
     const auto id = backing.id;
-    auto lease = std::shared_ptr<SurfaceTransportLease> {
-        new SurfaceTransportLease { registry, id, sequence }
-    };
+    auto lease =
+        std::make_shared<SurfaceTransportLease>(registry, id, sequence);
     std::lock_guard lock { registry->mutex };
     if (registry->objects.contains(id))
         return { };
@@ -456,10 +454,10 @@ std::shared_ptr<SurfaceTransportLease> SurfaceStore::acquire_transport_lease(
             std::numeric_limits<std::size_t>::max()) {
         return { };
     }
+    auto lease = std::make_shared<SurfaceTransportLease>(
+        registry, id, object->second.metadata.provenance.publication_sequence);
     ++object->second.store_references;
-    return std::shared_ptr<SurfaceTransportLease> { new SurfaceTransportLease {
-        registry, id,
-        object->second.metadata.provenance.publication_sequence } };
+    return lease;
 }
 
 std::optional<SurfaceStore::Backing> SurfaceStore::import(

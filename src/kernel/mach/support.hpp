@@ -108,6 +108,11 @@ namespace mach_support {
     [[nodiscard]] std::uint32_t create_surface_transport_send_right_locked(
         KernelSharedState& state, SurfaceStore& surfaces,
         std::uint32_t process_id, std::uint32_t surface_id);
+    [[nodiscard]] std::uint32_t surface_transport_object_locked(
+        KernelSharedState& state, std::uint32_t surface_id,
+        std::shared_ptr<SurfaceTransportLease> lease);
+    void release_unreferenced_surface_transport_locked(
+        KernelSharedState& state, std::uint32_t object);
     [[nodiscard]] std::optional<std::uint32_t> resolve_surface_transport_locked(
         const KernelSharedState& state, std::uint32_t process_id,
         std::uint32_t port_name);

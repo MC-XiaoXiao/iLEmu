@@ -185,45 +185,57 @@ namespace mach_support {
         KernelSharedState& state, SurfaceStore& surfaces,
         std::uint32_t process_id, std::uint32_t surface_id)
     {
-        auto port = state.surface_transport_surface_ports.find(surface_id);
-        auto object = std::uint32_t { };
-        auto created = false;
-        if (port == state.surface_transport_surface_ports.end()) {
-            auto lease = surfaces.acquire_transport_lease(surface_id);
-            if (!lease)
-                return 0U;
-            object = state.allocate_mach_object();
-            if (!state.mach_port_objects.create(object))
-                return 0U;
-            state.surface_transport_port_surfaces.emplace(object, surface_id);
-            state.surface_transport_surface_ports.emplace(surface_id, object);
-            state.surface_transport_port_leases.emplace(
-                object, std::move(lease));
-            created = true;
-        } else {
-            object = port->second;
-        }
-
+        const auto port =
+            state.surface_transport_surface_ports.find(surface_id);
+        const auto object =
+            port == state.surface_transport_surface_ports.end()
+                ? surface_transport_object_locked(state, surface_id,
+                      surfaces.acquire_transport_lease(surface_id))
+                : port->second;
+        if (object == 0)
+            return 0;
         const auto name =
             state.mach_namespaces
                 .copyout(process_id, object,
                     xnu::ipc::type_mask(xnu::ipc::Right::Send))
                 .value_or(0U);
-        if (name == 0U && created) {
-            state.surface_transport_port_surfaces.erase(object);
-            state.surface_transport_surface_ports.erase(surface_id);
-            state.surface_transport_port_leases.erase(object);
-            static_cast<void>(state.mach_port_objects.erase(object));
-        }
+        if (name == 0U)
+            release_unreferenced_surface_transport_locked(state, object);
         return name;
+    }
+
+    std::uint32_t surface_transport_object_locked(KernelSharedState& state,
+        std::uint32_t surface_id, std::shared_ptr<SurfaceTransportLease> lease)
+    {
+        if (!lease)
+            return 0;
+        if (const auto existing =
+                state.surface_transport_surface_ports.find(surface_id);
+            existing != state.surface_transport_surface_ports.end())
+            return existing->second;
+        const auto object = state.allocate_mach_object();
+        if (!state.mach_port_objects.create(object))
+            return 0;
+        state.surface_transport_port_surfaces.emplace(object, surface_id);
+        state.surface_transport_surface_ports.emplace(surface_id, object);
+        state.surface_transport_port_leases.emplace(object, std::move(lease));
+        return object;
+    }
+
+    void release_unreferenced_surface_transport_locked(
+        KernelSharedState& state, std::uint32_t object)
+    {
+        if (state.surface_transport_port_surfaces.contains(object) &&
+            !port_has_send_rights_locked(state, object))
+            remove_port_object_locked(state, object);
     }
 
     std::optional<std::uint32_t> resolve_surface_transport_locked(
         const KernelSharedState& state, std::uint32_t process_id,
         std::uint32_t port_name)
     {
-        const auto object =
-            state.mach_namespaces.resolve(process_id, port_name);
+        const auto object = resolve_name_with_right(
+            state, process_id, port_name, xnu::ipc::Right::Send);
         if (!object)
             return std::nullopt;
         const auto surface =
@@ -1101,6 +1113,7 @@ namespace mach_support {
         if (right == xnu::ipc::Right::Send && !remains_in_flight) {
             static_cast<void>(
                 enqueue_no_senders_notification_locked(state, entry->object));
+            release_unreferenced_surface_transport_locked(state, entry->object);
         }
         return true;
     }
@@ -1179,6 +1192,7 @@ namespace mach_support {
         release_unreferenced_fileport_locked(state, object);
         release_unreferenced_voucher_locked(state, object);
         release_unreferenced_memory_entry_locked(state, object);
+        release_unreferenced_surface_transport_locked(state, object);
     }
 
     void retain_kernel_send_right_locked(
@@ -1207,6 +1221,7 @@ namespace mach_support {
             enqueue_no_senders_notification_locked(state, object));
         release_unreferenced_memory_entry_locked(state, object);
         release_unreferenced_iokit_object_locked(state, object);
+        release_unreferenced_surface_transport_locked(state, object);
         release_unreferenced_fileport_locked(state, object);
         release_unreferenced_voucher_locked(state, object);
     }
@@ -1279,6 +1294,7 @@ namespace mach_support {
         if (has(xnu::ipc::Right::Send)) {
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
+            release_unreferenced_surface_transport_locked(state, entry->object);
         }
         return true;
     }
@@ -1367,6 +1383,7 @@ namespace mach_support {
                 enqueue_no_senders_notification_locked(state, entry->object));
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
+            release_unreferenced_surface_transport_locked(state, entry->object);
         }
         return kern_success;
     }

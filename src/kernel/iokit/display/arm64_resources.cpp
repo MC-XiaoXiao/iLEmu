@@ -215,6 +215,31 @@ std::uint32_t Arm64DisplayResources::next_swap_token() noexcept
     return token;
 }
 
+std::shared_ptr<SurfaceTransportLease> Arm64DisplayResources::export_surface(
+    std::uint32_t pid, std::uint32_t id) const
+{
+    if (!may_access_surface(pid, id))
+        return { };
+    auto lease = surfaces_.acquire_transport_lease(id);
+    if (!lease)
+        return { };
+    auto state = surface_states_.at(id).lock();
+    auto retained = std::make_shared<Transport>(
+        Transport { std::move(lease), std::move(state) });
+    // The common Mach port table holds the physical backing lease. This
+    // owner also keeps the native seed and visibility alive while in transit.
+    return { retained, retained->pages.get() };
+}
+
+kernel_iokit::display::MethodResult Arm64DisplayResources::import_surface(
+    AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
+    std::uint32_t id, std::uint32_t output_capacity)
+{
+    if (output_capacity < metadata_size)
+        return status(abi::bad_argument);
+    return lookup_surface(memory, { pid, connection }, id, true);
+}
+
 kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
     AddressSpace64& memory, Client client, std::span<const std::byte> input)
 {
@@ -250,12 +275,18 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
 }
 
 kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
-    AddressSpace64& memory, Client client, std::uint32_t id)
+    AddressSpace64& memory, Client client, std::uint32_t id, bool transferred)
 {
-    if (!may_access_surface(client.first, id))
+    if (!transferred && !may_access_surface(client.first, id))
         return status(abi::not_found);
     const auto surface = surfaces_.shared_pages(id);
     if (!surface)
+        return status(abi::not_found);
+    const auto state_entry = surface_states_.find(id);
+    if (state_entry == surface_states_.end())
+        return status(abi::not_found);
+    auto state = state_entry->second.lock();
+    if (!state)
         return status(abi::not_found);
     auto& mappings = clients_[client];
     if (const auto existing = mappings.find(id); existing != mappings.end()) {
@@ -275,7 +306,6 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
     static_cast<void>(memory.unmap(*address, mapping.mapping_size));
     if (!memory.map_page_backings(*address, surface->pages, io_read_write))
         return status(abi::no_memory);
-    auto state = surface_states_.at(id).lock();
     const auto seed = state->seed;
     mappings.emplace(id, Mapping { *address, mapping.mapping_size, 1,
                              surface->lease, std::move(state) });

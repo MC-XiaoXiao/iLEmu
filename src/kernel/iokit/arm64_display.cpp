@@ -318,10 +318,33 @@ namespace {
                        task != state.task_port_pids.end() &&
                        port.object == task->first;
             });
+        if (owner == request.port_transfers.end()) {
+            port_reply(state, request, id, 0, iokit_abi::bad_argument);
+            return;
+        }
+        // N51 IOSurfaceCreateMachPort opens IOCoreSurfaceRoot with the
+        // surface ID as the connection type and transfers the resulting right.
+        if (kind == UserClient::CoreSurface && type != 0) {
+            auto lease = state.arm64_display->export_surface(process.pid, type);
+            if (!lease) {
+                port_reply(state, request, id, 0, iokit_abi::not_found);
+                return;
+            }
+            const auto object = mach_support::surface_transport_object_locked(
+                state, type, std::move(lease));
+            if (object == 0) {
+                port_reply(state, request, id, 0, iokit_abi::no_memory);
+            } else if (!port_reply(
+                           state, request, id, object, iokit_abi::success)) {
+                mach_support::release_unreferenced_surface_transport_locked(
+                    state, object);
+            }
+            return;
+        }
         const auto expected = kind == UserClient::Display
                                   ? iokit_abi::mobile_framebuffer_service_type
                                   : iokit_abi::core_surface_root_service_type;
-        if (owner == request.port_transfers.end() || type != expected) {
+        if (type != expected) {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
             return;
         }
@@ -391,7 +414,7 @@ namespace {
 
     void user_client_method(AddressSpace64& memory, KernelSharedState& state,
         const ProcessContext& process, Message& message, std::uint32_t id,
-        UserClient kind)
+        UserClient kind, std::uint32_t transferred_surface = 0)
     {
         std::uint32_t error = 0;
         auto request = ConnectMethodCodec::decode(
@@ -428,7 +451,23 @@ namespace {
             return;
         }
         std::optional<display::MethodResult> result;
-        if (kind == UserClient::CoreSurface) {
+        if (transferred_surface != 0) {
+            // LookupFromMachPort uses method 0 on the transferred object,
+            // but its returned reference belongs to the caller's root client.
+            const auto client = std::ranges::find_if(
+                state.iokit_connections, [&](const auto& entry) {
+                    return connection_kind(state, process, entry.first) ==
+                           UserClient::CoreSurface;
+                });
+            if (request->selector != 0 || !scalars.empty() ||
+                !request->inband_input.empty() ||
+                client == state.iokit_connections.end()) {
+                status_reply(state, message, id, iokit_abi::bad_argument);
+                return;
+            }
+            result = state.arm64_display->import_surface(memory, process.pid,
+                client->first, transferred_surface, output_capacity);
+        } else if (kind == UserClient::CoreSurface) {
             result = state.arm64_display->surface_method(memory, process.pid,
                 message.destination, request->selector, scalars,
                 request->inband_input, output_capacity);
@@ -487,6 +526,16 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     constexpr std::uint32_t matching_notification_ool_lp64 = 2870;
     const auto id = read_little_word(request.bytes, header_identifier_offset);
     const auto object = request.destination;
+    if (id == static_cast<std::uint32_t>(Routine::ConnectMethod) &&
+        state.arm64_display) {
+        const auto transfer =
+            state.surface_transport_port_surfaces.find(object);
+        if (transfer != state.surface_transport_port_surfaces.end()) {
+            user_client_method(memory, state, process, request, id,
+                UserClient::CoreSurface, transfer->second);
+            return true;
+        }
+    }
     if (object == mach_task_identity::initial_io_master_name) {
         switch (id) {
         case matching_notification_lp64:

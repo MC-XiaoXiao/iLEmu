@@ -22,6 +22,11 @@ public:
     [[nodiscard]] DisplayState& display() noexcept { return display_; }
     [[nodiscard]] bool allocate_default_surface();
     [[nodiscard]] std::uint32_t next_swap_token() noexcept;
+    [[nodiscard]] std::shared_ptr<SurfaceTransportLease> export_surface(
+        std::uint32_t pid, std::uint32_t id) const;
+    [[nodiscard]] kernel_iokit::display::MethodResult import_surface(
+        AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
+        std::uint32_t id, std::uint32_t output_capacity);
     [[nodiscard]] kernel_iokit::display::MethodResult surface_method(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
         std::uint32_t selector, std::span<const std::uint64_t> scalars,
@@ -45,12 +50,16 @@ private:
         std::shared_ptr<SurfaceTransportLease> lease;
         std::shared_ptr<SurfaceState> state;
     };
+    struct Transport {
+        std::shared_ptr<SurfaceTransportLease> pages;
+        std::shared_ptr<SurfaceState> state;
+    };
     using Client = std::pair<std::uint32_t, std::uint32_t>;
 
     kernel_iokit::display::MethodResult create_surface(AddressSpace64& memory,
         Client client, std::span<const std::byte> input);
-    kernel_iokit::display::MethodResult lookup_surface(
-        AddressSpace64& memory, Client client, std::uint32_t id);
+    kernel_iokit::display::MethodResult lookup_surface(AddressSpace64& memory,
+        Client client, std::uint32_t id, bool transferred = false);
     [[nodiscard]] bool may_access_surface(
         std::uint32_t pid, std::uint32_t id) const;
 
