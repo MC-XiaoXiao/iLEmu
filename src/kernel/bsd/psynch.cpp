@@ -216,7 +216,6 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
         context.thread_id = thread_object_for_processor(cpu.processor_id()).value_or(0U);
         context.owner_hint = joined_words(registers[3], registers[4]);
         if (registers[4] == 0U) {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto owner = mach_support::find_thread_owner(*shared_state_, registers[3]);
             if (owner && owner->first == process_.pid)
                 context.owner = DarwinPsynchThread { owner->first, owner->second };
@@ -267,7 +266,6 @@ void CompatibilityKernel::dispatch_bsd_psynch(Cpu& cpu, std::uint32_t number)
             return;
         std::optional<DarwinPsynchThread> target;
         if (registers[4] != 0U) {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             if (const auto object = mach_support::resolve_name_with_right(
                     *shared_state_, process_.pid, registers[4],
                     xnu::ipc::Right::Send)) {

@@ -14,7 +14,7 @@ namespace ilemu::bsd::sandbox {
 
 // Opaque guest capabilities for the non-enforcing Sandbox provider. The
 // firmware decides when to grant access; these tokens never grant host access.
-// All calls are serialized by KernelSharedState::mach_mutex.
+// All calls are serialized by the kernel/ProcessTableBoundary.
 class Extensions {
 public:
     [[nodiscard]] CallResult dispatch(AddressSpace& memory, std::uint32_t pid,

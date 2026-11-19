@@ -927,7 +927,6 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
         if (reset) {
             target = { process_.pid, static_cast<std::uint32_t>(cpu.processor_id()) };
         } else {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto object = mach_support::resolve_name_with_right(
                 *shared_state_, process_.pid, registers[1], xnu::ipc::Right::Send);
             if (object)

@@ -40,7 +40,6 @@ bool CompatibilityKernel::dispatch_bsd_security(Cpu& cpu, std::uint32_t number)
         if (result == bsd::sandbox::CallResult::Unsupported &&
             (shared_state_->darwin_version >= DarwinGeneration::Ios6) &&
             registers[1] >= 5U && registers[1] <= 7U) {
-            const std::lock_guard lock { shared_state_->mach_mutex };
             if (!shared_state_->sandbox_extensions)
                 shared_state_->sandbox_extensions =
                     std::make_shared<bsd::sandbox::Extensions>();

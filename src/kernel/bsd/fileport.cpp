@@ -49,7 +49,6 @@ void CompatibilityKernel::dispatch_bsd_fileport(
             return;
         }
 
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto object = shared_state_->allocate_mach_object();
         if (!shared_state_->mach_port_objects.create(object)) {
             bsd_error(cpu, darwin::error::no_memory);
@@ -79,7 +78,6 @@ void CompatibilityKernel::dispatch_bsd_fileport(
     }
 
     const auto name = registers[0];
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
     const auto entry = shared_state_->mach_namespaces.lookup(process_.pid, name);
     if (!entry || (entry->type & send_right) == 0) {
         bsd_error(cpu, bsd_support::invalid_argument);

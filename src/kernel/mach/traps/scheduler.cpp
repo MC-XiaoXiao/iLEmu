@@ -31,7 +31,6 @@ void CompatibilityKernel::dispatch_mach_scheduler_trap(Cpu& cpu, std::uint32_t t
 
         std::optional<XnuThreadId> handoff_thread;
         if (thread_name != xnu::ipc::null_name) {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto object = resolve_name_with_right(*shared_state_,
                 process_.pid, thread_name, xnu::ipc::Right::Send);
             const auto owner = object

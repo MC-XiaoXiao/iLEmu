@@ -32,7 +32,7 @@ namespace mach_task_identity {
     inline constexpr std::uint32_t initial_io_master_name = 0x703U;
     inline constexpr std::uint32_t initial_io_registry_options_name = 0x903U;
 
-    // Call with mach_mutex held. Control identity is independent of TASK_KERNEL_PORT.
+    // Call at the serial kernel/ProcessTableBoundary. Control identity is independent of TASK_KERNEL_PORT.
     [[nodiscard]] std::uint32_t control_port_locked(
         const KernelSharedState& state, const ProcessContext& process);
     [[nodiscard]] std::uint32_t special_port_locked(

@@ -14,7 +14,6 @@ CompatibilityKernel::kevent_source_state(
     switch (registration.filter) {
     case filter_process: {
         KeventSourceState state;
-        std::lock_guard lock { shared_state_->mach_mutex };
         const auto process = shared_state_->process_kevent_states.find(
             static_cast<std::uint32_t>(registration.ident));
         if (process != shared_state_->process_kevent_states.end()) {

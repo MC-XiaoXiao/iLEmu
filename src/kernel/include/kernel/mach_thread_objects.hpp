@@ -13,7 +13,9 @@
 namespace ilemu {
 
 // Global IPC object identity, independent of task-local Mach names. Callers
-// hold KernelSharedState::mach_mutex for both reads and mutations.
+// enter the serial kernel/ProcessTableBoundary for reads and mutations,
+// including host scheduler snapshots. Namespace lookup locks the ipc_space
+// internally; thread identity lifetime is stable through this boundary.
 class MachThreadObjectRegistry {
 public:
     using Owner = std::pair<std::uint32_t, std::uint32_t>;

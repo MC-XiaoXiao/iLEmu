@@ -152,7 +152,6 @@ void CompatibilityKernel::dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number)
             // its low state bits cleared. XNU restores IPC's name mask.
             const auto name = registers[2] | 3U;
             {
-                std::lock_guard mach_lock { shared_state_->mach_mutex };
                 const auto object = mach_support::resolve_name_with_right(
                     *shared_state_, process_.pid, name, xnu::ipc::Right::Send);
                 if (object) {
@@ -206,7 +205,6 @@ void CompatibilityKernel::dispatch_bsd_ulock(Cpu& cpu, std::uint32_t number)
 
     std::optional<std::size_t> target;
     if ((flags & wake_thread) != 0U) {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto object = mach_support::resolve_name_with_right(
             *shared_state_, process_.pid, registers[2], xnu::ipc::Right::Send);
         if (object) {

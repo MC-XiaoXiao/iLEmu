@@ -47,7 +47,6 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
             (std::uint64_t { registers[2] } << 32U);
         std::uint32_t error = 0;
         {
-            std::lock_guard lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(pid);
             if (process_.effective_uid != 0U)
                 error = darwin::error::operation_not_permitted;

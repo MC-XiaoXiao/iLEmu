@@ -32,7 +32,7 @@ struct PersonaCredentials {
 };
 
 // XNU kern_persona.c: identity allocation is separate from adopting an
-// identity into a process. Callers hold KernelSharedState::mach_mutex.
+// identity into a process. Callers enter the serial kernel/ProcessTableBoundary.
 class PersonaRegistry {
 public:
     struct Allocation { std::uint32_t id; std::uint32_t error; };

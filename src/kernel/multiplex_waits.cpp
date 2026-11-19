@@ -98,13 +98,11 @@ void CompatibilityKernel::collect_kevent_sources(const KeventRegistration& regis
             add(registration.vnode_watch->events());
         break;
     case darwin::kqueue::filter_process: {
-        std::lock_guard lock { shared_state_->mach_mutex };
         add(shared_state_->process_kevent_states[
             static_cast<std::uint32_t>(registration.ident)].events);
         break;
     }
     case darwin::kqueue::filter_mach_port: {
-        std::lock_guard lock { shared_state_->mach_mutex };
         if (const auto object = shared_state_->mach_namespaces.resolve(
                 process_.pid, static_cast<std::uint32_t>(registration.ident)))
             add(shared_state_->mach_queue_event_locked(*object));

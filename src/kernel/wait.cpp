@@ -100,11 +100,9 @@ void CompatibilityKernel::cancel_thread_wait(std::size_t processor)
     if (record.kind == WaitKind::Exception)
         exception_delivery_.cancel(*shared_state_, processor);
     if (record.kind == WaitKind::MachSend) {
-        std::lock_guard lock { shared_state_->mach_mutex };
         shared_state_->cancel_mach_sends_locked(record.pid, record.processor);
     }
     if (record.kind == WaitKind::MachReceive) {
-        std::lock_guard lock { shared_state_->mach_mutex };
         shared_state_->cancel_mach_receives_locked(record.pid, record.processor);
     }
     if (record.kind == WaitKind::FileIo) {

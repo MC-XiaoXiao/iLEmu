@@ -10,7 +10,7 @@
 namespace ilemu {
 
 // Notification ownership is distinct from the process's scheduler hold.
-// All access is serialized by mach_mutex; no queue or allocation is needed.
+// All access is serialized by ProcessTableBoundary; no queue or allocation is needed.
 class ChildWaitStatus {
 public:
     void stopped(std::uint32_t signal) noexcept

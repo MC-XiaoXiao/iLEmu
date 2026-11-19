@@ -355,7 +355,6 @@ void CompatibilityKernel::dispatch_bsd_signal(Cpu& cpu, std::uint32_t number)
         }
         std::optional<std::pair<std::uint32_t, std::uint32_t>> target;
         {
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             const auto object = mach_support::resolve_name_with_right(
                 *shared_state_, process_.pid, thread_name,
                 xnu::ipc::Right::Send);

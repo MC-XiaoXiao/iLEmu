@@ -148,7 +148,7 @@ public:
     {
         group_.store(group, std::memory_order_relaxed);
     }
-    // Session changes only for the calling task, under mach_mutex. Remote
+    // Session changes only for the calling task, under ProcessTableBoundary. Remote
     // group changes share that lock, but getpgrp needs no new lock or scan.
     std::uint32_t session { };
 private:
@@ -2292,10 +2292,14 @@ struct KernelSharedState {
             foreground_transition_timestamp_locked();
     }
 
-    // Serializes Mach task/port transactions and the device/scheduler state
-    // that still shares this legacy lock. Process-table and wait-queue access
-    // use the SVC boundary instead. If DisplayState::mutex_ is also needed,
-    // acquire it before mach_mutex.
+    // Device/scheduler domain: IOKit registry, clients and notifications;
+    // graphics/HID input, surfaces, foreground transitions and bootstrap
+    // routing observations; clock/timer deadlines, semaphore counts and
+    // scheduler snapshots. IPC names use each namespace's lock; ports and
+    // messages use their mqueue lock (namespace before port when nested).
+    // Process/identity registries and waitq use the serial kernel boundary.
+    // Nested order: process_table_mutex -> DisplayState::mutex_ -> mach_mutex;
+    // never call DisplayState methods while holding mach_mutex.
     std::mutex mach_mutex;
     std::shared_ptr<bsd::sandbox::Extensions> sandbox_extensions;
     mutable std::mutex socket_mutex;

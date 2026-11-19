@@ -1539,7 +1539,6 @@ std::optional<std::uint32_t> CompatibilityKernel::ready_mach_kevent_name(
 {
     using xnu::ipc::Right;
 
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
     const auto name = static_cast<std::uint32_t>(registration.ident);
     const auto entry =
         shared_state_->mach_namespaces.lookup(process_.pid, name);

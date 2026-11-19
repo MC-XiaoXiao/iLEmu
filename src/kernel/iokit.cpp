@@ -1122,7 +1122,6 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
 {
     std::uint32_t remote_object = 0;
     {
-        std::lock_guard mach_lock { shared_state.mach_mutex };
         remote_object =
             resolve_task_name_locked(shared_state, process.pid, remote_port);
     }

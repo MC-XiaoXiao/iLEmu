@@ -128,6 +128,7 @@ CompatibilityKernel::next_display_vsync_process() const
 std::optional<std::size_t>
 CompatibilityKernel::display_vsync_receiver_processor()
 {
+    const ProcessTableBoundary boundary { *shared_state_ };
     std::lock_guard kernel_lock { mutex_ };
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     for (const auto& [connection_object, registration] :
@@ -146,6 +147,7 @@ CompatibilityKernel::display_vsync_receiver_processor()
 std::optional<std::size_t>
 CompatibilityKernel::display_vsync_callback_processor()
 {
+    const ProcessTableBoundary boundary { *shared_state_ };
     std::lock_guard kernel_lock { mutex_ };
     std::lock_guard mach_lock { shared_state_->mach_mutex };
 
@@ -176,6 +178,7 @@ CompatibilityKernel::display_vsync_callback_processor()
 CompatibilityKernel::DisplayVSyncSchedulingSnapshot
 CompatibilityKernel::display_vsync_scheduling_snapshot()
 {
+    const ProcessTableBoundary boundary { *shared_state_ };
     std::lock_guard kernel_lock { mutex_ };
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     DisplayVSyncSchedulingSnapshot snapshot;
@@ -355,6 +358,7 @@ std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(
 
 std::vector<std::uint32_t> CompatibilityKernel::queued_mach_dependency_providers()
 {
+    const ProcessTableBoundary boundary { *shared_state_ };
     std::lock_guard kernel_lock { mutex_ };
     return mach_ipc_dependency_providers_locked(*shared_state_, process_.pid);
 }

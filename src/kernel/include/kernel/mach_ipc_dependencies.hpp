@@ -77,7 +77,7 @@ private:
     std::map<std::uint32_t, std::vector<Entry>> senders_;
 };
 
-// Call under mach_mutex. Importance belongs to a task, including async RPCs
+// Call at the serial kernel/ProcessTableBoundary. Importance belongs to a task, including async RPCs
 // sent by reusable workqueue workers. A queued assertion never identifies a
 // particular thread's subsequent wait. All identities below are native objects.
 std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(

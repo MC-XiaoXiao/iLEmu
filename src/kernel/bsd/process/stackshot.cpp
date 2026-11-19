@@ -171,7 +171,6 @@ void CompatibilityKernel::dispatch_bsd_stackshot(Cpu& cpu, std::uint32_t number)
     std::vector<std::pair<std::uint32_t,
         std::vector<std::pair<std::uint32_t, std::uint32_t>>>> tasks;
     {
-        const std::lock_guard lock { shared_state_->mach_mutex };
         for (const auto& [pid, record] : shared_state_->processes) {
             if (record.exited || (selected_pid != -1 && pid != static_cast<std::uint32_t>(selected_pid)))
                 continue;

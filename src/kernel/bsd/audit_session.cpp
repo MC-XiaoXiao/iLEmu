@@ -71,7 +71,6 @@ void CompatibilityKernel::dispatch_bsd_audit_session(
         return;
     }
 
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
 
     if (number == darwin::syscall::audit_session_self) {
         const auto name = copyout_audit_session_port_locked(*shared_state_,

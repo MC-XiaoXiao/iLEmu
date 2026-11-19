@@ -286,3 +286,13 @@ profile 脚本保留 command、退出码、events 和 elapsed；当前版本另�
 初版 3.2 在 `build/validation/product-build` 完成 Release/IPO 产品链接和 `multiplex_waits.cpp`，120 秒 iPhone5,1 10A405 boot exit 0：175 个不同 check-in 请求，fork/vfork=95/4，spawn-setexec=90；fsck/SpringBoard/151 请求分别 2.890/13.653/52.054 秒。该轮仅为功能验证，未作加速结论。日志 `build/runs/goal-stage32-boot.*` 为本机未入库路径。最终表边界扩展后的验证另记。
 
 最终扩展版 3.2 产品链接及 multiplex 回归通过；120 秒 boot exit=0，175 个不同 check-in，fork/vfork=94/4，spawn-setexec=89；fsck/SpringBoard/151 请求为 2.771/13.864/49.730 秒。与初版的 95/4 相比少一次 fork（服务重启次数变化），未将两轮混为同一 workload。日志 `../runs/v2-stage32-final.*` 是本机路径；产品构建 `build/runs/goal-stage32-build4.log`，测试 `build/runs/goal-stage32-multiplex.log` 也为本机路径。
+
+## V2 收尾：3.1 namespace 与设备/调度锁
+
+ulock owner 和 wake-thread 解析使用现有 `MachNamespaceTable::lookup` 的 task space 锁；thread identity 的生命周期由串行内核/表边界保证。psynch、pthread QoS/kill/override、thread-switch、fileport、audit/session、spawn watchport/special-port 也删除了外层 Mach guard。exec 的身份清理、wait cancellation、kqueue process/Mach source 与 readiness probe 同样不再持全局 Mach guard。namespace 与 port 嵌套时保持 namespace → port。没有新增 mutex。
+
+三个 vsync receiver/callback/scheduling 查询和 IPC dependency 查询先进入现有表边界，再取 facade/device 锁，确保它们读取 thread/process 身份时和生命周期修改互斥。notify dispatcher 的 namespace/enqueue 也进入这个边界；notify bus 在调用 dispatcher 之前已释放 bus mutex。SpawnWatchports 的最终引用释放沿用同一边界。
+
+XNU 对照为 `sys_ulock.c::ulock_resolve_owner` 的当前 task thread capability 与 `ipc_object.c::ipc_object_translate` 的 space → object 顺序。保留的 guard 用于 IOKit/client、graphics/HID/foreground、bootstrap routing observation、clock/timer、semaphore count/selection 和调度快照，不能用来隐含保护进程表或 waitq。全部 40 个删除/替换点和 142 个保留点见 [锁清单](pseudo-kernel-v2-lock-audit.md)。本次全 `src/` 词法作用域检查：Mach guard 内直接 DisplayState 调用为 0；间接 display handler 仍在 Mach 作用域之外调用。
+
+验证：Release/IPO product link, Mach namespace/routes/mqueue/ports unit suite, and multiplex regression (ulock owner/targeted wake, stale/Receive-only rejection, thread-switch lookup with device lock already held) passed. Fresh 120s iPhone5,1 10A405 boot exited 0: 175 distinct check-ins, fork/vfork=94/4, spawn-setexec=89; fsck/SpringBoard/151=2.789/13.914/48.554s. No performance conclusion from this one run. 日志 `build/runs/goal-stage31-*`、`../runs/v2-stage31-final.*` 均为本机未入库路径。

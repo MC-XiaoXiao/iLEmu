@@ -65,7 +65,7 @@ namespace {
     };
 
     // Copy-in holds survive asynchronous image preparation. Pending image
-    // callbacks are retired outside mach_mutex; their final owner releases the
+    // callbacks are retired at the serial kernel boundary; their final owner releases the
     // copied send references even when preparation fails or is canceled.
     class SpawnWatchports {
     public:
@@ -75,7 +75,7 @@ namespace {
         SpawnWatchports& operator=(const SpawnWatchports&) = delete;
         ~SpawnWatchports()
         {
-            std::lock_guard lock { state_->mach_mutex };
+            const ProcessTableBoundary boundary { *state_ };
             for (const auto object : objects)
                 mach_support::release_kernel_send_right_locked(*state_, object);
         }
@@ -229,7 +229,6 @@ namespace {
         auto held = std::make_shared<SpawnWatchports>(state);
         bool valid = true;
         {
-            std::lock_guard lock { state->mach_mutex };
             for (const auto& action : attributes.port_actions) {
                 if (action.type != 3U || action.port_name == xnu::ipc::null_name ||
                     action.port_name == xnu::ipc::dead_name)
@@ -253,7 +252,6 @@ namespace {
     {
         if (!attributes.watchports)
             return;
-        std::lock_guard lock { state.mach_mutex };
         const auto& policy = *state.processes.at(target).execution_policy;
         if (policy.type() != DarwinProcessType::AdaptiveDaemon)
             return;
@@ -272,7 +270,6 @@ namespace {
     std::uint32_t apply_special_port_actions(KernelSharedState& state,
         ProcessContext& process, const PosixSpawnAttributes& attributes)
     {
-        std::lock_guard mach_lock { state.mach_mutex };
         const auto task_object =
             state.mach_namespaces.resolve(process.pid, process.task_port);
         if (!task_object)

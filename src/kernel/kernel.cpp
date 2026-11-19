@@ -653,7 +653,6 @@ void CompatibilityKernel::configure_darwin_notify_state()
         std::call_once(shared_state_->launchd_job_catalog_once, [this] {
             shared_state_->launchd_job_catalog = LaunchdJobCatalog::load(rootfs_);
         });
-        std::lock_guard lock { shared_state_->mach_mutex };
         const auto process = shared_state_->processes.find(process_.pid);
         return shared_state_->launchd_job_catalog &&
                process != shared_state_->processes.end() &&
@@ -675,7 +674,7 @@ void CompatibilityKernel::configure_darwin_notify_state()
             const auto state = weak_state.lock();
             if (!state)
                 return;
-            std::lock_guard lock { state->mach_mutex };
+            const ProcessTableBoundary boundary { *state };
             const auto destination =
                 state->mach_namespaces.resolve(process_id, port_name);
             if (!destination ||
@@ -1103,7 +1102,6 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     std::optional<std::uint32_t> surviving_thread_object;
     std::optional<std::uint32_t> surviving_thread_policy;
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         mach_support::reset_task_trace_memory_locked(*shared_state_, process_.pid);
         if (const auto task = shared_state_->task_thread_port_objects.find(process_.pid);
             task != shared_state_->task_thread_port_objects.end()) {
@@ -1142,7 +1140,6 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     pending_bsd_entries_.clear();
     cancel_thread_waits();
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         shared_state_->cancel_mach_sends_locked(process_.pid);
         shared_state_->cancel_mach_receives_locked(process_.pid);
     }
@@ -1203,7 +1200,6 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
             std::shared_ptr<const MachOImage> parsed_image = { }) {
             const auto path = std::string { logical_image_path };
             if (path.ends_with(uikit_image)) {
-                std::lock_guard mach_lock { shared_state_->mach_mutex };
                 if (const auto process =
                         shared_state_->processes.find(process_.pid);
                     process != shared_state_->processes.end() &&
@@ -1241,7 +1237,6 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
                     GraphicsServicesInputAbi::detect(*image);
                 if (!profile)
                     return;
-                std::lock_guard mach_lock { shared_state_->mach_mutex };
                 if (const auto process =
                         shared_state_->processes.find(process_.pid);
                     process != shared_state_->processes.end() &&
@@ -1260,7 +1255,6 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
             const auto profile = CoreAnimationRemoteAbi::detect(*image);
             if (!profile)
                 return;
-            std::lock_guard mach_lock { shared_state_->mach_mutex };
             if (const auto process =
                     shared_state_->processes.find(process_.pid);
                 process != shared_state_->processes.end() &&
@@ -1497,7 +1491,6 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         shared_state_->mark_process_display_snapshot_dirty_locked();
     }
     {
-        std::lock_guard lock { shared_state_->mach_mutex };
         auto& events = shared_state_->process_kevent_states[process_.pid];
         ++events.exec_generation;
         if (events.exec_generation == 0U)
@@ -1871,7 +1864,6 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
             queue == nullptr ? 0U : (*queue).size();
         std::string reason = "kevent(fd=" + std::to_string(pending.queue_fd) +
             ",registrations=" + std::to_string(registrations);
-        const std::lock_guard mach_lock { shared_state_->mach_mutex };
         if (queue != nullptr) {
             for (const auto& event : (*queue)) {
                 reason += ";ident=" + std::to_string(event.ident) +
@@ -1912,7 +1904,6 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
         const auto& pending = std::get<PendingMachReceive>(thread_waits_[processor]->continuation);
         std::string reason =
             "mach_msg(port=" + std::to_string(pending.receive_name);
-        const std::lock_guard mach_lock { shared_state_->mach_mutex };
         if (const auto object = shared_state_->mach_namespaces.resolve(
                 process_.pid, pending.receive_name)) {
             reason += ",object=" + std::to_string(*object);
@@ -2224,7 +2215,7 @@ void CompatibilityKernel::attach(Cpu& cpu)
 std::optional<std::uint32_t> CompatibilityKernel::thread_object_for_processor(
     std::size_t processor) const
 {
-    std::lock_guard mach_lock { shared_state_->mach_mutex };
+    const ProcessTableBoundary boundary { *shared_state_ };
     if (const auto task =
             shared_state_->task_thread_port_objects.find(process_.pid);
         task != shared_state_->task_thread_port_objects.end()) {
@@ -2374,7 +2365,6 @@ void CompatibilityKernel::inherit_process_state(
     thread_ports_.emplace(0, process_.thread_port);
     alternate_signal_stacks_.clear();
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         if (!mach_task_identity::inherit_child(
                 *shared_state_, parent.process_, process_, true)) {
             throw std::runtime_error {

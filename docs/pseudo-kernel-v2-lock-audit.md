@@ -119,3 +119,201 @@
 保留的混合 guard：process.cpp exit/teardown 保护 process_kevent、sandbox、foreground 与 IPC teardown；information.cpp inspect 保护 task_trace/host port transaction；stackshot.cpp enumeration 读取 Mach thread registry；audit_session/persona/spawn 保护对应 registry/rights；graphics admission/publication guard 保护设备 scene/port 路由。3.1 将继续逐点核对所有保留的 Mach guard。
 
 显示锁序核对：`kernel.cpp` frame-presented handler 的旧 `mach_mutex → presented_frames()` 改为先读取 frame count；semantic handler、submission helper、refresh scanout 均先读 display，再取 Mach 锁或在独立 Mach 作用域后调用 display。全 `src/` 直接 DisplayState 方法调用与 Mach guard 词法作用域无交集；方向 resolver 在边界外不取表锁/Mach 锁。
+
+## 3.1 Mach guard 逐点清单
+
+旧行号基于 `ac70c37`，新行号基于 3.1 提交。namespace 的 `lookup/resolve/copyout/...` 内部取 task space 锁，port table 与 mqueue API 内部取各自锁；嵌套时保持 namespace → port。没有新增锁。thread/identity 注册表由串行内核边界保护，host 调度快照先进入已存在的 ProcessTableBoundary。
+
+XNU 对照：`sys_ulock.c::ulock_resolve_owner` 通过当前 task 的 thread capability 解析 owner；`ipc_object.c::ipc_object_translate` 先锁 space、再锁 object、释放 space，不存在全局 IPC 事务锁。
+
+| 文件:旧行 → 新行 | 旧锁 → 新锁/无局部锁 | 理由 |
+| --- | --- | --- |
+| `src/kernel/bsd/audit_session.cpp:74 → 74` | mach_mutex → namespace/mqueue API + serial boundary | audit registry lifetime is serial task identity; namespace and port methods lock internally |
+| `src/kernel/bsd/fileport.cpp:52 → 52` | mach_mutex → namespace/mqueue API + serial boundary | fileport rights use namespace/port methods; transfer registry lifetime is serial kernel data (object payload follows in 3.4) |
+| `src/kernel/bsd/fileport.cpp:82 → 81` | mach_mutex → namespace/mqueue API + serial boundary | fileport rights use namespace/port methods; transfer registry lifetime is serial kernel data (object payload follows in 3.4) |
+| `src/kernel/bsd/kevent_sources.cpp:17 → 17` | mach_mutex → namespace/mqueue API + serial boundary | process event generations are serial kernel data |
+| `src/kernel/bsd/kqueue_changes.cpp:171 → 171` | mach_mutex → namespace/mqueue API + serial boundary | process event generations/subscriptions are serial kernel data |
+| `src/kernel/bsd/process/information.cpp:50 → 50` | mach_mutex → namespace/mqueue API + serial boundary | task trace memory/host special-port IPC transaction; serial lifetime, per-port queue locks |
+| `src/kernel/bsd/process/persona.cpp:26 → 26` | mach_mutex → namespace/mqueue API + serial boundary | persona registry and process credentials belong to the serial process boundary |
+| `src/kernel/bsd/process/persona.cpp:70 → 69` | mach_mutex → namespace/mqueue API + serial boundary | persona registry and process credentials belong to the serial process boundary |
+| `src/kernel/bsd/process/spawn.cpp:78 → 78` | mach_mutex → namespace/mqueue API + serial boundary | watchport references/importance and task special ports; serial lifetime, namespace/port operations lock internally |
+| `src/kernel/bsd/process/spawn.cpp:232 → 232` | mach_mutex → namespace/mqueue API + serial boundary | watchport references/importance and task special ports; serial lifetime, namespace/port operations lock internally |
+| `src/kernel/bsd/process/spawn.cpp:256 → 255` | mach_mutex → namespace/mqueue API + serial boundary | watchport references/importance and task special ports; serial lifetime, namespace/port operations lock internally |
+| `src/kernel/bsd/process/spawn.cpp:275 → 273` | mach_mutex → namespace/mqueue API + serial boundary | watchport references/importance and task special ports; serial lifetime, namespace/port operations lock internally |
+| `src/kernel/bsd/process/stackshot.cpp:174 → 174` | mach_mutex → namespace/mqueue API + serial boundary | thread identity enumeration under process boundary |
+| `src/kernel/bsd/psynch.cpp:219 → 219` | mach_mutex → namespace/mqueue API + serial boundary | psynch owner/target identity at serial dispatch; capability lookup uses namespace lock |
+| `src/kernel/bsd/psynch.cpp:270 → 269` | mach_mutex → namespace/mqueue API + serial boundary | psynch owner/target identity at serial dispatch; capability lookup uses namespace lock |
+| `src/kernel/bsd/pthread_qos_policy.cpp:104 → 104` | mach_mutex → namespace/mqueue API + serial boundary | pthread target Send capability; namespace lookup plus serial identity registry |
+| `src/kernel/bsd/pthread_runtime.cpp:930 → 930` | mach_mutex → namespace/mqueue API + serial boundary | QoS override target Send capability; namespace lookup plus serial identity registry |
+| `src/kernel/bsd/security/mac.cpp:43 → 43` | mach_mutex → namespace/mqueue API + serial boundary | sandbox extension registry accessed only by serial syscall/fork/exit |
+| `src/kernel/bsd/signal/signal.cpp:358 → 358` | mach_mutex → namespace/mqueue API + serial boundary | pthread_kill target Send capability; namespace lookup plus serial identity registry |
+| `src/kernel/bsd/ulock.cpp:155 → 155` | mach_mutex → namespace/mqueue API + serial boundary | unfair owner / wake-thread capability lookup; lookup locks the namespace internally, thread identity lifetime is serialized |
+| `src/kernel/bsd/ulock.cpp:209 → 208` | mach_mutex → namespace/mqueue API + serial boundary | unfair owner / wake-thread capability lookup; lookup locks the namespace internally, thread identity lifetime is serialized |
+| `src/kernel/iokit.cpp:1125 → 1125` | mach_mutex → namespace/mqueue API + serial boundary | initial task-local remote-name resolution only; namespace lookup locks internally |
+| `src/kernel/kernel.cpp:656 → 656` | mach_mutex → namespace/mqueue API + serial boundary | launchd process-image query under process boundary |
+| `src/kernel/kernel.cpp:678 → 677` | mach_mutex → namespace/mqueue API + serial boundary | notify dispatcher enters process boundary; namespace lookup and mqueue enqueue lock internally |
+| `src/kernel/kernel.cpp:1106 → 1105` | mach_mutex → namespace/mqueue API + serial boundary | exec trace-memory and thread identity retirement under process boundary |
+| `src/kernel/kernel.cpp:1145 → 1143` | mach_mutex → namespace/mqueue API + serial boundary | cancel Mach wait registrations; no device state |
+| `src/kernel/kernel.cpp:1206 → 1203` | mach_mutex → namespace/mqueue API + serial boundary | per-process UIKit input ABI publication under process boundary |
+| `src/kernel/kernel.cpp:1244 → 1240` | mach_mutex → namespace/mqueue API + serial boundary | per-process GraphicsServices ABI publication under process boundary |
+| `src/kernel/kernel.cpp:1263 → 1258` | mach_mutex → namespace/mqueue API + serial boundary | per-process CoreAnimation ABI publication under process boundary |
+| `src/kernel/kernel.cpp:1500 → 1494` | mach_mutex → namespace/mqueue API + serial boundary | exec generation/knote activation under process boundary |
+| `src/kernel/kernel.cpp:1874 → 1867` | mach_mutex → namespace/mqueue API + serial boundary | kevent diagnostic capability/queue probes with namespace/mqueue locks |
+| `src/kernel/kernel.cpp:1915 → 1907` | mach_mutex → namespace/mqueue API + serial boundary | receive diagnostic capability/port-set probe under serial boundary |
+| `src/kernel/kernel.cpp:2227 → 2218` | mach_mutex → namespace/mqueue API + serial boundary | thread identity query explicitly enters process boundary |
+| `src/kernel/kernel.cpp:2377 → 2368` | mach_mutex → namespace/mqueue API + serial boundary | fork task identity inheritance under process boundary; namespace/port methods lock internally |
+| `src/kernel/mach/traps/scheduler.cpp:34 → 34` | mach_mutex → namespace/mqueue API + serial boundary | thread-switch target capability lookup; namespace lock and serial identity lifetime |
+| `src/kernel/multiplex_waits.cpp:101 → 101` | mach_mutex → namespace/mqueue API + serial boundary | process subscriptions and Mach namespace/mqueue event sources; serial boundary, no waitq lock |
+| `src/kernel/multiplex_waits.cpp:107 → 106` | mach_mutex → namespace/mqueue API + serial boundary | process subscriptions and Mach namespace/mqueue event sources; serial boundary, no waitq lock |
+| `src/kernel/network.cpp:1542 → 1542` | mach_mutex → namespace/mqueue API + serial boundary | Mach kevent capability/ready queue probe; namespace then independent mqueue transaction |
+| `src/kernel/wait.cpp:103 → 103` | mach_mutex → namespace/mqueue API + serial boundary | cancel only Mach wait registrations; serial boundary plus existing send/receive queue transaction |
+| `src/kernel/wait.cpp:107 → 106` | mach_mutex → namespace/mqueue API + serial boundary | cancel only Mach wait registrations; serial boundary plus existing send/receive queue transaction |
+
+保留点（每个 guard 单列；Mach 只保护下列设备/调度数据，进程表保护仍由表边界承担）：
+
+| 文件:旧行 → 新行 | 旧锁 → 新锁 | 理由；作用域中的具体成员 |
+| --- | --- | --- |
+| `src/kernel/bsd/apple80211.cpp:51 → 51` | mach_mutex → mach_mutex | shared virtual Wi-Fi device availability; `wifi_service_available` |
+| `src/kernel/bsd/posix_semaphore.cpp:68 → 68` | mach_mutex → mach_mutex | scheduler semaphore count/object lifetime and waiter selection (not waitq alone); `posix_named_semaphore_objects` |
+| `src/kernel/bsd/posix_semaphore.cpp:119 → 119` | mach_mutex → mach_mutex | scheduler semaphore count/object lifetime and waiter selection (not waitq alone); `posix_named_semaphore_objects` |
+| `src/kernel/bsd/posix_semaphore.cpp:157 → 157` | mach_mutex → mach_mutex | scheduler semaphore count/object lifetime and waiter selection (not waitq alone); `` |
+| `src/kernel/bsd/posix_semaphore.cpp:174 → 174` | mach_mutex → mach_mutex | scheduler semaphore count/object lifetime and waiter selection (not waitq alone); `` |
+| `src/kernel/bsd/process/spawn.cpp:408 → 405` | mach_mutex → mach_mutex | foreground device transition diagnostic snapshot; `foreground_application_attempt_process_id, pending_application_launch_touch_sequence, processes, pending_application_launch_incarnation_boundary` |
+| `src/kernel/bsd/process.cpp:67 → 67` | mach_mutex → mach_mutex | device lifecycle: graphics/foreground routing teardown with task IPC retirement; `cancel_mach_sends_locked, cancel_mach_receives_locked, mach_namespaces, mach_registered_ports` |
+| `src/kernel/bsd/process.cpp:165 → 165` | mach_mutex → mach_mutex | foreground transition cancellation, combined with serial exit publication; `processes, sandbox_extensions, process_kevent_states, mark_foreground_transition_cancelled_for_process_locked` |
+| `src/kernel/bsd/process.cpp:690 → 690` | mach_mutex → mach_mutex | clock/calendar notification scheduler state; `darwin_version` |
+| `src/kernel/bsd/process.cpp:881 → 881` | mach_mutex → mach_mutex | task scheduler suspension holds and runtime runnable state; `processes` |
+| `src/kernel/bsd/pthread_runtime.cpp:590 → 590` | mach_mutex → mach_mutex | scheduler semaphore count/object lifetime and waiter selection (not waitq alone); `cancel_mach_sends_locked, task_thread_port_objects, mach_namespaces, update` |
+| `src/kernel/graphics/core_surface_hle.cpp:584 → 584` | mach_mutex → mach_mutex | graphics/HID device state and publication; `processes, application_fullscreen_surface_publications, suppress_future_application_fullscreen_surface_processes, suppressed_application_fullscreen_surface_publications, application_fullscreen_surface_suppression_active` |
+| `src/kernel/graphics/core_surface_hle.cpp:759 → 759` | mach_mutex → mach_mutex | graphics/HID device state and publication; `processes` |
+| `src/kernel/graphics/mbx2d_hle.cpp:618 → 618` | mach_mutex → mach_mutex | graphics/HID device state and publication; `suppressed_application_fullscreen_surface_publications` |
+| `src/kernel/graphics/mobile_framebuffer_devices.cpp:42 → 42` | mach_mutex → mach_mutex | graphics/HID device state and publication; `mach_namespaces, external_framebuffer_service` |
+| `src/kernel/graphics/mobile_framebuffer_devices.cpp:77 → 77` | mach_mutex → mach_mutex | graphics/HID device state and publication; `external_framebuffer, processes` |
+| `src/kernel/graphics/mobile_framebuffer_hle.cpp:102 → 102` | mach_mutex → mach_mutex | graphics/HID device state and publication; `observe_display_vsync_callback_locked` |
+| `src/kernel/graphics/mobile_framebuffer_hle.cpp:128 → 128` | mach_mutex → mach_mutex | graphics/HID device state and publication; `observe_display_vsync_frame_begin_locked` |
+| `src/kernel/graphics/mobile_framebuffer_hle.cpp:148 → 148` | mach_mutex → mach_mutex | graphics/HID device state and publication; `observe_display_vsync_swap_end_locked` |
+| `src/kernel/graphics/mobile_framebuffer_hle.cpp:276 → 276` | mach_mutex → mach_mutex | graphics/HID device state and publication; `processes` |
+| `src/kernel/graphics/mobile_framebuffer_hle.cpp:348 → 348` | mach_mutex → mach_mutex | graphics/HID device state and publication; `suppressed_application_fullscreen_surface_publications` |
+| `src/kernel/graphics/opengles_hle.cpp:333 → 333` | mach_mutex → mach_mutex | graphics/HID device state and publication; `processes` |
+| `src/kernel/hid_event_system_hle.cpp:207 → 207` | mach_mutex → mach_mutex | graphics/HID device state and publication; `allocate_physical_input_sequence_locked, hid_event_queue, clock, pending_application_launch_touch_sequence, pending_application_launch_incarnation_boundary, next_process_incarnation` |
+| `src/kernel/hid_event_system_hle.cpp:360 → 360` | mach_mutex → mach_mutex | graphics/HID device state and publication; `multitouch_hid_service` |
+| `src/kernel/include/kernel/kernel.hpp:453 → 453` | mach_mutex → mach_mutex | foreground transition device observation and diagnostic state; `foreground_transition_snapshot` |
+| `src/kernel/include/kernel/kernel.hpp:460 → 460` | mach_mutex → mach_mutex | foreground transition device observation and diagnostic state; `note_foreground_transition_content_change_locked` |
+| `src/kernel/include/kernel/kernel.hpp:471 → 471` | mach_mutex → mach_mutex | foreground transition device observation and diagnostic state; `mark_foreground_transition_locked, note_foreground_transition_content_change_locked` |
+| `src/kernel/include/kernel/kernel.hpp:481 → 481` | mach_mutex → mach_mutex | foreground transition device observation and diagnostic state; `mark_foreground_transition_input_complete_locked` |
+| `src/kernel/include/kernel/kernel.hpp:486 → 486` | mach_mutex → mach_mutex | foreground transition device observation and diagnostic state; `mark_foreground_transition_stable_locked` |
+| `src/kernel/include/kernel/kernel.hpp:498 → 498` | mach_mutex → mach_mutex | foreground transition device observation and diagnostic state; `foreground_application_attempt_process_id` |
+| `src/kernel/include/kernel/kernel.hpp:503 → 503` | mach_mutex → mach_mutex | foreground transition device observation and diagnostic state; `foreground_application_attempt_process_id, application_launch_attempts` |
+| `src/kernel/iokit/audio/service.cpp:503 → 503` | mach_mutex → mach_mutex | device registry/client state and notifications; `mach_namespaces, mach_port_objects, iokit_audio_connections` |
+| `src/kernel/iokit/audio/service.cpp:566 → 566` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit/audio/service.cpp:594 → 594` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_audio_connections` |
+| `src/kernel/iokit/audio/service.cpp:681 → 681` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_audio_connections` |
+| `src/kernel/iokit/audio/service.cpp:736 → 736` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_audio_connections, iokit_connections, iokit_services, audio_output_gain` |
+| `src/kernel/iokit/audio/service.cpp:958 → 958` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit/audio/service.cpp:983 → 983` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_audio_connections` |
+| `src/kernel/iokit/baseband/service.cpp:89 → 89` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_connections, iokit_services, clock` |
+| `src/kernel/iokit/camera/service.cpp:268 → 268` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit/camera/service.cpp:315 → 315` | mach_mutex → mach_mutex | device registry/client state and notifications; `mach_namespaces, mach_port_objects, iokit_camera_accelerator_connections` |
+| `src/kernel/iokit/camera/service.cpp:344 → 344` | mach_mutex → mach_mutex | device registry/client state and notifications; `camera_sensor_variables, iokit_camera_accelerator_connections, clock, iokit_camera_capture_requests, note_kernel_event_transition, enqueue_mach_message_locked` |
+| `src/kernel/iokit/camera/service.cpp:500 → 500` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_camera_capture_requests, iokit_connections, iokit_camera_accelerator_connections, note_kernel_event_transition` |
+| `src/kernel/iokit/camera/service.cpp:537 → 537` | mach_mutex → mach_mutex | device registry/client state and notifications; `mach_port_objects, enqueue_mach_message_locked` |
+| `src/kernel/iokit/display/vsync.cpp:205 → 205` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_connections, external_framebuffer_service, external_framebuffer, display_geometry, iokit_display_vsync, mark_foreground_transition_locked, clock, iokit_display_connections, requested_display_power_state` |
+| `src/kernel/iokit/display/vsync.cpp:403 → 403` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit/display/vsync.cpp:461 → 461` | mach_mutex → mach_mutex | device registry/client state and notifications; `mach_namespaces, mach_port_objects, iokit_display_vsync, iokit_display_vsync_registration_generation` |
+| `src/kernel/iokit/graphics/service.cpp:238 → 238` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_graphics_connections` |
+| `src/kernel/iokit/graphics/service.cpp:325 → 325` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_graphics_connections` |
+| `src/kernel/iokit/graphics/service.cpp:376 → 376` | mach_mutex → mach_mutex | device registry/client state and notifications; `mach_namespaces, iokit_graphics_connections` |
+| `src/kernel/iokit/graphics/service.cpp:441 → 441` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_graphics_connections, iokit_connections` |
+| `src/kernel/iokit/graphics/service.cpp:570 → 570` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit/graphics/service.cpp:595 → 595` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_graphics_connections` |
+| `src/kernel/iokit/hid/event_queue.cpp:63 → 63` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_connections, iokit_hid_connections, enqueue_mach_message_locked` |
+| `src/kernel/iokit/hid/service.cpp:255 → 255` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit/hid/service.cpp:287 → 287` | mach_mutex → mach_mutex | device registry/client state and notifications; `mach_namespaces, mach_port_objects, iokit_hid_connections` |
+| `src/kernel/iokit/hid/service.cpp:350 → 350` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_hid_connections, iokit_connections, iokit_services` |
+| `src/kernel/iokit/hid/service.cpp:433 → 433` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_hid_connections` |
+| `src/kernel/iokit/hid/service.cpp:520 → 520` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services, iokit_connections, iokit_hid_connections` |
+| `src/kernel/iokit/hid/service.cpp:559 → 559` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit/hid/service.cpp:584 → 584` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_hid_connections` |
+| `src/kernel/iokit/jpeg/service.cpp:121 → 121` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit/keybag/service.cpp:154 → 154` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_connections, iokit_services, system_keybag_handle, next_keybag_handle, key_store` |
+| `src/kernel/iokit/keybag/service.cpp:313 → 313` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_connections, iokit_services, effaceable_storage_blob` |
+| `src/kernel/iokit/mbx/service.cpp:244 → 244` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_connections, iokit_services` |
+| `src/kernel/iokit/mbx/service.cpp:315 → 315` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_mbx_connections` |
+| `src/kernel/iokit/mobile_file_integrity/service.cpp:68 → 68` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_connections, iokit_services, processes` |
+| `src/kernel/iokit/power.cpp:153 → 153` | mach_mutex → mach_mutex | device registry/client state and notifications; `mach_port_objects, iokit_services, allocate_mach_object, iokit_connections` |
+| `src/kernel/iokit/power.cpp:275 → 275` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services, allocate_mach_object, mach_port_objects, iokit_interest_notifications` |
+| `src/kernel/iokit.cpp:1172 → 1171` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit.cpp:1198 → 1197` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit.cpp:1313 → 1312` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_registry_root_object` |
+| `src/kernel/iokit.cpp:1336 → 1335` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services, iokit_registry_root_object` |
+| `src/kernel/iokit.cpp:1382 → 1381` | mach_mutex → mach_mutex | device registry/client state and notifications; `allocate_mach_object, mach_port_objects, iokit_iterators` |
+| `src/kernel/iokit.cpp:1435 → 1434` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit.cpp:1524 → 1523` | mach_mutex → mach_mutex | device registry/client state and notifications; `allocate_mach_object, mach_port_objects, iokit_iterators, iokit_notifications` |
+| `src/kernel/iokit.cpp:1570 → 1569` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_iterators` |
+| `src/kernel/iokit.cpp:1595 → 1594` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services` |
+| `src/kernel/iokit.cpp:1672 → 1671` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services` |
+| `src/kernel/iokit.cpp:1733 → 1732` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services` |
+| `src/kernel/iokit.cpp:1762 → 1761` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services` |
+| `src/kernel/iokit.cpp:1819 → 1818` | mach_mutex → mach_mutex | device registry/client state and notifications; `allocate_mach_object, mach_port_objects, iokit_iterators, iokit_services` |
+| `src/kernel/iokit.cpp:1857 → 1856` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_registry_root_object, iokit_services` |
+| `src/kernel/iokit.cpp:1986 → 1985` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_registry_root_object, iokit_services` |
+| `src/kernel/iokit.cpp:2091 → 2090` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_connections, iokit_services` |
+| `src/kernel/iokit.cpp:2112 → 2111` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services, nvram_serialized` |
+| `src/kernel/iokit.cpp:2192 → 2191` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services` |
+| `src/kernel/iokit.cpp:2282 → 2281` | mach_mutex → mach_mutex | device registry/client state and notifications; `task_port_pids, iokit_services, allocate_mach_object, mach_port_objects, iokit_connections` |
+| `src/kernel/iokit.cpp:2341 → 2340` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_services, allocate_mach_object, mach_port_objects, iokit_connections` |
+| `src/kernel/iokit.cpp:2407 → 2406` | mach_mutex → mach_mutex | device registry/client state and notifications; `` |
+| `src/kernel/iokit.cpp:2586 → 2585` | mach_mutex → mach_mutex | device registry/client state and notifications; `iokit_display_vsync` |
+| `src/kernel/iokit.cpp:2642 → 2641` | mach_mutex → mach_mutex | device registry/client state and notifications; `mach_namespaces` |
+| `src/kernel/kernel.cpp:93 → 93` | mach_mutex → mach_mutex | bootstrap routing/scheduler retry-generation snapshot; `bootstrap_checked_in_services` |
+| `src/kernel/kernel.cpp:518 → 518` | mach_mutex → mach_mutex | surface transport device identity/payload; `` |
+| `src/kernel/kernel.cpp:524 → 524` | mach_mutex → mach_mutex | surface transport device identity/payload; `` |
+| `src/kernel/kernel.cpp:537 → 537` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `mark_foreground_transition_locked` |
+| `src/kernel/kernel.cpp:550 → 550` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `mark_foreground_transition_locked, note_foreground_transition_content_change_locked` |
+| `src/kernel/kernel.cpp:593 → 593` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `application_touch_suspended, application_suspension_reason, suspended_application_scene_process_id` |
+| `src/kernel/kernel.cpp:648 → 648` | mach_mutex → mach_mutex | bootstrap routing/scheduler retry-generation snapshot; `bootstrap_checked_in_services` |
+| `src/kernel/kernel.cpp:757 → 756` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `pending_application_launch_touch_sequence, foreground_application_attempt_process_id` |
+| `src/kernel/kernel.cpp:777 → 776` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `bootstrap_service_objects, mach_port_objects, processes` |
+| `src/kernel/kernel.cpp:803 → 802` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `pending_application_launch_touch_sequence, requested_display_power_state, foreground_application_owns_home_locked, springboard_unlock_touch_pending, springboard_unlock_touch_active` |
+| `src/kernel/kernel.cpp:880 → 879` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `mach_graphics_input_queue_candidates, message_queue, device_mach_messages, mach_port_objects, mach_port_set_links_by_member` |
+| `src/kernel/kernel.cpp:967 → 966` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `requested_display_power_state` |
+| `src/kernel/kernel.cpp:997 → 996` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `requested_display_power_state` |
+| `src/kernel/kernel.cpp:1234 → 1230` | mach_mutex → mach_mutex | graphics/HID/foreground/power device state; `ioaccel_event_abi` |
+| `src/kernel/kernel.cpp:1708 → 1701` | mach_mutex → mach_mutex | bootstrap routing/scheduler retry-generation snapshot; `bootstrap_service_generations` |
+| `src/kernel/kernel.cpp:1996 → 1987` | mach_mutex → mach_mutex | clock/timer and display/camera scheduling/deadline state; `kernel_event_generation_snapshot, shared_timer_deadline_cache_valid, shared_timer_deadline_cache_generation, mach_timer_deadlines, display_console, panel_backlight, shared_timer_deadline_cache` |
+| `src/kernel/kernel.cpp:2034 → 2025` | mach_mutex → mach_mutex | clock/timer and display/camera scheduling/deadline state; `` |
+| `src/kernel/kernel.cpp:2045 → 2036` | mach_mutex → mach_mutex | clock/timer and display/camera scheduling/deadline state; `mach_timer_deadlines, mach_timers, enqueue_mach_message_locked, note_kernel_event_transition` |
+| `src/kernel/kernel.cpp:2089 → 2080` | mach_mutex → mach_mutex | clock/timer and display/camera scheduling/deadline state; `panel_backlight, note_kernel_event_transition, display_console, display_geometry, user_interface_geometry, requested_display_power_state` |
+| `src/kernel/kernel.cpp:2116 → 2107` | mach_mutex → mach_mutex | clock/timer and display/camera scheduling/deadline state; `` |
+| `src/kernel/mach/input/graphics_services.cpp:1331 → 1331` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `active_springboard_alert_items` |
+| `src/kernel/mach/input/graphics_services.cpp:1357 → 1357` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `springboard_lock_screen_active, clock, iokit_display_vsync, springboard_enqueued_active_touch_begin_sequence, springboard_active_touch_begin_sequence, springboard_unlock_touch_begin_sequence, springboard_unlock_touch_end_sequence, next_graphics_input_sequence, springboard_unlock_touch_start_x, springboard_unlock_touch_start_y` |
+| `src/kernel/mach/input/graphics_services.cpp:1647 → 1647` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `allocate_physical_input_sequence_locked, bootstrap_service_objects, hid_event_queue, clock, pending_graphics_system_events` |
+| `src/kernel/mach/input/graphics_services.cpp:1681 → 1681` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `springboard_unlock_touch_pending, springboard_unlock_touch_active, springboard_lock_screen_active` |
+| `src/kernel/mach/input/graphics_services.cpp:1694 → 1694` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `allocate_physical_input_sequence_locked, bootstrap_service_objects, pending_graphics_system_events` |
+| `src/kernel/mach/input/graphics_services.cpp:1828 → 1828` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `` |
+| `src/kernel/mach/input/graphics_services.cpp:1864 → 1864` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `application_touch_suspended, application_suspension_reason, suspended_application_scene_process_id, processes` |
+| `src/kernel/mach/input/graphics_services.cpp:1890 → 1890` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `foreground_application_attempt_process_id, pending_application_handoff_process_id, processes, pending_application_launch_touch_sequence, pending_application_launch_incarnation_boundary, springboard_pending_launch_touch_sequence` |
+| `src/kernel/mach/input/graphics_services.cpp:2143 → 2143` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `` |
+| `src/kernel/mach/input/graphics_services.cpp:2150 → 2150` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `application_scene_context_owners` |
+| `src/kernel/mach/input/graphics_services.cpp:2165 → 2165` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `application_scene_context_owners, application_suspension_reason, processes, mach_port_objects, pending_application_event_object, foreground_application_attempt_process_id, application_touch_suspended, suspended_application_scene_process_id, active_application_scene, latest_application_scene_transform` |
+| `src/kernel/mach/input/graphics_services.cpp:2517 → 2517` | mach_mutex → mach_mutex | graphics input, application/scene device routing and host input; `processes, application_event_objects_by_process, mach_port_objects, latest_application_scene_transform, pending_application_event_object, application_touch_suspended, application_suspension_reason, suspended_application_scene_process_id, active_application_scene, application_scene_transforms` |
+| `src/kernel/mach/ipc.cpp:104 → 104` | mach_mutex → mach_mutex | display-vsync scheduling snapshot / graphics receive-copyout observer; `iokit_display_vsync, iokit_display_vsync_deadlines` |
+| `src/kernel/mach/ipc.cpp:132 → 133` | mach_mutex → mach_mutex | display-vsync scheduling snapshot / graphics receive-copyout observer; `iokit_display_vsync` |
+| `src/kernel/mach/ipc.cpp:150 → 152` | mach_mutex → mach_mutex | display-vsync scheduling snapshot / graphics receive-copyout observer; `iokit_display_vsync` |
+| `src/kernel/mach/ipc.cpp:180 → 183` | mach_mutex → mach_mutex | display-vsync scheduling snapshot / graphics receive-copyout observer; `iokit_display_vsync, task_thread_port_objects, message_queue, device_mach_messages` |
+| `src/kernel/mach/ipc.cpp:977 → 981` | mach_mutex → mach_mutex | display-vsync scheduling snapshot / graphics receive-copyout observer; `observe_display_vsync_receive_locked, pending_application_launch_touch_sequence, foreground_application_attempt_process_id` |
+| `src/kernel/mach/semaphore.cpp:257 → 257` | mach_mutex → mach_mutex | scheduler semaphore count/object lifetime and waiter selection (not waitq alone); `mach_semaphores, waitq, clock` |
+| `src/kernel/mach/send.cpp:238 → 238` | mach_mutex → mach_mutex | bootstrap/graphics send observer metadata; `` |
+| `src/kernel/mach/send.cpp:356 → 356` | mach_mutex → mach_mutex | bootstrap/graphics send observer metadata; `note_mach_graphics_message_locked` |
+| `src/kernel/mach/transport/message_trace.hpp:23 → 23` | mach_mutex → mach_mutex | foreground device transition diagnostic snapshot; `foreground_application_attempt_process_id` |
+| `src/kernel/mach/transport/message_trace.hpp:35 → 35` | mach_mutex → mach_mutex | foreground device transition diagnostic snapshot; `foreground_application_attempt_process_id, mach_port_objects, processes` |
+| `src/kernel/mach/traps/semaphore.cpp:25 → 25` | mach_mutex → mach_mutex | scheduler semaphore count/object lifetime and waiter selection (not waitq alone); `` |
+| `src/kernel/mach/traps/semaphore.cpp:35 → 35` | mach_mutex → mach_mutex | scheduler semaphore count/object lifetime and waiter selection (not waitq alone); `` |
+| `src/kernel/mach/traps/semaphore.cpp:45 → 45` | mach_mutex → mach_mutex | scheduler semaphore count/object lifetime and waiter selection (not waitq alone); `` |
+| `src/kernel/mach/traps/timer.cpp:23 → 23` | mach_mutex → mach_mutex | scheduler timer objects/deadline index; `allocate_mach_object, mach_timers, mach_port_objects, mach_namespaces` |
+| `src/kernel/mach/traps/timer.cpp:45 → 45` | mach_mutex → mach_mutex | scheduler timer objects/deadline index; `mach_timers, mach_timer_deadlines, note_kernel_event_transition` |
+| `src/kernel/mach/traps/timer.cpp:71 → 71` | mach_mutex → mach_mutex | scheduler timer objects/deadline index; `mach_timers, mach_timer_deadlines, note_kernel_event_transition` |
+| `src/kernel/mach/traps/timer.cpp:97 → 97` | mach_mutex → mach_mutex | scheduler timer objects/deadline index; `mach_timers, mach_timer_deadlines, note_kernel_event_transition` |
+| `src/kernel/network.cpp:129 → 129` | mach_mutex → mach_mutex | shared virtual Wi-Fi device availability; `wifi_service_available` |
+
+`wait.cpp` Mach send/receive cancel 和 `multiplex_waits.cpp` source subscriptions 的 waitq-only guards 已删除。semaphore guards 同时保护 count/object/selection，clock guards 保护 deadline，不能归为 waitq-only。`kernel.cpp::wait_on_timer` 的 guard 仅覆盖 bootstrap generation 的快照，assert_wait 在其外。

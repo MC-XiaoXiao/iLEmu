@@ -16,7 +16,7 @@
 namespace ilemu {
 
 // Immutable voucher attributes share the lifetime of their resource values.
-// The caller holds mach_mutex, including while resolving previous vouchers.
+// The caller owns the serial kernel boundary, including previous-voucher lookup.
 class MachVoucherState {
 public:
     using Resolver = std::function<const MachVoucherState*(std::uint32_t)>;

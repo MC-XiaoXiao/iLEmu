@@ -101,7 +101,6 @@ bool CompatibilityKernel::set_bsd_pthread_qos(Cpu& cpu)
     }
     std::optional<std::pair<std::uint32_t, std::uint32_t>> target;
     {
-        std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto object = mach_support::resolve_name_with_right(
             *shared_state_, process_.pid, registers[1], xnu::ipc::Right::Send);
         if (object)

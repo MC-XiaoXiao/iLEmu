@@ -2,6 +2,7 @@
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
 #include "kernel/kevent_wire.hpp"
+#include "kernel/mach_scheduler_abi.hpp"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <cassert>
 #include <chrono>
@@ -299,5 +300,42 @@ int main()
     message = {}; message.bytes.resize(24U); message.destination = object;
     state.enqueue_mach_message_locked(object, std::move(message)); pump(); finish(a, 1);
     assert(wire.read(memory, 0x4000U)->ident == name);
+    // Ulock owner and targeted wake resolve Send capabilities in this task's
+    // namespace. They need no device transaction lock; stale names and a
+    // Receive-only name must not become thread identities.
+    const auto owner_object = state.allocate_mach_object();
+    const auto waiter_object = state.allocate_mach_object();
+    assert(state.mach_port_objects.create(owner_object));
+    assert(state.mach_port_objects.create(waiter_object));
+    state.task_thread_port_objects.set(kernel.process_.pid, 1U, owner_object);
+    state.task_thread_port_objects.set(kernel.process_.pid, 0U, waiter_object);
+    const auto owner_name = *state.mach_namespaces.copyout(kernel.process_.pid,
+        owner_object, xnu::ipc::type_mask(xnu::ipc::Right::Send));
+    const auto waiter_name = *state.mach_namespaces.copyout(kernel.process_.pid,
+        waiter_object, xnu::ipc::type_mask(xnu::ipc::Right::Send));
+    const auto ulock = [&](Cpu& cpu, bool wait, std::uint32_t value) {
+        cpu.clear_halt(); cpu.registers().fill(0U);
+        cpu.registers()[0] = wait ? 2U : 2U | 0x200U;
+        cpu.registers()[1] = 0x6000U; cpu.registers()[2] = value;
+        kernel.dispatch_bsd_ulock(cpu, wait ? 515U : 516U);
+    };
+    assert(memory.write32(0x6000U, owner_name & ~3U));
+    {
+        const ProcessTableBoundary boundary {state};
+        const std::lock_guard device_lock {state.mach_mutex};
+        ulock(a, true, owner_name & ~3U); assert(waiting(a));
+        ulock(c, false, waiter_name); check(c, 0U);
+        finish(a, 0U);
+        c.registers().fill(0U); c.registers()[0] = owner_name;
+        kernel.dispatch_mach_scheduler_trap(c,
+            darwin::mach::scheduler::thread_switch_trap);
+        assert(kernel.scheduler_handoffs_.at(2U).thread == 1U);
+        assert(state.mach_namespaces.destroy_name(kernel.process_.pid, owner_name));
+        ulock(a, true, owner_name & ~3U); check(a, 0U, 105U);
+        const auto receive_name = *state.mach_namespaces.copyout(kernel.process_.pid,
+            owner_object, xnu::ipc::type_mask(xnu::ipc::Right::Receive));
+        assert(memory.write32(0x6000U, receive_name & ~3U));
+        ulock(a, true, receive_name & ~3U); check(a, 0U, 105U);
+    }
     kernel.retire_waits(); std::filesystem::remove_all(fixture);
 }

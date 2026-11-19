@@ -168,7 +168,6 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
             std::uint64_t current_exec_generation = 0;
             std::uint64_t current_exit_generation = 0;
             {
-                std::lock_guard lock { shared_state_->mach_mutex };
                 const auto process =
                     shared_state_->process_kevent_states.find(
                         static_cast<std::uint32_t>(ident));

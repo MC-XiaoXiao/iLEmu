@@ -23,7 +23,6 @@ std::uint32_t CompatibilityKernel::read_spawn_persona(
         return darwin::error::bad_address;
     if (process_.effective_uid != 0U)
         return darwin::error::operation_not_permitted;
-    const std::lock_guard lock { shared_state_->mach_mutex };
     const auto info = shared_state_->personas.lookup(wire[0]);
     if (!info)
         return darwin::error::no_such_process;
@@ -67,7 +66,6 @@ void CompatibilityKernel::dispatch_bsd_persona(Cpu& cpu)
 {
     const auto& r = cpu.registers();
     const auto operation = r[0], info_address = r[2], id_address = r[3];
-    const std::lock_guard lock { shared_state_->mach_mutex };
     auto& registry = shared_state_->personas;
     const auto error = [&](std::uint32_t value) { bsd_error(cpu, value); };
     const auto copy_info = [&](const PersonaInfo& info) {
