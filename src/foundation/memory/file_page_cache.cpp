@@ -645,6 +645,7 @@ namespace {
     {
         switch (mutation) {
         case GuestFileMutationKind::Observation:
+        case GuestFileMutationKind::Metadata:
             return 0;
         case GuestFileMutationKind::SharedWriteback:
         case GuestFileMutationKind::Write:

@@ -580,7 +580,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_file_flags(
         update.change_time =
             bsd_support::guest_filesystem_timestamp(shared_state_->clock);
         static_cast<void>(shared_state_->guest_file_generation_registry->publish(
-            host, GuestFileMutationKind::Observation));
+            host, GuestFileMutationKind::Metadata));
     }
     {
         const std::scoped_lock lock { shared_state_->mach_mutex };

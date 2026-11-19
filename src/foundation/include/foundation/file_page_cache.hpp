@@ -128,6 +128,7 @@ enum class GuestFileMutationKind : std::uint8_t {
     // must not be filtered by the old executable-path index.
     SubtreeCreate,
     SubtreeRemove,
+    Metadata,
 };
 
 struct GuestFileGenerationSnapshot {

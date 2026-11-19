@@ -50,7 +50,8 @@ std::uint32_t VnodeWatch::pending(GuestFileGenerationRegistry& files) const
         }
         if (after->file_size > before->file_size)
             pending_ |= vnode_note_extend;
-        if (before->changed_seconds != after->changed_seconds ||
+        if (current.last_mutation == GuestFileMutationKind::Metadata ||
+            before->changed_seconds != after->changed_seconds ||
             before->changed_nanoseconds != after->changed_nanoseconds) {
             pending_ |= vnode_note_attrib;
         }
