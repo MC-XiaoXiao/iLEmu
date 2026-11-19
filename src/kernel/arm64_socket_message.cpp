@@ -272,7 +272,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_message(
         return ReturnValue::failure(failure);
     if (number == 28 || number == 402)
         return send_socket_message(*socket, message);
-    if (const auto result = receive_socket_message(*socket, message))
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    if (const auto result = receive_socket_message_locked(*socket, message))
         return *result;
     if ((flags & abi::message_dont_wait) != 0 ||
         (socket->status & darwin::open_flag::non_block) != 0)
@@ -350,10 +351,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_socket_message(
 }
 
 std::optional<Arm64DarwinKernel::ReturnValue>
-Arm64DarwinKernel::receive_socket_message(NetworkSocket& socket,
+Arm64DarwinKernel::receive_socket_message_locked(NetworkSocket& socket,
     const SocketMessage& message)
 {
-    if (const auto denied = check_socket_endpoint(socket, "network-inbound", false))
+    if (const auto denied = check_socket_endpoint_locked(socket, "network-inbound", false))
         return ReturnValue::failure(denied);
     auto& endpoint = *socket.local_endpoint;
     const std::lock_guard lock { shared_state_->socket_mutex };
@@ -411,7 +412,7 @@ void Arm64DarwinKernel::collect_ready_socket_messages(
     std::vector<Arm64ThreadWake>& ready)
 {
     for (auto entry = socket_message_waits_.begin(); entry != socket_message_waits_.end();) {
-        const auto result = receive_socket_message(*entry->second.socket,
+        const auto result = receive_socket_message_locked(*entry->second.socket,
             *entry->second.message);
         if (!result) {
             ++entry;

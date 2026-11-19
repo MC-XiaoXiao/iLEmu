@@ -299,11 +299,13 @@ private:
         const std::filesystem::path& host) const;
     [[nodiscard]] std::uint32_t check_socket_endpoint(const NetworkSocket& socket,
         std::string_view operation, bool peer) const;
+    [[nodiscard]] std::uint32_t check_socket_endpoint_locked(const NetworkSocket& socket,
+        std::string_view operation, bool peer) const;
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
     ReturnValue socket_message(std::uint32_t number, const Arguments& args);
     struct SocketMessage;
     ReturnValue send_socket_message(NetworkSocket& socket, const SocketMessage& message);
-    [[nodiscard]] std::optional<ReturnValue> receive_socket_message(
+    [[nodiscard]] std::optional<ReturnValue> receive_socket_message_locked(
         NetworkSocket& socket, const SocketMessage& message);
     void collect_ready_socket_messages(std::vector<Arm64ThreadWake>& ready);
     ReturnValue sysctl_route_interfaces(const Arguments& args);
@@ -329,12 +331,12 @@ private:
         std::uint64_t length;
         std::uint32_t capacity;
     };
-    [[nodiscard]] std::optional<ReturnValue> complete_local_accept(
+    [[nodiscard]] std::optional<ReturnValue> complete_local_accept_locked(
         const SocketAcceptWait& wait);
     void collect_ready_socket_accepts(std::vector<Arm64ThreadWake>& ready);
     ReturnValue read_socket(int fd, std::uint64_t address, std::uint64_t length);
     ReturnValue write_socket(int fd, std::vector<std::byte> bytes);
-    [[nodiscard]] std::optional<ReturnValue> receive_socket(NetworkSocket& socket,
+    [[nodiscard]] std::optional<ReturnValue> receive_socket_locked(NetworkSocket& socket,
         std::uint64_t address, std::size_t length);
     ReturnValue send_local_socket(NetworkSocket& socket, std::vector<std::byte> bytes);
     void collect_ready_socket_reads(std::vector<Arm64ThreadWake>& ready);

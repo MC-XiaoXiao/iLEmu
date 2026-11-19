@@ -83,6 +83,13 @@ namespace {
 std::uint32_t Arm64DarwinKernel::check_socket_endpoint(const NetworkSocket& socket,
     std::string_view operation, bool peer) const
 {
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    return check_socket_endpoint_locked(socket, operation, peer);
+}
+
+std::uint32_t Arm64DarwinKernel::check_socket_endpoint_locked(const NetworkSocket& socket,
+    std::string_view operation, bool peer) const
+{
     if (socket.pipe)
         return 0;
     const auto& canonical = peer ? socket.peer_guest_path : socket.local_guest_path;
@@ -92,7 +99,7 @@ std::uint32_t Arm64DarwinKernel::check_socket_endpoint(const NetworkSocket& sock
         path = *canonical;
     else if (socket.family != socket_abi::local || address.empty())
         path = std::string_view { };
-    return bsd::sandbox::enforce(
+    return bsd::sandbox::enforce_locked(
         *shared_state_, process_->pid, { .operation = operation, .guest_path = path });
 }
 
@@ -253,10 +260,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::pipe()
     return { static_cast<std::uint64_t>(first), static_cast<std::uint64_t>(second) };
 }
 
-std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket(
+std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket_locked(
     NetworkSocket& socket, std::uint64_t address, std::size_t length)
 {
-    if (const auto denied = check_socket_endpoint(socket, "network-inbound", false))
+    if (const auto denied = check_socket_endpoint_locked(socket, "network-inbound", false))
         return ReturnValue::failure(denied);
     auto& endpoint = *socket.local_endpoint;
     std::lock_guard lock { shared_state_->socket_mutex };
@@ -305,7 +312,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read_socket(int fd,
     if (!memory_.accessible(address, length, MemoryPermission::Write))
         return ReturnValue::failure(error::bad_address);
 
-    if (const auto result = receive_socket(*socket, address, length))
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    if (const auto result = receive_socket_locked(*socket, address, length))
         return *result;
     if ((socket->status & darwin::open_flag::non_block) != 0)
         return ReturnValue::failure(error::would_block);
@@ -321,7 +329,7 @@ void Arm64DarwinKernel::collect_ready_socket_reads(
     for (auto entry = socket_read_waits_.begin();
         entry != socket_read_waits_.end();) {
         const auto& [slot, wait] = *entry;
-        const auto result = receive_socket(*wait.socket, wait.address, wait.length);
+        const auto result = receive_socket_locked(*wait.socket, wait.address, wait.length);
         if (!result) {
             ++entry;
             continue;
@@ -665,7 +673,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::accept_local_socket(
     if (!capacity)
         return ReturnValue::failure(error::bad_address);
     SocketAcceptWait wait { socket, fd, args[1], args[2], *capacity };
-    if (const auto result = complete_local_accept(wait))
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    if (const auto result = complete_local_accept_locked(wait))
         return *result;
     if ((socket->status & darwin::open_flag::non_block) != 0)
         return ReturnValue::failure(error::would_block);
@@ -675,7 +684,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::accept_local_socket(
 }
 
 std::optional<Arm64DarwinKernel::ReturnValue>
-Arm64DarwinKernel::complete_local_accept(const SocketAcceptWait& wait)
+Arm64DarwinKernel::complete_local_accept_locked(const SocketAcceptWait& wait)
 {
     const auto found = sockets_.find(wait.fd);
     const auto listen_socket = wait.socket.lock();
@@ -685,10 +694,11 @@ Arm64DarwinKernel::complete_local_accept(const SocketAcceptWait& wait)
     if (listen_socket->family != socket_abi::local ||
         listen_socket->type != socket_abi::stream)
         return ReturnValue::failure(error::not_supported);
-    if (const auto denied = check_socket_endpoint(*listen_socket, "network-inbound", false))
+    if (const auto denied = check_socket_endpoint_locked(
+            *listen_socket, "network-inbound", false))
         return ReturnValue::failure(denied);
     const auto& listener = listen_socket->unix_listener;
-    std::unique_lock lock { shared_state_->socket_mutex };
+    std::lock_guard lock { shared_state_->socket_mutex };
     if (!listener || listener->queue_limit == 0)
         return ReturnValue::failure(error::invalid_argument);
     const auto queued = !listener->pending_endpoints.empty();
@@ -701,13 +711,12 @@ Arm64DarwinKernel::complete_local_accept(const SocketAcceptWait& wait)
     auto connection = std::move(listener->pending_endpoints.front());
     listener->pending_endpoints.pop_front();
     shared_state_->note_io_event_transition();
-    lock.unlock();
     std::optional<std::string_view> peer_path;
     if (connection.peer_guest_path)
         peer_path = *connection.peer_guest_path;
     else if (connection.peer_address.empty())
         peer_path = std::string_view { };
-    if (const auto denied = bsd::sandbox::enforce(*shared_state_, process_->pid,
+    if (const auto denied = bsd::sandbox::enforce_locked(*shared_state_, process_->pid,
             { .operation = "network-inbound", .guest_path = peer_path }))
         return ReturnValue::failure(denied);
     const auto fd = available_descriptor();
@@ -743,7 +752,7 @@ void Arm64DarwinKernel::collect_ready_socket_accepts(
     for (auto entry = socket_accept_waits_.begin();
          entry != socket_accept_waits_.end();) {
         const auto& [slot, wait] = *entry;
-        const auto result = complete_local_accept(wait);
+        const auto result = complete_local_accept_locked(wait);
         if (!result) {
             ++entry;
             continue;
