@@ -44,10 +44,20 @@ public:
     Handle wait(Message&& message, std::uint32_t task, std::uint32_t processor,
         std::uint32_t destination, std::optional<std::uint64_t> deadline)
     {
-        auto ticket = std::make_shared<Ticket>(
-            std::move(message), task, processor, destination, deadline);
-        queues_[destination].tickets.push_back(ticket);
-        return ticket;
+        // Allocate the list link before moving the caller's Mach rights.
+        std::list<Handle> staged(1);
+        const auto [queue, inserted] = queues_.try_emplace(destination);
+        try {
+            auto ticket = std::make_shared<Ticket>(
+                std::move(message), task, processor, destination, deadline);
+            staged.front() = ticket;
+            queue->second.tickets.splice(queue->second.tickets.end(), staged);
+            return ticket;
+        } catch (...) {
+            if (inserted)
+                queues_.erase(queue);
+            throw;
+        }
     }
     std::size_t reserved(std::uint32_t object) const
     {

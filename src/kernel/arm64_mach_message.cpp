@@ -11,6 +11,7 @@
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_mach_ipc.hpp"
 #include "kernel/mach_descriptor_transport.hpp"
+#include "kernel/mach_scheduler_abi.hpp"
 #include "mach/host_priv_mig_ids.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "iokit/arm64_display.hpp"
@@ -49,6 +50,7 @@ namespace {
     namespace ipc = xnu::ipc;
     using Message = KernelSharedState::MachMessage;
     using Transfer = Message::PortTransfer;
+    using SendWaiters = KernelSharedState::MachSendWaiters;
     using mach_transport::DescriptorKind;
 
     // XNU 2422 osfmk/mach/message.h packs AArch64 descriptors to four
@@ -370,10 +372,35 @@ namespace {
         return mach_ipc::enqueue_kernel_reply_locked(state, request, id, reply);
     }
 
+    std::uint32_t return_unsent_message(KernelSharedState& state,
+        AddressSpace64& memory, std::uint32_t pid, std::uint64_t address,
+        Message& message, std::uint32_t error);
+
+    std::uint64_t deadline_after(std::uint64_t now, std::uint64_t duration)
+    {
+        return now + std::min(
+                         duration, std::numeric_limits<std::uint64_t>::max() - now);
+    }
+
+    std::uint64_t tick_deadline(std::uint64_t now, std::uint32_t timeout,
+        std::uint32_t frequency)
+    {
+        const auto scaled = std::uint64_t { timeout } * frequency;
+        return deadline_after(now, scaled / 1000 + (scaled % 1000 != 0));
+    }
+
+    std::uint64_t send_receive_deadline(const KernelSharedState& state,
+        std::uint32_t timeout)
+    {
+        return deadline_after(state.clock.now(),
+            std::uint64_t { timeout } * darwin::mach::scheduler::nanoseconds_per_millisecond);
+    }
+
     std::uint32_t send_message(KernelSharedState& state, AddressSpace64& memory,
         const DeviceModel& device, Output& output,
-        const ProcessContext& process, std::uint64_t address,
-        std::uint32_t size, std::uint32_t options, std::uint32_t timeout)
+        const ProcessContext& process, std::uint32_t slot,
+        std::uint64_t address, std::uint32_t size, std::uint32_t options,
+        std::uint32_t timeout, SendWaiters::Handle& pending)
     {
         if (size < message_header_size || size % word_size != 0)
             return send_message_too_small;
@@ -415,13 +442,6 @@ namespace {
         const auto transfers = std::span { header_rights }.first(rights_count);
         if (!can_move_header_rights(state, process.pid, transfers))
             return send_invalid_right;
-        if (!port->kernel_owned && destination->right != ipc::Right::SendOnce &&
-            state.mach_message_count_locked(destination->object) >=
-                port->queue_limit) {
-            return (options & option_send_timeout) != 0U && timeout == 0U
-                       ? send_timed_out
-                       : send_interrupted;
-        }
         if (!retain_message_right(state, process.pid, *destination))
             return send_invalid_right;
         if (destination->right == ipc::Right::Send)
@@ -470,10 +490,46 @@ namespace {
             }
             static_cast<void>(dispatch_kernel_message(
                 state, memory, device, output, process, message));
-        } else {
-            state.enqueue_mach_message_locked(
-                message.destination, std::move(message));
+            return 0;
         }
+
+        const auto depth = state.mach_message_count_locked(message.destination);
+        constexpr std::size_t kernel_queue_limit = 65'536;
+        if (depth >= port->queue_limit &&
+            (destination->right != ipc::Right::SendOnce || depth >= kernel_queue_limit)) {
+            if ((options & option_send_notify) != 0U &&
+                destination->right == ipc::Right::Send) {
+                const auto notify = state.mach_dead_name_notifications.find(
+                    { process.pid, destination_name });
+                if (notify != state.mach_dead_name_notifications.end() &&
+                    notify->second.send_possible) {
+                    notify->second.armed = true;
+                    state.mach_send_possible_armed_destinations.insert(message.destination);
+                }
+            }
+            const bool timed = (options & option_send_timeout) != 0U;
+            if (timed && timeout == 0U)
+                return return_unsent_message(
+                    state, memory, process.pid, address, message, send_timed_out);
+            if (depth >= kernel_queue_limit)
+                return return_unsent_message(
+                    state, memory, process.pid, address, message, send_no_buffer);
+
+            const auto deadline = timed
+                ? std::optional { send_receive_deadline(state, timeout) }
+                : std::nullopt;
+            // Wait on the object rather than its receive owner or local name.
+            // A moved receive right leaves its queue and reservations intact.
+            try {
+                pending = state.mach_send_waiters.wait(std::move(message),
+                    process.pid, slot, destination->object, deadline);
+            } catch (const std::bad_alloc&) {
+                return return_unsent_message(
+                    state, memory, process.pid, address, message, send_no_buffer);
+            }
+            return 0;
+        }
+        state.enqueue_mach_message_locked(message.destination, std::move(message));
         return 0;
     }
 
@@ -489,27 +545,23 @@ namespace {
         std::size_t message_size;
     };
 
-    std::optional<WireReceive> make_receive_wire(const Message& message,
-        std::uint32_t name, std::uint32_t options, std::uint32_t sequence,
-        std::uint64_t context, DarwinVersion version)
+    std::optional<WireReceive> make_user_wire(const Message& message,
+        std::vector<std::byte> bytes, std::size_t message_size)
     {
-        auto received = mach_ipc::prepare_received_message(
-            message, name, options, sequence, context, version);
         const auto descriptors =
             mach_transport::parse_descriptors(message.bytes);
-        if (!received || !descriptors ||
-            !message.receive_pointer_fixups.empty())
+        if (!descriptors || !message.receive_pointer_fixups.empty())
             return std::nullopt;
-        WireReceive result { { }, { }, received->message_size };
+        WireReceive result { { }, { }, message_size };
         if (descriptors->empty()) {
-            result.bytes = std::move(received->bytes);
+            result.bytes = std::move(bytes);
             write_little_word(result.bytes, header_size_offset,
                 static_cast<std::uint32_t>(result.message_size));
             return result;
         }
         result.descriptors.reserve(descriptors->size());
-        result.bytes.insert(result.bytes.end(), received->bytes.begin(),
-            received->bytes.begin() + complex_descriptor_base);
+        result.bytes.insert(result.bytes.end(), bytes.begin(),
+            bytes.begin() + complex_descriptor_base);
         for (const auto& descriptor : *descriptors) {
             const auto port = descriptor.kind == DescriptorKind::Port;
             const auto offset = result.bytes.size();
@@ -537,11 +589,21 @@ namespace {
             write_little_word(result.bytes, offset + 8U, metadata);
         }
         const auto body = descriptor_offset(descriptors->size());
-        result.bytes.insert(result.bytes.end(), received->bytes.begin() + body,
-            received->bytes.end());
+        result.bytes.insert(result.bytes.end(), bytes.begin() + body, bytes.end());
         write_little_word(result.bytes, header_size_offset,
             static_cast<std::uint32_t>(result.message_size));
         return result;
+    }
+
+    std::optional<WireReceive> make_receive_wire(const Message& message,
+        std::uint32_t name, std::uint32_t options, std::uint32_t sequence,
+        std::uint64_t context, DarwinVersion version)
+    {
+        auto received = mach_ipc::prepare_received_message(
+            message, name, options, sequence, context, version);
+        return received ? make_user_wire(
+                              message, std::move(received->bytes), received->message_size)
+                        : std::nullopt;
     }
 
     class ReceiveMappings {
@@ -598,48 +660,54 @@ namespace {
         return name;
     }
 
+    bool map_descriptor(AddressSpace64& memory, const Message& message,
+        WireReceive& received, ReceiveDescriptor& wire, ReceiveMappings& mappings)
+    {
+        const auto& d = wire.canonical;
+        if (d.kind == DescriptorKind::Port)
+            return true;
+        const auto ports = d.kind == DescriptorKind::OutOfLinePorts;
+        const auto limit =
+            ports ? maximum_message_io / word_size : maximum_ool_payload;
+        if (d.count_or_size > limit)
+            return false;
+        const auto address =
+            mappings.allocate(d.count_or_size * (ports ? word_size : 1U));
+        if (!address)
+            return false;
+        wire.address = *address;
+        write_little_address(received.bytes, wire.offset, *address);
+        if (d.count_or_size == 0)
+            return true;
+        if (ports) {
+            const auto array = std::ranges::find(message.ool_port_arrays,
+                d.offset, &Message::OolPortArray::descriptor_offset);
+            if (array == message.ool_port_arrays.end() ||
+                array->count != d.count_or_size)
+                return false;
+            for (const auto index : array->dead_elements) {
+                if (index >= array->count ||
+                    !memory.write32(
+                        *address + std::uint64_t { index } * word_size,
+                        ipc::dead_name))
+                    return false;
+            }
+            return true;
+        }
+        const auto payload = std::ranges::find(message.ool_payloads,
+            d.offset, &Message::OolPayload::descriptor_offset);
+        return payload != message.ool_payloads.end() &&
+               payload->bytes.size() == d.count_or_size &&
+               memory.copy_to_user(*address, payload->bytes);
+    }
+
     bool copyout_descriptors(KernelSharedState& state, AddressSpace64& memory,
         std::uint32_t pid, Message& message, WireReceive& received,
         ReceiveMappings& mappings)
     {
         for (auto& wire : received.descriptors) {
-            const auto& d = wire.canonical;
-            if (d.kind == DescriptorKind::Port)
-                continue;
-            const auto ports = d.kind == DescriptorKind::OutOfLinePorts;
-            const auto limit =
-                ports ? maximum_message_io / word_size : maximum_ool_payload;
-            if (d.count_or_size > limit)
+            if (!map_descriptor(memory, message, received, wire, mappings))
                 return false;
-            const auto address =
-                mappings.allocate(d.count_or_size * (ports ? word_size : 1U));
-            if (!address)
-                return false;
-            wire.address = *address;
-            write_little_address(received.bytes, wire.offset, *address);
-            if (d.count_or_size == 0)
-                continue;
-            if (ports) {
-                const auto array = std::ranges::find(message.ool_port_arrays,
-                    d.offset, &Message::OolPortArray::descriptor_offset);
-                if (array == message.ool_port_arrays.end() ||
-                    array->count != d.count_or_size)
-                    return false;
-                for (const auto index : array->dead_elements) {
-                    if (index >= array->count ||
-                        !memory.write32(
-                            *address + std::uint64_t { index } * word_size,
-                            ipc::dead_name))
-                        return false;
-                }
-            } else {
-                const auto payload = std::ranges::find(message.ool_payloads,
-                    d.offset, &Message::OolPayload::descriptor_offset);
-                if (payload == message.ool_payloads.end() ||
-                    payload->bytes.size() != d.count_or_size ||
-                    !memory.copy_to_user(*address, payload->bytes))
-                    return false;
-            }
         }
         for (auto& transfer : message.port_transfers) {
             const auto wire = std::ranges::find_if(
@@ -665,6 +733,100 @@ namespace {
             }
         }
         return true;
+    }
+
+    std::uint32_t return_unsent_message(KernelSharedState& state,
+        AddressSpace64& memory, std::uint32_t pid, std::uint64_t address,
+        Message& message, std::uint32_t error)
+    {
+        auto wire = make_user_wire(message, message.bytes, message.bytes.size());
+        if (!wire) {
+            discard_mach_message_rights_locked(state, message);
+            return error | ipc_space;
+        }
+
+        // Pseudo-copyout returns the rights without swapping the header
+        // ports, and uses the same LP64 descriptors as normal copyout.
+        const auto bits = read_little_word(wire->bytes, header_bits_offset);
+        const auto converted_bits = (bits & 0xff00'0000U & ~bits_circular) |
+            received_port_disposition(bits & 0xffU) |
+            (received_port_disposition((bits >> 8U) & 0xffU) << 8U) |
+            (received_port_disposition((bits >> 16U) & 0xffU) << 16U);
+        write_little_word(wire->bytes, header_bits_offset, converted_bits);
+        const auto restore_header = [&](std::size_t offset,
+                                        std::optional<std::uint32_t>& object,
+                                        ipc::Right right) {
+            if (!object)
+                return;
+            const auto name = copyout_right(state, pid, *object, right);
+            write_little_word(wire->bytes, offset, name.value_or(ipc::null_name));
+            if (name)
+                object.reset();
+            else
+                error |= ipc_space;
+        };
+        restore_header(header_remote_port_offset,
+            message.destination_send_object, ipc::Right::Send);
+        restore_header(header_remote_port_offset,
+            message.destination_send_once_object, ipc::Right::SendOnce);
+        if (message.reply_right)
+            restore_header(header_local_port_offset, message.reply_object,
+                *message.reply_right);
+
+        for (auto& descriptor : wire->descriptors) {
+            if (descriptor.canonical.kind == DescriptorKind::OutOfLinePorts) {
+                const auto offset = descriptor.offset + 8U;
+                const auto metadata = read_little_word(wire->bytes, offset);
+                write_little_word(wire->bytes, offset,
+                    (metadata & ~0xffffU) | (ool_copy_virtual << 8U) | 1U);
+            }
+            ReceiveMappings mappings { memory };
+            if (map_descriptor(memory, message, *wire, descriptor, mappings)) {
+                mappings.commit();
+            } else {
+                descriptor.address = 0;
+                write_little_address(wire->bytes, descriptor.offset, 0);
+                write_little_word(wire->bytes, descriptor.offset + 12U, 0);
+                error |= vm_space;
+            }
+        }
+        for (auto& transfer : message.port_transfers) {
+            const auto descriptor = std::ranges::find_if(
+                wire->descriptors, [&](const auto& entry) {
+                    return entry.canonical.offset == transfer.descriptor_offset;
+                });
+            if (descriptor == wire->descriptors.end() ||
+                (transfer.array_index && descriptor->address == 0))
+                continue;
+            const auto name = copyout_right(state, pid, transfer.object, transfer.right);
+            if (name)
+                transfer.right = ipc::Right::DeadName;
+            else
+                error |= ipc_space;
+            if (transfer.array_index) {
+                if (!memory.write32(descriptor->address +
+                        std::uint64_t { *transfer.array_index } * word_size,
+                        name.value_or(ipc::null_name)))
+                    error |= vm_space;
+            } else {
+                write_little_word(wire->bytes, descriptor->offset,
+                    name.value_or(ipc::null_name));
+            }
+        }
+        discard_mach_message_rights_locked(state, message);
+
+        // An inaccessible tail does not replace the send error or prevent
+        // native copyout of the preceding writable pages.
+        std::span<const std::byte> bytes = wire->bytes;
+        while (!bytes.empty()) {
+            const auto count = std::min<std::size_t>(bytes.size(),
+                AddressSpace64::page_size - (address & (AddressSpace64::page_size - 1U)));
+            if (!memory.copy_to_user(address, bytes.first(count)))
+                break;
+            address += count;
+            bytes = bytes.subspan(count);
+        }
+        return error;
     }
 
     std::uint32_t receive_large_status(AddressSpace64& memory,
@@ -810,6 +972,14 @@ namespace {
 
 } // namespace
 
+struct Arm64DarwinKernel::MachSendWait {
+    SendWaiters::Handle ticket;
+    Arguments arguments;
+    std::uint32_t trap;
+    std::uint32_t frequency;
+    std::optional<std::uint64_t> deadline;
+};
+
 std::optional<std::uint32_t> Arm64DarwinKernel::receive_kevent_mach_message_locked(
     std::uint32_t receive_name, std::uint64_t address, std::uint64_t capacity,
     std::uint32_t options, std::uint64_t& message_size)
@@ -830,14 +1000,49 @@ std::uint32_t Arm64DarwinKernel::mach_message(
     const auto options = static_cast<std::uint32_t>(args[1]);
     const auto timeout = static_cast<std::uint32_t>(args[5]);
     if ((options & option_send) != 0) {
+        SendWaiters::Handle pending;
         const auto error =
             send_message(*shared_state_, memory_, device_, output_, *process_,
-                args[0], static_cast<std::uint32_t>(args[2]), options, timeout);
+                current_thread_slot_, args[0], static_cast<std::uint32_t>(args[2]),
+                options, timeout, pending);
         if (error)
             return error;
+        if (pending) {
+            const auto deadline = pending->deadline
+                ? std::optional { tick_deadline(cpu.counter_ticks(), timeout,
+                      cpu.counter_frequency()) }
+                : std::nullopt;
+            try {
+                const auto inserted = mach_send_waits_.try_emplace(
+                    current_thread_slot_, std::make_shared<MachSendWait>(
+                        MachSendWait { pending, args, trap, cpu.counter_frequency(),
+                            deadline }));
+                if (inserted.second) {
+                    thread_blocked_ = true;
+                    return 0;
+                }
+            } catch (const std::bad_alloc&) {
+                // Retire the already-registered send before returning its rights.
+            }
+            shared_state_->mach_send_waiters.retire(pending);
+            return return_unsent_message(*shared_state_, memory_, pid(), args[0],
+                pending->message, send_no_buffer);
+        }
     }
+    const auto result = begin_mach_receive_locked(
+        current_thread_slot_, trap, args, cpu.counter_ticks(), cpu.counter_frequency());
+    thread_blocked_ = !result;
+    return result.value_or(0U);
+}
+
+std::optional<std::uint32_t> Arm64DarwinKernel::begin_mach_receive_locked(
+    std::uint32_t slot, std::uint32_t trap, const Arguments& args,
+    std::uint64_t now, std::uint32_t frequency)
+{
+    const auto options = static_cast<std::uint32_t>(args[1]);
     if ((options & option_receive) == 0)
         return 0;
+    const auto timeout = static_cast<std::uint32_t>(args[5]);
     const auto address = trap == 32 && args[7] != 0 ? args[7] : args[0];
     const auto name = static_cast<std::uint32_t>(args[4]);
     const auto capacity = static_cast<std::uint32_t>(args[3]);
@@ -854,19 +1059,11 @@ std::uint32_t Arm64DarwinKernel::mach_message(
     std::optional<std::uint64_t> deadline;
     std::optional<std::uint64_t> shared_deadline;
     if ((options & option_receive_timeout) != 0) {
-        const auto scaled = std::uint64_t { timeout } * cpu.counter_frequency();
-        const auto ticks = scaled / 1000 + (scaled % 1000 != 0);
-        const auto now = cpu.counter_ticks();
-        deadline = now + std::min(ticks,
-                             std::numeric_limits<std::uint64_t>::max() - now);
-        const auto ns = static_cast<std::uint64_t>(timeout) * 1'000'000;
-        const auto clock = shared_state_->clock.now();
-        shared_deadline =
-            clock +
-            std::min(ns, std::numeric_limits<std::uint64_t>::max() - clock);
+        deadline = tick_deadline(now, timeout, frequency);
+        shared_deadline = send_receive_deadline(*shared_state_, timeout);
     }
     const auto [entry, inserted] = mach_receive_waits_.try_emplace(
-        current_thread_slot_, MachReceiveWait { address, ticket, deadline });
+        slot, MachReceiveWait { address, ticket, deadline });
     if (!inserted)
         return receive_interrupted;
     shared_state_->mach_receive_waiters.wait(process_->pid,
@@ -874,7 +1071,7 @@ std::uint32_t Arm64DarwinKernel::mach_message(
             .receive_size = capacity,
             .receive_name = name,
             .options = options,
-            .processor = current_thread_slot_,
+            .processor = slot,
             .deadline = shared_deadline,
             .receive_object = object,
             .receive_is_port_set =
@@ -882,8 +1079,7 @@ std::uint32_t Arm64DarwinKernel::mach_message(
             .wait_queue_sequence = ticket,
         },
         true);
-    thread_blocked_ = true;
-    return 0;
+    return std::nullopt;
 }
 
 std::optional<std::uint64_t> Arm64DarwinKernel::next_mach_deadline() const
@@ -893,12 +1089,59 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_mach_deadline() const
         if (wait.deadline && (!earliest || *wait.deadline < *earliest))
             earliest = wait.deadline;
     }
+    for (const auto& [slot, wait] : mach_send_waits_) {
+        if (wait->deadline && (!earliest || *wait->deadline < *earliest))
+            earliest = wait->deadline;
+    }
     return earliest;
 }
 
-void Arm64DarwinKernel::collect_ready_mach_receives_locked(
+void Arm64DarwinKernel::collect_ready_mach_messages_locked(
     std::uint64_t now, std::vector<Arm64ThreadWake>& ready)
 {
+    for (auto entry = mach_send_waits_.begin(); entry != mach_send_waits_.end();) {
+        const auto slot = entry->first;
+        const auto& wait = *entry->second;
+        const auto& ticket = wait.ticket;
+        const auto state = ticket->state.load(std::memory_order_relaxed);
+        if (state == SendWaiters::State::Waiting &&
+            (!wait.deadline || now < *wait.deadline)) {
+            ++entry;
+            continue;
+        }
+        shared_state_->mach_send_waiters.retire(ticket);
+        std::optional<std::uint32_t> result;
+        switch (state) {
+        case SendWaiters::State::Waiting:
+        case SendWaiters::State::TimedOut:
+        case SendWaiters::State::Interrupted:
+            result = return_unsent_message(*shared_state_, memory_, pid(),
+                wait.arguments[0], ticket->message,
+                state == SendWaiters::State::Interrupted ? send_interrupted
+                                                         : send_timed_out);
+            break;
+        case SendWaiters::State::Granted:
+        case SendWaiters::State::Destroyed:
+            if (state == SendWaiters::State::Granted &&
+                shared_state_->mach_port_objects.contains(ticket->destination)) {
+                shared_state_->enqueue_mach_message_locked(
+                    ticket->destination, std::move(ticket->message));
+            } else {
+                // XNU accepts a copied-in message when the receive side
+                // disappears during the wait, and destroys its body.
+                discard_mach_message_rights_locked(*shared_state_, ticket->message);
+            }
+            result = begin_mach_receive_locked(
+                slot, wait.trap, wait.arguments, now, wait.frequency);
+            break;
+        case SendWaiters::State::Cancelled:
+            break;
+        }
+        if (result)
+            ready.push_back({ slot, *result, std::nullopt });
+        entry = mach_send_waits_.erase(entry);
+    }
+
     auto& waiters = shared_state_->mach_receive_waiters;
     for (auto entry = mach_receive_waits_.begin();
         entry != mach_receive_waits_.end();) {
@@ -930,6 +1173,10 @@ void Arm64DarwinKernel::collect_ready_mach_receives_locked(
 void Arm64DarwinKernel::clear_mach_waits()
 {
     const std::lock_guard lock { shared_state_->mach_mutex };
+    if (!mach_send_waits_.empty()) {
+        shared_state_->cancel_mach_sends_locked(process_->pid);
+        mach_send_waits_.clear();
+    }
     for (const auto& [slot, wait] : mach_receive_waits_)
         shared_state_->cancel_mach_receives_locked(process_->pid, slot);
     mach_receive_waits_.clear();

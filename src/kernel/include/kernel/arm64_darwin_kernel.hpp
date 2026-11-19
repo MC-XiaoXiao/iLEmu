@@ -231,8 +231,11 @@ private:
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
     std::uint32_t mach_message(
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
+    [[nodiscard]] std::optional<std::uint32_t> begin_mach_receive_locked(
+        std::uint32_t slot, std::uint32_t trap, const Arguments& args,
+        std::uint64_t now, std::uint32_t frequency);
     [[nodiscard]] std::optional<std::uint64_t> next_mach_deadline() const;
-    void collect_ready_mach_receives_locked(
+    void collect_ready_mach_messages_locked(
         std::uint64_t now, std::vector<Arm64ThreadWake>& ready);
     void clear_mach_waits();
     void dispatch_platform(Cpu64& cpu);
@@ -475,6 +478,8 @@ private:
     std::map<int, std::uint32_t> extra_descriptor_flags_;
     std::map<std::uint32_t, std::optional<std::uint64_t>> psynch_waits_;
     std::function<bool(XnuThreadId)> thread_signal_query_;
+    struct MachSendWait;
+    std::map<std::uint32_t, std::shared_ptr<MachSendWait>> mach_send_waits_;
 };
 
 struct Arm64SpawnResult {
