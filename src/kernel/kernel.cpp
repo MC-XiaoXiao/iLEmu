@@ -2038,11 +2038,10 @@ CompatibilityKernel::next_display_vsync_deadline() const
 
 void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
 {
-    const auto next_service_deadline = next_timer_deadline();
     shared_state_->clock.advance_to(deadline);
-    if (!next_service_deadline || *next_service_deadline > deadline)
-        return;
-    {
+    const auto shared_deadline = shared_timer_deadline_snapshot().deadline;
+    if (shared_deadline && *shared_deadline <= deadline) {
+        const ProcessTableBoundary process_table_boundary { *shared_state_ };
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         auto due_ports = shared_state_->mach_timer_deadlines.keys_due(deadline);
         std::sort(due_ports.begin(), due_ports.end());
@@ -2080,10 +2079,15 @@ void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
 
 void CompatibilityKernel::service_time_dependent_devices(std::uint64_t deadline)
 {
-    const ProcessTableBoundary process_table_boundary { *shared_state_ };
-    const auto next_service_deadline = next_timer_deadline();
-    if (!next_service_deadline || *next_service_deadline > deadline)
+    // The scheduler samples these after the lane barrier. Wait timeouts, Wi-Fi
+    // and HID are serviced by service_pending_events(), independently of devices.
+    const auto due = [deadline](std::optional<std::uint64_t> when) {
+        return when && *when <= deadline;
+    };
+    if (!due(interval_timer_.deadline) && !due(core_audio_hle_.next_io_proc_deadline()) &&
+        !due(shared_timer_deadline_snapshot().deadline))
         return;
+    const ProcessTableBoundary process_table_boundary { *shared_state_ };
     std::optional<std::vector<std::uint32_t>> console_pixels;
     std::optional<std::uint8_t> backlight_level;
     {
