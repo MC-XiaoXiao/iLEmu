@@ -745,6 +745,7 @@ struct KernelSharedState {
     struct PendingUnixConnection {
         SocketPairEndpoint endpoint;
         std::shared_ptr<SocketOptions> options;
+        std::vector<std::byte> peer_address { };
     };
     struct UnixListener {
         std::uint32_t owner_pid { };
@@ -752,6 +753,9 @@ struct KernelSharedState {
         std::deque<PendingUnixConnection> pending_endpoints;
         std::optional<bsd::LocalSocketCredentials> credentials { };
         std::shared_ptr<SocketOptions> options;
+        std::vector<std::byte> address { };
+        std::size_t queue_limit { 128 };
+        std::uint64_t connection_generation { };
     };
     struct DescriptorTransfer {
         enum class Kind : std::uint8_t { File, Virtual };

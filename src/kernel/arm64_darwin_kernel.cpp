@@ -34,6 +34,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -520,6 +521,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     struct stat status { };
     std::filesystem::path host_path;
     std::optional<bsd::hfs_disk::Partition> disk;
+    std::optional<UnixSocketNode> socket_node;
     const auto follow = number != 340;
     int descriptor = -1;
     if (number == 339) {
@@ -557,9 +559,26 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             if (volume.mounted_device == device->block_name())
                 disk = device;
         }
-        if (!disk && (follow ? ::stat(host_path.c_str(), &status)
-                            : ::lstat(host_path.c_str(), &status)) < 0)
+        {
+            const std::scoped_lock lock { shared_state_->socket_mutex };
+            const auto found =
+                shared_state_->unix_socket_nodes.find(host_path.generic_string());
+            if (found != shared_state_->unix_socket_nodes.end())
+                socket_node = found->second;
+        }
+        if (socket_node) {
+            status.st_mode = S_IFSOCK | socket_node->mode();
+            status.st_nlink = 1;
+            status.st_uid = socket_node->owner();
+            status.st_gid = socket_node->group();
+            status.st_dev = mounted_device_for_path(host_path);
+            // Virtual socket nodes do not use HFS catalog IDs.
+            status.st_ino = (std::uint64_t { 1 } << 63U) |
+                std::hash<std::string> { }(guest.generic_string());
+        } else if (!disk && (follow ? ::stat(host_path.c_str(), &status)
+                                   : ::lstat(host_path.c_str(), &status)) < 0) {
             return ReturnValue::failure(guest_error(errno));
+        }
     }
     std::array<std::byte, 144> data { };
     if (disk) {
@@ -577,7 +596,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     } else {
         encode_stat64(data, status);
     }
-    if (!disk && path_within(rootfs_, host_path)) {
+    if (!disk && !socket_node && path_within(rootfs_, host_path)) {
         auto metadata = hfs_metadata_.query(host_path, follow, false, descriptor);
         if (metadata) {
             {
@@ -1413,12 +1432,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 93: // select
     case 407: // select_nocancel
         return select(cpu, args);
+    case darwin::syscall::accept:
+    case 404: // accept_nocancel
     case 31: // getpeername
     case 32: // getsockname
     case 97: // socket
     case 98: // connect
     case 104: // bind
     case 105: // setsockopt
+    case darwin::syscall::listen:
     case 118: // getsockopt
     case 133: // sendto
     case 134: // shutdown

@@ -18,7 +18,10 @@ struct Arm64SocketDescription {
     std::weak_ptr<Arm64SocketDescription> datagram_peer;
     std::deque<std::vector<std::byte>> local_datagrams;
     std::uint64_t datagram_generation { };
-    SocketOptions options;
+    std::shared_ptr<SocketOptions> options { std::make_shared<SocketOptions>() };
+    std::shared_ptr<KernelSharedState::UnixListener> unix_listener;
+    std::vector<std::byte> local_address;
+    std::vector<std::byte> peer_address;
 };
 
 } // namespace ilemu

@@ -16,6 +16,10 @@ public:
     UnixSocketNode(std::uint32_t owner, std::uint32_t group, std::uint32_t mode)
         : owner_ { owner }, group_ { group }, mode_ { mode & 07777U } { }
 
+    [[nodiscard]] std::uint32_t owner() const { return owner_; }
+    [[nodiscard]] std::uint32_t group() const { return group_; }
+    [[nodiscard]] std::uint32_t mode() const { return mode_; }
+
     std::uint32_t change_owner(std::uint32_t caller_uid, std::uint32_t caller_gid,
         std::uint32_t owner, std::uint32_t group)
     {

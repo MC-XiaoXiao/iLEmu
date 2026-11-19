@@ -271,6 +271,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         path, (guest_flags & open_no_follow) == 0 && !exclusive);
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
+    {
+        const std::scoped_lock lock { shared_state_->socket_mutex };
+        if (shared_state_->unix_socket_nodes.contains(host.generic_string())) {
+            if (exclusive)
+                return ReturnValue::failure(error::file_exists);
+            return ReturnValue::failure((guest_flags & open_directory) != 0
+                                            ? error::not_directory
+                                            : error::operation_not_supported);
+        }
+    }
     const auto guest =
         ("/" / host.lexically_relative(rootfs_)).lexically_normal();
     const auto host_flags = open_flags(guest_flags);
@@ -691,6 +701,51 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
 
     if (!writable)
         return ReturnValue::failure(readonly_filesystem);
+    if (number == 10 || number == 15 || number == 16) {
+        const std::scoped_lock socket_lock { shared_state_->socket_mutex };
+        const auto key = host.generic_string();
+        auto& nodes = shared_state_->unix_socket_nodes;
+        const auto socket = nodes.find(key);
+        if (socket != nodes.end()) {
+            const auto uid = process_->effective_uid;
+            const auto gid = process_->effective_gid;
+            if (number == 15)
+                return ReturnValue::failure(socket->second.change_mode(
+                    uid, static_cast<std::uint32_t>(args[1])));
+            if (number == 16)
+                return ReturnValue::failure(socket->second.change_owner(uid,
+                    gid, static_cast<std::uint32_t>(args[1]),
+                    static_cast<std::uint32_t>(args[2])));
+            const auto parent =
+                hfs_metadata_.query(host.parent_path(), true, false);
+            if (!parent)
+                return ReturnValue::failure(error::no_entry);
+            if (uid != 0) {
+                auto permissions = parent->mode;
+                if (uid == parent->owner)
+                    permissions >>= 6U;
+                else {
+                    for (std::uint32_t index = 0;
+                         index < process_->groups.count(); ++index) {
+                        if (process_->groups.at(index, gid) == parent->group) {
+                            permissions >>= 3U;
+                            break;
+                        }
+                    }
+                }
+                if ((permissions & (W_OK | X_OK)) != (W_OK | X_OK))
+                    return ReturnValue::failure(error::permission_denied);
+                if ((parent->mode & S_ISVTX) != 0 && uid != parent->owner &&
+                    uid != socket->second.owner())
+                    return ReturnValue::failure(error::operation_not_permitted);
+            }
+            nodes.erase(socket);
+            // Open references and already queued connections remain valid.
+            shared_state_->unix_listeners.erase(key);
+            shared_state_->note_io_event_transition();
+            return { };
+        }
+    }
     if (number == 201 &&
         (file->second.status_flags & flags::access_mode) == flags::read_only)
         return ReturnValue::failure(error::invalid_argument);

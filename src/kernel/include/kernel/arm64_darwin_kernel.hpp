@@ -240,6 +240,20 @@ private:
     [[nodiscard]] std::optional<SocketReady> socket_kevent_ready(
         int fd, bool read) const;
     ReturnValue socket_pair(const Arguments& args);
+    ReturnValue local_bind_or_connect(NetworkSocket& socket, int fd,
+        bool binding, std::vector<std::byte> address);
+    ReturnValue listen_local_socket(NetworkSocket& socket, int backlog);
+    ReturnValue accept_local_socket(int fd, const Arguments& args);
+    struct SocketAcceptWait {
+        std::weak_ptr<NetworkSocket> socket;
+        int fd;
+        std::uint64_t address;
+        std::uint64_t length;
+        std::uint32_t capacity;
+    };
+    [[nodiscard]] std::optional<ReturnValue> complete_local_accept(
+        const SocketAcceptWait& wait);
+    void collect_ready_socket_accepts(std::vector<Arm64ThreadWake>& ready);
     ReturnValue read_socket(int fd, std::uint64_t address, std::uint64_t length);
     ReturnValue write_socket(int fd, std::vector<std::byte> bytes);
     [[nodiscard]] std::optional<ReturnValue> receive_socket(NetworkSocket& socket,
@@ -340,6 +354,7 @@ private:
         std::size_t length;
     };
     std::map<std::uint32_t, SocketReadWait> socket_read_waits_;
+    std::map<std::uint32_t, SocketAcceptWait> socket_accept_waits_;
     std::map<int, int> console_fds_ { { 0, 0 }, { 1, 1 }, { 2, 2 } };
     std::map<std::uint32_t, std::string> thread_names_;
     std::uint64_t user_stack_top_ { };

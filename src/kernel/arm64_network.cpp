@@ -33,6 +33,7 @@ namespace {
 
     namespace error = darwin::error;
     namespace socket_abi = darwin::socket;
+    constexpr std::uint32_t not_socket = 38;
     constexpr std::uint32_t message_too_large = 40;
     constexpr std::uint32_t inappropriate_protocol = 41;
     constexpr std::uint32_t unsupported_socket_type = 44;
@@ -43,6 +44,11 @@ namespace {
     constexpr std::size_t local_datagram_maximum = 2048;
     constexpr std::size_t local_datagram_receive_space = 4096;
     constexpr std::size_t unix_address_size = 106; // Darwin sockaddr_un.
+    constexpr int maximum_listen_backlog = 128;  // Darwin SOMAXCONN.
+    constexpr std::uint32_t readonly_filesystem = 30;
+    constexpr std::array<std::byte, 16> unnamed_unix_peer {
+        std::byte { 16 }, static_cast<std::byte>(socket_abi::local)
+    };
 
     int descriptor(std::uint64_t value)
     {
@@ -56,6 +62,20 @@ namespace {
         return result.darwin_error;
     }
 
+    bool socket_path_access(const ProcessContext& process, std::uint32_t owner,
+        std::uint32_t group, std::uint32_t mode, std::uint32_t requested)
+    {
+        if (process.effective_uid == 0)
+            return true;
+        if (process.effective_uid == owner)
+            return ((mode >> 6U) & requested) == requested;
+        for (std::uint32_t index = 0; index < process.groups.count(); ++index) {
+            if (process.groups.at(index, process.effective_gid) == group)
+                return ((mode >> 3U) & requested) == requested;
+        }
+        return (mode & requested) == requested;
+    }
+
 } // namespace
 
 std::optional<Arm64DarwinKernel::SocketReady>
@@ -65,6 +85,17 @@ Arm64DarwinKernel::socket_kevent_ready(int fd, bool read) const
     if (found == sockets_.end())
         return std::nullopt;
     const auto& socket = *found->second.socket;
+    if (const auto& listener = socket.unix_listener) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        if (listener->queue_limit != 0) {
+            if (!read || listener->pending_endpoints.empty())
+                return std::nullopt;
+            return SocketReady {
+                static_cast<std::int64_t>(listener->pending_endpoints.size()),
+                false, listener->connection_generation
+            };
+        }
+    }
     if (socket.local_endpoint) {
         const auto& endpoint = *socket.local_endpoint;
         std::lock_guard lock { shared_state_->socket_mutex };
@@ -82,8 +113,11 @@ Arm64DarwinKernel::socket_kevent_ready(int fd, bool read) const
         const auto& queue = endpoint.receive_queue();
         const auto count = queue.bytes.size();
         const auto eof = !endpoint.local_read_open() || !endpoint.peer_write_open();
-        if (count != 0 || eof) {
-            const auto generation = (queue.read_offset + count) * 2U + eof;
+        const auto control_ready = !queue.ancillary.empty() &&
+            queue.ancillary.front().byte_offset == queue.read_offset;
+        if (count != 0 || eof || control_ready) {
+            const auto generation = (queue.read_offset + count) * 4U +
+                                    (control_ready ? 2U : 0U) + eof;
             return SocketReady { static_cast<std::int64_t>(count), eof, generation };
         }
     } else if (socket.host) {
@@ -193,7 +227,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read_socket(int fd,
 {
     const auto socket = sockets_.at(fd).socket;
     if (!socket->local_endpoint)
-        return ReturnValue::failure(error::not_supported);
+        return ReturnValue::failure(socket->family == socket_abi::local
+                                       ? error::not_connected
+                                       : error::not_supported);
     if (length > bsd_support::maximum_io)
         return ReturnValue::failure(error::invalid_argument);
     if (length == 0)
@@ -265,7 +301,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write_socket(
 {
     auto& socket = *sockets_.at(fd).socket;
     if (!socket.local_endpoint)
-        return ReturnValue::failure(error::not_supported);
+        return ReturnValue::failure(socket.family == socket_abi::local
+                                       ? error::not_connected
+                                       : error::not_supported);
     if (bytes.empty() && socket.type == socket_abi::stream)
         return { };
     return send_local_socket(socket, std::move(bytes));
@@ -341,6 +379,228 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_route_interfaces(
     return fits ? ReturnValue { } : ReturnValue::failure(error::no_memory);
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
+    NetworkSocket& socket, int fd, bool binding, std::vector<std::byte> address)
+{
+    using namespace socket_abi;
+    if (address[1] != static_cast<std::byte>(local))
+        return ReturnValue::failure(unsupported_address_family);
+    if (address.size() > unix_address_size)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto* data = reinterpret_cast<const char*>(address.data() + 2);
+    const auto* end = std::find(data, data + address.size() - 2, '\0');
+    const std::string_view path(data, static_cast<std::size_t>(end - data));
+    if (path.empty())
+        return ReturnValue::failure(binding ? error::invalid_argument : error::no_entry);
+    address[0] = static_cast<std::byte>(address.size());
+
+    const std::scoped_lock filesystem_lock { shared_state_->filesystem_mutex };
+    const auto host = resolve_guest_path(path, !binding);
+    if (host.empty())
+        return ReturnValue::failure(error::permission_denied);
+    const auto key = host.generic_string();
+
+    if (binding) {
+        if (socket.type != stream)
+            return ReturnValue::failure(error::not_supported);
+        if (socket.unix_listener || socket.local_endpoint)
+            return ReturnValue::failure(error::invalid_argument);
+        if (!writable_guest_path(host))
+            return ReturnValue::failure(readonly_filesystem);
+        std::error_code ec;
+        const auto parent = host.parent_path();
+        const auto status = std::filesystem::status(parent, ec);
+        if (ec)
+            return ReturnValue::failure(bsd_support::darwin_filesystem_error(ec));
+        if (!std::filesystem::is_directory(status))
+            return ReturnValue::failure(error::not_directory);
+        if (const auto metadata = hfs_metadata_.query(parent, true, false);
+            metadata && !socket_path_access(*process_, metadata->owner,
+                            metadata->group, metadata->mode, 3U)) {
+            return ReturnValue::failure(error::permission_denied);
+        }
+        if (std::filesystem::exists(std::filesystem::symlink_status(host, ec)))
+            return ReturnValue::failure(error::address_in_use);
+        if (ec && ec != std::errc::no_such_file_or_directory)
+            return ReturnValue::failure(bsd_support::darwin_filesystem_error(ec));
+
+        auto listener = std::make_shared<KernelSharedState::UnixListener>();
+        listener->owner_pid = process_->pid;
+        listener->owner_fd = static_cast<std::uint32_t>(fd);
+        listener->options = socket.options;
+        listener->address = address;
+        listener->queue_limit = 0;
+        std::lock_guard socket_lock { shared_state_->socket_mutex };
+        const auto [node, inserted] = shared_state_->unix_socket_nodes.try_emplace(
+            key, process_->effective_uid, process_->effective_gid,
+            0777U & ~process_->file_creation_mask);
+        if (!inserted)
+            return ReturnValue::failure(error::address_in_use);
+        // The weak registration belongs to this bind. Unlink removes it;
+        // a later listen updates the socket without re-publishing the name.
+        try {
+            shared_state_->unix_listeners.insert_or_assign(key, listener);
+        } catch (...) {
+            shared_state_->unix_socket_nodes.erase(node);
+            throw;
+        }
+        socket.local_address = std::move(address);
+        socket.unix_listener = std::move(listener);
+        shared_state_->note_io_event_transition();
+        output_.write("[network] arm64 bind family=AF_UNIX " + std::string(path) + "\n");
+        return { };
+    }
+
+    output_.write("[network] arm64 connect family=AF_UNIX " + std::string(path) + "\n");
+    std::lock_guard socket_lock { shared_state_->socket_mutex };
+    const auto node = shared_state_->unix_socket_nodes.find(key);
+    if (node == shared_state_->unix_socket_nodes.end()) {
+        std::error_code ec;
+        const auto status = std::filesystem::status(host, ec);
+        if (!std::filesystem::exists(status))
+            return ReturnValue::failure(
+                bsd_support::darwin_filesystem_error(ec, error::no_entry));
+        // A host socket is never a guest listener.
+        return ReturnValue::failure(std::filesystem::is_socket(status)
+                                        ? connection_refused : not_socket);
+    }
+    if (!socket_path_access(*process_, node->second.owner(), node->second.group(),
+            node->second.mode(), 2U))
+        return ReturnValue::failure(error::permission_denied);
+
+    const auto registration = shared_state_->unix_listeners.find(key);
+    const auto listener = registration == shared_state_->unix_listeners.end()
+                              ? nullptr : registration->second.lock();
+    if (!listener)
+        return ReturnValue::failure(connection_refused);
+    if (socket.type != stream)
+        return ReturnValue::failure(inappropriate_protocol);
+    if (listener->pending_endpoints.size() >= listener->queue_limit)
+        return ReturnValue::failure(connection_refused);
+    if (socket.unix_listener && socket.unix_listener->queue_limit != 0)
+        return ReturnValue::failure(error::not_supported);
+
+    auto endpoints = make_socket_pair_endpoints(shared_state_->next_socket_pair++);
+    endpoints.first.note_sender(process_->pid);
+    endpoints.second.note_sender(listener->owner_pid);
+    endpoints.first.peer_credentials = listener->credentials;
+    endpoints.second.peer_credentials.emplace(
+        process_->effective_uid, process_->effective_gid);
+    auto peer = listener->address.empty() ? std::move(address) : listener->address;
+    listener->pending_endpoints.push_back({ std::move(endpoints.second),
+        listener->options->accepted_snapshot(shared_state_->darwin_version),
+        socket.local_address });
+    ++listener->connection_generation;
+    socket.local_endpoint.emplace(std::move(endpoints.first));
+    socket.peer_address = std::move(peer);
+    shared_state_->note_io_event_transition();
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::listen_local_socket(
+    NetworkSocket& socket, int backlog)
+{
+    if (socket.family != socket_abi::local || socket.type != socket_abi::stream)
+        return ReturnValue::failure(error::not_supported);
+    const auto& listener = socket.unix_listener;
+    if (!listener || socket.local_endpoint || socket.options->defunct())
+        return ReturnValue::failure(error::invalid_argument);
+
+    std::lock_guard lock { shared_state_->socket_mutex };
+    listener->queue_limit = static_cast<std::size_t>(
+        backlog <= 0 || backlog > maximum_listen_backlog
+            ? maximum_listen_backlog : backlog);
+    listener->owner_pid = process_->pid;
+    listener->credentials.emplace(process_->effective_uid, process_->effective_gid);
+    shared_state_->note_io_event_transition();
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::accept_local_socket(
+    int fd, const Arguments& args)
+{
+    const auto& socket = sockets_.at(fd).socket;
+    const auto capacity = args[1] != 0 ? memory_.read32(args[2])
+                                       : std::optional<std::uint32_t> { 0 };
+    if (!capacity)
+        return ReturnValue::failure(error::bad_address);
+    SocketAcceptWait wait { socket, fd, args[1], args[2], *capacity };
+    if (const auto result = complete_local_accept(wait))
+        return *result;
+    if ((socket->status & darwin::open_flag::non_block) != 0)
+        return ReturnValue::failure(error::would_block);
+    socket_accept_waits_.emplace(current_thread_slot_, std::move(wait));
+    thread_blocked_ = true;
+    return { };
+}
+
+std::optional<Arm64DarwinKernel::ReturnValue>
+Arm64DarwinKernel::complete_local_accept(const SocketAcceptWait& wait)
+{
+    const auto found = sockets_.find(wait.fd);
+    const auto listen_socket = wait.socket.lock();
+    if (!listen_socket || found == sockets_.end() ||
+        found->second.socket != listen_socket)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    if (listen_socket->family != socket_abi::local ||
+        listen_socket->type != socket_abi::stream)
+        return ReturnValue::failure(error::not_supported);
+    const auto& listener = listen_socket->unix_listener;
+    std::lock_guard lock { shared_state_->socket_mutex };
+    if (!listener || listener->queue_limit == 0)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto queued = !listener->pending_endpoints.empty();
+    const auto nonblocking = (listen_socket->status & darwin::open_flag::non_block) != 0;
+    if (const auto code = listener->options->defunct_accept_error(nonblocking, queued))
+        return ReturnValue::failure(*code);
+    if (!queued)
+        return std::nullopt;
+
+    auto connection = std::move(listener->pending_endpoints.front());
+    listener->pending_endpoints.pop_front();
+    shared_state_->note_io_event_transition();
+    const auto fd = available_descriptor();
+    if (fd < 0)
+        return ReturnValue::failure(error::too_many_open_files);
+    if (wait.address != 0) {
+        const auto peer = connection.peer_address.empty()
+                              ? std::span<const std::byte>(unnamed_unix_peer)
+                              : std::span<const std::byte>(connection.peer_address);
+        const auto count = std::min<std::size_t>(peer.size(), wait.capacity);
+        if (!memory_.copy_to_user(wait.address, peer.first(count)) ||
+            !memory_.write32(wait.length, static_cast<std::uint32_t>(count)))
+            return ReturnValue::failure(error::bad_address);
+    }
+
+    auto socket = std::make_shared<NetworkSocket>();
+    socket->family = socket_abi::local;
+    socket->type = socket_abi::stream;
+    socket->status = listen_socket->status;
+    socket->local_endpoint.emplace(std::move(connection.endpoint));
+    socket->options = std::move(connection.options);
+    socket->local_address = listener->address;
+    socket->peer_address = std::move(connection.peer_address);
+    sockets_.emplace(fd, OpenSocket { std::move(socket) });
+    return ReturnValue { .first = static_cast<std::uint64_t>(fd) };
+}
+
+void Arm64DarwinKernel::collect_ready_socket_accepts(
+    std::vector<Arm64ThreadWake>& ready)
+{
+    for (auto entry = socket_accept_waits_.begin();
+         entry != socket_accept_waits_.end();) {
+        const auto& [slot, wait] = *entry;
+        const auto result = complete_local_accept(wait);
+        if (!result) {
+            ++entry;
+            continue;
+        }
+        ready.push_back({ slot, result->error ? result->error : result->first,
+            result->error != 0 });
+        entry = socket_accept_waits_.erase(entry);
+    }
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
     std::uint32_t number, const Arguments& args)
 {
@@ -389,9 +649,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
     const auto found = sockets_.find(fd);
     if (found == sockets_.end()) {
         return ReturnValue::failure(
-            files_.contains(fd) || console_fds_.contains(fd)
-                ? 38U
-                : error::bad_file_descriptor); // ENOTSOCK
+            files_.contains(fd) || console_fds_.contains(fd) || kqueues_.contains(fd)
+                ? not_socket : error::bad_file_descriptor);
     }
     auto& socket = *found->second.socket;
 
@@ -421,43 +680,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
                 binding ? socket.isolated_stream->bind(address)
                         : socket.isolated_stream->connect_error());
 
-        if (address[1] != static_cast<std::byte>(local))
-            return ReturnValue::failure(unsupported_address_family);
-        if (address.size() > unix_address_size)
-            return ReturnValue::failure(error::invalid_argument);
-        const auto* data = reinterpret_cast<const char*>(address.data() + 2);
-        const auto* end = std::find(data, data + address.size() - 2, '\0');
-        const std::string_view path(data, static_cast<std::size_t>(end - data));
-        if (path.empty())
-            return ReturnValue::failure(error::no_entry);
-        const auto host = resolve_guest_path(path, !binding);
-        if (host.empty())
-            return ReturnValue::failure(error::permission_denied);
-        if (!binding) {
-            output_.write("[network] arm64 connect family=AF_UNIX " +
-                          std::string(path) + "\n");
-            std::lock_guard lock { shared_state_->socket_mutex };
-            const auto key = host.generic_string();
-            if (shared_state_->unix_socket_nodes.contains(key)) {
-                const auto listener = shared_state_->unix_listeners.find(key);
-                if (listener != shared_state_->unix_listeners.end() &&
-                    !listener->second.expired() && socket.type != stream)
-                    return ReturnValue::failure(inappropriate_protocol);
-                return ReturnValue::failure(connection_refused);
-            }
-            std::error_code status_error;
-            const auto status = std::filesystem::status(host, status_error);
-            return ReturnValue::failure(
-                std::filesystem::exists(status)
-                    ? connection_refused
-                    : bsd_support::darwin_filesystem_error(
-                          status_error, error::no_entry));
-        }
-        return ReturnValue::failure(error::not_supported);
+        return local_bind_or_connect(socket, fd, binding, std::move(address));
     }
+    case darwin::syscall::listen:
+        return listen_local_socket(socket, descriptor(args[1]));
+    case darwin::syscall::accept:
+    case 404: // accept_nocancel
+        return accept_local_socket(fd, args);
     case 105: { // setsockopt
         const auto level = static_cast<std::uint32_t>(args[1]);
         const auto option = static_cast<std::uint32_t>(args[2]);
+        if (level == option_level &&
+            (option == option_accept_connection || option == option_type ||
+                option == option_error))
+            return ReturnValue::failure(error::no_protocol_option);
         const auto fixed = SocketOptions::input_size(level, option);
         if ((fixed && args[4] < *fixed) || args[4] > 1024)
             return ReturnValue::failure(error::invalid_argument);
@@ -465,7 +701,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
             fixed.value_or(static_cast<std::size_t>(args[4])));
         if (!memory_.copy_out(args[3], value))
             return ReturnValue::failure(error::bad_address);
-        return ReturnValue::failure(socket.options.update(
+        return ReturnValue::failure(socket.options->update(
             level, option, std::move(value), [&](const auto& bytes) {
                 if (socket.host)
                     return host_error(
@@ -491,15 +727,38 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         const auto capacity = memory_.read32(args[4]);
         if (!capacity)
             return ReturnValue::failure(error::bad_address);
-        auto value = socket.options.get(level, option);
-        if (!value && level == option_level &&
-            (option == option_type || option == option_error)) {
-            const std::uint32_t scalar =
-                option == option_type ? socket.type
-                : socket.host         ? socket.host->socket_error().darwin_error
-                                      : 0U;
+        const auto scalar_option = [](std::uint32_t scalar) {
             const auto bytes = std::as_bytes(std::span(&scalar, 1));
-            value = std::vector<std::byte>(bytes.begin(), bytes.end());
+            return std::vector<std::byte>(bytes.begin(), bytes.end());
+        };
+        auto value = socket.options->get(level, option);
+        if (level == local_option_level && socket.family == local) {
+            if (option == local_peer_credentials) {
+                if (!socket.local_endpoint || !socket.local_endpoint->peer_credentials) {
+                    return ReturnValue::failure(socket.type == datagram
+                                                   ? error::invalid_argument
+                                                   : error::not_connected);
+                }
+                const auto credentials = socket.local_endpoint->peer_credentials->encode();
+                value.emplace(credentials.begin(), credentials.end());
+            } else if (option == local_peer_pid || option == local_peer_effective_pid) {
+                const auto pid = socket.local_endpoint ? socket.local_endpoint->peer_pid()
+                                                       : std::nullopt;
+                if (!pid)
+                    return ReturnValue::failure(error::not_connected);
+                value = scalar_option(*pid);
+            }
+        } else if (level == option_level) {
+            if (option == option_type) {
+                value = scalar_option(socket.type);
+            } else if (option == option_error) {
+                value = scalar_option(socket.host
+                        ? socket.host->socket_error().darwin_error : 0U);
+            } else if (option == option_accept_connection && socket.family == local) {
+                std::lock_guard lock { shared_state_->socket_mutex };
+                value = scalar_option(
+                    socket.unix_listener && socket.unix_listener->queue_limit != 0);
+            }
         }
         if (!value)
             return ReturnValue::failure(error::no_protocol_option);
@@ -525,11 +784,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
                            : socket.udp->local_address();
         } else if (!peer && socket.isolated_stream) {
             address = socket.isolated_stream->local_address();
-        } else if (socket.local_endpoint) {
-            // XNU represents an unnamed Unix endpoint as struct sockaddr.
-            address.resize(16);
-            address[0] = static_cast<std::byte>(address.size());
-            address[1] = static_cast<std::byte>(local);
+        } else if (socket.family == local && (!peer || socket.local_endpoint)) {
+            address = peer ? socket.peer_address : socket.local_address;
+            if (address.empty())
+                address.assign(unnamed_unix_peer.begin(), unnamed_unix_peer.end());
         } else if (!peer) {
             address = { std::byte { 2 },
                 static_cast<std::byte>(socket.family) };
