@@ -9,6 +9,7 @@
 #include "bsd/hfs_disk_device.hpp"
 #include "bsd/audit_session.hpp"
 #include "bsd/process/io_policy.hpp"
+#include "bsd/process/resource_monitor.hpp"
 #include "bsd/security/sandbox.hpp"
 #include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
@@ -1461,6 +1462,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return create_session();
     case 322:
         return iopolicysys(args);
+    case kernel_bsd::resource_monitor::syscall_number:
+        return ReturnValue::failure(kernel_bsd::resource_monitor::control(
+            memory_, *shared_state_, *process_, static_cast<std::uint32_t>(args[0]),
+            static_cast<std::uint32_t>(args[1]), args[2]));
     case 327: // issetugid
         return { process_->credentials_changed ? 1U : 0U };
     case darwin::syscall::pthread_kill:

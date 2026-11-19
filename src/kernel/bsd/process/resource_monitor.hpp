@@ -8,6 +8,7 @@
 
 namespace ilemu {
 class AddressSpace;
+class AddressSpace64;
 struct KernelSharedState;
 struct ProcessContext;
 namespace kernel_bsd::resource_monitor {
@@ -28,5 +29,8 @@ std::uint32_t query_ledger(AddressSpace& memory, KernelSharedState& state,
 std::uint32_t control(AddressSpace& memory, KernelSharedState& state,
     const ProcessContext& caller, std::uint32_t pid, std::uint32_t flavor,
     std::uint32_t argument);
+std::uint32_t control(AddressSpace64& memory, KernelSharedState& state,
+    const ProcessContext& caller, std::uint32_t pid, std::uint32_t flavor,
+    std::uint64_t argument);
 }
 } // namespace ilemu
