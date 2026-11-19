@@ -12,6 +12,8 @@
 namespace ilemu {
 
 class AddressSpace;
+class AddressSpace64;
+struct KernelSharedState;
 
 namespace bsd::sandbox {
 
@@ -25,6 +27,10 @@ enum class CallResult {
 
 [[nodiscard]] CallResult dispatch(AddressSpace& memory, DarwinVersion version,
     std::uint32_t operation, std::uint32_t argument);
+
+inline constexpr std::uint32_t check_operation = 2U;
+[[nodiscard]] std::uint32_t check_arm64(AddressSpace64& memory,
+    KernelSharedState& state, std::uint32_t caller, std::uint64_t argument);
 
 } // namespace bsd::sandbox
 } // namespace ilemu

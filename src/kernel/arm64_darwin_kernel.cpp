@@ -5,6 +5,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "bsd/audit_session.hpp"
+#include "bsd/security/sandbox.hpp"
 #include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/code_signature.hpp"
@@ -1180,11 +1181,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                     ? error::name_too_long
                     : error::bad_address);
         }
+        const auto operation = static_cast<std::uint32_t>(args[1]);
+        if (*policy == "Sandbox" &&
+            operation == bsd::sandbox::check_operation) {
+            return ReturnValue::failure(bsd::sandbox::check_arm64(
+                memory_, *shared_state_, process_->pid, args[2]));
+        }
         output_.line("[security] unsupported arm64 mac_syscall policy=" +
-                     *policy + " call=" + std::to_string(word(args[1])));
-        // The shared ARM32 compatibility provider does not enforce Sandbox
-        // profiles. Without an LP64 policy evaluator, return the kernel error
-        // for an unavailable policy instead of granting a check.
+                     *policy + " call=" + std::to_string(operation));
         return ReturnValue::failure(
             *policy == "Sandbox" ? no_syscall : no_mac_policy);
     }

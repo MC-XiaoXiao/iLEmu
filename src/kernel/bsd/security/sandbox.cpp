@@ -7,11 +7,15 @@
 #include "sandbox.hpp"
 
 #include "foundation/address_space.hpp"
+#include "foundation/address_space64.hpp"
+#include "foundation/darwin_errno.hpp"
+#include "kernel/kernel_shared_state.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 
@@ -20,7 +24,6 @@ namespace {
 
     constexpr std::uint32_t initialize_compiled_profile = 0U;
     constexpr std::uint32_t initialize_named_profile = 1U;
-    constexpr std::uint32_t check_operation = 2U;
     constexpr std::uint32_t submit_policy_update = 15U;
     constexpr std::uint32_t path_filter = 1U;
     constexpr std::size_t request_word_count = 6U;
@@ -142,6 +145,75 @@ CallResult dispatch(AddressSpace& memory, DarwinVersion version,
     if (!memory.copy_in(decision_address, std::as_bytes(std::span { allowed })))
         return CallResult::BadAddress;
     return CallResult::Success;
+}
+
+std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t caller, std::uint64_t argument)
+{
+    namespace error = darwin::error;
+    constexpr std::size_t slot_size = sizeof(std::uint64_t);
+    constexpr std::size_t darwin_path_max = 1024U;
+    constexpr std::uint64_t check_flags_mask = 3U;
+    // iOS 7 libsystem_sandbox supplies six 64-bit slots on ARM64:
+    // verdict pointer, signed PID, operation name, filter, filter value, flags.
+    std::array<std::byte, request_word_count * slot_size> raw;
+    if (argument == 0U || !memory.copy_out(argument, raw))
+        return error::bad_address;
+    const auto slot = [&](std::size_t index) {
+        std::uint64_t value = 0;
+        for (std::size_t byte = 0; byte < slot_size; ++byte) {
+            value |=
+                std::to_integer<std::uint64_t>(raw[index * slot_size + byte])
+                << (byte * 8U);
+        }
+        return value;
+    };
+    const auto verdict_address = slot(0);
+    const auto raw_pid = slot(1);
+    const auto operation_address = slot(2);
+    const auto filter = slot(3);
+    const auto path_address = slot(4);
+    if (raw_pid == 0 || raw_pid > std::numeric_limits<std::int32_t>::max() ||
+        (slot(5) & ~check_flags_mask) != 0U)
+        return error::invalid_argument;
+    if (filter != path_filter)
+        return error::not_supported;
+    const auto operation =
+        memory.read_c_string(operation_address, maximum_operation_size);
+    if (!operation)
+        return memory.accessible(operation_address, maximum_operation_size,
+                   MemoryPermission::Read)
+                   ? error::name_too_long
+                   : error::bad_address;
+    if (operation->empty())
+        return error::invalid_argument;
+    if (*operation != "file-read-data")
+        return error::not_supported;
+    const auto path = memory.read_c_string(path_address, darwin_path_max);
+    if (!path)
+        return memory.accessible(
+                   path_address, darwin_path_max, MemoryPermission::Read)
+                   ? error::name_too_long
+                   : error::bad_address;
+    if (path->empty())
+        return error::invalid_argument;
+
+    const auto pid = static_cast<std::uint32_t>(raw_pid);
+    {
+        const std::lock_guard lock { state.mach_mutex };
+        const auto subject = state.processes.find(pid);
+        if (subject == state.processes.end() || subject->second.exited)
+            return error::no_such_process;
+        if (pid != caller)
+            return error::operation_not_permitted;
+    }
+
+    // The guest record carries no evaluated exec-time Seatbelt label. Path
+    // existence and unsigned entitlement data cannot establish permission.
+    // A nonzero verdict fails closed in libsystem_sandbox even when callers
+    // distinguish policy denial from an unsupported syscall.
+    constexpr std::uint64_t denied = 1U;
+    return memory.write64(verdict_address, denied) ? 0U : error::bad_address;
 }
 
 } // namespace ilemu::bsd::sandbox
