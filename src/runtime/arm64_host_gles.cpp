@@ -231,6 +231,7 @@ std::uint32_t Arm64HostGles::choose_pixel_format(AddressSpace64& memory,
         return reject(bad_address, "invalid-argument-address", 0);
     bool terminated = false;
     std::optional<std::size_t> depth_request;
+    std::optional<std::size_t> stencil_request;
     for (std::size_t i = 0; i < maximum_format_words; ++i) {
         const auto attribute = memory.read32(attributes + 4U * i);
         if (!attribute)
@@ -250,13 +251,18 @@ std::uint32_t Arm64HostGles::choose_pixel_format(AddressSpace64& memory,
         if (!value)
             return reject(bad_address, "value-unreadable", i, *attribute);
         const auto maximum = *attribute == 8 ? 32U : *attribute == 11 ? 8U
-            : *attribute == 12 ? 24U : 0U;
+            : *attribute == 12 ? 24U : *attribute == 13 ? 8U : 0U;
         if (*value > maximum)
             return reject(bad_attribute, "unsupported-value", i, *attribute, *value, maximum);
         if (*attribute == 12 && *value != 0U) {
             if (*value != 24U)
                 return reject(bad_attribute, "unsupported-depth-size", i, *attribute, *value);
             depth_request = i;
+        }
+        if (*attribute == 13 && *value != 0U) {
+            if (*value != 8U)
+                return reject(bad_attribute, "unsupported-stencil-size", i, *attribute, *value);
+            stencil_request = i;
         }
     }
     if (!terminated)
@@ -270,6 +276,10 @@ std::uint32_t Arm64HostGles::choose_pixel_format(AddressSpace64& memory,
     }
     if (depth_request && !renderer_->supports_depth24())
         return reject(bad_attribute, "renderer-depth24-unavailable", *depth_request, 12, 24);
+    if (stencil_request && !renderer_->supports_stencil8())
+        return reject(bad_attribute, "renderer-stencil8-unavailable", *stencil_request, 13, 8);
+    if (depth_request && stencil_request && !renderer_->supports_depth24_stencil8())
+        return reject(bad_attribute, "renderer-packed-depth-stencil-unavailable", *stencil_request, 13, 8);
     if (pixel_format_ == 0) {
         // The first field is the linked format pointer, followed by the
         // renderer identifier and the color-format fields used by EAGL.
@@ -613,6 +623,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                         fb->second.color.reset();
                     if (fb->second.depth == found->second)
                         fb->second.depth.reset();
+                    if (fb->second.stencil == found->second)
+                        fb->second.stencil.reset();
                 }
                 group.renderbuffers.erase(found);
             }
@@ -621,13 +633,15 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     }
     case Gl::FramebufferRenderbuffer: {
         if (arg(1) != framebuffer ||
-            (arg(2) != color_attachment0 && arg(2) != depth_attachment) ||
+            (arg(2) != color_attachment0 && arg(2) != depth_attachment &&
+                arg(2) != stencil_attachment) ||
             arg(3) != renderbuffer)
             return set_error(context, invalid_enum);
         const auto fb = context.framebuffers.find(context.framebuffer);
         if (fb == context.framebuffers.end())
             return set_error(context, invalid_operation);
-        auto& attachment = arg(2) == depth_attachment ? fb->second.depth : fb->second.color;
+        auto& attachment = arg(2) == depth_attachment ? fb->second.depth
+            : arg(2) == stencil_attachment ? fb->second.stencil : fb->second.color;
         if (arg(4) == 0)
             attachment.reset();
         else if (const auto rb = group.renderbuffers.find(arg(4)); rb != group.renderbuffers.end())
@@ -637,8 +651,9 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         return;
     }
     case Gl::RenderbufferStorage: {
-        if (arg(1) != renderbuffer ||
-            (arg(2) != rgba8 && arg(2) != depth_component24))
+        const auto format = arg(2);
+        if (arg(1) != renderbuffer || (format != rgba8 && format != depth_component24 &&
+                format != stencil_index8 && format != depth24_stencil8))
             return set_error(context, invalid_enum);
         const auto rb = group.renderbuffers.find(context.renderbuffer);
         if (rb == group.renderbuffers.end())
@@ -646,18 +661,29 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         if (integer(3) < 0 || integer(4) < 0 || arg(3) > maximum_target_dimension ||
             arg(4) > maximum_target_dimension)
             return set_error(context, invalid_value);
-        if (arg(2) == depth_component24 && !renderer_->supports_depth24())
+        if ((format == depth_component24 && !renderer_->supports_depth24()) ||
+            (format == stencil_index8 && !renderer_->supports_stencil8()) ||
+            (format == depth24_stencil8 && !renderer_->supports_depth24_stencil8()))
             return set_error(context, invalid_enum);
         if (!arg(3) || !arg(4)) {
             rb->second->storage.reset();
-        } else if (arg(2) == depth_component24) {
+        } else if (format != rgba8) {
             auto storage = std::make_shared<Storage>();
-            storage->depth = renderer_->create_depth24(arg(3), arg(4));
-            if (!storage->depth)
+            if (format == depth_component24) {
+                storage->depth = renderer_->create_depth24(arg(3), arg(4));
+            } else if (format == stencil_index8) {
+                storage->stencil = renderer_->create_stencil8(arg(3), arg(4));
+            } else {
+                auto packed = renderer_->create_depth24_stencil8(arg(3), arg(4));
+                storage->depth = std::move(packed.depth);
+                storage->stencil = std::move(packed.stencil);
+            }
+            if ((format != stencil_index8 && !storage->depth) ||
+                (format != depth_component24 && !storage->stencil))
                 return set_error(context, out_of_memory);
             storage->width = arg(3);
             storage->height = arg(4);
-            storage->internal_format = depth_component24;
+            storage->internal_format = format;
             rb->second->storage = std::move(storage);
         } else {
             auto storage = make_storage(arg(3), arg(4), surface_pixel_format_bgra);
@@ -680,6 +706,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         case 0x8d43: value = storage ? storage->height : 0; break;
         case 0x8d44: value = storage ? storage->internal_format : rgba8; break;
         case 0x8d50: value = storage && storage->depth ? 24 : 0; break;
+        case 0x8d51: value = storage && storage->stencil ? 8 : 0; break;
         default: return set_error(context, invalid_enum);
         }
         if (!memory.write32(cpu.x[3], value))
@@ -698,6 +725,25 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     case Gl::DepthMask:
         context.depth_mask = static_cast<std::uint8_t>(arg(1)) != 0;
         return;
+    case Gl::ClearStencil:
+        context.clear_stencil = static_cast<std::uint8_t>(arg(1));
+        return;
+    case Gl::StencilMask:
+        context.stencil_front_mask = context.stencil_back_mask = static_cast<std::uint8_t>(arg(1));
+        return;
+    case Gl::StencilMaskSeparate: {
+        constexpr std::uint32_t front = 0x0404;
+        constexpr std::uint32_t back = 0x0405;
+        constexpr std::uint32_t front_and_back = 0x0408;
+        const auto face = arg(1);
+        if (face != front && face != back && face != front_and_back)
+            return set_error(context, invalid_enum);
+        if (face != back)
+            context.stencil_front_mask = static_cast<std::uint8_t>(arg(2));
+        if (face != front)
+            context.stencil_back_mask = static_cast<std::uint8_t>(arg(2));
+        return;
+    }
     case Gl::Enable:
     case Gl::Disable:
         if (arg(1) != scissor_test)
@@ -728,16 +774,22 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     const auto* attachments = buffer == context.framebuffers.end() ? nullptr : &buffer->second;
     const auto target = attachments && attachments->color ? attachments->color->storage : nullptr;
     const auto depth = attachments && attachments->depth ? attachments->depth->storage : nullptr;
+    const auto stencil = attachments && attachments->stencil ? attachments->stencil->storage : nullptr;
     constexpr std::uint32_t missing_attachment = 0x8cd7;
     constexpr std::uint32_t incomplete_dimensions = 0x8cd9;
     auto status = framebuffer_complete;
-    if (!attachments || (!attachments->color && !attachments->depth)) {
+    if (!attachments || (!attachments->color && !attachments->depth && !attachments->stencil)) {
         status = missing_attachment;
     } else if ((attachments->color && (!target || !target->target)) ||
-               (attachments->depth && (!depth || !depth->depth))) {
+               (attachments->depth && (!depth || !depth->depth)) ||
+               (attachments->stencil && (!stencil || !stencil->stencil))) {
         status = framebuffer_incomplete_attachment;
-    } else if (target && depth && (target->width != depth->width || target->height != depth->height)) {
-        status = incomplete_dimensions;
+    } else {
+        const auto& base = target ? target : depth ? depth : stencil;
+        if (std::ranges::any_of(std::array { depth, stencil }, [&](const auto& storage) {
+                return storage && (base->width != storage->width || base->height != storage->height);
+            }))
+            status = incomplete_dimensions;
     }
     if (operation == Gl::FramebufferStatus) {
         if (arg(1) != framebuffer) {
@@ -766,12 +818,17 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             const auto mask = arg(1);
             const bool clear_color = target && (mask & color_buffer_bit) != 0;
             const bool clear_depth = depth && context.depth_mask && (mask & depth_buffer_bit) != 0;
+            const bool clear_stencil = stencil && context.stencil_front_mask &&
+                (mask & stencil_buffer_bit) != 0;
             if ((mask & ~(color_buffer_bit | depth_buffer_bit | stencil_buffer_bit)) != 0)
                 return set_error(context, invalid_value);
-            if ((context.scissor && (clear_color || clear_depth)) ||
+            if ((context.scissor && (clear_color || clear_depth || clear_stencil)) ||
                 (clear_color && !context.full_color_mask))
                 return set_error(context, invalid_operation);
             if (clear_depth && !depth->depth->clear(context.clear_depth))
+                return set_error(context, invalid_operation);
+            if (clear_stencil && !stencil->stencil->clear_stencil(
+                    context.clear_stencil, context.stencil_front_mask))
                 return set_error(context, invalid_operation);
             if (!clear_color)
                 return;

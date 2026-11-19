@@ -18,6 +18,7 @@ class AddressSpace64;
 class Arm64DisplayResources;
 class GlesDepth24Attachment;
 class GlesRenderer;
+class GlesStencil8Attachment;
 class Output;
 class SurfaceTransportLease;
 struct Arm64State;
@@ -27,10 +28,11 @@ namespace runtime_detail {
 class Arm64HostGles {
 public:
     using Functions = EaglContextFirstArm64Profile::Functions;
-    static constexpr std::array<std::string_view, 10> additional_gl_symbols {
+    static constexpr std::array<std::string_view, 13> additional_gl_symbols {
         "_glGenFramebuffers", "_glGenRenderbuffers", "_glGetError", "_glFlush",
         "_glFinish", "_glReadPixels", "_glViewport", "_glClearDepthf", "_glDepthMask",
-        "_glGetRenderbufferParameteriv"
+        "_glGetRenderbufferParameteriv", "_glClearStencil", "_glStencilMask",
+        "_glStencilMaskSeparate"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -46,7 +48,8 @@ private:
         FramebufferRenderbuffer, FramebufferTexture, FramebufferStatus, RenderbufferStorage,
         RenderbufferStorageMultisample, DeleteFramebuffers, DeleteRenderbuffers, Enable,
         Disable, ColorMask, GenFramebuffers, GenRenderbuffers, GetError, Flush,
-        Finish, ReadPixels, Viewport, ClearDepth, DepthMask, RenderbufferParameter, Count };
+        Finish, ReadPixels, Viewport, ClearDepth, DepthMask, RenderbufferParameter,
+        ClearStencil, StencilMask, StencilMaskSeparate, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto table_length =
@@ -57,13 +60,14 @@ private:
         HostSurfaceKey key;
         std::shared_ptr<HostSurface> target;
         std::shared_ptr<GlesDepth24Attachment> depth;
+        std::shared_ptr<GlesStencil8Attachment> stencil;
         std::shared_ptr<SurfaceTransportLease> iosurface_lease;
         std::uint32_t iosurface { };
         std::uint32_t width { }, height { }, internal_format { };
         ~Storage();
     };
     struct Renderbuffer { std::shared_ptr<Storage> storage; };
-    struct Framebuffer { std::shared_ptr<Renderbuffer> color, depth; };
+    struct Framebuffer { std::shared_ptr<Renderbuffer> color, depth, stencil; };
     struct Sharegroup {
         std::map<std::uint32_t, std::shared_ptr<Renderbuffer>> renderbuffers;
         std::uint32_t context_references { }, external_references { };
@@ -76,6 +80,7 @@ private:
         std::uint32_t framebuffer { }, renderbuffer { };
         std::uint32_t color { }, error { };
         float clear_depth { 1.0F };
+        std::uint8_t clear_stencil { }, stencil_front_mask { 0xff }, stencil_back_mask { 0xff };
         std::array<std::int32_t, 4> viewport { };
         std::map<std::uint32_t, std::uint32_t> parameters;
         bool scissor { }, full_color_mask { true }, depth_mask { true };

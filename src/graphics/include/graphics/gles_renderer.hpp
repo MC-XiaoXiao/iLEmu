@@ -56,6 +56,19 @@ public:
     [[nodiscard]] virtual std::optional<float> read(std::uint32_t x, std::uint32_t y) = 0;
 };
 
+class GlesStencil8Attachment {
+public:
+    virtual ~GlesStencil8Attachment() = default;
+    [[nodiscard]] virtual bool clear_stencil(std::uint8_t value, std::uint8_t mask) = 0;
+    [[nodiscard]] virtual std::optional<std::uint8_t> read_stencil(
+        std::uint32_t x, std::uint32_t y) = 0;
+};
+
+struct GlesDepthStencilAttachment {
+    std::shared_ptr<GlesDepth24Attachment> depth;
+    std::shared_ptr<GlesStencil8Attachment> stencil;
+};
+
 // Host-side renderer boundary for the guest GLES state model. Backends consume
 // already decoded GLES vertices and fixed-function state; they do not depend on
 // EGL, CoreSurface, LayerKit, or any guest process details.
@@ -166,6 +179,18 @@ public:
     }
     [[nodiscard]] virtual bool supports_depth24() const noexcept { return false; }
     [[nodiscard]] virtual std::shared_ptr<GlesDepth24Attachment> create_depth24(
+        std::uint32_t, std::uint32_t)
+    {
+        return {};
+    }
+    [[nodiscard]] virtual bool supports_stencil8() const noexcept { return false; }
+    [[nodiscard]] virtual bool supports_depth24_stencil8() const noexcept { return false; }
+    [[nodiscard]] virtual std::shared_ptr<GlesStencil8Attachment> create_stencil8(
+        std::uint32_t, std::uint32_t)
+    {
+        return {};
+    }
+    [[nodiscard]] virtual GlesDepthStencilAttachment create_depth24_stencil8(
         std::uint32_t, std::uint32_t)
     {
         return {};

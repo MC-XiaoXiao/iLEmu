@@ -72,18 +72,74 @@ namespace {
         bool initialized_ { };
     };
 
+    class ReferenceStencil8 final : public GlesStencil8Attachment {
+    public:
+        ReferenceStencil8(std::uint32_t width, std::uint32_t height)
+            : width_(width)
+            , height_(height)
+            , samples_(static_cast<std::size_t>(width) * height)
+        {
+        }
+
+        bool clear_stencil(std::uint8_t value, std::uint8_t mask) override
+        {
+            if (!mask)
+                return true;
+            const std::lock_guard lock { mutex_ };
+            for (auto& sample : samples_)
+                sample = static_cast<std::uint8_t>((sample & ~mask) | (value & mask));
+            initialized_ = true;
+            return true;
+        }
+
+        std::optional<std::uint8_t> read_stencil(std::uint32_t x, std::uint32_t y) override
+        {
+            const std::lock_guard lock { mutex_ };
+            if (!initialized_ || x >= width_ || y >= height_)
+                return std::nullopt;
+            return samples_[static_cast<std::size_t>(y) * width_ + x];
+        }
+
+    private:
+        std::uint32_t width_, height_;
+        std::vector<std::uint8_t> samples_;
+        std::mutex mutex_;
+        bool initialized_ { };
+    };
+
+    bool valid_reference_attachment_extent(std::uint32_t width, std::uint32_t height)
+    {
+        return width != 0 && height != 0 && width <= 4096 && height <= 4096;
+    }
+
     // Standalone core tests do not install a host adapter. The application
     // always installs one, including a failing factory in non-Vulkan builds.
     class ReferenceGlesRenderer final : public GlesRenderer {
     public:
         bool supports_depth24() const noexcept override { return true; }
+        bool supports_stencil8() const noexcept override { return true; }
+        bool supports_depth24_stencil8() const noexcept override { return true; }
 
         std::shared_ptr<GlesDepth24Attachment> create_depth24(
             std::uint32_t width, std::uint32_t height) override
         {
-            if (width == 0 || height == 0 || width > 4096 || height > 4096)
+            if (!valid_reference_attachment_extent(width, height))
                 return {};
             return std::make_shared<ReferenceDepth24>(width, height);
+        }
+
+        std::shared_ptr<GlesStencil8Attachment> create_stencil8(
+            std::uint32_t width, std::uint32_t height) override
+        {
+            if (!valid_reference_attachment_extent(width, height))
+                return {};
+            return std::make_shared<ReferenceStencil8>(width, height);
+        }
+
+        GlesDepthStencilAttachment create_depth24_stencil8(
+            std::uint32_t width, std::uint32_t height) override
+        {
+            return { create_depth24(width, height), create_stencil8(width, height) };
         }
 
         bool draw(DisplayFrame& frame, GlesRenderTargetKey target,

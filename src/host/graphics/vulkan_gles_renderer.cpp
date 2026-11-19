@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -422,9 +423,21 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         create_command_encoder() override;
         [[nodiscard]] bool supports_depth24() const noexcept override
         {
-            return depth24_format_ != VK_FORMAT_UNDEFINED;
+            return depth24_format_.format != VK_FORMAT_UNDEFINED;
+        }
+        [[nodiscard]] bool supports_stencil8() const noexcept override
+        {
+            return stencil8_format_.format != VK_FORMAT_UNDEFINED;
+        }
+        [[nodiscard]] bool supports_depth24_stencil8() const noexcept override
+        {
+            return depth24_stencil8_format_.format != VK_FORMAT_UNDEFINED;
         }
         [[nodiscard]] std::shared_ptr<GlesDepth24Attachment> create_depth24(
+            std::uint32_t width, std::uint32_t height) override;
+        [[nodiscard]] std::shared_ptr<GlesStencil8Attachment> create_stencil8(
+            std::uint32_t width, std::uint32_t height) override;
+        [[nodiscard]] GlesDepthStencilAttachment create_depth24_stencil8(
             std::uint32_t width, std::uint32_t height) override;
         [[nodiscard]] PresentResult present(
             const std::shared_ptr<HostSurface>& surface) override;
@@ -493,10 +506,18 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             void reset() noexcept;
         };
 
-        struct Depth24 final : GlesDepth24Attachment {
-            Depth24(VulkanGlesRenderer& owner, Image storage)
+        struct DepthStencilFormat {
+            VkFormat format { VK_FORMAT_UNDEFINED };
+            VkImageUsageFlags usage { };
+            VkExtent3D maximum_extent { };
+            VkImageAspectFlags aspects { };
+        };
+
+        struct DepthStencil final : GlesDepth24Attachment, GlesStencil8Attachment {
+            DepthStencil(VulkanGlesRenderer& owner, DepthStencilFormat config, Image storage)
                 : renderer { owner }
                 , lifetime { owner.shared_from_this() }
+                , format { config }
                 , image { std::move(storage) }
             {
             }
@@ -506,16 +527,36 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             {
                 return renderer.read_depth24(*this, x, y);
             }
+            bool clear_stencil(std::uint8_t value, std::uint8_t mask) override
+            {
+                return renderer.clear_stencil8(*this, value, mask);
+            }
+            std::optional<std::uint8_t> read_stencil(std::uint32_t x, std::uint32_t y) override
+            {
+                return renderer.read_stencil8(*this, x, y);
+            }
 
             VulkanGlesRenderer& renderer;
             std::shared_ptr<GlesRenderer> lifetime;
+            const DepthStencilFormat format;
             Image image;
             VkImageLayout layout { VK_IMAGE_LAYOUT_UNDEFINED };
+            bool depth_initialized { };
+            std::optional<std::uint8_t> uniform_stencil;
         };
 
-        [[nodiscard]] bool clear_depth24(Depth24& attachment, float depth);
+        [[nodiscard]] std::shared_ptr<DepthStencil> create_depth_stencil(
+            const DepthStencilFormat& format, std::uint32_t width, std::uint32_t height);
+        [[nodiscard]] bool clear_depth24(DepthStencil& attachment, float depth);
+        [[nodiscard]] bool clear_stencil8(
+            DepthStencil& attachment, std::uint8_t value, std::uint8_t mask);
         [[nodiscard]] std::optional<float> read_depth24(
-            Depth24& attachment, std::uint32_t x, std::uint32_t y);
+            DepthStencil& attachment, std::uint32_t x, std::uint32_t y);
+        [[nodiscard]] std::optional<std::uint8_t> read_stencil8(
+            DepthStencil& attachment, std::uint32_t x, std::uint32_t y);
+        [[nodiscard]] std::optional<std::uint32_t> read_depth_stencil(
+            DepthStencil& attachment, VkImageAspectFlagBits aspect,
+            std::uint32_t x, std::uint32_t y);
 
         struct ReadbackTransfer {
             Buffer download;
@@ -630,8 +671,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VkCommandBuffer command { };
             std::shared_ptr<VulkanSubmissionFence> fence;
             VkSemaphore image_available { };
-            std::vector<std::shared_ptr<VulkanImageAllocation>> depth_allocations;
-            Buffer depth_readback;
+            std::vector<std::shared_ptr<VulkanImageAllocation>> depth_stencil_allocations;
+            Buffer depth_stencil_readback;
 #if defined(__ANDROID__)
             VkSemaphore program_target_ready { };
             VkSemaphore program_target_written { };
@@ -650,7 +691,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         };
 
         void prepare_depth_transfer(
-            CommandSlot& slot, const Depth24& attachment, VkImageLayout target);
+            CommandSlot& slot, const DepthStencil& attachment, VkImageLayout target);
+        CommandSlot& clear_depth_stencil(DepthStencil& attachment,
+            VkImageAspectFlagBits aspect, VkClearDepthStencilValue value);
         [[nodiscard]] std::uint32_t find_memory_type(std::uint32_t candidates,
             VkMemoryPropertyFlags required,
             VkMemoryPropertyFlags preferred = 0) const;
@@ -775,11 +818,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         bool hardware_accelerated_ { };
         float maximum_sampler_anisotropy_ { 1.0F };
         VkFormat stencil_format_ { VK_FORMAT_UNDEFINED };
-        VkFormat depth24_format_ { VK_FORMAT_UNDEFINED };
-        VkImageUsageFlags depth24_usage_ { depth24_required_usage };
-        VkExtent3D depth24_maximum_extent_ { };
+        DepthStencilFormat depth24_format_;
+        DepthStencilFormat stencil8_format_;
+        DepthStencilFormat depth24_stencil8_format_;
         std::vector<std::pair<std::weak_ptr<VulkanImageAllocation>, VkDeviceSize>>
-            depth24_allocations_;
+            depth_stencil_allocations_;
         VkDevice device_ { };
         VmaAllocator image_allocator_ { };
         VmaPool color_image_pool_ { };
@@ -1237,25 +1280,38 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     "Vulkan exposes no stencil attachment format"
                 };
             }
-            for (const auto format : { VK_FORMAT_X8_D24_UNORM_PACK32,
-                     VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT }) {
-                VkImageFormatProperties properties { };
-                if (vkGetPhysicalDeviceImageFormatProperties(physical_device_,
-                        format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-                        depth24_required_usage, 0, &properties) == VK_SUCCESS) {
-                    depth24_format_ = format;
-                    depth24_maximum_extent_ = properties.maxExtent;
-                    constexpr auto readable = depth24_required_usage |
-                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            const auto choose_attachment = [this](std::initializer_list<VkFormat> formats) {
+                for (const auto format : formats) {
+                    VkImageFormatProperties properties { };
                     if (vkGetPhysicalDeviceImageFormatProperties(physical_device_,
                             format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-                            readable, 0, &properties) == VK_SUCCESS) {
-                        depth24_usage_ = readable;
-                        depth24_maximum_extent_ = properties.maxExtent;
+                            depth24_required_usage, 0, &properties) != VK_SUCCESS)
+                        continue;
+                    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+                    if (format == VK_FORMAT_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                        format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                        aspects = stencil_aspect(format);
+                    auto usage = depth24_required_usage;
+                    constexpr auto readable = depth24_required_usage |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                    VkImageFormatProperties readable_properties { };
+                    if (vkGetPhysicalDeviceImageFormatProperties(physical_device_,
+                            format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                            readable, 0, &readable_properties) == VK_SUCCESS) {
+                        usage = readable;
+                        properties = readable_properties;
                     }
-                    break;
+                    return DepthStencilFormat { format, usage, properties.maxExtent, aspects };
                 }
-            }
+                return DepthStencilFormat { };
+            };
+            depth24_format_ = choose_attachment({ VK_FORMAT_X8_D24_UNORM_PACK32,
+                VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT });
+            depth24_stencil8_format_ =
+                choose_attachment({ VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT });
+            stencil8_format_ = choose_attachment({ VK_FORMAT_S8_UINT });
+            if (!supports_stencil8())
+                stencil8_format_ = depth24_stencil8_format_;
 
             VkPhysicalDeviceProperties physical_properties { };
             vkGetPhysicalDeviceProperties(
@@ -1790,7 +1846,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             texture_cache_.clear();
             texture_cache_bytes_ = 0;
             for (auto& slot : command_slots_)
-                slot.depth_allocations.clear();
+                slot.depth_stencil_allocations.clear();
             if (color_image_pool_ != nullptr) {
                 vmaDestroyPool(image_allocator_, color_image_pool_);
                 color_image_pool_ = nullptr;
@@ -1801,7 +1857,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             }
             for (auto& slot : command_slots_) {
                 slot.staging = { };
-                slot.depth_readback = { };
+                slot.depth_stencil_readback = { };
 #if defined(__ANDROID__) || defined(__linux__)
                 slot.program_targets.clear();
 #endif
@@ -2301,7 +2357,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         };
         add(texture_cache_bytes_);
         add(target_pool_bytes_);
-        for (const auto& [allocation, bytes] : depth24_allocations_) {
+        for (const auto& [allocation, bytes] : depth_stencil_allocations_) {
             if (!allocation.expired())
                 add(bytes);
         }
@@ -2418,7 +2474,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         wait_for_slot(slot);
         require_success(
             vkResetCommandBuffer(slot.command, 0), "vkResetCommandBuffer");
-        slot.depth_allocations.clear();
+        slot.depth_stencil_allocations.clear();
         auto begin = make_vulkan_structure<VkCommandBufferBeginInfo>(
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2435,7 +2491,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         const auto wait_result = slot.fence->wait(fence_timeout_nanoseconds);
         require_success(wait_result, "vkWaitForFences");
         slot.in_flight = false;
-        slot.depth_allocations.clear();
+        slot.depth_stencil_allocations.clear();
 #if defined(__ANDROID__) || defined(__linux__)
         slot.program_targets.clear();
 #endif
@@ -2896,18 +2952,37 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     std::shared_ptr<GlesDepth24Attachment> VulkanGlesRenderer::create_depth24(
         std::uint32_t width, std::uint32_t height)
     {
-        if (!supports_depth24() || width == 0 || height == 0 ||
-            width > depth24_maximum_extent_.width || height > depth24_maximum_extent_.height)
+        return create_depth_stencil(depth24_format_, width, height);
+    }
+
+    std::shared_ptr<GlesStencil8Attachment> VulkanGlesRenderer::create_stencil8(
+        std::uint32_t width, std::uint32_t height)
+    {
+        return create_depth_stencil(stencil8_format_, width, height);
+    }
+
+    GlesDepthStencilAttachment VulkanGlesRenderer::create_depth24_stencil8(
+        std::uint32_t width, std::uint32_t height)
+    {
+        const auto attachment = create_depth_stencil(depth24_stencil8_format_, width, height);
+        return { attachment, attachment };
+    }
+
+    std::shared_ptr<VulkanGlesRenderer::DepthStencil> VulkanGlesRenderer::create_depth_stencil(
+        const DepthStencilFormat& format, std::uint32_t width, std::uint32_t height)
+    {
+        if (format.format == VK_FORMAT_UNDEFINED || width == 0 || height == 0 ||
+            width > format.maximum_extent.width || height > format.maximum_extent.height)
             return {};
         const std::lock_guard lock { mutex_ };
         try {
-            auto attachment = std::make_shared<Depth24>(*this,
-                create_image(width, height, depth24_usage_, false, false,
-                    depth24_format_, VK_IMAGE_ASPECT_DEPTH_BIT));
-            std::erase_if(depth24_allocations_, [](const auto& entry) {
+            auto attachment = std::make_shared<DepthStencil>(*this, format,
+                create_image(width, height, format.usage, false, false,
+                    format.format, format.aspects));
+            std::erase_if(depth_stencil_allocations_, [](const auto& entry) {
                 return entry.first.expired();
             });
-            depth24_allocations_.emplace_back(
+            depth_stencil_allocations_.emplace_back(
                 attachment->image.allocation_owner, attachment->image.allocation_size);
             return attachment;
         } catch (const std::exception&) {
@@ -2916,47 +2991,78 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     }
 
     void VulkanGlesRenderer::prepare_depth_transfer(
-        CommandSlot& slot, const Depth24& attachment, VkImageLayout target)
+        CommandSlot& slot, const DepthStencil& attachment, VkImageLayout target)
     {
         // Keep the image alive if a submitted operation does not complete
         // before the caller returns and destroys the renderbuffer.
-        slot.depth_allocations.push_back(attachment.image.allocation_owner);
+        slot.depth_stencil_allocations.push_back(attachment.image.allocation_owner);
         const bool initialized = attachment.layout != VK_IMAGE_LAYOUT_UNDEFINED;
         const VkAccessFlags previous = attachment.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
             ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
         const VkAccessFlags next = target == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
             ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
-        const auto aspect = depth24_format_ == VK_FORMAT_D24_UNORM_S8_UINT
-            ? stencil_aspect(depth24_format_) : VkImageAspectFlags { VK_IMAGE_ASPECT_DEPTH_BIT };
         transition_image(slot.command, attachment.image.image, attachment.layout, target,
             initialized ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, initialized ? previous : VkAccessFlags { },
-            next, 1, aspect);
+            next, 1, attachment.format.aspects);
     }
 
-    bool VulkanGlesRenderer::clear_depth24(Depth24& attachment, float depth)
+    VulkanGlesRenderer::CommandSlot& VulkanGlesRenderer::clear_depth_stencil(
+        DepthStencil& attachment,
+        VkImageAspectFlagBits aspect, VkClearDepthStencilValue value)
+    {
+        begin_commands();
+        end_render_pass();
+        auto& slot = command_slot();
+        constexpr auto target_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        prepare_depth_transfer(slot, attachment, target_layout);
+        const VkImageSubresourceRange range { aspect, 0, 1, 0, 1 };
+        vkCmdClearDepthStencilImage(slot.command, attachment.image.image, target_layout,
+            &value, 1, &range);
+        submit_commands(false);
+        attachment.layout = target_layout;
+        return slot;
+    }
+
+    bool VulkanGlesRenderer::clear_depth24(DepthStencil& attachment, float depth)
     {
         const auto sample = GlesDepth24Attachment::quantize(depth);
         if (!sample)
             return false;
         const std::lock_guard lock { mutex_ };
         try {
-            begin_commands();
-            end_render_pass();
-            auto& slot = command_slot();
-            constexpr auto target_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            prepare_depth_transfer(slot, attachment, target_layout);
             // The largest binary32 spacing below 1 is smaller than a D24
             // step. Rounding each normalized D24 code to binary32 therefore
             // preserves distinct codes in a D32_SFLOAT backing. Any future
             // draw path using this backing must quantize fragment depth before
             // both the depth comparison and the write.
-            const VkClearDepthStencilValue value { GlesDepth24Attachment::normalized(*sample), 0 };
-            const VkImageSubresourceRange range { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
-            vkCmdClearDepthStencilImage(slot.command, attachment.image.image, target_layout,
-                &value, 1, &range);
-            submit_commands(false);
-            attachment.layout = target_layout;
+            auto& slot = clear_depth_stencil(attachment, VK_IMAGE_ASPECT_DEPTH_BIT,
+                { GlesDepth24Attachment::normalized(*sample), 0 });
+            attachment.depth_initialized = true;
+            wait_for_slot(slot);
+            return true;
+        } catch (const std::exception&) {
+            last_failure_reason_.store(
+                PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    bool VulkanGlesRenderer::clear_stencil8(
+        DepthStencil& attachment, std::uint8_t value, std::uint8_t mask)
+    {
+        if (!mask)
+            return true;
+        const std::lock_guard lock { mutex_ };
+        try {
+            // This path writes whole-attachment clears only, so every existing
+            // stencil sample has the last submitted value. Any future partial
+            // or fragment writes need a per-sample GPU mask operation.
+            const auto uniform = static_cast<std::uint8_t>(
+                (attachment.uniform_stencil.value_or(0) & ~mask) | (value & mask));
+            auto& slot = clear_depth_stencil(attachment, VK_IMAGE_ASPECT_STENCIL_BIT,
+                { 0.0F, uniform });
+            attachment.uniform_stencil = uniform;
             wait_for_slot(slot);
             return true;
         } catch (const std::exception&) {
@@ -2967,49 +3073,77 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     }
 
     std::optional<float> VulkanGlesRenderer::read_depth24(
-        Depth24& attachment, std::uint32_t x, std::uint32_t y)
+        DepthStencil& attachment, std::uint32_t x, std::uint32_t y)
     {
-        if (!(depth24_usage_ & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
-            x >= attachment.image.width || y >= attachment.image.height)
-            return std::nullopt;
         const std::lock_guard lock { mutex_ };
-        if (attachment.layout == VK_IMAGE_LAYOUT_UNDEFINED)
+        if (!attachment.depth_initialized)
+            return std::nullopt;
+        const auto word = read_depth_stencil(attachment, VK_IMAGE_ASPECT_DEPTH_BIT, x, y);
+        if (!word)
+            return std::nullopt;
+        if (attachment.format.format == VK_FORMAT_D32_SFLOAT ||
+            attachment.format.format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+            return std::bit_cast<float>(*word);
+        // Vulkan copies packed D24 or the depth plane of D24S8 as X8_D24.
+        return GlesDepth24Attachment::normalized(*word & GlesDepth24Attachment::maximum_sample);
+    }
+
+    std::optional<std::uint8_t> VulkanGlesRenderer::read_stencil8(
+        DepthStencil& attachment, std::uint32_t x, std::uint32_t y)
+    {
+        const std::lock_guard lock { mutex_ };
+        if (!attachment.uniform_stencil)
+            return std::nullopt;
+        const auto word = read_depth_stencil(attachment, VK_IMAGE_ASPECT_STENCIL_BIT, x, y);
+        if (!word)
+            return std::nullopt;
+        return static_cast<std::uint8_t>(*word);
+    }
+
+    std::optional<std::uint32_t> VulkanGlesRenderer::read_depth_stencil(
+        DepthStencil& attachment, VkImageAspectFlagBits aspect,
+        std::uint32_t x, std::uint32_t y)
+    {
+        if (!(attachment.format.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+            x >= attachment.image.width || y >= attachment.image.height)
             return std::nullopt;
         try {
             begin_commands();
             end_render_pass();
             auto& slot = command_slot();
-            if (!slot.depth_readback.buffer)
-                slot.depth_readback = create_buffer(sizeof(std::uint32_t),
+            if (!slot.depth_stencil_readback.buffer)
+                slot.depth_stencil_readback = create_buffer(sizeof(std::uint32_t),
                     VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
             constexpr auto target_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             prepare_depth_transfer(slot, attachment, target_layout);
             VkBufferImageCopy copy { };
-            copy.imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 };
+            copy.imageSubresource = { aspect, 0, 0, 1 };
             copy.imageOffset = { static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), 0 };
             copy.imageExtent = { 1, 1, 1 };
             vkCmdCopyImageToBuffer(slot.command, attachment.image.image, target_layout,
-                slot.depth_readback.buffer, 1, &copy);
+                slot.depth_stencil_readback.buffer, 1, &copy);
             auto barrier = make_vulkan_structure<VkBufferMemoryBarrier>(
                 VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER);
             barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
             barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier.buffer = slot.depth_readback.buffer;
+            barrier.buffer = slot.depth_stencil_readback.buffer;
             barrier.size = VK_WHOLE_SIZE;
             vkCmdPipelineBarrier(slot.command, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &barrier, 0, nullptr);
             submit_commands(false, PerfSubmitReason::CpuReadback);
             attachment.layout = target_layout;
             wait_for_slot(slot);
+            if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+                std::uint8_t value;
+                download(slot.depth_stencil_readback, &value, sizeof(value), PerfSurfaceKind::GlesRenderTarget);
+                return value;
+            }
             std::uint32_t word;
-            download(slot.depth_readback, &word, sizeof(word), PerfSurfaceKind::GlesRenderTarget);
-            if (depth24_format_ == VK_FORMAT_D32_SFLOAT)
-                return std::bit_cast<float>(word);
-            // Vulkan copies packed D24 or the depth plane of D24S8 as X8_D24.
-            return GlesDepth24Attachment::normalized(word & GlesDepth24Attachment::maximum_sample);
+            download(slot.depth_stencil_readback, &word, sizeof(word), PerfSurfaceKind::GlesRenderTarget);
+            return word;
         } catch (const std::exception&) {
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
