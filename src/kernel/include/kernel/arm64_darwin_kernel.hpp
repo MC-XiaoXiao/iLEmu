@@ -19,6 +19,7 @@
 
 #include <array>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -308,6 +309,9 @@ private:
     ReturnValue unmount_filesystem(const Arguments& args);
     ReturnValue change_file_flags(std::uint32_t number, const Arguments& args);
     ReturnValue change_open_file_attributes(std::uint32_t number, const Arguments& args);
+    ReturnValue set_vnode_times_locked(const hfs::Metadata& metadata,
+        std::array<timespec, 2> times, bool use_current_time,
+        const std::filesystem::path& linked_path);
     [[nodiscard]] std::uint32_t mounted_device_for_path(
         const std::filesystem::path& host) const;
     [[nodiscard]] std::uint32_t check_socket_endpoint(const NetworkSocket& socket,

@@ -1786,8 +1786,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 128: // rename
     case 136: // mkdir
     case 137: // rmdir
+    case darwin::syscall::update_file_times:
     case 200: // truncate
     case 201: // ftruncate
+    case darwin::syscall::change_owner_no_follow:
         return mutate_file(number, args);
     case 266: // shm_open
     case 267: // shm_unlink

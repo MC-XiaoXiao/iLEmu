@@ -48,6 +48,34 @@ namespace {
     constexpr std::uint32_t mount_read_only = 1;
     constexpr std::size_t pathname_size = 1024;
     constexpr std::size_t maximum_io_size = bsd_support::maximum_io;
+    constexpr std::uint32_t immutable_or_append = 0x0006'0006U;
+
+    std::uint32_t read_vnode_times(const AddressSpace64& memory,
+        std::uint64_t address, std::array<timespec, 2>& times)
+    {
+        if (address == 0)
+            return 0;
+        // Darwin user64_timeval has a 16-byte stride with 32-bit microseconds.
+        struct UserTimeval {
+            std::int64_t seconds;
+            std::int32_t microseconds;
+            std::uint32_t padding;
+        };
+        static_assert(sizeof(UserTimeval) == 16 &&
+                      std::endian::native == std::endian::little);
+        std::array<UserTimeval, 2> input;
+        if (!memory.copy_out(address, std::as_writable_bytes(std::span { input })))
+            return error::bad_address;
+        for (std::size_t index = 0; index < input.size(); ++index) {
+            const auto& time = input[index];
+            if (time.microseconds < 0 || time.microseconds >= 1'000'000)
+                return error::invalid_argument;
+            if (!std::in_range<time_t>(time.seconds))
+                return error::value_too_large;
+            times[index] = { static_cast<time_t>(time.seconds), time.microseconds * 1000 };
+        }
+        return 0;
+    }
 
     std::int32_t signed_word(std::uint64_t value)
     {
@@ -1511,6 +1539,38 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
     return { .first = static_cast<std::uint64_t>(count) };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_vnode_times_locked(
+    const hfs::Metadata& metadata, std::array<timespec, 2> times,
+    bool use_current_time, const std::filesystem::path& linked_path)
+{
+    if ((metadata.flags & immutable_or_append) != 0)
+        return ReturnValue::failure(error::operation_not_permitted);
+    const auto uid = process_->effective_uid;
+    const bool owner = uid == 0 || uid == metadata.owner;
+    const auto now = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
+    if (use_current_time) {
+        if (!owner && !guest_vnode_allows(metadata, W_OK))
+            return ReturnValue::failure(error::permission_denied);
+        times.fill({ now.seconds, now.nanoseconds / 1000 * 1000 });
+    } else if (!owner) {
+        return ReturnValue::failure(error::operation_not_permitted);
+    }
+    const auto fd = metadata.host_descriptor;
+    if (::futimens(fd, times.data()) != 0)
+        return ReturnValue::failure(file_error());
+
+    auto& update = shared_state_->hfs_metadata_overrides[metadata.host_identity];
+    const auto after = hfs_metadata_.query(metadata.host_path, true, false, fd);
+    update.observe(after ? *after : metadata);
+    update.change_time = now;
+    if (!linked_path.empty()) {
+        static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
+            linked_path, fd, GuestFileMutationKind::Metadata));
+    }
+    shared_state_->note_io_event_transition();
+    return { };
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
     std::uint32_t number, const Arguments& args)
 {
@@ -1518,27 +1578,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
     std::array<timespec, 2> times { };
     std::optional<std::vector<std::byte>> acl;
     const bool change_acl = !timestamps && args[4] != UINT64_MAX;
-    if (timestamps && args[1] != 0) {
-        // Darwin user64_timeval consists of a signed 64-bit second count,
-        // a signed 32-bit microsecond count and four bytes of alignment.
-        struct UserTimeval {
-            std::int64_t seconds;
-            std::int32_t microseconds;
-            std::uint32_t padding;
-        };
-        static_assert(sizeof(UserTimeval) == 16 &&
-                      std::endian::native == std::endian::little);
-        std::array<UserTimeval, 2> input;
-        if (!memory_.copy_out(args[1], std::as_writable_bytes(std::span { input })))
-            return ReturnValue::failure(error::bad_address);
-        for (std::size_t index = 0; index < input.size(); ++index) {
-            const auto& time = input[index];
-            if (time.microseconds < 0 || time.microseconds >= 1'000'000)
-                return ReturnValue::failure(error::invalid_argument);
-            if (!std::in_range<time_t>(time.seconds))
-                return ReturnValue::failure(error::value_too_large);
-            times[index] = { static_cast<time_t>(time.seconds), time.microseconds * 1000 };
-        }
+    if (timestamps) {
+        if (const auto status = read_vnode_times(memory_, args[1], times))
+            return ReturnValue::failure(status);
     } else if (change_acl && args[4] > 1) {
         auto supplied = bsd::file_security::GuestFileSecurity::read(memory_, args[4]);
         if (supplied.error)
@@ -1565,7 +1607,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
 
     const auto uid = process_->effective_uid;
     const bool owner = uid == 0 || uid == metadata->owner;
-    constexpr std::uint32_t immutable_or_append = 0x0006'0006U;
     const auto check = [&](std::string_view operation) {
         return check_seatbelt_fd_locked(label, operation, opened);
     };
@@ -1574,17 +1615,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
     if (timestamps) {
         if (const auto denied = check("file-write-times"))
             return ReturnValue::failure(denied);
-        if ((metadata->flags & immutable_or_append) != 0)
-            return ReturnValue::failure(error::operation_not_permitted);
-        if (args[1] == 0) {
-            if (!owner && !guest_vnode_allows(*metadata, W_OK))
-                return ReturnValue::failure(error::permission_denied);
-            times.fill({ now.seconds, now.nanoseconds / 1000 * 1000 });
-        } else if (!owner) {
-            return ReturnValue::failure(error::operation_not_permitted);
-        }
-        if (::futimens(descriptor, times.data()) != 0)
-            return ReturnValue::failure(file_error());
+        return set_vnode_times_locked(*metadata, times, args[1] == 0, linked);
     } else {
         const auto requested_uid = static_cast<std::uint32_t>(args[1]);
         const auto requested_gid = static_cast<std::uint32_t>(args[2]);
@@ -1674,7 +1705,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     const bool descriptor_form =
         number == 95 || number == 123 || number == 124 || number == 201;
     const bool change_mode = number == 15 || number == 124;
-    const bool change_owner = number == 16 || number == 123;
+    const bool owner_no_follow = number == darwin::syscall::change_owner_no_follow;
+    const bool change_owner = number == 16 || number == 123 || owner_no_follow;
+    const bool change_times = number == darwin::syscall::update_file_times;
     const bool truncate = number == 200 || number == 201;
     const auto fd = signed_word(args[0]);
     const auto file = files_.find(fd);
@@ -1710,11 +1743,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     const auto registry = shared_state_->guest_file_generation_registry;
     const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
-    const bool follows = change_mode || change_owner || truncate;
+    const bool follows = change_mode || (change_owner && !owner_no_follow) ||
+                         change_times || truncate;
     const auto host = descriptor_form ? file->second.path
                                       : resolve_guest_path(*path, follows);
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
+    if (owner_no_follow || change_times) {
+        if (const auto status = check_guest_search_locked(host))
+            return ReturnValue::failure(status);
+    }
     const bool writable = writable_guest_path(host);
     const auto check_path = [&](std::string_view operation, const std::filesystem::path& object) {
         if (!label)
@@ -1797,7 +1835,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
 
     if (!writable)
         return ReturnValue::failure(readonly_filesystem);
-    if (number == 10 || number == 15 || number == 16) {
+    if (number == 10 || number == 15 || number == 16 || owner_no_follow) {
         const std::scoped_lock socket_lock { shared_state_->socket_mutex };
         const auto key = host.generic_string();
         auto& nodes = shared_state_->unix_socket_nodes;
@@ -1813,7 +1851,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             if (number == 15)
                 return ReturnValue::failure(socket->second.change_mode(
                     uid, static_cast<std::uint32_t>(args[1])));
-            if (number == 16)
+            if (change_owner)
                 return ReturnValue::failure(socket->second.change_owner(uid,
                     gid, static_cast<std::uint32_t>(args[1]),
                     static_cast<std::uint32_t>(args[2])));
@@ -1854,7 +1892,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         args[1] > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
         return ReturnValue::failure(error::invalid_argument);
     const std::string_view operation = change_mode ? "file-write-mode"
-        : change_owner ? "file-write-owner" : truncate ? "file-write-data"
+        : change_owner ? "file-write-owner" : change_times ? "file-write-times"
+        : truncate ? "file-write-data"
         : (number == 10 || number == 137) ? "file-write-unlink" : "file-write-create";
     const auto denied = descriptor_form
         ? check_seatbelt_fd_locked(label, operation, file->second)
@@ -1866,6 +1905,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     // Path calls anchor the final component before reading or changing it.
     Descriptor opened;
     int host_fd;
+    struct stat path_status { };
+    bool link_vnode = false;
     if (descriptor_form) {
         host_fd = file->second.descriptor();
     } else {
@@ -1910,6 +1951,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             registry->publish_subtree_create(host);
             return { };
         default:
+            if (owner_no_follow) {
+                if (::fstatat(parent, name, &path_status, AT_SYMLINK_NOFOLLOW) != 0)
+                    return ReturnValue::failure(file_error());
+                if (S_ISLNK(path_status.st_mode)) {
+                    link_vnode = true;
+                    host_fd = -1;
+                    break;
+                }
+            }
             opened.reset(::openat(parent, name,
                 O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK |
                     (truncate ? O_WRONLY : O_RDONLY)));
@@ -1930,14 +1980,28 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         return { };
     }
 
-    auto metadata = hfs_metadata_.query(host, true, false, host_fd);
+    const auto metadata = guest_vnode_metadata_locked(host, !link_vnode, host_fd);
     if (!metadata)
-        return ReturnValue::failure(error::io);
-    auto& update =
-        shared_state_->hfs_metadata_overrides[metadata->host_identity];
-    hfs::MetadataProvider::apply_override(*metadata, update);
+        return ReturnValue::failure(link_vnode ? file_error() : error::io);
+    const hfs::HostIdentity anchored_identity {
+        static_cast<std::uint64_t>(path_status.st_dev),
+        static_cast<std::uint64_t>(path_status.st_ino),
+    };
+    if (link_vnode && (metadata->object_type != 5U || metadata->host_identity != anchored_identity))
+        return ReturnValue::failure(error::no_entry);
+    if (change_times) {
+        std::array<timespec, 2> times { };
+        if (const auto status = read_vnode_times(memory_, args[1], times))
+            return ReturnValue::failure(status);
+        return set_vnode_times_locked(*metadata, times, args[1] == 0, host);
+    }
     const auto uid = process_->effective_uid;
-    if (uid != 0 && uid != metadata->owner)
+    const auto owner = static_cast<std::uint32_t>(args[1]);
+    const auto group = static_cast<std::uint32_t>(args[2]);
+    if (change_owner && owner == UINT32_MAX && group == UINT32_MAX)
+        return { };
+    if ((uid != 0 && uid != metadata->owner) ||
+        (change_owner && (metadata->flags & immutable_or_append) != 0))
         return ReturnValue::failure(error::operation_not_permitted);
     if (change_mode && (static_cast<std::uint32_t>(args[1]) & ~metadata->mode & 06000U) != 0) {
         const auto status = descriptor_form
@@ -1946,18 +2010,23 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         if (status != 0)
             return ReturnValue::failure(status);
     }
+    if (change_owner && uid != 0) {
+        if (owner != UINT32_MAX && owner != uid)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (group != UINT32_MAX && group != metadata->group && group != process_->effective_gid) {
+            bool member = false;
+            for (std::uint32_t index = 0; index < process_->groups.count(); ++index)
+                member |= process_->groups.at(index, process_->effective_gid) == group;
+            if (!member)
+                return ReturnValue::failure(error::operation_not_permitted);
+        }
+    }
+    auto& update = shared_state_->hfs_metadata_overrides[metadata->host_identity];
     update.observe(*metadata);
     if (change_mode) {
         update.mode = (metadata->mode & ~07777U) |
                       (static_cast<std::uint32_t>(args[1]) & 07777U);
     } else if (change_owner) {
-        const auto owner = static_cast<std::uint32_t>(args[1]);
-        const auto group = static_cast<std::uint32_t>(args[2]);
-        if (uid != 0 && ((owner != UINT32_MAX && owner != uid) ||
-                            (group != UINT32_MAX && group != metadata->group &&
-                                group != process_->effective_gid))) {
-            return ReturnValue::failure(error::operation_not_permitted);
-        }
         if (owner != UINT32_MAX)
             update.owner = owner;
         if (group != UINT32_MAX)
@@ -1965,10 +2034,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         if (uid != 0)
             update.mode = metadata->mode & ~06000U;
     }
-    update.change_time =
-        bsd_support::guest_filesystem_timestamp(shared_state_->clock);
-    static_cast<void>(
-        hfs::MetadataProvider::persist_override(*metadata, update));
+    if (hfs::MetadataProvider::persist_override(*metadata, update)) {
+        const auto after = hfs_metadata_.query(host, true, false, host_fd);
+        if (after)
+            update.observe(*after);
+    }
+    update.change_time = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
+    shared_state_->note_io_event_transition();
     return { };
 }
 
