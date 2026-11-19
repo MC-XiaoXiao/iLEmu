@@ -868,7 +868,7 @@ namespace {
 
     void populate_matching_services_locked(KernelSharedState& shared_state,
         std::span<const std::byte> matching,
-        std::deque<std::uint32_t>& services, bool native_hid_event_service = false)
+        std::deque<std::uint32_t>& services, bool native_64 = false)
     {
         if (const auto bsd_name =
                 serialized_matching_string(matching, bsd_name_property)) {
@@ -906,19 +906,22 @@ namespace {
             services.push_back(
                 kernel_iokit::DiagnosticDataService::ensure_locked(shared_state));
         }
-        if (kernel_iokit::graphics::matches_service(matching) &&
+        const auto native_agx =
+            native_64 && shared_state.graphics_accelerator ==
+                             GraphicsAcceleratorKind::PowerVrG6430;
+        if (kernel_iokit::graphics::matches_service(matching, native_agx) &&
             shared_state.graphics_accelerator !=
                 GraphicsAcceleratorKind::MbxLite &&
             !shared_state.graphics_driver_bundle.empty()) {
             const auto platform_expert =
                 ensure_platform_expert_service_locked(shared_state);
             services.push_back(kernel_iokit::graphics::ensure_service_locked(
-                shared_state, platform_expert));
+                shared_state, platform_expert, native_agx));
         }
         if (kernel_iokit::hid::matches_service(matching)) {
             const auto platform_expert =
                 ensure_platform_expert_service_locked(shared_state);
-            if (native_hid_event_service) {
+            if (native_64) {
                 for (const auto keyboard : { false, true }) {
                     const auto service =
                         kernel_iokit::hid::ensure_arm64_service_locked(

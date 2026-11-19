@@ -6,6 +6,7 @@
 #include "../mach/transport/kernel_reply.hpp"
 #include "connect_method.hpp"
 #include "device_tree.hpp"
+#include "graphics/device_client.hpp"
 #include "hid/arm64.hpp"
 
 #include "foundation/address_space64.hpp"
@@ -247,6 +248,16 @@ namespace {
                    : service->second.user_client_kind;
     }
 
+    bool handles_client(const KernelSharedState& state, UserClient kind)
+    {
+        return kind == UserClient::Display ||
+               kind == UserClient::HidEventService ||
+               (kind == UserClient::CoreSurface && state.arm64_display) ||
+               (kind == UserClient::GraphicsAccelerator &&
+                   state.graphics_accelerator ==
+                       GraphicsAcceleratorKind::PowerVrG6430);
+    }
+
     void property_reply(KernelSharedState& state, Message& request,
         std::uint32_t id, std::vector<std::byte> contents)
     {
@@ -371,11 +382,16 @@ namespace {
             }
             return;
         }
-        const auto expected = kind == UserClient::Display
-                                  ? iokit_abi::mobile_framebuffer_service_type
-                                  : iokit_abi::core_surface_root_service_type;
+        auto expected = iokit_abi::core_surface_root_service_type;
+        if (kind == UserClient::Display)
+            expected = iokit_abi::mobile_framebuffer_service_type;
+        else if (kind == UserClient::GraphicsAccelerator)
+            expected = graphics::arm64_device_connection_type;
         if (type != expected) {
-            port_reply(state, request, id, 0, iokit_abi::bad_argument);
+            const auto error = kind == UserClient::GraphicsAccelerator
+                                   ? iokit_abi::unsupported
+                                   : iokit_abi::bad_argument;
+            port_reply(state, request, id, 0, error);
             return;
         }
         const auto object = state.allocate_mach_object();
@@ -508,6 +524,14 @@ namespace {
             result = display::MethodResult { hid_result.return_code,
                 std::move(hid_result.scalar_output),
                 std::move(hid_result.inband_output) };
+        } else if (kind == UserClient::GraphicsAccelerator) {
+            auto device_result = graphics::dispatch_arm64_device_method_locked(
+                memory, state, message.destination, request->selector, scalars,
+                request->inband_input, request->scalar_output_capacity,
+                output_capacity);
+            result = display::MethodResult { device_result.return_code,
+                std::move(device_result.scalar_output),
+                std::move(device_result.inband_output) };
         } else {
             const auto main =
                 state.iokit_connections.at(message.destination).service_port ==
@@ -640,16 +664,13 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         }
         const auto kind = service->second.user_client_kind;
         if (id == static_cast<std::uint32_t>(Routine::ServiceOpenExtended) &&
-            (kind == UserClient::Display ||
-                kind == UserClient::HidEventService ||
-                (kind == UserClient::CoreSurface && state.arm64_display))) {
+            handles_client(state, kind)) {
             open_user_client(state, process, request, id, kind);
             return true;
         }
     }
     const auto kind = connection_kind(state, process, object);
-    if (kind != UserClient::Display && kind != UserClient::HidEventService &&
-        !(kind == UserClient::CoreSurface && state.arm64_display))
+    if (!handles_client(state, kind))
         return false;
     if (kind == UserClient::HidEventService &&
         hid::dispatch_arm64_request_locked(memory, state, process, request, id))
@@ -667,6 +688,8 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             display::close_connection_locked(state, object);
         else if (kind == UserClient::HidEventService)
             hid::close_arm64_connection_locked(memory, state, object);
+        else if (kind == UserClient::GraphicsAccelerator)
+            graphics::close_arm64_device_locked(memory, state, object);
         else
             state.arm64_display->close_surface_client(
                 memory, process.pid, object);

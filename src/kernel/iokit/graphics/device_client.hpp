@@ -6,7 +6,13 @@
 
 #include "kernel/kernel_iokit_graphics.hpp"
 
+namespace ilemu {
+class AddressSpace64;
+}
+
 namespace ilemu::kernel_iokit::graphics {
+
+inline constexpr std::uint32_t arm64_device_connection_type = 1;
 
 // The struct-method ABI is negotiated by IOAccelDevice's initial mapping
 // request. Legacy clients share selector numbers but use a different layout.
@@ -18,5 +24,17 @@ namespace ilemu::kernel_iokit::graphics {
     std::span<const std::byte> inband_input,
     std::uint32_t scalar_output_capacity,
     std::uint32_t inband_output_capacity);
+
+[[nodiscard]] MethodResult dispatch_arm64_device_method_locked(
+    AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t connection_object, std::uint32_t selector,
+    std::span<const std::uint64_t> scalar_input,
+    std::span<const std::byte> inband_input,
+    std::uint32_t scalar_output_capacity, std::uint32_t inband_output_capacity);
+
+void close_arm64_device_locked(AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t connection_object);
+
+void retire_arm64_devices_locked(KernelSharedState& state, std::uint32_t pid);
 
 } // namespace ilemu::kernel_iokit::graphics

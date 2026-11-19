@@ -5,8 +5,9 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "bsd/security/extensions.hpp"
-#include "foundation/darwin_errno.hpp"
 #include "foundation/address_space64.hpp"
+#include "foundation/darwin_errno.hpp"
+#include "iokit/graphics/device_client.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/kevent_notifications.hpp"
@@ -242,6 +243,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     update_process_image(request);
 
     std::lock_guard lock { shared_state_->mach_mutex };
+    kernel_iokit::graphics::retire_arm64_devices_locked(*shared_state_, pid());
     std::vector<std::uint32_t> obsolete;
     const auto& registry = shared_state_->task_thread_port_objects;
     if (const auto task = registry.find(process_->pid);
@@ -515,6 +517,7 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
         : record.exit_status << 8U;
     if (shared_state_->sandbox_extensions)
         shared_state_->sandbox_extensions->exit_process(process_->pid);
+    kernel_iokit::graphics::retire_arm64_devices_locked(*shared_state_, pid());
     shared_state_->cancel_mach_sends_locked(process_->pid);
     mach_support::terminate_task_ipc_space_locked(*shared_state_, process_->pid);
     shared_state_->note_io_event_transition();

@@ -23,13 +23,17 @@ struct ProcessContext;
 namespace kernel_iokit::graphics {
 
     inline constexpr std::string_view service_class { "IOAcceleratorES" };
+    inline constexpr std::string_view agx_g6430_service_class {
+        "AGXAcceleratorG3_B0"
+    };
 
-    [[nodiscard]] bool matches_service(std::span<const std::byte> matching);
+    [[nodiscard]] bool matches_service(
+        std::span<const std::byte> matching, bool native_agx = false);
 
     // The caller holds KernelSharedState::mach_mutex. The service is published
     // only by the device model that advertises this accelerator family.
-    [[nodiscard]] std::uint32_t ensure_service_locked(
-        KernelSharedState& state, std::uint32_t platform_expert_object);
+    [[nodiscard]] std::uint32_t ensure_service_locked(KernelSharedState& state,
+        std::uint32_t platform_expert_object, bool native_agx = false);
 
     struct MethodResult {
         std::uint32_t return_code { };

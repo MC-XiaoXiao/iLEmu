@@ -986,6 +986,7 @@ struct KernelSharedState {
         };
 
         std::map<std::uint32_t, MemoryMapping> memory_mappings;
+        std::uint64_t arm64_device_arena { };
         bool shared_created { };
         bool context_created { };
         // Connection object named by IOConnectAddClient.  The SGX shared
