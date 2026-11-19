@@ -35,4 +35,7 @@ inline constexpr std::string_view isolated_ipv6_stream_descriptor {
     std::string_view name,
     const KernelSharedState::NetworkInterface& interface);
 
+[[nodiscard]] std::vector<darwin::network::InterfaceSnapshot>
+snapshot_interfaces(const KernelSharedState& state);
+
 } // namespace ilemu::kernel_network

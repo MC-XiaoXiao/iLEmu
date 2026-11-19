@@ -190,6 +190,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_terminate(
         if (port != ipc::null_name)
             static_cast<void>(namespace_.deallocate(pid, port));
 
+        process_->thread_disk_io_policies.erase(object);
         shared_state_->cancel_mach_sends_locked(pid, current_thread_slot_);
         shared_state_->task_thread_port_objects.erase_slot(pid, current_thread_slot_);
         mach_support::terminate_receive_object_locked(*shared_state_, object);

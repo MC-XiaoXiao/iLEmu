@@ -177,10 +177,8 @@ struct ProcessContext {
         xnu::scheduler::default_base_priority
     };
     std::int32_t nice_value { };
-    // Darwin 9.3/10.0's iopolicysys(2) keeps the disk policy separately for
-    // the process and current thread. These are the old four-policy values;
-    // later XNU iotypes and policy values are intentionally not represented in
-    // this Guest ABI state.
+    // iopolicysys(2) tracks the disk policy separately for the process
+    // and each thread. Each guest ABI validates its supported policy values.
     std::uint32_t disk_io_policy { };
     std::map<std::uint32_t, std::uint32_t> thread_disk_io_policies;
     bool exited { };

@@ -9,9 +9,11 @@
 #include "foundation/darwin_errno.hpp"
 #include "foundation/output.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/kernel_network.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/virtual_udp_error.hpp"
 #include "network/darwin_network_abi.hpp"
+#include "network/darwin_route_socket.hpp"
 #include "network/darwin_socket_abi.hpp"
 
 #include <algorithm>
@@ -101,6 +103,37 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_fcntl(
     default:
         return ReturnValue::failure(error::invalid_argument);
     }
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_route_interfaces(
+    const Arguments& args)
+{
+    if (args[1] != 6)
+        return ReturnValue::failure(error::invalid_argument);
+    if (args[4] != 0 && args[5] != 0)
+        return ReturnValue::failure(error::operation_not_permitted);
+    const auto family = memory_.read32(args[0] + 12U);
+    const auto operation = memory_.read32(args[0] + 16U);
+    const auto index = memory_.read32(args[0] + 20U);
+    if (!family || !operation || !index)
+        return ReturnValue::failure(error::bad_address);
+    if (*operation != darwin::route::sysctl_interface_list)
+        return ReturnValue::failure(error::invalid_argument);
+
+    const auto capacity = args[3] != 0
+                            ? memory_.read64(args[3])
+                            : std::optional<std::uint64_t> { 0 };
+    if (!capacity)
+        return ReturnValue::failure(error::bad_address);
+    const auto records = darwin::network::make_route_interface_list(
+        kernel_network::snapshot_interfaces(*shared_state_),
+        static_cast<std::uint8_t>(*family), *index);
+    const auto fits = args[2] == 0 || *capacity >= records.size();
+    if (fits && args[2] != 0 && !memory_.copy_to_user(args[2], records))
+        return ReturnValue::failure(error::bad_address);
+    if (args[3] != 0 && !memory_.write64(args[3], fits ? records.size() : 0))
+        return ReturnValue::failure(error::bad_address);
+    return fits ? ReturnValue { } : ReturnValue::failure(error::no_memory);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(

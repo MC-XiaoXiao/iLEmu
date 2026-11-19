@@ -116,6 +116,18 @@ namespace kernel_network {
         }
         return result;
     }
+    std::vector<darwin::network::InterfaceSnapshot> snapshot_interfaces(
+        const KernelSharedState& state)
+    {
+        std::lock_guard lock { state.network_mutex };
+        std::vector<darwin::network::InterfaceSnapshot> interfaces;
+        interfaces.reserve(state.network_interfaces.size());
+        for (const auto& [name, interface] : state.network_interfaces)
+            interfaces.push_back(make_interface_snapshot(name, interface));
+        std::ranges::sort(interfaces, {},
+            &darwin::network::InterfaceSnapshot::index);
+        return interfaces;
+    }
 } // namespace kernel_network
 
 void CompatibilityKernel::set_host_network_policy(HostNetworkPolicy policy)

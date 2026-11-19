@@ -186,6 +186,7 @@ private:
     ReturnValue getdirentries64(const Arguments& args);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
+    ReturnValue sysctl_route_interfaces(const Arguments& args);
     ReturnValue socket_fcntl(const Arguments& args);
     [[nodiscard]] std::optional<std::int64_t> socket_kevent_ready(int fd, bool read) const;
     ReturnValue kqueue();
@@ -222,6 +223,7 @@ private:
     ReturnValue mmap(const Arguments& args);
     ReturnValue sysctl(const Arguments& args);
     ReturnValue sysctl_thread_name(const Arguments& args);
+    ReturnValue iopolicysys(const Arguments& args);
     ReturnValue set_thread_name(std::uint64_t address, std::uint64_t length);
     ReturnValue bsdthread_create(const Arguments& args);
     ReturnValue bsdthread_terminate(const Arguments& args);

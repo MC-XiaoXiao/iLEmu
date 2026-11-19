@@ -250,8 +250,10 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
                 obsolete.push_back(object);
         }
     }
-    for (const auto object : obsolete)
+    for (const auto object : obsolete) {
+        process_->thread_disk_io_policies.erase(object);
         mach_support::remove_port_object_locked(*shared_state_, object);
+    }
 }
 
 Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,

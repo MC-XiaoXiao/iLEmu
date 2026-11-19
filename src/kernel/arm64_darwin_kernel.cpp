@@ -5,6 +5,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "bsd/audit_session.hpp"
+#include "bsd/process/io_policy.hpp"
 #include "bsd/security/sandbox.hpp"
 #include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
@@ -23,6 +24,7 @@
 #include "mach/port/guarded.hpp"
 #include "mach/port/lifecycle.hpp"
 #include "mach/support.hpp"
+#include "network/darwin_route_socket.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -707,6 +709,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     const auto selector = memory_.read32(args[0] + 4U);
     if (!control || !selector)
         return ReturnValue::failure(error::bad_address);
+    if (*control == sysctl::control_network &&
+        *selector == darwin::route::protocol_family)
+        return sysctl_route_interfaces(args);
     if (*control == sysctl::control_kernel && *selector == kernel_thread_name &&
         args[1] == 2)
         return sysctl_thread_name(args);
@@ -907,6 +912,31 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_thread_name(
     return args[4] != 0U ? set_thread_name(args[4], args[5]) : ReturnValue { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::iopolicysys(
+    const Arguments& args)
+{
+    namespace policy = bsd::disk_io_policy;
+    const auto request = policy::copy_in(memory_, args[1]);
+    if (!request)
+        return ReturnValue::failure(error::bad_address);
+
+    std::optional<std::uint32_t> thread_object;
+    if (request->scope == policy::thread_scope) {
+        std::lock_guard lock { shared_state_->mach_mutex };
+        if (const auto object = current_thread_object(); object != ipc::null_name)
+            thread_object = object;
+    }
+    const auto command = static_cast<std::uint32_t>(args[0]);
+    const auto value = policy::apply(*process_, command, *request, thread_object,
+        policy::Abi::Darwin13);
+    if (!value)
+        return ReturnValue::failure(error::invalid_argument);
+    if (command == policy::get &&
+        !memory_.write32(args[1] + policy::policy_offset, *value))
+        return ReturnValue::failure(error::bad_address);
+    return { };
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     Cpu64& cpu, std::uint32_t number, const Arguments& args)
 {
@@ -1018,6 +1048,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                    ? ReturnValue { }
                    : ReturnValue::failure(error::permission_denied);
     }
+    case 36: // sync
+        // Guest HFS data and metadata changes go directly to the extracted
+        // backing tree, with no deferred guest volume writes to drain.
+        return { };
     case 39:
         return { process_->parent_pid };
     case 41: // dup
@@ -1055,6 +1089,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return set_login(args[0]);
     case 147: // setsid
         return create_session();
+    case 322:
+        return iopolicysys(args);
     case 327: // issetugid
         return { };
     case 334:

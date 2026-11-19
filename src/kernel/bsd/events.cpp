@@ -1657,23 +1657,9 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, darwin::error::operation_not_permitted);
                 return;
             }
-            std::vector<darwin::network::InterfaceSnapshot> interfaces;
-            {
-                std::lock_guard network_lock { shared_state_->network_mutex };
-                interfaces.reserve(shared_state_->network_interfaces.size());
-                for (const auto& [name, interface] :
-                    shared_state_->network_interfaces) {
-                    interfaces.push_back(
-                        kernel_network::make_interface_snapshot(
-                            name, interface));
-                }
-            }
-            std::sort(interfaces.begin(), interfaces.end(),
-                [](const auto& left, const auto& right) {
-                    return left.index < right.index;
-                });
             const auto records = darwin::network::make_route_interface_list(
-                interfaces, *address_family, *interface_index);
+                kernel_network::snapshot_interfaces(*shared_state_),
+                *address_family, *interface_index);
             const auto required = static_cast<std::uint32_t>(records.size());
             if (!memory_.write32(registers[3], required)) {
                 bsd_error(cpu, bsd_support::bad_address);
