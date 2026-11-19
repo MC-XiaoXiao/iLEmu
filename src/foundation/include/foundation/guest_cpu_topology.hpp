@@ -53,6 +53,7 @@ struct GuestCpuTopology {
     std::uint64_t isa_feature_mask { };
     std::array<GuestCpuCluster, maximum_clusters> clusters { };
     std::uint32_t cluster_count { };
+    std::uint32_t l2_cache_bytes { };
     std::uint64_t cache_topology_id { };
 
     [[nodiscard]] constexpr bool valid() const noexcept;
@@ -60,7 +61,8 @@ struct GuestCpuTopology {
     [[nodiscard]] static constexpr GuestCpuTopology symmetric_cores(
         std::uint32_t core_count, std::uint32_t frequency_hz,
         GuestCpuPerformanceClass performance_class,
-        std::uint64_t isa_feature_mask, std::uint64_t cache_topology_id);
+        std::uint64_t isa_feature_mask, std::uint64_t cache_topology_id,
+        std::uint32_t l2_cache_bytes = 0);
 
     [[nodiscard]] static constexpr GuestCpuTopology single_core(
         std::uint32_t frequency_hz, GuestCpuPerformanceClass performance_class,
@@ -112,13 +114,15 @@ constexpr bool GuestCpuTopology::valid() const noexcept
 constexpr GuestCpuTopology GuestCpuTopology::symmetric_cores(
     std::uint32_t core_count, std::uint32_t frequency_hz,
     GuestCpuPerformanceClass performance_class,
-    std::uint64_t isa_feature_mask, std::uint64_t cache_topology_id)
+    std::uint64_t isa_feature_mask, std::uint64_t cache_topology_id,
+    std::uint32_t l2_cache_bytes)
 {
     GuestCpuTopology topology;
     topology.physical_core_count = core_count;
     topology.logical_cpu_count = core_count;
     topology.isa_feature_mask = isa_feature_mask;
     topology.cluster_count = 1U;
+    topology.l2_cache_bytes = l2_cache_bytes;
     topology.cache_topology_id = cache_topology_id;
     topology.clusters[0] = GuestCpuCluster {
         .first_logical_cpu = 0U,

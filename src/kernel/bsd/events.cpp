@@ -2213,9 +2213,11 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 case darwin::sysctl::hardware_l2_settings:
                     value = 0;
                     break; // HW_L2SETTINGS
-                case darwin::sysctl::hardware_l2_cache_size:
-                    value = 1024U * 1024U;
+                case darwin::sysctl::hardware_l2_cache_size: {
+                    const auto l2 = device_model_.processor.topology.l2_cache_bytes;
+                    value = l2 != 0 ? l2 : 1024U * 1024U;
                     break; // HW_L2CACHESIZE
+                }
                 case darwin::sysctl::hardware_l3_settings:
                 case darwin::sysctl::hardware_l3_cache_size:
                     value = 0;

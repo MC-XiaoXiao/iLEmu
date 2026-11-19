@@ -72,6 +72,8 @@ namespace {
     constexpr std::uint32_t no_mac_policy = 103;
     constexpr std::uint32_t kernel_user_stack64 = 59;
     constexpr std::uint32_t kernel_thread_name = 71;
+    // Stable local number for XNU's named OID_AUTO quad-sized L2 cache leaf.
+    constexpr std::uint32_t hardware_l2_cache_size64 = 1007;
     // Stable local OID for XNU's dynamically registered VFS policy leaf.
     constexpr std::array vfs_no_remote_hang_oid { darwin::sysctl::control_vfs,
         darwin::sysctl::vfs_generic, 1000U };
@@ -1104,6 +1106,34 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (no_remote_hang)
         return sysctl_vfs_no_remote_hang(args);
 
+    if (*control == sysctl::control_hardware && args[1] == 2 &&
+        (*selector == sysctl::hardware_l2_cache_size ||
+            *selector == hardware_l2_cache_size64)) {
+        if (args[4] != 0)
+            return ReturnValue::failure(error::operation_not_permitted);
+        const auto cache = device_.processor.topology.l2_cache_bytes;
+        if (cache == 0)
+            return ReturnValue::failure(error::invalid_argument);
+        std::array<std::byte, sizeof(std::uint64_t)> bytes { };
+        encode(bytes, 0, cache);
+        const auto size = *selector == sysctl::hardware_l2_cache_size
+            ? sizeof(cache) : bytes.size();
+        const auto capacity = args[3] != 0 ? memory_.read64(args[3])
+                                          : std::optional<std::uint64_t> { 0 };
+        if (!capacity)
+            return ReturnValue::failure(error::bad_address);
+        const bool short_buffer = args[2] != 0 && *capacity < size;
+        if (args[2] != 0 && !short_buffer &&
+            !memory_.copy_to_user(args[2], std::span(bytes).first(size)))
+            return ReturnValue::failure(error::bad_address);
+        // Darwin 13's scalar copyout leaves a short buffer untouched.
+        // BSD sysctl returns the oldlenp copyout status even on ENOMEM.
+        if (args[3] != 0)
+            return memory_.write64(args[3], short_buffer ? 0 : size)
+                ? ReturnValue { } : ReturnValue::failure(error::bad_address);
+        return short_buffer ? ReturnValue::failure(error::no_memory) : ReturnValue { };
+    }
+
     std::array<std::byte, 40> numeric { };
     std::span<const std::byte> value;
     auto set_number = [&]<class Number>(Number number) {
@@ -1152,6 +1182,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         else if (name == "hw.cpusubtype")
             oid = sysctl::ObjectIdentifier { { sysctl::control_hardware, 1006 },
                 2 };
+        else if (name == "hw.l2cachesize")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_hardware, hardware_l2_cache_size64 }, 2
+            };
+        else if (name == "hw.l2cachesize_compat")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_hardware, sysctl::hardware_l2_cache_size }, 2
+            };
         else if (name == "kern.usrstack64")
             oid = sysctl::ObjectIdentifier {
                 { sysctl::control_kernel, kernel_user_stack64 }, 2
