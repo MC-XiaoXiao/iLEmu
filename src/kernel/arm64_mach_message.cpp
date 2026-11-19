@@ -20,6 +20,7 @@
 #include "mach/port/context.hpp"
 #include "mach/port/membership.hpp"
 #include "mach/port/notifications.hpp"
+#include "mach/port/peek.hpp"
 #include "mach/port/queries.hpp"
 #include "mach/support.hpp"
 #include "mach/task/exception_ports.hpp"
@@ -300,6 +301,9 @@ namespace {
             port_mig::Context::handles(id))
             return port_mig::Context::dispatch_locked(
                 state, request.destination, request);
+        if (id == port_mig::Peek::identifier &&
+            state.task_port_pids.contains(request.destination))
+            return port_mig::Peek::dispatch_arm64_locked(state, request);
         if (state.task_port_pids.contains(request.destination) &&
             port_mig::Queries::handles(id))
             return port_mig::Queries::dispatch_locked(

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -42,6 +43,12 @@ struct ReceivedMessage {
 [[nodiscard]] std::size_t receive_buffer_size(std::size_t message_size,
     std::uint32_t receive_options, DarwinVersion version);
 [[nodiscard]] std::size_t lp64_message_size(std::span<const std::byte> message);
+
+// Format-0 trailer fields through the 64-bit port context. Callers select
+// the prefix they are entitled to copy. A peek keeps the queued trailer size.
+[[nodiscard]] std::array<std::uint32_t, 15> format_zero_trailer(
+    const KernelSharedState::MachMessage& message, std::uint32_t sequence,
+    std::uint32_t advertised_size, std::uint64_t context = 0);
 
 // Converts a sender-form Mach header into receiver form and appends the
 // format-0 trailer requested through MACH_RCV_TRAILER_ELEMENTS.

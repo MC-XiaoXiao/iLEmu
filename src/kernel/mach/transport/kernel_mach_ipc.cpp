@@ -165,33 +165,24 @@ std::optional<ReceivedMessage> prepare_received_message(
     write_word(result.bytes, darwin::mig_wire::header_local_port_offset,
         destination_name);
 
-    write_word(result.bytes, aligned_size, 0); // MACH_MSG_TRAILER_FORMAT_0
-    write_word(result.bytes, aligned_size + 4U,
-        static_cast<std::uint32_t>(result.trailer_size));
-    if (result.trailer_size >= 12U) {
-        write_word(result.bytes, aligned_size + 8U, sequence_number);
-    }
-    if (result.trailer_size >= 20U) {
-        write_word(result.bytes, aligned_size + 12U, message.sender_uid);
-        // XNU kernel-originated messages carry KERNEL_SECURITY_TOKEN {0, 1}.
-        write_word(result.bytes, aligned_size + 16U,
-            message.sender_pid == 0U ? 1U : message.sender_gid);
-    }
-    if (result.trailer_size >= 52U) {
-        const auto& audit_token = message.sender_audit_token;
-        for (std::size_t index = 0; index < audit_token.size(); ++index) {
-            write_word(result.bytes, aligned_size + 20U + index * 4U,
-                audit_token[index]);
-        }
-    }
-    if (result.trailer_size >= 56U) {
-        write_word(result.bytes, aligned_size + 52U,
-            static_cast<std::uint32_t>(context));
-        if (result.trailer_size >= 60U)
-            write_word(result.bytes, aligned_size + 56U,
-                static_cast<std::uint32_t>(context >> 32U));
-    }
+    const auto trailer = format_zero_trailer(message, sequence_number,
+        static_cast<std::uint32_t>(result.trailer_size), context);
+    for (std::size_t index = 0; index < result.trailer_size / 4U; ++index)
+        write_word(result.bytes, aligned_size + index * 4U, trailer[index]);
     return result;
+}
+
+std::array<std::uint32_t, 15> format_zero_trailer(
+    const KernelSharedState::MachMessage& message, std::uint32_t sequence,
+    std::uint32_t advertised_size, std::uint64_t context)
+{
+    std::array<std::uint32_t, 15> trailer { 0U, advertised_size, sequence,
+        message.sender_uid, message.sender_pid == 0U ? 1U : message.sender_gid };
+    std::copy(message.sender_audit_token.begin(), message.sender_audit_token.end(),
+        trailer.begin() + 5);
+    trailer[13] = static_cast<std::uint32_t>(context);
+    trailer[14] = static_cast<std::uint32_t>(context >> 32U);
+    return trailer;
 }
 
 } // namespace ilemu::mach_ipc
