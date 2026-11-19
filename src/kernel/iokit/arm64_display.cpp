@@ -6,8 +6,11 @@
 #include "../mach/transport/kernel_reply.hpp"
 #include "connect_method.hpp"
 #include "device_tree.hpp"
+#include "display/backlight.hpp"
+#include "environment.hpp"
 #include "graphics/device_client.hpp"
 #include "hid/arm64.hpp"
+#include "power.hpp"
 
 #include "foundation/address_space64.hpp"
 #include "kernel/arm64_display_resources.hpp"
@@ -32,6 +35,12 @@ namespace {
         const std::array payload { 0U, 1U, error };
         static_cast<void>(
             mach_ipc::enqueue_kernel_reply_locked(state, request, id, payload));
+    }
+
+    bool is_complex(const Message& request)
+    {
+        return (read_little_word(request.bytes, header_bits_offset) &
+                   message_complex_bit) != 0;
     }
 
     bool port_reply(KernelSharedState& state, Message& request,
@@ -141,6 +150,75 @@ namespace {
                                               : std::span<const std::byte> { };
     }
 
+    std::string_view argument_string(std::span<const std::byte> bytes)
+    {
+        return { reinterpret_cast<const char*>(bytes.data()),
+            bytes.size() - 1 };
+    }
+
+    void register_interest(KernelSharedState& state,
+        const ProcessContext& process, Message& request, std::uint32_t id,
+        const KernelSharedState::IOKitService& service)
+    {
+        // Stock 11A470a's io_service_add_interest_notification_64 has one
+        // wake port, an inline interest string and packed 64-bit references.
+        using namespace iokit_abi::service_interest_notification;
+        constexpr auto type_count_offset = 52U;
+        const auto wake = request.port_transfers.size() == 1
+                              ? &request.port_transfers.front()
+                              : nullptr;
+        if (!is_complex(request) ||
+            read_little_word(request.bytes, complex_descriptor_count_offset) !=
+                request_descriptor_count ||
+            !wake || wake->descriptor_offset != complex_descriptor_base ||
+            wake->right != xnu::ipc::Right::Send ||
+            !state.mach_port_objects.contains(wake->object)) {
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+        }
+        const auto type = notification_argument(
+            request.bytes, type_count_offset, maximum_interest_name_size);
+        if (type.empty())
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+        const auto count_offset =
+            type_count_offset + 4U + ((type.size() + 3U) & ~3U);
+        const auto count = read_little_word(request.bytes, count_offset);
+        if (count > maximum_reference_count ||
+            count_offset + 4U + count * sizeof(std::uint64_t) !=
+                request.bytes.size())
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+
+        const auto interest = argument_string(type);
+        constexpr std::array<std::string_view, 5> supported_interests {
+            "IOGeneralInterest", "IOBusyInterest", "IOAppPowerStateInterest",
+            "IOConsoleSecurityInterest", "IOPriorityPowerStateInterest"
+        };
+        if (service.registry_path.starts_with("IODeviceTree:") ||
+            std::ranges::find(supported_interests, interest) ==
+                supported_interests.end())
+            return status_reply(state, request, id, iokit_abi::unsupported);
+
+        std::vector<std::uint64_t> references;
+        references.reserve(count);
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const auto offset =
+                count_offset + 4U + index * sizeof(std::uint64_t);
+            const auto low = read_little_word(request.bytes, offset);
+            const auto high = read_little_word(request.bytes, offset + 4U);
+            references.emplace_back(low | (std::uint64_t { high } << 32U));
+        }
+        const auto notifier = state.allocate_mach_object();
+        if (!state.mach_port_objects.create(notifier))
+            return status_reply(state, request, id, iokit_abi::no_memory);
+        const auto wake_object = wake->object;
+        mach_support::retain_kernel_send_right_locked(state, wake_object);
+        state.iokit_interest_notifications.emplace(notifier,
+            KernelSharedState::IOKitInterestNotification { process.pid,
+                wake_object, std::string { interest }, std::move(references),
+                request.destination, true });
+        if (!port_reply(state, request, id, notifier))
+            mach_support::terminate_receive_object_locked(state, notifier);
+    }
+
     void match_with_notification(KernelSharedState& state,
         const ProcessContext& process, Message& request, std::uint32_t id,
         bool out_of_line)
@@ -223,11 +301,11 @@ namespace {
         if (request.destination != mach_task_identity::initial_io_master_name)
             return status_reply(state, request, id, iokit_abi::not_privileged);
 
-        const std::string_view name {
-            reinterpret_cast<const char*>(path.data()), path.size() - 1U
-        };
+        const auto name = argument_string(path);
         auto object = find_registry_path_locked(state, name);
-        if (object == 0) {
+        if (object == 0 && name == power_root_path)
+            object = ensure_power_root_service_locked(state);
+        else if (object == 0) {
             static_cast<void>(matching_services_locked(state, path));
             object = find_registry_path_locked(state, name);
         }
@@ -252,6 +330,7 @@ namespace {
     {
         return kind == UserClient::Display ||
                kind == UserClient::HidEventService ||
+               kind == UserClient::PowerRoot ||
                (kind == UserClient::CoreSurface && state.arm64_display) ||
                (kind == UserClient::GraphicsAccelerator &&
                    state.graphics_accelerator ==
@@ -288,23 +367,73 @@ namespace {
     }
 
     void registry_property(KernelSharedState& state, Message& request,
-        const KernelSharedState::IOKitService& service, std::uint32_t id)
+        std::uint32_t id, bool recursively)
     {
-        const auto bytes = inline_argument(request, 128);
-        if (bytes.empty() || bytes.back() != std::byte { }) {
+        constexpr auto arguments = xnu::mig::device::
+            io_registry_entry_get_property_recursively_arguments;
+        std::string_view plane;
+        std::uint32_t options = 0;
+        auto name = inline_argument(request, arguments[2].wire_size);
+        if (recursively) {
+            const auto plane_bytes = notification_argument(request.bytes,
+                arguments[1].request_count_offset, arguments[1].wire_size);
+            if (plane_bytes.empty())
+                return status_reply(
+                    state, request, id, darwin::mig::bad_arguments);
+            plane = argument_string(plane_bytes);
+            // MIG places a string offset/count pair after each aligned string.
+            const auto name_count_offset = arguments[1].request_offset +
+                                           ((plane_bytes.size() + 3U) & ~3U) +
+                                           4U;
+            name = notification_argument(
+                request.bytes, name_count_offset, arguments[2].wire_size);
+            const auto options_offset =
+                name_count_offset + 4U + ((name.size() + 3U) & ~3U);
+            if (name.empty() || request.bytes.size() != options_offset + 4U)
+                return status_reply(
+                    state, request, id, darwin::mig::bad_arguments);
+            options = read_little_word(request.bytes, options_offset);
+        }
+        if (is_complex(request) || name.empty() ||
+            name.back() != std::byte { }) {
             status_reply(state, request, id, darwin::mig::bad_arguments);
             return;
         }
-        const std::string_view name {
-            reinterpret_cast<const char*>(bytes.data()), bytes.size() - 1U
-        };
-        auto contents = serialize_service_property_locked(service, name);
+        auto contents = serialize_registry_property_locked(
+            state, request.destination, argument_string(name), plane, options);
         if (contents.empty()) {
             status_reply(state, request, id, iokit_abi::not_found);
             return;
         }
 
         property_reply(state, request, id, std::move(contents));
+    }
+
+    void set_registry_properties(KernelSharedState& state, Message& request,
+        std::uint32_t id, KernelSharedState::IOKitService& service)
+    {
+        // 56 bytes on the LP64 wire; the transport compacts its OOL descriptor.
+        constexpr auto count_offset = 48U;
+        if (!is_complex(request) || request.bytes.size() != count_offset + 4U ||
+            read_little_word(request.bytes, complex_descriptor_count_offset) !=
+                1 ||
+            request.ool_payloads.size() != 1 ||
+            request.ool_payloads.front().descriptor_offset !=
+                complex_descriptor_base) {
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+        }
+        const auto& data = request.ool_payloads.front().bytes;
+        if (data.size() != read_little_word(request.bytes, count_offset))
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+        auto result = iokit_abi::unsupported;
+        if (service.properties.contains("backlight-control"))
+            result = BacklightControl::set_properties(state, service, data);
+        else if (service.user_client_kind == UserClient::AmbientLightHid)
+            result =
+                environment::set_hid_properties_locked(state, service, data);
+        const std::array payload { 0U, 1U, iokit_abi::success, result };
+        static_cast<void>(
+            mach_ipc::enqueue_kernel_reply_locked(state, request, id, payload));
     }
 
     void conforms_to(KernelSharedState& state, Message& request,
@@ -359,25 +488,34 @@ namespace {
         UserClient kind)
     {
         using namespace iokit_abi::service_open_extended;
-        if (request.bytes.size() < connect_type_offset + connect_type_size ||
-            (read_little_word(request.bytes, header_bits_offset) &
-                message_complex_bit) == 0 ||
+        // Stock IOServiceOpen uses a 12-byte task-port and 16-byte OOL
+        // descriptor. Copyin compacts the latter before IOKit receives it.
+        constexpr auto properties_count_offset = 72U;
+        if (request.bytes.size() != properties_count_offset + 4U ||
+            !is_complex(request) ||
             read_little_word(request.bytes, complex_descriptor_count_offset) !=
-                request_descriptor_count) {
+                request_descriptor_count ||
+            request.port_transfers.size() != 1 ||
+            request.ool_payloads.size() != 1 ||
+            request.ool_payloads.front().descriptor_offset !=
+                descriptor_offset(1) ||
+            request.ool_payloads.front().bytes.size() !=
+                read_little_word(request.bytes, properties_count_offset)) {
             status_reply(state, request, id, darwin::mig::bad_arguments);
             return;
         }
         const auto type = read_little_word(request.bytes, connect_type_offset);
-        const auto task = state.task_port_pids.find(
-            mach_task_identity::control_port_locked(state, process));
-        const auto owner = std::find_if(request.port_transfers.begin(),
-            request.port_transfers.end(), [&](const auto& port) {
-                return port.descriptor_offset == complex_descriptor_base &&
-                       task != state.task_port_pids.end() &&
-                       port.object == task->first;
-            });
-        if (owner == request.port_transfers.end()) {
+        const auto& owner = request.port_transfers.front();
+        if (owner.descriptor_offset != complex_descriptor_base ||
+            owner.right != xnu::ipc::Right::Send ||
+            owner.object !=
+                mach_task_identity::control_port_locked(state, process)) {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
+            return;
+        }
+        if (!handles_client(state, kind) ||
+            !request.ool_payloads.front().bytes.empty()) {
+            port_reply(state, request, id, 0, iokit_abi::unsupported);
             return;
         }
         // N51 IOSurfaceCreateMachPort opens IOCoreSurfaceRoot with the
@@ -409,6 +547,8 @@ namespace {
         } else if (type !=
                    (kind == UserClient::Display
                            ? iokit_abi::mobile_framebuffer_service_type
+                       : kind == UserClient::PowerRoot
+                           ? iokit_abi::power_root_service_type
                            : iokit_abi::core_surface_root_service_type)) {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
             return;
@@ -438,6 +578,15 @@ namespace {
         const auto error = [](std::uint32_t value) {
             return display::MethodResult { value, { }, { } };
         };
+        // IOMobileFramebufferGetID reads one scalar from selector 7. The
+        // virtual panel's service object is stable across connections.
+        constexpr std::uint32_t get_display_id = 7;
+        if (request.selector == get_display_id) {
+            if (!no_inputs || request.scalar_output_capacity < 1)
+                return error(iokit_abi::bad_argument);
+            return display::MethodResult { iokit_abi::success,
+                { state.iokit_connections.at(connection).service_port }, { } };
+        }
         switch (static_cast<Selector>(request.selector)) {
         case Selector::GetLayerDefaultSurface:
             if (!no_inputs || request.scalar_output_capacity < 1)
@@ -551,7 +700,7 @@ namespace {
             result = display::MethodResult { device_result.return_code,
                 std::move(device_result.scalar_output),
                 std::move(device_result.inband_output) };
-        } else {
+        } else if (kind == UserClient::Display) {
             const auto main =
                 state.iokit_connections.at(message.destination).service_port ==
                 state.mobile_framebuffer_service;
@@ -596,6 +745,7 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     constexpr std::uint32_t matching_service_ool = 2874;
     constexpr std::uint32_t set_notification_port_lp64 = 2867;
     constexpr std::uint32_t matching_notification_lp64 = 2868;
+    constexpr std::uint32_t interest_notification_lp64 = 2869;
     constexpr std::uint32_t matching_notification_ool_lp64 = 2870;
     const auto id = read_little_word(request.bytes, header_identifier_offset);
     const auto object = request.destination;
@@ -603,6 +753,17 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         (object == mach_task_identity::initial_io_master_name ||
             state.iokit_services.contains(object))) {
         registry_entry_from_path(state, request, id);
+        return true;
+    }
+    if (id == static_cast<std::uint32_t>(Routine::RegistryGetRootEntry) &&
+        (object == mach_task_identity::initial_io_master_name ||
+            state.iokit_services.contains(object))) {
+        if (request.bytes.size() != message_header_size || is_complex(request))
+            status_reply(state, request, id, darwin::mig::bad_arguments);
+        else if (object != mach_task_identity::initial_io_master_name)
+            status_reply(state, request, id, iokit_abi::not_privileged);
+        else
+            port_reply(state, request, id, state.iokit_registry_root_object);
         return true;
     }
     if (id == static_cast<std::uint32_t>(Routine::ConnectMethod) &&
@@ -650,15 +811,29 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         }
         return true;
     }
+    constexpr auto property =
+        static_cast<std::uint32_t>(Routine::RegistryEntryGetProperty);
+    constexpr auto recursive_property = device_mig::id(
+        device_mig::Routine::io_registry_entry_get_property_recursively);
     const auto service = state.iokit_services.find(object);
+    if ((id == property || id == recursive_property) &&
+        (service != state.iokit_services.end() ||
+            object == state.iokit_registry_root_object)) {
+        registry_property(state, request, id, id == recursive_property);
+        return true;
+    }
     if (service != state.iokit_services.end()) {
         if (id == device_mig::id(device_mig::Routine::io_object_conforms_to)) {
             conforms_to(state, request, service->second, id);
             return true;
         }
         if (id ==
-            static_cast<std::uint32_t>(Routine::RegistryEntryGetProperty)) {
-            registry_property(state, request, service->second, id);
+            static_cast<std::uint32_t>(Routine::RegistryEntrySetProperties)) {
+            set_registry_properties(state, request, id, service->second);
+            return true;
+        }
+        if (id == interest_notification_lp64) {
+            register_interest(state, process, request, id, service->second);
             return true;
         }
         if (id == device_mig::id(
@@ -682,8 +857,7 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             return true;
         }
         const auto kind = service->second.user_client_kind;
-        if (id == static_cast<std::uint32_t>(Routine::ServiceOpenExtended) &&
-            handles_client(state, kind)) {
+        if (id == static_cast<std::uint32_t>(Routine::ServiceOpenExtended)) {
             open_user_client(state, process, request, id, kind);
             return true;
         }
@@ -715,7 +889,7 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             hid::close_arm64_connection_locked(memory, state, object);
         else if (kind == UserClient::GraphicsAccelerator)
             graphics::close_arm64_device_locked(memory, state, object);
-        else
+        else if (kind == UserClient::CoreSurface)
             state.arm64_display->close_surface_client(
                 memory, process.pid, object);
         state.iokit_connections.erase(object);

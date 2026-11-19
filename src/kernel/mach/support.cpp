@@ -705,7 +705,12 @@ namespace mach_support {
         state.iokit_audio_connections.erase(object);
         state.iokit_mbx_connections.erase(object);
         state.iokit_services.erase(object);
-        state.iokit_interest_notifications.erase(object);
+        if (auto registration =
+                state.iokit_interest_notifications.extract(object);
+            !registration.empty() && registration.mapped().holds_wake_port) {
+            release_kernel_send_right_locked(
+                state, registration.mapped().wake_port);
+        }
         if (state.mobile_framebuffer_service == object) {
             state.mobile_framebuffer_service = 0;
         }

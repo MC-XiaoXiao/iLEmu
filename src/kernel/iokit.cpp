@@ -18,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string>
@@ -485,6 +486,8 @@ namespace {
             return "ambient-light-hid";
         case KernelSharedState::IOKitUserClientKind::HidEventService:
             return "hid-event-service";
+        case KernelSharedState::IOKitUserClientKind::PowerRoot:
+            return "power-root";
         case KernelSharedState::IOKitUserClientKind::None:
             break;
         }
@@ -870,6 +873,15 @@ namespace {
         std::span<const std::byte> matching,
         std::deque<std::uint32_t>& services, bool native_64 = false)
     {
+        if (native_64 &&
+            serialized_matching_string(matching, "IOProviderClass") ==
+                kernel_iokit::power_root_class) {
+            if (const auto root =
+                    kernel_iokit::ensure_power_root_service_locked(
+                        shared_state))
+                services.push_back(root);
+            return;
+        }
         if (const auto bsd_name =
                 serialized_matching_string(matching, bsd_name_property)) {
             if (shared_state.wifi_service_available) {
@@ -1135,13 +1147,76 @@ std::deque<std::uint32_t> kernel_iokit::matching_services_locked(
     return services;
 }
 
-std::vector<std::byte> kernel_iokit::serialize_service_property_locked(
-    const KernelSharedState::IOKitService& service, std::string_view name)
+std::vector<std::byte> kernel_iokit::serialize_registry_property_locked(
+    const KernelSharedState& state, std::uint32_t object, std::string_view name,
+    std::string_view plane, std::uint32_t options)
 {
-    const auto found = service.properties.find(std::string { name });
-    return found == service.properties.end()
-               ? std::vector<std::byte> { }
-               : serialize_property(found->second);
+    constexpr std::uint32_t iterate_recursively = 1U;
+    constexpr std::uint32_t iterate_parents = 2U;
+    const std::string key { name };
+    const auto property = [&key](const auto& properties) {
+        const auto found = properties.find(key);
+        return found == properties.end() ? std::vector<std::byte> { }
+                                         : serialize_property(found->second);
+    };
+    const auto belongs_to_plane = [&](std::uint32_t entry,
+                                      const auto& service) {
+        if (entry == state.iokit_registry_root_object)
+            return true;
+        const std::string_view path { service.registry_path };
+        const auto separator = path.find(':');
+        return separator == std::string_view::npos
+                   ? plane == "IOService"
+                   : path.substr(0, separator) == plane;
+    };
+    std::vector<std::uint32_t> pending { object };
+    std::set<std::uint32_t> visited;
+    while (!pending.empty()) {
+        const auto current = pending.back();
+        pending.pop_back();
+        if (!visited.insert(current).second)
+            continue;
+        if (current == state.iokit_registry_root_object) {
+            auto value = property(registry_root_properties(state));
+            if (!value.empty())
+                return value;
+        }
+        if (current == mach_task_identity::initial_io_registry_options_name) {
+            auto value = property(registry_options_properties(state));
+            if (!value.empty())
+                return value;
+        }
+        const auto service = state.iokit_services.find(current);
+        if (service != state.iokit_services.end()) {
+            auto value = property(service->second.properties);
+            if (!value.empty())
+                return value;
+        }
+        if ((options & iterate_recursively) == 0 || plane.empty() ||
+            (service != state.iokit_services.end() &&
+                !belongs_to_plane(current, service->second)))
+            continue;
+        if ((options & iterate_parents) != 0) {
+            if (service == state.iokit_services.end() ||
+                service->second.parent_object == 0)
+                continue;
+            const auto parent =
+                state.iokit_services.find(service->second.parent_object);
+            if (service->second.parent_object ==
+                    state.iokit_registry_root_object ||
+                (parent != state.iokit_services.end() &&
+                    belongs_to_plane(parent->first, parent->second)))
+                pending.push_back(service->second.parent_object);
+        } else {
+            for (auto child = state.iokit_services.rbegin();
+                child != state.iokit_services.rend(); ++child) {
+                if (child->second.parent_object == current &&
+                    belongs_to_plane(child->first, child->second))
+                    pending.push_back(child->first);
+            }
+        }
+    }
+    return { };
 }
 
 std::vector<std::byte> kernel_iokit::serialize_service_properties_locked(

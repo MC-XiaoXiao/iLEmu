@@ -207,7 +207,8 @@ void publish_firmware_device_tree_locked(
             std::erase_if(node.properties,
                 [](const auto& property) { return property.first != "name"; });
         }
-        const auto parent = objects.empty() ? 0U : objects[node.parent];
+        const auto parent = objects.empty() ? state.iokit_registry_root_object
+                                            : objects[node.parent];
         const auto object = state.allocate_mach_object();
         static_cast<void>(state.mach_port_objects.create(object));
         state.mach_queues.try_emplace(object);

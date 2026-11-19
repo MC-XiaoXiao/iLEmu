@@ -956,6 +956,7 @@ struct KernelSharedState {
         MultitouchHid,
         AmbientLightHid,
         HidEventService,
+        PowerRoot,
     };
     struct IOKitService {
         std::string class_name;
@@ -1060,7 +1061,9 @@ struct KernelSharedState {
         std::uint32_t owner_pid { };
         std::uint32_t wake_port { };
         std::string type;
-        std::vector<std::uint32_t> reference;
+        std::vector<std::uint64_t> reference;
+        std::uint32_t service_object { };
+        bool holds_wake_port { };
     };
     struct IOKitDisplayVSync {
         std::uint32_t owner_pid { };

@@ -15,8 +15,10 @@ namespace kernel_iokit {
     // Callers hold state.mach_mutex.
     std::deque<std::uint32_t> matching_services_locked(
         KernelSharedState& state, std::span<const std::byte> matching);
-    std::vector<std::byte> serialize_service_property_locked(
-        const KernelSharedState::IOKitService& service, std::string_view name);
+    std::vector<std::byte> serialize_registry_property_locked(
+        const KernelSharedState& state, std::uint32_t object,
+        std::string_view name, std::string_view plane = { },
+        std::uint32_t options = 0);
     std::vector<std::byte> serialize_service_properties_locked(
         const KernelSharedState::IOKitService& service);
 
