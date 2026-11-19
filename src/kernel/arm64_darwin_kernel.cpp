@@ -286,6 +286,7 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         record.membership = process_->membership;
         record.execution_policy = process_->execution_policy;
         publish_credentials_locked();
+        record.nice_value = process_->nice_value;
         record.incarnation = shared_state_->next_process_incarnation++;
         if (const auto parent =
                 shared_state_->processes.find(process_->parent_pid);
@@ -1400,6 +1401,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case darwin::syscall::init_groups:
     case darwin::syscall::get_thread_identity:
         return credential_call(number, args);
+    case 96: // setpriority
+    case darwin::syscall::get_priority:
+        return process_priority(number, args);
     case 334:
     case 423:
         return bsd_semwait_signal(cpu, args);

@@ -11,6 +11,7 @@ Arm64ThreadContexts::Arm64ThreadContexts(
     XnuScheduler& scheduler, std::uint32_t pid, const Arm64State& initial)
     : scheduler_ { scheduler }
     , pid_ { pid }
+    , task_priority_ { xnu::scheduler::default_base_priority }
 {
     add(Arm64ThreadStart { .state = initial });
 }
@@ -21,14 +22,23 @@ void Arm64ThreadContexts::add(const Arm64ThreadStart& start)
     const auto [entry, inserted] = states_.try_emplace(start.slot, start.state);
     if (!inserted)
         throw std::logic_error { "duplicate ARM64 thread context" };
-    if (!scheduler_.register_thread(thread)) {
+    if (!scheduler_.register_thread(thread, task_priority_)) {
         states_.erase(entry);
         throw std::logic_error { "duplicate ARM64 scheduler thread" };
     }
     if (!start.timeshare ||
         start.priority != xnu::scheduler::default_base_priority) {
         scheduler_.set_legacy_policy(thread, start.timeshare,
-            xnu::scheduler::default_base_priority, start.priority);
+            task_priority_, start.priority);
+    }
+}
+
+void Arm64ThreadContexts::set_task_priority(std::int32_t priority)
+{
+    task_priority_ = priority;
+    for (const auto& saved : states_) {
+        static_cast<void>(
+            scheduler_.set_task_priority({ pid_, saved.first }, priority));
     }
 }
 

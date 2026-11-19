@@ -84,6 +84,9 @@ public:
     [[nodiscard]] bool take_thread_termination() noexcept;
     [[nodiscard]] bool take_thread_block() noexcept;
     void set_scheduler_runnable_query(std::function<bool()> query);
+    void set_task_priority_handler(
+        std::function<void(std::uint32_t, std::int32_t)> handler);
+    [[nodiscard]] std::int32_t task_base_priority() const;
     [[nodiscard]] std::optional<Arm64ThreadSchedule>
     take_scheduler_request() noexcept;
     [[nodiscard]] std::optional<std::uint64_t> next_thread_deadline() const;
@@ -204,6 +207,7 @@ private:
     void update_process_image(const Arm64ProcessRequest& request);
     ReturnValue create_session();
     ReturnValue credential_call(std::uint32_t number, const Arguments& args);
+    ReturnValue process_priority(std::uint32_t number, const Arguments& args);
     void publish_credentials_locked();
     ReturnValue set_login(std::uint64_t address);
 
@@ -440,6 +444,7 @@ private:
     std::map<std::uint32_t, ClockWait> clock_waits_;
     bool thread_blocked_ { };
     std::function<bool()> scheduler_runnable_query_;
+    std::function<void(std::uint32_t, std::int32_t)> task_priority_handler_;
     std::optional<Arm64ThreadSchedule> scheduler_request_;
     DarwinPthreadRuntime pthread_runtime_;
     std::optional<Arm64ThreadStart> started_thread_;

@@ -182,7 +182,7 @@ namespace {
             const Arm64ProcessStart& mapped);
         bool advance_to_next_thread_deadline();
         void wake_threads();
-        void configure_kernel(Arm64DarwinKernel& kernel);
+        void configure_kernel(Arm64Process& process);
         void install_gles(Arm64Process& process, std::uint32_t slide);
         void present_frame();
         void deliver_input(const kernel_iokit::hid::Arm64Input& input);
@@ -261,7 +261,7 @@ namespace {
             scheduler_, initial_pid, std::move(memory), initial_state(mapped));
         process->kernel = std::make_unique<Arm64DarwinKernel>(*process->memory,
             output, options.rootfs, shared_, ProcessContext { }, device);
-        configure_kernel(*process->kernel);
+        configure_kernel(*process);
         auto& record = shared_->processes.at(initial_pid);
         record.command =
             std::filesystem::path(options.binary).filename().string();
@@ -335,12 +335,20 @@ namespace {
         }
     }
 
-    void Arm64Session::configure_kernel(Arm64DarwinKernel& kernel)
+    void Arm64Session::configure_kernel(Arm64Process& process)
     {
+        auto& kernel = *process.kernel;
         kernel.set_host_network_policy(options_.network);
         kernel.set_scheduler_runnable_query([this] {
             return scheduler_.peek_next_for_processor(0).has_value();
         });
+        kernel.set_task_priority_handler(
+            [this](std::uint32_t pid, std::int32_t priority) {
+                const auto target = processes_.find(pid);
+                if (target != processes_.end())
+                    target->second->threads.set_task_priority(priority);
+            });
+        process.threads.set_task_priority(kernel.task_base_priority());
     }
 
     void Arm64Session::present_frame()
@@ -587,7 +595,7 @@ namespace {
                 shared_->processes.at(pid).executable_uuid =
                     mapped.executable_uuid;
             }
-            configure_kernel(*child.kernel);
+            configure_kernel(child);
         } catch (const std::bad_alloc&) {
             return discard(darwin::error::no_memory);
         }
@@ -643,7 +651,7 @@ namespace {
             child.kernel = std::move(inherited.kernel);
             child.gles = parent.gles;
             child.gles.inherit_call(caller.thread);
-            configure_kernel(*child.kernel);
+            configure_kernel(child);
             if (vfork)
                 child.vfork_caller = caller;
         } catch (const std::bad_alloc&) {
@@ -737,7 +745,7 @@ namespace {
             record.executable_uuid = mapped.executable_uuid;
         }
         scheduler_.replace_process_threads(
-            caller, xnu::scheduler::default_base_priority);
+            caller, parent.kernel->task_base_priority());
         parent.threads.reset_after_exec(
             caller.thread, parent.cpu, initial_state(mapped));
         parent.last_svc.reset();

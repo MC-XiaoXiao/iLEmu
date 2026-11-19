@@ -6,12 +6,15 @@
 #include "foundation/darwin_errno.hpp"
 #include "kernel/darwin_abi.hpp"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <limits>
 #include <mutex>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace ilemu {
 
@@ -125,6 +128,97 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::credential_call(
             shared_state_->darwin_version);
     publish_credentials_locked();
     return { };
+}
+
+void Arm64DarwinKernel::set_task_priority_handler(
+    std::function<void(std::uint32_t, std::int32_t)> handler)
+{
+    task_priority_handler_ = std::move(handler);
+}
+
+std::int32_t Arm64DarwinKernel::task_base_priority() const
+{
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    return xnu::scheduler::default_base_priority -
+           shared_state_->processes.at(process_->pid).nice_value;
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_priority(
+    std::uint32_t number, const Arguments& args)
+{
+    constexpr auto prio_process = 0U;
+    constexpr auto prio_group = 1U;
+    constexpr auto prio_user = 2U;
+    const auto selector = static_cast<std::uint32_t>(args[0]);
+    auto who = static_cast<std::uint32_t>(args[1]);
+    if (selector > prio_user ||
+        who > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
+        return ReturnValue::failure(error::invalid_argument);
+    const auto requested =
+        std::clamp(std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[2])),
+            darwin::resource::priority_minimum, darwin::resource::priority_maximum);
+    const bool writing = number != darwin::syscall::get_priority;
+    std::vector<std::uint32_t> updated;
+    std::uint32_t result = error::no_such_process;
+    auto best = darwin::resource::priority_maximum;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        if (writing)
+            updated.reserve(shared_state_->processes.size());
+        const auto uid = process_->uid;
+        const auto euid = process_->effective_uid;
+        if (who == 0U) {
+            switch (selector) {
+            case prio_process:
+                who = process_->pid;
+                break;
+            case prio_group:
+                who = process_->membership->group();
+                break;
+            case prio_user:
+                who = euid;
+                break;
+            }
+        }
+        for (auto& [pid, target] : shared_state_->processes) {
+            if (target.exited ||
+                (selector == prio_process && pid != who) ||
+                (selector == prio_group && target.membership->group() != who) ||
+                (selector == prio_user && target.effective_uid != who))
+                continue;
+            result = 0;
+            if (!writing) {
+                best = std::min(best, target.nice_value);
+                continue;
+            }
+            // donice(9) permits targeting the caller's real/effective UID
+            // or any process under real/effective root. Raising priority
+            // still requires the calling process's effective UID to be 0.
+            if (euid != 0 && uid != 0 &&
+                euid != target.effective_uid && uid != target.effective_uid) {
+                result = error::operation_not_permitted;
+            } else if (euid != 0 && requested < target.nice_value) {
+                result = error::permission_denied;
+            } else {
+                updated.push_back(pid);
+                target.nice_value = requested;
+                if (pid == process_->pid) {
+                    process_->nice_value = requested;
+                    process_->thread_base_priority =
+                        xnu::scheduler::default_base_priority - requested;
+                }
+            }
+        }
+    }
+    if (task_priority_handler_) {
+        for (const auto pid : updated)
+            task_priority_handler_(
+                pid, xnu::scheduler::default_base_priority - requested);
+    }
+    if (result != 0)
+        return ReturnValue::failure(result);
+    return writing ? ReturnValue { }
+                   : ReturnValue { std::bit_cast<std::uint32_t>(best) };
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::create_session()

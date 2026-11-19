@@ -21,6 +21,7 @@ namespace runtime_detail {
 
         void add(const Arm64ThreadStart& start);
         void restart(const Arm64ThreadStart& start, Cpu64& cpu);
+        void set_task_priority(std::int32_t priority);
         void activate(std::uint32_t slot, Cpu64& cpu);
         void deactivate(Cpu64& cpu);
         void complete_wait(std::uint32_t slot, Cpu64& cpu, std::uint64_t x0,
@@ -34,6 +35,7 @@ namespace runtime_detail {
     private:
         XnuScheduler& scheduler_;
         std::uint32_t pid_;
+        std::int32_t task_priority_;
         std::map<std::uint32_t, Arm64State> states_;
         std::optional<std::uint32_t> active_;
     };
