@@ -881,6 +881,8 @@ struct KernelSharedState {
         // P_INVFORK/P_LINVFORK survives a failed exec attempt.
         bool in_vfork { };
         bool has_executed { };
+        bool credentials_changed { };
+        bool ptrace_attach_denied { };
         std::shared_ptr<ProcessExecutionPolicy> execution_policy {
             std::make_shared<ProcessExecutionPolicy>()
         };

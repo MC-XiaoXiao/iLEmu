@@ -134,6 +134,7 @@ namespace fcntl_command {
 namespace ptrace_request {
     inline constexpr std::uint32_t trace_me = 0;
     inline constexpr std::uint32_t attach = 10;
+    inline constexpr std::uint32_t attach_exception = 14;
     inline constexpr std::uint32_t deny_attach = 31;
 } // namespace ptrace_request
 
@@ -417,6 +418,7 @@ namespace signal {
     inline constexpr std::uint32_t count = 32;
     inline constexpr std::uint32_t abort = 6;
     inline constexpr std::uint32_t kill = 9;
+    inline constexpr std::uint32_t segmentation_fault = 11;
     inline constexpr std::uint32_t bad_system_call = 12;
     inline constexpr std::uint32_t broken_pipe = 13;
     inline constexpr std::uint32_t urgent = 16;

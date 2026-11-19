@@ -209,6 +209,7 @@ private:
     void update_process_image(const Arm64ProcessRequest& request);
     ReturnValue create_session();
     ReturnValue credential_call(std::uint32_t number, const Arguments& args);
+    ReturnValue ptrace(const Arguments& args);
     ReturnValue process_priority(std::uint32_t number, const Arguments& args);
     void publish_credentials_locked();
     ReturnValue set_login(std::uint64_t address);

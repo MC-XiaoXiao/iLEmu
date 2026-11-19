@@ -51,6 +51,50 @@ void Arm64DarwinKernel::publish_credentials_locked()
     record.effective_gid = process_->effective_gid;
     record.saved_gid = process_->saved_gid;
     record.groups = process_->groups;
+    record.credentials_changed = process_->credentials_changed;
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::ptrace(const Arguments& args)
+{
+    namespace request = darwin::ptrace_request;
+    const auto operation = static_cast<std::uint32_t>(args[0]);
+    if (operation == request::deny_attach) {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        // XNU's P_LNOATTACH follows the process through exec. A new child
+        // gets its own process record and starts without the flag.
+        shared_state_->processes.at(process_->pid).ptrace_attach_denied = true;
+        return { };
+    }
+    if (operation != request::attach && operation != request::attach_exception)
+        return ReturnValue::failure(error::no_syscall);
+
+    const auto target =
+        std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[1]));
+    if (target < 2)
+        return ReturnValue::failure(error::operation_not_permitted);
+    bool denied;
+    auto result = error::no_syscall;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto target_pid = static_cast<std::uint32_t>(target);
+        const auto found = shared_state_->processes.find(target_pid);
+        if (found == shared_state_->processes.end() || found->second.exited)
+            return ReturnValue::failure(error::no_such_process);
+        const auto& record = found->second;
+        denied = record.ptrace_attach_denied;
+        if (target_pid == process_->pid)
+            result = error::invalid_argument;
+        else if (process_->effective_uid != 0U &&
+                 (process_->uid != record.uid || record.credentials_changed))
+            result = error::operation_not_permitted;
+        else if (denied)
+            result = error::device_busy;
+    }
+    // Darwin delivers SIGSEGV to the would-be tracer after a failed attempt
+    // to attach to a process that declared PT_DENY_ATTACH.
+    if (denied)
+        post_process_signal(darwin::signal::segmentation_fault, 0U);
+    return ReturnValue::failure(result);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::credential_call(

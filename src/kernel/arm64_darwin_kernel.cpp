@@ -54,10 +54,10 @@ namespace {
     namespace ipc = xnu::ipc;
     namespace open_flag = darwin::open_flag;
     namespace fcntl_command = darwin::fcntl_command;
+    using error::no_syscall;
 
     constexpr std::uint32_t carry_flag = 1U << 29U;
     constexpr std::uint32_t platform_trap = 0x80000000U;
-    constexpr std::uint32_t no_syscall = 78;
     constexpr std::uint32_t no_mac_policy = 103;
     constexpr std::uint32_t kernel_user_stack64 = 59;
     constexpr std::uint32_t kernel_thread_name = 71;
@@ -1268,6 +1268,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { process_->uid };
     case 25:
         return { process_->effective_uid };
+    case darwin::syscall::ptrace:
+        return ptrace(args);
     case 33: { // access
         const auto mode = static_cast<std::uint32_t>(args[1]);
         if ((mode & ~7U) != 0)

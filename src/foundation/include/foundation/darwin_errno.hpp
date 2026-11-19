@@ -41,6 +41,7 @@ namespace ilemu::darwin::error {
     inline constexpr std::uint32_t invalid_argument = 22;
     inline constexpr std::uint32_t too_many_open_files = 24;
     inline constexpr std::uint32_t result_too_large = 34;
+    inline constexpr std::uint32_t no_syscall = 78;
     inline constexpr std::uint32_t value_too_large = 84;
     inline constexpr std::uint32_t protocol_not_supported = 43;
     inline constexpr std::uint32_t not_supported = 45;
