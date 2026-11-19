@@ -270,6 +270,8 @@ namespace {
             return OpenGlesGuestCapabilitySet::Sgx535;
         case GraphicsAcceleratorKind::Sgx543:
             return OpenGlesGuestCapabilitySet::Sgx543;
+        case GraphicsAcceleratorKind::PowerVrG6430:
+            return OpenGlesGuestCapabilitySet::PowerVrG6430;
         }
         return OpenGlesGuestCapabilitySet::MbxLiteLegacy;
     }
@@ -429,7 +431,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         shared_state_->device_ram_bytes = device_model_.memory.ram_bytes;
         shared_state_->graphics_services_capability_memory =
             make_graphics_services_capability_memory(rootfs_, device_model_);
-        shared_state_->device_cpu_type = arm_mach_cpu_type;
+        shared_state_->device_cpu_type = mach_cpu_type_for_architecture(
+            arm_architecture_for_model(device_model_.processor.model));
         shared_state_->graphics_accelerator = device_model_.screen.accelerator;
         shared_state_->audio_hardware_profile = device_model_.audio;
         shared_state_->graphics_driver_bundle =

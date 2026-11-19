@@ -101,6 +101,13 @@ namespace {
         return capabilities;
     }();
 
+    constexpr OpenGlesGuestCapabilities powervr_g6430 = [] {
+        auto capabilities = sgx543;
+        capabilities.name = "powervr-g6430-framebuffer-object";
+        capabilities.renderer = "PowerVR G6430";
+        return capabilities;
+    }();
+
 } // namespace
 
 EaglContextAbi detect_eagl_context_abi(const UserlandHleCall& call)
@@ -127,6 +134,8 @@ const OpenGlesGuestCapabilities& open_gles_guest_capabilities(
         return sgx535_framebuffer_objects;
     case OpenGlesGuestCapabilitySet::Sgx543:
         return sgx543;
+    case OpenGlesGuestCapabilitySet::PowerVrG6430:
+        return powervr_g6430;
     }
     return legacy_mbx_lite;
 }
@@ -142,7 +151,8 @@ OpenGlesGuestCapabilitySet open_gles_framebuffer_capabilities(
     case OpenGlesGuestCapabilitySet::Sgx535FramebufferObjects:
         return OpenGlesGuestCapabilitySet::Sgx535FramebufferObjects;
     case OpenGlesGuestCapabilitySet::Sgx543:
-        return OpenGlesGuestCapabilitySet::Sgx543;
+    case OpenGlesGuestCapabilitySet::PowerVrG6430:
+        return kind;
     }
     return OpenGlesGuestCapabilitySet::MbxLiteFramebufferObjects;
 }

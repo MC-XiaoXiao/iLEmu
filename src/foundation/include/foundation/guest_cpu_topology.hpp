@@ -23,6 +23,7 @@ namespace guest_cpu_isa {
     inline constexpr std::uint64_t armv7 = 1ULL << 1U;
     inline constexpr std::uint64_t thumb = 1ULL << 2U;
     inline constexpr std::uint64_t thumb2 = 1ULL << 3U;
+    inline constexpr std::uint64_t armv8 = 1ULL << 4U;
 
 } // namespace guest_cpu_isa
 

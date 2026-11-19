@@ -31,6 +31,7 @@ enum class OpenGlesGuestCapabilitySet {
     Sgx535,
     Sgx535FramebufferObjects,
     Sgx543,
+    PowerVrG6430,
 };
 
 // Guest-visible capabilities of the firmware GPU driver. Host renderer names
