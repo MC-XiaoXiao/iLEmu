@@ -580,24 +580,32 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 "failed to initialize root Mach task identity"
             };
         }
-        shared_state_->processes[process_.pid] =
-            KernelSharedState::ProcessRecord { process_.parent_pid,
-                process_.membership, process_.uid, process_.effective_uid,
-                process_.gid, process_.effective_gid, process_.groups,
-                process_.persona, process_.nice_value, process_.exit_status,
-                process_.termination_signal, process_.exited, false, false, { },
-                "launchd", "/sbin/launchd", { "/sbin/launchd" },
-                { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root",
-                    "SHELL=/bin/sh" },
-                KernelSharedState::GraphicsInputAbi::Darwin9_0, { }, 0U, { },
-                { }, DisplayOrientation::Portrait, { }, 0U };
-        shared_state_->processes[process_.pid].execution_policy = process_.execution_policy;
+        KernelSharedState::ProcessRecord record { };
+        record.parent_pid = process_.parent_pid;
+        record.membership = process_.membership;
+        record.uid = process_.uid;
+        record.effective_uid = process_.effective_uid;
+        record.gid = process_.gid;
+        record.effective_gid = process_.effective_gid;
+        record.groups = process_.groups;
+        record.persona = process_.persona;
+        record.nice_value = process_.nice_value;
+        record.exit_status = process_.exit_status;
+        record.termination_signal = process_.termination_signal;
+        record.exited = process_.exited;
+        record.command = "launchd";
+        record.executable_path = "/sbin/launchd";
+        record.arguments = { "/sbin/launchd" };
+        record.environment = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME=/var/root", "SHELL=/bin/sh" };
+        record.execution_policy = process_.execution_policy;
         process_.execution_policy->importance()->set_donor(true);
-        shared_state_->processes[process_.pid].memory_status =
+        record.memory_status =
             darwin::memorystatus::initial_state(shared_state_->darwin_version);
-        shared_state_->processes[process_.pid].syscall_counters =
-            task_syscalls_;
-        shared_state_->processes[process_.pid].vm_events = task_vm_events_;
+        record.syscall_counters = task_syscalls_;
+        record.vm_events = task_vm_events_;
+        shared_state_->processes.insert_or_assign(
+            process_.pid, std::move(record));
     }
     memory_.set_task_vm_events(task_vm_events_);
     install_commpage();
