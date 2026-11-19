@@ -175,12 +175,14 @@ int main()
         assert(file.get() == 0);
     }
     auto cache = std::make_shared<FilePageCache>();
-    const auto backing = cache->open_mapping(fixture, 0U, 0x1000U);
+    const auto backing = cache->open_mapping(fixture, 0U, 0x2000U);
     assert(backing);
     AddressSpace file_parent, file_alias;
-    assert(file_parent.map_file_backing(0x1000U, 0x1000U, rw, *backing, cache,
+    assert(file_parent.map_file_backing(0x1000U, 0x2000U, rw, *backing, cache,
         AddressSpace::PageMappingMode::SharedFile));
-    assert(file_alias.map_file_backing(0x1000U, 0x1000U, rw, *backing, cache,
+    // The same file mapping crosses two VM regions with copy inheritance.
+    assert(file_parent.protect(0x2000U, 0x1000U, MemoryPermission::Read));
+    assert(file_alias.map_file_backing(0x1000U, 0x2000U, rw, *backing, cache,
         AddressSpace::PageMappingMode::SharedFile));
     assert(file_parent.resident_page_count() == 0U);
     const auto file_before = address_space_write_stats().copy_on_write_detaches;
@@ -203,6 +205,8 @@ int main()
     assert(file_parent.shared_memory_identity(0x1000U) !=
         file_alias.shared_memory_identity(0x1000U));
     assert(file_parent.write32(0x1000U, 43U) && file_alias.read32(0x1000U) == 44U);
+    assert(file_alias.write32(0x2000U, 45U));
+    assert(file_parent.read32(0x2000U) == 45U && file_child->read32(0x2000U) == 0U);
     file_parent.clear(); file_alias.clear(); file_child->clear();
     std::filesystem::remove(fixture);
 }

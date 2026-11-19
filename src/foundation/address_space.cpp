@@ -2934,6 +2934,7 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
             break;
         cursor = region->end;
     }
+    auto file = file_mappings_.begin();
     for (const auto& region : regions) {
         if (region.inheritance == VmInheritance::Share) {
             // Shared zero/lazy pages need one published physical identity.
@@ -2942,13 +2943,18 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
         } else if (region.inheritance == VmInheritance::Copy) {
             // A live shared vnode cannot supply a private fork snapshot lazily:
             // writes through another mapping bypass this address space's COW.
-            for (const auto& [start, mapping] : file_mappings_) {
+            // Both maps are ordered. Keep a file that crosses the end of
+            // this region so later regions can snapshot their own subranges.
+            for (; file != file_mappings_.end() && file->first < region.end; ++file) {
+                const auto& [start, mapping] = *file;
                 const auto first = std::max(start, region.address);
                 const auto end = std::min(mapping.end, region.end);
                 if (first < end && !mapping.needs_copy &&
                     mapping.mode != PageMappingMode::CopyOnWrite &&
                     !source->share_pages_locked(first, end, nullptr))
                     return nullptr;
+                if (mapping.end > region.end)
+                    break;
             }
         }
     }
