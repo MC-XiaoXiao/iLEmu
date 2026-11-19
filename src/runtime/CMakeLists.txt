@@ -5,6 +5,7 @@
 add_library(ilemu_runtime STATIC
     arm64_process_image.cpp
     arm64_session.cpp
+    arm64_thread_contexts.cpp
     boot_options.cpp
     emulator_session.cpp
     guest_host_continuation.cpp
