@@ -258,6 +258,23 @@ namespace {
                        GraphicsAcceleratorKind::PowerVrG6430);
     }
 
+    std::uint32_t link_accelerator_client(
+        KernelSharedState& state, const Message& request)
+    {
+        constexpr auto request_size = complex_descriptor_base + descriptor_size;
+        if (request.bytes.size() != request_size ||
+            (read_little_word(request.bytes, header_bits_offset) &
+                message_complex_bit) == 0 ||
+            read_little_word(request.bytes, complex_descriptor_count_offset) !=
+                1 ||
+            request.port_transfers.size() != 1 ||
+            request.port_transfers.front().descriptor_offset !=
+                complex_descriptor_base)
+            return darwin::mig::bad_arguments;
+        return graphics::link_arm64_accelerator_client_locked(
+            state, request.destination, request.port_transfers.front().object);
+    }
+
     void property_reply(KernelSharedState& state, Message& request,
         std::uint32_t id, std::vector<std::byte> contents)
     {
@@ -382,16 +399,18 @@ namespace {
             }
             return;
         }
-        auto expected = iokit_abi::core_surface_root_service_type;
-        if (kind == UserClient::Display)
-            expected = iokit_abi::mobile_framebuffer_service_type;
-        else if (kind == UserClient::GraphicsAccelerator)
-            expected = graphics::arm64_device_connection_type;
-        if (type != expected) {
-            const auto error = kind == UserClient::GraphicsAccelerator
-                                   ? iokit_abi::unsupported
-                                   : iokit_abi::bad_argument;
-            port_reply(state, request, id, 0, error);
+        if (kind == UserClient::GraphicsAccelerator) {
+            if (type != graphics::arm64_gl_context_connection_type &&
+                type != graphics::arm64_device_connection_type &&
+                type != graphics::arm64_shared_connection_type) {
+                port_reply(state, request, id, 0, iokit_abi::unsupported);
+                return;
+            }
+        } else if (type !=
+                   (kind == UserClient::Display
+                           ? iokit_abi::mobile_framebuffer_service_type
+                           : iokit_abi::core_surface_root_service_type)) {
+            port_reply(state, request, id, 0, iokit_abi::bad_argument);
             return;
         }
         const auto object = state.allocate_mach_object();
@@ -677,6 +696,12 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         return true;
     if (kind == UserClient::Display && id == set_notification_port_lp64) {
         register_notification_port(state, process, request, id);
+        return true;
+    }
+    if (kind == UserClient::GraphicsAccelerator &&
+        id == device_mig::id(device_mig::Routine::io_connect_add_client)) {
+        status_reply(
+            state, request, id, link_accelerator_client(state, request));
         return true;
     }
     if (id == static_cast<std::uint32_t>(Routine::ConnectMethod)) {

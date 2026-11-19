@@ -244,6 +244,26 @@ void close_arm64_device_locked(AddressSpace64& memory, KernelSharedState& state,
     state.iokit_graphics_connections.erase(found);
 }
 
+std::uint32_t link_arm64_accelerator_client_locked(KernelSharedState& state,
+    std::uint32_t context_object, std::uint32_t shared_object)
+{
+    const auto context = state.iokit_connections.find(context_object);
+    const auto shared = state.iokit_connections.find(shared_object);
+    if (context == state.iokit_connections.end() ||
+        shared == state.iokit_connections.end() ||
+        context->second.owner_pid != shared->second.owner_pid ||
+        context->second.service_port != shared->second.service_port ||
+        context->second.type != arm64_gl_context_connection_type ||
+        shared->second.type != arm64_shared_connection_type)
+        return iokit_abi::bad_argument;
+    auto& connection = state.iokit_graphics_connections[context_object];
+    if (connection.shared_connection_object != 0 &&
+        connection.shared_connection_object != shared_object)
+        return iokit_abi::bad_argument;
+    connection.shared_connection_object = shared_object;
+    return iokit_abi::success;
+}
+
 void retire_arm64_devices_locked(KernelSharedState& state, std::uint32_t pid)
 {
     std::vector<std::uint32_t> devices;

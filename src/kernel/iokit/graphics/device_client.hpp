@@ -12,7 +12,9 @@ class AddressSpace64;
 
 namespace ilemu::kernel_iokit::graphics {
 
+inline constexpr std::uint32_t arm64_gl_context_connection_type = 0;
 inline constexpr std::uint32_t arm64_device_connection_type = 1;
+inline constexpr std::uint32_t arm64_shared_connection_type = 2;
 
 // The struct-method ABI is negotiated by IOAccelDevice's initial mapping
 // request. Legacy clients share selector numbers but use a different layout.
@@ -34,6 +36,9 @@ inline constexpr std::uint32_t arm64_device_connection_type = 1;
 
 void close_arm64_device_locked(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t connection_object);
+
+std::uint32_t link_arm64_accelerator_client_locked(KernelSharedState& state,
+    std::uint32_t context_object, std::uint32_t shared_object);
 
 void retire_arm64_devices_locked(KernelSharedState& state, std::uint32_t pid);
 
