@@ -478,7 +478,8 @@ void AddressSpace::clear_exclusive_write_backings_locked() noexcept
     exclusive_write_backing_keys_.clear();
 }
 
-void AddressSpace::guard_exclusive_jit_page_locked(std::uint32_t address)
+void AddressSpace::guard_exclusive_jit_page_locked(std::uint32_t address,
+    bool shared_writable)
 {
     // Reservation entry only revokes direct writes. Mapping, translation and
     // backing changes refresh all tables separately; preserve their read and
@@ -493,7 +494,8 @@ void AddressSpace::guard_exclusive_jit_page_locked(std::uint32_t address)
     entry = nullptr;
     jit_write_exclusive_clears.fetch_add(1U, std::memory_order_relaxed);
     direct_jit_write_pages_.erase(base);
-    direct_shared_jit_write_pages_.erase(base);
+    if (shared_writable)
+        direct_shared_jit_write_pages_.erase(base);
 }
 
 void AddressSpace::track_exclusive_access(
@@ -516,7 +518,8 @@ void AddressSpace::track_exclusive_access(
         if (page != nullptr && page->backing)
             track_exclusive_backing_locked(page->backing.get());
         if (inserted)
-            guard_exclusive_jit_page_locked(page_address);
+            guard_exclusive_jit_page_locked(page_address,
+                page != nullptr && page->shared_writable);
         if (page == nullptr || !page->shared_writable || !page->backing)
             continue;
 
@@ -539,7 +542,7 @@ void AddressSpace::track_exclusive_access(
         }
         for (const auto alias_address : aliases) {
             exclusive_write_tracked_pages_[alias_address] |= mask;
-            guard_exclusive_jit_page_locked(alias_address);
+            guard_exclusive_jit_page_locked(alias_address, true);
         }
     }
     exclusive_write_tracking_active_.store(
@@ -1754,6 +1757,8 @@ void AddressSpace::ensure_jit_page_tables_locked()
 void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
     JitPageRefresh refresh)
 {
+    const auto base = page_base(address);
+    const auto index = base / page_size;
     if (refresh == JitPageRefresh::Write)
         invalidate_parallel_write_page_locked(address);
     else
@@ -1761,60 +1766,54 @@ void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
     // Mapping publication and COW may replace the backing of a guarded page.
     // Record the new identity before exposing any updated JIT pointers.
     if (refresh == JitPageRefresh::All &&
-        exclusive_write_tracked_pages_.contains(page_base(address))) {
+        exclusive_write_tracked_pages_.contains(base)) {
         const auto* page = find_page_locked(address);
         if (page != nullptr && page->backing)
             track_exclusive_backing_locked(page->backing.get());
     }
-    const auto base = page_base(address);
     if (refresh == JitPageRefresh::All && jit_instruction_page_table_) {
         static std::uint8_t present;
-        const auto rights = page_permission_locked(base / page_size) &
-            vm_translation_locked(base / page_size);
-        jit_instruction_page_table_->entries()[base / page_size] =
-            (rights & permission_bits(MemoryPermission::Execute)) ? &present : nullptr;
+        const auto rights = page_permission_locked(index) &
+            vm_translation_locked(index);
+        jit_instruction_page_table_->set_entry(index,
+            (rights & permission_bits(MemoryPermission::Execute)) ? &present : nullptr);
     }
     if (!jit_read_page_table_ && !jit_write_page_table_)
         return;
     // Exclusive guards revoke only writes. Restoring one must still apply
     // every write restriction, while preserving read/execute translations.
-    auto* read_entry = refresh == JitPageRefresh::All && jit_read_page_table_
-                           ? &jit_read_page_table_->entries()[base / page_size]
-                           : nullptr;
-    auto* write_entry =
-        jit_write_page_table_
-            ? &jit_write_page_table_->entries()[base / page_size]
-            : nullptr;
-    if (read_entry)
-        *read_entry = nullptr;
-    if (write_entry) {
-        if (*write_entry != nullptr) {
-            *write_entry = nullptr;
-            jit_write_refresh_clears.fetch_add(1U, std::memory_order_relaxed);
-            direct_jit_write_pages_.erase(base);
-            direct_shared_jit_write_pages_.erase(base);
-        }
+    auto* read_table = refresh == JitPageRefresh::All ? jit_read_page_table_.get() : nullptr;
+    auto* write_entry = jit_write_page_table_ ? &jit_write_page_table_->entries()[index] : nullptr;
+    if (write_entry && *write_entry) {
+        *write_entry = nullptr;
+        jit_write_refresh_clears.fetch_add(1U, std::memory_order_relaxed);
+        direct_jit_write_pages_.erase(base);
+        direct_shared_jit_write_pages_.erase(base);
     }
-    if (!jit_page_table_enabled_)
+    if (!jit_page_table_enabled_) {
+        if (read_table)
+            read_table->set_entry(index, nullptr);
         return;
+    }
 
-    const auto flags = page_permission_locked(base / page_size);
+    const auto flags = page_permission_locked(index);
     constexpr auto read_required = static_cast<std::uint8_t>(
         mapped_page_flag | permission_bits(MemoryPermission::Read));
     const auto* page = find_page_locked(base);
-    // The table is selected only while this address space is exclusively
-    // owned. Shared mappings still require their backing's synchronization.
-    const bool direct_read_safe =
-        (!page || !page->backing || !page->backing->storage_may_change()) &&
-        (!parallel_access_ ||
-            (page != nullptr && !page->shared_writable && page->backing &&
+    const auto translation = task_vm_events_ ? vm_translation_locked(index) : 7U;
+    if (read_table) {
+        // Shared mappings still require their backing's synchronization.
+        const bool direct_read_safe = page && page->backing &&
+            !page->backing->storage_may_change() &&
+            (!parallel_access_ || (!page->shared_writable &&
                 !page->backing->shared_write_tracking_enabled()));
-    const auto translation = task_vm_events_ ? vm_translation_locked(base / page_size) : 7U;
-    if (read_entry && direct_read_safe &&
-        (translation & permission_bits(MemoryPermission::Read)) != 0U &&
-        (flags & read_required) == read_required && page != nullptr &&
-        page->backing) {
-        *read_entry = jit_page_pointer(*page->backing, base);
+        std::uint8_t* read_pointer = nullptr;
+        if (direct_read_safe &&
+            (translation & permission_bits(MemoryPermission::Read)) != 0U &&
+            (flags & read_required) == read_required) {
+            read_pointer = jit_page_pointer(*page->backing, base);
+        }
+        read_table->set_entry(index, read_pointer);
     }
 
     constexpr auto write_required = static_cast<std::uint8_t>(
