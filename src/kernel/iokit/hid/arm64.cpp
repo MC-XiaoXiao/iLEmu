@@ -4,6 +4,7 @@
 
 #include "arm64.hpp"
 #include "../../mach/transport/kernel_reply.hpp"
+#include "../arm64_memory_map.hpp"
 #include "foundation/address_space64.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
@@ -20,8 +21,6 @@ namespace {
 
     constexpr std::uint32_t queue_size = AddressSpace64::user_page_size;
     constexpr std::uint32_t queue_header_size = 12;
-    constexpr std::uint32_t map_memory = 2863;
-    constexpr std::uint32_t unmap_memory = 2864;
     constexpr std::uint32_t set_notification_port = 2867;
 
     void write_wide(
@@ -30,13 +29,6 @@ namespace {
         write_little_word(bytes, offset, static_cast<std::uint32_t>(value));
         write_little_word(
             bytes, offset + 4, static_cast<std::uint32_t>(value >> 32U));
-    }
-
-    std::uint64_t read_wide(
-        std::span<const std::byte> bytes, std::size_t offset)
-    {
-        return std::uint64_t { read_little_word(bytes, offset) } |
-               (std::uint64_t { read_little_word(bytes, offset + 4U) } << 32U);
     }
 
     Property string(std::string_view value)
@@ -209,7 +201,7 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
     KernelSharedState& state, const ProcessContext& process, Message& request,
     std::uint32_t identifier)
 {
-    if (identifier != map_memory && identifier != unmap_memory &&
+    if (identifier != arm64_map_memory && identifier != arm64_unmap_memory &&
         identifier != set_notification_port)
         return false;
     auto& client = state.arm64_hid_connections[request.destination];
@@ -219,10 +211,10 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
             state, request, identifier, payload));
         return true;
     };
-    const auto port = port_argument(request, complex_descriptor_base);
-    if (!port || request.port_transfers.size() != 1)
-        return reply(darwin::mig::bad_arguments);
     if (identifier == set_notification_port) {
+        const auto port = port_argument(request, complex_descriptor_base);
+        if (!port || request.port_transfers.size() != 1)
+            return reply(darwin::mig::bad_arguments);
         if (request.bytes.size() != 60 ||
             read_little_word(request.bytes, 48) != 0 ||
             !state.mach_port_objects.contains(port->object))
@@ -230,19 +222,21 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
         client.notification_port = port->object;
         return reply(iokit_abi::success);
     }
-    if (port->object !=
+    const auto mapping = decode_arm64_memory_map(request, identifier);
+    if (!mapping)
+        return reply(darwin::mig::bad_arguments);
+    if (mapping->task !=
             mach_task_identity::control_port_locked(state, process) ||
-        read_little_word(request.bytes, 48) != 0)
+        mapping->type != 0)
         return reply(iokit_abi::bad_argument);
-    if (identifier == unmap_memory) {
-        if (request.bytes.size() != 60 || client.queue == 0 ||
-            read_wide(request.bytes, 52) != client.queue ||
+    if (identifier == arm64_unmap_memory) {
+        if (client.queue == 0 || mapping->address != client.queue ||
             !memory.unmap(client.queue, queue_size))
             return reply(iokit_abi::bad_argument);
         client.queue = 0;
         return reply(iokit_abi::success);
     }
-    if (request.bytes.size() != 72 || read_little_word(request.bytes, 68) != 1)
+    if (mapping->options != 1)
         return reply(iokit_abi::bad_argument);
     if (client.queue == 0) {
         const auto region = memory.allocate(queue_size,
@@ -255,9 +249,7 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
         }
         client.queue = *region;
     }
-    const std::array payload { 0U, 1U, iokit_abi::success,
-        static_cast<std::uint32_t>(client.queue),
-        static_cast<std::uint32_t>(client.queue >> 32U), queue_size, 0U };
+    const auto payload = arm64_memory_map_reply(client.queue, queue_size);
     static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
         state, request, identifier, payload));
     return true;

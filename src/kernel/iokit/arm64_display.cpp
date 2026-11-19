@@ -4,6 +4,7 @@
 
 #include "arm64_display.hpp"
 #include "../mach/transport/kernel_reply.hpp"
+#include "arm64_memory_map.hpp"
 #include "connect_method.hpp"
 #include "device_tree.hpp"
 #include "display/backlight.hpp"
@@ -358,6 +359,30 @@ namespace {
             return iokit_abi::not_permitted;
         return graphics::link_arm64_accelerator_client_locked(
             state, request.destination, client);
+    }
+
+    void accelerator_memory(AddressSpace64& memory, KernelSharedState& state,
+        const ProcessContext& process, Message& request, std::uint32_t id)
+    {
+        const auto mapping = decode_arm64_memory_map(request, id);
+        if (!mapping)
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+        if (mapping->task !=
+            mach_task_identity::control_port_locked(state, process))
+            return status_reply(state, request, id, iokit_abi::bad_argument);
+        if (id == arm64_unmap_memory) {
+            return status_reply(state, request, id,
+                graphics::unmap_arm64_device_memory_locked(memory, state,
+                    request.destination, mapping->type, mapping->address));
+        }
+        const auto result = graphics::map_arm64_device_memory_locked(memory,
+            state, request.destination, mapping->type, mapping->options);
+        if (result.status != iokit_abi::success)
+            return status_reply(state, request, id, result.status);
+
+        const auto payload = arm64_memory_map_reply(result.address, result.size);
+        static_cast<void>(
+            mach_ipc::enqueue_kernel_reply_locked(state, request, id, payload));
     }
 
     void property_reply(KernelSharedState& state, Message& request,
@@ -913,6 +938,11 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         return true;
     if (kind == UserClient::Display && id == set_notification_port_lp64) {
         register_notification_port(state, process, request, id);
+        return true;
+    }
+    if (kind == UserClient::GraphicsAccelerator &&
+        (id == arm64_map_memory || id == arm64_unmap_memory)) {
+        accelerator_memory(memory, state, process, request, id);
         return true;
     }
     if (kind == UserClient::GraphicsAccelerator &&
