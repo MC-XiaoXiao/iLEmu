@@ -195,14 +195,10 @@ namespace {
     }
 
     std::uint64_t populate_stack(AddressSpace64& memory, Range stack,
-        const BootOptions& options, std::optional<std::uint64_t> dyld_main)
+        const ProcessImageRequest& request,
+        std::optional<std::uint64_t> dyld_main)
     {
-        constexpr std::array<std::string_view, 3> environment {
-            "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root",
-            "SHELL=/bin/sh"
-        };
-        const auto arguments = options.initial_arguments();
-        const auto apple = apple_vector(options.binary);
+        const auto apple = apple_vector(request.path);
         auto cursor = stack.end;
         const auto stack_error = [] {
             return std::runtime_error { "ARM64 initial vectors exceed stack" };
@@ -221,11 +217,11 @@ namespace {
         std::vector<std::uint64_t> words;
         if (dyld_main)
             words.push_back(*dyld_main);
-        words.push_back(arguments.size());
-        for (const auto& value : arguments)
+        words.push_back(request.arguments.size());
+        for (const auto& value : request.arguments)
             words.push_back(push_string(value));
         words.push_back(0);
-        for (const auto& value : environment)
+        for (const auto& value : request.environment)
             words.push_back(push_string(value));
         words.push_back(0);
         for (const auto& value : apple)
@@ -252,9 +248,18 @@ namespace {
 Arm64ProcessStart load_arm64_process(
     AddressSpace64& memory, const BootOptions& options)
 {
-    const RootfsPathResolver resolver { options.rootfs };
-    const auto executable =
-        MachOImage::parse_arm64(resolver.resolve(options.binary));
+    return load_arm64_process(memory, options.rootfs,
+        ProcessImageRequest { options.binary, options.initial_arguments(),
+            { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root",
+                "SHELL=/bin/sh" } });
+}
+
+Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
+    const std::filesystem::path& rootfs, const ProcessImageRequest& request)
+{
+    const RootfsPathResolver resolver { rootfs };
+    const auto executable = MachOImage::parse_arm64(
+        resolver.resolve(request.path, request.working_directory));
     if (executable.file_type() != mh_execute || !executable.entry_point())
         throw std::runtime_error { "ARM64 executable has no entry point" };
 
@@ -300,7 +305,7 @@ Arm64ProcessStart load_arm64_process(
             "ARM64 entry point is outside executable memory"
         };
 
-    const auto stack_pointer = populate_stack(memory, stack, options,
+    const auto stack_pointer = populate_stack(memory, stack, request,
         dyld ? std::optional { main_header } : std::nullopt);
     mappings.commit();
     return { entry, stack_pointer, main_header };

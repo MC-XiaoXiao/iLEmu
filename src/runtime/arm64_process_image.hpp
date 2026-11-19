@@ -5,6 +5,9 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
+
+#include "foundation/process_image_request.hpp"
 
 namespace ilemu {
 
@@ -19,5 +22,7 @@ struct Arm64ProcessStart {
 
 [[nodiscard]] Arm64ProcessStart load_arm64_process(
     AddressSpace64& memory, const BootOptions& options);
+[[nodiscard]] Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
+    const std::filesystem::path& rootfs, const ProcessImageRequest& request);
 
 } // namespace ilemu
