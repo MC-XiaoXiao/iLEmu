@@ -10,8 +10,12 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <vector>
 
 namespace ilemu {
+
+class DyldSharedCache;
 
 // The ARM32 GLI ABI keeps an opaque context followed by a function table.
 // Resolve slots from the firmware's public wrappers instead of assuming that
@@ -39,6 +43,14 @@ private:
 // The stock ARM64 macros can call the private context table directly.
 class EaglContextFirstArm64Profile {
 public:
+    struct Functions {
+        std::uint64_t create_context_with_shared;
+        std::uint64_t destroy_context;
+        std::uint64_t get_integer;
+        // One slot per requested GL symbol, in request order.
+        std::vector<std::uint32_t> slots;
+    };
+
     [[nodiscard]] static std::optional<EaglContextFirstArm64Profile>
     from_dispatch_bytes(std::uint32_t bytes);
     static constexpr std::uint32_t dispatch_bytes = 0x2058;
@@ -51,6 +63,9 @@ public:
         std::uint64_t flags) const;
     [[nodiscard]] std::optional<std::uint32_t> dispatch_slot(
         std::span<const std::byte> arm64_wrapper) const;
+    [[nodiscard]] std::optional<Functions> resolve_functions(
+        const DyldSharedCache& cache,
+        std::span<const std::string_view> gl_symbols) const;
 };
 
 } // namespace ilemu

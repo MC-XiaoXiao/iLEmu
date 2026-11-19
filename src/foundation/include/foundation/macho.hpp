@@ -29,6 +29,8 @@
 
 namespace ilemu {
 
+class DyldSharedCache;
+
 struct MachSection {
     std::string name;
     std::string segment;
@@ -167,9 +169,11 @@ public:
     {
         return stack_size_;
     }
-    // Segment file offsets and load commands are relative to this slice.
+    // File offsets are relative to the selected slice or cache member.
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept
     {
+        if (immutable_file_view_)
+            return immutable_file_view_->bytes();
         return bytes_ ? std::span<const std::byte> { *bytes_ }.subspan(
                             slice_offset_, slice_size_)
                       : std::span<const std::byte> { };
@@ -179,6 +183,7 @@ private:
     friend class MachOImage;
     std::filesystem::path path_;
     std::shared_ptr<const std::vector<std::byte>> bytes_;
+    std::shared_ptr<const ImmutableFileView> immutable_file_view_;
     std::size_t slice_offset_ { };
     std::size_t slice_size_ { };
     std::uint32_t cpu_type_ { };
@@ -312,6 +317,13 @@ public:
     void apply_load_slide(std::uint32_t slide);
 
 private:
+    friend class DyldSharedCache;
+    [[nodiscard]] static MachOImage64 parse_arm64_cache_image(
+        const std::filesystem::path& path,
+        std::shared_ptr<const ImmutableFileView> cache,
+        std::uint64_t image_header_offset);
+    static MachOImage64 parse_arm64_image(
+        MachOImage64 image, std::optional<std::uint64_t> image_header_offset);
     [[nodiscard]] std::optional<std::uint32_t> find_objc_method(
         std::string_view class_name, std::string_view selector,
         bool class_method, const VmStringResolver& external_string) const;

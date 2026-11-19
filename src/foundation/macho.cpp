@@ -638,8 +638,8 @@ namespace {
         return false;
     }
 
-    MachSegment64 read_segment64(
-        std::span<const std::byte> command, std::size_t file_size)
+    MachSegment64 read_segment64(std::span<const std::byte> command,
+        std::size_t file_size, bool cache_image)
     {
         constexpr std::size_t header_size = 72U;
         constexpr std::size_t section_size = 80U;
@@ -658,11 +658,19 @@ namespace {
         if (section_count > (command.size() - header_size) / section_size)
             throw std::runtime_error { "truncated LC_SEGMENT_64 sections" };
         if (segment.file_offset > file_size ||
-            segment.file_size > file_size - segment.file_offset ||
             segment.file_size > segment.vm_size ||
             segment.vm_size > std::numeric_limits<std::uint64_t>::max() -
                                   segment.vm_address) {
             throw std::runtime_error { "invalid LC_SEGMENT_64 range" };
+        }
+        const auto available = file_size - segment.file_offset;
+        if (segment.file_size > available) {
+            if (!cache_image || segment.name != "__LINKEDIT")
+                throw std::runtime_error { "invalid LC_SEGMENT_64 file range" };
+            // A legacy cache can declare a shared __LINKEDIT VM range that
+            // extends beyond the file. Individual tables still need to fit
+            // in the present bytes.
+            segment.file_size = available;
         }
         segment.sections.reserve(section_count);
         for (std::size_t index = 0; index < section_count; ++index) {
@@ -763,10 +771,28 @@ MachOImage64 MachOImage::parse_arm64(const std::filesystem::path& path)
     image.path_ = path;
     std::optional<GuestFileGeneration> generation;
     image.bytes_ = read_file_snapshot(path, generation);
-    const std::span<const std::byte> container { *image.bytes_ };
+    image.slice_size_ = image.bytes_->size();
+    return parse_arm64_image(std::move(image), std::nullopt);
+}
+
+MachOImage64 MachOImage::parse_arm64_cache_image(
+    const std::filesystem::path& path,
+    std::shared_ptr<const ImmutableFileView> cache,
+    std::uint64_t image_header_offset)
+{
+    MachOImage64 image;
+    image.path_ = path;
+    image.immutable_file_view_ = std::move(cache);
+    return parse_arm64_image(std::move(image), image_header_offset);
+}
+
+MachOImage64 MachOImage::parse_arm64_image(
+    MachOImage64 image, std::optional<std::uint64_t> image_header_offset)
+{
+    const auto container = image.bytes();
     image.slice_size_ = container.size();
     const auto magic = read_be_u32(container, 0U);
-    if (magic == fat_magic || magic == fat_magic_64) {
+    if (!image_header_offset && (magic == fat_magic || magic == fat_magic_64)) {
         image.fat_container_ = true;
         const auto [offset, size] = arm64_fat_slice(
             container, magic == fat_magic_64);
@@ -776,24 +802,27 @@ MachOImage64 MachOImage::parse_arm64(const std::filesystem::path& path)
 
     constexpr std::size_t header_size = 32U;
     const auto bytes = image.bytes();
-    if (bytes.size() < header_size || read_u32(bytes, 0U) != mh_magic_64)
+    const auto offset = image_header_offset.value_or(0);
+    if (offset > bytes.size() || bytes.size() - offset < header_size ||
+        read_u32(bytes, offset) != mh_magic_64)
         throw std::runtime_error { "expected a little-endian 64-bit Mach-O: " +
-            path.string() };
-    image.cpu_type_ = read_u32(bytes, 4U);
-    image.cpu_subtype_ = read_u32(bytes, 8U);
+                                   image.path_.string() };
+    const auto header = bytes.subspan(static_cast<std::size_t>(offset));
+    image.cpu_type_ = read_u32(header, 4U);
+    image.cpu_subtype_ = read_u32(header, 8U);
     if (image.cpu_type_ != cpu_type_arm64 ||
         !supported_arm64_subtype(image.cpu_subtype_))
         throw std::runtime_error { "unsupported ARM64 Mach-O architecture: " +
-            path.string() };
-    image.file_type_ = read_u32(bytes, 12U);
-    image.command_count_ = read_u32(bytes, 16U);
-    const auto command_bytes = read_u32(bytes, 20U);
-    image.flags_ = read_u32(bytes, 24U);
-    if (command_bytes > bytes.size() - header_size)
+                                   image.path_.string() };
+    image.file_type_ = read_u32(header, 12U);
+    image.command_count_ = read_u32(header, 16U);
+    const auto command_bytes = read_u32(header, 20U);
+    image.flags_ = read_u32(header, 24U);
+    if (command_bytes > header.size() - header_size)
         throw std::runtime_error { "Mach-O load command area is truncated" };
 
     std::optional<std::uint64_t> main_entry_offset;
-    auto commands = bytes.subspan(header_size, command_bytes);
+    auto commands = header.subspan(header_size, command_bytes);
     for (std::uint32_t index = 0; index < image.command_count_; ++index) {
         if (commands.size() < 8U)
             throw std::runtime_error { "truncated Mach-O load command header" };
@@ -803,9 +832,30 @@ MachOImage64 MachOImage::parse_arm64(const std::filesystem::path& path)
             throw std::runtime_error { "invalid ARM64 load command size" };
         const auto command = commands.first(size);
         switch (type) {
-        case lc_segment_64:
-            image.segments_.push_back(read_segment64(command, bytes.size()));
+        case lc_segment_64: {
+            auto segment = read_segment64(
+                command, bytes.size(), image_header_offset.has_value());
+            if (image_header_offset && segment.name == "__TEXT" &&
+                segment.file_offset == 0) {
+                // Legacy dyld cache text starts at the image header. Other
+                // segments and LINKEDIT tables use absolute cache positions.
+                if (segment.file_size > bytes.size() - offset)
+                    throw std::runtime_error {
+                        "ARM64 cache text exceeds file"
+                    };
+                segment.file_offset = offset;
+                for (auto& section : segment.sections) {
+                    if (offset > std::numeric_limits<std::uint32_t>::max() -
+                                     section.file_offset)
+                        throw std::runtime_error {
+                            "ARM64 cache section file offset overflows"
+                        };
+                    section.file_offset += static_cast<std::uint32_t>(offset);
+                }
+            }
+            image.segments_.push_back(std::move(segment));
             break;
+        }
         case lc_symtab:
             read_symbols64(bytes, command, image.symbols_);
             break;
@@ -853,8 +903,13 @@ MachOImage64 MachOImage::parse_arm64(const std::filesystem::path& path)
             "Mach-O load command sizes do not match sizeofcmds"
         };
     if (main_entry_offset) {
+        if (*main_entry_offset >
+            std::numeric_limits<std::uint64_t>::max() - offset)
+            throw std::runtime_error {
+                "LC_MAIN entryoff overflows file offset"
+            };
         image.entry_point_ = vm_address_for_file_offset(
-            image.segments_, *main_entry_offset);
+            image.segments_, *main_entry_offset + offset);
         if (!image.entry_point_)
             throw std::runtime_error {
                 "LC_MAIN entryoff is outside a file-backed segment"

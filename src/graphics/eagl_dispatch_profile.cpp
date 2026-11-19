@@ -6,6 +6,10 @@
 
 #include "graphics/eagl_dispatch_profile.hpp"
 
+#include "foundation/dyld_shared_cache.hpp"
+#include "foundation/macho.hpp"
+
+#include <algorithm>
 #include <array>
 
 namespace ilemu {
@@ -202,6 +206,55 @@ std::optional<std::uint32_t> EaglContextFirstArm64Profile::dispatch_slot(
         }
     }
     return std::nullopt;
+}
+
+std::optional<EaglContextFirstArm64Profile::Functions>
+EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
+    std::span<const std::string_view> gl_symbols) const
+{
+    const auto library = cache.find_image(
+        "/System/Library/Frameworks/OpenGLES.framework/OpenGLES");
+    const auto engine =
+        cache.find_image("/System/Library/Frameworks/OpenGLES.framework/"
+                         "GLEngine.bundle/GLEngine");
+    if (!library || !engine)
+        return std::nullopt;
+    const auto gl = cache.parse_arm64_image(library->index);
+    const auto gli = cache.parse_arm64_image(engine->index);
+    if (!gl || !gli)
+        return std::nullopt;
+
+    const auto entry = [](const MachOImage64& image, std::string_view name) {
+        const auto symbol = image.find_symbol(name);
+        return symbol && symbol->section != 0 ? symbol->value : 0;
+    };
+    Functions functions { entry(*gli, "_gliCreateContextWithShared"),
+        entry(*gli, "_gliDestroyContext"), entry(*gli, "_gliGetInteger"), { } };
+    if (functions.create_context_with_shared == 0 ||
+        functions.destroy_context == 0 || functions.get_integer == 0)
+        return std::nullopt;
+
+    constexpr auto wrapper_limit = 192U;
+    for (const auto name : gl_symbols) {
+        const auto address = entry(*gl, name);
+        const auto segment = std::ranges::find_if(
+            gl->segments(), [address](const auto& candidate) {
+                return (candidate.initial_protection & 4) != 0 &&
+                       address >= candidate.vm_address &&
+                       address - candidate.vm_address < candidate.file_size;
+            });
+        if (segment == gl->segments().end())
+            return std::nullopt;
+        const auto offset = address - segment->vm_address;
+        const auto bytes = gl->bytes().subspan(segment->file_offset + offset,
+            std::min<std::uint64_t>(
+                segment->file_size - offset, wrapper_limit));
+        const auto slot = dispatch_slot(bytes);
+        if (!slot)
+            return std::nullopt;
+        functions.slots.push_back(*slot);
+    }
+    return functions;
 }
 
 } // namespace ilemu
