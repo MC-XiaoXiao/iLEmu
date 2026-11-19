@@ -924,6 +924,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (*control == sysctl::control_network &&
         *selector == darwin::route::protocol_family)
         return sysctl_route_interfaces(args);
+    if (*control == sysctl::control_network &&
+        *selector == darwin::network::address_family_link)
+        return sysctl_link_interface(args);
     const bool n51_kernel = device_.identity.product_type == "iPhone6,1" &&
         shared_state_->darwin_kernel_identity.build_version == "11A470a";
     if (n51_kernel && *control == sysctl::control_network &&

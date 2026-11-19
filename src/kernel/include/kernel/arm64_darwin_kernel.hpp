@@ -305,6 +305,7 @@ private:
         NetworkSocket& socket, const SocketMessage& message);
     void collect_ready_socket_messages(std::vector<Arm64ThreadWake>& ready);
     ReturnValue sysctl_route_interfaces(const Arguments& args);
+    ReturnValue sysctl_link_interface(const Arguments& args);
     ReturnValue socket_fcntl(const Arguments& args);
     ReturnValue pipe();
     struct SocketReady {

@@ -426,6 +426,61 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_route_interfaces(
     return fits ? ReturnValue { } : ReturnValue::failure(error::no_memory);
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_link_interface(
+    const Arguments& args)
+{
+    constexpr auto generic = 0U; // NETLINK_GENERIC
+    constexpr auto interface_data = 2U; // IFMIB_IFDATA
+    constexpr auto supplemental = 5U; // IFDATA_SUPPLEMENTAL
+    if (args[1] == 2)
+        return ReturnValue::failure(error::is_directory);
+    const auto link = memory_.read32(args[0] + 8U);
+    if (!link)
+        return ReturnValue::failure(error::bad_address);
+    if (*link != generic)
+        return ReturnValue::failure(error::no_entry);
+    if (args[1] == 3)
+        return ReturnValue::failure(error::is_directory);
+    const auto table = memory_.read32(args[0] + 12U);
+    if (!table)
+        return ReturnValue::failure(error::bad_address);
+    if (*table != interface_data)
+        return ReturnValue::failure(error::no_entry);
+    if (args[4] != 0 && args[5] != 0)
+        return ReturnValue::failure(error::operation_not_permitted);
+    if (args[1] != 6)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto index = memory_.read32(args[0] + 16U);
+    const auto selector = memory_.read32(args[0] + 20U);
+    if (!index || !selector)
+        return ReturnValue::failure(error::bad_address);
+    if (*selector != supplemental || *index == 0)
+        return ReturnValue::failure(error::no_entry);
+    const auto interfaces = kernel_network::snapshot_interfaces(*shared_state_);
+    if (std::ranges::find(
+            interfaces, *index, &darwin::network::InterfaceSnapshot::index) ==
+        interfaces.end())
+        return ReturnValue::failure(error::no_entry);
+
+    // Darwin 13 ifmibdata_supplemental: traffic class, extended interface,
+    // TCP/UDP packet errors and receive-polling statistics. The virtual
+    // interfaces use socket transport without a packet or polling driver.
+    constexpr std::array<std::byte, 640> statistics { };
+    auto length = static_cast<std::uint64_t>(statistics.size());
+    if (args[2] != 0) {
+        const auto capacity = args[3] == 0
+            ? std::optional<std::uint64_t> { 0 } : memory_.read64(args[3]);
+        if (!capacity)
+            return ReturnValue::failure(error::bad_address);
+        length = std::min(length, *capacity);
+        if (length != 0 && !memory_.copy_to_user(
+                args[2], std::span { statistics }.first(static_cast<std::size_t>(length))))
+            return ReturnValue::failure(error::bad_address);
+    }
+    return args[3] == 0 || memory_.write64(args[3], length)
+        ? ReturnValue { } : ReturnValue::failure(error::bad_address);
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
     NetworkSocket& socket, int fd, bool binding, std::vector<std::byte> address)
 {
