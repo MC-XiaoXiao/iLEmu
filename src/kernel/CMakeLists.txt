@@ -407,6 +407,7 @@ target_link_libraries(ilemu_kernel_iokit_graphics PRIVATE
     iLEmu::foundation)
 
 add_library(ilemu_kernel_iokit_hid STATIC
+    iokit/hid/arm64.cpp
     iokit/hid/service.cpp
     iokit/hid/event_queue.cpp)
 add_library(iLEmu::kernel_iokit_hid ALIAS

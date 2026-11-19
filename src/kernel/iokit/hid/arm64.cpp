@@ -1,0 +1,335 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "arm64.hpp"
+#include "../../mach/transport/kernel_reply.hpp"
+#include "foundation/address_space64.hpp"
+#include "kernel/iokit_abi.hpp"
+#include "kernel/kernel_mach_task_identity.hpp"
+
+#include <cmath>
+
+namespace ilemu::kernel_iokit::hid {
+namespace {
+    using Message = KernelSharedState::MachMessage;
+    using Property = KernelSharedState::IOKitRegistryProperty;
+    using namespace darwin::mig_wire;
+    using mach_support::read_little_word;
+    using mach_support::write_little_word;
+
+    constexpr std::uint32_t queue_size = AddressSpace64::user_page_size;
+    constexpr std::uint32_t queue_header_size = 12;
+    constexpr std::uint32_t map_memory = 2863;
+    constexpr std::uint32_t unmap_memory = 2864;
+    constexpr std::uint32_t set_notification_port = 2867;
+
+    void write_wide(
+        std::span<std::byte> bytes, std::size_t offset, std::uint64_t value)
+    {
+        write_little_word(bytes, offset, static_cast<std::uint32_t>(value));
+        write_little_word(
+            bytes, offset + 4, static_cast<std::uint32_t>(value >> 32U));
+    }
+
+    std::uint64_t read_wide(
+        std::span<const std::byte> bytes, std::size_t offset)
+    {
+        return std::uint64_t { read_little_word(bytes, offset) } |
+               (std::uint64_t { read_little_word(bytes, offset + 4U) } << 32U);
+    }
+
+    Property string(std::string_view value)
+    {
+        const auto data = std::as_bytes(std::span { value });
+        return { Property::Kind::String, { data.begin(), data.end() } };
+    }
+
+    Property number(std::uint32_t value)
+    {
+        Property result { Property::Kind::Number, std::vector<std::byte>(4) };
+        write_little_word(result.value, 0, value);
+        return result;
+    }
+
+    Property dictionary(std::map<std::string, Property> values)
+    {
+        Property result;
+        result.kind = Property::Kind::Dictionary;
+        result.dictionary_value = std::move(values);
+        return result;
+    }
+
+    // IOHIDEventCreateWithBytes in the N51 IOKit cache reads a 36-byte
+    // IOHIDSystemQueueElement header, then contiguous variable-size events.
+    constexpr std::size_t system_queue_header_size = 36;
+    constexpr std::size_t digitizer_size = 88;
+    constexpr std::size_t keyboard_size = 24;
+
+    void queue_header(std::span<std::byte> bytes, std::uint32_t service,
+        std::uint64_t timestamp, std::uint32_t count)
+    {
+        write_wide(bytes, 0, timestamp);
+        write_wide(bytes, 8, service);
+        write_little_word(bytes, 32, count);
+    }
+
+    std::vector<std::byte> keyboard_event(const SystemButtonInput& input,
+        std::uint32_t service, std::uint64_t timestamp)
+    {
+        std::vector<std::byte> bytes(system_queue_header_size + keyboard_size);
+        queue_header(bytes, service, timestamp, 1);
+        auto body = std::span { bytes }.subspan(system_queue_header_size);
+        const auto key = hid_button_input(input);
+        write_little_word(body, 0, keyboard_size);
+        write_little_word(body, 4, 3); // kIOHIDEventTypeKeyboard
+        write_little_word(body, 8, 1);
+        write_little_word(body, 16, key.usage_page | (key.usage << 16U));
+        write_little_word(body, 20, key.down ? 1U : 0U);
+        return bytes;
+    }
+
+    std::vector<std::byte> digitizer_event(const TouchInput& input,
+        DisplayGeometry geometry, std::uint32_t service,
+        std::uint64_t timestamp)
+    {
+        const auto active =
+            input.phase == TouchPhase::Down || input.phase == TouchPhase::Move;
+        // Position, range, touch, identity and cancel are IOHID digitizer
+        // change-mask bits shared with the ARM32 firmware event factory.
+        std::uint32_t changes = 4;
+        if (input.phase != TouchPhase::Move)
+            changes |= 1 | 2;
+        if (input.phase == TouchPhase::Down)
+            changes |= 0x20;
+        if (input.phase == TouchPhase::Cancel)
+            changes |= 0x80;
+        const auto x = static_cast<std::uint32_t>(
+            65'536.0 * std::clamp(static_cast<double>(input.x) / geometry.width,
+                           0.0, 1.0));
+        const auto y = static_cast<std::uint32_t>(
+            65'536.0 *
+            std::clamp(
+                static_cast<double>(input.y) / geometry.height, 0.0, 1.0));
+        std::vector<std::byte> bytes(
+            system_queue_header_size + 2 * digitizer_size);
+        queue_header(bytes, service, timestamp, 2);
+        const auto write_digitizer = [&](bool collection) {
+            auto body = std::span { bytes }.subspan(
+                system_queue_header_size + (collection ? 0 : digitizer_size));
+            constexpr std::uint32_t integrated_display = 0x80000;
+            constexpr std::uint32_t in_range = 0x10000;
+            constexpr std::uint32_t in_contact = 0x20000;
+            constexpr std::uint32_t collection_bit = 2;
+            write_little_word(body, 0, digitizer_size);
+            write_little_word(body, 4, 11); // kIOHIDEventTypeDigitizer
+            write_little_word(body, 8,
+                1U | integrated_display | (collection ? collection_bit : 0U) |
+                    (active ? in_range | in_contact : 0U));
+            body[12] = static_cast<std::byte>(collection ? 0 : 1); // depth
+            write_little_word(body, 16, x);
+            write_little_word(body, 20, y);
+            write_little_word(body, 28, 1); // transducer index
+            write_little_word(body, 32, collection ? 3 : 2); // hand, finger
+            write_little_word(body, 36, 1); // contact identity
+            write_little_word(body, 40, changes);
+            write_little_word(body, 52, active ? 0x10000U : 0U); // pressure
+            if (!collection) {
+                // Values set by the stock IOHIDEventCreateDigitizerFingerEvent.
+                write_little_word(body, 64, 2);
+                write_little_word(body, 68, 0x10000);
+                write_wide(body, 72, 0x1000000010000ULL);
+                write_wide(body, 80, 0x5000000050000ULL);
+            }
+        };
+        write_digitizer(true);
+        write_digitizer(false);
+        return bytes;
+    }
+
+    const Message::PortTransfer* port_argument(
+        const Message& request, std::size_t offset)
+    {
+        const auto found = std::ranges::find(request.port_transfers,
+            static_cast<std::uint32_t>(offset),
+            &Message::PortTransfer::descriptor_offset);
+        return found != request.port_transfers.end() &&
+                       found->right == xnu::ipc::Right::Send
+                   ? &*found
+                   : nullptr;
+    }
+}
+
+std::uint32_t ensure_arm64_service_locked(
+    KernelSharedState& state, std::uint32_t parent, bool keyboard)
+{
+    auto& existing = keyboard ? state.native_button_hid_service
+                              : state.native_touch_hid_service;
+    if (existing != 0)
+        return existing;
+    const auto object = state.allocate_mach_object();
+    if (!state.mach_port_objects.create(object))
+        return 0;
+    const std::string name =
+        keyboard ? "AppleEmbeddedKeyboard" : "AppleMultitouchSPI";
+    const std::uint32_t usage_page = keyboard ? 0x0c : 0x0d;
+    const std::uint32_t usage = keyboard ? 1 : 4;
+    std::map<std::string, Property> properties {
+        { "HIDServiceSupport",
+            { Property::Kind::Boolean, { std::byte { 1 } } } },
+        { "Built-In", { Property::Kind::Boolean, { std::byte { 1 } } } },
+        { "Transport", string(keyboard ? "Embedded" : "SPI") },
+        { "Product", string(name) },
+        { "Manufacturer", string("Apple Inc.") },
+        { "PrimaryUsagePage", number(usage_page) },
+        { "PrimaryUsage", number(usage) },
+        { "IORegistryEntryID", number(object) },
+        { "IOCFPlugInTypes",
+            dictionary({ { "0516B563-B15B-11DA-96EB-0014519758EF",
+                string("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin") } }) },
+    };
+    Property pairs;
+    pairs.kind = Property::Kind::Array;
+    pairs.array_value.push_back(dictionary({
+        { "DeviceUsagePage", number(usage_page) },
+        { "DeviceUsage", number(usage) },
+    }));
+    properties.emplace("DeviceUsagePairs", std::move(pairs));
+    state.mach_queues.try_emplace(object);
+    state.iokit_services.emplace(
+        object, KernelSharedState::IOKitService { name,
+                    { "IOHIDEventService", "IOService" }, std::move(properties),
+                    "IOService:/IOPlatformExpertDevice/" + name, parent,
+                    KernelSharedState::IOKitUserClientKind::HidEventService });
+    existing = object;
+    return object;
+}
+
+bool dispatch_arm64_request_locked(AddressSpace64& memory,
+    KernelSharedState& state, const ProcessContext& process, Message& request,
+    std::uint32_t identifier)
+{
+    if (identifier != map_memory && identifier != unmap_memory &&
+        identifier != set_notification_port)
+        return false;
+    auto& client = state.arm64_hid_connections[request.destination];
+    const auto reply = [&](std::uint32_t result) {
+        const std::array payload { 0U, 1U, result };
+        static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
+            state, request, identifier, payload));
+        return true;
+    };
+    const auto port = port_argument(request, complex_descriptor_base);
+    if (!port || request.port_transfers.size() != 1)
+        return reply(darwin::mig::bad_arguments);
+    if (identifier == set_notification_port) {
+        if (request.bytes.size() != 60 ||
+            read_little_word(request.bytes, 48) != 0 ||
+            !state.mach_port_objects.contains(port->object))
+            return reply(iokit_abi::bad_argument);
+        client.notification_port = port->object;
+        return reply(iokit_abi::success);
+    }
+    if (port->object !=
+            mach_task_identity::control_port_locked(state, process) ||
+        read_little_word(request.bytes, 48) != 0)
+        return reply(iokit_abi::bad_argument);
+    if (identifier == unmap_memory) {
+        if (request.bytes.size() != 60 || client.queue == 0 ||
+            read_wide(request.bytes, 52) != client.queue ||
+            !memory.unmap(client.queue, queue_size))
+            return reply(iokit_abi::bad_argument);
+        client.queue = 0;
+        return reply(iokit_abi::success);
+    }
+    if (request.bytes.size() != 72 || read_little_word(request.bytes, 68) != 1)
+        return reply(iokit_abi::bad_argument);
+    if (client.queue == 0) {
+        const auto region = memory.allocate(queue_size,
+            MemoryPermission::Read | MemoryPermission::Write, 0, queue_size);
+        if (!region)
+            return reply(iokit_abi::no_memory);
+        if (!memory.write32(*region, queue_size - queue_header_size)) {
+            static_cast<void>(memory.unmap(*region, queue_size));
+            return reply(iokit_abi::ipc_error);
+        }
+        client.queue = *region;
+    }
+    const std::array payload { 0U, 1U, iokit_abi::success,
+        static_cast<std::uint32_t>(client.queue),
+        static_cast<std::uint32_t>(client.queue >> 32U), queue_size, 0U };
+    static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
+        state, request, identifier, payload));
+    return true;
+}
+
+MethodResult arm64_method_locked(KernelSharedState& state,
+    std::uint32_t connection, std::uint32_t selector,
+    std::span<const std::uint64_t> scalars, std::span<const std::byte> input)
+{
+    if (selector > 1)
+        return { iokit_abi::unsupported, { }, { } };
+    if (scalars.size() != 1 || !input.empty())
+        return { iokit_abi::bad_argument, { }, { } };
+    state.arm64_hid_connections[connection].started = selector == 0;
+    return { iokit_abi::success, { }, { } };
+}
+
+bool enqueue_arm64_input(AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t pid, const Arm64Input& input, std::uint64_t timestamp)
+{
+    std::lock_guard lock { state.mach_mutex };
+    const auto touch = std::get_if<TouchInput>(&input);
+    const auto service = touch ? state.native_touch_hid_service
+                               : state.native_button_hid_service;
+    if (service == 0 ||
+        (touch && (!state.user_interface_geometry.valid() ||
+                      !std::isfinite(touch->x) || !std::isfinite(touch->y))))
+        return false;
+    bool queued = false;
+    std::vector<std::byte> bytes;
+    for (const auto& [object, client] : state.arm64_hid_connections) {
+        if (client.queue == 0 || !client.started ||
+            client.notification_port == 0)
+            continue;
+        const auto connection = state.iokit_connections.find(object);
+        if (connection == state.iokit_connections.end() ||
+            connection->second.owner_pid != pid ||
+            connection->second.service_port != service)
+            continue;
+        if (bytes.empty()) {
+            bytes = touch
+                        ? digitizer_event(*touch, state.user_interface_geometry,
+                              service, timestamp)
+                        : keyboard_event(std::get<SystemButtonInput>(input),
+                              service, timestamp);
+        }
+        queued = enqueue_native_report_locked(memory, state, client.queue,
+                     queue_size, client.notification_port, bytes) ||
+                 queued;
+    }
+    return queued;
+}
+
+void close_arm64_connection_locked(
+    AddressSpace64& memory, KernelSharedState& state, std::uint32_t connection)
+{
+    const auto found = state.arm64_hid_connections.find(connection);
+    if (found == state.arm64_hid_connections.end())
+        return;
+    if (found->second.queue != 0)
+        static_cast<void>(memory.unmap(found->second.queue, queue_size));
+    state.arm64_hid_connections.erase(found);
+}
+
+void retire_arm64_input(KernelSharedState& state, std::uint32_t pid)
+{
+    std::lock_guard lock { state.mach_mutex };
+    std::erase_if(state.arm64_hid_connections, [&](const auto& entry) {
+        const auto connection = state.iokit_connections.find(entry.first);
+        return connection == state.iokit_connections.end() ||
+               connection->second.owner_pid == pid;
+    });
+}
+
+} // namespace ilemu::kernel_iokit::hid

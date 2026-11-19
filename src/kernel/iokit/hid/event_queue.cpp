@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "foundation/address_space.hpp"
+#include "foundation/address_space64.hpp"
 #include "kernel/kernel_iokit_hid.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/mig_wire_abi.hpp"
@@ -11,31 +12,45 @@ namespace ilemu::kernel_iokit::hid {
 namespace {
     // IODataQueue's public shared-memory ABI: size, head, tail, then entries
     // containing a byte count and the firmware-serialized event data.
-    bool enqueue(AddressSpace& memory, std::uint32_t queue,
+    struct Enqueue {
+        bool written;
+        bool notify;
+    };
+
+    template <typename Memory, typename Address>
+    Enqueue enqueue(Memory& memory, Address queue, std::uint32_t size,
         std::span<const std::byte> data)
     {
-        const auto capacity = memory.read32(queue).value();
-        const auto head = memory.read32(queue + 4U).value();
-        const auto tail = memory.read32(queue + 8U).value();
+        constexpr std::uint32_t header_size = 12;
+        if (size < header_size || data.size() > size - header_size)
+            return { };
+        const auto capacity = memory.read32(queue).value_or(0);
+        const auto head = memory.read32(queue + 4U).value_or(size);
+        const auto tail = memory.read32(queue + 8U).value_or(size);
         const auto length = static_cast<std::uint32_t>(data.size());
         const auto entry_size = length + 4U;
+        if (capacity > size - header_size || entry_size > capacity ||
+            head > capacity || tail > capacity)
+            return { };
         auto offset = tail;
         if (tail >= head) {
-            if (tail + entry_size > capacity) {
+            if (entry_size > capacity - tail) {
                 if (head <= entry_size)
-                    return false;
-                if (capacity - tail >= 4U)
-                    static_cast<void>(
-                        memory.write32(queue + 12U + tail, length));
+                    return { };
+                if (capacity - tail >= 4U &&
+                    !memory.write32(queue + header_size + tail, length))
+                    return { };
                 offset = 0U;
             }
         } else if (head - tail <= entry_size) {
-            return false;
+            return { };
         }
-        static_cast<void>(memory.write32(queue + 12U + offset, length));
-        static_cast<void>(memory.copy_in(queue + 16U + offset, data));
-        static_cast<void>(memory.write32(queue + 8U, offset + entry_size));
-        return head == tail || memory.read32(queue + 4U).value() == tail;
+        if (!memory.write32(queue + header_size + offset, length) ||
+            !memory.copy_in(queue + header_size + 4U + offset, data) ||
+            !memory.write32(queue + 8U, offset + entry_size))
+            return { };
+        return { true,
+            head == tail || memory.read32(queue + 4U).value_or(size) == tail };
     }
 
     KernelSharedState::MachMessage notification(std::uint32_t port)
@@ -72,10 +87,26 @@ void enqueue_event_report(AddressSpace& memory, KernelSharedState& state,
         const auto mapping = client->second.memory_mappings.find(0U);
         if (mapping == client->second.memory_mappings.end())
             continue;
-        if (enqueue(memory, mapping->second.address, data))
+        if (enqueue(memory, mapping->second.address,
+                mapping->second.mapped_size, data)
+                .notify)
             state.enqueue_mach_message_locked(client->second.notification_port,
                 notification(client->second.notification_port));
     }
+}
+
+bool enqueue_native_report_locked(AddressSpace64& memory,
+    KernelSharedState& state, std::uint64_t queue, std::uint32_t size,
+    std::uint32_t notification_port, std::span<const std::byte> data)
+{
+    if (!state.mach_port_objects.contains(notification_port))
+        return false;
+    const auto result = enqueue(memory, queue, size, data);
+    if (result.notify) {
+        state.enqueue_mach_message_locked(
+            notification_port, notification(notification_port));
+    }
+    return result.written;
 }
 
 } // namespace ilemu::kernel_iokit::hid

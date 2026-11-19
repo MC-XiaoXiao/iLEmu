@@ -5,6 +5,7 @@
 #include "arm64_display.hpp"
 #include "../mach/transport/kernel_reply.hpp"
 #include "connect_method.hpp"
+#include "hid/arm64.hpp"
 
 #include "foundation/address_space64.hpp"
 #include "kernel/arm64_display_resources.hpp"
@@ -83,6 +84,23 @@ namespace {
             iokit_abi::service_get_matching_service_v1::maximum_matching_size);
     }
 
+    bool reply_matching_iterator(KernelSharedState& state, Message& request,
+        std::uint32_t id, std::deque<std::uint32_t> matches,
+        std::optional<std::uint32_t> result)
+    {
+        const auto object = state.allocate_mach_object();
+        if (!state.mach_port_objects.create(object)) {
+            status_reply(state, request, id, iokit_abi::no_memory);
+            return false;
+        }
+        state.mach_queues.try_emplace(object);
+        state.iokit_iterators.emplace(object, std::move(matches));
+        if (port_reply(state, request, id, object, result))
+            return true;
+        mach_support::terminate_receive_object_locked(state, object);
+        return false;
+    }
+
     void match_services(KernelSharedState& state, Message& request,
         std::uint32_t id, bool out_of_line, bool iterator)
     {
@@ -100,15 +118,89 @@ namespace {
                 matching.empty() ? 0 : matching.front(), result);
             return;
         }
-        const auto object = state.allocate_mach_object();
-        if (!state.mach_port_objects.create(object)) {
-            status_reply(state, request, id, iokit_abi::no_memory);
-            return;
+        static_cast<void>(reply_matching_iterator(
+            state, request, id, std::move(matching), result));
+    }
+
+    std::span<const std::byte> notification_argument(
+        std::span<const std::byte> bytes, std::size_t count_offset,
+        std::uint32_t limit)
+    {
+        constexpr std::size_t count_size = 4;
+        const auto data_offset = count_offset + count_size;
+        if (bytes.size() < data_offset)
+            return { };
+        const auto count = read_little_word(bytes, count_offset);
+        if (count == 0 || count > limit ||
+            ((count + 3U) & ~3U) > bytes.size() - data_offset)
+            return { };
+        const auto result = bytes.subspan(data_offset, count);
+        return result.back() == std::byte { } ? result
+                                              : std::span<const std::byte> { };
+    }
+
+    void match_with_notification(KernelSharedState& state,
+        const ProcessContext& process, Message& request, std::uint32_t id,
+        bool out_of_line)
+    {
+        // N51 2868/2870 have the same wake capability but 2870 first carries
+        // a serialized Mach OOL dictionary descriptor.
+        const auto bad_request = [&] {
+            status_reply(state, request, id, darwin::mig::bad_arguments);
+        };
+        const auto port_offset =
+            out_of_line ? descriptor_offset(1) : complex_descriptor_base;
+        const auto port = std::ranges::find(request.port_transfers, port_offset,
+            &Message::PortTransfer::descriptor_offset);
+        if (request.port_transfers.size() != 1 ||
+            port == request.port_transfers.end() ||
+            port->right != xnu::ipc::Right::Send ||
+            !state.mach_port_objects.contains(port->object))
+            return bad_request();
+        const auto wake_object = port->object;
+        const std::span<const std::byte> bytes { request.bytes };
+        const auto type_offset = out_of_line ? 64U : 52U;
+        const auto type = notification_argument(bytes, type_offset, 128);
+        if (type.empty())
+            return bad_request();
+        const auto after_type = type_offset + 4U + ((type.size() + 3U) & ~3U);
+        auto refs_offset = after_type + 4U;
+        std::span<const std::byte> dictionary;
+        if (out_of_line) {
+            if (request.ool_payloads.size() != 1 ||
+                bytes.size() < refs_offset ||
+                request.ool_payloads.front().descriptor_offset !=
+                    complex_descriptor_base)
+                return bad_request();
+            dictionary = request.ool_payloads.front().bytes;
+            if (read_little_word(bytes, after_type) != dictionary.size())
+                return bad_request();
+        } else {
+            dictionary = notification_argument(bytes, after_type + 4U, 512);
+            refs_offset += 4U + ((dictionary.size() + 3U) & ~3U);
         }
-        state.mach_queues.try_emplace(object);
-        state.iokit_iterators.emplace(object, std::move(matching));
-        if (!port_reply(state, request, id, object, result))
-            mach_support::terminate_receive_object_locked(state, object);
+        const auto refs = read_little_word(bytes, refs_offset);
+        if (dictionary.empty() || refs > 8 ||
+            refs_offset + 4U + 8U * refs != bytes.size())
+            return bad_request();
+        std::string notification { reinterpret_cast<const char*>(type.data()),
+            type.size() - 1 };
+        const bool initial_matches = notification == "IOServicePublish" ||
+                                     notification == "IOServiceFirstPublish" ||
+                                     notification == "IOServiceMatched" ||
+                                     notification == "IOServiceFirstMatch";
+        auto matching = initial_matches
+                            ? matching_services_locked(state, dictionary)
+                            : std::deque<std::uint32_t> { };
+        std::vector<std::byte> serialized(dictionary.begin(), dictionary.end());
+        const auto result =
+            out_of_line ? std::optional<std::uint32_t> { iokit_abi::success }
+                        : std::nullopt;
+        if (reply_matching_iterator(
+                state, request, id, std::move(matching), result)) {
+            state.iokit_notifications.push_back({ process.pid, wake_object,
+                std::move(notification), std::move(serialized) });
+        }
     }
 
     UserClient connection_kind(KernelSharedState& state,
@@ -123,6 +215,18 @@ namespace {
         return service == state.iokit_services.end()
                    ? UserClient::None
                    : service->second.user_client_kind;
+    }
+
+    void property_reply(KernelSharedState& state, Message& request,
+        std::uint32_t id, std::vector<std::byte> contents)
+    {
+        const auto size = static_cast<std::uint32_t>(contents.size());
+        const std::array payload { 1U, 0U, size,
+            ool_descriptor_metadata(false, ool_copy_physical), 0U, 1U, size };
+        std::vector<Message::OolPayload> buffers;
+        buffers.push_back({ complex_descriptor_base, std::move(contents) });
+        static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
+            state, request, id, payload, { }, { }, true, std::move(buffers)));
     }
 
     void registry_property(KernelSharedState& state, Message& request,
@@ -142,13 +246,7 @@ namespace {
             return;
         }
 
-        const auto size = static_cast<std::uint32_t>(contents.size());
-        const std::array payload { 1U, 0U, size,
-            ool_descriptor_metadata(false, ool_copy_physical), 0U, 1U, size };
-        std::vector<Message::OolPayload> buffers;
-        buffers.push_back({ complex_descriptor_base, std::move(contents) });
-        static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
-            state, request, id, payload, { }, { }, true, std::move(buffers)));
+        property_reply(state, request, id, std::move(contents));
     }
 
     void conforms_to(KernelSharedState& state, Message& request,
@@ -334,6 +432,13 @@ namespace {
             result = state.arm64_display->surface_method(memory, process.pid,
                 message.destination, request->selector, scalars,
                 request->inband_input, output_capacity);
+        } else if (kind == UserClient::HidEventService) {
+            auto hid_result =
+                hid::arm64_method_locked(state, message.destination,
+                    request->selector, scalars, request->inband_input);
+            result = display::MethodResult { hid_result.return_code,
+                std::move(hid_result.scalar_output),
+                std::move(hid_result.inband_output) };
         } else {
             const auto main =
                 state.iokit_connections.at(message.destination).service_port ==
@@ -378,10 +483,17 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     namespace device_mig = xnu::mig::device;
     constexpr std::uint32_t matching_service_ool = 2874;
     constexpr std::uint32_t set_notification_port_lp64 = 2867;
+    constexpr std::uint32_t matching_notification_lp64 = 2868;
+    constexpr std::uint32_t matching_notification_ool_lp64 = 2870;
     const auto id = read_little_word(request.bytes, header_identifier_offset);
     const auto object = request.destination;
     if (object == mach_task_identity::initial_io_master_name) {
         switch (id) {
+        case matching_notification_lp64:
+        case matching_notification_ool_lp64:
+            match_with_notification(state, process, request, id,
+                id == matching_notification_ool_lp64);
+            return true;
         case static_cast<std::uint32_t>(
             Routine::ServiceGetMatchingServiceAfterVariableOutput):
         case matching_service_ool:
@@ -421,18 +533,42 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             registry_property(state, request, service->second, id);
             return true;
         }
+        if (id == device_mig::id(
+                      device_mig::Routine::io_registry_entry_get_properties)) {
+            if (request.bytes.size() == message_header_size)
+                property_reply(state, request, id,
+                    serialize_service_properties_locked(service->second));
+            else
+                status_reply(state, request, id, darwin::mig::bad_arguments);
+            return true;
+        }
+        if (id == static_cast<std::uint32_t>(Routine::RegistryEntryGetId)) {
+            if (request.bytes.size() == message_header_size) {
+                const std::array payload { 0U, 1U, iokit_abi::success, object,
+                    0U };
+                static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
+                    state, request, id, payload));
+            } else {
+                status_reply(state, request, id, darwin::mig::bad_arguments);
+            }
+            return true;
+        }
         const auto kind = service->second.user_client_kind;
         if (id == static_cast<std::uint32_t>(Routine::ServiceOpenExtended) &&
             (kind == UserClient::Display ||
+                kind == UserClient::HidEventService ||
                 (kind == UserClient::CoreSurface && state.arm64_display))) {
             open_user_client(state, process, request, id, kind);
             return true;
         }
     }
     const auto kind = connection_kind(state, process, object);
-    if (kind != UserClient::Display &&
+    if (kind != UserClient::Display && kind != UserClient::HidEventService &&
         !(kind == UserClient::CoreSurface && state.arm64_display))
         return false;
+    if (kind == UserClient::HidEventService &&
+        hid::dispatch_arm64_request_locked(memory, state, process, request, id))
+        return true;
     if (kind == UserClient::Display && id == set_notification_port_lp64) {
         register_notification_port(state, process, request, id);
         return true;
@@ -444,6 +580,8 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     if (id == static_cast<std::uint32_t>(Routine::ServiceClose)) {
         if (kind == UserClient::Display)
             display::close_connection_locked(state, object);
+        else if (kind == UserClient::HidEventService)
+            hid::close_arm64_connection_locked(memory, state, object);
         else
             state.arm64_display->close_surface_client(
                 memory, process.pid, object);

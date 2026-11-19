@@ -6,6 +6,7 @@
 
 #include "arm64_process_image.hpp"
 #include "arm64_thread_contexts.hpp"
+#include "debug/control_channel.hpp"
 #include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
@@ -20,9 +21,12 @@
 #include "kernel/arm64_display_resources.hpp"
 #include "kernel/kernel_clock.hpp"
 #include "kernel/kernel_iokit_display.hpp"
+#include "kernel/kernel_iokit_hid.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "runtime/boot_options.hpp"
+#include "runtime/live_button_scheduler.hpp"
+#include "runtime/live_touch_scheduler.hpp"
 #include "runtime/session_host.hpp"
 
 #include <algorithm>
@@ -39,6 +43,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace ilemu::runtime_detail {
@@ -181,6 +186,11 @@ namespace {
         void wake_threads();
         void configure_kernel(Arm64DarwinKernel& kernel);
         void present_frame();
+        void deliver_input(const kernel_iokit::hid::Arm64Input& input);
+        void press(SystemButton button);
+        void poll_input();
+        void control_command(const LiveControlCommand& command);
+        bool wait_for_host_input();
 
         const BootOptions& options_;
         SessionHost& host_;
@@ -189,6 +199,10 @@ namespace {
         std::optional<DisplayFrame> pending_frame_;
         std::unique_ptr<DisplayPresenter> display_presenter_;
         std::unique_ptr<FrameFilePresenter> frame_file_presenter_;
+        std::unique_ptr<ControlChannel> control_;
+        LiveTouchScheduler touch_scheduler_;
+        LiveButtonScheduler button_scheduler_;
+        bool control_quit_ { };
         XnuScheduler scheduler_ { counter_frequency /
                                       xnu::scheduler::default_preemption_rate,
             counter_frequency / xnu::scheduler::scheduler_ticks_per_second, 1,
@@ -256,6 +270,14 @@ namespace {
         record.has_executed = true;
         process->threads.activate(0, process->cpu);
         processes_.emplace(initial_pid, std::move(process));
+        if (options.control_enabled) {
+            control_ = host_.create_control(device);
+            if (!control_)
+                throw std::runtime_error {
+                    "host did not provide a control channel"
+                };
+            output_.marker("[control] ready; use help for commands");
+        }
 
         std::ostringstream startup;
         startup << "[boot] architecture=arm64 product="
@@ -320,6 +342,160 @@ namespace {
             display_presenter_->present(std::move(*pending_frame_));
         }
         pending_frame_.reset();
+    }
+
+    void Arm64Session::deliver_input(const kernel_iokit::hid::Arm64Input& input)
+    {
+        bool queued = false;
+        for (auto& [pid, process] : processes_) {
+            queued = kernel_iokit::hid::enqueue_arm64_input(
+                         *process->memory, *shared_, pid, input, clock_) ||
+                     queued;
+        }
+        output_.marker(queued
+                           ? "[input] queued to ARM64 HID"
+                           : "[input] no ARM64 HID queue accepted the event");
+        if (queued)
+            wake_threads();
+    }
+
+    void Arm64Session::press(SystemButton button)
+    {
+        deliver_input(SystemButtonInput { button, SystemButtonPhase::Down });
+        deliver_input(SystemButtonInput { button, SystemButtonPhase::Up });
+    }
+
+    void Arm64Session::control_command(const LiveControlCommand& command)
+    {
+        switch (command.kind) {
+        case LiveControlCommandKind::Touch:
+            deliver_input(command.touch);
+            break;
+        case LiveControlCommandKind::Gesture:
+            if (command.wake_display)
+                press(SystemButton::Home);
+            touch_scheduler_.schedule(command.gesture);
+            for (const auto& touch : touch_scheduler_.poll())
+                deliver_input(touch);
+            break;
+        case LiveControlCommandKind::Button:
+            deliver_input(command.system_button);
+            break;
+        case LiveControlCommandKind::ButtonHold:
+            deliver_input(SystemButtonInput {
+                command.system_button.button, SystemButtonPhase::Down });
+            button_scheduler_.schedule(
+                command.system_button, command.button_hold);
+            break;
+        case LiveControlCommandKind::ButtonClicks:
+            button_scheduler_.schedule_clicks(
+                command.system_button.button, command.button_click_count);
+            break;
+        case LiveControlCommandKind::UnlockHome:
+            press(SystemButton::Home);
+            button_scheduler_.schedule_press(
+                SystemButton::Home, command.button_delay, command.button_hold);
+            break;
+        case LiveControlCommandKind::Home:
+            press(SystemButton::Home);
+            break;
+        case LiveControlCommandKind::Lock:
+            press(SystemButton::Lock);
+            break;
+        case LiveControlCommandKind::VolumeUp:
+            press(SystemButton::VolumeUp);
+            break;
+        case LiveControlCommandKind::VolumeDown:
+            press(SystemButton::VolumeDown);
+            break;
+        case LiveControlCommandKind::Snapshot:
+            if (shared_->arm64_display->display().presented_frames() == 0) {
+                output_.marker("[control] no guest frame to capture");
+            } else {
+                FrameFilePresenter { command.path }.present(
+                    shared_->arm64_display->display().snapshot());
+                output_.marker("[control] snapshot=" + command.path.string());
+            }
+            break;
+        case LiveControlCommandKind::Status:
+            output_.marker(
+                "[control] arm64 processes=" +
+                std::to_string(processes_.size()) + " frames=" +
+                std::to_string(
+                    shared_->arm64_display->display().presented_frames()));
+            break;
+        case LiveControlCommandKind::Help:
+            output_.marker(
+                "[control] touch, tap, swipe, button, home, lock, "
+                "volume-up, volume-down, unlock, snapshot, status, quit");
+            break;
+        case LiveControlCommandKind::Quit:
+            control_quit_ = true;
+            break;
+        case LiveControlCommandKind::Error:
+            output_.marker("[control] " + command.message);
+            break;
+        default:
+            output_.marker("[control] command unavailable in ARM64 session");
+            break;
+        }
+    }
+
+    void Arm64Session::poll_input()
+    {
+        if (display_presenter_) {
+            for (const auto& touch : display_presenter_->take_touch_events())
+                deliver_input(touch);
+            for (const auto& button : display_presenter_->take_button_events())
+                deliver_input(button);
+        }
+        for (const auto& touch : touch_scheduler_.poll())
+            deliver_input(touch);
+        for (const auto& button : button_scheduler_.poll())
+            deliver_input(button);
+        if (control_) {
+            for (const auto& command : control_->poll()) {
+                control_command(command);
+                if (control_quit_)
+                    break;
+            }
+        }
+    }
+
+    bool Arm64Session::wait_for_host_input()
+    {
+        const bool control_open = control_ && !control_->closed();
+        if (!control_open && !display_presenter_ && touch_scheduler_.empty() &&
+            button_scheduler_.empty())
+            return false;
+        const auto now = std::chrono::steady_clock::now();
+        auto deadline = now + std::chrono::milliseconds { 16 };
+        if (const auto touch = touch_scheduler_.next_deadline())
+            deadline = std::min(deadline, *touch);
+        if (const auto button = button_scheduler_.next_deadline())
+            deadline = std::min(deadline, *button);
+        const auto duration =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::max(
+                deadline - now, std::chrono::steady_clock::duration::zero()));
+        if (control_open)
+            control_->wait_for(duration);
+        else if (display_presenter_) {
+            if (!display_presenter_->wait_for_event(duration))
+                control_quit_ = true;
+        } else {
+            std::this_thread::sleep_for(duration);
+        }
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - now)
+                .count();
+        const auto ticks =
+            clock_deadline_ticks(static_cast<std::uint64_t>(elapsed));
+        clock_ += ticks;
+        scheduler_.advance_time(ticks);
+        shared_->clock.advance_to(counter_nanoseconds(clock_));
+        wake_threads();
+        return true;
     }
 
     bool Arm64Session::advance_to_next_thread_deadline()
@@ -500,6 +676,7 @@ namespace {
             return error;
         parent.memory->replace_contents(*memory);
         shared_->arm64_display->retire_process(caller.process);
+        kernel_iokit::hid::retire_arm64_input(*shared_, caller.process);
         parent.kernel->finish_exec(request);
         {
             const std::lock_guard lock { shared_->mach_mutex };
@@ -531,10 +708,15 @@ namespace {
                !host_.stop_requested() && !root.kernel->exited()) {
             if (display_presenter_ && !display_presenter_->poll_events())
                 break;
+            poll_input();
+            if (control_quit_)
+                break;
             const auto slice =
                 scheduler_.choose_next(std::exchange(preferred, std::nullopt));
             if (!slice) {
                 if (advance_to_next_thread_deadline())
+                    continue;
+                if (wait_for_host_input())
                     continue;
                 threads_exhausted = true;
                 break;
@@ -636,6 +818,7 @@ namespace {
             }
             if (kernel.exited()) {
                 shared_->arm64_display->retire_process(pid);
+                kernel_iokit::hid::retire_arm64_input(*shared_, pid);
                 kernel.finalize_exit(scheduler_.task_statistics(pid, true)
                                          .value_or(XnuTaskStatistics { }));
                 release_vfork_caller(process);

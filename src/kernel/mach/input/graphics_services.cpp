@@ -83,19 +83,6 @@ namespace {
         return KernelSharedState::MachMessage::GraphicsInputKind::OtherSystem;
     }
 
-    HidEventQueue::KeyboardInput hid_button(const SystemButtonInput& input)
-    {
-        // USB HID Consumer page: Menu, Power, Volume Increment/Decrement.
-        std::uint32_t usage = 0;
-        switch (input.button) {
-        case SystemButton::Home: usage = 0x40U; break;
-        case SystemButton::Lock: usage = 0x30U; break;
-        case SystemButton::VolumeUp: usage = 0xe9U; break;
-        case SystemButton::VolumeDown: usage = 0xeaU; break;
-        }
-        return { 0x0cU, usage, input.phase == SystemButtonPhase::Down };
-    }
-
     void clear_springboard_enqueued_gesture_locked(KernelSharedState& state)
     {
         state.springboard_enqueued_active_touch_begin_sequence = 0U;
@@ -1657,8 +1644,8 @@ EnqueueResult enqueue_system_button(KernelSharedState& state,
     // Native event-system clients own hardware controls even when firmware
     // also publishes the legacy GraphicsServices port.
     if ((native_controls || service == state.bootstrap_service_objects.end()) &&
-        state.hid_event_queue.enqueue(
-            { hid_button(input), state.clock.now(), 1U, { }, sequence })) {
+        state.hid_event_queue.enqueue({ hid_button_input(input),
+            state.clock.now(), 1U, { }, sequence })) {
         state.note_io_event_transition();
         return EnqueueResult::Queued;
     }

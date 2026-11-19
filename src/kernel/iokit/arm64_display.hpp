@@ -17,6 +17,8 @@ namespace kernel_iokit {
         KernelSharedState& state, std::span<const std::byte> matching);
     std::vector<std::byte> serialize_service_property_locked(
         const KernelSharedState::IOKitService& service, std::string_view name);
+    std::vector<std::byte> serialize_service_properties_locked(
+        const KernelSharedState::IOKitService& service);
 
     bool dispatch_arm64_display_locked(AddressSpace64& memory,
         KernelSharedState& state, const ProcessContext& process,

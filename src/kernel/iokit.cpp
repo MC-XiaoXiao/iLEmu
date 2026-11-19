@@ -27,6 +27,7 @@
 
 #include "foundation/address_space.hpp"
 #include "foundation/output.hpp"
+#include "iokit/hid/arm64.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_iokit_audio.hpp"
 #include "kernel/kernel_iokit_audio_abi.hpp"
@@ -482,6 +483,8 @@ namespace {
             return "multitouch-hid";
         case KernelSharedState::IOKitUserClientKind::AmbientLightHid:
             return "ambient-light-hid";
+        case KernelSharedState::IOKitUserClientKind::HidEventService:
+            return "hid-event-service";
         case KernelSharedState::IOKitUserClientKind::None:
             break;
         }
@@ -865,7 +868,7 @@ namespace {
 
     void populate_matching_services_locked(KernelSharedState& shared_state,
         std::span<const std::byte> matching,
-        std::deque<std::uint32_t>& services)
+        std::deque<std::uint32_t>& services, bool native_hid_event_service = false)
     {
         if (const auto bsd_name =
                 serialized_matching_string(matching, bsd_name_property)) {
@@ -915,11 +918,21 @@ namespace {
         if (kernel_iokit::hid::matches_service(matching)) {
             const auto platform_expert =
                 ensure_platform_expert_service_locked(shared_state);
-            services.push_back(kernel_iokit::hid::ensure_service_locked(
-                shared_state, platform_expert));
-            services.push_back(
-                kernel_iokit::environment::ensure_hid_service_locked(
-                    shared_state));
+            if (native_hid_event_service) {
+                for (const auto keyboard : { false, true }) {
+                    const auto service =
+                        kernel_iokit::hid::ensure_arm64_service_locked(
+                            shared_state, platform_expert, keyboard);
+                    if (service != 0)
+                        services.push_back(service);
+                }
+            } else {
+                services.push_back(kernel_iokit::hid::ensure_service_locked(
+                    shared_state, platform_expert));
+                services.push_back(
+                    kernel_iokit::environment::ensure_hid_service_locked(
+                        shared_state));
+            }
         } else if (kernel_iokit::environment::matches_hid_service(matching)) {
             services.push_back(
                 kernel_iokit::environment::ensure_hid_service_locked(
@@ -1115,7 +1128,7 @@ std::deque<std::uint32_t> kernel_iokit::matching_services_locked(
     KernelSharedState& state, std::span<const std::byte> matching)
 {
     std::deque<std::uint32_t> services;
-    populate_matching_services_locked(state, matching, services);
+    populate_matching_services_locked(state, matching, services, true);
     return services;
 }
 
@@ -1126,6 +1139,12 @@ std::vector<std::byte> kernel_iokit::serialize_service_property_locked(
     return found == service.properties.end()
                ? std::vector<std::byte> { }
                : serialize_property(found->second);
+}
+
+std::vector<std::byte> kernel_iokit::serialize_service_properties_locked(
+    const KernelSharedState::IOKitService& service)
+{
+    return serialize_properties(service.properties);
 }
 
 std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
