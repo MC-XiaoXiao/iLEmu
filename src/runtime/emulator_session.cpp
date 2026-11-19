@@ -171,7 +171,6 @@ namespace {
         Runtime* runtime { };
         std::size_t thread_index { };
         GuestExecutionRequest execution;
-        bool deferred_svc { };
         bool host_tick_budget_limited { };
         std::optional<GuestHostContinuation> host_continuation;
     };
@@ -340,23 +339,17 @@ void EmulatorSession::run()
     const auto guest_architecture = cpu_model->architecture_version();
     const auto guest_ticks_per_second = cpu_model->ticks_per_second();
     GuestTickClock guest_tick_clock { guest_ticks_per_second };
-    const auto explicit_processor_count = options.cores;
-    const auto guest_processor_count =
-        explicit_processor_count.value_or(default_processor_count);
+    const auto guest_processor_count = options.cores.value_or(default_processor_count);
     if (guest_processor_count == 0 ||
         guest_processor_count > maximum_virtual_processors) {
         throw std::runtime_error { "--cores must be in the range 1.." +
                                    std::to_string(maximum_virtual_processors) };
     }
-    if (explicit_processor_count) {
+    if (guest_processor_count != default_processor_count) {
         output.line(
             "[cpu] mode=stress/dev cores=" +
             std::to_string(guest_processor_count) +
-            " profile-cores=" + std::to_string(default_processor_count) +
-            " warning=\"--cores overrides the device topology; execution-slot "
-            "LDREX state follows the host slot and process-local "
-            "ExclusiveMonitor does not model cross-process shared-page "
-            "atomics\"");
+            " profile-cores=" + std::to_string(default_processor_count));
     } else {
         output.line(
             "[cpu] mode=faithful guest-cores=" +
@@ -1778,7 +1771,7 @@ void EmulatorSession::run()
                     pending_kernel_entries.begin(), pending_kernel_entries.end(),
                     [target, slot](const auto& entry) {
                         return entry.runtime == target && entry.thread_index == slot &&
-                               entry.deferred_svc && entry.execution.result.svc;
+                               entry.execution.deferred_kernel_dispatch && entry.execution.result.svc;
                     });
                 if (target->kernel->abort_thread(
                         target->cpus->cpu(slot), safely, entry_pending))
@@ -3017,9 +3010,12 @@ void EmulatorSession::run()
     std::uint64_t capped_ticks {}, parallel_wall_ns {}, barrier_idle_ns {};
     std::uint64_t commit_wall_ns {}, commit_lane_idle_ns {}, batch_round_wall_ns {};
     std::array<std::uint64_t, 1001> commit_fraction_per_mille {};
-    std::vector<std::uint64_t> lane_barrier_idle_ns(guest_processor_count);
-    std::vector<std::uint64_t> lane_commit_idle_ns(guest_processor_count);
-    const auto batch_stats_started = std::chrono::steady_clock::now();
+    const auto report_performance = options.report_performance;
+    const auto measured_lane_count = report_performance ? guest_processor_count : 0U;
+    std::vector<std::uint64_t> lane_barrier_idle_ns(measured_lane_count);
+    std::vector<std::uint64_t> lane_commit_idle_ns(measured_lane_count);
+    const auto batch_stats_started = report_performance
+        ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
     const auto elapsed_ns = [](auto start, auto end) {
         return static_cast<std::uint64_t>(std::chrono::duration_cast<
             std::chrono::nanoseconds>(end - start).count());
@@ -3027,20 +3023,23 @@ void EmulatorSession::run()
     // Retain the type-erased callback as well as the batch buffers. Converting
     // its captured references to std::function on every run allocates a new
     // callback object at each CPU channel handoff.
-    const std::function<void()> service_host = [&] {
-        // The active window owns Guest state. Collect host events only;
-        // Guest injection and commands wait until that ownership returns.
-        if (display_presenter && !display_presenter->poll_events())
-            hard_stop = true;
-        if (live_control)
-            for (auto& command : live_control->poll())
-                pending_control_commands.push_back(std::move(command));
-    };
+    std::function<void()> service_host;
+    if (display_presenter || live_control) {
+        service_host = [&] {
+            // The active window owns Guest state. Collect host events here
+            // and defer Guest injection and commands until it returns.
+            if (display_presenter && !display_presenter->poll_events())
+                hard_stop = true;
+            if (live_control)
+                for (auto& command : live_control->poll())
+                    pending_control_commands.push_back(std::move(command));
+        };
+    }
 
     while ((!bounded_execution || remaining_ticks != 0) &&
            !initial_runtime->kernel->process().exited && !hard_stop &&
            !host.stop_requested()) {
-        const auto round_started = options.report_performance
+        const auto round_started = report_performance
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
         SerialPhaseDiagnostics serial_phase { output };
         // run() has collected every request from the previous turn. Release
@@ -4222,7 +4221,6 @@ void EmulatorSession::run()
                     host_slice_budget,
                     debug_request && debug_request->kind == GdbResumeKind::Step,
                 },
-                false,
             });
         }
 
@@ -4275,7 +4273,7 @@ void EmulatorSession::run()
                 })->execution.tick_budget;
             for (auto& prepared : prepared_slices) {
                 if (prepared.execution.tick_budget > shortest) {
-                    if (options.report_performance) {
+                    if (report_performance) {
                         ++capped_slices;
                         capped_ticks += prepared.execution.tick_budget - shortest;
                     }
@@ -4285,10 +4283,6 @@ void EmulatorSession::run()
             }
         }
         for (auto& prepared : prepared_slices) {
-            prepared.deferred_svc = parallel_guest_batch;
-            prepared.execution.deferred_kernel_dispatch = parallel_guest_batch;
-            prepared.execution.measure_wall_time =
-                options.report_performance && parallel_guest_batch;
             prepared.execution.exclusive_memory =
                 !parallel_guest_batch && !tiered_execution &&
                     prepared.runtime->precompile_tasks.empty()
@@ -4325,23 +4319,15 @@ void EmulatorSession::run()
         // statistics and retirement queries reuse the existing pending-tick view.
         pending_kernel_entries = prepared_slices;
         serial_phase.checkpoint(PerfLatencyKind::RuntimeGuestExecution);
+        std::chrono::steady_clock::time_point parallel_started;
         if (parallel_guest_batch) {
-            for (auto& prepared : prepared_slices)
+            for (auto& prepared : prepared_slices) {
+                prepared.execution.measure_wall_time = report_performance;
                 execution_requests.push_back(&prepared.execution);
-            const auto batch_started = options.report_performance
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-            guest_execution_coordinator->run(execution_requests, service_host);
-            if (options.report_performance) {
-                const auto returned = std::chrono::steady_clock::now();
-                ++parallel_batches;
-                parallel_slices += prepared_slices.size();
-                parallel_wall_ns += elapsed_ns(batch_started, returned);
-                for (const auto& prepared : prepared_slices) {
-                    const auto idle = elapsed_ns(prepared.execution.wall_finished, returned);
-                    barrier_idle_ns += idle;
-                    lane_barrier_idle_ns[prepared.execution.execution_slot] += idle;
-                }
             }
+            if (report_performance)
+                parallel_started = std::chrono::steady_clock::now();
+            guest_execution_coordinator->run(execution_requests, service_host);
         } else {
             for (auto& prepared : prepared_slices) {
                 if (scheduler.contains(prepared.scheduled.thread)) {
@@ -4351,7 +4337,7 @@ void EmulatorSession::run()
             }
         }
 
-        const auto commit_started = options.report_performance
+        const auto commit_started = report_performance
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
         serial_phase.checkpoint(PerfLatencyKind::RuntimeKernelCommit);
         // Guest dyld can publish its fixed shared-cache mappings from an SVC.
@@ -4427,7 +4413,7 @@ void EmulatorSession::run()
                 result.translated_code);
             if (result.file_page_fault)
                 runtime.kernel->wait_for_file_page(cpu, *result.file_page_fault);
-            if (prepared.deferred_svc && result.svc) {
+            if (prepared.execution.deferred_kernel_dispatch && result.svc) {
                 const auto dispatch_started = std::chrono::steady_clock::now();
                 const auto cpu_started = thread_cpu_time ? thread_cpu_time() : 0U;
                 active_thread_accounting = std::pair {
@@ -4755,7 +4741,7 @@ void EmulatorSession::run()
             if (hard_stop)
                 break;
         }
-        const auto commit_elapsed = options.report_performance
+        const auto commit_elapsed = report_performance
             ? elapsed_ns(commit_started, std::chrono::steady_clock::now()) : 0U;
         serial_phase.checkpoint(PerfLatencyKind::RuntimeDisplayRefresh);
         if (device_time_policy == DeviceTimePolicy::DeterministicExecution) {
@@ -4890,15 +4876,23 @@ void EmulatorSession::run()
                 observation, host_compile_deadline, false);
         }
         serial_phase.checkpoint(PerfLatencyKind::Count);
-        if (options.report_performance && ran_thread) {
+        if (report_performance && ran_thread) {
             const auto round_elapsed = elapsed_ns(round_started, std::chrono::steady_clock::now());
             commit_wall_ns += commit_elapsed;
             batch_round_wall_ns += round_elapsed;
             ++commit_fraction_per_mille[commit_elapsed * 1000 / round_elapsed];
             if (parallel_guest_batch) {
+                ++parallel_batches;
+                parallel_slices += prepared_slices.size();
+                parallel_wall_ns += elapsed_ns(parallel_started, commit_started);
                 commit_lane_idle_ns += commit_elapsed * prepared_slices.size();
-                for (const auto& prepared : prepared_slices)
-                    lane_commit_idle_ns[prepared.execution.execution_slot] += commit_elapsed;
+                for (const auto& prepared : prepared_slices) {
+                    const auto slot = prepared.execution.execution_slot;
+                    const auto idle = elapsed_ns(prepared.execution.wall_finished, commit_started);
+                    barrier_idle_ns += idle;
+                    lane_barrier_idle_ns[slot] += idle;
+                    lane_commit_idle_ns[slot] += commit_elapsed;
+                }
             }
         }
         if (!ran_thread) {
@@ -5446,7 +5440,6 @@ void EmulatorSession::run()
         output.line("[baseband] capture output=" + *baseband_output_path +
                     " bytes=" + std::to_string(baseband_capture_bytes));
     }
-    const auto report_performance = options.report_performance;
     if (report_performance) {
         const auto rounds = std::accumulate(commit_fraction_per_mille.begin(),
             commit_fraction_per_mille.end(), std::uint64_t {});

@@ -30,33 +30,37 @@ bool GuestExecutionCoordinator::in_execution_channel() noexcept
 }
 
 struct GuestExecutionCoordinator::Impl {
-    enum class State { Idle, Submitted, Running, Completed };
     struct Channel {
         std::condition_variable work_available;
         std::thread worker;
         GuestExecutionRequest* request { };
-        State state { State::Idle };
     };
+
+    Impl(std::size_t worker_count, CpuTimeSource source)
+        : channels(worker_count)
+        , cpu_time_source(std::move(source))
+    {
+    }
+
     std::mutex mutex;
     std::condition_variable completion_available;
-    std::vector<std::unique_ptr<Channel>> channels;
-    std::size_t outstanding { };
+    std::vector<Channel> channels;
+    std::size_t batch_size { };
+    std::size_t completed { };
+    bool notify_on_partial_completion { };
     bool stopping { };
     CpuTimeSource cpu_time_source;
 };
 
 GuestExecutionCoordinator::GuestExecutionCoordinator(std::size_t worker_count,
     CpuTimeSource cpu_time_source)
-    : impl_ { std::make_unique<Impl>() }
+    : impl_ { std::make_unique<Impl>(worker_count, std::move(cpu_time_source)) }
 {
-    impl_->cpu_time_source = std::move(cpu_time_source);
     if (worker_count == 0U)
         throw std::invalid_argument { "guest execution requires a channel" };
-    impl_->channels.reserve(worker_count);
     try {
         for (std::size_t index = 0; index < worker_count; ++index) {
-            impl_->channels.push_back(std::make_unique<Impl::Channel>());
-            impl_->channels.back()->worker =
+            impl_->channels[index].worker =
                 std::thread([this, index] { worker_loop(index); });
         }
     } catch (...) {
@@ -77,54 +81,10 @@ void GuestExecutionCoordinator::stop() noexcept
         impl_->stopping = true;
     }
     for (auto& channel : impl_->channels)
-        channel->work_available.notify_one();
+        channel.work_available.notify_one();
     for (auto& channel : impl_->channels)
-        if (channel->worker.joinable())
-            channel->worker.join();
-}
-
-void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
-{
-    std::lock_guard lock { impl_->mutex };
-    if (!request.cpu || request.execution_slot >= impl_->channels.size())
-        throw std::invalid_argument { "guest request requires a CPU and valid channel" };
-    if (impl_->stopping)
-        throw std::logic_error { "guest execution channels are stopping" };
-    auto& channel = *impl_->channels[request.execution_slot];
-    if (channel.state != Impl::State::Idle)
-        throw std::logic_error { "guest execution channel is occupied" };
-    for (const auto& other : impl_->channels)
-        if (other->request && other->request->cpu == request.cpu)
-            throw std::logic_error { "guest CPU already has an outstanding request" };
-    request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
-    request.completion_generation = polled_completion_generation_;
-    channel.request = &request;
-    channel.state = Impl::State::Submitted;
-    ++impl_->outstanding;
-    channel.work_available.notify_one();
-}
-
-GuestExecutionRequest* GuestExecutionCoordinator::wait()
-{
-    std::unique_lock lock { impl_->mutex };
-    if (impl_->outstanding == 0U)
-        return nullptr;
-    impl_->completion_available.wait(lock, [this] {
-        for (const auto& channel : impl_->channels)
-            if (channel->state == Impl::State::Completed)
-                return true;
-        return false;
-    });
-    for (auto& channel : impl_->channels) {
-        if (channel->state != Impl::State::Completed)
-            continue;
-        auto* request = channel->request;
-        channel->request = nullptr;
-        channel->state = Impl::State::Idle;
-        --impl_->outstanding;
-        return request;
-    }
-    std::terminate();
+        if (channel.worker.joinable())
+            channel.worker.join();
 }
 
 void GuestExecutionCoordinator::poll_host_completions()
@@ -145,11 +105,11 @@ void GuestExecutionCoordinator::notify_host_completion() noexcept
 void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
     const std::function<void()>& service_host)
 {
-    {
-        std::lock_guard lock { impl_->mutex };
-        if (impl_->outstanding != 0U)
-            throw std::logic_error { "guest execution windows cannot overlap" };
-    }
+    std::unique_lock lock { impl_->mutex };
+    if (impl_->batch_size != 0U)
+        throw std::logic_error { "guest execution windows cannot overlap" };
+    if (requests.empty())
+        return;
     // Validate before dispatch so a malformed window cannot partially execute.
     for (std::size_t i = 0; i < requests.size(); ++i) {
         if (!requests[i] || !requests[i]->cpu ||
@@ -160,44 +120,44 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
                 requests[i]->execution_slot == requests[j]->execution_slot)
                 throw std::invalid_argument { "duplicate guest execution channel or CPU" };
     }
-    if (requests.empty())
-        return;
-    try {
-        for (auto* request : requests) {
-            request->deferred_kernel_dispatch = requests.size() > 1U;
-            submit(*request);
-        }
-        for (;;) {
-            std::unique_lock lock { impl_->mutex };
-            if (impl_->outstanding == 0U)
-                break;
-            const auto completed = [this] {
-                return std::any_of(impl_->channels.begin(), impl_->channels.end(),
-                    [](const auto& channel) {
-                        return channel->state == Impl::State::Completed;
-                    });
-            };
-            if (service_host)
-                impl_->completion_available.wait_for(
-                    lock, std::chrono::milliseconds { 1 }, completed);
-            else
-                impl_->completion_available.wait(lock, completed);
-            for (auto& channel : impl_->channels) {
-                if (channel->state == Impl::State::Completed) {
-                    channel->request = nullptr;
-                    channel->state = Impl::State::Idle;
-                    --impl_->outstanding;
-                }
-            }
-            const bool pending = impl_->outstanding != 0U;
-            lock.unlock();
-            if (pending && service_host)
-                service_host();
-        }
-    } catch (...) {
-        while (wait()) { }
-        throw;
+    impl_->batch_size = requests.size();
+    impl_->completed = 0;
+    impl_->notify_on_partial_completion = static_cast<bool>(service_host);
+    const auto* cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
+    const bool deferred = requests.size() > 1U;
+    for (auto* request : requests) {
+        request->deferred_kernel_dispatch = deferred;
+        request->cooperation_signal = cooperation_signal;
+        request->completion_generation = polled_completion_generation_;
+        auto& channel = impl_->channels[request->execution_slot];
+        channel.request = request;
+        channel.work_available.notify_one();
     }
+
+    const auto complete = [this] { return impl_->completed == impl_->batch_size; };
+    if (service_host) {
+        std::size_t observed = 0;
+        while (!complete()) {
+            impl_->completion_available.wait_for(lock, std::chrono::milliseconds { 1 },
+                [this, observed] { return impl_->completed != observed; });
+            observed = impl_->completed;
+            if (complete())
+                break;
+            lock.unlock();
+            try {
+                service_host();
+            } catch (...) {
+                lock.lock();
+                impl_->completion_available.wait(lock, complete);
+                impl_->batch_size = 0;
+                throw;
+            }
+            lock.lock();
+        }
+    } else {
+        impl_->completion_available.wait(lock, complete);
+    }
+    impl_->batch_size = 0;
 }
 
 void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
@@ -256,22 +216,19 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
 {
     // Each slot has a stable host worker and memory view; host affinity remains
     // the OS scheduler's responsibility and is not part of Guest CPU identity.
-    auto& channel = *impl_->channels[index];
+    auto& channel = impl_->channels[index];
     std::unique_lock lock { impl_->mutex };
     for (;;) {
         channel.work_available.wait(lock, [this, &channel] {
-            return impl_->stopping || channel.state == Impl::State::Submitted;
+            return impl_->stopping || channel.request;
         });
-        if (channel.state != Impl::State::Submitted)
+        auto* request = std::exchange(channel.request, nullptr);
+        if (!request)
             return;
-        channel.state = Impl::State::Running;
-        auto* request = channel.request;
         lock.unlock();
         execution_channel_active = true;
         const auto cpu_started =
             impl_->cpu_time_source ? impl_->cpu_time_source() : 0U;
-        if (request->measure_wall_time)
-            request->wall_started = std::chrono::steady_clock::now();
         execute(*request);
         if (request->measure_wall_time)
             request->wall_finished = std::chrono::steady_clock::now();
@@ -279,8 +236,8 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
             request->cpu_time_ns = impl_->cpu_time_source() - cpu_started;
         execution_channel_active = false;
         lock.lock();
-        channel.state = Impl::State::Completed;
-        impl_->completion_available.notify_one();
+        if (++impl_->completed == impl_->batch_size || impl_->notify_on_partial_completion)
+            impl_->completion_available.notify_one();
     }
 }
 

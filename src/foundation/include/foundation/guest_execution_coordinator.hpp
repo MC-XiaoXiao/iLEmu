@@ -48,7 +48,7 @@ struct GuestExecutionRequest {
     std::uint64_t cpu_time_ns { };
     bool deferred_kernel_dispatch { };
     bool measure_wall_time { };
-    std::chrono::steady_clock::time_point wall_started, wall_finished;
+    std::chrono::steady_clock::time_point wall_finished;
 };
 
 // Owns host execution lanes for a batch selected by the Guest scheduler. The
@@ -65,25 +65,21 @@ public:
     GuestExecutionCoordinator& operator=(
         const GuestExecutionCoordinator&) = delete;
 
-    // The caller owns a request until wait() returns it. Only the control
-    // thread submits/collects. A single lane may own immediate Guest kernel
-    // dispatch; parallel batches defer dispatch until every lane completes.
-    void submit(GuestExecutionRequest& request);
     // Sample before serial readiness polling; do not rebase at submission or
     // worker entry, since a completion in that gap must still interrupt CPU.
     void poll_host_completions();
     void arm_host_completions(bool pending);
     void notify_host_completion() noexcept;
-    [[nodiscard]] GuestExecutionRequest* wait();
-    // Guest work always stays on its channel. While guest lanes execute,
-    // service_host may collect host events but must not mutate Guest
-    // kernel state or the requests. Completion wakes the coordinator directly.
+    // Only the control thread runs batches and owns the requests until run()
+    // returns. Guest work stays on its channel, and parallel batches defer
+    // kernel dispatch. While lanes execute, service_host may collect host
+    // events but must not mutate Guest kernel state or the requests.
     void run(std::span<GuestExecutionRequest*> requests,
         const std::function<void()>& service_host = {});
-    static void execute(GuestExecutionRequest& request) noexcept;
     [[nodiscard]] static bool in_execution_channel() noexcept;
 
 private:
+    static void execute(GuestExecutionRequest& request) noexcept;
     void worker_loop(std::size_t index);
     void stop() noexcept;
 
