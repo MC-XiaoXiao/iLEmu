@@ -66,10 +66,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_persistence(
         return false;
 
     auto fd = cpu.registers()[0];
-    if (const auto duplicate = duplicated_descriptors_.find(fd);
-        duplicate != duplicated_descriptors_.end()) {
-        fd = duplicate->second;
-    }
+
     if (auto operation = prepare_file_io(cpu, fd,
             FileIoOperation::Kind::Synchronize, 0, 0))
         wait_for_file_io(cpu, std::move(operation));

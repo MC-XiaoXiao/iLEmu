@@ -141,8 +141,8 @@ void CompatibilityKernel::cancel_workqueue_kevent_wait()
 
 void CompatibilityKernel::refresh_workqueue_kevent_sources()
 {
-    const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
-    if (!pthread_runtime_.workqueue_open() || queue == kqueues_.end()) {
+    const auto queue = files_.get<&KqueueBackend::queue>(darwin::kqueue::workqueue_descriptor);
+    if (!pthread_runtime_.workqueue_open() || queue == nullptr) {
         cancel_workqueue_kevent_wait();
         return;
     }
@@ -159,7 +159,7 @@ void CompatibilityKernel::refresh_workqueue_kevent_sources()
     collect_multiplex_sources(darwin::kqueue::workqueue_descriptor,
         SocketReadable, sources, visited);
     // kern_event.c: a dispatch knote remains bound to its servicing worker.
-    for (const auto& registration : queue->second)
+    for (const auto& registration : (*queue))
         if (!registration.enabled && registration.workqueue_servicer &&
             !registration.deferred_delete &&
             registration.filter == darwin::kqueue::filter_mach_port)
@@ -200,7 +200,9 @@ void CompatibilityKernel::refresh_workqueue_kevent_sources()
     if (!workqueue_kevent_queued_ &&
         std::all_of(workqueue_socket_watches_.begin(), workqueue_socket_watches_.end(),
             [](const auto& watch) { return watch.subscription->sampled(); })) {
-        deadline = sources.deadline;
+        deadline = queue->next_deadline([&](std::uint32_t bucket) {
+            return !workqueue_kevent_bucket_active(bucket);
+        });
     }
     if (workqueue_kevent_deadline_ != deadline) {
         workqueue_kevent_deadline_ = deadline;
@@ -223,9 +225,9 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
 bool CompatibilityKernel::request_workqueue_kevents_ready(Cpu* requesting_cpu)
 {
     if (!pthread_runtime_.workqueue_open() ||
-        !kqueues_.contains(darwin::kqueue::workqueue_descriptor))
+        !files_.has<&KqueueBackend::queue>(darwin::kqueue::workqueue_descriptor))
         return true;
-    const auto& registrations = kqueues_.at(darwin::kqueue::workqueue_descriptor);
+    const auto& registrations = files_.require<&KqueueBackend::queue>(darwin::kqueue::workqueue_descriptor);
     std::set<std::uint32_t> observed_buckets;
     std::map<std::uint32_t, std::optional<std::int32_t>> overrides;
     WorkqueueQosProbe qos_probe;

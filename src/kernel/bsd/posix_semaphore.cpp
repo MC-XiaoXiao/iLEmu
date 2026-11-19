@@ -86,10 +86,10 @@ void CompatibilityKernel::dispatch_bsd_posix_semaphore(
                     *name, object);
             }
         }
-        virtual_descriptors_[*descriptor] = std::string { descriptor_kind };
+        files_.ensure<&FileGlob::kind>(*descriptor) = std::string { descriptor_kind };
         const DarwinFileFlags file_flags { shared_state_->darwin_version };
-        file_status_flags_[*descriptor] = file_flags.status(flags);
-        posix_semaphore_descriptors_[*descriptor] = object;
+        files_.ensure<&FileGlob::status_flags>(*descriptor) = file_flags.status(flags);
+        files_.ensure<&VirtualDeviceBackend::semaphore>(*descriptor) = object;
         output_.write("[posix-semaphore] open pid=" +
                       std::to_string(process_.pid) + " fd=" +
                       std::to_string(*descriptor) + " name=" + *name +
@@ -135,12 +135,12 @@ void CompatibilityKernel::dispatch_bsd_posix_semaphore(
 
     const auto descriptor = registers[0];
     const auto descriptor_entry =
-        posix_semaphore_descriptors_.find(descriptor);
-    if (descriptor_entry == posix_semaphore_descriptors_.end()) {
+        files_.get<&VirtualDeviceBackend::semaphore>(descriptor);
+    if (descriptor_entry == nullptr) {
         bsd_error(cpu, darwin::error::bad_file_descriptor);
         return;
     }
-    const auto semaphore_object = descriptor_entry->second;
+    const auto semaphore_object = (*descriptor_entry);
 
     if (number == darwin::syscall::posix_semaphore_wait) {
         // Darwin represents sem_t as the descriptor returned by sem_open().

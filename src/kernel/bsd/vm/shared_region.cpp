@@ -768,18 +768,15 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     }
 
     auto descriptor_number = registers[0];
-    if (const auto duplicate = duplicated_descriptors_.find(descriptor_number);
-        duplicate != duplicated_descriptors_.end()) {
-        descriptor_number = duplicate->second;
-    }
-    const auto descriptor = file_descriptors_.find(descriptor_number);
-    if (descriptor == file_descriptors_.end()) {
+
+    const auto descriptor = files_.get<&VnodeBackend::path>(descriptor_number);
+    if (descriptor == nullptr) {
         bsd_error(cpu, bsd_support::bad_file_descriptor);
         return true;
     }
-    const auto flags = file_status_flags_.find(descriptor_number);
-    const auto descriptor_flags = flags != file_status_flags_.end()
-                                      ? flags->second
+    const auto flags = files_.get<&FileGlob::status_flags>(descriptor_number);
+    const auto descriptor_flags = flags != nullptr
+                                      ? (*flags)
                                       : darwin::open_flag::read_only;
     if ((descriptor_flags & darwin::open_flag::access_mode) ==
         darwin::open_flag::write_only) {
@@ -788,7 +785,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     }
     std::error_code file_error;
     const auto file_size =
-        std::filesystem::file_size(descriptor->second, file_error);
+        std::filesystem::file_size((*descriptor), file_error);
     if (file_error) {
         bsd_error(cpu, bsd_support::invalid_argument);
         return true;
@@ -819,10 +816,10 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     diagnostics.checkpoint(SharedRegionDiagnosticPhase::Preflight);
 
     const auto is_shared_cache =
-        looks_like_dyld_shared_cache(descriptor->second);
+        looks_like_dyld_shared_cache((*descriptor));
     diagnostics.checkpoint(SharedRegionDiagnosticPhase::CacheProbe);
     const auto* shared_cache =
-        is_shared_cache ? dyld_shared_cache_for(descriptor->second) : nullptr;
+        is_shared_cache ? dyld_shared_cache_for((*descriptor)) : nullptr;
     diagnostics.checkpoint(SharedRegionDiagnosticPhase::CacheParse);
     // A split cache can place an executable mapping in a subcache. The parser
     // validates each file independently; use an intentionally permissive bound
@@ -850,7 +847,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     const auto mapping_source =
         [&](const Mapping& mapping) -> std::optional<MappingSource> {
         if (shared_cache == nullptr) {
-            return MappingSource { descriptor->second, mapping.file_offset,
+            return MappingSource { (*descriptor), mapping.file_offset,
                 file_size, std::nullopt, std::nullopt, { } };
         }
         const auto files = shared_cache->files();
@@ -894,7 +891,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
                 // rootfs or a symlink. Match the file, not its spelling.
                 std::error_code equivalent_error;
                 return std::filesystem::equivalent(
-                    std::filesystem::path { file.path }, descriptor->second,
+                    std::filesystem::path { file.path }, (*descriptor),
                     equivalent_error);
             });
         if (descriptor_file != files.end()) {
@@ -1072,7 +1069,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     diagnostics.record(SharedRegionDiagnosticPhase::Map, map_time);
     diagnostics.record(SharedRegionDiagnosticPhase::InstallImage, install_time);
     output_.write("[shared-region] map pid=" + std::to_string(process_.pid) +
-                  " file=" + descriptor->second.string() +
+                  " file=" + (*descriptor).string() +
                   " entries=" + std::to_string(mapping_count) +
                   " layout=" + layout_name(layout) +
                   " address-slide=" + std::to_string(*address_slide) +

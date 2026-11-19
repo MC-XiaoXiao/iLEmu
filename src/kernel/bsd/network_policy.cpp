@@ -74,21 +74,21 @@ void CompatibilityKernel::dispatch_bsd_network_policy(Cpu& cpu, std::uint32_t nu
             return;
         }
         const bool observer = (registers[0] & 1U) != 0U;
-        virtual_descriptors_[*fd] = "necp";
-        network_policy_descriptors_[*fd] =
+        files_.ensure<&FileGlob::kind>(*fd) = "necp";
+        files_.ensure<&VirtualDeviceBackend::network_policy>(*fd) =
             shared_state_->network_policy_clients->open(observer);
-        file_status_flags_[*fd] = darwin::open_flag::read_only;
-        descriptor_flags_[*fd] = 1U | DarwinFileGuard::descriptor_close_on_fork;
+        files_.ensure<&FileGlob::status_flags>(*fd) = darwin::open_flag::read_only;
+        files_.ensure<&FileProc::flags>(*fd) = 1U | DarwinFileGuard::descriptor_close_on_fork;
         bsd_success(cpu, *fd);
         return;
     }
     if (number == 502U) {
-        const auto found = network_policy_descriptors_.find(registers[0]);
-        if (found == network_policy_descriptors_.end()) {
+        const auto found = files_.get<&VirtualDeviceBackend::network_policy>(registers[0]);
+        if (found == nullptr) {
             bsd_error(cpu, darwin::error::bad_file_descriptor);
             return;
         }
-        const auto& session = found->second;
+        const auto& session = (*found);
         const auto action = registers[1];
         const auto identifier = registers[2];
         const auto identifier_size = registers[3];

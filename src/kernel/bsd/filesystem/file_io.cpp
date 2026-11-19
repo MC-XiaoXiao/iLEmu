@@ -18,14 +18,14 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
         bsd_error(cpu, darwin::error::invalid_argument);
         return { };
     }
-    const auto file = file_descriptors_.find(fd);
-    if (file == file_descriptors_.end()) {
+    const auto file = files_.get<&VnodeBackend::path>(fd);
+    if (file == nullptr) {
         bsd_error(cpu, darwin::error::bad_file_descriptor);
         return { };
     }
     const auto flags =
-        file_status_flags_.contains(fd)
-            ? static_cast<std::uint32_t>(file_status_flags_.at(fd))
+        files_.has<&FileGlob::status_flags>(fd)
+            ? static_cast<std::uint32_t>(files_.require<&FileGlob::status_flags>(fd))
             : darwin::open_flag::read_only;
     const auto access = flags & darwin::open_flag::access_mode;
     if ((kind == FileIoOperation::Kind::Read &&
@@ -36,7 +36,7 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
         bsd_error(cpu, darwin::error::bad_file_descriptor);
         return { };
     }
-    if (virtual_block_descriptors_.contains(fd)) {
+    if (files_.has<&VnodeBackend::block_device>(fd)) {
         if (kind == FileIoOperation::Kind::Synchronize) {
             bsd_success(cpu, 0);
             return { };
@@ -45,10 +45,10 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
             bsd_error(cpu, darwin::error::not_supported);
             return { };
         }
-        const auto cursor_lock = file_offsets_[fd].lock();
-        const auto offset = position.value_or(file_offsets_[fd]);
+        const auto cursor_lock = files_.ensure<&FileGlob::offset>(fd).lock();
+        const auto offset = position.value_or(files_.ensure<&FileGlob::offset>(fd));
         const auto& volume = hfs_volumes_.for_guest_path(
-            file->second.lexically_relative(rootfs_).generic_string());
+            (*file).lexically_relative(rootfs_).generic_string());
         const auto bytes = hfs::VolumeLayout::read_device(volume, offset, size);
         if (!bytes) {
             bsd_error(cpu, darwin::error::not_supported);
@@ -57,7 +57,7 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
         std::size_t copied = 0;
         const auto ok = GuestReadBuffer { address, vectors }.copy(memory_, *bytes, &copied);
         if (!position)
-            file_offsets_[fd] = offset + (vectors.empty() ? bytes->size() : copied);
+            files_.ensure<&FileGlob::offset>(fd) = offset + (vectors.empty() ? bytes->size() : copied);
         if (!ok)
             bsd_error(cpu, darwin::error::bad_address);
         else
@@ -80,8 +80,8 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
     operation->descriptor = fd;
     operation->description = description;
     operation->description_identifier = description->identifier();
-    operation->path = file->second;
-    operation->cursor = file_offsets_[fd];
+    operation->path = (*file);
+    operation->cursor = files_.ensure<&FileGlob::offset>(fd);
     if (kind == FileIoOperation::Kind::Write)
         operation->mapping_identity =
             shared_state_->shared_mapping_page_cache->retain_file_object(
@@ -97,9 +97,9 @@ std::shared_ptr<FileIoOperation> CompatibilityKernel::prepare_file_io(Cpu& cpu,
     operation->address = address;
     operation->vectors = std::move(vectors);
     operation->size = size;
-    const auto& mount = hfs_volumes_.for_host_path(file->second).mount_point;
+    const auto& mount = hfs_volumes_.for_host_path((*file)).mount_point;
     if (kind == FileIoOperation::Kind::Write && hfs_volumes_.quotas.active(mount)) {
-        const auto metadata = query_hfs_metadata(file->second, true, false,
+        const auto metadata = query_hfs_metadata((*file), true, false,
             description->host_descriptor());
         if (!metadata) {
             bsd_error(cpu, darwin::error::io);

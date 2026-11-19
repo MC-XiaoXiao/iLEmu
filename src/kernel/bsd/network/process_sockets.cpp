@@ -54,24 +54,24 @@ void CompatibilityKernel::dispatch_bsd_process_sockets(Cpu& cpu)
 
 void CompatibilityKernel::shutdown_process_sockets(std::uint32_t level)
 {
-    for (const auto& [fd, descriptor] : virtual_descriptors_) {
+    for (const auto& [fd, descriptor] : files_.entries<&FileGlob::kind>()) {
         const auto local =
             descriptor.starts_with("unix-") || descriptor == "socketpair";
         if (level == 1U && !local)
             continue;
         // AF_UNIX defaults to SOF_NODEFUNCT. Native IPC clients opt in through
         // SO_DEFUNCTOK; do not tear down launchd or other protected IPC pairs.
-        const auto options = socket_options_.find(fd);
-        if (options == socket_options_.end() ||
-            !options->second->begin_defunct(!local, [&] {
+        const auto options = files_.get<&FileGlob::socket_options>(fd);
+        if (options == nullptr ||
+            !(*options)->begin_defunct(!local, [&] {
                 // Preserve a pending transport error before host shutdown can
                 // change it. Ineligible/already-defunct sockets never query it.
-                if (const auto host = host_sockets_.find(fd);
-                    host != host_sockets_.end()) {
-                    const auto pending = host->second->socket_error();
+                if (const auto host = files_.get<&SocketBackend::host>(fd);
+                    host != nullptr) {
+                    const auto pending = (*host)->socket_error();
                     // Preserve completed peers before publishing terminal state,
                     // so every alias observes a ready-to-consume accept queue.
-                    static_cast<void>(host->second->shutdown(
+                    static_cast<void>((*host)->shutdown(
                         darwin::socket::shutdown_read_write));
                     if (pending.status == HostSocketStatus::Success)
                         return pending.darwin_error;
@@ -79,32 +79,32 @@ void CompatibilityKernel::shutdown_process_sockets(std::uint32_t level)
                 return 0U;
             }))
             continue;
-        if (const auto listener = unix_listener_states_.find(fd);
-            listener != unix_listener_states_.end()) {
+        if (const auto listener = files_.get<&SocketBackend::listener>(fd);
+            listener != nullptr) {
             // Listener queues are shared by descriptor aliases and forked
             // processes. Serialize queue draining with connect/accept paths.
             std::lock_guard socket_lock { shared_state_->socket_mutex };
-            service_unix_accept_waits(*listener->second);
+            service_unix_accept_waits(*(*listener));
         } else {
             const WaitEvent event { WaitKind::UnixAccept,
-                reinterpret_cast<std::uintptr_t>(options->second.get()) };
+                reinterpret_cast<std::uintptr_t>((*options).get()) };
             while (auto* node = shared_state_->waitq.first(event)) {
-                const auto error = options->second->defunct_accept_error(false, false);
+                const auto error = (*options)->defunct_accept_error(false, false);
                 assert(error);
                 shared_state_->waitq.clear_wait(*node, WaitResult::Awakened, *error);
             }
         }
-        if (const auto udp = virtual_udp_sockets_.find(fd);
-            udp != virtual_udp_sockets_.end()) {
-            udp->second->make_defunct();
-        } else if (const auto stream = isolated_stream_sockets_.find(fd);
-            stream != isolated_stream_sockets_.end()) {
-            stream->second->make_defunct();
-        } else if (const auto endpoint = socket_pair_endpoints_.find(fd);
-            endpoint != socket_pair_endpoints_.end()) {
+        if (const auto udp = files_.get<&SocketBackend::udp>(fd);
+            udp != nullptr) {
+            (*udp)->make_defunct();
+        } else if (const auto stream = files_.get<&SocketBackend::isolated>(fd);
+            stream != nullptr) {
+            (*stream)->make_defunct();
+        } else if (const auto endpoint = files_.get<&SocketBackend::endpoint>(fd);
+            endpoint != nullptr) {
             std::lock_guard lock { shared_state_->socket_mutex };
-            endpoint->second.shutdown_read();
-            endpoint->second.shutdown_write();
+            (*endpoint).shutdown_read();
+            (*endpoint).shutdown_write();
         }
     }
 }

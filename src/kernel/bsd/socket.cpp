@@ -74,16 +74,13 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             return;
         }
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
+
         if (const auto result = receive_socket_message(fd, message)) {
             complete_socket_receive(cpu, *result);
             return;
         }
         if ((registers[2] & darwin::socket::message_dont_wait) != 0 ||
-            (file_status_flags_[fd] & darwin::open_flag::non_block) != 0) {
+            (files_.ensure<&FileGlob::status_flags>(fd) & darwin::open_flag::non_block) != 0) {
             bsd_error(cpu, bsd_support::would_block);
             return;
         }
@@ -95,21 +92,18 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
     }
     case 28: { // sendmsg
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
+
         if (send_socket_message(cpu, fd, registers[1], registers[2]))
             return;
-        const auto endpoint = socket_pair_endpoints_.find(fd);
-        if (endpoint == socket_pair_endpoints_.end()) {
-            bsd_error(cpu, virtual_descriptors_.contains(fd)
+        const auto endpoint = files_.get<&SocketBackend::endpoint>(fd);
+        if (endpoint == nullptr) {
+            bsd_error(cpu, files_.has<&FileGlob::kind>(fd)
                                ? 57U
                                : bsd_support::bad_file_descriptor); // ENOTCONN
             return;
         }
-        if (!endpoint->second.local_write_open() ||
-            !endpoint->second.peer_read_open()) {
+        if (!(*endpoint).local_write_open() ||
+            !(*endpoint).peer_read_open()) {
             bsd_socket_write_error(cpu, fd, darwin::error::broken_pipe);
             return;
         }
@@ -196,7 +190,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         const auto transfer_count = transfers.size();
         {
             std::unique_lock socket_lock { shared_state_->socket_mutex };
-            const auto queue = endpoint->second.send_queue();
+            const auto queue = (*endpoint).send_queue();
             if (!queue) {
                 socket_lock.unlock();
                 bsd_socket_write_error(cpu, fd, darwin::error::broken_pipe);
@@ -207,7 +201,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 queue->read_offset + destination.size();
             destination.insert(
                 destination.end(), outgoing.begin(), outgoing.end());
-            endpoint->second.note_sender(process_.pid);
+            (*endpoint).note_sender(process_.pid);
             if (control.present()) {
                 queue->ancillary.push_back(KernelSharedState::SocketAncillaryRecord {
                         ancillary_offset, std::move(transfers) });
@@ -234,18 +228,15 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             return;
         }
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        if (!virtual_descriptors_.contains(fd)) {
+
+        if (!files_.has<&FileGlob::kind>(fd)) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
-        if (!host_sockets_.contains(fd) && !virtual_udp_sockets_.contains(fd) &&
-            !socket_pair_endpoints_.contains(fd) &&
-            !kernel_control_endpoints_.contains(fd) &&
-            !system_event_next_identifiers_.contains(fd)) {
+        if (!files_.has<&SocketBackend::host>(fd) && !files_.has<&SocketBackend::udp>(fd) &&
+            !files_.has<&SocketBackend::endpoint>(fd) &&
+            !files_.has<&SocketBackend::control>(fd) &&
+            !files_.has<&SocketBackend::next_event_identifier>(fd)) {
             bsd_error(cpu, bsd_support::not_connected);
             return;
         }
@@ -259,7 +250,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             return;
         }
         if ((registers[3] & darwin::socket::message_dont_wait) != 0 ||
-            (file_status_flags_[fd] & darwin::open_flag::non_block) != 0) {
+            (files_.ensure<&FileGlob::status_flags>(fd) & darwin::open_flag::non_block) != 0) {
             bsd_error(cpu, bsd_support::would_block);
             return;
         }
@@ -279,23 +270,23 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         }
         const auto listener_fd = registers[0];
         if (!socket_listening(listener_fd)) {
-            bsd_error(cpu, virtual_descriptors_.contains(listener_fd)
+            bsd_error(cpu, files_.has<&FileGlob::kind>(listener_fd)
                                ? bsd_support::invalid_argument
                                : bsd_support::bad_file_descriptor);
             return;
         }
-        if (host_sockets_.contains(listener_fd)) {
+        if (files_.has<&SocketBackend::host>(listener_fd)) {
             if (complete_host_accept(cpu, listener_fd, *output))
                 return;
-            if ((file_status_flags_[listener_fd] &
+            if ((files_.ensure<&FileGlob::status_flags>(listener_fd) &
                     darwin::open_flag::non_block) != 0) {
                 bsd_error(cpu, bsd_support::would_block);
                 return;
             }
             record_bsd_sleep();
             thread_wait_record(cpu.processor_id()).continuation = PendingHostAccept {
-                listener_fd, *output, host_sockets_.at(listener_fd), socket_options_.at(listener_fd),
-                file_status_flags_.at(listener_fd), {}, {} };
+                listener_fd, *output, files_.require<&SocketBackend::host>(listener_fd), files_.require<&FileGlob::socket_options>(listener_fd),
+                files_.require<&FileGlob::status_flags>(listener_fd), {}, {} };
             begin_host_socket_wait(cpu, WaitKind::HostAccept);
             return;
         }
@@ -303,7 +294,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 cpu, listener_fd, *output)) {
             return;
         }
-        if ((file_status_flags_[listener_fd] & darwin::open_flag::non_block) !=
+        if ((files_.ensure<&FileGlob::status_flags>(listener_fd) & darwin::open_flag::non_block) !=
             0) {
             bsd_error(cpu, bsd_support::would_block);
             return;
@@ -315,11 +306,11 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
     case 31: // getpeername
     case 32: { // getsockname
         const auto fd = registers[0];
-        const auto socket = virtual_descriptors_.find(fd);
+        const auto socket = files_.get<&FileGlob::kind>(fd);
         const auto type = socket_type(fd);
         if (!type) {
-            bsd_error(cpu, socket != virtual_descriptors_.end() ||
-                    file_descriptors_.contains(fd) || duplicated_descriptors_.contains(fd)
+            bsd_error(cpu, socket != nullptr ||
+                    files_.has<&VnodeBackend::path>(fd)
                 ? 38U : bsd_support::bad_file_descriptor); // ENOTSOCK / EBADF
             return;
         }
@@ -338,10 +329,10 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         };
         if (name_kernel_control_socket(cpu, peer))
             return;
-        if (const auto host = host_sockets_.find(fd);
-            host != host_sockets_.end()) {
-            const auto address = peer ? host->second->peer_address()
-                                      : host->second->local_address();
+        if (const auto host = files_.get<&SocketBackend::host>(fd);
+            host != nullptr) {
+            const auto address = peer ? (*host)->peer_address()
+                                      : (*host)->local_address();
             if (address.status == HostSocketStatus::Error) {
                 bsd_error(cpu, address.darwin_error);
             } else if (!copy_name(address.address)) {
@@ -351,10 +342,10 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             return;
         }
-        if (const auto udp = virtual_udp_sockets_.find(fd);
-            udp != virtual_udp_sockets_.end()) {
+        if (const auto udp = files_.get<&SocketBackend::udp>(fd);
+            udp != nullptr) {
             if (peer) {
-                const auto address = udp->second->peer_address();
+                const auto address = (*udp)->peer_address();
                 if (!address) {
                     bsd_error(cpu, bsd_support::not_connected);
                 } else if (!copy_name(*address)) {
@@ -362,19 +353,19 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 } else {
                     bsd_success(cpu, 0);
                 }
-            } else if (!copy_name(udp->second->local_address())) {
+            } else if (!copy_name((*udp)->local_address())) {
                 bsd_error(cpu, bsd_support::bad_address);
             } else {
                 bsd_success(cpu, 0);
             }
             return;
         }
-        if (kernel_network::is_isolated_stream_descriptor(socket->second)) {
+        if (kernel_network::is_isolated_stream_descriptor((*socket))) {
             if (peer) {
                 bsd_error(cpu, bsd_support::not_connected);
                 return;
             }
-            const auto address = isolated_stream_sockets_.at(fd)->local_address();
+            const auto address = files_.require<&SocketBackend::isolated>(fd)->local_address();
             if (!copy_name(address)) {
                 bsd_error(cpu, bsd_support::bad_address);
             } else {
@@ -382,24 +373,24 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             return;
         }
-        if (peer && !socket_pair_endpoints_.contains(fd)) {
+        if (peer && !files_.has<&SocketBackend::endpoint>(fd)) {
             bsd_error(cpu, bsd_support::not_connected);
             return;
         }
         std::uint8_t family = 1; // AF_UNIX
-        if (socket->second == "inet-dgram")
+        if ((*socket) == "inet-dgram")
             family = 2;
-        else if (socket->second == "inet6-dgram")
+        else if ((*socket) == "inet6-dgram")
             family = 30;
-        else if (socket->second == "route-socket")
+        else if ((*socket) == "route-socket")
             family = 17;
-        else if (socket->second == "system-event-socket")
+        else if ((*socket) == "system-event-socket")
             family = 32;
         std::string name;
         if (!peer) {
-            if (const auto bound = bound_socket_names_.find(fd);
-                bound != bound_socket_names_.end()) {
-                name = bound->second;
+            if (const auto bound = files_.get<&SocketBackend::bound_name>(fd);
+                bound != nullptr) {
+                name = (*bound);
             }
         }
         const auto address_size =
@@ -429,13 +420,13 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, 24);
                 return;
             }
-            virtual_descriptors_.emplace(*fd,
+            files_.insert<&FileGlob::kind>(*fd,
                 registers[1] == darwin::socket::stream     ? "unix-stream"
                 : registers[1] == darwin::socket::datagram ? "unix-dgram"
                                                            : "unix-seqpacket");
-            file_status_flags_[*fd] = darwin::open_flag::read_write;
-            descriptor_flags_[*fd] = 0;
-            socket_options_[*fd] = std::make_shared<SocketOptions>();
+            files_.ensure<&FileGlob::status_flags>(*fd) = darwin::open_flag::read_write;
+            files_.ensure<&FileProc::flags>(*fd) = 0;
+            files_.ensure<&FileGlob::socket_options>(*fd) = std::make_shared<SocketOptions>();
             bsd_success(cpu, *fd);
             return;
         }
@@ -450,14 +441,14 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                     bsd_error(cpu, 24); // EMFILE
                     return;
                 }
-                virtual_descriptors_.emplace(
+                files_.insert<&FileGlob::kind>(
                     *fd, registers[0] == darwin::network::address_family_inet
                              ? kernel_network::isolated_ipv4_stream_descriptor
                              : kernel_network::isolated_ipv6_stream_descriptor);
-                file_status_flags_[*fd] = darwin::open_flag::read_write;
-                descriptor_flags_[*fd] = 0;
-                socket_options_[*fd] = std::make_shared<SocketOptions>();
-                isolated_stream_sockets_[*fd] = shared_state_->isolated_stream_network->create(
+                files_.ensure<&FileGlob::status_flags>(*fd) = darwin::open_flag::read_write;
+                files_.ensure<&FileProc::flags>(*fd) = 0;
+                files_.ensure<&FileGlob::socket_options>(*fd) = std::make_shared<SocketOptions>();
+                files_.ensure<&SocketBackend::isolated>(*fd) = shared_state_->isolated_stream_network->create(
                     registers[0], process_.effective_uid);
                 bsd_success(cpu, *fd);
                 return;
@@ -489,7 +480,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, 24);
                 return;
             }
-            virtual_descriptors_.emplace(
+            files_.insert<&FileGlob::kind>(
                 *fd, registers[0] == darwin::network::address_family_inet
                          ? "inet-dgram"
                          : "inet6-dgram");
@@ -500,14 +491,14 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             auto udp = shared_state_->virtual_udp_network->create(
                 registers[0], process_.effective_uid, uid_sharing);
             if (!udp) {
-                virtual_descriptors_.erase(*fd);
+                files_.release(*fd);
                 bsd_error(cpu, 47); // EAFNOSUPPORT
                 return;
             }
-            virtual_udp_sockets_[*fd] = std::move(udp);
-            file_status_flags_[*fd] = darwin::open_flag::read_write;
-            descriptor_flags_[*fd] = 0;
-            socket_options_[*fd] = std::make_shared<SocketOptions>();
+            files_.ensure<&SocketBackend::udp>(*fd) = std::move(udp);
+            files_.ensure<&FileGlob::status_flags>(*fd) = darwin::open_flag::read_write;
+            files_.ensure<&FileProc::flags>(*fd) = 0;
+            files_.ensure<&FileGlob::socket_options>(*fd) = std::make_shared<SocketOptions>();
             bsd_success(cpu, *fd);
             return;
         }
@@ -521,15 +512,15 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, 24); // EMFILE
                 return;
             }
-            virtual_descriptors_.emplace(*fd, "route-socket");
-            file_status_flags_[*fd] = darwin::open_flag::read_write;
-            descriptor_flags_[*fd] = 0;
-            socket_options_[*fd] = std::make_shared<SocketOptions>();
+            files_.insert<&FileGlob::kind>(*fd, "route-socket");
+            files_.ensure<&FileGlob::status_flags>(*fd) = darwin::open_flag::read_write;
+            files_.ensure<&FileProc::flags>(*fd) = 0;
+            files_.ensure<&FileGlob::socket_options>(*fd) = std::make_shared<SocketOptions>();
             {
                 std::lock_guard route_lock {
                     shared_state_->route_socket_mutex
                 };
-                route_socket_states_[*fd] =
+                files_.ensure<&SocketBackend::route>(*fd) =
                     std::make_shared<KernelSharedState::RouteSocketState>(
                         KernelSharedState::RouteSocketState {
                             shared_state_->next_route_socket_identifier++,
@@ -550,13 +541,13 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, 24); // EMFILE
                 return;
             }
-            virtual_descriptors_.emplace(*fd, "system-event-socket");
-            file_status_flags_[*fd] = darwin::open_flag::read_write;
-            descriptor_flags_[*fd] = 0;
-            socket_options_[*fd] = std::make_shared<SocketOptions>();
+            files_.insert<&FileGlob::kind>(*fd, "system-event-socket");
+            files_.ensure<&FileGlob::status_flags>(*fd) = darwin::open_flag::read_write;
+            files_.ensure<&FileProc::flags>(*fd) = 0;
+            files_.ensure<&FileGlob::socket_options>(*fd) = std::make_shared<SocketOptions>();
             {
                 std::lock_guard socket_lock { shared_state_->socket_mutex };
-                system_event_next_identifiers_[*fd] =
+                files_.ensure<&SocketBackend::next_event_identifier>(*fd) =
                     shared_state_->next_kernel_event_identifier;
             }
             bsd_success(cpu, *fd);
@@ -570,8 +561,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
     }
     case darwin::syscall::connect: {
         const auto fd = registers[0];
-        const auto socket = virtual_descriptors_.find(fd);
-        if (socket == virtual_descriptors_.end()) {
+        const auto socket = files_.get<&FileGlob::kind>(fd);
+        if (socket == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
@@ -580,24 +571,24 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, bsd_support::invalid_argument);
             return;
         }
-        if (const auto host = host_sockets_.find(fd);
-            host != host_sockets_.end()) {
+        if (const auto host = files_.get<&SocketBackend::host>(fd);
+            host != nullptr) {
             const auto address = memory_.read_bytes(registers[1], registers[2]);
             if (!address) {
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }
-            const auto connected = host->second->connect(*address);
+            const auto connected = (*host)->connect(*address);
             if (connected.status == HostSocketStatus::Error) {
                 bsd_error(cpu, connected.darwin_error);
             } else if (connected.status == HostSocketStatus::WouldBlock) {
-                if ((file_status_flags_[fd] & darwin::open_flag::non_block) !=
+                if ((files_.ensure<&FileGlob::status_flags>(fd) & darwin::open_flag::non_block) !=
                     0) {
                     bsd_error(cpu, connected.darwin_error);
                 } else {
                     record_bsd_sleep();
                     thread_wait_record(cpu.processor_id()).continuation =
-                        PendingHostConnect { fd, host->second, {} };
+                        PendingHostConnect { fd, (*host), {} };
                     begin_host_socket_wait(cpu, WaitKind::HostConnect);
                 }
             } else {
@@ -605,8 +596,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             return;
         }
-        if (const auto udp = virtual_udp_sockets_.find(fd);
-            udp != virtual_udp_sockets_.end()) {
+        if (const auto udp = files_.get<&SocketBackend::udp>(fd);
+            udp != nullptr) {
             const auto address = memory_.read_bytes(registers[1], registers[2]);
             if (!address) {
                 bsd_error(cpu, bsd_support::bad_address);
@@ -615,13 +606,13 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             const auto family = std::to_integer<std::uint8_t>(
                 (*address)[darwin::network::sockaddr_family_offset]);
             if (family == darwin::network::address_family_unspecified) {
-                const auto result = udp->second->disconnect();
+                const auto result = (*udp)->disconnect();
                 if (result == bsd::VirtualUdpStatus::Success)
                     bsd_success(cpu, 0);
                 else
                     bsd_error(cpu, bsd_support::not_connected);
             } else {
-                const auto result = udp->second->connect(*address);
+                const auto result = (*udp)->connect(*address);
                 if (result == bsd::VirtualUdpStatus::Success) {
                     bsd_success(cpu, 0);
                 } else {
@@ -630,7 +621,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             return;
         }
-        if (kernel_network::is_isolated_stream_descriptor(socket->second)) {
+        if (kernel_network::is_isolated_stream_descriptor((*socket))) {
             // Isolation keeps the local endpoint model usable without
             // translating a guest destination onto the host loopback namespace.
             // sockargs copies the address before soconnect checks socket state.
@@ -638,7 +629,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }
-            bsd_error(cpu, isolated_stream_sockets_.at(fd)->connect_error());
+            bsd_error(cpu, files_.require<&SocketBackend::isolated>(fd)->connect_error());
             return;
         }
         if (connect_kernel_control_socket(cpu))
@@ -661,11 +652,11 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         output_.write("[network] connect pid=" + std::to_string(process_.pid) +
                       " fd=" + std::to_string(fd) +
                       " family=" + std::to_string(*family) + " " + name + "\n");
-        if (*family != 1 || !socket->second.starts_with("unix-")) {
+        if (*family != 1 || !(*socket).starts_with("unix-")) {
             bsd_error(cpu, 47); // EAFNOSUPPORT
             return;
         }
-        if (socket_pair_endpoints_.contains(fd)) {
+        if (files_.has<&SocketBackend::endpoint>(fd)) {
             bsd_error(cpu, bsd_support::already_connected);
             return;
         }
@@ -687,7 +678,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         endpoints.first.peer_credentials = listener->credentials;
         endpoints.second.peer_credentials.emplace(
             process_.effective_uid, process_.effective_gid);
-        socket_pair_endpoints_[fd] = std::move(endpoints.first);
+        files_.ensure<&SocketBackend::endpoint>(fd) = std::move(endpoints.first);
         listener->pending_endpoints.push_back({ std::move(endpoints.second),
             listener->options->accepted_snapshot(
                 shared_state_->darwin_version) });
@@ -738,8 +729,13 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         return;
     }
     case darwin::syscall::bind: {
-        const auto socket = virtual_descriptors_.find(registers[0]);
-        if (socket == virtual_descriptors_.end()) {
+        if (!socket_type(registers[0])) {
+            bsd_error(cpu, descriptor_valid(registers[0])
+                ? 38U : bsd_support::bad_file_descriptor);
+            return;
+        }
+        const auto socket = files_.get<&FileGlob::kind>(registers[0]);
+        if (socket == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
@@ -748,14 +744,14 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, bsd_support::invalid_argument);
             return;
         }
-        if (const auto host = host_sockets_.find(registers[0]);
-            host != host_sockets_.end()) {
+        if (const auto host = files_.get<&SocketBackend::host>(registers[0]);
+            host != nullptr) {
             const auto address = memory_.read_bytes(registers[1], registers[2]);
             if (!address) {
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }
-            const auto bound = host->second->bind(*address);
+            const auto bound = (*host)->bind(*address);
             if (bound.status == HostSocketStatus::Error) {
                 bsd_error(cpu, bound.darwin_error);
             } else {
@@ -763,12 +759,12 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             return;
         }
-        if (const auto udp = virtual_udp_sockets_.find(registers[0]);
-            udp != virtual_udp_sockets_.end()) {
+        if (const auto udp = files_.get<&SocketBackend::udp>(registers[0]);
+            udp != nullptr) {
             const auto address = memory_.read_bytes(registers[1], registers[2]);
             if (!address) {
                 bsd_error(cpu, bsd_support::bad_address);
-            } else if (const auto result = udp->second->bind(*address);
+            } else if (const auto result = (*udp)->bind(*address);
                        result != bsd::VirtualUdpStatus::Success) {
                 bsd_error(cpu, virtual_udp_error(result));
             } else {
@@ -778,8 +774,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             return;
         }
-        if (kernel_network::is_isolated_stream_descriptor(socket->second)) {
-            const auto ipv6 = socket->second ==
+        if (kernel_network::is_isolated_stream_descriptor((*socket))) {
+            const auto ipv6 = (*socket) ==
                               kernel_network::isolated_ipv6_stream_descriptor;
             const auto expected_family =
                 ipv6 ? darwin::network::address_family_inet6
@@ -795,7 +791,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             // sockargs copyin precedes sobind's terminal-state check, which
             // itself precedes protocol-specific size and family validation.
-            const auto& stream = isolated_stream_sockets_.at(registers[0]);
+            const auto& stream = files_.require<&SocketBackend::isolated>(registers[0]);
             if (stream->defunct() || registers[2] < expected_size) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
@@ -837,7 +833,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
             }
-            if (bound_socket_names_.contains(registers[0])) {
+            if (files_.has<&SocketBackend::bound_name>(registers[0])) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
             }
@@ -848,7 +844,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 return;
             }
         }
-        bound_socket_names_[registers[0]] = name;
+        files_.ensure<&SocketBackend::bound_name>(registers[0]) = name;
         output_.write("[network] bind fd=" + std::to_string(registers[0]) +
                       " " + name + "\n");
         bsd_success(cpu, 0);
@@ -863,8 +859,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             return;
         }
         if (!socket_type(fd)) {
-            bsd_error(cpu, virtual_descriptors_.contains(fd) ||
-                    file_descriptors_.contains(fd) || duplicated_descriptors_.contains(fd)
+            bsd_error(cpu, files_.has<&FileGlob::kind>(fd) ||
+                    files_.has<&VnodeBackend::path>(fd)
                 ? 38U : bsd_support::bad_file_descriptor); // ENOTSOCK / EBADF
             return;
         }
@@ -903,27 +899,27 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         const auto defunct_option =
             registers[1] == darwin::socket::option_level &&
             registers[2] == darwin::socket::option_defunct_ok;
-        const auto error = socket_options_.at(fd)->update(
+        const auto error = files_.require<&FileGlob::socket_options>(fd)->update(
             registers[1], registers[2], std::move(value),
             [&](const SocketOptions::Value& bytes) -> std::uint32_t {
                 if (defunct_option && process_.effective_uid != 0U &&
                     std::none_of(bytes.begin(), bytes.end(),
                         [](std::byte byte) { return byte != std::byte { 0 }; }))
                     return darwin::error::operation_not_permitted;
-                if (const auto host = host_sockets_.find(fd);
-                    host != host_sockets_.end() && !defunct_option) {
-                    const auto result = host->second->set_option(
+                if (const auto host = files_.get<&SocketBackend::host>(fd);
+                    host != nullptr && !defunct_option) {
+                    const auto result = (*host)->set_option(
                         registers[1], registers[2], bytes);
                     if (result.status == HostSocketStatus::Error)
                         return result.darwin_error;
                 }
-                if (const auto stream = isolated_stream_sockets_.find(fd);
-                    stream != isolated_stream_sockets_.end() && !defunct_option) {
-                    stream->second->set_option(registers[1], registers[2], bytes);
+                if (const auto stream = files_.get<&SocketBackend::isolated>(fd);
+                    stream != nullptr && !defunct_option) {
+                    (*stream)->set_option(registers[1], registers[2], bytes);
                 }
-                if (const auto udp = virtual_udp_sockets_.find(fd);
-                    udp != virtual_udp_sockets_.end() && !defunct_option) {
-                    const auto result = udp->second->set_option(
+                if (const auto udp = files_.get<&SocketBackend::udp>(fd);
+                    udp != nullptr && !defunct_option) {
+                    const auto result = (*udp)->set_option(
                         registers[1], registers[2], bytes);
                     if (result != bsd::VirtualUdpStatus::Success)
                         return virtual_udp_error(result);
@@ -944,45 +940,45 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         return;
     }
     case darwin::syscall::listen: {
-        if (!virtual_descriptors_.contains(registers[0])) {
+        if (!files_.has<&FileGlob::kind>(registers[0])) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
         } else if (socket_defunct(registers[0])) {
             bsd_error(cpu, bsd_support::invalid_argument);
-        } else if (const auto host = host_sockets_.find(registers[0]);
-            host != host_sockets_.end()) {
-            const auto listened = host->second->listen(registers[1]);
+        } else if (const auto host = files_.get<&SocketBackend::host>(registers[0]);
+            host != nullptr) {
+            const auto listened = (*host)->listen(registers[1]);
             if (listened.status == HostSocketStatus::Error) {
                 bsd_error(cpu, listened.darwin_error);
             } else {
-                listening_sockets_.insert(registers[0]);
+                files_.insert<&SocketBackend::listening>(registers[0]);
                 bsd_success(cpu, 0);
             }
         } else if (kernel_network::is_isolated_stream_descriptor(
-                       virtual_descriptors_.at(registers[0]))) {
-            const auto error = isolated_stream_sockets_.at(registers[0])->listen();
+                       files_.require<&FileGlob::kind>(registers[0]))) {
+            const auto error = files_.require<&SocketBackend::isolated>(registers[0])->listen();
             if (error != 0)
                 bsd_error(cpu, error);
             else
                 bsd_success(cpu, 0);
-        } else if (!bound_socket_names_.contains(registers[0])) {
+        } else if (!files_.has<&SocketBackend::bound_name>(registers[0])) {
             bsd_error(cpu, 22);
         } else {
-            const auto& name = bound_socket_names_.at(registers[0]);
+            const auto& name = files_.require<&SocketBackend::bound_name>(registers[0]);
             const auto node_path = resolve_guest_path(cpu, name, false).generic_string();
             std::lock_guard socket_lock { shared_state_->socket_mutex };
-            const auto own = unix_listener_states_.find(registers[0]);
+            const auto own = files_.get<&SocketBackend::listener>(registers[0]);
             const auto linked = shared_state_->unix_socket_nodes.contains(node_path);
             auto existing =
                 linked && shared_state_->unix_listeners.contains(node_path)
                     ? shared_state_->unix_listeners.at(node_path).lock()
                     : std::shared_ptr<KernelSharedState::UnixListener> { };
             if (linked && existing &&
-                (own == unix_listener_states_.end() ||
-                    own->second != existing)) {
+                (own == nullptr ||
+                    (*own) != existing)) {
                 bsd_error(cpu, bsd_support::address_in_use);
             } else {
-                if (!existing && own != unix_listener_states_.end()) {
-                    existing = own->second;
+                if (!existing && own != nullptr) {
+                    existing = (*own);
                 }
                 if (!existing) {
                     existing =
@@ -990,15 +986,15 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                             KernelSharedState::UnixListener {
                                 process_.pid, registers[0], { }, { }, { }, { } });
                 }
-                existing->options = socket_options_.at(registers[0]);
+                existing->options = files_.require<&FileGlob::socket_options>(registers[0]);
                 existing->credentials.emplace(
                     process_.effective_uid, process_.effective_gid);
                 // unlink after bind but before listen leaves an unnamed
                 // listening socket. Do not resurrect the pathname.
                 if (linked)
                     shared_state_->unix_listeners[node_path] = existing;
-                unix_listener_states_[registers[0]] = std::move(existing);
-                listening_sockets_.insert(registers[0]);
+                files_.ensure<&SocketBackend::listener>(registers[0]) = std::move(existing);
+                files_.insert<&SocketBackend::listening>(registers[0]);
                 output_.write(
                     "[network] listen pid=" + std::to_string(process_.pid) +
                     " fd=" + std::to_string(registers[0]) + " " + name + "\n");
@@ -1009,11 +1005,11 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
     }
     case 118: { // getsockopt
         const auto fd = registers[0];
-        const auto socket = virtual_descriptors_.find(fd);
+        const auto socket = files_.get<&FileGlob::kind>(fd);
         const auto type = socket_type(fd);
         if (!type) {
-            bsd_error(cpu, socket != virtual_descriptors_.end() ||
-                    file_descriptors_.contains(fd) || duplicated_descriptors_.contains(fd)
+            bsd_error(cpu, socket != nullptr ||
+                    files_.has<&VnodeBackend::path>(fd)
                 ? 38U : bsd_support::bad_file_descriptor); // ENOTSOCK / EBADF
             return;
         }
@@ -1039,27 +1035,27 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 value[byte] = static_cast<std::byte>(*type >> (byte * 8U));
         } else if (registers[1] == darwin::socket::local_option_level &&
             registers[2] == darwin::socket::local_peer_credentials &&
-            (socket->second.starts_with("unix-") ||
-                socket->second == "socketpair")) {
-            const auto endpoint = socket_pair_endpoints_.find(fd);
-            if (endpoint == socket_pair_endpoints_.end() ||
-                !endpoint->second.peer_credentials) {
-                bsd_error(cpu, socket->second == "unix-dgram"
+            ((*socket).starts_with("unix-") ||
+                (*socket) == "socketpair")) {
+            const auto endpoint = files_.get<&SocketBackend::endpoint>(fd);
+            if (endpoint == nullptr ||
+                !(*endpoint).peer_credentials) {
+                bsd_error(cpu, (*socket) == "unix-dgram"
                                    ? bsd_support::invalid_argument
                                    : bsd_support::not_connected);
                 return;
             }
-            const auto encoded = endpoint->second.peer_credentials->encode();
+            const auto encoded = (*endpoint).peer_credentials->encode();
             value.assign(encoded.begin(), encoded.end());
         } else if (registers[1] == darwin::socket::local_option_level &&
             (registers[2] == darwin::socket::local_peer_pid ||
                 registers[2] == darwin::socket::local_peer_effective_pid) &&
-            (socket->second.starts_with("unix-") ||
-                socket->second == "socketpair")) {
-            const auto endpoint = socket_pair_endpoints_.find(fd);
-            const auto pid = endpoint == socket_pair_endpoints_.end()
+            ((*socket).starts_with("unix-") ||
+                (*socket) == "socketpair")) {
+            const auto endpoint = files_.get<&SocketBackend::endpoint>(fd);
+            const auto pid = endpoint == nullptr
                 ? std::optional<std::uint32_t> { }
-                : endpoint->second.peer_pid();
+                : (*endpoint).peer_pid();
             if (!pid) {
                 bsd_error(cpu, bsd_support::not_connected);
                 return;
@@ -1085,10 +1081,10 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                    registers[2] == darwin::socket::option_error) {
             std::uint32_t socket_error = 0;
             if (socket_defunct(fd)) {
-                socket_error = socket_options_.at(fd)->take_defunct_error();
-            } else if (const auto host = host_sockets_.find(fd);
-                host != host_sockets_.end()) {
-                const auto queried = host->second->socket_error();
+                socket_error = files_.require<&FileGlob::socket_options>(fd)->take_defunct_error();
+            } else if (const auto host = files_.get<&SocketBackend::host>(fd);
+                host != nullptr) {
+                const auto queried = (*host)->socket_error();
                 if (queried.status == HostSocketStatus::Error) {
                     bsd_error(cpu, queried.darwin_error);
                     return;
@@ -1102,10 +1098,10 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
         }
         if (value.empty()) {
-            if (const auto udp = virtual_udp_sockets_.find(fd);
-                udp != virtual_udp_sockets_.end()) {
+            if (const auto udp = files_.get<&SocketBackend::udp>(fd);
+                udp != nullptr) {
                 if (const auto queried =
-                        udp->second->get_option(registers[1], registers[2])) {
+                        (*udp)->get_option(registers[1], registers[2])) {
                     if (queried->status != bsd::VirtualUdpStatus::Success) {
                         bsd_error(cpu, virtual_udp_error(queried->status));
                         return;
@@ -1118,9 +1114,9 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
         }
         if (value.empty()) {
-            if (const auto descriptor = socket_options_.find(fd);
-                descriptor != socket_options_.end()) {
-                if (auto option = descriptor->second->get(registers[1],
+            if (const auto descriptor = files_.get<&FileGlob::socket_options>(fd);
+                descriptor != nullptr) {
+                if (auto option = (*descriptor)->get(registers[1],
                         registers[2], shared_state_->darwin_version)) {
                     value = std::move(*option);
                 }
@@ -1132,8 +1128,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                        darwin::socket::option_accept_connection) {
                 default_value = socket_listening(fd) ? 1U : 0U;
             } else if (registers[2] == darwin::socket::option_defunct_ok) {
-                default_value = !(socket->second.starts_with("unix-") ||
-                                  socket->second == "socketpair");
+                default_value = !((*socket).starts_with("unix-") ||
+                                  (*socket) == "socketpair");
             }
             value.resize(sizeof(default_value));
             for (std::size_t byte = 0; byte < sizeof(default_value); ++byte) {
@@ -1213,15 +1209,12 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         }
 
         auto host_fd = fd;
-        if (const auto duplicate = duplicated_descriptors_.find(host_fd);
-            duplicate != duplicated_descriptors_.end()) {
-            host_fd = duplicate->second;
-        }
+
         if (const auto error = defunct_socket_send_error(host_fd, 0)) {
             bsd_socket_write_error(cpu, host_fd, *error);
             return;
         }
-        if (host_sockets_.contains(host_fd)) {
+        if (files_.has<&SocketBackend::host>(host_fd)) {
             if (payload_size == 0) {
                 bsd_success(cpu, 0);
                 return;
@@ -1238,13 +1231,13 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 }
                 payload.insert(payload.end(), bytes->begin(), bytes->end());
             }
-            const auto nonblocking = (file_status_flags_[host_fd] &
+            const auto nonblocking = (files_.ensure<&FileGlob::status_flags>(host_fd) &
                                          darwin::open_flag::non_block) != 0;
             static_cast<void>(send_host_socket_bytes(
                 cpu, host_fd, std::move(payload), { }, nonblocking));
             return;
         }
-        if (file_descriptors_.contains(host_fd)) {
+        if (files_.has<&VnodeBackend::path>(host_fd)) {
             std::vector<GuestReadVector> vectors;
             vectors.reserve(iovecs.size());
             for (const auto& vector : iovecs)
@@ -1274,11 +1267,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
     }
     case darwin::syscall::send_to: {
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        if (!virtual_descriptors_.contains(fd)) {
+
+        if (!files_.has<&FileGlob::kind>(fd)) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
@@ -1309,7 +1299,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
-        if (kernel_control_endpoints_.contains(fd)) {
+        if (files_.has<&SocketBackend::control>(fd)) {
             if (registers[4] != 0 || registers[5] != 0) {
                 bsd_error(cpu, bsd_support::already_connected);
                 return;
@@ -1317,8 +1307,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             static_cast<void>(write_kernel_control_socket(cpu, fd, *bytes));
             return;
         }
-        if (const auto host = host_sockets_.find(fd);
-            host != host_sockets_.end()) {
+        if (const auto host = files_.get<&SocketBackend::host>(fd);
+            host != nullptr) {
             std::vector<std::byte> destination;
             if (registers[4] != 0 || registers[5] != 0) {
                 if (registers[4] == 0 || registers[5] < 2 ||
@@ -1336,20 +1326,20 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             const auto nonblocking =
                 (registers[3] & darwin::socket::message_dont_wait) != 0 ||
-                (file_status_flags_[fd] & darwin::open_flag::non_block) != 0;
+                (files_.ensure<&FileGlob::status_flags>(fd) & darwin::open_flag::non_block) != 0;
             static_cast<void>(send_host_socket_bytes(cpu, fd, std::move(*bytes),
                 std::move(destination), nonblocking));
             return;
         }
-        if (const auto endpoint = socket_pair_endpoints_.find(fd);
-            endpoint != socket_pair_endpoints_.end()) {
-            if (!endpoint->second.local_write_open() ||
-                !endpoint->second.peer_read_open()) {
+        if (const auto endpoint = files_.get<&SocketBackend::endpoint>(fd);
+            endpoint != nullptr) {
+            if (!(*endpoint).local_write_open() ||
+                !(*endpoint).peer_read_open()) {
                 bsd_socket_write_error(cpu, fd, darwin::error::broken_pipe);
                 return;
             }
             std::unique_lock socket_lock { shared_state_->socket_mutex };
-            const auto queue = endpoint->second.send_queue();
+            const auto queue = (*endpoint).send_queue();
             if (!queue) {
                 socket_lock.unlock();
                 bsd_socket_write_error(cpu, fd, darwin::error::broken_pipe);
@@ -1357,17 +1347,17 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
-            endpoint->second.note_sender(process_.pid);
+            (*endpoint).note_sender(process_.pid);
             if (!bytes->empty())
                 queue->events.signal();
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
         }
-        if (const auto udp = virtual_udp_sockets_.find(fd);
-            udp != virtual_udp_sockets_.end()) {
+        if (const auto udp = files_.get<&SocketBackend::udp>(fd);
+            udp != nullptr) {
             bsd::VirtualUdpStatus sent { };
             if (registers[4] == 0 && registers[5] == 0) {
-                sent = udp->second->send(*bytes);
+                sent = (*udp)->send(*bytes);
             } else if (registers[4] == 0 || registers[5] < 2) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
@@ -1378,7 +1368,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                     bsd_error(cpu, bsd_support::bad_address);
                     return;
                 }
-                sent = udp->second->send(*bytes, *destination);
+                sent = (*udp)->send(*bytes, *destination);
             }
             if (sent != bsd::VirtualUdpStatus::Success) {
                 bsd_socket_write_error(cpu, fd, virtual_udp_error(sent));
@@ -1395,13 +1385,10 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
     }
     case darwin::syscall::shutdown: {
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        if (const auto host = host_sockets_.find(fd);
-            host != host_sockets_.end()) {
-            const auto result = host->second->shutdown(registers[1]);
+
+        if (const auto host = files_.get<&SocketBackend::host>(fd);
+            host != nullptr) {
+            const auto result = (*host)->shutdown(registers[1]);
             if (result.status == HostSocketStatus::Error) {
                 bsd_error(cpu, result.darwin_error);
             } else {
@@ -1409,8 +1396,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             }
             return;
         }
-        if (const auto endpoint = socket_pair_endpoints_.find(fd);
-            endpoint != socket_pair_endpoints_.end()) {
+        if (const auto endpoint = files_.get<&SocketBackend::endpoint>(fd);
+            endpoint != nullptr) {
             const auto how = registers[1];
             if (how > darwin::socket::shutdown_read_write) {
                 bsd_error(cpu, bsd_support::invalid_argument);
@@ -1419,15 +1406,15 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             if (how == darwin::socket::shutdown_read ||
                 how == darwin::socket::shutdown_read_write) {
                 std::lock_guard socket_lock { shared_state_->socket_mutex };
-                endpoint->second.shutdown_read();
+                (*endpoint).shutdown_read();
             }
             if (how == darwin::socket::shutdown_write ||
                 how == darwin::socket::shutdown_read_write) {
-                endpoint->second.shutdown_write();
+                (*endpoint).shutdown_write();
             }
             bsd_success(cpu, 0);
         } else {
-            bsd_error(cpu, virtual_descriptors_.contains(fd)
+            bsd_error(cpu, files_.has<&FileGlob::kind>(fd)
                                ? bsd_support::not_connected
                                : bsd_support::bad_file_descriptor);
         }
@@ -1446,33 +1433,31 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, 24); // EMFILE
             return;
         }
-        virtual_descriptors_.emplace(*first, "socketpair");
-        file_status_flags_[*first] = darwin::open_flag::read_write;
-        descriptor_flags_[*first] = 0;
+        files_.insert<&FileGlob::kind>(*first, "socketpair");
+        files_.ensure<&FileGlob::status_flags>(*first) = darwin::open_flag::read_write;
+        files_.ensure<&FileProc::flags>(*first) = 0;
         const auto second = allocate_file_descriptor();
         if (!second) {
-            virtual_descriptors_.erase(*first);
-            file_status_flags_.erase(*first);
-            descriptor_flags_.erase(*first);
+            files_.release(*first);
             bsd_error(cpu, 24); // EMFILE
             return;
         }
-        virtual_descriptors_.emplace(*second, "socketpair");
-        file_status_flags_[*second] = darwin::open_flag::read_write;
-        descriptor_flags_[*second] = 0;
+        files_.insert<&FileGlob::kind>(*second, "socketpair");
+        files_.ensure<&FileGlob::status_flags>(*second) = darwin::open_flag::read_write;
+        files_.ensure<&FileProc::flags>(*second) = 0;
         const auto pair = shared_state_->next_socket_pair++;
         auto endpoints = make_socket_pair_endpoints(pair, registers[1]);
         endpoints.first.note_sender(process_.pid);
         endpoints.second.note_sender(process_.pid);
-        socket_options_[*first] = std::make_shared<SocketOptions>();
-        socket_options_[*second] = std::make_shared<SocketOptions>();
+        files_.ensure<&FileGlob::socket_options>(*first) = std::make_shared<SocketOptions>();
+        files_.ensure<&FileGlob::socket_options>(*second) = std::make_shared<SocketOptions>();
         if (registers[1] == darwin::socket::stream) {
             endpoints.first.peer_credentials.emplace(
                 process_.effective_uid, process_.effective_gid);
             endpoints.second.peer_credentials = endpoints.first.peer_credentials;
         }
-        socket_pair_endpoints_.emplace(*first, std::move(endpoints.first));
-        socket_pair_endpoints_.emplace(*second, std::move(endpoints.second));
+        files_.insert<&SocketBackend::endpoint>(*first, std::move(endpoints.first));
+        files_.insert<&SocketBackend::endpoint>(*second, std::move(endpoints.second));
         output_.write(
             "[network] socketpair pid=" + std::to_string(process_.pid) +
             " pair=" + std::to_string(pair) + " type=" +

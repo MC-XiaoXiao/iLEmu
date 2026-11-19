@@ -40,43 +40,33 @@ void CompatibilityKernel::collect_multiplex_sources(std::uint32_t fd,
     const auto add = [&](const IoEventSource& source) {
         sources.events.push_back(source);
     };
-    if (const auto options = socket_options_.find(fd); options != socket_options_.end())
-        add(options->second->events);
-    if (const auto host = host_sockets_.find(fd); host != host_sockets_.end()) {
+    if (const auto options = files_.get<&FileGlob::socket_options>(fd); options != nullptr)
+        add((*options)->events);
+    if (const auto host = files_.get<&SocketBackend::host>(fd); host != nullptr) {
         auto& request = sources.hosts[fd];
-        request.first = host->second;
+        request.first = (*host);
         request.second |= events;
-    } else if (const auto policy = network_policy_descriptors_.find(fd);
-        policy != network_policy_descriptors_.end()) {
-        add(policy->second->events());
-    } else if (const auto queue = kqueues_.find(fd); queue != kqueues_.end()) {
-        add(kqueue_events_[fd]);
-        if (events & SocketReadable) {
-            for (const auto& registration : queue->second) {
-                if (!registration.enabled || registration.deferred_delete)
-                    continue;
-                const auto deadline = sources.deadline;
-                collect_kevent_sources(registration, sources, visited);
-                if (fd == darwin::kqueue::workqueue_descriptor &&
-                    (workqueue_kevent_queued_ || workqueue_kevent_bucket_active(
-                        workqueue_kevent_qos(registration, { }).bucket)))
-                    sources.deadline = deadline;
-            }
-        }
-    } else if (const auto listener = unix_listener_states_.find(fd);
-        listener != unix_listener_states_.end()) {
-        add(listener->second->events);
-    } else if (virtual_udp_sockets_.contains(fd) || bpf_descriptors_.contains(fd) ||
-        kernel_control_endpoints_.contains(fd) || socket_pair_endpoints_.contains(fd) ||
-        wifi_driver_event_streams_.contains(fd)) {
+    } else if (const auto policy = files_.get<&VirtualDeviceBackend::network_policy>(fd);
+        policy != nullptr) {
+        add((*policy)->events());
+    } else if (const auto queue = files_.get<&KqueueBackend::queue>(fd); queue != nullptr) {
+        add(queue->events());
+        if (events & SocketReadable)
+            consider_deadline(sources.deadline, queue->next_deadline());
+    } else if (const auto listener = files_.get<&SocketBackend::listener>(fd);
+        listener != nullptr) {
+        add((*listener)->events);
+    } else if (files_.has<&SocketBackend::udp>(fd) || files_.has<&SocketBackend::bpf>(fd) ||
+        files_.has<&SocketBackend::control>(fd) || files_.has<&SocketBackend::endpoint>(fd) ||
+        files_.has<&SocketBackend::wifi>(fd)) {
         add(socket_receive_events(fd));
-    } else if (const auto kind = virtual_descriptors_.find(fd);
-        kind != virtual_descriptors_.end()) {
-        if (kind->second == bsd::baseband_device::descriptor_kind ||
-            kind->second == bsd::offline_serial_device::descriptor_kind ||
-            kind->second == "system-event-socket" || kind->second == "route-socket")
+    } else if (const auto kind = files_.get<&FileGlob::kind>(fd);
+        kind != nullptr) {
+        if ((*kind) == bsd::baseband_device::descriptor_kind ||
+            (*kind) == bsd::offline_serial_device::descriptor_kind ||
+            (*kind) == "system-event-socket" || (*kind) == "route-socket")
             add(socket_receive_events(fd));
-        else if (kind->second == CompassDevice::descriptor_kind) {
+        else if ((*kind) == CompassDevice::descriptor_kind) {
             add(shared_state_->compass.receive_events);
             if (shared_state_->sensors) {
                 add(shared_state_->sensors->motion_events(MotionSensor::MagneticField));
@@ -85,9 +75,7 @@ void CompatibilityKernel::collect_multiplex_sources(std::uint32_t fd,
                         shared_state_->compass.next_receive_deadline(*shared_state_->sensors));
             }
         }
-    } else if (const auto duplicate = duplicated_descriptors_.find(fd);
-        duplicate != duplicated_descriptors_.end()) {
-        collect_multiplex_sources(duplicate->second, events, sources, visited);
+
     }
     visited.erase(fd);
 }
@@ -186,7 +174,7 @@ void CompatibilityKernel::service_multiplex_wait(WaitRecord& record)
         assert(record.kind == WaitKind::Kevent);
         const auto& invocation = std::get<PendingKevent>(pending.invocation);
         timeout = invocation.deadline;
-        if (!kqueues_.contains(invocation.queue_fd) ||
+        if (!files_.has<&KqueueBackend::queue>(invocation.queue_fd) ||
             pending.closed_descriptors.contains(invocation.queue_fd)) {
             shared_state_->waitq.clear_wait(record, WaitResult::Awakened,
                 darwin::error::bad_file_descriptor);
@@ -294,8 +282,8 @@ void CompatibilityKernel::service_multiplex_wait(WaitRecord& record)
     sources.hosts.clear();
     sources.descriptors.clear();
     for (const auto fd : pending.descriptors)
-        if (kqueues_.contains(fd) || (virtual_descriptors_.contains(fd) &&
-                virtual_descriptors_.at(fd) == CompassDevice::descriptor_kind))
+        if (files_.has<&KqueueBackend::queue>(fd) || (files_.has<&FileGlob::kind>(fd) &&
+                files_.require<&FileGlob::kind>(fd) == CompassDevice::descriptor_kind))
             collect_multiplex_sources(fd, SocketReadable, sources, visited);
     consider_deadline(timeout, sources.deadline);
     shared_state_->waitq.update_deadline(record, timeout);

@@ -37,14 +37,14 @@ bool CompatibilityKernel::create_kernel_control_socket(Cpu& cpu)
         bsd_error(cpu, 24); // EMFILE
         return true;
     }
-    virtual_descriptors_.emplace(
+    files_.insert<&FileGlob::kind>(
         *fd, std::string { bsd::kernel_control::descriptor_kind });
-    kernel_control_endpoints_[*fd] =
+    files_.ensure<&SocketBackend::control>(*fd) =
         std::make_shared<bsd::kernel_control::Endpoint>(
             registers[1]);
-    file_status_flags_[*fd] = darwin::open_flag::read_write;
-    descriptor_flags_[*fd] = 0;
-    socket_options_[*fd] = std::make_shared<SocketOptions>();
+    files_.ensure<&FileGlob::status_flags>(*fd) = darwin::open_flag::read_write;
+    files_.ensure<&FileProc::flags>(*fd) = 0;
+    files_.ensure<&FileGlob::socket_options>(*fd) = std::make_shared<SocketOptions>();
     output_.write(
         "[kernel-control] socket pid=" + std::to_string(process_.pid) +
         " fd=" + std::to_string(*fd) + "\n");
@@ -55,8 +55,8 @@ bool CompatibilityKernel::create_kernel_control_socket(Cpu& cpu)
 bool CompatibilityKernel::connect_kernel_control_socket(Cpu& cpu)
 {
     auto& registers = cpu.registers();
-    const auto endpoint = kernel_control_endpoints_.find(registers[0]);
-    if (endpoint == kernel_control_endpoints_.end())
+    const auto endpoint = files_.get<&SocketBackend::control>(registers[0]);
+    if (endpoint == nullptr)
         return false;
     if (registers[2] < darwin::kernel_control::socket_address_size) {
         bsd_error(cpu, bsd_support::invalid_argument);
@@ -104,14 +104,14 @@ bool CompatibilityKernel::connect_kernel_control_socket(Cpu& cpu)
         bsd_error(cpu, darwin::error::no_entry);
         return true;
     }
-    if (endpoint->second->peer) {
+    if ((*endpoint)->peer) {
         bsd_error(cpu, bsd_support::already_connected);
         return true;
     }
-    endpoint->second->peer =
+    (*endpoint)->peer =
         bsd::kernel_control::Address { *identifier, *unit };
     if (*identifier == bsd::kernel_control::statistics_identifier)
-        endpoint->second->statistics =
+        (*endpoint)->statistics =
             std::make_unique<bsd::NetworkStatisticsControl>();
     output_.write(
         "[kernel-control] connect pid=" + std::to_string(process_.pid) +
@@ -124,8 +124,8 @@ bool CompatibilityKernel::connect_kernel_control_socket(Cpu& cpu)
 bool CompatibilityKernel::ioctl_kernel_control_socket(Cpu& cpu)
 {
     auto& registers = cpu.registers();
-    const auto endpoint = kernel_control_endpoints_.find(registers[0]);
-    if (endpoint == kernel_control_endpoints_.end())
+    const auto endpoint = files_.get<&SocketBackend::control>(registers[0]);
+    if (endpoint == nullptr)
         return false;
     if (registers[1] != darwin::kernel_control::ioctl_get_info) {
         std::ostringstream message;
@@ -170,8 +170,8 @@ bool CompatibilityKernel::ioctl_kernel_control_socket(Cpu& cpu)
 bool CompatibilityKernel::name_kernel_control_socket(Cpu& cpu, bool peer)
 {
     auto& registers = cpu.registers();
-    const auto endpoint = kernel_control_endpoints_.find(registers[0]);
-    if (endpoint == kernel_control_endpoints_.end())
+    const auto endpoint = files_.get<&SocketBackend::control>(registers[0]);
+    if (endpoint == nullptr)
         return false;
     // XNU provides ctl_peeraddr but deliberately has no local sockaddr
     // operation for kernel-control sockets.
@@ -179,7 +179,7 @@ bool CompatibilityKernel::name_kernel_control_socket(Cpu& cpu, bool peer)
         bsd_error(cpu, darwin::error::operation_not_supported);
         return true;
     }
-    if (!endpoint->second->peer) {
+    if (!(*endpoint)->peer) {
         bsd_error(cpu, bsd_support::not_connected);
         return true;
     }
@@ -201,9 +201,9 @@ bool CompatibilityKernel::name_kernel_control_socket(Cpu& cpu, bool peer)
         darwin::kernel_control::system_address_control, sizeof(std::uint16_t));
     write_little_endian(
         darwin::kernel_control::socket_address_identifier_offset,
-        endpoint->second->peer->identifier, sizeof(std::uint32_t));
+        (*endpoint)->peer->identifier, sizeof(std::uint32_t));
     write_little_endian(darwin::kernel_control::socket_address_unit_offset,
-        endpoint->second->peer->unit, sizeof(std::uint32_t));
+        (*endpoint)->peer->unit, sizeof(std::uint32_t));
     if (!copy_socket_address(registers[1], registers[2],
             std::span<const std::byte> { address })) {
         bsd_error(cpu, bsd_support::bad_address);
@@ -216,23 +216,23 @@ bool CompatibilityKernel::name_kernel_control_socket(Cpu& cpu, bool peer)
 bool CompatibilityKernel::write_kernel_control_socket(
     Cpu& cpu, std::uint32_t fd, std::span<const std::byte> bytes)
 {
-    const auto endpoint = kernel_control_endpoints_.find(fd);
-    if (endpoint == kernel_control_endpoints_.end())
+    const auto endpoint = files_.get<&SocketBackend::control>(fd);
+    if (endpoint == nullptr)
         return false;
-    if (!endpoint->second->peer) {
+    if (!(*endpoint)->peer) {
         bsd_error(cpu, bsd_support::not_connected);
         return true;
     }
-    endpoint->second->transmitted_bytes += bytes.size();
-    if (endpoint->second->statistics) {
-        std::lock_guard lock { endpoint->second->mutex };
-        const auto error = endpoint->second->statistics->send(
+    (*endpoint)->transmitted_bytes += bytes.size();
+    if ((*endpoint)->statistics) {
+        std::lock_guard lock { (*endpoint)->mutex };
+        const auto error = (*endpoint)->statistics->send(
             bytes, process_.effective_uid == 0);
         if (error) {
             bsd_error(cpu, error);
             return true;
         }
-        endpoint->second->receive_events.signal();
+        (*endpoint)->receive_events.signal();
     }
     if (socket_payload_trace_count_ < 32U) {
         output_.write(

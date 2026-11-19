@@ -65,7 +65,7 @@ void CompatibilityKernel::service_completed_file_renames()
         if (result->renamed)
             directory_entries_cache_.clear();
         if (result->renamed && !result->error) {
-            for (auto& [descriptor, path] : file_descriptors_) {
+            for (auto& [descriptor, path] : files_.entries<&VnodeBackend::path>()) {
                 static_cast<void>(descriptor);
                 const auto normalized = path.lexically_normal();
                 if (normalized == operation.source.lexically_normal()) {
@@ -94,8 +94,8 @@ bool CompatibilityKernel::filesystem_dispatch_conflicts_with_rename(
     case 6: // close releases an existing open description, not a pathname.
         // A legacy descriptor without an open description may still resolve
         // its path while releasing advisory locks; keep that fallback ordered.
-        return file_descriptors_.contains(cpu.registers()[0]) &&
-               !regular_file_open_descriptions_.contains(cpu.registers()[0]);
+        return files_.has<&VnodeBackend::path>(cpu.registers()[0]) &&
+               !files_.has<&VnodeBackend::description>(cpu.registers()[0]);
     case 188: // stat
     case 338: // stat64
     case 341: // stat64_extended

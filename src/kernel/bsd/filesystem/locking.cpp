@@ -350,18 +350,18 @@ namespace {
 std::shared_ptr<bsd::RegularFileOpenDescription>
 CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
 {
-    if (const auto found = regular_file_open_descriptions_.find(fd);
-        found != regular_file_open_descriptions_.end()) {
-        return found->second;
+    if (const auto found = files_.get<&VnodeBackend::description>(fd);
+        found != nullptr) {
+        return (*found);
     }
-    const auto file = file_descriptors_.find(fd);
-    if (file == file_descriptors_.end())
+    const auto file = files_.get<&VnodeBackend::path>(fd);
+    if (file == nullptr)
         return { };
-    const auto metadata = query_hfs_metadata(file->second, true);
+    const auto metadata = query_hfs_metadata((*file), true);
     if (!metadata)
         return { };
-    const auto guest_flags = file_status_flags_.contains(fd)
-                                 ? file_status_flags_.at(fd)
+    const auto guest_flags = files_.has<&FileGlob::status_flags>(fd)
+                                 ? files_.require<&FileGlob::status_flags>(fd)
                                  : darwin::open_flag::read_only;
     const auto access = guest_flags & darwin::open_flag::access_mode;
     const auto host_access = access == darwin::open_flag::write_only ? O_WRONLY
@@ -369,27 +369,27 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
                                  ? O_RDWR
                                  : O_RDONLY;
     const auto host_descriptor =
-        ::open(file->second.c_str(), host_access | O_CLOEXEC);
+        ::open((*file).c_str(), host_access | O_CLOEXEC);
     if (host_descriptor < 0)
         return { };
     auto description = shared_state_->advisory_file_locks->open(
         metadata->permanent_id, host_descriptor);
-    regular_file_open_descriptions_[fd] = description;
+    files_.ensure<&VnodeBackend::description>(fd) = description;
     return description;
 }
 
 void CompatibilityKernel::release_record_locks_for_descriptor(std::uint32_t fd)
 {
-    const auto description = regular_file_open_descriptions_.find(fd);
-    if (description != regular_file_open_descriptions_.end()) {
+    const auto description = files_.get<&VnodeBackend::description>(fd);
+    if (description != nullptr) {
         shared_state_->advisory_file_locks->unlock_record_lock(
-            description->second->permanent_file_id(),
+            (*description)->permanent_file_id(),
             bsd::RecordLockOwner::process(process_.pid),
             bsd::RecordLockRange {
                 bsd::AdvisoryLockKind::Shared, 0, std::nullopt });
         return;
     }
-    if (file_descriptors_.contains(fd)) {
+    if (files_.has<&VnodeBackend::path>(fd)) {
         if (const auto created = ensure_regular_file_open_description(fd)) {
             shared_state_->advisory_file_locks->unlock_record_lock(
                 created->permanent_file_id(),
@@ -416,13 +416,10 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
     }
 
     auto fd = cpu.registers()[0];
-    if (const auto duplicate = duplicated_descriptors_.find(fd);
-        duplicate != duplicated_descriptors_.end()) {
-        fd = duplicate->second;
-    }
-    const auto file = file_descriptors_.find(fd);
+
+    const auto file = files_.get<&VnodeBackend::path>(fd);
     const auto description = ensure_regular_file_open_description(fd);
-    if (file == file_descriptors_.end() || !description) {
+    if (file == nullptr || !description) {
         bsd_error(cpu, bsd_support::bad_file_descriptor);
         return true;
     }
@@ -449,19 +446,19 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
     case 0: // SEEK_SET
         break;
     case 1: { // SEEK_CUR
-        const auto current = file_offsets_.find(fd);
-        if (current == file_offsets_.end() ||
-            current->second > static_cast<std::uint64_t>(
+        const auto current = files_.get<&FileGlob::offset>(fd);
+        if (current == nullptr ||
+            (*current) > static_cast<std::uint64_t>(
                                   std::numeric_limits<std::int64_t>::max())) {
             bsd_error(cpu, bsd_support::invalid_argument);
             return true;
         }
-        base = static_cast<std::int64_t>(current->second);
+        base = static_cast<std::int64_t>((*current));
         break;
     }
     case 2: { // SEEK_END
         std::error_code error;
-        const auto size = std::filesystem::file_size(file->second, error);
+        const auto size = std::filesystem::file_size((*file), error);
         if (error || size > static_cast<std::uint64_t>(
                                 std::numeric_limits<std::int64_t>::max())) {
             bsd_error(cpu, darwin::error::io);
@@ -580,8 +577,8 @@ bool CompatibilityKernel::dispatch_bsd_record_locking(
         return true;
     }
 
-    const auto access_flags = file_status_flags_.contains(fd)
-                                  ? file_status_flags_.at(fd)
+    const auto access_flags = files_.has<&FileGlob::status_flags>(fd)
+                                  ? files_.require<&FileGlob::status_flags>(fd)
                                   : darwin::open_flag::read_only;
     const auto access_mode = access_flags & darwin::open_flag::access_mode;
     if ((kind == bsd::AdvisoryLockKind::Shared &&

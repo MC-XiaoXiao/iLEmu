@@ -98,11 +98,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 return true;
             default:
                 auto fd = cpu.registers()[0];
-                if (const auto duplicate = duplicated_descriptors_.find(fd);
-                    duplicate != duplicated_descriptors_.end())
-                    fd = duplicate->second;
-                return file_descriptors_.contains(fd) &&
-                       !regular_file_open_descriptions_.contains(fd);
+
+                return files_.has<&VnodeBackend::path>(fd) &&
+                       !files_.has<&VnodeBackend::description>(fd);
             }
         };
         if (needs_namespace() && defer_filesystem_dispatch(cpu, number))
@@ -113,10 +111,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
     case darwin::syscall::read:
     case darwin::syscall::read_vector: {
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
+
         std::vector<GuestReadVector> vectors;
         auto size = static_cast<std::size_t>(registers[2]);
         if (number == darwin::syscall::read_vector) {
@@ -127,9 +122,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, error);
                 return;
             }
-            const auto flags = file_status_flags_.find(fd);
-            if ((!file_descriptors_.contains(fd) && !virtual_descriptors_.contains(fd) && fd != 0) ||
-                (flags != file_status_flags_.end() && (flags->second & 3U) == darwin::open_flag::write_only)) {
+            const auto flags = files_.get<&FileGlob::status_flags>(fd);
+            if ((!files_.has<&VnodeBackend::path>(fd) && !files_.has<&FileGlob::kind>(fd)) ||
+                (flags != nullptr && ((*flags) & 3U) == darwin::open_flag::write_only)) {
                 bsd_error(cpu, bsd_support::bad_file_descriptor);
                 return;
             }
@@ -144,15 +139,15 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_error(cpu, bsd_support::invalid_argument);
             return;
         }
-        const auto virtual_descriptor = virtual_descriptors_.find(fd);
-        if (virtual_descriptor != virtual_descriptors_.end() &&
-            virtual_descriptor->second == "nexus") {
+        const auto virtual_descriptor = files_.get<&FileGlob::kind>(fd);
+        if (virtual_descriptor != nullptr &&
+            (*virtual_descriptor) == "nexus") {
             bsd_error(cpu, darwin::error::no_such_device_or_address);
             return;
         }
         const auto offline_serial_descriptor =
-            virtual_descriptor != virtual_descriptors_.end() &&
-            virtual_descriptor->second ==
+            virtual_descriptor != nullptr &&
+            (*virtual_descriptor) ==
                 bsd::offline_serial_device::descriptor_kind;
         if (offline_serial_descriptor) {
             if (size == 0) {
@@ -167,7 +162,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 }
                 return;
             }
-            if ((file_status_flags_[fd] & darwin::open_flag::non_block) != 0) {
+            if ((files_.ensure<&FileGlob::status_flags>(fd) & darwin::open_flag::non_block) != 0) {
                 bsd_error(cpu, bsd_support::would_block);
                 return;
             }
@@ -193,19 +188,19 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             return;
         }
         const auto baseband_descriptor =
-            virtual_descriptor != virtual_descriptors_.end() &&
-            virtual_descriptor->second == bsd::baseband_device::descriptor_kind;
+            virtual_descriptor != nullptr &&
+            (*virtual_descriptor) == bsd::baseband_device::descriptor_kind;
         const auto readable_socket =
-            host_sockets_.contains(fd) || virtual_udp_sockets_.contains(fd) ||
-            bpf_descriptors_.contains(fd) ||
-            kernel_control_endpoints_.contains(fd) ||
-            socket_pair_endpoints_.contains(fd) || baseband_descriptor ||
+            files_.has<&SocketBackend::host>(fd) || files_.has<&SocketBackend::udp>(fd) ||
+            files_.has<&SocketBackend::bpf>(fd) ||
+            files_.has<&SocketBackend::control>(fd) ||
+            files_.has<&SocketBackend::endpoint>(fd) || baseband_descriptor ||
             socket_defunct(fd) ||
-            (virtual_descriptor != virtual_descriptors_.end() &&
-                (virtual_descriptor->second == "system-event-socket" ||
-                    virtual_descriptor->second == CompassDevice::descriptor_kind ||
-                    virtual_descriptor->second == "route-socket" ||
-                    virtual_descriptor->second ==
+            (virtual_descriptor != nullptr &&
+                ((*virtual_descriptor) == "system-event-socket" ||
+                    (*virtual_descriptor) == CompassDevice::descriptor_kind ||
+                    (*virtual_descriptor) == "route-socket" ||
+                    (*virtual_descriptor) ==
                         darwin::network::apple80211_driver::
                             event_descriptor_kind));
         if (readable_socket) {
@@ -214,15 +209,15 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 complete_socket_receive(cpu, *result);
                 return;
             }
-            if ((file_status_flags_[fd] & darwin::open_flag::non_block) != 0) {
+            if ((files_.ensure<&FileGlob::status_flags>(fd) & darwin::open_flag::non_block) != 0) {
                 bsd_error(cpu, bsd_support::would_block);
                 return;
             }
             // Socket sbwait and BPF reads enter BSD _sleep. Device-specific
             // IOKit waits need their own verified accounting source.
             if (!baseband_descriptor &&
-                (virtual_descriptor == virtual_descriptors_.end() ||
-                    virtual_descriptor->second != darwin::network::
+                (virtual_descriptor == nullptr ||
+                    (*virtual_descriptor) != darwin::network::
                         apple80211_driver::event_descriptor_kind))
                 record_bsd_sleep();
             thread_wait_record(cpu.processor_id()).continuation = PendingSocketRead { fd,
@@ -236,24 +231,24 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             return;
         }
         std::vector<std::byte> bytes(size);
-        if (const auto device = virtual_descriptors_.find(fd);
-            device != virtual_descriptors_.end() &&
-            device->second == "random") {
+        if (const auto device = files_.get<&FileGlob::kind>(fd);
+            device != nullptr &&
+            (*device) == "random") {
             for (auto& byte : bytes) {
                 random_state_ ^= random_state_ << 13U;
                 random_state_ ^= random_state_ >> 7U;
                 random_state_ ^= random_state_ << 17U;
                 byte = static_cast<std::byte>(random_state_ & 0xffU);
             }
-        } else if (const auto resolver = virtual_descriptors_.find(fd);
-            resolver != virtual_descriptors_.end() &&
-            resolver->second == "resolver-config") {
+        } else if (const auto resolver = files_.get<&FileGlob::kind>(fd);
+            resolver != nullptr &&
+            (*resolver) == "resolver-config") {
             constexpr std::string_view configuration {
                 "nameserver 10.0.2.3\n"
             };
-            read_offset_lock = file_offsets_[fd].lock();
+            read_offset_lock = files_.ensure<&FileGlob::offset>(fd).lock();
             const auto offset =
-                std::min<std::size_t>(file_offsets_[fd], configuration.size());
+                std::min<std::size_t>(files_.ensure<&FileGlob::offset>(fd), configuration.size());
             const auto count =
                 std::min<std::size_t>(size, configuration.size() - offset);
             bytes.resize(count);
@@ -263,22 +258,20 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bytes.begin(),
                 [](char value) { return static_cast<std::byte>(value); });
             if (vectors.empty())
-                file_offsets_[fd] = offset + count;
+                files_.ensure<&FileGlob::offset>(fd) = offset + count;
             else
                 advance_vector_offset = true;
-        } else if (const auto console_device = virtual_descriptors_.find(fd);
-            console_device != virtual_descriptors_.end() &&
-            (console_device->second == "console" ||
-                console_device->second == bsd::null_device::descriptor_kind)) {
+        } else if (const auto console_device = files_.get<&FileGlob::kind>(fd);
+            console_device != nullptr &&
+            ((*console_device) == "console" ||
+                (*console_device) == bsd::null_device::descriptor_kind)) {
             bytes.clear();
-        } else if (const auto file = file_descriptors_.find(fd);
-            file != file_descriptors_.end()) {
+        } else if (const auto file = files_.get<&VnodeBackend::path>(fd);
+            file != nullptr) {
             if (auto operation = prepare_file_io(cpu, fd, FileIoOperation::Kind::Read,
                     registers[1], size, std::nullopt, std::move(vectors)))
                 wait_for_file_io(cpu, std::move(operation));
             return;
-        } else if (fd == 0) {
-            bytes.clear(); // terminal input currently presents non-blocking EOF
         } else {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
@@ -286,7 +279,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         std::size_t transferred = 0;
         const auto copied = target.copy(memory_, bytes, &transferred);
         if (advance_vector_offset)
-            file_offsets_[fd] += transferred;
+            files_.ensure<&FileGlob::offset>(fd) += transferred;
         if (!copied) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
@@ -296,13 +289,10 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
     }
     case darwin::syscall::write: {
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        if (const auto descriptor = virtual_descriptors_.find(fd);
-            descriptor != virtual_descriptors_.end() &&
-            descriptor->second == "nexus") {
+
+        if (const auto descriptor = files_.get<&FileGlob::kind>(fd);
+            descriptor != nullptr &&
+            (*descriptor) == "nexus") {
             if (!reject_guarded_descriptor(cpu, fd, DarwinFileGuard::write))
                 bsd_error(cpu, darwin::error::no_such_device_or_address);
             return;
@@ -314,12 +304,12 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 ? bsd_support::invalid_argument : *error);
             return;
         }
-        if (bpf_descriptors_.contains(fd)) {
+        if (files_.has<&SocketBackend::bpf>(fd)) {
             static_cast<void>(write_bpf_bytes(
                 cpu, fd, address, static_cast<std::uint32_t>(size)));
             return;
         }
-        if (kernel_control_endpoints_.contains(fd)) {
+        if (files_.has<&SocketBackend::control>(fd)) {
             if (size > bsd_support::maximum_io) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
@@ -332,9 +322,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             static_cast<void>(write_kernel_control_socket(cpu, fd, *bytes));
             return;
         }
-        if (const auto descriptor = virtual_descriptors_.find(fd);
-            descriptor != virtual_descriptors_.end() &&
-            descriptor->second == "route-socket") {
+        if (const auto descriptor = files_.get<&FileGlob::kind>(fd);
+            descriptor != nullptr &&
+            (*descriptor) == "route-socket") {
             if (size > bsd_support::maximum_io) {
                 bsd_error(cpu, darwin::error::invalid_argument);
                 return;
@@ -493,10 +483,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             const auto silent =
                 parsed.message->type == darwin::route::message_get_silent;
             const auto receiver_socket =
-                silent && route_socket_states_.contains(fd) &&
-                        route_socket_states_.at(fd)
-                    ? std::optional<std::uint64_t> { route_socket_states_
-                              .at(fd)
+                silent && files_.has<&SocketBackend::route>(fd) &&
+                        files_.require<&SocketBackend::route>(fd)
+                    ? std::optional<std::uint64_t> { files_.require<&SocketBackend::route>(fd)
                               ->identifier }
                     : std::nullopt;
             post_route_message(
@@ -516,8 +505,8 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             return;
         }
-        if (const auto host = host_sockets_.find(fd);
-            host != host_sockets_.end()) {
+        if (const auto host = files_.get<&SocketBackend::host>(fd);
+            host != nullptr) {
             if (size > bsd_support::maximum_io) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
@@ -528,13 +517,13 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 return;
             }
             const auto nonblocking =
-                (file_status_flags_[fd] & darwin::open_flag::non_block) != 0;
+                (files_.ensure<&FileGlob::status_flags>(fd) & darwin::open_flag::non_block) != 0;
             static_cast<void>(send_host_socket_bytes(
                 cpu, fd, std::move(*bytes), { }, nonblocking));
             return;
         }
-        if (const auto udp = virtual_udp_sockets_.find(fd);
-            udp != virtual_udp_sockets_.end()) {
+        if (const auto udp = files_.get<&SocketBackend::udp>(fd);
+            udp != nullptr) {
             if (size > bsd_support::maximum_io) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
@@ -544,7 +533,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }
-            const auto sent = udp->second->send(*bytes);
+            const auto sent = (*udp)->send(*bytes);
             if (sent != bsd::VirtualUdpStatus::Success) {
                 bsd_socket_write_error(cpu, fd, virtual_udp_error(sent));
             } else {
@@ -552,10 +541,10 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             return;
         }
-        if (const auto endpoint = socket_pair_endpoints_.find(fd);
-            endpoint != socket_pair_endpoints_.end()) {
-            if (!endpoint->second.local_write_open() ||
-                !endpoint->second.peer_read_open()) {
+        if (const auto endpoint = files_.get<&SocketBackend::endpoint>(fd);
+            endpoint != nullptr) {
+            if (!(*endpoint).local_write_open() ||
+                !(*endpoint).peer_read_open()) {
                 bsd_socket_write_error(cpu, fd, darwin::error::broken_pipe);
                 return;
             }
@@ -572,13 +561,13 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 output_.write(
                     "[network] write pid=" + std::to_string(process_.pid) +
                     " fd=" + std::to_string(fd) +
-                    " pair=" + std::to_string(endpoint->second.pair) +
+                    " pair=" + std::to_string((*endpoint).pair) +
                     " bytes=" + std::to_string(bytes->size()) + " hex=" +
                     bsd_support::format_payload_prefix(*bytes) + "\n");
                 ++socket_payload_trace_count_;
             }
             std::unique_lock socket_lock { shared_state_->socket_mutex };
-            const auto queue = endpoint->second.send_queue();
+            const auto queue = (*endpoint).send_queue();
             if (!queue) {
                 socket_lock.unlock();
                 bsd_socket_write_error(cpu, fd, darwin::error::broken_pipe);
@@ -586,15 +575,15 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
-            endpoint->second.note_sender(process_.pid);
+            (*endpoint).note_sender(process_.pid);
             if (!bytes->empty())
                 queue->events.signal();
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
         }
-        if (const auto device = virtual_descriptors_.find(fd);
-            device != virtual_descriptors_.end() &&
-            device->second == bsd::null_device::descriptor_kind) {
+        if (const auto device = files_.get<&FileGlob::kind>(fd);
+            device != nullptr &&
+            (*device) == bsd::null_device::descriptor_kind) {
             if (size > bsd_support::maximum_io) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
@@ -602,9 +591,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_success(cpu, static_cast<std::uint32_t>(size));
             return;
         }
-        if (const auto device = virtual_descriptors_.find(fd);
-            device != virtual_descriptors_.end() &&
-            device->second == "console") {
+        if (const auto device = files_.get<&FileGlob::kind>(fd);
+            device != nullptr &&
+            (*device) == "console") {
             if (size > bsd_support::maximum_io) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
@@ -619,9 +608,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
         }
-        if (const auto device = virtual_descriptors_.find(fd);
-            device != virtual_descriptors_.end() &&
-            device->second == bsd::offline_serial_device::descriptor_kind) {
+        if (const auto device = files_.get<&FileGlob::kind>(fd);
+            device != nullptr &&
+            (*device) == bsd::offline_serial_device::descriptor_kind) {
             if (size > bsd_support::maximum_io) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
@@ -635,9 +624,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_success(cpu, static_cast<std::uint32_t>(written));
             return;
         }
-        if (const auto device = virtual_descriptors_.find(fd);
-            device != virtual_descriptors_.end() &&
-            device->second == bsd::baseband_device::descriptor_kind) {
+        if (const auto device = files_.get<&FileGlob::kind>(fd);
+            device != nullptr &&
+            (*device) == bsd::baseband_device::descriptor_kind) {
             if (size > bsd_support::maximum_io) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
@@ -678,38 +667,21 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_success(cpu, static_cast<std::uint32_t>(written));
             return;
         }
-        if (const auto file = file_descriptors_.find(fd);
-            file != file_descriptors_.end()) {
+        if (const auto file = files_.get<&VnodeBackend::path>(fd);
+            file != nullptr) {
             if (auto operation = prepare_file_io(cpu, fd, FileIoOperation::Kind::Write,
                     address, size))
                 wait_for_file_io(cpu, std::move(operation));
             return;
         }
-        if (fd != 1 && fd != 2) {
-            bsd_error(cpu, bsd_support::bad_file_descriptor);
-            return;
-        }
-        if (size > bsd_support::maximum_io) {
-            bsd_error(cpu, bsd_support::invalid_argument);
-            return;
-        }
-        const auto bytes = memory_.read_bytes(address, size);
-        if (!bytes) {
-            bsd_error(cpu, bsd_support::bad_address);
-            return;
-        }
-        output_.write(std::string_view {
-            reinterpret_cast<const char*>(bytes->data()), bytes->size() });
-        bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
+        bsd_error(cpu, bsd_support::bad_file_descriptor);
         return;
     }
     case 41: { // dup
         const auto source = registers[0];
         if (reject_guarded_descriptor(cpu, source, DarwinFileGuard::duplicate))
             return;
-        const bool valid = source <= 2 || file_descriptors_.contains(source) ||
-                           virtual_descriptors_.contains(source) ||
-                           duplicated_descriptors_.contains(source);
+        const bool valid = descriptor_valid(source);
         if (!valid) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
@@ -720,113 +692,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             return;
         }
         const auto allocated = *destination;
-        if (const auto file = file_descriptors_.find(source);
-            file != file_descriptors_.end()) {
-            file_descriptors_.emplace(allocated, file->second);
-            file_offsets_[allocated] = file_offsets_[source];
-            file_status_flags_[allocated] = file_status_flags_[source];
-            if (const auto description =
-                    regular_file_open_descriptions_.find(source);
-                description != regular_file_open_descriptions_.end()) {
-                regular_file_open_descriptions_[allocated] =
-                    description->second;
-            }
-            if (const auto block = virtual_block_descriptors_.find(source);
-                block != virtual_block_descriptors_.end()) {
-                virtual_block_descriptors_[allocated] = block->second;
-            }
-        } else if (const auto device = virtual_descriptors_.find(source);
-            device != virtual_descriptors_.end()) {
-            virtual_descriptors_.emplace(allocated, device->second);
-            if (const auto offset = file_offsets_.find(source);
-                offset != file_offsets_.end()) {
-                file_offsets_[allocated] = offset->second;
-            }
-            if (const auto host = host_sockets_.find(source);
-                host != host_sockets_.end()) {
-                host_sockets_[allocated] = host->second;
-            }
-            if (const auto socket = virtual_udp_sockets_.find(source);
-                socket != virtual_udp_sockets_.end()) {
-                virtual_udp_sockets_[allocated] = socket->second;
-            }
-            if (const auto socket = isolated_stream_sockets_.find(source);
-                socket != isolated_stream_sockets_.end()) {
-                isolated_stream_sockets_[allocated] = socket->second;
-            }
-            if (const auto control = kernel_control_endpoints_.find(source);
-                control != kernel_control_endpoints_.end()) {
-                kernel_control_endpoints_[allocated] = control->second;
-            }
-            if (const auto flags = file_status_flags_.find(source);
-                flags != file_status_flags_.end()) {
-                file_status_flags_[allocated] = flags->second;
-            }
-            if (const auto options = socket_options_.find(source);
-                options != socket_options_.end()) {
-                socket_options_[allocated] = options->second;
-            }
-            if (const auto bound = bound_socket_names_.find(source);
-                bound != bound_socket_names_.end()) {
-                bound_socket_names_[allocated] = bound->second;
-            }
-            if (listening_sockets_.contains(source)) {
-                listening_sockets_.insert(allocated);
-            }
-            if (const auto endpoint = socket_pair_endpoints_.find(source);
-                endpoint != socket_pair_endpoints_.end()) {
-                socket_pair_endpoints_[allocated] = endpoint->second;
-            }
-            if (const auto listener = unix_listener_states_.find(source);
-                listener != unix_listener_states_.end()) {
-                unix_listener_states_[allocated] = listener->second;
-            }
-            if (const auto filter = system_event_filters_.find(source);
-                filter != system_event_filters_.end()) {
-                system_event_filters_[allocated] = filter->second;
-            }
-            if (const auto cursor = system_event_next_identifiers_.find(source);
-                cursor != system_event_next_identifiers_.end()) {
-                system_event_next_identifiers_[allocated] = cursor->second;
-            }
-            if (const auto state = route_socket_states_.find(source);
-                state != route_socket_states_.end()) {
-                route_socket_states_[allocated] = state->second;
-            }
-            if (const auto bpf = bpf_descriptors_.find(source);
-                bpf != bpf_descriptors_.end()) {
-                bpf_descriptors_[allocated] = bpf->second;
-            }
-            if (const auto policy = network_policy_descriptors_.find(source);
-                policy != network_policy_descriptors_.end()) {
-                network_policy_descriptors_[allocated] = policy->second;
-            }
-            if (const auto nexus = nexus_controllers_.find(source);
-                nexus != nexus_controllers_.end())
-                nexus_controllers_[allocated] = nexus->second;
-        } else {
-            const auto original = duplicated_descriptors_.contains(source)
-                                      ? duplicated_descriptors_.at(source)
-                                      : source;
-            duplicated_descriptors_.emplace(allocated, original);
-        }
-        if (const auto baseband = baseband_open_description(source)) {
-            // A dup retains the same open description. Keep a direct descriptor
-            // entry as well so poll/select and later descriptor passing do not
-            // need to interpret a string kind as a transport session.
-            baseband_open_descriptions_[allocated] = baseband;
-            virtual_descriptors_[allocated] =
-                bsd::baseband_device::descriptor_kind;
-            if (!file_status_flags_.contains(source))
-                file_status_flags_[source] = darwin::open_flag::read_write;
-            file_status_flags_[allocated] = file_status_flags_[source];
-            duplicated_descriptors_.erase(allocated);
-        }
-        if (const auto semaphore = posix_semaphore_descriptors_.find(source);
-            semaphore != posix_semaphore_descriptors_.end()) {
-            posix_semaphore_descriptors_[allocated] = semaphore->second;
-        }
-        copy_kqueue_descriptor_state(source, allocated);
+        files_.duplicate(source, allocated);
         bsd_success(cpu, allocated);
         return;
     }
@@ -836,24 +702,22 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_error(cpu, 24); // EMFILE
             return;
         }
-        virtual_descriptors_.emplace(*read_fd, "pipe-read");
-        file_status_flags_[*read_fd] = darwin::open_flag::read_only;
-        descriptor_flags_[*read_fd] = 0;
+        files_.insert<&FileGlob::kind>(*read_fd, "pipe-read");
+        files_.ensure<&FileGlob::status_flags>(*read_fd) = darwin::open_flag::read_only;
+        files_.ensure<&FileProc::flags>(*read_fd) = 0;
         const auto write_fd = allocate_file_descriptor();
         if (!write_fd) {
-            virtual_descriptors_.erase(*read_fd);
-            file_status_flags_.erase(*read_fd);
-            descriptor_flags_.erase(*read_fd);
+            files_.release(*read_fd);
             bsd_error(cpu, 24);
             return;
         }
-        virtual_descriptors_.emplace(*write_fd, "pipe-write");
-        file_status_flags_[*write_fd] = darwin::open_flag::write_only;
-        descriptor_flags_[*write_fd] = 0;
+        files_.insert<&FileGlob::kind>(*write_fd, "pipe-write");
+        files_.ensure<&FileGlob::status_flags>(*write_fd) = darwin::open_flag::write_only;
+        files_.ensure<&FileProc::flags>(*write_fd) = 0;
         const auto pair = shared_state_->next_socket_pair++;
         auto endpoints = make_socket_pair_endpoints(pair);
-        socket_pair_endpoints_[*read_fd] = std::move(endpoints.first);
-        socket_pair_endpoints_[*write_fd] = std::move(endpoints.second);
+        files_.ensure<&SocketBackend::endpoint>(*read_fd) = std::move(endpoints.first);
+        files_.ensure<&SocketBackend::endpoint>(*write_fd) = std::move(endpoints.second);
         output_.write("[network] pipe pid=" + std::to_string(process_.pid) +
                       " pair=" + std::to_string(pair) +
                       " fds=" + std::to_string(*read_fd) + "," +
@@ -911,28 +775,25 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         return;
     case darwin::syscall::file_descriptor_path_configuration: {
         const auto fd = registers[0];
-        const auto virtual_descriptor = virtual_descriptors_.find(fd);
-        const auto valid = fd <= 2 || file_descriptors_.contains(fd) ||
-                           virtual_descriptor != virtual_descriptors_.end() ||
-                           duplicated_descriptors_.contains(fd);
+        const auto virtual_descriptor = files_.get<&FileGlob::kind>(fd);
+        const auto valid = descriptor_valid(fd);
         if (!valid) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
         const auto terminal =
-            fd <= 2 ||
-            (virtual_descriptor != virtual_descriptors_.end() &&
-                (virtual_descriptor->second == "console" ||
-                    virtual_descriptor->second ==
+            (virtual_descriptor != nullptr &&
+                ((*virtual_descriptor) == "console" ||
+                    (*virtual_descriptor) ==
                         bsd::baseband_device::descriptor_kind ||
-                    virtual_descriptor->second ==
+                    (*virtual_descriptor) ==
                         bsd::offline_serial_device::descriptor_kind));
         if (terminal &&
             registers[1] ==
                 darwin::path_configuration::disabled_control_character) {
             bsd_success(cpu,
                 darwin::path_configuration::disabled_control_character_value);
-        } else if (file_descriptors_.contains(fd)) {
+        } else if (files_.has<&VnodeBackend::path>(fd)) {
             if (const auto value = hfs::PathConfiguration::value(registers[1]))
                 bsd_success(cpu, *value);
             else
@@ -948,9 +809,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         if (reject_guarded_descriptor(cpu, source, DarwinFileGuard::duplicate) ||
             (source != destination && reject_guarded_descriptor(cpu, destination, DarwinFileGuard::close)))
             return;
-        const bool valid = source <= 2 || file_descriptors_.contains(source) ||
-                           virtual_descriptors_.contains(source) ||
-                           duplicated_descriptors_.contains(source);
+        const bool valid = descriptor_valid(source);
         if (!valid || destination >= file_descriptor_limit()) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
@@ -962,123 +821,13 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         // XNU attaches descriptor filters to an fd-table entry. Replacing the
         // destination closes that entry and detaches every associated knote.
         static_cast<void>(release_file_descriptor(destination));
-        if (const auto file = file_descriptors_.find(source);
-            file != file_descriptors_.end()) {
-            file_descriptors_[destination] = file->second;
-            file_offsets_[destination] = file_offsets_[source];
-            file_status_flags_[destination] = file_status_flags_[source];
-            if (const auto description =
-                    regular_file_open_descriptions_.find(source);
-                description != regular_file_open_descriptions_.end()) {
-                regular_file_open_descriptions_[destination] =
-                    description->second;
-            }
-            if (const auto block = virtual_block_descriptors_.find(source);
-                block != virtual_block_descriptors_.end()) {
-                virtual_block_descriptors_[destination] = block->second;
-            }
-        } else if (const auto device = virtual_descriptors_.find(source);
-            device != virtual_descriptors_.end()) {
-            virtual_descriptors_[destination] = device->second;
-            if (const auto offset = file_offsets_.find(source);
-                offset != file_offsets_.end()) {
-                file_offsets_[destination] = offset->second;
-            }
-            if (const auto host = host_sockets_.find(source);
-                host != host_sockets_.end()) {
-                host_sockets_[destination] = host->second;
-            }
-            if (const auto socket = virtual_udp_sockets_.find(source);
-                socket != virtual_udp_sockets_.end()) {
-                virtual_udp_sockets_[destination] = socket->second;
-            }
-            if (const auto socket = isolated_stream_sockets_.find(source);
-                socket != isolated_stream_sockets_.end()) {
-                isolated_stream_sockets_[destination] = socket->second;
-            }
-            if (const auto control = kernel_control_endpoints_.find(source);
-                control != kernel_control_endpoints_.end()) {
-                kernel_control_endpoints_[destination] = control->second;
-            }
-            if (const auto flags = file_status_flags_.find(source);
-                flags != file_status_flags_.end()) {
-                file_status_flags_[destination] = flags->second;
-            }
-            if (const auto options = socket_options_.find(source);
-                options != socket_options_.end()) {
-                socket_options_[destination] = options->second;
-            }
-            if (const auto bound = bound_socket_names_.find(source);
-                bound != bound_socket_names_.end()) {
-                bound_socket_names_[destination] = bound->second;
-            }
-            if (listening_sockets_.contains(source)) {
-                listening_sockets_.insert(destination);
-            }
-            if (const auto endpoint = socket_pair_endpoints_.find(source);
-                endpoint != socket_pair_endpoints_.end()) {
-                socket_pair_endpoints_[destination] = endpoint->second;
-            }
-            if (const auto listener = unix_listener_states_.find(source);
-                listener != unix_listener_states_.end()) {
-                unix_listener_states_[destination] = listener->second;
-            }
-            if (const auto filter = system_event_filters_.find(source);
-                filter != system_event_filters_.end()) {
-                system_event_filters_[destination] = filter->second;
-            }
-            if (const auto cursor = system_event_next_identifiers_.find(source);
-                cursor != system_event_next_identifiers_.end()) {
-                system_event_next_identifiers_[destination] = cursor->second;
-            }
-            if (const auto state = route_socket_states_.find(source);
-                state != route_socket_states_.end()) {
-                route_socket_states_[destination] = state->second;
-            }
-            if (const auto bpf = bpf_descriptors_.find(source);
-                bpf != bpf_descriptors_.end()) {
-                bpf_descriptors_[destination] = bpf->second;
-            }
-            if (const auto policy = network_policy_descriptors_.find(source);
-                policy != network_policy_descriptors_.end()) {
-                network_policy_descriptors_[destination] = policy->second;
-            }
-            if (const auto nexus = nexus_controllers_.find(source);
-                nexus != nexus_controllers_.end())
-                nexus_controllers_[destination] = nexus->second;
-            if (const auto event_stream =
-                    wifi_driver_event_streams_.find(source);
-                event_stream != wifi_driver_event_streams_.end()) {
-                wifi_driver_event_streams_[destination] = event_stream->second;
-            }
-        } else {
-            duplicated_descriptors_[destination] =
-                duplicated_descriptors_.contains(source)
-                    ? duplicated_descriptors_.at(source)
-                    : source;
-        }
-        if (const auto baseband = baseband_open_description(source)) {
-            baseband_open_descriptions_[destination] = baseband;
-            virtual_descriptors_[destination] =
-                bsd::baseband_device::descriptor_kind;
-            if (!file_status_flags_.contains(source))
-                file_status_flags_[source] = darwin::open_flag::read_write;
-            file_status_flags_[destination] = file_status_flags_[source];
-            duplicated_descriptors_.erase(destination);
-        }
-        if (const auto semaphore = posix_semaphore_descriptors_.find(source);
-            semaphore != posix_semaphore_descriptors_.end()) {
-            posix_semaphore_descriptors_[destination] = semaphore->second;
-        }
-        copy_kqueue_descriptor_state(source, destination);
+        files_.duplicate(source, destination);
         bsd_success(cpu, destination);
         return;
     }
     case darwin::syscall::fcntl: {
         const auto fd = registers[0];
-        const bool valid = fd <= 2 || file_descriptors_.contains(fd) ||
-                           virtual_descriptors_.contains(fd) ||
-                           duplicated_descriptors_.contains(fd);
+        const bool valid = descriptor_valid(fd);
         if (!valid) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
@@ -1096,11 +845,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 return;
             }
             std::optional<std::uint32_t> destination;
-            for (auto candidate = std::max(minimum, 3U); candidate < limit;
+            for (auto candidate = minimum; candidate < limit;
                  ++candidate) {
-                if (!file_descriptors_.contains(candidate) &&
-                    !virtual_descriptors_.contains(candidate) &&
-                    !duplicated_descriptors_.contains(candidate)) {
+                if (!files_.contains(candidate)) {
                     destination = candidate;
                     break;
                 }
@@ -1115,7 +862,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             dispatch_bsd_descriptor_memory(cpu, darwin::syscall::duplicate_to);
             registers[1] = command;
             if ((cpu.cpsr() & bsd_support::carry_flag) == 0U) {
-                descriptor_flags_[*destination] =
+                files_.ensure<&FileProc::flags>(*destination) =
                     command ==
                         darwin::fcntl_command::duplicate_descriptor_close_on_exec
                     ? DarwinFileGuard::descriptor_close_on_exec
@@ -1124,45 +871,45 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             return;
         }
         case darwin::fcntl_command::get_descriptor_flags:
-            bsd_success(cpu, descriptor_flags_[fd]);
+            bsd_success(cpu, files_.ensure<&FileProc::flags>(fd));
             return;
         case darwin::fcntl_command::set_descriptor_flags:
             if ((registers[2] & 1U) == 0U &&
                 reject_guarded_descriptor(cpu, fd, DarwinFileGuard::duplicate))
                 return;
-            descriptor_flags_[fd] = registers[2] &
+            files_.ensure<&FileProc::flags>(fd) = registers[2] &
                 (DarwinFileGuard::descriptor_close_on_exec |
                     DarwinFileGuard::descriptor_close_on_fork);
-            if (const auto guard = descriptor_guards_.find(fd);
-                guard != descriptor_guards_.end() &&
-                (guard->second.flags & DarwinFileGuard::close) != 0U) {
-                descriptor_flags_[fd] |=
+            if (const auto guard = files_.get<&FileProc::guard>(fd);
+                guard != nullptr &&
+                ((*guard).flags & DarwinFileGuard::close) != 0U) {
+                files_.ensure<&FileProc::flags>(fd) |=
                     DarwinFileGuard::descriptor_close_on_fork;
             }
             bsd_success(cpu, 0);
             return;
         case darwin::fcntl_command::get_status_flags:
             bsd_success(
-                cpu, file_status_flags_.contains(fd)
-                         ? file_status_flags_.at(fd)
-                         : (virtual_descriptors_.contains(fd) ? 2U : 0U));
+                cpu, files_.has<&FileGlob::status_flags>(fd)
+                         ? files_.require<&FileGlob::status_flags>(fd)
+                         : (files_.has<&FileGlob::kind>(fd) ? 2U : 0U));
             return;
         case darwin::fcntl_command::set_status_flags:
-            if (file_status_flags_.contains(fd)) {
+            if (files_.has<&FileGlob::status_flags>(fd)) {
                 const DarwinFileFlags flags { shared_state_->darwin_version };
-                file_status_flags_[fd].replace(flags.mutable_status(), registers[2] + 1U);
+                files_.ensure<&FileGlob::status_flags>(fd).replace(flags.mutable_status(), registers[2] + 1U);
             }
             bsd_success(cpu, 0);
             return;
         case darwin::fcntl_command::get_protection_class:
         case darwin::fcntl_command::set_protection_class: {
-            const auto file = file_descriptors_.find(fd);
-            if (file == file_descriptors_.end()) {
+            const auto file = files_.get<&VnodeBackend::path>(fd);
+            if (file == nullptr) {
                 bsd_error(cpu, darwin::error::bad_file_descriptor);
                 return;
             }
             const auto description = ensure_regular_file_open_description(fd);
-            const auto metadata = query_hfs_metadata(file->second, true, false,
+            const auto metadata = query_hfs_metadata((*file), true, false,
                 description ? description->host_descriptor() : -1);
             if (!metadata) {
                 bsd_error(cpu, darwin::error::no_entry);
@@ -1267,11 +1014,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 return;
             }
             auto descriptor = fd;
-            if (const auto duplicate = duplicated_descriptors_.find(fd);
-                duplicate != duplicated_descriptors_.end())
-                descriptor = duplicate->second;
-            const auto file = file_descriptors_.find(descriptor);
-            if (file == file_descriptors_.end()) {
+
+            const auto file = files_.get<&VnodeBackend::path>(descriptor);
+            if (file == nullptr) {
                 bsd_error(cpu, bsd_support::bad_file_descriptor);
                 return;
             }
@@ -1281,7 +1026,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 return;
             }
             std::error_code error;
-            const auto file_size = std::filesystem::file_size(file->second, error);
+            const auto file_size = std::filesystem::file_size((*file), error);
             if (error || *file_start > file_size ||
                 *blob_start > file_size - *file_start ||
                 *blob_size > file_size - *file_start - *blob_start) {
@@ -1289,7 +1034,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 return;
             }
             std::vector<std::byte> signature(*blob_size);
-            std::ifstream input { file->second, std::ios::binary };
+            std::ifstream input { (*file), std::ios::binary };
             input.seekg(static_cast<std::streamoff>(*file_start + *blob_start));
             if (!input.read(reinterpret_cast<char*>(signature.data()),
                     static_cast<std::streamsize>(signature.size()))) {
@@ -1313,17 +1058,14 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         }
         case darwin::fcntl_command::get_path: {
             auto descriptor = fd;
-            if (const auto duplicate = duplicated_descriptors_.find(descriptor);
-                duplicate != duplicated_descriptors_.end()) {
-                descriptor = duplicate->second;
-            }
-            const auto file = file_descriptors_.find(descriptor);
-            if (file == file_descriptors_.end() || rootfs_.empty()) {
+
+            const auto file = files_.get<&VnodeBackend::path>(descriptor);
+            if (file == nullptr || rootfs_.empty()) {
                 bsd_error(cpu, bsd_support::bad_file_descriptor);
                 return;
             }
             const auto root = rootfs_.lexically_normal();
-            const auto host = file->second.lexically_normal();
+            const auto host = (*file).lexically_normal();
             std::string guest_path;
             if (host == root) {
                 guest_path = "/";
@@ -1544,11 +1286,11 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             bsd_error(cpu, 24); // EMFILE
             return;
         }
-        file_descriptors_[*fd] = backing;
-        file_offsets_[*fd] = 0;
+        files_.ensure<&VnodeBackend::path>(*fd) = backing;
+        files_.ensure<&FileGlob::offset>(*fd) = 0;
         const DarwinFileFlags flags { shared_state_->darwin_version };
-        file_status_flags_[*fd] = flags.status(registers[1]);
-        descriptor_flags_[*fd] = 1U; // shm_open always sets UF_EXCLOSE.
+        files_.ensure<&FileGlob::status_flags>(*fd) = flags.status(registers[1]);
+        files_.ensure<&FileProc::flags>(*fd) = 1U; // shm_open always sets UF_EXCLOSE.
         static_cast<void>(ensure_regular_file_open_description(*fd));
         output_.write("[vfs] shm_open " + object_name +
                       " fd=" + std::to_string(*fd) + "\n");

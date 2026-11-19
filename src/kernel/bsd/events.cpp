@@ -121,8 +121,8 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
     switch (number) {
     case 54: { // ioctl
         const auto fd = registers[0];
-        if (const auto block = virtual_block_descriptors_.find(fd);
-            block != virtual_block_descriptors_.end()) {
+        if (const auto block = files_.get<&VnodeBackend::block_device>(fd);
+            block != nullptr) {
             switch (registers[1]) {
             case 0x40086440U: // DKIOCGETMAXBLOCKCOUNTREAD
             case 0x40086441U: // DKIOCGETMAXBLOCKCOUNTWRITE
@@ -165,7 +165,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 return;
             case 0x40086419U: { // DKIOCGETBLOCKCOUNT
                 const auto& volume = hfs_volumes_.for_guest_path(
-                    file_descriptors_.at(fd).lexically_relative(rootfs_).generic_string());
+                    files_.require<&VnodeBackend::path>(fd).lexically_relative(rootfs_).generic_string());
                 const auto size = hfs::VolumeLayout::device_size(volume);
                 if (!memory_.write64(registers[2], size / 512U)) {
                     bsd_error(cpu, bsd_support::bad_address);
@@ -176,7 +176,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             }
             case 0x40046419U: { // DKIOCGETBLOCKCOUNT32
                 const auto& volume = hfs_volumes_.for_guest_path(
-                    file_descriptors_.at(fd).lexically_relative(rootfs_).generic_string());
+                    files_.require<&VnodeBackend::path>(fd).lexically_relative(rootfs_).generic_string());
                 const auto size = hfs::VolumeLayout::device_size(volume);
                 if (!memory_.write32(registers[2],
                         static_cast<std::uint32_t>(size / 512U))) {
@@ -206,19 +206,19 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 std::ostringstream message;
                 message << "[disk] unsupported ioctl 0x" << std::hex
                         << registers[1] << " minor=" << std::dec
-                        << block->second.first << '\n';
+                        << (*block).first << '\n';
                 output_.write(message.str());
                 bsd_error(cpu, 25);
                 return;
             }
             }
         }
-        const auto device = virtual_descriptors_.find(fd);
-        if (device == virtual_descriptors_.end()) {
+        const auto device = files_.get<&FileGlob::kind>(fd);
+        if (device == nullptr) {
             bsd_error(cpu, 25); // ENOTTY
             return;
         }
-        if (device->second == "nexus") {
+        if ((*device) == "nexus") {
             bsd_error(cpu, darwin::error::not_supported);
             return;
         }
@@ -228,12 +228,12 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }
-            file_status_flags_[fd].replace(darwin::open_flag::non_block,
+            files_.ensure<&FileGlob::status_flags>(fd).replace(darwin::open_flag::non_block,
                 *enabled != 0 ? darwin::open_flag::non_block : 0);
             bsd_success(cpu, 0);
             return;
         }
-        if (device->second == CompassDevice::descriptor_kind &&
+        if ((*device) == CompassDevice::descriptor_kind &&
             (registers[1] == CompassDevice::get_parameters ||
                 registers[1] == CompassDevice::set_parameters)) {
             CompassDevice::Parameters parameters {};
@@ -256,7 +256,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             bsd_success(cpu, 0);
             return;
         }
-        if (darwin::packet_filter::minor_for_descriptor(device->second)) {
+        if (darwin::packet_filter::minor_for_descriptor((*device))) {
             switch (registers[1]) {
             case darwin::packet_filter::ioctl_set_debug: {
                 const auto level = memory_.read32(registers[2]);
@@ -366,9 +366,9 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             return;
         }
         const auto tty_descriptor =
-            device->second == "console" ||
-            device->second == bsd::baseband_device::descriptor_kind ||
-            device->second == bsd::offline_serial_device::descriptor_kind;
+            (*device) == "console" ||
+            (*device) == bsd::baseband_device::descriptor_kind ||
+            (*device) == bsd::offline_serial_device::descriptor_kind;
         if (tty_descriptor &&
             registers[1] == darwin::tty::set_controlling_terminal) {
             output_.write("[tty] controlling-terminal pid=" +
@@ -384,7 +384,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }
-            if (device->second == bsd::baseband_device::descriptor_kind) {
+            if ((*device) == bsd::baseband_device::descriptor_kind) {
                 auto attributes =
                     shared_state_->baseband_device_state.attributes();
                 attributes.input_speed = static_cast<std::int32_t>(*speed);
@@ -404,7 +404,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             bsd_success(cpu, 0);
             return;
         }
-        if (device->second == bsd::offline_serial_device::descriptor_kind) {
+        if ((*device) == bsd::offline_serial_device::descriptor_kind) {
             const auto request = registers[1];
             const auto argument = registers[2];
             if (request == darwin::tty::get_attributes) {
@@ -505,7 +505,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, darwin::error::inappropriate_ioctl);
             return;
         }
-        if (device->second == bsd::baseband_device::descriptor_kind) {
+        if ((*device) == bsd::baseband_device::descriptor_kind) {
             const auto request = registers[1];
             const auto argument = registers[2];
             if (request == darwin::tty::get_attributes) {
@@ -906,7 +906,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, darwin::error::inappropriate_ioctl);
             return;
         }
-        if (device->second == "inet-dgram" || device->second == "inet6-dgram") {
+        if ((*device) == "inet-dgram" || (*device) == "inet6-dgram") {
             const auto name_bytes = memory_.read_bytes(registers[2], 16);
             if (!name_bytes) {
                 bsd_error(cpu, bsd_support::bad_address);
@@ -1065,7 +1065,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 return;
             }
             if (ioctl_identity == 0x80006919U) { // SIOCDIFADDR[_IN6]
-                const auto ipv6 = device->second == "inet6-dgram";
+                const auto ipv6 = (*device) == "inet6-dgram";
                 const auto family = static_cast<std::uint8_t>(
                     ipv6 ? darwin::network::address_family_inet6
                          : darwin::network::address_family_inet);
@@ -1209,7 +1209,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             }
             }
         }
-        if (device->second != "system-event-socket") {
+        if ((*device) != "system-event-socket") {
             bsd_error(cpu, 25);
             return;
         }
@@ -1227,10 +1227,10 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             constexpr std::uint32_t wireless_event_class = 6;
             constexpr std::uint32_t wireless_driver_subclass = 1;
             constexpr std::uint32_t link_changed_event = 4;
-            const auto previous_filter = system_event_filters_.find(fd);
-            const bool changed = previous_filter == system_event_filters_.end() ||
-                previous_filter->second != filter;
-            system_event_filters_[fd] = filter;
+            const auto previous_filter = files_.get<&SocketBackend::event_filters>(fd);
+            const bool changed = previous_filter == nullptr ||
+                (*previous_filter) != filter;
+            files_.ensure<&SocketBackend::event_filters>(fd) = filter;
             if (changed && filter[0] == darwin::network::kernel_event_vendor_apple &&
                 filter[1] == wireless_event_class && filter[2] == wireless_driver_subclass) {
                 // The virtual radio may restore an association before the
@@ -1246,7 +1246,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             return;
         }
         if (registers[1] == 0x400c6503U) { // SIOCGKEVFILT
-            const auto filter = system_event_filters_[fd];
+            const auto filter = files_.ensure<&SocketBackend::event_filters>(fd);
             for (std::size_t index = 0; index < filter.size(); ++index) {
                 if (!memory_.write32(
                         registers[2] + static_cast<std::uint32_t>(index * 4U),

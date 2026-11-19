@@ -26,8 +26,8 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, 24); // EMFILE
             return;
         }
-        virtual_descriptors_.emplace(*fd, "kqueue");
-        kqueues_.emplace(*fd, std::vector<KeventRegistration> { });
+        files_.insert<&FileGlob::kind>(*fd, "kqueue");
+        files_.insert<&KqueueBackend::queue>(*fd, KernelSharedState::KnoteQueue { });
         bsd_success(cpu, *fd);
         return;
     }
@@ -67,11 +67,11 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number)
                             ? darwin::kqueue::workqueue_descriptor
                             : registers[0];
         if (workqueue_queue)
-            kqueues_.try_emplace(fd, std::vector<KeventRegistration> { });
-        const auto queue = kqueues_.find(fd);
-        if (queue == kqueues_.end() || registers[2] > 4096 ||
+            files_.insert<&KqueueBackend::queue>(fd, KernelSharedState::KnoteQueue { });
+        const auto queue = files_.get<&KqueueBackend::queue>(fd);
+        if (queue == nullptr || registers[2] > 4096 ||
             registers[4] > 4096) {
-            bsd_error(cpu, queue == kqueues_.end()
+            bsd_error(cpu, queue == nullptr
                                ? bsd_support::bad_file_descriptor
                                : bsd_support::invalid_argument);
             return;

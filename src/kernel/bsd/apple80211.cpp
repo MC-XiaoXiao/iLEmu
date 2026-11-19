@@ -132,7 +132,7 @@ void CompatibilityKernel::dispatch_apple80211_ioctl(
     }
     if (registers[1] == wifi_driver::set_request &&
         *command == wifi_driver::command_scan) {
-        apple80211_scan_delivered_.erase(fd);
+        files_.remove<&SocketBackend::scan_delivered>(fd);
         static_cast<void>(wifi_state_->scan());
         const auto now = shared_state_->clock.now();
         const auto deadline =
@@ -410,7 +410,7 @@ void CompatibilityKernel::dispatch_apple80211_ioctl(
     }
     if (registers[1] == wifi_driver::get_request &&
         *command == wifi_driver::command_scan_result) {
-        if (apple80211_scan_delivered_.contains(fd)) {
+        if (files_.has<&SocketBackend::scan_delivered>(fd)) {
             output_.write(
                 "[wifi-driver] scan-end pid=" + std::to_string(process_.pid) +
                 " fd=" + std::to_string(fd) + "\n");
@@ -454,7 +454,7 @@ void CompatibilityKernel::dispatch_apple80211_ioctl(
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
-        apple80211_scan_delivered_.insert(fd);
+        files_.insert<&SocketBackend::scan_delivered>(fd);
         output_.write(
             "[wifi-driver] scan-result pid=" + std::to_string(process_.pid) +
             " fd=" + std::to_string(fd) + " ssid=" + access_point.ssid + "\n");

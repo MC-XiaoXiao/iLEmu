@@ -15,8 +15,7 @@ namespace {
     {
         return std::tuple { value.ident, value.filter, value.flags,
             value.filter_flags, value.data, value.user_data, value.qos,
-            value.user_triggered, value.enabled, value.clear_delivered,
-            value.deferred_delete, value.clear_available, value.clear_source_generation,
+            value.user_triggered, value.enabled, value.deferred_delete,
             value.process_exec_generation, value.process_exit_generation,
             value.vnode_watch ? value.vnode_watch->events().object() : 0U,
             value.extension, value.timer, value.workqueue_servicer };
@@ -27,8 +26,8 @@ namespace {
 std::uint32_t CompatibilityKernel::apply_kevent_change(
     std::uint32_t queue_fd, const KeventValue& value)
 {
-    auto queue = kqueues_.find(queue_fd);
-    if (queue == kqueues_.end())
+    auto queue = files_.get<&KqueueBackend::queue>(queue_fd);
+    if (queue == nullptr)
         return bsd_support::bad_file_descriptor;
     const auto ident = value.ident;
     const auto flags = value.flags;
@@ -43,18 +42,18 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
         ident > UINT32_MAX) {
         return bsd_support::invalid_argument;
     }
-    auto found = std::find_if(queue->second.begin(),
-        queue->second.end(), [&](const auto& registration) {
-            return registration.ident == ident &&
-                   registration.filter == signed_filter &&
-                   ((registration.flags &
-                       darwin::kqueue::event_udata_specific) != 0U) ==
-                       ((flags & darwin::kqueue::event_udata_specific) != 0U) &&
-                   ((flags & darwin::kqueue::event_udata_specific) == 0U ||
-                       registration.user_data == user_data);
-        });
+    const KnoteKey key { ident, signed_filter,
+        (flags & darwin::kqueue::event_udata_specific) != 0U,
+        (flags & darwin::kqueue::event_udata_specific) != 0U ? user_data : 0U };
+    auto found = queue->find(key);
+    const auto changed = [&] {
+        const auto current = queue->find(key);
+        if (current != queue->end())
+            refresh_knote(queue_fd, *current);
+        notify_kqueue_change(queue_fd);
+    };
     if ((flags & darwin::kqueue::event_delete) != 0) {
-        if (found != queue->second.end() &&
+        if (found != (*queue).end() &&
             (flags & darwin::kqueue::event_enable) == 0U &&
             !found->enabled &&
             (found->flags & (darwin::kqueue::event_dispatch |
@@ -63,24 +62,24 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                     darwin::kqueue::event_udata_specific)) {
             if (!found->deferred_delete) {
                 found->deferred_delete = true;
-                notify_kqueue_change(queue_fd);
+                changed();
             }
             return bsd_support::operation_in_progress;
         }
-        if (found != queue->second.end()) {
-            queue->second.erase(found);
-            notify_kqueue_change(queue_fd);
+        if (found != (*queue).end()) {
+            (*queue).erase(found);
+            changed();
         }
         return 0U;
     }
-    if (found != queue->second.end() && found->deferred_delete &&
+    if (found != (*queue).end() && found->deferred_delete &&
         (flags & darwin::kqueue::event_enable) != 0U) {
         // XNU activates the deferred knote for a final synthetic
         // EV_DELETE event without touching the original filter.
         if (!found->enabled) {
             found->enabled = true;
             found->flags &= ~darwin::kqueue::event_disable;
-            notify_kqueue_change(queue_fd);
+            changed();
         }
         return 0U;
     }
@@ -88,23 +87,45 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
         if (signed_filter == darwin::kqueue::filter_read ||
             signed_filter == darwin::kqueue::filter_write ||
             signed_filter == darwin::kqueue::filter_vnode) {
-            const auto descriptor = virtual_descriptors_.find(
+            const auto descriptor = files_.get<&FileGlob::kind>(
                 static_cast<std::uint32_t>(ident));
-            if (descriptor != virtual_descriptors_.end() &&
-                descriptor->second == "nexus")
+            if (descriptor != nullptr &&
+                (*descriptor) == "nexus")
                 return darwin::error::not_supported;
         }
+        if (signed_filter == darwin::kqueue::filter_read) {
+            std::set<const KernelSharedState::KnoteQueue*> visited;
+            const auto reaches_queue = [&](auto&& self, std::uint32_t fd) -> bool {
+                const auto* candidate = files_.get<&KqueueBackend::queue>(fd);
+                if (!candidate)
+                    return false;
+                if (candidate == queue)
+                    return true;
+                if (!visited.insert(candidate).second)
+                    return false;
+                for (const auto& note : *candidate)
+                    if (note.filter == darwin::kqueue::filter_read &&
+                        self(self, static_cast<std::uint32_t>(note.ident)))
+                        return true;
+                return false;
+            };
+            if (reaches_queue(reaches_queue, static_cast<std::uint32_t>(ident)))
+                return bsd_support::invalid_argument;
+        }
         KeventRegistration registration {
-            ident,
-            signed_filter,
-            flags,
-            filter_flags,
-            data,
-            user_data,
+            .ident = ident,
+            .filter = signed_filter,
+            .flags = flags,
+            .filter_flags = filter_flags,
+            .data = data,
+            .user_data = user_data,
+            .vnode_watch = {},
+            .timer = {},
+            .workqueue_servicer = {},
         };
         registration.qos = value.qos;
         registration.extension = value.extension;
-        if (found != queue->second.end()) {
+        if (found != (*queue).end()) {
             registration.deferred_delete = found->deferred_delete;
             registration.workqueue_servicer = found->workqueue_servicer;
         }
@@ -120,18 +141,18 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                 0U)
                 registration.flags |= darwin::kqueue::event_one_shot;
         }
-        registration.enabled = found == queue->second.end() || found->enabled;
+        registration.enabled = found == (*queue).end() || found->enabled;
         if ((flags & darwin::kqueue::event_disable) != 0U)
             registration.enabled = false;
         else if ((flags & darwin::kqueue::event_enable) != 0U)
             registration.enabled = true;
         if (signed_filter == darwin::kqueue::filter_vnode) {
-            if (found != queue->second.end()) {
+            if (found != (*queue).end()) {
                 registration.vnode_watch = found->vnode_watch;
-            } else if (const auto file = file_descriptors_.find(
+            } else if (const auto file = files_.get<&VnodeBackend::path>(
                            static_cast<std::uint32_t>(ident));
-                file != file_descriptors_.end()) {
-                registration.vnode_watch.emplace(file->second,
+                file != nullptr) {
+                registration.vnode_watch.emplace((*file),
                     *shared_state_->guest_file_generation_registry);
             }
         }
@@ -159,7 +180,7 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                         process->second.exit_generation;
                 }
             }
-            if (found != queue->second.end()) {
+            if (found != (*queue).end()) {
                 // EV_ADD modifies an existing knote. Preserve the
                 // consumed position of notes that remain selected so an
                 // edge arriving before the update remains pending. A
@@ -188,23 +209,20 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                     current_exit_generation;
             }
         }
-        if (found == queue->second.end()) {
-            queue->second.push_back(registration);
-            notify_kqueue_change(queue_fd);
+        if (found == (*queue).end()) {
+            (*queue).push_back(registration);
+            changed();
         } else if (registration_state(*found) != registration_state(registration)) {
             *found = registration;
-            notify_kqueue_change(queue_fd);
+            changed();
         }
-    } else if (found != queue->second.end()) {
+    } else if (found != (*queue).end()) {
         const auto previous = registration_state(*found);
         if (signed_filter == darwin::kqueue::filter_user) {
             if ((flags & darwin::kqueue::event_trigger) != 0U ||
                 (filter_flags & darwin::kqueue::user_note_trigger) !=
                     0U) {
                 found->user_triggered = true;
-                // EV_CLEAR consumes a user event's current trigger,
-                // not future NOTE_TRIGGER edges with identical data.
-                found->clear_delivered = false;
             }
             const auto operand =
                 filter_flags & darwin::kqueue::user_note_flags_mask;
@@ -233,7 +251,7 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
             found->flags &= ~darwin::kqueue::event_disable;
         }
         if (previous != registration_state(*found))
-            notify_kqueue_change(queue_fd);
+            changed();
     }
     return 0U;
 }

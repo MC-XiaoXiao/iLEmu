@@ -57,13 +57,13 @@ void CompatibilityKernel::dispatch_bsd_nexus(Cpu& cpu, std::uint32_t number)
                 privileges[i] = process_.effective_uid == 0U ||
                     CodeSignature::has_boolean_entitlement(entitlements, entitlement_names[i]);
         }
-        nexus_controllers_[*fd] = shared_state_->nexus_registry.open(privileges);
-        virtual_descriptors_[*fd] = "nexus";
-        descriptor_guards_.emplace(*fd,
+        files_.ensure<&VirtualDeviceBackend::nexus>(*fd) = shared_state_->nexus_registry.open(privileges);
+        files_.ensure<&FileGlob::kind>(*fd) = "nexus";
+        files_.insert<&FileProc::guard>(*fd,
             DarwinFileGuard { guard, DarwinFileGuard::supported_flags });
-        descriptor_flags_[*fd] = DarwinFileGuard::descriptor_close_on_exec |
+        files_.ensure<&FileProc::flags>(*fd) = DarwinFileGuard::descriptor_close_on_exec |
             DarwinFileGuard::descriptor_close_on_fork;
-        file_status_flags_[*fd] = darwin::open_flag::read_write;
+        files_.ensure<&FileGlob::status_flags>(*fd) = darwin::open_flag::read_write;
         bsd_success(cpu, *fd);
         return;
     }
@@ -102,33 +102,33 @@ void CompatibilityKernel::dispatch_bsd_nexus(Cpu& cpu, std::uint32_t number)
             return;
         }
     }
-    const auto controller = nexus_controllers_.find(registers[0]);
-    if (controller == nexus_controllers_.end()) {
+    const auto controller = files_.get<&VirtualDeviceBackend::nexus>(registers[0]);
+    if (controller == nullptr) {
         bsd_error(cpu, descriptor_valid(registers[0]) ? 19U : darwin::error::bad_file_descriptor);
         return; // ENODEV for a descriptor of another type.
     }
     if (number == 508U || number == 509U) {
-        dispatch_bsd_nexus_options(cpu, *controller->second, number == 509U);
+        dispatch_bsd_nexus_options(cpu, *(*controller), number == 509U);
         return;
     }
     std::uint32_t error { };
     if (number == 504U) {
-        error = controller->second->register_provider(*registration, identifier);
+        error = (*controller)->register_provider(*registration, identifier);
         if (error == 0U && !memory_.copy_to_user(registers[3], identifier)) {
-            static_cast<void>(controller->second->deregister_provider(identifier));
+            static_cast<void>((*controller)->deregister_provider(identifier));
             error = darwin::error::bad_address;
         }
     } else if (number == 505U) {
-        error = controller->second->deregister_provider(identifier);
+        error = (*controller)->deregister_provider(identifier);
     } else if (number == 506U) {
         nexus::Identifier instance;
-        error = controller->second->create_instance(identifier, instance);
+        error = (*controller)->create_instance(identifier, instance);
         if (error == 0U && !memory_.copy_to_user(registers[3], instance)) {
-            static_cast<void>(controller->second->destroy_instance(instance));
+            static_cast<void>((*controller)->destroy_instance(instance));
             error = darwin::error::bad_address;
         }
     } else {
-        error = controller->second->destroy_instance(identifier);
+        error = (*controller)->destroy_instance(identifier);
     }
     if (error != 0U)
         bsd_error(cpu, error);

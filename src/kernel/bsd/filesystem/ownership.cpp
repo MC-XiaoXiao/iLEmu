@@ -55,20 +55,18 @@ std::optional<std::string> CompatibilityKernel::read_guest_path_at(
     constexpr auto at_fdcwd = static_cast<std::uint32_t>(-2);
     if (path->front() == '/' || directory_fd == at_fdcwd)
         return path;
-    if (const auto duplicate = duplicated_descriptors_.find(directory_fd);
-        duplicate != duplicated_descriptors_.end())
-        directory_fd = duplicate->second;
-    const auto descriptor = file_descriptors_.find(directory_fd);
-    if (descriptor == file_descriptors_.end()) {
+
+    const auto descriptor = files_.get<&VnodeBackend::path>(directory_fd);
+    if (descriptor == nullptr) {
         bsd_error(cpu, bsd_support::bad_file_descriptor);
         return std::nullopt;
     }
     std::error_code error;
-    if (!std::filesystem::is_directory(descriptor->second, error)) {
+    if (!std::filesystem::is_directory((*descriptor), error)) {
         bsd_error(cpu, darwin::error::not_directory);
         return std::nullopt;
     }
-    const auto directory = descriptor->second.lexically_relative(rootfs_);
+    const auto directory = (*descriptor).lexically_relative(rootfs_);
     if (directory.empty() || *directory.begin() == "..") {
         bsd_error(cpu, bsd_support::bad_file_descriptor);
         return std::nullopt;
@@ -224,12 +222,9 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
     }
     case darwin::syscall::change_mode_fd: {
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        const auto descriptor = file_descriptors_.find(fd);
-        if (descriptor == file_descriptors_.end()) {
+
+        const auto descriptor = files_.get<&VnodeBackend::path>(fd);
+        if (descriptor == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return true;
         }
@@ -240,7 +235,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
         operation->owner = process_.pid;
         operation->descriptor = fd;
         operation->description = description;
-        const auto path = descriptor->second;
+        const auto path = (*descriptor);
         const auto provider = hfs_metadata_;
         const auto state = shared_state_;
         const auto relative = path.lexically_relative(rootfs_);
@@ -419,17 +414,14 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
     }
     case darwin::syscall::change_mode_extended_fd: {
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        const auto descriptor = file_descriptors_.find(fd);
-        if (descriptor == file_descriptors_.end()) {
+
+        const auto descriptor = files_.get<&VnodeBackend::path>(fd);
+        if (descriptor == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return true;
         }
         const auto description = ensure_regular_file_open_description(fd);
-        const auto metadata = query_hfs_metadata(descriptor->second, true,
+        const auto metadata = query_hfs_metadata((*descriptor), true,
             false, description ? description->host_descriptor() : -1);
         if (!metadata) {
             bsd_error(cpu, darwin::error::no_entry);
@@ -542,17 +534,14 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
     }
     case darwin::syscall::change_owner_fd: {
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        const auto descriptor = file_descriptors_.find(fd);
-        if (descriptor == file_descriptors_.end()) {
+
+        const auto descriptor = files_.get<&VnodeBackend::path>(fd);
+        if (descriptor == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return true;
         }
         const auto description = ensure_regular_file_open_description(fd);
-        const auto metadata = query_hfs_metadata(descriptor->second, true,
+        const auto metadata = query_hfs_metadata((*descriptor), true,
             false, description ? description->host_descriptor() : -1);
         if (!metadata) {
             bsd_error(cpu, darwin::error::no_entry);
@@ -599,14 +588,11 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
     }
     case darwin::syscall::change_flags_fd: {
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        if (const auto descriptor = file_descriptors_.find(fd);
-            descriptor != file_descriptors_.end()) {
+
+        if (const auto descriptor = files_.get<&VnodeBackend::path>(fd);
+            descriptor != nullptr) {
             const auto description = ensure_regular_file_open_description(fd);
-            const auto metadata = query_hfs_metadata(descriptor->second, true,
+            const auto metadata = query_hfs_metadata((*descriptor), true,
                 false, description ? description->host_descriptor() : -1);
             if (!metadata) {
                 bsd_error(cpu, darwin::error::no_entry);
@@ -628,7 +614,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                 bsd_support::guest_filesystem_timestamp(shared_state_->clock);
             bsd_success(cpu, 0);
             persist_hfs_metadata(*metadata, metadata_override);
-        } else if (fd > 2 && !virtual_descriptors_.contains(fd)) {
+        } else if (fd > 2 && !files_.has<&FileGlob::kind>(fd)) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
         } else {
             bsd_success(cpu, 0);

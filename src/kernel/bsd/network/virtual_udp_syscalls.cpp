@@ -41,9 +41,9 @@ void CompatibilityKernel::bsd_socket_write_error(
     bsd_error(cpu, error);
     if (error != darwin::error::broken_pipe)
         return;
-    const auto options = socket_options_.find(fd);
+    const auto options = files_.get<&FileGlob::socket_options>(fd);
     signal_socket_write_error(error,
-        options != socket_options_.end() ? options->second.get() : nullptr);
+        options != nullptr ? (*options).get() : nullptr);
 }
 
 bool CompatibilityKernel::send_host_socket_bytes(Cpu& cpu, std::uint32_t fd,
@@ -56,13 +56,13 @@ bool CompatibilityKernel::send_host_socket_bytes(Cpu& cpu, std::uint32_t fd,
         bsd_socket_write_error(cpu, fd, *error);
         return true;
     }
-    const auto host = host_sockets_.find(fd);
-    if (host == host_sockets_.end()) {
+    const auto host = files_.get<&SocketBackend::host>(fd);
+    if (host == nullptr) {
         bsd_error(cpu, bsd_support::bad_file_descriptor);
         return true;
     }
 
-    const auto result = host->second->send(bytes, destination);
+    const auto result = (*host)->send(bytes, destination);
     if (result.status == HostSocketStatus::WouldBlock) {
         if (nonblocking) {
             bsd_error(cpu, bsd_support::would_block);
@@ -71,8 +71,8 @@ bool CompatibilityKernel::send_host_socket_bytes(Cpu& cpu, std::uint32_t fd,
         const auto processor = cpu.processor_id();
         record_bsd_sleep();
         thread_wait_record(processor).continuation =
-            PendingHostWrite { fd, host->second, std::move(bytes),
-                std::move(destination), socket_options_.at(fd), 0, {} };
+            PendingHostWrite { fd, (*host), std::move(bytes),
+                std::move(destination), files_.require<&FileGlob::socket_options>(fd), 0, {} };
         begin_host_socket_wait(cpu, WaitKind::HostWrite);
         output_.write(
             "[network] write wait pid=" + std::to_string(process_.pid) +
@@ -97,10 +97,10 @@ bool CompatibilityKernel::send_host_socket_bytes(Cpu& cpu, std::uint32_t fd,
 bool CompatibilityKernel::send_socket_message(Cpu& cpu, std::uint32_t fd,
     std::uint32_t message_address, std::uint32_t flags)
 {
-    const auto socket = virtual_udp_sockets_.find(fd);
-    const auto host = host_sockets_.find(fd);
-    if (socket == virtual_udp_sockets_.end() && host == host_sockets_.end() &&
-        !kernel_control_endpoints_.contains(fd) &&
+    const auto socket = files_.get<&SocketBackend::udp>(fd);
+    const auto host = files_.get<&SocketBackend::host>(fd);
+    if (socket == nullptr && host == nullptr &&
+        !files_.has<&SocketBackend::control>(fd) &&
         !socket_defunct(fd))
         return false;
 
@@ -194,17 +194,17 @@ bool CompatibilityKernel::send_socket_message(Cpu& cpu, std::uint32_t fd,
     if (write_kernel_control_socket(cpu, fd, payload))
         return true;
 
-    if (host != host_sockets_.end()) {
+    if (host != nullptr) {
         const auto nonblocking =
             (flags & message_dont_wait) != 0 ||
-            (file_status_flags_[fd] & darwin::open_flag::non_block) != 0;
+            (files_.ensure<&FileGlob::status_flags>(fd) & darwin::open_flag::non_block) != 0;
         return send_host_socket_bytes(
             cpu, fd, std::move(payload), std::move(destination), nonblocking);
     }
 
     const auto result = destination.empty()
-                            ? socket->second->send(payload)
-                            : socket->second->send(payload, destination);
+                            ? (*socket)->send(payload)
+                            : (*socket)->send(payload, destination);
     if (result != bsd::VirtualUdpStatus::Success) {
         bsd_socket_write_error(cpu, fd, virtual_udp_error(result));
     } else {

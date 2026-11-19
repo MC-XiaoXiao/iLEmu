@@ -20,7 +20,6 @@ void CompatibilityKernel::retire_waits()
     cancel_workqueue_kevent_wait();
     host_completions_->set_wake({});
     userland_hle_.set_host_completion_wake({});
-    regular_file_open_descriptions_.clear();
 }
 
 void CompatibilityKernel::service_host_wait_completions()

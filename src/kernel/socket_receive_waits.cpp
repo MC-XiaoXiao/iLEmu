@@ -11,19 +11,19 @@ namespace ilemu {
 
 IoEventSource CompatibilityKernel::socket_receive_events(std::uint32_t fd) const
 {
-    if (const auto host = host_sockets_.find(fd); host != host_sockets_.end())
-        return host->second->receive_events;
-    if (const auto udp = virtual_udp_sockets_.find(fd); udp != virtual_udp_sockets_.end())
-        return udp->second->receive_events;
-    if (const auto bpf = bpf_descriptors_.find(fd); bpf != bpf_descriptors_.end())
-        return bpf->second->receive_events;
-    if (const auto control = kernel_control_endpoints_.find(fd); control != kernel_control_endpoints_.end())
-        return control->second->receive_events;
-    if (const auto endpoint = socket_pair_endpoints_.find(fd); endpoint != socket_pair_endpoints_.end())
-        return endpoint->second.receive_queue().events;
-    if (const auto wifi = wifi_driver_event_streams_.find(fd); wifi != wifi_driver_event_streams_.end())
-        return wifi->second->receive_events;
-    const auto& kind = virtual_descriptors_.at(fd);
+    if (const auto host = files_.get<&SocketBackend::host>(fd); host != nullptr)
+        return (*host)->receive_events;
+    if (const auto udp = files_.get<&SocketBackend::udp>(fd); udp != nullptr)
+        return (*udp)->receive_events;
+    if (const auto bpf = files_.get<&SocketBackend::bpf>(fd); bpf != nullptr)
+        return (*bpf)->receive_events;
+    if (const auto control = files_.get<&SocketBackend::control>(fd); control != nullptr)
+        return (*control)->receive_events;
+    if (const auto endpoint = files_.get<&SocketBackend::endpoint>(fd); endpoint != nullptr)
+        return (*endpoint).receive_queue().events;
+    if (const auto wifi = files_.get<&SocketBackend::wifi>(fd); wifi != nullptr)
+        return (*wifi)->receive_events;
+    const auto& kind = files_.require<&FileGlob::kind>(fd);
     if (kind == bsd::baseband_device::descriptor_kind)
         return baseband_open_description(fd)->receive_events();
     if (kind == bsd::offline_serial_device::descriptor_kind)
@@ -55,8 +55,8 @@ void CompatibilityKernel::begin_socket_receive_wait(Cpu& cpu, WaitKind kind)
     }
     receive->events = socket_receive_events(fd);
     receive->events->bind(shared_state_->io_events);
-    if (const auto host = host_sockets_.find(fd); host != host_sockets_.end())
-        receive->socket = host->second;
+    if (const auto host = files_.get<&SocketBackend::host>(fd); host != nullptr)
+        receive->socket = (*host);
     record.service = [](WaitNode& node) {
         auto& wait = static_cast<WaitRecord&>(node);
         wait.owner->service_socket_receive_wait(wait);
@@ -97,7 +97,7 @@ void CompatibilityKernel::service_socket_receive_wait(WaitRecord& record)
         receive->subscription = receive->socket->observe(SocketReadable,
             [events = *receive->events] { events.signal(); });
     }
-    if (virtual_descriptors_.at(fd) == CompassDevice::descriptor_kind && shared_state_->sensors)
+    if (files_.require<&FileGlob::kind>(fd) == CompassDevice::descriptor_kind && shared_state_->sensors)
         shared_state_->waitq.update_deadline(record,
             shared_state_->compass.next_receive_deadline(*shared_state_->sensors));
 }

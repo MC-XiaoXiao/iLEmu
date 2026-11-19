@@ -23,50 +23,19 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     if (descriptor == darwin::kqueue::workqueue_descriptor)
         return false;
     release_record_locks_for_descriptor(descriptor);
-    if (host_sockets_.contains(descriptor) || socket_descriptor_waiters_.contains(descriptor))
+    if (files_.has<&SocketBackend::host>(descriptor) || socket_descriptor_waiters_.contains(descriptor))
         close_socket_waits(descriptor);
-    const auto erased = file_descriptors_.erase(descriptor) +
-                        virtual_descriptors_.erase(descriptor) +
-                        baseband_open_descriptions_.erase(descriptor) +
-                        duplicated_descriptors_.erase(descriptor);
-    posix_semaphore_descriptors_.erase(descriptor);
-    network_policy_descriptors_.erase(descriptor);
-    nexus_controllers_.erase(descriptor);
-    if (erased != 0)
-        detach_kevents_for_descriptor(descriptor);
-    file_offsets_.erase(descriptor);
-    regular_file_open_descriptions_.erase(descriptor);
-    file_status_flags_.erase(descriptor);
-    virtual_block_descriptors_.erase(descriptor);
-    bpf_descriptors_.erase(descriptor);
-    descriptor_flags_.erase(descriptor);
-    descriptor_guards_.erase(descriptor);
-    host_sockets_.erase(descriptor);
-    wifi_driver_event_streams_.erase(descriptor);
-    virtual_udp_sockets_.erase(descriptor);
-    isolated_stream_sockets_.erase(descriptor);
-    kernel_control_endpoints_.erase(descriptor);
-    system_event_filters_.erase(descriptor);
-    apple80211_scan_delivered_.erase(descriptor);
-    system_event_next_identifiers_.erase(descriptor);
-    route_socket_states_.erase(descriptor);
-    // This may destroy the final listening open description. Its queued
-    // endpoints then close and clients observe the resulting stream state.
-    unix_listener_states_.erase(descriptor);
-    socket_pair_endpoints_.erase(descriptor);
-    kqueues_.erase(descriptor);
-    kqueue_events_.erase(descriptor);
-    bound_socket_names_.erase(descriptor);
-    listening_sockets_.erase(descriptor);
-    socket_options_.erase(descriptor);
-    return erased != 0;
+    if (!files_.contains(descriptor))
+        return false;
+    detach_kevents_for_descriptor(descriptor);
+    return files_.release(descriptor);
 }
 
 void CompatibilityKernel::release_close_on_exec_descriptors()
 {
     std::vector<std::uint32_t> descriptors;
-    descriptors.reserve(descriptor_flags_.size());
-    for (const auto& [descriptor, flags] : descriptor_flags_) {
+    descriptors.reserve(files_.field_count<&FileProc::flags>());
+    for (const auto& [descriptor, flags] : files_.entries<&FileProc::flags>()) {
         if ((flags & 1U) != 0U)
             descriptors.push_back(descriptor);
     }

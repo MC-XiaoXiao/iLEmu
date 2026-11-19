@@ -939,8 +939,6 @@ private:
         int host_descriptor = -1) const;
     [[nodiscard]] std::uint32_t file_descriptor_limit() const;
     [[nodiscard]] std::optional<std::uint32_t> allocate_file_descriptor() const;
-    void copy_kqueue_descriptor_state(
-        std::uint32_t source, std::uint32_t destination);
     [[nodiscard]] std::shared_ptr<bsd::RegularFileOpenDescription>
     ensure_regular_file_open_description(std::uint32_t fd);
     bool write_guest_stat(std::uint32_t address,
@@ -1050,6 +1048,7 @@ private:
     using HostSocketRequests = std::map<std::uint32_t,
         std::pair<std::shared_ptr<HostSocket>, std::uint8_t>>;
     void notify_kqueue_change(std::uint32_t fd);
+    void refresh_knote(std::uint32_t queue_fd, KeventRegistration& registration);
     struct MultiplexSources {
         std::vector<IoEventSource> events;
         HostSocketRequests hosts;
@@ -1156,13 +1155,6 @@ private:
         const KernelSharedState::DescriptorTransfer& transfer);
     [[nodiscard]] bool descriptor_readable(std::uint32_t fd) const;
     [[nodiscard]] bool descriptor_writable(std::uint32_t fd) const;
-    using DescriptorPollVisited = boost::container::flat_map<std::uint32_t,
-        bool, std::less<std::uint32_t>,
-        boost::container::small_vector<std::pair<std::uint32_t, bool>, 16>>;
-    [[nodiscard]] bool descriptor_requires_host_poll(
-        std::uint32_t fd) const;
-    [[nodiscard]] bool descriptor_requires_host_poll(std::uint32_t fd,
-        DescriptorPollVisited& visited) const;
     [[nodiscard]] bool descriptor_valid(std::uint32_t fd) const;
     [[nodiscard]] std::uint16_t descriptor_poll_revents(
         std::int32_t fd, std::uint16_t events) const;
@@ -1317,65 +1309,34 @@ private:
     std::vector<HostSocketWatch> workqueue_socket_watches_;
     IoEventSource workqueue_host_events_;
     std::optional<std::uint64_t> workqueue_kevent_deadline_;
-    std::map<std::uint32_t, std::filesystem::path> file_descriptors_;
-    std::map<std::uint32_t, std::shared_ptr<bsd::RegularFileOpenDescription>>
-        regular_file_open_descriptions_;
-    std::map<std::uint32_t, std::pair<std::uint32_t, bool>>
-        virtual_block_descriptors_;
-    std::map<std::uint32_t, OpenFileOffset> file_offsets_;
+
+    using FileGlob = KernelSharedState::FileGlob;
+    using FileProc = KernelSharedState::FileProc;
+    using VnodeBackend = KernelSharedState::VnodeBackend;
+    using SocketBackend = KernelSharedState::SocketBackend;
+    using VirtualDeviceBackend = KernelSharedState::VirtualDeviceBackend;
+    using KqueueBackend = KernelSharedState::KqueueBackend;
+    FileTable<FileGlob, FileProc> files_;
     struct CachedDirectory {
         std::array<std::uint64_t, 6> host_generation;
         std::vector<DirectoryEntry> entries;
     };
     std::map<std::filesystem::path, CachedDirectory> directory_entries_cache_;
-    std::map<std::uint32_t, OpenFileStatusFlags> file_status_flags_;
-    std::map<std::uint32_t, std::uint32_t> descriptor_flags_;
-    std::map<std::uint32_t, DarwinFileGuard> descriptor_guards_;
+
     std::map<std::uint32_t, AioCompletion> aio_completions_;
-    std::unordered_map<std::uint32_t, std::string> virtual_descriptors_;
-    std::map<std::uint32_t, std::shared_ptr<darwin::necp::Clients::Session>>
-        network_policy_descriptors_;
-    std::map<std::uint32_t, std::shared_ptr<nexus::Controller>> nexus_controllers_;
-    std::map<std::uint32_t, std::shared_ptr<SemaphoreState>> posix_semaphore_descriptors_;
-    std::map<std::uint32_t,
-        std::shared_ptr<bsd::baseband_device::OpenDescription>>
-        baseband_open_descriptions_;
+
     bsd::offline_serial_device::State offline_serial_state_;
-    std::map<std::uint32_t, std::shared_ptr<darwin::bpf::DescriptorState>>
-        bpf_descriptors_;
-    std::map<std::uint32_t, std::shared_ptr<HostSocket>> host_sockets_;
-    std::map<std::uint32_t,
-        std::shared_ptr<darwin::network::apple80211_driver::EventStream>>
-        wifi_driver_event_streams_;
+
     std::multimap<std::uint64_t, std::uint32_t> scheduled_wifi_driver_events_;
-    std::map<std::uint32_t, std::shared_ptr<bsd::VirtualUdpSocket>>
-        virtual_udp_sockets_;
-    std::map<std::uint32_t, std::shared_ptr<bsd::kernel_control::Endpoint>>
-        kernel_control_endpoints_;
-    std::map<std::uint32_t, std::string> bound_socket_names_;
-    std::map<std::uint32_t, std::shared_ptr<bsd::IsolatedStreamSocket>>
-        isolated_stream_sockets_;
+
     [[nodiscard]] bool socket_listening(std::uint32_t fd) const
     {
-        if (const auto stream = isolated_stream_sockets_.find(fd);
-            stream != isolated_stream_sockets_.end())
-            return stream->second->listening();
-        return listening_sockets_.contains(fd);
+        if (const auto stream = files_.get<&SocketBackend::isolated>(fd);
+            stream != nullptr)
+            return (*stream)->listening();
+        return files_.has<&SocketBackend::listening>(fd);
     }
-    std::set<std::uint32_t> listening_sockets_;
-    std::map<std::uint32_t, std::shared_ptr<KernelSharedState::UnixListener>>
-        unix_listener_states_;
-    std::map<std::uint32_t, std::shared_ptr<SocketOptions>> socket_options_;
-    std::map<std::uint32_t, std::uint32_t> duplicated_descriptors_;
-    std::map<std::uint32_t, std::array<std::uint32_t, 3>> system_event_filters_;
-    std::set<std::uint32_t> apple80211_scan_delivered_;
-    std::map<std::uint32_t, std::uint32_t> system_event_next_identifiers_;
-    std::map<std::uint32_t,
-        std::shared_ptr<KernelSharedState::RouteSocketState>>
-        route_socket_states_;
-    std::map<std::uint32_t, SocketPairEndpoint> socket_pair_endpoints_;
-    std::map<std::uint32_t, std::vector<KeventRegistration>> kqueues_;
-    std::map<std::uint32_t, IoEventSource> kqueue_events_;
+
     std::map<std::size_t, std::uint32_t> thread_ports_;
     std::map<std::uint32_t, std::uint32_t> vm_purgable_states_;
     std::set<std::size_t> disabled_thread_signals_;

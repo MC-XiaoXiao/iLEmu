@@ -356,6 +356,11 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     , task_vm_events_ { std::make_shared<TaskVmEvents>() }
     , signal_state_ { shared_state_->darwin_version }
 {
+    for (std::uint32_t fd = 0; fd < 3; ++fd) {
+        files_.ensure<&FileGlob::kind>(fd) = "console";
+        files_.ensure<&FileGlob::status_flags>(fd) = fd == 0 ? 0U : 1U;
+        files_.ensure<&FileProc::flags>(fd) = 0U;
+    }
     surface_store_->reserve_identifier(
         iokit_abi::mobile_framebuffer_default_surface_id);
     memory_.set_file_generation_registry(
@@ -1065,8 +1070,8 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     reset_pthread_runtime();
     // The process-private workqueue kqueue belongs to the old pthread
     // runtime and its knote udata points into the replaced address space.
-    kqueues_.erase(darwin::kqueue::workqueue_descriptor);
-    kqueue_events_.erase(darwin::kqueue::workqueue_descriptor);
+    files_.clear_workqueue();
+
     apply_psynch_mutex_qos(shared_state_->psynch_runtime->clear_process(process_.pid));
     const auto current_thread_port =
         thread_ports_.find(processor_id) != thread_ports_.end()
@@ -1482,91 +1487,12 @@ void CompatibilityKernel::set_process_arguments(
 std::optional<KernelSharedState::DescriptorTransfer>
 CompatibilityKernel::export_descriptor(std::uint32_t fd) const
 {
-    for (unsigned depth = 0; depth < 256; ++depth) {
-        const auto duplicate = duplicated_descriptors_.find(fd);
-        if (duplicate == duplicated_descriptors_.end())
-            break;
-        fd = duplicate->second;
-    }
-    if (const auto file = file_descriptors_.find(fd);
-        file != file_descriptors_.end()) {
-        KernelSharedState::DescriptorTransfer transfer;
-        transfer.kind = KernelSharedState::DescriptorTransfer::Kind::File;
-        transfer.file_path = file->second;
-        if (const auto offset = file_offsets_.find(fd); offset != file_offsets_.end())
-            transfer.file_offset = offset->second;
-        if (const auto flags = file_status_flags_.find(fd);
-            flags != file_status_flags_.end())
-            transfer.file_status_flags = flags->second;
-        if (const auto description = regular_file_open_descriptions_.find(fd);
-            description != regular_file_open_descriptions_.end()) {
-            transfer.regular_file_open_description = description->second;
-        }
-        if (const auto block = virtual_block_descriptors_.find(fd);
-            block != virtual_block_descriptors_.end()) {
-            transfer.block_device = block->second;
-        }
-        return transfer;
-    }
-    const auto virtual_descriptor = virtual_descriptors_.find(fd);
-    if (virtual_descriptor == virtual_descriptors_.end())
+    // kern_descrip.c: filetype_issendable excludes process-owned kqueues.
+    if (!descriptor_valid(fd) || files_.has<&KqueueBackend::queue>(fd))
         return std::nullopt;
-    KernelSharedState::DescriptorTransfer transfer;
-    transfer.kind = KernelSharedState::DescriptorTransfer::Kind::Virtual;
-    transfer.virtual_type = virtual_descriptor->second;
-    if (const auto semaphore = posix_semaphore_descriptors_.find(fd);
-        semaphore != posix_semaphore_descriptors_.end()) {
-        transfer.posix_semaphore = semaphore->second;
-    }
-    if (const auto flags = file_status_flags_.find(fd);
-        flags != file_status_flags_.end())
-        transfer.file_status_flags = flags->second;
-    else
-        transfer.file_status_flags = darwin::open_flag::read_write;
-    if (const auto baseband = baseband_open_description(fd))
-        transfer.baseband_open_description = baseband;
-    if (const auto endpoint = socket_pair_endpoints_.find(fd);
-        endpoint != socket_pair_endpoints_.end()) {
-        transfer.socket_endpoint = endpoint->second;
-    }
-    if (const auto listener = unix_listener_states_.find(fd);
-        listener != unix_listener_states_.end()) {
-        transfer.unix_listener_state = listener->second;
-    }
-    if (const auto state = route_socket_states_.find(fd);
-        state != route_socket_states_.end()) {
-        transfer.route_socket_state = state->second;
-    }
-    if (const auto socket = virtual_udp_sockets_.find(fd);
-        socket != virtual_udp_sockets_.end()) {
-        transfer.virtual_udp_socket = socket->second;
-    }
-    if (const auto socket = isolated_stream_sockets_.find(fd);
-        socket != isolated_stream_sockets_.end()) {
-        transfer.isolated_stream_socket = socket->second;
-    }
-    // Passing a descriptor retains its open socket, including queued rights
-    // after the sender closes the original fd. Import must share this state.
-    if (const auto socket = host_sockets_.find(fd); socket != host_sockets_.end()) {
-        transfer.host_socket = socket->second;
-    }
-    if (const auto endpoint = kernel_control_endpoints_.find(fd);
-        endpoint != kernel_control_endpoints_.end()) {
-        transfer.kernel_control_endpoint = endpoint->second;
-    }
-    if (const auto bound = bound_socket_names_.find(fd);
-        bound != bound_socket_names_.end()) {
-        transfer.bound_name = bound->second;
-    }
-    if (const auto options = socket_options_.find(fd);
-        options != socket_options_.end()) {
-        transfer.socket_options = options->second;
-    }
-    transfer.listening = listening_sockets_.contains(fd);
-    if (const auto queue = kqueues_.find(fd); queue != kqueues_.end()) {
-        transfer.kqueue_registrations = queue->second;
-    }
-    return transfer;
+    const auto* proc = files_.find(fd);
+    assert(proc);
+    return KernelSharedState::DescriptorTransfer { proc->glob };
 }
 
 std::optional<std::uint32_t> CompatibilityKernel::import_descriptor(
@@ -1575,73 +1501,7 @@ std::optional<std::uint32_t> CompatibilityKernel::import_descriptor(
     const auto fd = allocate_file_descriptor();
     if (!fd)
         return std::nullopt;
-    if (transfer.kind == KernelSharedState::DescriptorTransfer::Kind::File) {
-        file_descriptors_[*fd] = transfer.file_path;
-        file_offsets_[*fd] = transfer.file_offset;
-        file_status_flags_[*fd] = transfer.file_status_flags;
-        if (transfer.regular_file_open_description) {
-            regular_file_open_descriptions_[*fd] =
-                transfer.regular_file_open_description;
-        } else {
-            static_cast<void>(ensure_regular_file_open_description(*fd));
-        }
-        if (transfer.block_device) {
-            virtual_block_descriptors_[*fd] = *transfer.block_device;
-        }
-    } else {
-        virtual_descriptors_[*fd] = transfer.virtual_type;
-        if (transfer.posix_semaphore) {
-            posix_semaphore_descriptors_[*fd] = transfer.posix_semaphore;
-        }
-        file_status_flags_[*fd] = transfer.file_status_flags;
-        if (transfer.baseband_open_description) {
-            baseband_open_descriptions_[*fd] =
-                transfer.baseband_open_description;
-        }
-        if (transfer.virtual_type == "route-socket") {
-            std::lock_guard route_lock { shared_state_->route_socket_mutex };
-            route_socket_states_[*fd] =
-                transfer.route_socket_state
-                    ? transfer.route_socket_state
-                    : std::make_shared<KernelSharedState::RouteSocketState>(
-                          KernelSharedState::RouteSocketState {
-                              shared_state_->next_route_socket_identifier++,
-                              shared_state_->next_route_message_identifier,
-                              0 });
-        }
-        if (transfer.socket_endpoint) {
-            socket_pair_endpoints_[*fd] = *transfer.socket_endpoint;
-        }
-        if (transfer.virtual_udp_socket) {
-            virtual_udp_sockets_[*fd] = transfer.virtual_udp_socket;
-        }
-        if (transfer.isolated_stream_socket) {
-            isolated_stream_sockets_[*fd] = transfer.isolated_stream_socket;
-        }
-        if (transfer.socket_options) {
-            socket_options_[*fd] = transfer.socket_options;
-        }
-        if (transfer.host_socket) {
-            host_sockets_[*fd] = transfer.host_socket;
-        }
-        if (transfer.kernel_control_endpoint) {
-            kernel_control_endpoints_[*fd] = transfer.kernel_control_endpoint;
-        }
-        if (transfer.unix_listener_state) {
-            unix_listener_states_[*fd] = transfer.unix_listener_state;
-        }
-        if (!transfer.bound_name.empty()) {
-            bound_socket_names_[*fd] = transfer.bound_name;
-        }
-        if (transfer.listening)
-            listening_sockets_.insert(*fd);
-        if (!transfer.kqueue_registrations.empty() ||
-            transfer.virtual_type == "kqueue") {
-            kqueues_[*fd] = transfer.kqueue_registrations;
-        }
-    }
-    // SCM_RIGHTS never propagates FD_CLOEXEC to the newly installed fd.
-    descriptor_flags_[*fd] = 0;
+    files_.install(*fd, transfer.glob);
     return fd;
 }
 
@@ -1878,7 +1738,7 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
     if (thread_wait_kind(processor) == WaitKind::RecordLock) {
         const auto* pending = &std::get<PendingRecordLock>(thread_waits_[processor]->continuation);
         const auto& wait = *pending;
-        const auto file = file_descriptors_.find(wait.fd);
+        const auto file = files_.get<&VnodeBackend::path>(wait.fd);
         const auto conflict = shared_state_->advisory_file_locks->record_conflict(
             wait.permanent_file_id, wait.owner, wait.range);
         const auto end = [](const auto& range) {
@@ -1886,8 +1746,8 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
         };
         return "fcntl-lock(fd=" + std::to_string(wait.fd) +
                ",file-id=" + std::to_string(wait.permanent_file_id) +
-               ",path=" + (file != file_descriptors_.end()
-                               ? file->second.string() : std::string { "closed" }) +
+               ",path=" + (file != nullptr
+                               ? (*file).string() : std::string { "closed" }) +
                ",owner=" +
                (wait.owner.kind == bsd::RecordLockOwner::Kind::Process
                        ? "process:" : "description:") +
@@ -1971,14 +1831,14 @@ std::string CompatibilityKernel::wait_reason(std::size_t processor) const
     if (thread_wait_kind(processor) == WaitKind::Kevent) {
         const auto& pending = std::get<PendingKevent>(
             std::get<PendingMultiplex>(thread_waits_[processor]->continuation).invocation);
-        const auto queue = kqueues_.find(pending.queue_fd);
+        const auto queue = files_.get<&KqueueBackend::queue>(pending.queue_fd);
         const auto registrations =
-            queue == kqueues_.end() ? 0U : queue->second.size();
+            queue == nullptr ? 0U : (*queue).size();
         std::string reason = "kevent(fd=" + std::to_string(pending.queue_fd) +
             ",registrations=" + std::to_string(registrations);
         const std::lock_guard mach_lock { shared_state_->mach_mutex };
-        if (queue != kqueues_.end()) {
-            for (const auto& event : queue->second) {
+        if (queue != nullptr) {
+            for (const auto& event : (*queue)) {
                 reason += ";ident=" + std::to_string(event.ident) +
                     ",filter=" + std::to_string(event.filter) +
                     ",flags=" + std::to_string(event.flags) +
@@ -2440,38 +2300,17 @@ void CompatibilityKernel::inherit_process_state(
     // with proc, but a stale parent uthread policy must not follow its new
     // kernel thread object.
     process_.thread_disk_io_policies.clear();
-    file_descriptors_ = parent.file_descriptors_;
     // Inherited descriptors also inherit namespace changes already in flight;
     // the child's current thread does not inherit the parent's syscall wait.
     file_rename_effects_ = parent.file_rename_effects_;
-    regular_file_open_descriptions_ = parent.regular_file_open_descriptions_;
-    virtual_block_descriptors_ = parent.virtual_block_descriptors_;
-    file_offsets_ = parent.file_offsets_;
-    file_status_flags_ = parent.file_status_flags_;
-    descriptor_flags_ = parent.descriptor_flags_;
-    virtual_descriptors_ = parent.virtual_descriptors_;
-    network_policy_descriptors_ = parent.network_policy_descriptors_;
-    nexus_controllers_ = parent.nexus_controllers_;
-    posix_semaphore_descriptors_ = parent.posix_semaphore_descriptors_;
-    baseband_open_descriptions_ = parent.baseband_open_descriptions_;
-    wifi_driver_event_streams_ = parent.wifi_driver_event_streams_;
     offline_serial_state_.inherit_configuration(parent.offline_serial_state_);
-    bpf_descriptors_ = parent.bpf_descriptors_;
-    host_sockets_ = parent.host_sockets_;
-    virtual_udp_sockets_ = parent.virtual_udp_sockets_;
-    isolated_stream_sockets_ = parent.isolated_stream_sockets_;
-    kernel_control_endpoints_ = parent.kernel_control_endpoints_;
     host_network_policy_ = parent.host_network_policy_;
-    bound_socket_names_ = parent.bound_socket_names_;
-    listening_sockets_ = parent.listening_sockets_;
-    unix_listener_states_ = parent.unix_listener_states_;
-    socket_options_ = parent.socket_options_;
-    duplicated_descriptors_ = parent.duplicated_descriptors_;
-    system_event_filters_ = parent.system_event_filters_;
-    apple80211_scan_delivered_ = parent.apple80211_scan_delivered_;
-    system_event_next_identifiers_ = parent.system_event_next_identifiers_;
-    route_socket_states_ = parent.route_socket_states_;
-    socket_pair_endpoints_ = parent.socket_pair_endpoints_;
+    files_ = parent.files_;
+    // kern_descrip.c: fdcopy excludes process-owned kqueue descriptors.
+    for (const auto& [fd, queue] : files_.entries<&KqueueBackend::queue>()) {
+        (void)queue;
+        files_.release(fd);
+    }
     if (inherit_fork_state) {
         vm_purgable_states_ = parent.vm_purgable_states_;
     }
@@ -2479,17 +2318,15 @@ void CompatibilityKernel::inherit_process_state(
     // spawn attributes override it after exec has reset caught handlers.
     signal_actions_ = parent.signal_actions_;
     signal_state_.reset(0, parent.signal_state_.inherited_mask(parent_processor));
-    kqueues_ = parent.kqueues_;
-    kqueue_events_.clear();
+
     // KEVENT_FLAG_WORKQ selects process-private state, not an inheritable
     // descriptor. The child builds its own queue on first registration.
-    kqueues_.erase(darwin::kqueue::workqueue_descriptor);
-    kqueue_events_.erase(darwin::kqueue::workqueue_descriptor);
+    files_.clear_workqueue();
+
     // Descriptors with FD_CLOFORK close in the child. Other guarded
     // descriptors inherit their guard along with the descriptor.
-    descriptor_guards_ = parent.descriptor_guards_;
     std::vector<std::uint32_t> close_on_fork_descriptors;
-    for (const auto& [fd, flags] : descriptor_flags_) {
+    for (const auto& [fd, flags] : files_.entries<&FileProc::flags>()) {
         if ((flags & DarwinFileGuard::descriptor_close_on_fork) != 0U)
             close_on_fork_descriptors.push_back(fd);
     }
@@ -3082,34 +2919,13 @@ std::uint32_t CompatibilityKernel::file_descriptor_limit() const
 std::optional<std::uint32_t>
 CompatibilityKernel::allocate_file_descriptor() const
 {
-    for (std::uint32_t descriptor = 3; descriptor < file_descriptor_limit();
+    for (std::uint32_t descriptor = 0; descriptor < file_descriptor_limit();
         ++descriptor) {
-        if (!file_descriptors_.contains(descriptor) &&
-            !virtual_descriptors_.contains(descriptor) &&
-            !duplicated_descriptors_.contains(descriptor)) {
+        if (!files_.contains(descriptor)) {
             return descriptor;
         }
     }
     return std::nullopt;
-}
-
-void CompatibilityKernel::copy_kqueue_descriptor_state(
-    std::uint32_t source, std::uint32_t destination)
-{
-    // dup/dup2 create another descriptor for the same kqueue object. The
-    // descriptor table keeps duplicate aliases separately, so follow the
-    // alias chain before copying the registration set.
-    for (unsigned depth = 0; depth < 256U; ++depth) {
-        if (const auto queue = kqueues_.find(source);
-            queue != kqueues_.end()) {
-            kqueues_[destination] = queue->second;
-            return;
-        }
-        const auto duplicate = duplicated_descriptors_.find(source);
-        if (duplicate == duplicated_descriptors_.end())
-            return;
-        source = duplicate->second;
-    }
 }
 
 void CompatibilityKernel::trace_unknown(

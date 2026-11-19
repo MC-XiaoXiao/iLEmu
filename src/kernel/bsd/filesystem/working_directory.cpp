@@ -63,15 +63,13 @@ bool CompatibilityKernel::dispatch_bsd_directory(Cpu& cpu, std::uint32_t number)
     std::filesystem::path host;
     if (by_descriptor) {
         auto fd = argument;
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end())
-            fd = duplicate->second;
-        const auto descriptor = file_descriptors_.find(fd);
-        if (descriptor == file_descriptors_.end()) {
+
+        const auto descriptor = files_.get<&VnodeBackend::path>(fd);
+        if (descriptor == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return true;
         }
-        host = descriptor->second;
+        host = (*descriptor);
     } else {
         const auto path = memory_.read_c_string(argument);
         if (!path || path->empty()) {

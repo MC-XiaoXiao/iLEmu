@@ -145,20 +145,18 @@ void CompatibilityKernel::dispatch_bsd_directory_attributes(Cpu& cpu)
 {
     const auto& registers = cpu.registers();
     auto fd = registers[0];
-    if (const auto duplicate = duplicated_descriptors_.find(fd);
-        duplicate != duplicated_descriptors_.end())
-        fd = duplicate->second;
-    const auto descriptor = file_descriptors_.find(fd);
+
+    const auto descriptor = files_.get<&VnodeBackend::path>(fd);
     const auto flags =
-        file_status_flags_.contains(fd) ? file_status_flags_.at(fd) : 0U;
-    if (descriptor == file_descriptors_.end() ||
+        files_.has<&FileGlob::status_flags>(fd) ? files_.require<&FileGlob::status_flags>(fd) : 0U;
+    if (descriptor == nullptr ||
         (flags & darwin::open_flag::access_mode) ==
             darwin::open_flag::write_only) {
         bsd_error(cpu, bsd_support::bad_file_descriptor);
         return;
     }
     std::error_code host_error;
-    if (!std::filesystem::is_directory(descriptor->second, host_error)) {
+    if (!std::filesystem::is_directory((*descriptor), host_error)) {
         bsd_error(cpu, 20); // ENOTDIR
         return;
     }
@@ -188,12 +186,12 @@ void CompatibilityKernel::dispatch_bsd_directory_attributes(Cpu& cpu)
         return;
     }
     std::uint32_t error = 0;
-    const auto* entries = cached_directory_entries(descriptor->second, error);
+    const auto* entries = cached_directory_entries((*descriptor), error);
     if (!entries) {
         bsd_error(cpu, error);
         return;
     }
-    auto index = std::min<std::uint64_t>(file_offsets_[fd], entries->size());
+    auto index = std::min<std::uint64_t>(files_.ensure<&FileGlob::offset>(fd), entries->size());
     std::uint32_t count = 0;
     std::uint64_t copied = 0;
     const auto buffer_size = registers[3];
@@ -202,15 +200,15 @@ void CompatibilityKernel::dispatch_bsd_directory_attributes(Cpu& cpu)
     while (index < entries->size()) {
         const auto& entry = (*entries)[index];
         if (entry.name == "." || entry.name == "..") {
-            file_offsets_[fd] = ++index;
+            files_.ensure<&FileGlob::offset>(fd) = ++index;
             continue;
         }
-        const auto path = descriptor->second / entry.name;
+        const auto path = (*descriptor) / entry.name;
         const auto metadata = query_hfs_metadata(path, false,
             (request.directory & hfs::attribute::directory_entry_count) != 0);
         if (!metadata) {
             // A cached entry may have disappeared since the last read.
-            file_offsets_[fd] = ++index;
+            files_.ensure<&FileGlob::offset>(fd) = ++index;
             continue;
         }
         const auto guest_path =
@@ -236,7 +234,7 @@ void CompatibilityKernel::dispatch_bsd_directory_attributes(Cpu& cpu)
         }
         copied += record.size();
         ++count;
-        file_offsets_[fd] = ++index;
+        files_.ensure<&FileGlob::offset>(fd) = ++index;
     }
     if (count != 0 || (!error && index == entries->size())) {
         bsd_success(cpu, count);

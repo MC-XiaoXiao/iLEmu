@@ -115,16 +115,14 @@ void CompatibilityKernel::dispatch_bsd_aio(Cpu& cpu, std::uint32_t number)
             return;
         }
         auto fd = block->descriptor;
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end())
-            fd = duplicate->second;
-        if (!file_descriptors_.contains(fd)) {
+
+        if (!files_.has<&VnodeBackend::path>(fd)) {
             bsd_error(cpu, descriptor_valid(fd) ? darwin::error::illegal_seek
                                                : darwin::error::bad_file_descriptor);
             return;
         }
         if (shared_state_->filesystem_renames_pending.load(std::memory_order_acquire) != 0 &&
-            !regular_file_open_descriptions_.contains(fd)) {
+            !files_.has<&VnodeBackend::description>(fd)) {
             static_cast<void>(defer_filesystem_dispatch(cpu, number));
             return;
         }
@@ -182,9 +180,7 @@ void CompatibilityKernel::dispatch_bsd_aio(Cpu& cpu, std::uint32_t number)
             return;
         }
         auto resolved = fd;
-        if (const auto duplicate = duplicated_descriptors_.find(resolved);
-            duplicate != duplicated_descriptors_.end())
-            resolved = duplicate->second;
+
         const auto description = ensure_regular_file_open_description(resolved);
         if (!description) {
             bsd_error(cpu, darwin::error::bad_file_descriptor);

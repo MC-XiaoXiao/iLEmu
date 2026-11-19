@@ -16,8 +16,44 @@ void CompatibilityKernel::notify_kqueue_change(std::uint32_t fd)
     if (fd == darwin::kqueue::workqueue_descriptor) {
         note_workqueue_kevent_transition();
     }
-    if (const auto source = kqueue_events_.find(fd); source != kqueue_events_.end())
-        source->second.signal();
+    if (const auto source = files_.get<&KqueueBackend::events>(fd); source != nullptr)
+        (*source).signal();
+}
+
+void CompatibilityKernel::refresh_knote(std::uint32_t queue_fd,
+    KeventRegistration& registration)
+{
+    auto& queue = files_.require<&KqueueBackend::queue>(queue_fd);
+    auto& links = queue.links(registration);
+    links = {};
+    MultiplexSources sources;
+    std::set<std::uint32_t> visited { queue_fd };
+    if (registration.enabled && !registration.deferred_delete)
+        collect_kevent_sources(registration, sources, visited);
+    const auto activate = queue.activator(registration);
+    for (const auto& source : sources.events) {
+        source.bind(shared_state_->io_events);
+        links.subscriptions.push_back(source.observe(activate));
+    }
+    for (const auto& [fd, request] : sources.hosts) {
+        (void)fd;
+        links.subscriptions.push_back(request.first->observe(request.second,
+            activate, HostSocketEvents::Notification::Sampled));
+    }
+    if (registration.filter == darwin::kqueue::filter_read ||
+        registration.filter == darwin::kqueue::filter_write ||
+        registration.filter == darwin::kqueue::filter_vnode) {
+        if (auto* proc = files_.find(static_cast<std::uint32_t>(registration.ident))) {
+            links.descriptor = std::make_shared<DescriptorKnote>(DescriptorKnote {
+                process_.pid, static_cast<std::uint32_t>(registration.ident),
+                queue_fd, queue.detacher(registration) });
+            std::erase_if(proc->glob->klist, [](const auto& note) { return note.expired(); });
+            proc->glob->klist.push_back(links.descriptor);
+        }
+    }
+    queue.schedule(registration, sources.deadline);
+    queue.activate(registration);
+    files_.ensure<&KqueueBackend::events>(queue_fd) = queue.events();
 }
 
 void CompatibilityKernel::begin_host_socket_wait(Cpu& cpu, WaitKind kind)
@@ -195,14 +231,14 @@ void CompatibilityKernel::wait_on_unix_accept(Cpu& cpu, std::uint32_t fd,
     const GuestSocketAddressOutput& output)
 {
     auto& record = thread_wait_record(cpu.processor_id());
-    const auto found = unix_listener_states_.find(fd);
-    auto listener = found == unix_listener_states_.end()
-        ? std::shared_ptr<KernelSharedState::UnixListener> {} : found->second;
-    auto options = socket_options_.at(fd);
+    const auto found = files_.get<&SocketBackend::listener>(fd);
+    auto listener = found == nullptr
+        ? std::shared_ptr<KernelSharedState::UnixListener> {} : (*found);
+    auto options = files_.require<&FileGlob::socket_options>(fd);
     const auto object = listener ? reinterpret_cast<std::uintptr_t>(listener.get())
         : reinterpret_cast<std::uintptr_t>(options.get());
     record.continuation = PendingUnixAccept { fd, output, listener, std::move(options),
-        file_status_flags_.at(fd), std::nullopt };
+        files_.require<&FileGlob::status_flags>(fd), std::nullopt };
     shared_state_->waitq.assert_wait(record, wait_completions_, WaitKind::UnixAccept,
         { WaitKind::UnixAccept, object });
     socket_descriptor_waiters_[fd].insert(cpu.processor_id());

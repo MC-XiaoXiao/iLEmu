@@ -5,6 +5,7 @@
 #pragma once
 
 #include "foundation/deadline_queue.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -95,9 +96,20 @@ public:
         if (state_->deadline)
             queue->schedule(state_->object, state_->deadline);
     }
+    std::shared_ptr<void> observe(std::function<void()> callback) const
+    {
+        auto subscription = std::make_shared<std::function<void()>>(std::move(callback));
+        std::lock_guard lock { state_->mutex };
+        std::erase_if(state_->observers, [](const auto& observer) { return observer.expired(); });
+        state_->observers.push_back(subscription);
+        return subscription;
+    }
     void signal() const
     {
         std::lock_guard lock { state_->mutex };
+        for (const auto& observer : state_->observers)
+            if (const auto callback = observer.lock())
+                (*callback)();
         if (auto queue = state_->queue.lock())
             queue->publish(state_->object);
     }
@@ -123,6 +135,7 @@ private:
         const std::uint64_t object { next_object.fetch_add(1, std::memory_order_relaxed) };
         std::mutex mutex;
         std::weak_ptr<IoEventQueue> queue;
+        std::vector<std::weak_ptr<std::function<void()>>> observers;
         std::optional<IoEventQueue::Clock::time_point> deadline;
     };
     std::shared_ptr<State> state_ { std::make_shared<State>() };

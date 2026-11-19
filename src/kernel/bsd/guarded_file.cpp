@@ -11,8 +11,8 @@ namespace ilemu {
 bool CompatibilityKernel::reject_guarded_descriptor(
     Cpu& cpu, std::uint32_t fd, std::uint32_t flags)
 {
-    const auto guard = descriptor_guards_.find(fd);
-    if (guard == descriptor_guards_.end() || (guard->second.flags & flags) == 0U)
+    const auto guard = files_.get<&FileProc::guard>(fd);
+    if (guard == nullptr || ((*guard).flags & flags) == 0U)
         return false;
     output_.line("[guard] fatal descriptor violation pid=" + std::to_string(process_.pid) +
         " fd=" + std::to_string(fd));
@@ -66,8 +66,8 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
             return;
         }
 
-        const auto current_flags = descriptor_flags_.contains(fd)
-                                       ? descriptor_flags_.at(fd)
+        const auto current_flags = files_.has<&FileProc::flags>(fd)
+                                       ? files_.require<&FileProc::flags>(fd)
                                        : 0U;
         if (descriptor_flags_address != 0U &&
             !memory_.write32(descriptor_flags_address, current_flags)) {
@@ -75,15 +75,15 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
             return;
         }
 
-        const auto found = descriptor_guards_.find(fd);
-        const bool is_guarded = found != descriptor_guards_.end();
+        const auto found = files_.get<&FileProc::guard>(fd);
+        const bool is_guarded = found != nullptr;
         if (is_guarded) {
             if (!old_guard || old_guard_flags == 0U) {
                 bsd_error(cpu, darwin::error::invalid_argument);
                 return;
             }
-            if (*old_guard == 0U || *old_guard != found->second.identifier ||
-                old_guard_flags != found->second.flags) {
+            if (*old_guard == 0U || *old_guard != (*found).identifier ||
+                old_guard_flags != (*found).flags) {
                 bsd_error(cpu, darwin::error::permission_denied);
                 return;
             }
@@ -110,30 +110,30 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
         if (new_guard) {
             if (is_guarded) {
                 auto updated_flags = current_flags;
-                if ((found->second.flags & DarwinFileGuard::close) != 0U)
+                if (((*found).flags & DarwinFileGuard::close) != 0U)
                     updated_flags &= ~DarwinFileGuard::descriptor_close_on_fork;
                 if ((new_guard_flags & DarwinFileGuard::close) != 0U ||
                     (requested_descriptor_flags &
                         DarwinFileGuard::descriptor_close_on_fork) != 0U) {
                     updated_flags |= DarwinFileGuard::descriptor_close_on_fork;
                 }
-                found->second = DarwinFileGuard { *new_guard, new_guard_flags };
-                descriptor_flags_[fd] = updated_flags;
+                (*found) = DarwinFileGuard { *new_guard, new_guard_flags };
+                files_.ensure<&FileProc::flags>(fd) = updated_flags;
             } else {
-                descriptor_guards_.emplace(
+                files_.insert<&FileProc::guard>(
                     fd, DarwinFileGuard { *new_guard, new_guard_flags });
                 auto updated_flags =
                     current_flags | DarwinFileGuard::descriptor_close_on_exec;
                 if ((new_guard_flags & DarwinFileGuard::close) != 0U)
                     updated_flags |= DarwinFileGuard::descriptor_close_on_fork;
-                descriptor_flags_[fd] = updated_flags;
+                files_.ensure<&FileProc::flags>(fd) = updated_flags;
             }
         } else {
-            descriptor_guards_.erase(found);
+            files_.remove<&FileProc::guard>(fd);
             constexpr auto descriptor_flag_mask =
                 DarwinFileGuard::descriptor_close_on_exec |
                 DarwinFileGuard::descriptor_close_on_fork;
-            descriptor_flags_[fd] =
+            files_.ensure<&FileProc::flags>(fd) =
                 (current_flags & ~descriptor_flag_mask) |
                 (requested_descriptor_flags & descriptor_flag_mask);
         }
@@ -157,8 +157,8 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
         if ((cpu.cpsr() & bsd_support::carry_flag) != 0U)
             return;
         const auto fd = registers[0];
-        descriptor_guards_.emplace(fd, DarwinFileGuard { *guard, attributes });
-        descriptor_flags_[fd] = DarwinFileGuard::descriptor_close_on_exec |
+        files_.insert<&FileProc::guard>(fd, DarwinFileGuard { *guard, attributes });
+        files_.ensure<&FileProc::flags>(fd) = DarwinFileGuard::descriptor_close_on_exec |
             ((attributes & DarwinFileGuard::close) != 0U
                     ? DarwinFileGuard::descriptor_close_on_fork
                     : 0U);
@@ -173,23 +173,23 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
     }
     if (number == 485U || number == 486U) {
         const auto fd = registers[0];
-        const auto found = descriptor_guards_.find(fd);
-        if (found == descriptor_guards_.end()) {
+        const auto found = files_.get<&FileProc::guard>(fd);
+        if (found == nullptr) {
             bsd_error(cpu, descriptor_valid(fd)
                                ? darwin::error::invalid_argument
                                : darwin::error::bad_file_descriptor);
             return;
         }
-        if (found->second.identifier != *guard) {
+        if ((*found).identifier != *guard) {
             bsd_error(cpu, darwin::error::permission_denied);
             return;
         }
         registers[1] = registers[2]; // buffer
         registers[2] = registers[3]; // byte count
         if (number == 485U) {
-            if (const auto descriptor = virtual_descriptors_.find(fd);
-                descriptor != virtual_descriptors_.end() &&
-                descriptor->second == "nexus") {
+            if (const auto descriptor = files_.get<&FileGlob::kind>(fd);
+                descriptor != nullptr &&
+                (*descriptor) == "nexus") {
                 bsd_error(cpu, darwin::error::no_such_device_or_address);
                 return;
             }
@@ -212,6 +212,7 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
             bsd_error(cpu, darwin::error::invalid_argument);
             return;
         }
+        const auto invocation = registers;
         registers[1] = flags;
         if (number == 484U) {
             registers[2] = registers[4]; // data protection class
@@ -222,11 +223,17 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
             registers[2] = mode;
             dispatch_bsd_filesystem(cpu, 5U);
         }
+        if (thread_wait_kind(cpu.processor_id()) == WaitKind::FilesystemDispatch) {
+            auto& pending = std::get<PendingFilesystemDispatch>(
+                thread_waits_[cpu.processor_id()]->continuation);
+            pending = PendingFilesystemDispatch { number, invocation };
+            return;
+        }
         if ((cpu.cpsr() & bsd_support::carry_flag) != 0U)
             return;
         const auto fd = registers[0];
-        descriptor_guards_.emplace(fd, DarwinFileGuard { *guard, attributes });
-        descriptor_flags_[fd] = DarwinFileGuard::descriptor_close_on_exec |
+        files_.insert<&FileProc::guard>(fd, DarwinFileGuard { *guard, attributes });
+        files_.ensure<&FileProc::flags>(fd) = DarwinFileGuard::descriptor_close_on_exec |
             ((attributes & DarwinFileGuard::close) != 0U
                     ? DarwinFileGuard::descriptor_close_on_fork
                     : 0U);
@@ -235,13 +242,13 @@ void CompatibilityKernel::dispatch_bsd_guarded_file(Cpu& cpu, std::uint32_t numb
         return;
     }
     const auto fd = registers[0];
-    const auto found = descriptor_guards_.find(fd);
-    if (found == descriptor_guards_.end()) {
+    const auto found = files_.get<&FileProc::guard>(fd);
+    if (found == nullptr) {
         bsd_error(cpu, export_descriptor(fd) ? darwin::error::invalid_argument
                                            : bsd_support::bad_file_descriptor);
         return;
     }
-    if (found->second.identifier != *guard) {
+    if ((*found).identifier != *guard) {
         // A mismatched guarded close is fatal even if ordinary close is allowed.
         reject_guarded_descriptor(cpu, fd, DarwinFileGuard::duplicate);
         return;

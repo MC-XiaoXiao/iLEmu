@@ -70,20 +70,20 @@ void CompatibilityKernel::complete_bsd_mapping(
     std::shared_ptr<GuestFileBacking> backing;
     if ((flags & darwin::map_flag::anonymous) == 0) {
         if (!mapping.preparation) {
-            const auto found = file_descriptors_.find(fd);
-            if (found == file_descriptors_.end()) {
-                const auto device = virtual_descriptors_.find(fd);
-                const auto character = bpf_descriptors_.contains(fd) ||
-                    (device != virtual_descriptors_.end() &&
-                        bsd_support::is_virtual_character_device(device->second));
+            const auto found = files_.get<&VnodeBackend::path>(fd);
+            if (found == nullptr) {
+                const auto device = files_.get<&FileGlob::kind>(fd);
+                const auto character = files_.has<&SocketBackend::bpf>(fd) ||
+                    (device != nullptr &&
+                        bsd_support::is_virtual_character_device((*device)));
                 bsd_error(cpu, character ? 19U /* ENODEV */
                     : descriptor_valid(fd) ? bsd_support::invalid_argument
                                            : bsd_support::bad_file_descriptor);
                 return;
             }
-            mapping.path = found->second;
-            const auto descriptor_flags = file_status_flags_.contains(fd)
-                ? file_status_flags_.at(fd) : darwin::open_flag::read_only;
+            mapping.path = (*found);
+            const auto descriptor_flags = files_.has<&FileGlob::status_flags>(fd)
+                ? files_.require<&FileGlob::status_flags>(fd) : darwin::open_flag::read_only;
             // Clean private file pages follow descriptor writes too; COW
             // detaches on the first private store. Use the vnode cache whose
             // mutation boundary already reflects completed descriptor I/O.
@@ -109,9 +109,9 @@ void CompatibilityKernel::complete_bsd_mapping(
             }
             int source_descriptor = -1;
             if (!posix_shared_memory) {
-                const auto block = virtual_block_descriptors_.find(fd);
-                if (block != virtual_block_descriptors_.end()) {
-                    bsd_error(cpu, block->second.second ? 19U : 22U);
+                const auto block = files_.get<&VnodeBackend::block_device>(fd);
+                if (block != nullptr) {
+                    bsd_error(cpu, (*block).second ? 19U : 22U);
                     return;
                 }
                 const auto description = ensure_regular_file_open_description(fd);

@@ -11,6 +11,11 @@
 
 #pragma once
 #include "foundation/io_event.hpp"
+#include "kernel/file_table.hpp"
+#include "kernel/knote_queue.hpp"
+#include "kernel/darwin_bpf_abi.hpp"
+#include "network/apple80211_event_stream.hpp"
+#include "kernel/darwin_file_guard.hpp"
 
 #include "network/host_network.hpp"
 
@@ -205,11 +210,8 @@ struct KeventRegistration {
     std::uint32_t qos { };
     bool user_triggered { };
     bool enabled { true };
-    bool clear_delivered { };
     // XNU defers deletion of a disabled EV_DISPATCH2 knote until EV_ENABLE.
     bool deferred_delete { };
-    std::uint32_t clear_available { };
-    std::uint64_t clear_source_generation { };
     std::uint64_t process_exec_generation { };
     std::uint64_t process_exit_generation { };
     std::optional<VnodeWatch> vnode_watch;
@@ -659,37 +661,60 @@ struct KernelSharedState {
         std::shared_ptr<SocketOptions> options;
         IoEventSource events;
     };
-    struct DescriptorTransfer {
-        enum class Kind : std::uint8_t { File, Virtual };
-
-        Kind kind { Kind::Virtual };
-        std::filesystem::path file_path;
-        OpenFileOffset file_offset;
-        OpenFileStatusFlags file_status_flags;
-        std::shared_ptr<bsd::RegularFileOpenDescription>
-            regular_file_open_description;
+    using KnoteQueue = ilemu::KnoteQueue<KeventRegistration>;
+    struct VnodeBackend {
+        std::optional<std::filesystem::path> path;
+        std::optional<std::shared_ptr<bsd::RegularFileOpenDescription>> description;
         std::optional<std::pair<std::uint32_t, bool>> block_device;
-        std::string virtual_type;
-        std::shared_ptr<SemaphoreState> posix_semaphore;
-        std::shared_ptr<bsd::baseband_device::OpenDescription>
-            baseband_open_description;
-        std::optional<SocketPairEndpoint> socket_endpoint;
-        std::shared_ptr<UnixListener> unix_listener_state;
-        std::shared_ptr<RouteSocketState> route_socket_state;
-        std::shared_ptr<bsd::VirtualUdpSocket> virtual_udp_socket;
-        std::shared_ptr<bsd::IsolatedStreamSocket> isolated_stream_socket;
-        std::shared_ptr<HostSocket> host_socket;
-        std::shared_ptr<SocketOptions> socket_options;
-        std::shared_ptr<bsd::kernel_control::Endpoint> kernel_control_endpoint;
-        std::string bound_name;
-        bool listening { };
-        std::vector<KeventRegistration> kqueue_registrations;
-
+    };
+    struct SocketBackend {
+        std::optional<std::shared_ptr<darwin::bpf::DescriptorState>> bpf;
+        std::optional<std::shared_ptr<HostSocket>> host;
+        std::optional<std::shared_ptr<darwin::network::apple80211_driver::EventStream>> wifi;
+        std::optional<std::shared_ptr<bsd::VirtualUdpSocket>> udp;
+        std::optional<std::shared_ptr<bsd::kernel_control::Endpoint>> control;
+        std::optional<std::string> bound_name;
+        std::optional<std::shared_ptr<bsd::IsolatedStreamSocket>> isolated;
+        std::optional<bool> listening;
+        std::optional<std::shared_ptr<UnixListener>> listener;
+        std::optional<std::array<std::uint32_t, 3>> event_filters;
+        std::optional<bool> scan_delivered;
+        std::optional<std::uint32_t> next_event_identifier;
+        std::optional<std::shared_ptr<RouteSocketState>> route;
+        std::optional<SocketPairEndpoint> endpoint;
+    };
+    struct VirtualDeviceBackend {
+        std::optional<std::shared_ptr<darwin::necp::Clients::Session>> network_policy;
+        std::optional<std::shared_ptr<nexus::Controller>> nexus;
+        std::optional<std::shared_ptr<SemaphoreState>> semaphore;
+        std::optional<std::shared_ptr<bsd::baseband_device::OpenDescription>> baseband;
+    };
+    struct KqueueBackend {
+        std::optional<KnoteQueue> queue;
+        std::optional<IoEventSource> events;
+    };
+    struct FileGlob {
+        using EmptyBackend = VirtualDeviceBackend;
+        std::variant<VirtualDeviceBackend, VnodeBackend, SocketBackend, KqueueBackend> backend;
+        std::vector<std::weak_ptr<DescriptorKnote>> klist;
+        std::optional<OpenFileOffset> offset;
+        std::optional<OpenFileStatusFlags> status_flags;
+        std::optional<std::string> kind;
+        std::optional<std::shared_ptr<SocketOptions>> socket_options;
+    };
+    struct FileProc {
+        std::shared_ptr<FileGlob> glob;
+        std::optional<std::uint32_t> flags;
+        std::optional<DarwinFileGuard> guard;
+    };
+    struct DescriptorTransfer {
+        std::shared_ptr<FileGlob> glob;
         [[nodiscard]] bool sendable_file_type() const
         {
-            // Other represented descriptions are vnode, socket, pipe or shm.
-            return !posix_semaphore && virtual_type != "kqueue" &&
-                virtual_type != "necp" && virtual_type != "nexus";
+            const auto* device = std::get_if<VirtualDeviceBackend>(&glob->backend);
+            return !(device && device->semaphore) &&
+                !std::holds_alternative<KqueueBackend>(glob->backend) &&
+                glob->kind != "necp" && glob->kind != "nexus";
         }
     };
     struct SocketAncillaryRecord {

@@ -128,7 +128,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
     const TaskVmEvents::Scope user_access { memory_.task_vm_events() };
     service_completed_file_renames();
     const auto virtual_stream_io = (number == 3U || number == 4U) &&
-        !file_descriptors_.contains(cpu.registers()[0]);
+        !files_.has<&VnodeBackend::path>(cpu.registers()[0]);
     if (!virtual_stream_io && shared_state_->shared_file_writer->pending() &&
         defer_filesystem_dispatch(cpu, number))
         return;
@@ -454,10 +454,10 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 bsd_error(cpu, 24); // EMFILE
                 return;
             }
-            virtual_descriptors_.emplace(*fd, "resolver-config");
-            file_offsets_.emplace(*fd, 0);
-            file_status_flags_[*fd] = file_flags.status(flags, true);
-            descriptor_flags_[*fd] = file_flags.descriptor(flags);
+            files_.insert<&FileGlob::kind>(*fd, "resolver-config");
+            files_.insert<&FileGlob::offset>(*fd, 0);
+            files_.ensure<&FileGlob::status_flags>(*fd) = file_flags.status(flags, true);
+            files_.ensure<&FileProc::flags>(*fd) = file_flags.descriptor(flags);
             bsd_success(cpu, *fd);
             return;
         }
@@ -484,12 +484,12 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 bsd_error(cpu, 24); // EMFILE
                 return;
             }
-            virtual_descriptors_.emplace(*fd, darwin::bpf::descriptor_kind);
+            files_.insert<&FileGlob::kind>(*fd, darwin::bpf::descriptor_kind);
             auto state = std::make_shared<darwin::bpf::DescriptorState>();
             state->minor = *minor;
-            bpf_descriptors_.emplace(*fd, std::move(state));
-            file_status_flags_[*fd] = file_flags.status(flags, true);
-            descriptor_flags_[*fd] = file_flags.descriptor(flags);
+            files_.insert<&SocketBackend::bpf>(*fd, std::move(state));
+            files_.ensure<&FileGlob::status_flags>(*fd) = file_flags.status(flags, true);
+            files_.ensure<&FileProc::flags>(*fd) = file_flags.descriptor(flags);
             bsd_success(cpu, *fd);
             return;
         }
@@ -499,12 +499,12 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 bsd_error(cpu, 24); // EMFILE
                 return;
             }
-            virtual_descriptors_.emplace(
+            files_.insert<&FileGlob::kind>(
                 *fd, *minor == darwin::packet_filter::manager_minor
                          ? darwin::packet_filter::manager_descriptor_kind
                          : darwin::packet_filter::control_descriptor_kind);
-            file_status_flags_[*fd] = file_flags.status(flags, true);
-            descriptor_flags_[*fd] = file_flags.descriptor(flags);
+            files_.ensure<&FileGlob::status_flags>(*fd) = file_flags.status(flags, true);
+            files_.ensure<&FileProc::flags>(*fd) = file_flags.descriptor(flags);
             bsd_success(cpu, *fd);
             return;
         }
@@ -514,13 +514,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 bsd_error(cpu, 24); // EMFILE
                 return;
             }
-            virtual_descriptors_.emplace(
+            files_.insert<&FileGlob::kind>(
                 *fd, darwin::network::apple80211_driver::event_descriptor_kind);
-            wifi_driver_event_streams_.emplace(
+            files_.insert<&SocketBackend::wifi>(
                 *fd, std::make_shared<
                          darwin::network::apple80211_driver::EventStream>());
-            file_status_flags_[*fd] = file_flags.status(flags, true);
-            descriptor_flags_[*fd] = file_flags.descriptor(flags);
+            files_.ensure<&FileGlob::status_flags>(*fd) = file_flags.status(flags, true);
+            files_.ensure<&FileProc::flags>(*fd) = file_flags.descriptor(flags);
             bsd_success(cpu, *fd);
             return;
         }
@@ -548,12 +548,12 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                               : bsd::offline_serial_device::is_path(*path)
                                   ? bsd::offline_serial_device::descriptor_kind
                                   : std::string_view { "random" };
-            virtual_descriptors_.emplace(*fd, kind);
+            files_.insert<&FileGlob::kind>(*fd, kind);
             if (baseband_description)
-                baseband_open_descriptions_[*fd] =
+                files_.ensure<&VirtualDeviceBackend::baseband>(*fd) =
                     std::move(baseband_description);
-            file_status_flags_[*fd] = file_flags.status(flags, true);
-            descriptor_flags_[*fd] = file_flags.descriptor(flags);
+            files_.ensure<&FileGlob::status_flags>(*fd) = file_flags.status(flags, true);
+            files_.ensure<&FileProc::flags>(*fd) = file_flags.descriptor(flags);
             bsd_success(cpu, *fd);
             return;
         }
@@ -573,12 +573,12 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 bsd_error(cpu, 24); // EMFILE
                 return;
             }
-            file_descriptors_.emplace(*fd, backing);
-            file_offsets_.emplace(*fd, 0);
-            file_status_flags_[*fd] = file_flags.status(flags, true);
-            descriptor_flags_[*fd] = file_flags.descriptor(flags);
+            files_.insert<&VnodeBackend::path>(*fd, backing);
+            files_.insert<&FileGlob::offset>(*fd, 0);
+            files_.ensure<&FileGlob::status_flags>(*fd) = file_flags.status(flags, true);
+            files_.ensure<&FileProc::flags>(*fd) = file_flags.descriptor(flags);
             const auto minor = path->ends_with("s1") ? 1U : 2U;
-            virtual_block_descriptors_.emplace(
+            files_.insert<&VnodeBackend::block_device>(
                 *fd, std::pair { minor, path->starts_with("/dev/rdisk") });
             bsd_success(cpu, *fd);
             return;
@@ -696,10 +696,10 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, 24); // EMFILE
             return;
         }
-        file_descriptors_.emplace(*fd, host);
-        file_offsets_.emplace(*fd, 0);
-        file_status_flags_[*fd] = file_flags.status(flags, true);
-        descriptor_flags_[*fd] = file_flags.descriptor(flags);
+        files_.insert<&VnodeBackend::path>(*fd, host);
+        files_.insert<&FileGlob::offset>(*fd, 0);
+        files_.ensure<&FileGlob::status_flags>(*fd) = file_flags.status(flags, true);
+        files_.ensure<&FileProc::flags>(*fd) = file_flags.descriptor(flags);
         static_cast<void>(ensure_regular_file_open_description(*fd));
         bsd_success(cpu, *fd);
         return;
@@ -961,9 +961,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         return;
     }
     case 153: { // pread
-        if (const auto device = virtual_descriptors_.find(registers[0]);
-            device != virtual_descriptors_.end() &&
-            device->second == "random") {
+        if (const auto device = files_.get<&FileGlob::kind>(registers[0]);
+            device != nullptr &&
+            (*device) == "random") {
             const auto size = static_cast<std::size_t>(registers[2]);
             if (size > bsd_support::maximum_io) {
                 bsd_error(cpu, bsd_support::invalid_argument);
@@ -986,9 +986,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         const auto offset = static_cast<std::uint64_t>(registers[3]) |
                             (static_cast<std::uint64_t>(registers[4]) << 32U);
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end())
-            fd = duplicate->second;
+
         if (auto operation = prepare_file_io(cpu, fd, FileIoOperation::Kind::Read,
                 registers[1], registers[2], offset))
             wait_for_file_io(cpu, std::move(operation));
@@ -996,9 +994,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
     }
     case 154: { // pwrite
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end())
-            fd = duplicate->second;
+
         const auto offset = static_cast<std::uint64_t>(registers[3]) |
                             (static_cast<std::uint64_t>(registers[4]) << 32U);
         if (auto operation = prepare_file_io(cpu, fd, FileIoOperation::Kind::Write,
@@ -1175,14 +1171,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         return;
     }
     case 158: // fstatfs
-        if (!file_descriptors_.contains(registers[0]) &&
-            !virtual_descriptors_.contains(registers[0]) && registers[0] > 2) {
+        if (!descriptor_valid(registers[0])) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
-        } else if (const auto descriptor = file_descriptors_.find(registers[0]);
+        } else if (const auto descriptor = files_.get<&VnodeBackend::path>(registers[0]);
             !write_guest_statfs(registers[1],
-                descriptor == file_descriptors_.end()
+                descriptor == nullptr
                     ? hfs_volumes_.for_guest_path("/")
-                    : volume_for_descriptor_path(descriptor->second))) {
+                    : volume_for_descriptor_path((*descriptor)))) {
             bsd_error(cpu, bsd_support::bad_address);
         } else {
             bsd_success(cpu, 0);
@@ -1190,21 +1185,15 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         return;
     case 346: { // fstatfs64
         auto descriptor = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(descriptor);
-            duplicate != duplicated_descriptors_.end()) {
-            descriptor = duplicate->second;
-        }
-        if (!file_descriptors_.contains(descriptor) &&
-            !virtual_descriptors_.contains(descriptor) &&
-            !virtual_block_descriptors_.contains(descriptor) &&
-            !bpf_descriptors_.contains(descriptor) && descriptor > 2) {
+
+        if (!descriptor_valid(descriptor)) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
-        const auto file = file_descriptors_.find(descriptor);
-        const auto& volume = file == file_descriptors_.end()
+        const auto file = files_.get<&VnodeBackend::path>(descriptor);
+        const auto& volume = file == nullptr
                                  ? hfs_volumes_.for_guest_path("/")
-                                 : volume_for_descriptor_path(file->second);
+                                 : volume_for_descriptor_path((*file));
         if (!write_guest_statfs64(registers[1], volume)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
@@ -1281,12 +1270,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
     }
     case 201: { // ftruncate
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        const auto file = file_descriptors_.find(fd);
-        if (file == file_descriptors_.end()) {
+
+        const auto file = files_.get<&VnodeBackend::path>(fd);
+        if (file == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
@@ -1302,14 +1288,14 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         const auto metadata = hfs_volumes_.quotas.active(
-            hfs_volumes_.for_host_path(file->second).mount_point)
-            ? query_hfs_metadata(file->second, true, false, description->host_descriptor())
+            hfs_volumes_.for_host_path((*file)).mount_point)
+            ? query_hfs_metadata((*file), true, false, description->host_descriptor())
             : std::nullopt;
         const auto delta = metadata
             ? static_cast<std::int64_t>(hfs::quota_allocation(length)) -
               static_cast<std::int64_t>(hfs::quota_allocation(metadata->data_length)) : 0;
         if (metadata) {
-            if (const auto e = charge_quota(file->second, metadata->owner, metadata->group, delta, 0)) {
+            if (const auto e = charge_quota((*file), metadata->owner, metadata->group, delta, 0)) {
                 bsd_error(cpu, e);
                 return;
             }
@@ -1317,7 +1303,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         if (::ftruncate(description->host_descriptor(),
                 static_cast<off_t>(length)) != 0) {
             if (metadata)
-                static_cast<void>(charge_quota(file->second, metadata->owner, metadata->group, -delta, 0, true));
+                static_cast<void>(charge_quota((*file), metadata->owner, metadata->group, -delta, 0, true));
             bsd_error(
                 cpu, bsd_support::darwin_filesystem_error(
                          std::error_code { errno, std::generic_category() }));
@@ -1325,7 +1311,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         static_cast<void>(
             shared_state_->guest_file_generation_registry->publish_descriptor(
-                file->second, description->host_descriptor(),
+                (*file), description->host_descriptor(),
                 GuestFileMutationKind::Truncate));
         bsd_success(cpu, 0);
         return;
@@ -1333,29 +1319,26 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
     case 196: // getdirentries
     case 344: { // getdirentries64
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        const auto descriptor = file_descriptors_.find(fd);
-        if (descriptor == file_descriptors_.end()) {
+
+        const auto descriptor = files_.get<&VnodeBackend::path>(fd);
+        if (descriptor == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
         std::error_code directory_error;
         if (!std::filesystem::is_directory(
-                descriptor->second, directory_error)) {
+                (*descriptor), directory_error)) {
             bsd_error(cpu, 20); // ENOTDIR
             return;
         }
         std::uint32_t enumeration_error = 0;
-        const auto* cached = cached_directory_entries(descriptor->second, enumeration_error);
+        const auto* cached = cached_directory_entries((*descriptor), enumeration_error);
         if (!cached) {
             bsd_error(cpu, enumeration_error);
             return;
         }
         const auto& entries = *cached;
-        auto entry_index = static_cast<std::size_t>(file_offsets_[fd]);
+        auto entry_index = static_cast<std::size_t>(files_.ensure<&FileGlob::offset>(fd));
         if (entry_index > entries.size())
             entry_index = entries.size();
         const auto initial_index = entry_index;
@@ -1423,19 +1406,16 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
-        file_offsets_[fd] = entry_index;
+        files_.ensure<&FileGlob::offset>(fd) = entry_index;
         bsd_success(cpu, static_cast<std::uint32_t>(bytes.size()));
         return;
     }
     case 199: { // lseek
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        const auto file = file_descriptors_.find(fd);
-        if (file == file_descriptors_.end()) {
-            bsd_error(cpu, virtual_descriptors_.contains(fd)
+
+        const auto file = files_.get<&VnodeBackend::path>(fd);
+        if (file == nullptr) {
+            bsd_error(cpu, files_.has<&FileGlob::kind>(fd)
                                ? 29
                                : bsd_support::bad_file_descriptor); // ESPIPE
             return;
@@ -1443,7 +1423,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         // Resolve a lazy host description before locking the cursor: opening
         // may take filesystem_mutex, while writes acquire that mutex first.
         static_cast<void>(ensure_regular_file_open_description(fd));
-        const auto offset_lock = file_offsets_[fd].lock();
+        const auto offset_lock = files_.ensure<&FileGlob::offset>(fd).lock();
         const auto raw_offset =
             static_cast<std::uint64_t>(registers[1]) |
             (static_cast<std::uint64_t>(registers[2]) << 32U);
@@ -1453,13 +1433,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         case 0:
             break; // SEEK_SET
         case 1:
-            base = static_cast<std::int64_t>(file_offsets_[fd]);
+            base = static_cast<std::int64_t>(files_.ensure<&FileGlob::offset>(fd));
             break; // SEEK_CUR
         case 2: { // SEEK_END
-            if (virtual_block_descriptors_.contains(fd)) {
+            if (files_.has<&VnodeBackend::block_device>(fd)) {
                 base = static_cast<std::int64_t>(hfs::VolumeLayout::device_size(
                     hfs_volumes_.for_guest_path(
-                        file->second.lexically_relative(rootfs_).generic_string())));
+                        (*file).lexically_relative(rootfs_).generic_string())));
                 break;
             }
             const auto description = ensure_regular_file_open_description(fd);
@@ -1491,7 +1471,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::invalid_argument);
             return;
         }
-        file_offsets_[fd] = static_cast<std::uint64_t>(position);
+        files_.ensure<&FileGlob::offset>(fd) = static_cast<std::uint64_t>(position);
         const auto result = static_cast<std::uint64_t>(position);
         bsd_success(cpu, static_cast<std::uint32_t>(result),
             static_cast<std::uint32_t>(result >> 32U));
@@ -1695,16 +1675,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         int host_descriptor = -1;
         if (descriptor_form) {
             auto descriptor = registers[0];
-            if (const auto duplicate = duplicated_descriptors_.find(descriptor);
-                duplicate != duplicated_descriptors_.end()) {
-                descriptor = duplicate->second;
-            }
-            const auto found = file_descriptors_.find(descriptor);
-            if (found == file_descriptors_.end()) {
+
+            const auto found = files_.get<&VnodeBackend::path>(descriptor);
+            if (found == nullptr) {
                 bsd_error(cpu, bsd_support::bad_file_descriptor);
                 return;
             }
-            host = found->second;
+            host = (*found);
             if (const auto description =
                     ensure_regular_file_open_description(descriptor))
                 host_descriptor = description->host_descriptor();
@@ -2053,10 +2030,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
     case 339: // fstat64
     case 343: { // fstat64_extended
         auto descriptor = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(descriptor);
-            duplicate != duplicated_descriptors_.end()) {
-            descriptor = duplicate->second;
-        }
+
         const auto finish_extended_security = [&]() -> bool {
             if (number == 343 && registers[3] != 0 &&
                 !memory_.write32(registers[3], 0)) {
@@ -2065,8 +2039,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             }
             return true;
         };
-        if (const auto queue = kqueues_.find(descriptor);
-            queue != kqueues_.end()) {
+        if (const auto queue = files_.get<&KqueueBackend::queue>(descriptor);
+            queue != nullptr) {
             if (!write_guest_kqueue_stat(registers[1], 0, true)) {
                 bsd_error(cpu, bsd_support::bad_address);
             } else if (finish_extended_security()) {
@@ -2074,29 +2048,29 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             }
             return;
         }
-        if (const auto block = virtual_block_descriptors_.find(descriptor);
-            block != virtual_block_descriptors_.end()) {
+        if (const auto block = files_.get<&VnodeBackend::block_device>(descriptor);
+            block != nullptr) {
             if (!write_guest_device_stat64(
-                    registers[1], block->second.first, block->second.second)) {
+                    registers[1], (*block).first, (*block).second)) {
                 bsd_error(cpu, bsd_support::bad_address);
             } else if (finish_extended_security()) {
                 bsd_success(cpu, 0);
             }
             return;
         }
-        if (const auto bpf = bpf_descriptors_.find(descriptor);
-            bpf != bpf_descriptors_.end()) {
+        if (const auto bpf = files_.get<&SocketBackend::bpf>(descriptor);
+            bpf != nullptr) {
             if (!write_guest_device_stat64(
-                    registers[1], 32U + bpf->second->minor, true)) {
+                    registers[1], 32U + (*bpf)->minor, true)) {
                 bsd_error(cpu, bsd_support::bad_address);
             } else if (finish_extended_security()) {
                 bsd_success(cpu, 0);
             }
             return;
         }
-        if (const auto device = virtual_descriptors_.find(descriptor);
-            device != virtual_descriptors_.end()) {
-            const auto minor = virtual_character_device_minor(device->second);
+        if (const auto device = files_.get<&FileGlob::kind>(descriptor);
+            device != nullptr) {
+            const auto minor = virtual_character_device_minor((*device));
             if (!minor) {
                 bsd_error(cpu, bsd_support::bad_file_descriptor);
                 return;
@@ -2108,20 +2082,20 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             }
             return;
         }
-        const auto found = file_descriptors_.find(descriptor);
-        if (found == file_descriptors_.end()) {
+        const auto found = files_.get<&VnodeBackend::path>(descriptor);
+        if (found == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
         const auto description =
             ensure_regular_file_open_description(descriptor);
-        if (!write_guest_stat64(registers[1], found->second, true,
+        if (!write_guest_stat64(registers[1], (*found), true,
                 description ? description->host_descriptor() : -1)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
         if (number == 343 && registers[2] != 0U) {
-            const auto stored = query_hfs_named_attribute(found->second, true,
+            const auto stored = query_hfs_named_attribute((*found), true,
                 bsd::file_security::attribute_name);
             const auto error = bsd::file_security::GuestFileSecurity::copy_out(
                 memory_, registers[2], registers[3], stored);
@@ -2199,12 +2173,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
     }
     case 189: { // fstat
         auto descriptor = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(descriptor);
-            duplicate != duplicated_descriptors_.end()) {
-            descriptor = duplicate->second;
-        }
-        if (const auto queue = kqueues_.find(descriptor);
-            queue != kqueues_.end()) {
+
+        if (const auto queue = files_.get<&KqueueBackend::queue>(descriptor);
+            queue != nullptr) {
             if (!write_guest_kqueue_stat(registers[1], 0, false)) {
                 bsd_error(cpu, bsd_support::bad_address);
             } else {
@@ -2212,29 +2183,29 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             }
             return;
         }
-        if (const auto block = virtual_block_descriptors_.find(descriptor);
-            block != virtual_block_descriptors_.end()) {
+        if (const auto block = files_.get<&VnodeBackend::block_device>(descriptor);
+            block != nullptr) {
             if (!write_guest_device_stat(
-                    registers[1], block->second.first, block->second.second)) {
+                    registers[1], (*block).first, (*block).second)) {
                 bsd_error(cpu, bsd_support::bad_address);
             } else {
                 bsd_success(cpu, 0);
             }
             return;
         }
-        if (const auto bpf = bpf_descriptors_.find(descriptor);
-            bpf != bpf_descriptors_.end()) {
+        if (const auto bpf = files_.get<&SocketBackend::bpf>(descriptor);
+            bpf != nullptr) {
             if (!write_guest_device_stat(
-                    registers[1], 32U + bpf->second->minor, true)) {
+                    registers[1], 32U + (*bpf)->minor, true)) {
                 bsd_error(cpu, bsd_support::bad_address);
             } else {
                 bsd_success(cpu, 0);
             }
             return;
         }
-        if (const auto device = virtual_descriptors_.find(descriptor);
-            device != virtual_descriptors_.end()) {
-            const auto minor = virtual_character_device_minor(device->second);
+        if (const auto device = files_.get<&FileGlob::kind>(descriptor);
+            device != nullptr) {
+            const auto minor = virtual_character_device_minor((*device));
             if (!minor) {
                 bsd_error(cpu, bsd_support::bad_file_descriptor);
                 return;
@@ -2246,14 +2217,14 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             }
             return;
         }
-        const auto found = file_descriptors_.find(descriptor);
-        if (found == file_descriptors_.end()) {
+        const auto found = files_.get<&VnodeBackend::path>(descriptor);
+        if (found == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
         const auto description =
             ensure_regular_file_open_description(descriptor);
-        if (!write_guest_stat(registers[1], found->second, true,
+        if (!write_guest_stat(registers[1], (*found), true,
                 description ? description->host_descriptor() : -1)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;

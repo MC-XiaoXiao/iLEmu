@@ -97,7 +97,7 @@ void CompatibilityKernel::dispatch_bsd_fileport(
     }
     // fileport_makefd returns a descriptor with FD_CLOEXEC set. This is
     // distinct from SCM_RIGHTS, whose import path intentionally clears it.
-    descriptor_flags_[*descriptor] = 1U;
+    files_.ensure<&FileProc::flags>(*descriptor) = 1U;
     bsd_success(cpu, *descriptor);
 }
 

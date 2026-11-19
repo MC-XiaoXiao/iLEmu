@@ -61,13 +61,13 @@ CompatibilityKernel::kevent_source_state(
             .available = static_cast<std::uint32_t>(registration.data),
         };
     case filter_read:
-        if (const auto policy = network_policy_descriptors_.find(
+        if (const auto policy = files_.get<&VirtualDeviceBackend::network_policy>(
                 static_cast<std::uint32_t>(registration.ident));
-            policy != network_policy_descriptors_.end()) {
+            policy != nullptr) {
             return KeventSourceState {
-                .ready = policy->second->readable(),
+                .ready = (*policy)->readable(),
                 .available = static_cast<std::uint32_t>(registration.data),
-                .generation = policy->second->generation(),
+                .generation = (*policy)->generation(),
             };
         }
         return std::nullopt;

@@ -123,12 +123,12 @@ namespace {
 
 bool CompatibilityKernel::bpf_descriptor_readable(std::uint32_t fd) const
 {
-    const auto descriptor = bpf_descriptors_.find(fd);
-    if (descriptor == bpf_descriptors_.end() || !descriptor->second) {
+    const auto descriptor = files_.get<&SocketBackend::bpf>(fd);
+    if (descriptor == nullptr || !(*descriptor)) {
         return false;
     }
-    const std::lock_guard capture_lock { descriptor->second->capture_mutex };
-    return !descriptor->second->capture_queue.empty();
+    const std::lock_guard capture_lock { (*descriptor)->capture_mutex };
+    return !(*descriptor)->capture_queue.empty();
 }
 
 std::optional<SocketReceiveResult> CompatibilityKernel::receive_bpf_bytes(
@@ -136,12 +136,12 @@ std::optional<SocketReceiveResult> CompatibilityKernel::receive_bpf_bytes(
     std::span<const GuestReadVector> vectors)
 {
     SocketReceiveResult result;
-    const auto descriptor = bpf_descriptors_.find(fd);
-    if (descriptor == bpf_descriptors_.end() || !descriptor->second) {
+    const auto descriptor = files_.get<&SocketBackend::bpf>(fd);
+    if (descriptor == nullptr || !(*descriptor)) {
         return std::nullopt;
     }
 
-    auto& state = *descriptor->second;
+    auto& state = *(*descriptor);
     const std::lock_guard capture_lock { state.capture_mutex };
     if (state.capture_queue.empty()) {
         return std::nullopt;
@@ -202,8 +202,8 @@ std::optional<SocketReceiveResult> CompatibilityKernel::receive_bpf_bytes(
 bool CompatibilityKernel::write_bpf_bytes(
     Cpu& cpu, std::uint32_t fd, std::uint32_t address, std::uint32_t size)
 {
-    const auto descriptor = bpf_descriptors_.find(fd);
-    if (descriptor == bpf_descriptors_.end() || !descriptor->second) {
+    const auto descriptor = files_.get<&SocketBackend::bpf>(fd);
+    if (descriptor == nullptr || !(*descriptor)) {
         bsd_error(cpu, bsd_support::bad_file_descriptor);
         return true;
     }
@@ -225,10 +225,10 @@ bool CompatibilityKernel::write_bpf_bytes(
     bool header_complete = false;
     {
         const std::lock_guard capture_lock {
-            descriptor->second->capture_mutex
+            (*descriptor)->capture_mutex
         };
-        attached_interface = descriptor->second->interface_name;
-        header_complete = descriptor->second->header_complete;
+        attached_interface = (*descriptor)->interface_name;
+        header_complete = (*descriptor)->header_complete;
     }
     KernelSharedState::NetworkInterface interface;
     {
@@ -322,7 +322,7 @@ bool CompatibilityKernel::write_bpf_bytes(
 
     const auto timestamp = shared_state_->clock.wall_time();
     {
-        auto& capture_state = *descriptor->second;
+        auto& capture_state = *(*descriptor);
         const std::lock_guard capture_lock { capture_state.capture_mutex };
         if (capture_state.interface_name == attached_interface) {
             ++capture_state.received_packets;
@@ -343,15 +343,15 @@ bool CompatibilityKernel::write_bpf_bytes(
 
 bool CompatibilityKernel::ioctl_bpf_device(Cpu& cpu, std::uint32_t fd)
 {
-    const auto descriptor = bpf_descriptors_.find(fd);
-    if (descriptor == bpf_descriptors_.end()) {
+    const auto descriptor = files_.get<&SocketBackend::bpf>(fd);
+    if (descriptor == nullptr) {
         return false;
     }
 
     auto& registers = cpu.registers();
     const auto request = registers[1];
     const auto argument = registers[2];
-    auto& state = *descriptor->second;
+    auto& state = *(*descriptor);
     const auto read_scalar = [&]() { return memory_.read32(argument); };
     const auto write_scalar = [&](std::uint32_t value) {
         return memory_.write32(argument, value);

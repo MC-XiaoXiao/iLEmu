@@ -116,39 +116,15 @@ void CompatibilityKernel::release_process_mach_rights()
 void CompatibilityKernel::release_process_descriptors()
 {
     abandon_file_io();
-    file_descriptors_.clear();
-    regular_file_open_descriptions_.clear();
-    virtual_block_descriptors_.clear();
-    file_offsets_.clear();
-    file_status_flags_.clear();
-    descriptor_flags_.clear();
-    virtual_descriptors_.clear();
-    posix_semaphore_descriptors_.clear();
-    baseband_open_descriptions_.clear();
-    bpf_descriptors_.clear();
     cancel_workqueue_kevent_wait();
-    host_sockets_.clear();
     file_rename_effects_.clear();
-    wifi_driver_event_streams_.clear();
     if (!scheduled_wifi_driver_events_.empty()) {
         scheduled_wifi_driver_events_.clear();
         note_timer_deadline_transition();
     }
-    virtual_udp_sockets_.clear();
-    isolated_stream_sockets_.clear();
-    kernel_control_endpoints_.clear();
-    bound_socket_names_.clear();
-    listening_sockets_.clear();
-    unix_listener_states_.clear();
-    socket_options_.clear();
-    duplicated_descriptors_.clear();
-    system_event_filters_.clear();
-    apple80211_scan_delivered_.clear();
-    system_event_next_identifiers_.clear();
-    route_socket_states_.clear();
-    socket_pair_endpoints_.clear();
-    kqueues_.clear();
-    kqueue_events_.clear();
+    for (const auto fd : files_.descriptors())
+        static_cast<void>(release_file_descriptor(fd));
+    files_.clear_workqueue();
 }
 
 void CompatibilityKernel::notify_orphaned_process_groups(

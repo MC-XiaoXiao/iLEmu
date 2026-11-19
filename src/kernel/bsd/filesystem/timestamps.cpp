@@ -117,16 +117,13 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_timestamps(
 
     if (number == darwin::syscall::update_file_times_fd) {
         auto fd = registers[0];
-        if (const auto duplicate = duplicated_descriptors_.find(fd);
-            duplicate != duplicated_descriptors_.end()) {
-            fd = duplicate->second;
-        }
-        const auto descriptor = file_descriptors_.find(fd);
-        if (descriptor == file_descriptors_.end()) {
+
+        const auto descriptor = files_.get<&VnodeBackend::path>(fd);
+        if (descriptor == nullptr) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return true;
         }
-        host = descriptor->second;
+        host = (*descriptor);
         if (const auto description = ensure_regular_file_open_description(fd))
             host_descriptor = description->host_descriptor();
         target = "fd=" + std::to_string(fd);

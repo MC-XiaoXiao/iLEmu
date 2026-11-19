@@ -288,9 +288,9 @@ void CompatibilityKernel::clear_thread_pthread_state(std::size_t processor)
 {
     note_workqueue_kevent_transition();
     thread_working_directories_.erase(processor);
-    if (const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
-        queue != kqueues_.end()) {
-        for (auto& registration : queue->second)
+    if (const auto queue = files_.get<&KqueueBackend::queue>(darwin::kqueue::workqueue_descriptor);
+        queue != nullptr) {
+        for (auto& registration : (*queue))
             if (registration.workqueue_servicer == processor)
                 registration.workqueue_servicer.reset();
     }
@@ -761,9 +761,9 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                 return true;
             }
             if (const auto queue =
-                    kqueues_.find(darwin::kqueue::workqueue_descriptor);
-                queue != kqueues_.end()) {
-                for (auto& registration : queue->second)
+                    files_.get<&KqueueBackend::queue>(darwin::kqueue::workqueue_descriptor);
+                queue != nullptr) {
+                for (auto& registration : (*queue))
                     if (registration.workqueue_servicer == processor)
                         registration.workqueue_servicer.reset();
             }
@@ -781,8 +781,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                     bsd_error(cpu, bsd_support::bad_address);
                     return true;
                 }
-                kqueues_.try_emplace(darwin::kqueue::workqueue_descriptor,
-                    std::vector<KeventRegistration> { });
+                files_.insert<&KqueueBackend::queue>(darwin::kqueue::workqueue_descriptor,
+                    KernelSharedState::KnoteQueue { });
                 std::uint32_t errors = 0U;
                 for (std::uint32_t index = 0U; index < affinity; ++index) {
                     const auto value = wire.read(memory_, item_address +
