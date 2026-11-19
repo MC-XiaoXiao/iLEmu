@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "bsd/filesystem/fsevents.hpp"
 
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
@@ -259,6 +260,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
                     break;
                 }
                 const auto file = files_.find(watched_fd);
+                if (file != files_.end() && file->second.guest_path == bsd::fsevents_device_path &&
+                    (event.filter != filter_read || !file->second.description->fsevent_watch()))
+                    return error::invalid_argument;
                 if (file == files_.end() &&
                     !sockets_.contains(static_cast<int>(ident)) &&
                     !console_fds_.contains(static_cast<int>(ident)))
@@ -566,6 +570,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             const auto fd = static_cast<int>(ident);
             const auto file = files_.find(fd);
             if (file != files_.end()) {
+                if (const auto& watch = file->second.description->fsevent_watch()) {
+                    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+                    event.data = static_cast<std::int64_t>(watch->queue.size() + watch->dropped);
+                    ready = event.data != 0;
+                    source_generation = watch->generation;
+                    break;
+                }
                 const auto poll_event = static_cast<short>(
                     note->filter == filter_read ? POLLIN : POLLOUT);
                 pollfd status { file->second.descriptor(), poll_event, 0 };
@@ -744,6 +755,10 @@ std::optional<bool> Arm64DarwinKernel::select_ready(int fd,
                collect_kevents(*queue->second, 0, 1, now, frequency, true).first != 0;
     }
     if (const auto file = files_.find(fd); file != files_.end()) {
+        if (const auto& watch = file->second.description->fsevent_watch()) {
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            return interest == SelectInterest::Read && (watch->dropped || !watch->queue.empty());
+        }
         constexpr std::array<short, 3> poll_interests { POLLIN, POLLOUT, POLLPRI };
         const auto requested = poll_interests[static_cast<std::size_t>(interest)];
         const auto result_flags = interest == SelectInterest::Exception

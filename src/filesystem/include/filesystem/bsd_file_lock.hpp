@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace ilemu {
@@ -25,6 +26,8 @@ struct SemaphoreState;
 }
 
 namespace ilemu::bsd {
+
+struct FseventWatch;
 
 enum class AdvisoryLockKind : std::uint8_t {
     Shared,
@@ -87,6 +90,14 @@ public:
     }
     [[nodiscard]] int host_descriptor() const { return host_descriptor_; }
     [[nodiscard]] bool is_regular_file() const { return regular_file_; }
+    [[nodiscard]] const std::shared_ptr<FseventWatch>& fsevent_watch() const
+    {
+        return fsevent_watch_;
+    }
+    void set_fsevent_watch(std::shared_ptr<FseventWatch> watch)
+    {
+        fsevent_watch_ = std::move(watch);
+    }
     std::shared_ptr<PosixSharedMemoryObject> posix_shared_memory;
     std::shared_ptr<SemaphoreState> posix_semaphore;
     // ARM64 registration and mmap access hold KernelSharedState's VFS lock.
@@ -98,6 +109,7 @@ private:
     int host_descriptor_ { -1 };
     bool regular_file_ { false };
     std::weak_ptr<AdvisoryFileLockRegistry> lock_registry_;
+    std::shared_ptr<FseventWatch> fsevent_watch_;
 };
 
 class AdvisoryFileLockRegistry

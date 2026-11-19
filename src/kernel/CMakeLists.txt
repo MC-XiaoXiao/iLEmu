@@ -57,6 +57,7 @@ add_library(ilemu_kernel STATIC
 target_sources(ilemu_kernel PRIVATE
     arm64_darwin_kernel.cpp
     arm64_data_volume.cpp
+    arm64_fsevents.cpp
     arm64_filesystem.cpp
     arm64_guarded_descriptor.cpp
     arm64_kevent.cpp

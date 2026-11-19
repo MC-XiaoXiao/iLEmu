@@ -414,6 +414,7 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
     }
     collect_ready_mach_messages_locked(now, ready);
     collect_ready_kevents_locked(now, ready);
+    collect_ready_fsevents(ready);
     collect_ready_socket_reads(ready);
     collect_ready_socket_messages(ready);
     collect_ready_socket_accepts(ready);
@@ -438,6 +439,7 @@ void Arm64DarwinKernel::clear_semaphore_waits()
     clock_waits_.clear();
     kevent_waits_.clear();
     select_waits_.clear();
+    clear_fsevent_waits();
     socket_read_waits_.clear();
     socket_message_waits_.clear();
     socket_accept_waits_.clear();

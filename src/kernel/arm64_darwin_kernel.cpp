@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "bsd/filesystem/fsevents.hpp"
 #include "arm64_network_socket.hpp"
 #include "arm64_signal_context.hpp"
 #include "bsd/debug/tracing.hpp"
@@ -549,6 +550,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
         }
         return ReturnValue::failure(error::bad_file_descriptor);
     }
+    if (found->second.guest_path == bsd::fsevents_device_path)
+        return read_fsevents(found->second, address, length, positioned);
     if (length > maximum_io_size || offset > std::numeric_limits<off_t>::max())
         return ReturnValue::failure(error::invalid_argument);
     if (!memory_.accessible(address, length, MemoryPermission::Write))

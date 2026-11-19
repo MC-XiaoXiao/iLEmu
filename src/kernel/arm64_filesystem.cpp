@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "bsd/filesystem/fsevents.hpp"
 
 #include "bsd/hfs_disk_device.hpp"
 #include "bsd/security/sandbox.hpp"
@@ -400,6 +401,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::setattrlist(const Arguments& a
     current.change_time = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
     static_cast<void>(shared_state_->guest_file_generation_registry->publish(
         host, GuestFileMutationKind::Metadata));
+    publish_fsevent_locked(bsd::FseventType::StatChanged, *metadata);
     shared_state_->note_io_event_transition();
     return { };
 }
@@ -797,6 +799,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_file_flags(
         if (!linked.empty()) {
             static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
                 linked, descriptor, GuestFileMutationKind::Metadata));
+            publish_fsevent_locked(bsd::FseventType::StatChanged, *metadata);
         }
     }
     {

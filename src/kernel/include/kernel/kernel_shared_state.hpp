@@ -2450,6 +2450,8 @@ struct KernelSharedState {
     std::mutex file_rename_completions_mutex;
     std::deque<std::shared_ptr<PendingFileRename>> file_rename_completions;
     std::shared_ptr<HostFileMappingPreparer> file_mapping_preparer;
+    // The filesystem mutex serializes cloning, publishing and reading.
+    std::vector<std::weak_ptr<bsd::FseventWatch>> fsevent_watchers;
 };
 
 // Queue mutations are protected by KernelSharedState::socket_mutex. Queue

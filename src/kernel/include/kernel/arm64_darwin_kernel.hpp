@@ -43,6 +43,7 @@ struct ProcessContext;
 struct XnuTaskStatistics;
 struct Arm64SpawnResult;
 namespace task_mig { class SpawnWatchports; }
+namespace bsd { enum class FseventType : std::uint32_t; }
 namespace bsd::sandbox { class SeatbeltProfile; }
 
 struct Arm64ShutdownRequest {
@@ -417,6 +418,22 @@ private:
     ReturnValue filesystem_control(const Arguments& args);
     ReturnValue setattrlist(const Arguments& args);
     ReturnValue file_protection(std::uint32_t operation, const Arguments& args);
+    ReturnValue fsevents_ioctl(const OpenFile& file, const Arguments& args);
+    ReturnValue read_fsevents(const OpenFile& file, std::uint64_t address,
+        std::uint64_t length, bool positioned);
+    ReturnValue copy_fsevents_locked(bsd::FseventWatch& watch,
+        std::uint64_t address, std::uint64_t length);
+    void collect_ready_fsevents(std::vector<Arm64ThreadWake>& ready);
+    void clear_fsevent_waits();
+    void publish_fsevent_locked(bsd::FseventType type, const hfs::Metadata& vnode,
+        const hfs::Metadata* destination = nullptr);
+    void publish_file_fsevent_locked(bsd::FseventType type,
+        const std::filesystem::path& host, bool follow, int descriptor = -1);
+    struct FseventReadWait {
+        std::weak_ptr<bsd::FseventWatch> watch;
+        std::uint64_t address;
+        std::uint64_t length;
+    };
     ReturnValue static_content_hint(int fd);
     [[nodiscard]] bool guest_vnode_allows(
         const hfs::Metadata& metadata, std::uint32_t mode) const;
@@ -589,6 +606,7 @@ private:
     };
     std::map<std::pair<std::uint32_t, std::uint32_t>, SignalSource> signal_sources_;
     ThreadStateQuery thread_state_query_;
+    std::map<std::uint32_t, FseventReadWait> fsevent_read_waits_;
 };
 
 struct Arm64SpawnResult {

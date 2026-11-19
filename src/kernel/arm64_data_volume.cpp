@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "bsd/filesystem/fsevents.hpp"
 
 #include "bsd/hfs_disk_device.hpp"
 #include "bsd/filesystem/guest_file_security.hpp"
@@ -631,9 +632,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     auto& update = shared_state_->hfs_metadata_overrides[metadata->host_identity];
     update.observe(hfs_metadata_.query(live, follow, false, descriptor).value_or(*metadata));
     update.change_time = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
-    if (!linked.empty())
+    if (!linked.empty()) {
         static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
             linked, descriptor, GuestFileMutationKind::Metadata));
+        publish_fsevent_locked(bsd::FseventType::SetAttribute, *metadata);
+    }
     shared_state_->note_io_event_transition();
     return { };
 }
@@ -945,7 +948,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     auto where = host;
     Descriptor descriptor;
     bool filesystem_vnode = false;
-    if (const auto disk = bsd::hfs_disk::partition(guest.generic_string());
+    if (guest == bsd::fsevents_device_path) {
+        if (process_->effective_uid != 0)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (exclusive)
+            return ReturnValue::failure(error::file_exists);
+        if ((guest_flags & open_directory) != 0)
+            return ReturnValue::failure(error::not_directory);
+        if (const auto status = check_open(bsd::fsevents_node_mode))
+            return ReturnValue::failure(status);
+        OpenFile opened { shared_state_->advisory_file_locks->open(0, -1), host,
+            std::string(bsd::fsevents_device_path), OpenFileStatusFlags { guest_flags },
+            (guest_flags & flags::close_on_exec) != 0 };
+        return install_open_file(fd, std::move(opened), false, target_fd < 0);
+    } else if (const auto disk = bsd::hfs_disk::partition(guest.generic_string());
         disk && hfs_volumes_.for_mounted_device(disk->block_name())
                         .mounted_device == disk->block_name()) {
         if (exclusive)
@@ -1069,6 +1085,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
                                 : GuestFileMutationKind::Truncate));
             if (!created)
                 memory_.reflect_file_descriptor_truncate(descriptor.get(), 0);
+            publish_file_fsevent_locked(created ? bsd::FseventType::CreateFile
+                                                : bsd::FseventType::ContentModified,
+                host, true, descriptor.get());
         }
     }
     if (!descriptor)
@@ -1118,6 +1137,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
         static_cast<void>(shared_state_->guest_file_generation_registry
                 ->publish_descriptor(opened.path, opened.descriptor(),
                     GuestFileMutationKind::Truncate));
+        publish_file_fsevent_locked(bsd::FseventType::ContentModified,
+            opened.path, true, opened.descriptor());
     }
     files_.insert_or_assign(fd, std::move(opened));
     if (retire_kevents)
@@ -1278,6 +1299,7 @@ void Arm64DarwinKernel::collect_ready_file_locks(
         }
         ReturnValue result;
         if (wait.opening) {
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
             const auto fd = available_descriptor();
             result = fd >= 0
                          ? install_open_file(fd, std::move(*wait.opening), wait.truncate)
@@ -1374,6 +1396,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::disk_ioctl(
     const auto file = files_.find(signed_word(args[0]));
     if (file == files_.end())
         return ReturnValue::failure(error::inappropriate_ioctl);
+    if (file->second.guest_path == bsd::fsevents_device_path)
+        return fsevents_ioctl(file->second, args);
     const auto disk = bsd::hfs_disk::partition(file->second.guest_path);
     if (!disk || file->second.path != disk->backing(rootfs_))
         return ReturnValue::failure(error::inappropriate_ioctl);
@@ -1467,6 +1491,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
         if (file == files_.end()) {
             if (console == console_fds_.end() || console->second == 0)
                 return ReturnValue::failure(error::bad_file_descriptor);
+        } else if (file->second.guest_path == bsd::fsevents_device_path) {
+            return ReturnValue::failure((file->second.status_flags & flags::access_mode) ==
+                    flags::read_only ? error::bad_file_descriptor : error::io);
         } else if (file->second.description->posix_shared_memory ||
                    file->second.description->posix_semaphore) {
             return ReturnValue::failure(error::not_supported);
@@ -1552,6 +1579,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
         static_cast<void>(
             shared_state_->guest_file_generation_registry->publish_descriptor(
                 opened.path, host_fd, GuestFileMutationKind::Write));
+        if (!shared_state_->fsevent_watchers.empty()) {
+            const auto path = linked_descriptor_path(host_fd);
+            if (writable_guest_path(path))
+                publish_file_fsevent_locked(bsd::FseventType::ContentModified,
+                    path, true, host_fd);
+        }
     }
     return { .first = static_cast<std::uint64_t>(count) };
 }
@@ -1583,6 +1616,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_vnode_times_locked(
     if (!linked_path.empty()) {
         static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
             linked_path, fd, GuestFileMutationKind::Metadata));
+        publish_file_fsevent_locked(bsd::FseventType::StatChanged, linked_path, true, fd);
     }
     shared_state_->note_io_event_transition();
     return { };
@@ -1825,6 +1859,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
                 return ReturnValue::failure(file_error());
             static_cast<void>(registry->publish(
                 destination, GuestFileMutationKind::InstallReplace));
+            publish_file_fsevent_locked(bsd::FseventType::CreateFile, destination, false);
             return { };
         }
 
@@ -1838,6 +1873,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             }
         }
         struct stat before { };
+        const auto event_source = shared_state_->fsevent_watchers.empty() ? std::nullopt
+            : guest_vnode_metadata_locked(host, false);
+        auto event_target = event_source ? guest_vnode_metadata_locked(destination, false)
+                                         : std::nullopt;
+        if (event_source && !event_target) {
+            event_target.emplace();
+            event_target->host_path = destination;
+        }
         if (::fstatat(source_fd, source_name, &before, AT_SYMLINK_NOFOLLOW) !=
                 0 ||
             ::renameat(source_fd, source_name, target_fd, target_name) != 0) {
@@ -1848,6 +1891,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         } else {
             registry->publish_rename(host, destination);
         }
+        if (event_source)
+            publish_fsevent_locked(bsd::FseventType::Rename, *event_source, &*event_target);
         return { };
     }
 
@@ -1935,9 +1980,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         const auto* name = anchor->name.c_str();
         switch (number) {
         case 10: // unlink
-        case 137: // rmdir
+        case 137: { // rmdir
             if (host == rootfs_ / "private/var")
                 return ReturnValue::failure(error::device_busy);
+            const auto removed = shared_state_->fsevent_watchers.empty() ? std::nullopt
+                : guest_vnode_metadata_locked(host, false);
             if (::unlinkat(parent, name, number == 137 ? AT_REMOVEDIR : 0) != 0)
                 return ReturnValue::failure(file_error());
             if (number == 137)
@@ -1945,7 +1992,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             else
                 static_cast<void>(
                     registry->publish(host, GuestFileMutationKind::Unlink));
+            if (removed)
+                publish_fsevent_locked(bsd::FseventType::Delete, *removed);
             return { };
+        }
         case 57: { // symlink
             const auto target = memory_.read_c_string(args[0], pathname_size);
             if (!target)
@@ -1956,6 +2006,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             // used.
             static_cast<void>(
                 registry->publish(host, GuestFileMutationKind::InstallReplace));
+            publish_file_fsevent_locked(bsd::FseventType::CreateFile, host, false);
             return { };
         }
         case 136: // mkdir
@@ -1967,6 +2018,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
                 create_file_metadata(host, opened.get(), S_IFDIR,
                     static_cast<std::uint32_t>(args[1]));
             registry->publish_subtree_create(host);
+            publish_file_fsevent_locked(bsd::FseventType::CreateDirectory,
+                host, false, opened.get());
             return { };
         default:
             if (owner_no_follow) {
@@ -1995,6 +2048,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         memory_.reflect_file_descriptor_truncate(host_fd, args[1]);
         static_cast<void>(registry->publish_descriptor(
             host, host_fd, GuestFileMutationKind::Truncate));
+        if (!shared_state_->fsevent_watchers.empty()) {
+            const auto event_path = descriptor_form ? linked_descriptor_path(host_fd) : host;
+            if (writable_guest_path(event_path))
+                publish_file_fsevent_locked(bsd::FseventType::ContentModified,
+                    event_path, true, host_fd);
+        }
         return { };
     }
 
@@ -2058,6 +2117,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             update.observe(*after);
     }
     update.change_time = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
+    if (!shared_state_->fsevent_watchers.empty()) {
+        const auto event_path = descriptor_form ? linked_descriptor_path(host_fd) : host;
+        if (writable_guest_path(event_path))
+            publish_file_fsevent_locked(change_owner ? bsd::FseventType::ChangeOwner
+                                                     : bsd::FseventType::StatChanged,
+                event_path, !link_vnode, host_fd);
+    }
     shared_state_->note_io_event_transition();
     return { };
 }
