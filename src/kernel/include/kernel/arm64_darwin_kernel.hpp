@@ -39,6 +39,7 @@ struct Arm64SocketDescription;
 struct ProcessContext;
 struct XnuTaskStatistics;
 struct Arm64SpawnResult;
+namespace task_mig { class SpawnWatchports; }
 
 struct Arm64ShutdownRequest {
     static constexpr std::uint32_t halt = 0x08U; // RB_HALT
@@ -173,6 +174,7 @@ private:
         std::map<int, std::shared_ptr<Kqueue>> kqueues;
         std::map<int, DarwinFileGuard> guards;
         std::map<int, std::uint32_t> extra_descriptor_flags;
+        std::shared_ptr<task_mig::SpawnWatchports> watchports;
 
         void exchange_with(Arm64DarwinKernel& kernel) noexcept;
     };

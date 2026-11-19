@@ -11,7 +11,10 @@
 #include "kernel/kernel_mach_task_identity.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/kevent_notifications.hpp"
+#include "mach/mig_wire_abi.hpp"
 #include "mach/support.hpp"
+#include "mach/task/spawn_watchports.hpp"
+#include "mach/transport/port_copyin.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -38,6 +41,44 @@ namespace {
         process.saved_uid = process.effective_uid;
         process.saved_gid = process.effective_gid;
         process.credentials_changed = false;
+    }
+
+    std::uint32_t capture_spawn_watchports(
+        const std::shared_ptr<KernelSharedState>& state, std::uint32_t caller,
+        const Arm64SpawnAttributes& attributes,
+        std::shared_ptr<task_mig::SpawnWatchports>& watchports)
+    {
+        if (!attributes.mac_extensions.empty())
+            return error::not_supported;
+        if (attributes.port_actions.empty())
+            return 0;
+
+        try {
+            // Darwin 13 copies every supplied send right, but only binds
+            // importance watch ports when this spawn selects adaptive policy.
+            auto held = attributes.process_type == DarwinProcessType::AdaptiveDaemon
+                ? std::make_shared<task_mig::SpawnWatchports>(state)
+                : nullptr;
+            const std::lock_guard lock { state->mach_mutex };
+            const mach_transport::PortCopyin copyin { *state, caller };
+            for (const auto& action : attributes.port_actions) {
+                if (action.kind != Arm64SpawnPortAction::Kind::Watch)
+                    return error::not_supported;
+                if (action.port_name == xnu::ipc::null_name ||
+                    action.port_name == xnu::ipc::dead_name)
+                    continue;
+                const auto right = copyin.capture(action.port_name,
+                    darwin::mig_wire::disposition_copy_send, 0);
+                if (!right)
+                    return error::invalid_argument;
+                if (held && right->right == xnu::ipc::Right::Send)
+                    held->append_locked(right->object);
+            }
+            watchports = std::move(held);
+            return 0;
+        } catch (const std::bad_alloc&) {
+            return error::no_memory;
+        }
     }
 }
 
@@ -95,6 +136,9 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
     const Arm64SpawnAttributes& attributes, bool replacing)
 {
     auto prepared = duplicate_process_files(replacing);
+    if (const auto status = capture_spawn_watchports(
+            shared_state_, pid(), attributes, prepared->watchports))
+        return { nullptr, status };
 
     // File actions use the same descriptor operations as a running kernel.
     // Stage them on duplicates so failures preserve the original exec table.
@@ -215,9 +259,6 @@ std::uint32_t Arm64DarwinKernel::prepare_exec(
     prepared_exec_files_.reset();
     if (!request.replace)
         return error::invalid_argument;
-    if (!request.attributes.port_actions.empty() ||
-        !request.attributes.mac_extensions.empty())
-        return error::not_supported;
 
     auto prepared = prepare_process_files(request.attributes, true);
     prepared_exec_files_ = std::move(prepared.descriptors);
@@ -229,6 +270,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     if (!prepared_exec_files_)
         throw std::logic_error("no prepared ARM64 exec descriptor table");
 
+    auto watchports = std::move(prepared_exec_files_->watchports);
     prepared_exec_files_->exchange_with(*this);
     prepared_exec_files_.reset();
     kevent_waits_.clear();
@@ -248,6 +290,8 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
 
     std::lock_guard lock { shared_state_->mach_mutex };
     kernel_iokit::graphics::retire_arm64_devices_locked(*shared_state_, pid());
+    if (watchports)
+        watchports->apply_locked(pid());
     std::vector<std::uint32_t> obsolete;
     const auto& registry = shared_state_->task_thread_port_objects;
     if (const auto task = registry.find(process_->pid);
@@ -268,9 +312,6 @@ Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,
 {
     if (request.replace || child_pid < 2U || child_pid == process_->pid)
         return { nullptr, error::invalid_argument };
-    if (!request.attributes.port_actions.empty() ||
-        !request.attributes.mac_extensions.empty())
-        return { nullptr, error::not_supported };
 
     auto prepared = prepare_process_files(request.attributes, false);
     if (prepared.error != 0)
@@ -283,6 +324,8 @@ Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,
         result.kernel->update_process_image(request);
         const std::lock_guard lock { shared_state_->mach_mutex };
         ++shared_state_->process_kevent_states[process_->pid].fork_generation;
+        if (prepared.descriptors->watchports)
+            prepared.descriptors->watchports->apply_locked(child_pid);
     }
     return result;
 }

@@ -12,6 +12,7 @@
 #include "kernel/kernel.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/application_path.hpp"
+#include "../../mach/task/spawn_watchports.hpp"
 #include "../../mach/transport/message_trace.hpp"
 #include "../../mach/support.hpp"
 
@@ -64,37 +65,12 @@ namespace {
         std::uint32_t which { };
     };
 
-    // Copy-in holds survive asynchronous image preparation. Pending image
-    // callbacks are retired outside mach_mutex; their final owner releases the
-    // copied send references even when preparation fails or is canceled.
-    class SpawnWatchports {
-    public:
-        explicit SpawnWatchports(std::shared_ptr<KernelSharedState> state)
-            : state_ { std::move(state) } { }
-        SpawnWatchports(const SpawnWatchports&) = delete;
-        SpawnWatchports& operator=(const SpawnWatchports&) = delete;
-        ~SpawnWatchports()
-        {
-            std::lock_guard lock { state_->mach_mutex };
-            for (const auto object : objects)
-                mach_support::release_kernel_send_right_locked(*state_, object);
-        }
-        void append_locked(std::uint32_t object)
-        {
-            objects.push_back(object);
-            mach_support::retain_kernel_send_right_locked(*state_, object);
-        }
-        std::vector<std::uint32_t> objects;
-    private:
-        std::shared_ptr<KernelSharedState> state_;
-    };
-
     struct PosixSpawnAttributes {
         bool setexec { };
         bool start_suspended { };
         CompatibilityKernel::SpawnAttributes task;
         std::vector<SpawnPortAction> port_actions;
-        std::shared_ptr<SpawnWatchports> watchports;
+        std::shared_ptr<task_mig::SpawnWatchports> watchports;
     };
 
     std::optional<std::vector<std::string>> read_string_vector(
@@ -226,7 +202,7 @@ namespace {
         if (std::none_of(attributes.port_actions.begin(), attributes.port_actions.end(),
                 [](const auto& action) { return action.type == 3U; }))
             return true;
-        auto held = std::make_shared<SpawnWatchports>(state);
+        auto held = std::make_shared<task_mig::SpawnWatchports>(state);
         bool valid = true;
         {
             std::lock_guard lock { state->mach_mutex };
@@ -254,19 +230,7 @@ namespace {
         if (!attributes.watchports)
             return;
         std::lock_guard lock { state.mach_mutex };
-        const auto& policy = *state.processes.at(target).execution_policy;
-        if (policy.type() != DarwinProcessType::AdaptiveDaemon)
-            return;
-        for (const auto object : attributes.watchports->objects) {
-            const auto port = state.mach_port_objects.lookup(object);
-            if (port && port->importance->set_watch_task(policy.importance())) {
-                try {
-                    state.mach_importance_watch_tasks.insert_or_assign(object, target);
-                } catch (const std::bad_alloc&) {
-                    // Optional dispatch metadata must not fail a native spawn.
-                }
-            }
-        }
+        attributes.watchports->apply_locked(target);
     }
 
     std::uint32_t apply_special_port_actions(KernelSharedState& state,
