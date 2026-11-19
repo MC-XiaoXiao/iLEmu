@@ -5,6 +5,7 @@
 // Return guest process metadata and resource-information records.
 
 #include "kernel/kernel.hpp"
+#include "../security/sandbox.hpp"
 #include "../../mach/task/trace_memory.hpp"
 #include "information.hpp"
 
@@ -22,6 +23,10 @@
 namespace ilemu {
 
 namespace {
+    // Internal memorystatus state, outside the proc_dirtycontrol flags that
+    // the caller may set or read.
+    constexpr std::uint32_t dirty_termination_requested = 0x8000'0000U;
+
     std::uint32_t execution_policy_flags(const ProcessExecutionPolicy& policy)
     {
         using namespace darwin::proc_info;
@@ -168,6 +173,7 @@ kernel_bsd::process_information::dirty_control(KernelSharedState& state,
     using namespace darwin::proc_info;
     std::uint32_t error { };
     std::uint32_t result { };
+    std::uint32_t signal { };
     const std::lock_guard lock { state.mach_mutex };
     const auto target = target_pid > 0
         ? state.processes.find(static_cast<std::uint32_t>(target_pid))
@@ -200,12 +206,19 @@ kernel_bsd::process_information::dirty_control(KernelSharedState& state,
                 error = darwin::error::operation_not_permitted;
             else if (!(record.dirty_tracking_flags & dirty_track))
                 error = darwin::error::invalid_argument;
+            else if (flags != 0U &&
+                     (record.dirty_tracking_flags & dirty_termination_requested))
+                error = darwin::error::device_busy;
             else {
                 auto& dirty = self ? record.dirty_self : record.dirty_shutdown;
                 if (dirty == (flags != 0U))
                     error = darwin::error::already_in_progress;
-                else
+                else {
                     dirty = flags != 0U;
+                    if (self && !dirty &&
+                        (record.dirty_tracking_flags & dirty_termination_requested))
+                        signal = darwin::signal::kill;
+                }
             }
             break;
         case dirty_control_get:
@@ -231,7 +244,42 @@ kernel_bsd::process_information::dirty_control(KernelSharedState& state,
             break;
         }
     }
-    return { result, error };
+    return { result, error, signal };
+}
+
+kernel_bsd::process_information::TerminationRequest
+kernel_bsd::process_information::request_termination(KernelSharedState& state,
+    const ProcessContext& caller, std::int32_t target_pid)
+{
+    namespace error = darwin::error;
+    if (target_pid <= 0)
+        return { 0, error::invalid_argument };
+
+    const std::lock_guard lock { state.mach_mutex };
+    const auto pid = static_cast<std::uint32_t>(target_pid);
+    const auto target = state.processes.find(pid);
+    if (target == state.processes.end() || target->second.exited)
+        return { 0, error::no_such_process };
+
+    auto& record = target->second;
+    // Darwin 13 proc_terminate uses cansignal(SIGKILL). The target's saved
+    // UID remains relevant after it changes its effective UID.
+    const auto saved = record.saved_uid.value_or(record.effective_uid);
+    const auto matches = [&](std::uint32_t uid) {
+        return uid == record.uid || uid == saved;
+    };
+    if (pid == caller.pid ||
+        (caller.effective_uid != 0 && !matches(caller.uid) &&
+            !matches(caller.effective_uid)) ||
+        bsd::sandbox::enforce_locked(state, caller.pid,
+            { .operation = "signal", .signal_self = false }) != 0) {
+        return { 0, error::operation_not_permitted };
+    }
+
+    record.dirty_tracking_flags |= dirty_termination_requested;
+    const auto clean = (record.dirty_tracking_flags & darwin::proc_info::dirty_track)
+        && !record.dirty_self && !record.dirty_shutdown;
+    return { clean ? darwin::signal::kill : darwin::signal::terminate, 0 };
 }
 
 bool CompatibilityKernel::dispatch_bsd_process_information(
@@ -273,17 +321,17 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
     const auto output_size = registers[6];
 
     if (call == darwin::proc_info::call_dirty_control) {
-        const auto [result, error] = kernel_bsd::process_information::dirty_control(
+        const auto control = kernel_bsd::process_information::dirty_control(
             *shared_state_, process_, target_pid, flavor, registers[3]);
         output_.write("[process] dirty-control caller=" + std::to_string(process_.pid) +
                       " target=" + std::to_string(target_pid) +
                       " operation=" + std::to_string(flavor) +
                       " flags=" + std::to_string(registers[3]) +
-                      " result=" + std::to_string(error) + "\n");
-        if (error != 0U)
-            bsd_error(cpu, error);
+                      " result=" + std::to_string(control.error) + "\n");
+        if (control.error != 0U)
+            bsd_error(cpu, control.error);
         else
-            bsd_success(cpu, result);
+            bsd_success(cpu, control.result);
         return true;
     }
 

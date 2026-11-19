@@ -15,11 +15,22 @@ namespace ilemu::kernel_bsd::process_information {
 struct DirtyControlResult {
     std::uint32_t result;
     std::uint32_t error;
+    std::uint32_t signal { };
 };
 
 [[nodiscard]] DirtyControlResult dirty_control(KernelSharedState& state,
     const ProcessContext& caller, std::int32_t target_pid, std::uint32_t flavor,
     std::uint32_t flags);
+
+struct TerminationRequest {
+    std::uint32_t signal;
+    std::uint32_t error;
+};
+
+// Check permission and mark the live guest task for sudden termination.
+// The caller delivers the returned signal through its process runtime.
+[[nodiscard]] TerminationRequest request_termination(KernelSharedState& state,
+    const ProcessContext& caller, std::int32_t target_pid);
 
 void encode_short_bsd_info(
     std::span<std::byte, darwin::proc_info::short_bsd_info_size> output,

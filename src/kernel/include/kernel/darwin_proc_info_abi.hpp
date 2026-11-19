@@ -17,6 +17,7 @@ namespace ilemu::darwin::proc_info {
 inline constexpr std::uint32_t syscall_number = 336U;
 
 inline constexpr std::uint32_t call_pid_info = 2U;
+inline constexpr std::uint32_t call_terminate = 7U;
 inline constexpr std::uint32_t call_dirty_control = 8U;
 inline constexpr std::uint32_t dirty_control_track = 1U;
 inline constexpr std::uint32_t dirty_control_set = 2U;

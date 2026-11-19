@@ -23,11 +23,26 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
     namespace info = kernel_bsd::process_information;
 
     const auto pid = static_cast<std::uint32_t>(args[1]);
+    const auto target_pid = std::bit_cast<std::int32_t>(pid);
+    const auto call = static_cast<std::uint32_t>(args[0]);
     const auto flavor = static_cast<std::uint32_t>(args[2]);
-    if (static_cast<std::uint32_t>(args[0]) == call_dirty_control) {
+    if (call == call_terminate) {
+        Arm64ProcessSignal request { 0, { pid }, std::nullopt };
+        const auto result =
+            info::request_termination(*shared_state_, *process_, target_pid);
+        if (result.error)
+            return ReturnValue::failure(result.error);
+        request.number = result.signal;
+        pending_process_signal_ = std::move(request);
+        return { result.signal };
+    }
+    if (call == call_dirty_control) {
         const auto result = info::dirty_control(*shared_state_, *process_,
-            std::bit_cast<std::int32_t>(pid), flavor,
-            static_cast<std::uint32_t>(args[3]));
+            target_pid, flavor, static_cast<std::uint32_t>(args[3]));
+        if (result.signal != 0) {
+            pending_process_signal_ =
+                Arm64ProcessSignal { result.signal, { pid }, std::nullopt };
+        }
         return result.error ? ReturnValue::failure(result.error)
                             : ReturnValue { result.result };
     }

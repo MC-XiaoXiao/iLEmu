@@ -426,6 +426,7 @@ namespace signal {
     inline constexpr std::uint32_t segmentation_fault = 11;
     inline constexpr std::uint32_t bad_system_call = 12;
     inline constexpr std::uint32_t broken_pipe = 13;
+    inline constexpr std::uint32_t terminate = 15;
     inline constexpr std::uint32_t urgent = 16;
     inline constexpr std::uint32_t stop = 17;
     inline constexpr std::uint32_t terminal_stop = 18;
