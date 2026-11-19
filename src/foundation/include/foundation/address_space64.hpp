@@ -33,6 +33,7 @@ public:
     [[nodiscard]] bool inherit(
         std::uint64_t address, std::uint64_t size, VmInheritance inheritance);
     [[nodiscard]] std::unique_ptr<AddressSpace64> clone();
+    [[nodiscard]] std::unique_ptr<AddressSpace64> borrow_for_vfork();
 
     // Share physical pages with another guest mapping or a device consumer.
     [[nodiscard]] std::optional<std::vector<std::shared_ptr<GuestPageBacking>>>
@@ -95,12 +96,7 @@ public:
         std::span<const std::byte> expected,
         std::span<const std::byte> desired);
 
-    [[nodiscard]] std::uint64_t executable_generation() const noexcept
-    {
-        return executable_generation_.load(std::memory_order_acquire) +
-               shared_executable_generation_.load(std::memory_order_acquire) +
-               GuestPageBacking::shared_execution_generation();
-    }
+    [[nodiscard]] std::uint64_t executable_generation() const noexcept;
 
 private:
     struct Page {
@@ -123,6 +119,23 @@ private:
         std::shared_ptr<GuestFileBacking> backing;
     };
 
+    struct MappingState {
+        VmMap64 map;
+        std::map<std::uint64_t, FileMapping> files;
+        mutable PageMap pages;
+        std::map<std::uint64_t, SharedMapping> shared_mappings;
+        // A fork family locks shared backing bytes after locking its local map.
+        std::shared_ptr<std::mutex> fork_mutex;
+        // vfork facades share the whole map and serialize metadata/bytes here.
+        std::unique_ptr<std::mutex> vfork_mutex;
+        std::atomic<std::uint64_t> executable_generation { 1 };
+    };
+    struct MappingLock {
+        std::unique_lock<std::mutex> facade;
+        std::unique_lock<std::mutex> vfork;
+    };
+
+    [[nodiscard]] MappingLock lock_mappings() const;
     [[nodiscard]] bool map_locked(std::uint64_t start, std::uint64_t end,
         MemoryPermission permissions, MappingMode mode,
         VmMappingAttributes attributes,
@@ -146,15 +159,14 @@ private:
     [[nodiscard]] bool write_checked(std::uint64_t address,
         std::span<const std::byte> data, MemoryPermission access);
     void invalidate_executable() noexcept;
+    [[nodiscard]] static std::uint64_t next_executable_generation() noexcept;
 
     mutable std::mutex mutex_;
-    VmMap64 vm_map_;
-    std::map<std::uint64_t, FileMapping> file_mappings_;
-    mutable PageMap pages_;
-    std::map<std::uint64_t, SharedMapping> shared_mappings_;
-    // A fork family locks shared backing bytes after locking its local map.
-    std::shared_ptr<std::mutex> shared_pages_mutex_;
-    std::atomic<std::uint64_t> executable_generation_ { 1 };
+    std::shared_ptr<MappingState> mappings_ {
+        std::make_shared<MappingState>()
+    };
+    std::uint64_t image_generation_ { 1 };
+    static std::atomic<std::uint64_t> executable_generation_source_;
     static std::atomic<std::uint64_t> shared_executable_generation_;
 };
 
