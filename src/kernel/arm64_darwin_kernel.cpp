@@ -1,0 +1,1064 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "kernel/arm64_darwin_kernel.hpp"
+
+#include "foundation/address_space64.hpp"
+#include "foundation/code_signature.hpp"
+#include "foundation/cpu64.hpp"
+#include "foundation/output.hpp"
+#include "foundation/rootfs_path_resolver.hpp"
+#include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_sysctl.hpp"
+#include "kernel/mach_clock_abi.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <type_traits>
+#include <unistd.h>
+#include <vector>
+
+namespace ilemu {
+namespace {
+    namespace error = darwin::error;
+    namespace mach = darwin::mach;
+    namespace ipc = xnu::ipc;
+    namespace open_flag = darwin::open_flag;
+    namespace fcntl_command = darwin::fcntl_command;
+
+    constexpr std::uint32_t carry_flag = 1U << 29U;
+    constexpr std::uint32_t platform_trap = 0x80000000U;
+    constexpr std::uint32_t no_syscall = 78;
+    constexpr std::size_t maximum_io_size = 16U * 1024U * 1024U;
+    constexpr std::size_t pathname_size = 1024;
+    constexpr int maximum_file_descriptors = 1024;
+    constexpr std::uint32_t vm_protection_failure = 2;
+    constexpr std::uint32_t readonly_filesystem = 30;
+    constexpr std::uint32_t symlink_loop = 62;
+    constexpr std::uint32_t error_bad_executable = 85;
+    constexpr std::uint32_t open_no_follow = 0x0100;
+    constexpr std::uint32_t open_directory = 0x100000;
+    constexpr std::uint32_t map_shared = 0x0001;
+    constexpr std::uint32_t map_private = 0x0002;
+    constexpr std::uint32_t map_fixed = 0x0010;
+    constexpr std::uint32_t map_anonymous = 0x1000;
+    constexpr std::uint32_t all_protections = 7;
+    constexpr std::uint32_t vm_protection_copy = 0x10U;
+    constexpr std::uint64_t guest_page_size = 16U * 1024U;
+    constexpr std::uint64_t page_mask = guest_page_size - 1U;
+    using darwin::mach::clock::nanoseconds_per_second;
+
+    std::uint64_t nanoseconds_to_ticks(
+        std::uint64_t nanoseconds, std::uint64_t frequency)
+    {
+        return (nanoseconds / nanoseconds_per_second) * frequency +
+               ((nanoseconds % nanoseconds_per_second) * frequency +
+                   nanoseconds_per_second - 1U) /
+                   nanoseconds_per_second;
+    }
+
+    std::uint32_t guest_error(int value)
+    {
+        switch (value) {
+        case EPERM:
+            return error::operation_not_permitted;
+        case ENOENT:
+            return error::no_entry;
+        case EINTR:
+            return error::interrupted;
+        case EBADF:
+            return error::bad_file_descriptor;
+        case EAGAIN:
+            return error::would_block;
+        case ENOMEM:
+            return error::no_memory;
+        case EACCES:
+            return error::permission_denied;
+        case EEXIST:
+            return error::file_exists;
+        case ENOTDIR:
+            return error::not_directory;
+        case EISDIR:
+            return error::is_directory;
+        case EINVAL:
+            return error::invalid_argument;
+        case EMFILE:
+            return error::too_many_open_files;
+        case ENOTTY:
+            return error::inappropriate_ioctl;
+        case ESPIPE:
+            return error::illegal_seek;
+        case EROFS:
+            return readonly_filesystem;
+        case ENAMETOOLONG:
+            return error::name_too_long;
+        case ELOOP:
+            return symlink_loop;
+        case EOVERFLOW:
+            return error::value_too_large;
+        default:
+            return error::io;
+        }
+    }
+
+    std::uint64_t round_page(std::uint64_t size)
+    {
+        return (size + page_mask) & ~page_mask;
+    }
+
+    std::int32_t word(std::uint64_t value)
+    {
+        return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
+    }
+
+    template <class Value>
+    void encode(std::span<std::byte> bytes, std::size_t offset, Value value)
+    {
+        static_assert(std::is_integral_v<Value>);
+        const auto bits = static_cast<std::make_unsigned_t<Value>>(value);
+        for (std::size_t index = 0; index < sizeof(Value); ++index)
+            bytes[offset + index] =
+                static_cast<std::byte>(bits >> (8U * index));
+    }
+
+    bool page_range_valid(std::uint64_t address, std::uint64_t length)
+    {
+        return address <=
+                   std::numeric_limits<std::uint64_t>::max() - page_mask &&
+               length <= std::numeric_limits<std::uint64_t>::max() - page_mask -
+                             address;
+    }
+
+    bool path_within(
+        const std::filesystem::path& root, const std::filesystem::path& path)
+    {
+        return std::mismatch(root.begin(), root.end(), path.begin(), path.end())
+                   .first == root.end();
+    }
+
+    void encode_stat64(std::span<std::byte> data, const struct stat& status)
+    {
+        // user64_stat64 from the Darwin 13 stat ABI.
+        encode(data, 0, static_cast<std::uint32_t>(status.st_dev));
+        encode(data, 4, static_cast<std::uint16_t>(status.st_mode));
+        encode(data, 6, static_cast<std::uint16_t>(status.st_nlink));
+        encode(data, 8, static_cast<std::uint64_t>(status.st_ino));
+        encode(data, 16, static_cast<std::uint32_t>(status.st_uid));
+        encode(data, 20, static_cast<std::uint32_t>(status.st_gid));
+        encode(data, 24, static_cast<std::uint32_t>(status.st_rdev));
+#ifdef __APPLE__
+        const auto accessed = status.st_atimespec;
+        const auto modified = status.st_mtimespec;
+        const auto changed = status.st_ctimespec;
+        const auto created = status.st_birthtimespec;
+#else
+        const auto accessed = status.st_atim;
+        const auto modified = status.st_mtim;
+        const auto changed = status.st_ctim;
+        const auto created = changed;
+#endif
+        const std::array times { accessed, modified, changed, created };
+        for (std::size_t index = 0; index < times.size(); ++index) {
+            encode(data, 32 + index * 16,
+                static_cast<std::int64_t>(times[index].tv_sec));
+            encode(data, 40 + index * 16,
+                static_cast<std::int64_t>(times[index].tv_nsec));
+        }
+        encode(data, 96, static_cast<std::int64_t>(status.st_size));
+        encode(data, 104, static_cast<std::int64_t>(status.st_blocks));
+        encode(data, 112, static_cast<std::int32_t>(status.st_blksize));
+    }
+}
+
+Arm64DarwinKernel::Arm64DarwinKernel(
+    AddressSpace64& memory, Output& output, std::filesystem::path rootfs)
+    : memory_ { memory }
+    , output_ { output }
+    , rootfs_ { std::filesystem::canonical(std::move(rootfs)) }
+    , shared_region_ { memory }
+{
+    namespace_.create_task(guest_pid);
+}
+
+Arm64DarwinKernel::~Arm64DarwinKernel()
+{
+    for (const auto& [number, file] : files_)
+        ::close(file.descriptor);
+}
+
+void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
+{
+    // Darwin uses x16 for ARM64 SVC dispatch. The exception handler does not
+    // inspect the SVC immediate, although system libraries encode 0x80.
+    auto& state = cpu.state();
+    const auto number = word(state.x[16]);
+    if (static_cast<std::uint32_t>(number) == platform_trap) {
+        dispatch_platform(cpu);
+        return;
+    }
+
+    Arguments args { };
+    if (number < 0) {
+        std::copy_n(state.x.begin(), args.size(), args.begin());
+        state.x[0] =
+            dispatch_mach(cpu, static_cast<std::uint32_t>(-number), args);
+        return;
+    }
+
+    // The indirect entry in libsyscall already moved stack arguments into
+    // x1 through x8. XNU treats its selector as BSD even if x0 is negative.
+    const auto selector = number == 0 ? word(state.x[0]) : number;
+    std::copy_n(state.x.begin() + (number == 0), args.size(), args.begin());
+    const auto result =
+        dispatch_bsd(static_cast<std::uint32_t>(selector), args);
+    state.x[0] = result.error == 0 ? result.first : result.error;
+    state.x[1] = result.error == 0 ? result.second : 0;
+    state.pstate &= ~carry_flag;
+    if (result.error != 0)
+        state.pstate |= carry_flag;
+}
+
+void Arm64DarwinKernel::dispatch_platform(Cpu64& cpu)
+{
+    auto& state = cpu.state();
+    const auto operation = static_cast<std::uint32_t>(state.x[3]);
+    switch (operation) {
+    case 0:
+        if (memory_.accessible(state.x[0], state.x[1], MemoryPermission::None))
+            cpu.invalidate_cache_range(state.x[0], state.x[1]);
+        return;
+    case 1:
+        // Checked guest writes update the shared data view immediately.
+        return;
+    case 2:
+        // Darwin stores CPU identity in the low TLS bits. This path has one
+        // CPU.
+        state.tpidrro_el0 = state.x[0] & ~std::uint64_t { 7 };
+        return;
+    case 3:
+        state.x[0] = state.tpidrro_el0 & ~std::uint64_t { 7 };
+        return;
+    default:
+        output_.line(
+            "[arm64] Unknown platform trap " + std::to_string(operation));
+        return;
+    }
+}
+
+std::filesystem::path Arm64DarwinKernel::resolve_guest_path(
+    std::string_view path, bool follow_final_symlink) const
+{
+    const auto resolved = RootfsPathResolver { rootfs_ }.resolve(
+        path, working_directory_, follow_final_symlink);
+    std::error_code error;
+    const auto checked = std::filesystem::weakly_canonical(
+        follow_final_symlink ? resolved : resolved.parent_path(), error);
+    if (error || !path_within(rootfs_, checked))
+        return { };
+    return follow_final_symlink ? checked : checked / resolved.filename();
+}
+
+int Arm64DarwinKernel::available_descriptor(int minimum) const
+{
+    for (int fd = std::max(3, minimum); fd < maximum_file_descriptors; ++fd) {
+        if (!files_.contains(fd))
+            return fd;
+    }
+    return -1;
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open(const Arguments& args)
+{
+    const auto path = memory_.read_c_string(args[0], pathname_size);
+    if (!path)
+        return ReturnValue::failure(error::bad_address);
+    if (path->empty())
+        return ReturnValue::failure(error::no_entry);
+    const auto flags = static_cast<std::uint32_t>(args[1]);
+    if ((flags & open_flag::access_mode) == open_flag::access_mode)
+        return ReturnValue::failure(error::invalid_argument);
+    if ((flags & (open_flag::access_mode | open_flag::create |
+                     open_flag::truncate)) != 0)
+        return ReturnValue::failure(readonly_filesystem);
+
+    auto resolved = resolve_guest_path(*path, (flags & open_no_follow) == 0);
+    if (resolved.empty())
+        return ReturnValue::failure(error::permission_denied);
+    auto guest_path =
+        ("/" / resolved.lexically_relative(rootfs_)).lexically_normal();
+    if (guest_path == "/dev/random" || guest_path == "/dev/urandom")
+        resolved = "/dev/urandom";
+    if (guest_path == "/dev/null")
+        resolved = "/dev/null";
+    const auto fd = available_descriptor();
+    if (fd < 0)
+        return ReturnValue::failure(error::too_many_open_files);
+    auto host_flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    if ((flags & open_directory) != 0)
+        host_flags |= O_DIRECTORY;
+    const auto host_fd = ::open(resolved.c_str(), host_flags);
+    if (host_fd < 0)
+        return ReturnValue::failure(guest_error(errno));
+    files_.emplace(fd,
+        OpenFile { host_fd, std::move(resolved), guest_path.generic_string(),
+            flags, (flags & open_flag::close_on_exec) != 0 });
+    return { static_cast<std::uint64_t>(fd) };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
+{
+    if (const auto found = files_.find(fd); found != files_.end()) {
+        const auto host_fd = found->second.descriptor;
+        files_.erase(found);
+        if (::close(host_fd) < 0)
+            return ReturnValue::failure(guest_error(errno));
+        return { };
+    }
+    return ReturnValue::failure(error::bad_file_descriptor);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
+    std::uint64_t address, std::uint64_t length, std::uint64_t offset,
+    bool positioned)
+{
+    const auto found = files_.find(fd);
+    if (found == files_.end())
+        return ReturnValue::failure(error::bad_file_descriptor);
+    if (length > maximum_io_size || offset > std::numeric_limits<off_t>::max())
+        return ReturnValue::failure(error::invalid_argument);
+    if (!memory_.accessible(address, length, MemoryPermission::Write))
+        return ReturnValue::failure(error::bad_address);
+
+    std::vector<std::byte> data(static_cast<std::size_t>(length));
+    const auto host_fd = found->second.descriptor;
+    const auto count = positioned ? ::pread(host_fd, data.data(), data.size(),
+                                        static_cast<off_t>(offset))
+                                  : ::read(host_fd, data.data(), data.size());
+    if (count < 0)
+        return ReturnValue::failure(guest_error(errno));
+    if (!memory_.copy_to_user(
+            address, std::span { data }.first(static_cast<std::size_t>(count))))
+        return ReturnValue::failure(error::bad_address);
+    return { static_cast<std::uint64_t>(count) };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(
+    int fd, std::uint64_t address, std::uint64_t length)
+{
+    if (fd != 1 && fd != 2)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    if (length > maximum_io_size)
+        return ReturnValue::failure(error::invalid_argument);
+    std::string data(static_cast<std::size_t>(length), '\0');
+    if (!memory_.copy_out(address, std::as_writable_bytes(std::span { data })))
+        return ReturnValue::failure(error::bad_address);
+    output_.write(data);
+    return { length };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
+    std::uint32_t number, const Arguments& args)
+{
+    struct stat status { };
+    if (number == 339) {
+        const auto found = files_.find(word(args[0]));
+        if (found == files_.end())
+            return ReturnValue::failure(error::bad_file_descriptor);
+        if (::fstat(found->second.descriptor, &status) < 0)
+            return ReturnValue::failure(guest_error(errno));
+    } else {
+        const auto path = memory_.read_c_string(args[0], pathname_size);
+        if (!path)
+            return ReturnValue::failure(error::bad_address);
+        if (path->empty())
+            return ReturnValue::failure(error::no_entry);
+        const auto follow = number != 340;
+        const auto resolved = resolve_guest_path(*path, follow);
+        if (resolved.empty())
+            return ReturnValue::failure(error::permission_denied);
+        if ((follow ? ::stat(resolved.c_str(), &status)
+                    : ::lstat(resolved.c_str(), &status)) < 0)
+            return ReturnValue::failure(guest_error(errno));
+    }
+    std::array<std::byte, 144> data { };
+    encode_stat64(data, status);
+    return memory_.copy_to_user(args[1], data)
+               ? ReturnValue { }
+               : ReturnValue::failure(error::bad_address);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
+{
+    const auto found = files_.find(word(args[0]));
+    if (found == files_.end())
+        return ReturnValue::failure(error::bad_file_descriptor);
+    auto& file = found->second;
+
+    switch (static_cast<std::uint32_t>(args[1])) {
+    case fcntl_command::get_descriptor_flags:
+        return { file.close_on_exec ? 1U : 0U };
+    case fcntl_command::set_descriptor_flags:
+        file.close_on_exec = (args[2] & 1U) != 0;
+        return { };
+    case fcntl_command::get_status_flags:
+        return { file.status_flags };
+    case fcntl_command::set_status_flags:
+        file.status_flags =
+            (file.status_flags & open_flag::access_mode) |
+            (static_cast<std::uint32_t>(args[2]) & open_flag::non_block);
+        return { };
+    case fcntl_command::set_read_ahead:
+    case fcntl_command::set_no_cache:
+        return { };
+    case fcntl_command::get_path:
+        return memory_.copy_to_user(
+                   args[2], std::as_bytes(std::span { file.guest_path.c_str(),
+                                file.guest_path.size() + 1U }))
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::bad_address);
+    case fcntl_command::duplicate_descriptor:
+    case fcntl_command::duplicate_descriptor_close_on_exec: {
+        const auto minimum = word(args[2]);
+        if (minimum < 0 || minimum >= maximum_file_descriptors)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto fd = available_descriptor(minimum);
+        if (fd < 0)
+            return ReturnValue::failure(error::too_many_open_files);
+        const auto duplicate = ::fcntl(file.descriptor, F_DUPFD_CLOEXEC, 0);
+        if (duplicate < 0)
+            return ReturnValue::failure(guest_error(errno));
+        files_.emplace(fd,
+            OpenFile { duplicate, file.path, file.guest_path, file.status_flags,
+                args[1] == fcntl_command::duplicate_descriptor_close_on_exec });
+        return { static_cast<std::uint64_t>(fd) };
+    }
+    case fcntl_command::add_file_signatures: {
+        if (!memory_.accessible(args[2], 24, MemoryPermission::Read))
+            return ReturnValue::failure(error::bad_address);
+        const auto start = memory_.read64(args[2]);
+        const auto signature_offset = memory_.read64(args[2] + 8U);
+        const auto signature_size = memory_.read64(args[2] + 16U);
+        if (!start || !signature_offset || !signature_size)
+            return ReturnValue::failure(error::bad_address);
+
+        struct stat status { };
+        if (::fstat(file.descriptor, &status) < 0)
+            return ReturnValue::failure(guest_error(errno));
+        if (!S_ISREG(status.st_mode) || status.st_size < 0)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto size = static_cast<std::uint64_t>(status.st_size);
+        if (*start > size || *signature_offset > size - *start ||
+            *signature_size > size - *start - *signature_offset || size == 0 ||
+            size > std::numeric_limits<std::size_t>::max())
+            return ReturnValue::failure(error::invalid_argument);
+        const auto mapping = ::mmap(nullptr, static_cast<std::size_t>(size),
+            PROT_READ, MAP_PRIVATE, file.descriptor, 0);
+        if (mapping == MAP_FAILED)
+            return ReturnValue::failure(guest_error(errno));
+        const std::span file_data { static_cast<const std::byte*>(mapping),
+            static_cast<std::size_t>(size) };
+        const auto image = file_data.subspan(static_cast<std::size_t>(*start));
+        const auto signature =
+            image.subspan(static_cast<std::size_t>(*signature_offset),
+                static_cast<std::size_t>(*signature_size));
+        const auto verified = CodeSignature::inspect(image, signature);
+        ::munmap(mapping, static_cast<std::size_t>(size));
+        return verified ? ReturnValue { }
+                        : ReturnValue::failure(error_bad_executable);
+    }
+    default:
+        if (output_.enabled("[arm64]"))
+            output_.line(
+                "[arm64] Unsupported fcntl command " + std::to_string(args[1]));
+        return ReturnValue::failure(error::invalid_argument);
+    }
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
+{
+    auto address = args[0];
+    auto length = args[1];
+    auto offset = args[5];
+    const auto protection = static_cast<std::uint32_t>(args[2]);
+    const auto flags = static_cast<std::uint32_t>(args[3]);
+    if (length == 0 || offset > std::numeric_limits<off_t>::max() ||
+        (protection & ~all_protections) != 0)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto permissions = static_cast<MemoryPermission>(protection);
+    const bool fixed = (flags & map_fixed) != 0;
+    const bool anonymous = (flags & map_anonymous) != 0;
+    if (anonymous && offset != 0)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto page_offset = offset & page_mask;
+    offset -= page_offset;
+    if (fixed) {
+        if (address < page_offset)
+            return ReturnValue::failure(error::invalid_argument);
+        address -= page_offset;
+    }
+    if (fixed && (address & page_mask) != 0)
+        return ReturnValue::failure(error::invalid_argument);
+    if (length > std::numeric_limits<std::uint64_t>::max() - page_offset ||
+        !page_range_valid(address, length + page_offset))
+        return ReturnValue::failure(error::invalid_argument);
+    length = round_page(length + page_offset);
+    const auto sharing = flags & (map_shared | map_private);
+    if (sharing != map_shared && sharing != map_private)
+        return ReturnValue::failure(error::invalid_argument);
+
+    std::optional<std::uint64_t> mapped;
+    if (anonymous) {
+        if (!fixed)
+            mapped =
+                memory_.allocate(length, permissions, address, guest_page_size);
+        else if (memory_.map(address, length, permissions,
+                     AddressSpace64::MappingMode::Replace))
+            mapped = address;
+    } else {
+        const auto found = files_.find(word(args[4]));
+        if (found == files_.end())
+            return ReturnValue::failure(error::bad_file_descriptor);
+        if (sharing == map_shared &&
+            has_permission(permissions, MemoryPermission::Write))
+            return ReturnValue::failure(error::permission_denied);
+        const auto& file = found->second;
+        if (!fixed) {
+            mapped = memory_.allocate_file(length, permissions, file.path,
+                offset, address, file.descriptor, guest_page_size);
+        } else if (memory_.map_file(address, length, permissions, file.path,
+                       offset, AddressSpace64::MappingMode::Replace,
+                       file.descriptor)) {
+            mapped = address;
+        }
+    }
+    return mapped ? ReturnValue { *mapped + page_offset }
+                  : ReturnValue::failure(error::no_memory);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
+{
+    namespace sysctl = darwin::sysctl;
+    if (args[1] < 2 || args[1] > sysctl::maximum_name_components)
+        return ReturnValue::failure(error::invalid_argument);
+    if (!memory_.accessible(
+            args[0], args[1] * sizeof(std::uint32_t), MemoryPermission::Read))
+        return ReturnValue::failure(error::bad_address);
+    const auto control = memory_.read32(args[0]);
+    const auto selector = memory_.read32(args[0] + 4U);
+    if (!control || !selector)
+        return ReturnValue::failure(error::bad_address);
+
+    std::array<std::byte, 8> numeric { };
+    std::span<const std::byte> value;
+    auto set_number = [&]<class Number>(Number number) {
+        encode(numeric, 0, number);
+        value = std::span { numeric }.first(sizeof(number));
+    };
+    auto set_string = [&](const char* string) {
+        value = std::as_bytes(std::span { string, std::strlen(string) + 1U });
+    };
+    if (*control == sysctl::control_unspecified &&
+        *selector == sysctl::operation_name_to_oid) {
+        if (args[4] == 0 || args[5] == 0 || args[5] > pathname_size)
+            return ReturnValue::failure(error::invalid_argument);
+        std::string name(static_cast<std::size_t>(args[5]), '\0');
+        if (!memory_.copy_out(
+                args[4], std::as_writable_bytes(std::span { name })))
+            return ReturnValue::failure(error::bad_address);
+        name.resize(name.find('\0') == std::string::npos ? name.size()
+                                                         : name.find('\0'));
+        auto oid = sysctl::resolve_name(name);
+        if (name == "hw.cputype")
+            oid = sysctl::ObjectIdentifier { { sysctl::control_hardware, 1005 },
+                2 };
+        else if (name == "hw.cpusubtype")
+            oid = sysctl::ObjectIdentifier { { sysctl::control_hardware, 1006 },
+                2 };
+        if (oid) {
+            for (std::size_t index = 0; index < oid->size; ++index)
+                encode(numeric, 4 * index, oid->components[index]);
+            value = std::span { numeric }.first(4 * oid->size);
+        }
+    } else if (args[4] != 0) {
+        return ReturnValue::failure(error::operation_not_permitted);
+    } else if (*control == sysctl::control_hardware && args[1] == 2) {
+        switch (*selector) {
+        case sysctl::hardware_machine:
+            set_string("iPhone6,1");
+            break;
+        case sysctl::hardware_model:
+            set_string("N51AP");
+            break;
+        case sysctl::hardware_target_type:
+            set_string("n51");
+            break;
+        case sysctl::hardware_page_size:
+            set_number(std::uint32_t { guest_page_size });
+            break;
+        case sysctl::hardware_memory_size:
+            set_number(std::uint64_t { 1024U * 1024U * 1024U });
+            break;
+        case sysctl::hardware_physical_memory:
+        case sysctl::hardware_user_memory:
+            set_number(std::uint32_t { 1024U * 1024U * 1024U });
+            break;
+        case sysctl::hardware_byte_order:
+            set_number(std::uint32_t { 1234 });
+            break;
+        case sysctl::hardware_cache_line:
+            set_number(std::uint32_t { 64 });
+            break;
+        case 1005:
+            set_number(std::uint32_t { 0x0100000c });
+            break;
+        case 1006:
+            set_number(std::uint32_t { 0 });
+            break;
+        default:
+            if (sysctl::is_hardware_cpu_count_selector(*selector))
+                set_number(std::uint32_t { 2 });
+            break;
+        }
+    } else if (*control == sysctl::control_kernel && args[1] == 2) {
+        switch (*selector) {
+        case sysctl::kernel_operating_system_type:
+            set_string("Darwin");
+            break;
+        case sysctl::kernel_operating_system_release:
+            set_string("14.0.0");
+            break;
+        case sysctl::kernel_version:
+            set_string(
+                "Darwin Kernel Version 14.0.0: Mon Sep  9 20:56:02 PDT 2013; "
+                "root:xnu-2423.1.74~2/RELEASE_ARM64_S5L8960X");
+            break;
+        case sysctl::kernel_build_version:
+            set_string("11A470a");
+            break;
+        case sysctl::kernel_maximum_files_per_process:
+            set_number(std::uint32_t { maximum_file_descriptors });
+            break;
+        default:
+            break;
+        }
+    }
+    if (value.empty()) {
+        if (output_.enabled("[arm64]"))
+            output_.line("[arm64] Unknown sysctl " + std::to_string(*control) +
+                         "." + std::to_string(*selector));
+        return ReturnValue::failure(error::no_entry);
+    }
+    if (args[3] == 0)
+        return args[2] == 0 ? ReturnValue { }
+                            : ReturnValue::failure(error::bad_address);
+    std::uint64_t capacity = value.size();
+    if (args[2] != 0) {
+        const auto old_length = memory_.read64(args[3]);
+        if (!old_length)
+            return ReturnValue::failure(error::bad_address);
+        capacity = *old_length;
+        const auto copied = static_cast<std::size_t>(
+            std::min<std::uint64_t>(capacity, value.size()));
+        if (!memory_.copy_to_user(args[2], value.first(copied)))
+            return ReturnValue::failure(error::bad_address);
+    }
+    if (!memory_.write64(args[3], value.size()))
+        return ReturnValue::failure(error::bad_address);
+    return capacity >= value.size() ? ReturnValue { }
+                                    : ReturnValue::failure(error::no_memory);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
+    std::uint32_t number, const Arguments& args)
+{
+    switch (number) {
+    case 1:
+        exited_ = true;
+        exit_status_ = word(args[0]) & 0xff;
+        return { };
+    case 3:
+    case 396:
+        return read(word(args[0]), args[1], args[2], 0, false);
+    case 4:
+    case 397:
+        return write(word(args[0]), args[1], args[2]);
+    case 5:
+    case 398:
+        return open(args);
+    case 6:
+    case 399:
+        return close(word(args[0]));
+    case 12: {
+        const auto path = memory_.read_c_string(args[0], pathname_size);
+        if (!path)
+            return ReturnValue::failure(error::bad_address);
+        if (path->empty())
+            return ReturnValue::failure(error::no_entry);
+        const auto resolved = resolve_guest_path(*path);
+        if (resolved.empty())
+            return ReturnValue::failure(error::permission_denied);
+        struct stat status { };
+        if (::stat(resolved.c_str(), &status) < 0)
+            return ReturnValue::failure(guest_error(errno));
+        if (!S_ISDIR(status.st_mode))
+            return ReturnValue::failure(error::not_directory);
+        working_directory_ = "/" / resolved.lexically_relative(rootfs_);
+        return { };
+    }
+    case 20:
+        return { guest_pid };
+    case 24: // getuid
+    case 25: // geteuid
+    case 39: // getppid
+    case 43: // getegid
+    case 47: // getgid
+    case 327: // issetugid
+        return { };
+    case 54:
+        return ReturnValue::failure(error::inappropriate_ioctl);
+    case 58: {
+        const auto path = memory_.read_c_string(args[0], pathname_size);
+        if (!path)
+            return ReturnValue::failure(error::bad_address);
+        if (path->empty())
+            return ReturnValue::failure(error::no_entry);
+        const auto resolved = resolve_guest_path(*path, false);
+        if (resolved.empty())
+            return ReturnValue::failure(error::permission_denied);
+        const auto count = word(args[2]);
+        if (count <= 0)
+            return ReturnValue::failure(error::invalid_argument);
+        std::array<char, pathname_size> data { };
+        const auto length = ::readlink(resolved.c_str(), data.data(),
+            std::min(data.size(), static_cast<std::size_t>(count)));
+        if (length < 0)
+            return ReturnValue::failure(guest_error(errno));
+        if (!memory_.copy_to_user(
+                args[1], std::as_bytes(std::span { data }.first(
+                             static_cast<std::size_t>(length)))))
+            return ReturnValue::failure(error::bad_address);
+        return { static_cast<std::uint64_t>(length) };
+    }
+    case 60: {
+        const auto previous = umask_;
+        umask_ = static_cast<std::uint32_t>(args[0]) & 0777U;
+        return { previous };
+    }
+    case 73:
+        if ((args[0] & page_mask) != 0 || args[1] == 0 ||
+            !page_range_valid(args[0], args[1]))
+            return ReturnValue::failure(error::invalid_argument);
+        return memory_.unmap(args[0], round_page(args[1]))
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::invalid_argument);
+    case 74:
+        if ((args[0] & page_mask) != 0 || !page_range_valid(args[0], args[1]) ||
+            (args[2] & ~std::uint64_t { all_protections }) != 0)
+            return ReturnValue::failure(error::invalid_argument);
+        return memory_.protect(args[0], round_page(args[1]),
+                   static_cast<MemoryPermission>(args[2]))
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::permission_denied);
+    case 75:
+        if (!page_range_valid(args[0], args[1]) || args[2] > 9)
+            return ReturnValue::failure(error::invalid_argument);
+        return memory_.accessible(args[0], args[1], MemoryPermission::None)
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::no_memory);
+    case 92:
+    case 406:
+        return fcntl(args);
+    case 116: {
+        auto now = std::chrono::system_clock::now().time_since_epoch();
+        auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now);
+        auto useconds = std::chrono::duration_cast<std::chrono::microseconds>(
+            now - seconds);
+        std::array<std::byte, 16> data { };
+        encode(data, 0, static_cast<std::int64_t>(seconds.count()));
+        encode(data, 8, static_cast<std::int32_t>(useconds.count()));
+        std::array<std::byte, 8> timezone { };
+        if ((args[0] != 0 && !memory_.copy_to_user(args[0], data)) ||
+            (args[1] != 0 && !memory_.copy_to_user(args[1], timezone)))
+            return ReturnValue::failure(error::bad_address);
+        return { };
+    }
+    case 153:
+    case 414:
+        return read(word(args[0]), args[1], args[2], args[3], true);
+    case 194: {
+        const auto resource = static_cast<std::uint32_t>(args[0]) & 0x7fffffffU;
+        if (resource > 8U)
+            return ReturnValue::failure(error::invalid_argument);
+        constexpr auto infinity = static_cast<std::uint64_t>(INT64_MAX);
+        constexpr std::array<std::uint64_t, 9> limits {
+            infinity,
+            infinity,
+            infinity,
+            8U * 1024U * 1024U,
+            0,
+            infinity,
+            266,
+            maximum_file_descriptors,
+            infinity,
+        };
+        std::array<std::byte, 16> data { };
+        encode(data, 0, limits[resource]);
+        encode(data, 8, limits[resource]);
+        return memory_.copy_to_user(args[1], data)
+                   ? ReturnValue { }
+                   : ReturnValue::failure(error::bad_address);
+    }
+    case 197:
+        return mmap(args);
+    case 199: {
+        const auto found = files_.find(word(args[0]));
+        if (found == files_.end())
+            return ReturnValue::failure(error::bad_file_descriptor);
+        if (args[2] > 2U)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto position = ::lseek(found->second.descriptor,
+            std::bit_cast<std::int64_t>(args[1]), static_cast<int>(args[2]));
+        return position < 0
+                   ? ReturnValue::failure(guest_error(errno))
+                   : ReturnValue { static_cast<std::uint64_t>(position) };
+    }
+    case 202:
+        return sysctl(args);
+    case 294:
+        return ReturnValue::failure(shared_region_.check(args[0]));
+    case 338:
+    case 339:
+    case 340:
+        return stat(number, args);
+    case 372:
+        return { 1 };
+    case 438: {
+        const auto found = files_.find(word(args[0]));
+        if (found == files_.end())
+            return ReturnValue::failure(error::bad_file_descriptor);
+        return ReturnValue::failure(shared_region_.map(found->second.path,
+            static_cast<std::uint32_t>(args[1]), args[2],
+            static_cast<std::uint32_t>(args[3]), args[4],
+            static_cast<std::uint32_t>(args[5]), found->second.descriptor));
+    }
+    default:
+        trace_unknown(std::bit_cast<std::int32_t>(number));
+        return ReturnValue::failure(no_syscall);
+    }
+}
+
+std::uint32_t Arm64DarwinKernel::mach_vm_allocate(
+    const Arguments& args, bool map)
+{
+    const auto flags = static_cast<std::uint32_t>(args[map ? 4U : 3U]);
+    const auto size = args[2];
+    const auto alignment_mask = map ? args[3] : 0;
+    const auto protection = map ? static_cast<std::uint32_t>(args[5]) : 3U;
+    if ((protection & ~all_protections) != 0 ||
+        (alignment_mask & (alignment_mask + 1U)) != 0 ||
+        alignment_mask == std::numeric_limits<std::uint64_t>::max())
+        return mach::invalid_argument;
+    if (!memory_.accessible(
+            args[1], 8, MemoryPermission::Read | MemoryPermission::Write))
+        return mach::invalid_address;
+    const auto address = memory_.read64(args[1]);
+    if (!address)
+        return mach::invalid_address;
+    if (size == 0)
+        return memory_.write64(args[1], 0) ? mach::success
+                                           : mach::invalid_address;
+    if (!page_range_valid(*address, size))
+        return mach::invalid_address;
+
+    const auto permissions = static_cast<MemoryPermission>(protection);
+    std::optional<std::uint64_t> mapped;
+    if ((flags & mach::vm_flags_anywhere) != 0) {
+        mapped = memory_.allocate(round_page(size), permissions, *address,
+            std::max(alignment_mask + 1U, guest_page_size));
+    } else {
+        const auto base = *address & ~page_mask;
+        const auto length = round_page(size + (*address - base));
+        const auto mode = (flags & mach::vm_flags_overwrite) != 0
+                              ? AddressSpace64::MappingMode::Replace
+                              : AddressSpace64::MappingMode::Exclusive;
+        if ((base & alignment_mask) == 0 &&
+            memory_.map(base, length, permissions, mode))
+            mapped = base;
+    }
+    if (!mapped)
+        return mach::no_space;
+    if (!memory_.write64(args[1], *mapped)) {
+        static_cast<void>(memory_.unmap(*mapped, round_page(size)));
+        return mach::invalid_address;
+    }
+    return mach::success;
+}
+
+std::uint32_t Arm64DarwinKernel::mach_self_port(std::uint32_t object)
+{
+    return namespace_
+        .copyout(guest_pid, object, ipc::type_mask(ipc::Right::Send))
+        .value_or(ipc::null_name);
+}
+
+std::uint32_t Arm64DarwinKernel::mach_port_allocate(const Arguments& args)
+{
+    const auto right =
+        static_cast<ipc::Right>(static_cast<std::uint32_t>(args[1]));
+    if (right != ipc::Right::Receive && right != ipc::Right::PortSet &&
+        right != ipc::Right::DeadName)
+        return mach::invalid_value;
+    if (!memory_.accessible(args[2], 4, MemoryPermission::Write))
+        return mach::invalid_address;
+    const auto name = namespace_.allocate(
+        guest_pid, next_port_object_++, ipc::type_mask(right));
+    if (!name)
+        return mach::no_space;
+    if (!memory_.write32(args[2], *name)) {
+        static_cast<void>(namespace_.destroy_name(guest_pid, *name));
+        return mach::invalid_address;
+    }
+    return mach::success;
+}
+
+std::uint64_t Arm64DarwinKernel::dispatch_mach(
+    Cpu64& cpu, std::uint32_t trap, const Arguments& args)
+{
+    if (trap >= 10U && trap <= 25U) {
+        const auto port = static_cast<std::uint32_t>(args[0]);
+        const auto task = namespace_.lookup(guest_pid, port);
+        if (!task || task->object != task_object ||
+            (task->type & ipc::type_mask(ipc::Right::Send)) == 0)
+            return mach::invalid_task;
+    }
+    switch (trap) {
+    case 3:
+        return cpu.counter_ticks();
+    case 10:
+        return mach_vm_allocate(args, false);
+    case 12:
+        if (args[2] == 0)
+            return mach::success;
+        if (!page_range_valid(args[1], args[2]))
+            return mach::invalid_address;
+        return memory_.unmap(args[1] & ~page_mask,
+                   round_page(args[2] + (args[1] & page_mask)))
+                   ? mach::success
+                   : mach::invalid_address;
+    case 14:
+        if ((args[4] &
+                ~std::uint64_t { all_protections | vm_protection_copy }) != 0)
+            return mach::invalid_argument;
+        if (!page_range_valid(args[1], args[2]))
+            return mach::invalid_address;
+        return memory_.protect(args[1] & ~page_mask,
+                   round_page(args[2] + (args[1] & page_mask)),
+                   static_cast<MemoryPermission>(args[4] & all_protections),
+                   args[3] != 0, (args[4] & vm_protection_copy) != 0)
+                   ? mach::success
+                   : vm_protection_failure;
+    case 15:
+        return mach_vm_allocate(args, true);
+    case 16:
+        return mach_port_allocate(args);
+    case 17:
+        return namespace_.destroy_name(
+                   guest_pid, static_cast<std::uint32_t>(args[1]))
+                   ? mach::success
+                   : mach::invalid_name;
+    case 18:
+        return namespace_.deallocate(
+                   guest_pid, static_cast<std::uint32_t>(args[1]))
+                   ? mach::success
+                   : mach::invalid_right;
+    case 19: {
+        const auto port = static_cast<std::uint32_t>(args[1]);
+        const auto right =
+            static_cast<ipc::Right>(static_cast<std::uint32_t>(args[2]));
+        if (right > ipc::Right::DeadName)
+            return mach::invalid_right;
+        return namespace_.modify_references(
+                   guest_pid, port, right, word(args[3]))
+                   ? mach::success
+                   : mach::invalid_right;
+    }
+    case 26:
+        return namespace_
+            .allocate(guest_pid, next_port_object_++,
+                ipc::type_mask(ipc::Right::Receive))
+            .value_or(ipc::null_name);
+    case 27:
+        return mach_self_port(thread_object);
+    case 28:
+        return mach_self_port(task_object);
+    case 29:
+        return mach_self_port(host_object);
+    case 62: {
+        using namespace darwin::mach::clock;
+        const auto clock = static_cast<std::uint32_t>(args[0]);
+        const auto type = static_cast<std::uint32_t>(args[1]);
+        const auto seconds = static_cast<std::uint32_t>(args[2]);
+        const auto nanoseconds = static_cast<std::uint32_t>(args[3]);
+        if (clock != null_clock_name)
+            return mach::invalid_argument;
+        if (type > maximum_sleep_type || nanoseconds >= nanoseconds_per_second)
+            return mach::invalid_value;
+        if (!memory_.accessible(args[4], 8, MemoryPermission::Write))
+            return mach::invalid_address;
+        const auto requested = seconds * nanoseconds_per_second + nanoseconds;
+        const auto frequency = cpu.counter_frequency();
+        const auto ticks = nanoseconds_to_ticks(requested, frequency);
+        const auto now = cpu.counter_ticks();
+        if (type == time_relative &&
+            ticks > std::numeric_limits<std::uint64_t>::max() - now)
+            return mach::invalid_value;
+        // This kernel has one runnable thread, so a timer wait can advance the
+        // machine clock directly to its next event.
+        cpu.advance_counter_to(type == time_relative ? now + ticks : ticks);
+        const auto woke = cpu.counter_ticks();
+        std::array<std::byte, 8> data { };
+        encode(data, 0, static_cast<std::uint32_t>(woke / frequency));
+        encode(data, 4,
+            static_cast<std::uint32_t>(
+                (woke % frequency) * nanoseconds_per_second / frequency));
+        return memory_.copy_to_user(args[4], data) ? mach::success
+                                                   : mach::invalid_address;
+    }
+    case 89: {
+        std::array<std::byte, 8> data { };
+        const auto divisor =
+            std::gcd(nanoseconds_per_second, cpu.counter_frequency());
+        encode(data, 0,
+            static_cast<std::uint32_t>(nanoseconds_per_second / divisor));
+        encode(data, 4,
+            static_cast<std::uint32_t>(cpu.counter_frequency() / divisor));
+        return memory_.copy_to_user(args[0], data) ? mach::success
+                                                   : mach::invalid_address;
+    }
+    case 90:
+        cpu.advance_counter_to(args[0]);
+        return mach::success;
+    default:
+        trace_unknown(-static_cast<std::int32_t>(trap));
+        return mach::not_supported;
+    }
+}
+
+void Arm64DarwinKernel::trace_unknown(std::int32_t number)
+{
+    if (unknown_calls_.insert(number).second)
+        output_.line("[arm64] Unimplemented syscall " + std::to_string(number));
+}
+
+} // namespace ilemu
