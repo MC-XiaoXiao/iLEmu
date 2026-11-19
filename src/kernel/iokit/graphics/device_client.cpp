@@ -72,57 +72,94 @@ namespace {
             : MappingReplyLayout { 0x1cU, 0x20U };
     }
     constexpr std::uint32_t arena_size = 2U * AddressSpace::page_size;
+    constexpr std::uint64_t n51_device_event_list_size = 0x3ff000;
     constexpr std::uint64_t arm64_arena_size =
-        2 * AddressSpace64::user_page_size;
+        AddressSpace64::user_page_size + n51_device_event_list_size;
     constexpr std::uint32_t n51_device_mapping_reply_size = 0x160U;
     // The N51 kernelcache maps GPU registers 0x00013200 and 0x00014100
     // to this chip ID. Use this supported revision for the virtual G6430.
     constexpr std::uint32_t n51_virtual_agx_chip_id = 0x01320403U;
     constexpr std::uint64_t maximum_memory_bytes = 512ULL * 1024U * 1024U;
 
-    using Sideband = KernelSharedState::IOKitGraphicsConnectionState::
-        Arm64SidebandMapping;
-    constexpr auto sideband_permissions =
+    using DeviceMemory = KernelSharedState::IOKitGraphicsConnectionState::
+        Arm64MemoryMapping;
+    constexpr auto read_write =
         MemoryPermission::Read | MemoryPermission::Write;
     constexpr std::uint32_t sideband_memory_type = 0;
+    constexpr std::uint32_t fence_bookkeeping_memory_type = 1;
+    constexpr std::uint32_t fence_event_memory_type = 2;
     constexpr std::uint32_t sideband_initial_size = 0x4000;
     constexpr std::uint32_t sideband_maximum_size = 0x40000;
+    constexpr std::uint32_t n51_kernel_page_size = 0x1000;
     constexpr std::uint32_t io_map_anywhere = 1;
+    constexpr std::uint32_t no_resources = 0xe00002beU;
 
-    bool owns_sideband_page(AddressSpace64& memory, const Sideband& sideband,
+    bool owns_device_page(AddressSpace64& memory, const DeviceMemory& mapping,
         std::size_t index)
     {
         const auto address =
-            sideband.address + index * AddressSpace64::page_size;
+            mapping.address + index * AddressSpace64::page_size;
         return memory.shared_memory_identity(address) ==
-               SharedMemoryIdentity { sideband.pages[index], 0 };
+               SharedMemoryIdentity { mapping.pages[index], 0 };
     }
 
-    void unmap_sideband(AddressSpace64& memory, Sideband& sideband)
+    void unmap_device_memory(AddressSpace64& memory, DeviceMemory& mapping)
     {
-        if (sideband.address == 0)
+        if (mapping.address == 0)
             return;
-        for (std::size_t page = 0; page < sideband.pages.size(); ++page) {
-            if (owns_sideband_page(memory, sideband, page)) {
+        for (std::size_t page = 0; page < mapping.pages.size(); ++page) {
+            if (owns_device_page(memory, mapping, page)) {
                 static_cast<void>(memory.unmap(
-                    sideband.address + page * AddressSpace64::page_size,
+                    mapping.address + page * AddressSpace64::page_size,
                     AddressSpace64::page_size));
             }
         }
-        sideband.address = 0;
+        mapping.address = 0;
     }
 
-    bool sideband_mapping_live(AddressSpace64& memory, const Sideband& sideband)
+    bool device_mapping_live(AddressSpace64& memory, const DeviceMemory& mapping,
+        std::uint32_t size, MemoryPermission permissions)
     {
-        if (sideband.address == 0 ||
-            !memory.accessible(sideband.address, sideband_initial_size,
-                sideband_permissions))
+        if (mapping.address == 0 ||
+            !memory.accessible(mapping.address, size, permissions))
             return false;
-        for (std::size_t index = 0; index < sideband.pages.size(); ++index) {
-            if (!owns_sideband_page(memory, sideband, index))
+        for (std::size_t index = 0; index < mapping.pages.size(); ++index) {
+            if (!owns_device_page(memory, mapping, index))
                 return false;
         }
         return true;
+    }
+
+    void initialize_fence_events(std::span<std::byte> page)
+    {
+        constexpr std::size_t event_size = 0x28;
+        constexpr std::size_t event_index = 0x1c;
+        constexpr std::size_t event_tag = 0x20;
+        // N51 AGXEventMachine uses IOAccelEventMachineList2's initial records.
+        // A negative event index denotes a fence that has never been issued.
+        for (std::size_t offset = 0; offset + event_size <= page.size();
+            offset += event_size) {
+            mach_support::write_little_word(page, offset + event_index,
+                std::numeric_limits<std::uint32_t>::max());
+            mach_support::write_little_word(page, offset + event_tag, 0x4e495645U);
+            mach_support::write_little_word(page, offset + event_tag + 4, 0x5449U);
+        }
+    }
+
+    bool initialize_sideband(AddressSpace64& memory, std::uint64_t address)
+    {
+        // IOAccelContext2 initializes the two dword capacities and the
+        // record headers at offsets 0x10 and 0x18 each time it returns type 0.
+        constexpr std::array words {
+            sideband_initial_size / 4U - 4U, sideband_maximum_size / 4U - 4U,
+            0U, 0U, 0x00020100U, 0U, 0x00000200U, 0U
+        };
+        std::array<std::byte, sizeof(words)> header { };
+        for (std::size_t index = 0; index < words.size(); ++index) {
+            mach_support::write_little_word(header, index * sizeof(std::uint32_t),
+                words[index]);
+        }
+        return memory.write(address, header);
     }
 
     void word(std::vector<std::byte>& bytes, std::size_t offset,
@@ -268,7 +305,7 @@ MethodResult dispatch_arm64_device_method_locked(AddressSpace64& memory,
         word(result, 8, static_cast<std::uint32_t>(event_table));
         word(result, 12, static_cast<std::uint32_t>(event_table >> 32U));
         word(result, 0x1c, 1);
-        string(result, 0x20, "IOAccelDeviceTestEventBasic");
+        string(result, 0x20, "IOAccelDeviceTestEventList");
         break;
     }
     case 0:
@@ -301,56 +338,63 @@ Arm64DeviceMemoryResult map_arm64_device_memory_locked(AddressSpace64& memory,
     const auto connection = state.iokit_connections.find(connection_object);
     if (connection == state.iokit_connections.end() ||
         connection->second.type != arm64_gl_context_connection_type ||
-        type != sideband_memory_type || options != io_map_anywhere)
+        type > fence_event_memory_type || options != io_map_anywhere)
         return { iokit_abi::unsupported };
 
-    auto& sideband =
-        state.iokit_graphics_connections[connection_object].arm64_sideband;
-    if (!sideband_mapping_live(memory, sideband)) {
-        unmap_sideband(memory, sideband);
-        constexpr auto page_count =
-            sideband_initial_size / AddressSpace64::page_size;
-        while (sideband.pages.size() < page_count)
-            sideband.pages.push_back(std::make_shared<GuestPageBacking>());
-        const auto address = memory.map_page_backings(0, sideband.pages,
-            sideband_permissions, AddressSpace64::user_page_size,
-            { .maximum_permissions = sideband_permissions,
+    auto& mappings = state.iokit_graphics_connections[connection_object]
+                         .arm64_memory_mappings;
+    // Each 40-byte event has a corresponding 16-byte bookkeeping record.
+    // The initial native event mapping and its rounded bookkeeping both
+    // occupy one 4 KiB N51 kernel page.
+    if (type == fence_bookkeeping_memory_type &&
+        !mappings.contains(fence_event_memory_type))
+        return { no_resources };
+    auto& mapping = mappings[type];
+    const auto size =
+        type == sideband_memory_type ? sideband_initial_size : n51_kernel_page_size;
+    const auto permissions = type == fence_event_memory_type
+                                 ? MemoryPermission::Read : read_write;
+    if (!device_mapping_live(memory, mapping, size, permissions)) {
+        unmap_device_memory(memory, mapping);
+        const auto page_count = size / AddressSpace64::page_size;
+        if (mapping.pages.empty()) {
+            mapping.pages.reserve(page_count);
+            for (std::size_t index = 0; index < page_count; ++index)
+                mapping.pages.push_back(std::make_shared<GuestPageBacking>());
+            if (type == fence_event_memory_type)
+                initialize_fence_events(mapping.pages.front()->bytes);
+        }
+        const auto address = memory.map_page_backings(0, mapping.pages,
+            permissions, AddressSpace64::user_page_size,
+            { .maximum_permissions = permissions,
                 .inheritance = VmInheritance::None },
             std::nullopt, false);
         if (!address)
-            return { iokit_abi::no_memory };
-        sideband.address = *address;
+            return { type == sideband_memory_type ? iokit_abi::no_memory : no_resources };
+        mapping.address = *address;
     }
 
-    // N51 IOAccelContext2 initializes the two dword capacities and the
-    // record headers at offsets 0x10 and 0x18 each time it returns type 0.
-    constexpr std::array words {
-        sideband_initial_size / 4U - 4U, sideband_maximum_size / 4U - 4U,
-        0U, 0U, 0x00020100U, 0U, 0x00000200U, 0U
-    };
-    std::array<std::byte, sizeof(words)> header { };
-    for (std::size_t index = 0; index < words.size(); ++index) {
-        mach_support::write_little_word(header, index * sizeof(std::uint32_t),
-            words[index]);
-    }
-    if (!memory.write(sideband.address, header)) {
-        unmap_sideband(memory, sideband);
+    if (type == sideband_memory_type && !initialize_sideband(memory, mapping.address)) {
+        unmap_device_memory(memory, mapping);
         return { iokit_abi::ipc_error };
     }
-    return { iokit_abi::success, sideband.address, sideband_initial_size };
+    return { iokit_abi::success, mapping.address, size };
 }
 
 std::uint32_t unmap_arm64_device_memory_locked(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t connection_object, std::uint32_t type,
     std::uint64_t address)
 {
-    if (type != sideband_memory_type)
+    if (type > fence_event_memory_type)
         return iokit_abi::unsupported;
     const auto found = state.iokit_graphics_connections.find(connection_object);
-    if (found == state.iokit_graphics_connections.end() || address == 0 ||
-        found->second.arm64_sideband.address != address)
+    if (found == state.iokit_graphics_connections.end() || address == 0)
         return iokit_abi::bad_argument;
-    unmap_sideband(memory, found->second.arm64_sideband);
+    auto& mappings = found->second.arm64_memory_mappings;
+    const auto mapping = mappings.find(type);
+    if (mapping == mappings.end() || mapping->second.address != address)
+        return iokit_abi::bad_argument;
+    unmap_device_memory(memory, mapping->second);
     return iokit_abi::success;
 }
 
@@ -362,7 +406,10 @@ void close_arm64_device_locked(AddressSpace64& memory, KernelSharedState& state,
         return;
     if (const auto arena = found->second.arm64_device_arena; arena != 0)
         static_cast<void>(memory.unmap(arena, arm64_arena_size));
-    unmap_sideband(memory, found->second.arm64_sideband);
+    for (auto& [type, mapping] : found->second.arm64_memory_mappings) {
+        static_cast<void>(type);
+        unmap_device_memory(memory, mapping);
+    }
     for (const auto& [id, resource] : found->second.arm64_surfaces) {
         static_cast<void>(id);
         static_cast<void>(memory.unmap(resource.base, resource.size));

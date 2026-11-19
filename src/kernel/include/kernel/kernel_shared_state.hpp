@@ -1036,14 +1036,14 @@ struct KernelSharedState {
             std::shared_ptr<SurfaceTransportLease> surface;
         };
 
-        struct Arm64SidebandMapping {
+        struct Arm64MemoryMapping {
             std::uint64_t address { };
             std::vector<std::shared_ptr<GuestPageBacking>> pages;
         };
 
         std::map<std::uint32_t, MemoryMapping> memory_mappings;
         std::uint64_t arm64_device_arena { };
-        Arm64SidebandMapping arm64_sideband;
+        std::map<std::uint32_t, Arm64MemoryMapping> arm64_memory_mappings;
         std::uint32_t next_arm64_resource_id { 1 };
         std::map<std::uint32_t, Arm64SurfaceResource> arm64_surfaces;
         bool shared_created { };
