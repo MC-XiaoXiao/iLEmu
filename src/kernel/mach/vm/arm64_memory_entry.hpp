@@ -69,8 +69,9 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
         const auto access = read_little_word(bytes, 64U);
         constexpr std::uint32_t named_create = 0x0002'0000U;
         constexpr std::uint32_t purgable = 0x0004'0000U;
-        constexpr std::uint32_t vm_share = 0x0020'0000U;
-        if ((access & ~(protection_mask | named_create | purgable | vm_share)) != 0)
+        constexpr std::uint32_t vm_copy = 0x0020'0000U;
+        constexpr std::uint32_t vm_share = 0x0040'0000U;
+        if ((access & ~(protection_mask | named_create | purgable | vm_copy | vm_share)) != 0)
             return error(mach::invalid_value);
         if (size > mach_support::maximum_ool_payload)
             return error(mach::resource_shortage);
@@ -79,6 +80,10 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
         result.size = size;
         result.protection = access & protection_mask;
         result.purgable = (access & purgable) != 0;
+        if (result.purgable && ((access & named_create) == 0 ||
+                !has_permission(static_cast<MemoryPermission>(result.protection),
+                    MemoryPermission::Write)))
+            return error(mach::invalid_argument);
         try {
             if ((access & named_create) != 0) {
                 if (parent || offset != 0)
@@ -104,11 +109,25 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
                 if (!memory->accessible(base, size,
                         static_cast<MemoryPermission>(result.protection)))
                     return error(protection_failure);
-                auto pages = memory->share_pages(base, size);
-                if (!pages)
-                    return error(mach::invalid_address);
                 result.object = std::make_shared<KernelSharedState::MachMemoryObject>();
-                result.object->pages = std::move(*pages);
+                auto& pages = result.object->pages;
+                if ((access & vm_copy) != 0) {
+                    if (!memory->accessible(base, size, MemoryPermission::Read))
+                        return error(protection_failure);
+                    pages.reserve(size / AddressSpace64::page_size);
+                    for (auto address = base; address < base + size;
+                         address += AddressSpace64::page_size) {
+                        auto page = std::make_shared<GuestPageBacking>();
+                        if (!memory->copy_out(address, page->bytes))
+                            return error(mach::invalid_address);
+                        pages.push_back(std::move(page));
+                    }
+                } else {
+                    auto exported = memory->share_pages(base, size);
+                    if (!exported)
+                        return error(mach::invalid_address);
+                    pages = std::move(*exported);
+                }
             }
         } catch (const std::bad_alloc&) {
             return error(mach::resource_shortage);
