@@ -380,6 +380,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     sockets_.erase(fd);
     kqueues_.erase(fd);
     descriptor_guards_.erase(fd);
+    extra_descriptor_flags_.erase(fd);
     return { .first = static_cast<std::uint64_t>(fd) };
 }
 

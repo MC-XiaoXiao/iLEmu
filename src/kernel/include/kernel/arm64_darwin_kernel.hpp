@@ -152,6 +152,7 @@ private:
         std::map<int, OpenSocket> sockets;
         std::map<int, std::shared_ptr<Kqueue>> kqueues;
         std::map<int, DarwinFileGuard> guards;
+        std::map<int, std::uint32_t> extra_descriptor_flags;
 
         ~PreparedFiles();
         void exchange_with(Arm64DarwinKernel& kernel) noexcept;
@@ -163,8 +164,8 @@ private:
     };
 
     ProcessPreparation prepare_process_files(
-        const Arm64SpawnAttributes& attributes);
-    [[nodiscard]] ProcessPreparation duplicate_process_files() const;
+        const Arm64SpawnAttributes& attributes, bool replacing);
+    [[nodiscard]] ProcessPreparation duplicate_process_files(bool replacing) const;
     [[nodiscard]] Arm64SpawnResult create_child(AddressSpace64& child_memory,
         std::uint32_t child_pid, PreparedFiles& files,
         const Arm64SpawnAttributes* attributes);
@@ -209,6 +210,12 @@ private:
         std::uint32_t mode, int target_fd = -1);
     ReturnValue close(int fd);
     ReturnValue guarded_descriptor(std::uint32_t number, const Arguments& args);
+    ReturnValue change_descriptor_guard(const Arguments& args);
+    [[nodiscard]] bool valid_descriptor(int fd) const;
+    [[nodiscard]] std::uint32_t descriptor_flags(int fd) const;
+    void set_descriptor_flags(int fd, std::uint32_t flags);
+    [[nodiscard]] bool descriptor_has_guard(
+        int fd, std::uint32_t requested_flags) const;
     bool reject_guarded_descriptor(int fd, std::uint32_t requested_flags);
     ReturnValue read(int fd, std::uint64_t address, std::uint64_t length,
         std::uint64_t offset, bool positioned);
@@ -421,6 +428,7 @@ private:
     bool thread_terminated_ { };
     std::optional<Arm64ProcessSignal> pending_process_signal_;
     std::map<int, DarwinFileGuard> descriptor_guards_;
+    std::map<int, std::uint32_t> extra_descriptor_flags_;
 };
 
 struct Arm64SpawnResult {

@@ -330,11 +330,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_fcntl(
             operation == command::duplicate_descriptor_close_on_exec });
         return { .first = static_cast<std::uint64_t>(target) };
     }
-    case command::get_descriptor_flags:
-        return { .first = open.close_on_exec ? 1U : 0U };
-    case command::set_descriptor_flags:
-        open.close_on_exec = (args[2] & 1U) != 0;
-        return { };
     case command::get_status_flags:
         return { .first = socket.status };
     case command::set_status_flags: {

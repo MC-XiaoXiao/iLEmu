@@ -453,8 +453,7 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
         process_->resource_limits[darwin::resource::open_files].current);
     for (int fd = std::max(0, minimum);
         static_cast<std::uint64_t>(fd) < ceiling; ++fd) {
-        if (!files_.contains(fd) && !console_fds_.contains(fd) &&
-            !sockets_.contains(fd) && !kqueues_.contains(fd))
+        if (!valid_descriptor(fd))
             return fd;
     }
     return -1;
@@ -464,6 +463,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
 {
     forget_kevent_descriptor(fd);
     descriptor_guards_.erase(fd);
+    extra_descriptor_flags_.erase(fd);
     if (sockets_.erase(fd) != 0U) {
         shared_state_->note_io_event_transition();
         return { };
@@ -634,12 +634,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
     if ((duplicating || clearing_exec) &&
         reject_guarded_descriptor(fd, DarwinFileGuard::duplicate))
         return ReturnValue::failure(error::operation_not_permitted);
-    if (kqueues_.contains(fd)) {
+    if (operation == fcntl_command::get_descriptor_flags ||
+        operation == fcntl_command::set_descriptor_flags) {
+        if (!valid_descriptor(fd))
+            return ReturnValue::failure(error::bad_file_descriptor);
+        const auto flags = descriptor_flags(fd);
         if (operation == fcntl_command::get_descriptor_flags)
-            return { DarwinFileGuard::descriptor_close_on_exec };
-        if (operation == fcntl_command::set_descriptor_flags &&
-            !clearing_exec)
-            return { };
+            return { flags & DarwinFileGuard::descriptor_close_on_exec };
+        set_descriptor_flags(fd,
+            (flags & DarwinFileGuard::descriptor_close_on_fork) |
+            (static_cast<std::uint32_t>(args[2]) &
+                DarwinFileGuard::descriptor_close_on_exec));
+        return { };
     }
     if (sockets_.contains(fd))
         return socket_fcntl(args);
@@ -649,11 +655,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
     auto& file = found->second;
 
     switch (static_cast<std::uint32_t>(args[1])) {
-    case fcntl_command::get_descriptor_flags:
-        return { file.close_on_exec ? 1U : 0U };
-    case fcntl_command::set_descriptor_flags:
-        file.close_on_exec = (args[2] & 1U) != 0;
-        return { };
     case fcntl_command::get_status_flags:
         return { file.status_flags };
     case fcntl_command::set_status_flags:
@@ -1634,8 +1635,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             static_cast<std::uint32_t>(args[3]), args[4],
             static_cast<std::uint32_t>(args[5]), found->second.descriptor));
     }
+    case darwin::syscall::fileport_makeport:
+        if (reject_guarded_descriptor(word(args[0]), DarwinFileGuard::fileport))
+            return ReturnValue::failure(error::operation_not_permitted);
+        trace_unknown(static_cast<std::int32_t>(number));
+        return ReturnValue::failure(no_syscall);
+    case 441: // guarded_open_np
     case 442: // guarded_close_np
     case 443: // guarded_kqueue_np
+    case 444: // change_fdguard_np
         return guarded_descriptor(number, args);
     default:
         trace_unknown(std::bit_cast<std::int32_t>(number));

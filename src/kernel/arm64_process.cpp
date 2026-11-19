@@ -61,15 +61,28 @@ void Arm64DarwinKernel::PreparedFiles::exchange_with(
     sockets.swap(kernel.sockets_);
     kqueues.swap(kernel.kqueues_);
     guards.swap(kernel.descriptor_guards_);
+    extra_descriptor_flags.swap(kernel.extra_descriptor_flags_);
 }
 
 Arm64DarwinKernel::ProcessPreparation
-Arm64DarwinKernel::duplicate_process_files() const
+Arm64DarwinKernel::duplicate_process_files(bool replacing) const
 {
     auto prepared = std::make_unique<PreparedFiles>();
-    prepared->console = console_fds_;
-    prepared->sockets = sockets_;
+    const auto keep = [&](int fd) {
+        return replacing ||
+               (descriptor_flags(fd) & DarwinFileGuard::descriptor_close_on_fork) == 0U;
+    };
+    for (const auto& [number, stream] : console_fds_) {
+        if (keep(number))
+            prepared->console.emplace(number, stream);
+    }
+    for (const auto& [number, socket] : sockets_) {
+        if (keep(number))
+            prepared->sockets.emplace(number, socket);
+    }
     for (const auto& [number, file] : files_) {
+        if (!keep(number))
+            continue;
         auto& copy =
             prepared->files
                 .emplace(number, OpenFile { -1, file.path, file.guest_path,
@@ -79,15 +92,31 @@ Arm64DarwinKernel::duplicate_process_files() const
         if (copy.descriptor < 0)
             return { nullptr, duplicate_error() };
     }
+    const auto prepared_descriptor = [&](int fd) {
+        return prepared->console.contains(fd) || prepared->sockets.contains(fd) ||
+               prepared->files.contains(fd);
+    };
+    for (const auto& [number, flags] : extra_descriptor_flags_) {
+        if (prepared_descriptor(number))
+            prepared->extra_descriptor_flags.emplace(number, flags);
+    }
+    // Fork constructs simple fileprocs. An exec snapshot retains the caller's
+    // guards until actions and close-on-exec have been processed.
+    if (replacing) {
+        for (const auto& [number, guard] : descriptor_guards_) {
+            if (prepared_descriptor(number))
+                prepared->guards.emplace(number, guard);
+        }
+    }
     return { std::move(prepared), 0 };
 }
 
 Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
-    const Arm64SpawnAttributes& attributes)
+    const Arm64SpawnAttributes& attributes, bool replacing)
 {
-    auto [prepared, status] = duplicate_process_files();
-    if (status != 0)
-        return { nullptr, status };
+    auto [prepared, copy_status] = duplicate_process_files(replacing);
+    if (copy_status != 0)
+        return { nullptr, copy_status };
 
     // File actions use the same descriptor operations as a running kernel.
     // Stage them on duplicates so failures preserve the original exec table.
@@ -127,11 +156,16 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
     }
     std::erase_if(
         sockets_, [](const auto& entry) { return entry.second.close_on_exec; });
-    if (close_by_default) {
-        std::erase_if(console_fds_, [&](const auto& entry) {
-            return !inherited_console.contains(entry.first);
-        });
-    }
+    std::erase_if(console_fds_, [&](const auto& entry) {
+        return (descriptor_flags(entry.first) &
+                   DarwinFileGuard::descriptor_close_on_exec) != 0U ||
+               (close_by_default && !inherited_console.contains(entry.first));
+    });
+    const auto closed = [&](const auto& entry) {
+        return !valid_descriptor(entry.first);
+    };
+    std::erase_if(descriptor_guards_, closed);
+    std::erase_if(extra_descriptor_flags_, closed);
     return { std::move(prepared), 0 };
 }
 
@@ -144,6 +178,9 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
     if (fd < 0 || static_cast<std::uint64_t>(fd) >= limit)
         return error::bad_file_descriptor;
 
+    if ((action.kind == FileAction::Open || action.kind == FileAction::Close) &&
+        descriptor_has_guard(fd, DarwinFileGuard::close))
+        return error::operation_not_permitted;
     if (action.kind == FileAction::Open)
         return open_path(
             action.path, action.open_flags_or_destination, action.mode, fd)
@@ -157,11 +194,11 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
     if (file == files_.end() && console == console_fds_.end() &&
         socket == sockets_.end())
         return error::bad_file_descriptor;
+    if (descriptor_has_guard(fd, DarwinFileGuard::duplicate))
+        return error::operation_not_permitted;
     if (action.kind == FileAction::Inherit) {
-        if (file != files_.end())
-            file->second.close_on_exec = false;
-        if (socket != sockets_.end())
-            socket->second.close_on_exec = false;
+        set_descriptor_flags(
+            fd, descriptor_flags(fd) & ~DarwinFileGuard::descriptor_close_on_exec);
         return 0;
     }
 
@@ -171,6 +208,8 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
             static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
         return error::bad_file_descriptor;
     const auto target = static_cast<int>(raw_target);
+    if (target != fd && descriptor_has_guard(target, DarwinFileGuard::close))
+        return error::operation_not_permitted;
     if (target == fd) {
         if (file != files_.end())
             file->second.close_on_exec = false;
@@ -216,7 +255,7 @@ std::uint32_t Arm64DarwinKernel::prepare_exec(
         !request.attributes.mac_extensions.empty())
         return error::not_supported;
 
-    auto prepared = prepare_process_files(request.attributes);
+    auto prepared = prepare_process_files(request.attributes, true);
     prepared_exec_files_ = std::move(prepared.descriptors);
     return prepared.error;
 }
@@ -269,7 +308,7 @@ Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,
         !request.attributes.mac_extensions.empty())
         return { nullptr, error::not_supported };
 
-    auto prepared = prepare_process_files(request.attributes);
+    auto prepared = prepare_process_files(request.attributes, false);
     if (prepared.error != 0)
         return { nullptr, prepared.error };
 
@@ -357,7 +396,7 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
 {
     if (child_pid < 2U || child_pid == process_->pid)
         return { nullptr, error::invalid_argument };
-    auto prepared = duplicate_process_files();
+    auto prepared = duplicate_process_files(false);
     if (prepared.error != 0)
         return { nullptr, prepared.error };
 
