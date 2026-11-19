@@ -19,6 +19,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/arm64_display_resources.hpp"
 #include "kernel/kernel_clock.hpp"
+#include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "runtime/boot_options.hpp"
@@ -44,7 +45,7 @@ namespace ilemu::runtime_detail {
 namespace {
 
     constexpr std::uint64_t run_quantum = 16'384;
-    constexpr std::uint32_t counter_frequency = 24'000'000U;
+    constexpr auto counter_frequency = arm64_counter_frequency;
     constexpr auto nanoseconds_per_second =
         VirtualClock::nanoseconds_per_second;
     constexpr std::uint32_t initial_pid = 1U;
@@ -268,6 +269,8 @@ namespace {
         {
             std::lock_guard lock { shared_->mach_mutex };
             deliver_due_clock_alarms_locked(*shared_, shared_->clock.now());
+            kernel_iokit::display::deliver_due_vsync_locked(
+                *shared_, shared_->clock.now());
         }
         for (auto& [pid, process] : processes_) {
             for (const auto& wake :
@@ -324,6 +327,13 @@ namespace {
             std::lock_guard lock { shared_->mach_mutex };
             if (const auto alarm = next_clock_alarm_deadline_locked(*shared_))
                 earliest = clock_deadline_ticks(*alarm);
+            if (const auto vsync =
+                    kernel_iokit::display::next_vsync_receiver_deadline_locked(
+                        *shared_)) {
+                const auto deadline = clock_deadline_ticks(*vsync);
+                if (!earliest || *earliest > deadline)
+                    earliest = deadline;
+            }
         }
         for (const auto& [pid, process] : processes_) {
             if (const auto deadline = process->kernel->next_thread_deadline();

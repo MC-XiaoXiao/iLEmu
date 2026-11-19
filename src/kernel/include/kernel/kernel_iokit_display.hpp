@@ -25,7 +25,7 @@ namespace kernel_iokit::display {
     struct MethodResult {
         std::uint32_t return_code { };
         std::vector<std::uint64_t> scalar_output;
-        std::vector<std::byte> inband_output;
+        std::vector<std::byte> inband_output { };
     };
 
     [[nodiscard]] std::optional<MethodResult> dispatch_frame_info_method(
@@ -62,8 +62,15 @@ namespace kernel_iokit::display {
     // scheduler helpers.
     void open_connection_locked(KernelSharedState& state,
         std::uint32_t connection_object, std::uint32_t requested_type);
+    [[nodiscard]] bool register_notification_port_locked(
+        KernelSharedState& state, const ProcessContext& process,
+        std::uint32_t connection_object, std::uint32_t notification_port,
+        std::uint32_t notification_type, std::uint64_t reference,
+        bool wide_notification);
     [[nodiscard]] std::optional<std::uint64_t> next_vsync_deadline_locked(
         const KernelSharedState& state);
+    [[nodiscard]] std::optional<std::uint64_t>
+    next_vsync_receiver_deadline_locked(KernelSharedState& state);
     void remove_vsync_deadline_index_locked(
         KernelSharedState& state, std::uint32_t connection_object);
     void index_vsync_deadline_locked(

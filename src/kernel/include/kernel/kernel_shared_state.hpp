@@ -1020,9 +1020,10 @@ struct KernelSharedState {
         std::uint32_t owner_pid { };
         std::uint32_t notification_port { };
         std::uint32_t notification_type { };
-        std::uint32_t registration_reference { };
+        std::uint64_t registration_reference { };
         std::uint64_t registration_generation { };
-        std::array<std::uint32_t, 8> async_reference { };
+        std::array<std::uint64_t, 8> async_reference { };
+        bool wide_notification { };
         // Host-only observation of the guest thread that most recently entered
         // the real framebuffer notification callback. It is used only to choose
         // a bounded scheduler lease; it is not exposed to the guest and does

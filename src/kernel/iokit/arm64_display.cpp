@@ -119,6 +119,33 @@ namespace {
             state, request, id, payload, { }, { }, true, std::move(buffers)));
     }
 
+    void register_notification_port(KernelSharedState& state,
+        const ProcessContext& process, Message& request, std::uint32_t id)
+    {
+        constexpr std::size_t native_size = 60;
+        constexpr std::size_t type_offset = 48;
+        constexpr std::size_t reference_offset = 52;
+        if (request.bytes.size() != native_size ||
+            request.port_transfers.size() != 1 ||
+            request.port_transfers.front().descriptor_offset !=
+                complex_descriptor_base ||
+            request.port_transfers.front().right != xnu::ipc::Right::Send) {
+            status_reply(state, request, id, darwin::mig::bad_arguments);
+            return;
+        }
+        const auto type = read_little_word(request.bytes, type_offset);
+        const auto reference = std::uint64_t { read_little_word(
+                                   request.bytes, reference_offset) } |
+                               (std::uint64_t { read_little_word(
+                                    request.bytes, reference_offset + 4U) }
+                                   << 32U);
+        const auto registered = display::register_notification_port_locked(
+            state, process, request.destination,
+            request.port_transfers.front().object, type, reference, true);
+        status_reply(state, request, id,
+            registered ? iokit_abi::success : iokit_abi::bad_argument);
+    }
+
     void open_user_client(KernelSharedState& state,
         const ProcessContext& process, Message& request, std::uint32_t id,
         UserClient kind)
@@ -248,6 +275,7 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     // The inline 2873 and out-of-line 2874 matching clients in N51 IOKit
     // produce the same port descriptor reply.
     constexpr std::uint32_t matching_service_ool = 2874;
+    constexpr std::uint32_t set_notification_port_lp64 = 2867;
     const auto id = read_little_word(request.bytes, header_identifier_offset);
     const auto object = request.destination;
     if (object == mach_task_identity::initial_io_master_name &&
@@ -283,6 +311,10 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     if (kind != UserClient::Display &&
         !(kind == UserClient::CoreSurface && state.arm64_display))
         return false;
+    if (kind == UserClient::Display && id == set_notification_port_lp64) {
+        register_notification_port(state, process, request, id);
+        return true;
+    }
     if (id == static_cast<std::uint32_t>(Routine::ConnectMethod)) {
         user_client_method(memory, state, process, request, id, kind);
         return true;

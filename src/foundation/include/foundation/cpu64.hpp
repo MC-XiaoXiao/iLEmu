@@ -14,6 +14,7 @@
 namespace ilemu {
 
 class AddressSpace64;
+inline constexpr std::uint32_t arm64_counter_frequency = 24'000'000;
 
 struct Arm64State {
     std::array<std::uint64_t, 31> x { };
@@ -57,8 +58,8 @@ struct Cpu64RunResult {
 // so Darwin can dispatch the trap using the saved registers between runs.
 class Cpu64 {
 public:
-    explicit Cpu64(
-        AddressSpace64& memory, std::uint32_t counter_frequency = 24'000'000);
+    explicit Cpu64(AddressSpace64& memory,
+        std::uint32_t counter_frequency = arm64_counter_frequency);
     ~Cpu64();
     Cpu64(const Cpu64&) = delete;
     Cpu64& operator=(const Cpu64&) = delete;
