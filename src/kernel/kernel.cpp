@@ -1582,7 +1582,7 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
     return delivered;
 }
 
-void CompatibilityKernel::service_pending_events()
+std::optional<std::size_t> CompatibilityKernel::service_pending_events()
 {
     const ProcessTableBoundary process_table_boundary { *shared_state_ };
     const PerformanceLatencyScope latency { PerfLatencyKind::KernelEventPoll,
@@ -1626,11 +1626,17 @@ void CompatibilityKernel::service_pending_events()
         poll_diagnostics.redriven();
         static_cast<void>(request_workqueue_kevents(nullptr));
     }
+    return next_ready_event_locked();
 }
 
 std::optional<std::size_t> CompatibilityKernel::next_ready_event()
 {
     std::lock_guard lock { mutex_ };
+    return next_ready_event_locked();
+}
+
+std::optional<std::size_t> CompatibilityKernel::next_ready_event_locked()
+{
     while (!ready_signal_processors_.empty()) {
         const auto processor = *ready_signal_processors_.begin();
         if (caught_signal_ready(processor))

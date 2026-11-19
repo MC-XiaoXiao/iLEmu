@@ -601,8 +601,8 @@ public:
     bool handle_cpu_exception(Cpu& cpu, const CpuRunResult& result);
     [[nodiscard]] bool cpu_exception_pending(std::size_t slot) const
     { return exception_delivery_.waiting(slot); }
-    // Commit host results and expired deadlines before consuming live ready heads.
-    void service_pending_events();
+    // Commit host results and expired deadlines, then peek at the first ready thread.
+    std::optional<std::size_t> service_pending_events();
     [[nodiscard]] std::optional<std::size_t> next_ready_event();
     // Bound frontend sleeps while host work is pending, independently of
     // guest timer deadlines.
@@ -1081,6 +1081,7 @@ private:
     void detach_host_socket_wait(WaitRecord& record);
     bool complete_host_socket_wait(Cpu& cpu);
     std::map<std::uint32_t, std::set<std::size_t>> socket_descriptor_waiters_;
+    [[nodiscard]] std::optional<std::size_t> next_ready_event_locked();
     [[nodiscard]] bool has_pending_event_locked(
         std::size_t processor) const;
     struct BsdSyscallContext {

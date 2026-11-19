@@ -3537,8 +3537,8 @@ void EmulatorSession::run()
                                               *display_urgent_process
                     ? runtime->kernel->display_vsync_receiver_processor()
                     : std::nullopt;
-            runtime->kernel->service_pending_events();
-            while (const auto ready = runtime->kernel->next_ready_event()) {
+            for (auto ready = runtime->kernel->service_pending_events(); ready;
+                ready = runtime->kernel->next_ready_event()) {
                 const auto processor = *ready;
                 assert(processor < runtime->cpus->size() &&
                     runtime->allocated[processor]);

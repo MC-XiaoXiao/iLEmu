@@ -185,8 +185,14 @@ int main()
     // Syscall deadlines and knote source deadlines are independent.
     poll_entry(0, fd, darwin::poll::in); poll(a, 1, 5);
     auto deadline = *kernel.thread_waits_[0U]->deadline;
-    kernel.shared_state_->clock.advance_to(deadline); kernel.expire_thread_waits(deadline);
-    finish(a, 0); assert(memory.read16(0x2006U) == 0U);
+    kernel.shared_state_->clock.advance_to(deadline - 1U);
+    assert(!kernel.service_pending_events());
+    kernel.shared_state_->clock.advance_to(deadline);
+    assert(kernel.service_pending_events() == a.processor_id());
+    assert(kernel.next_ready_event() == a.processor_id());
+    assert(kernel.deliver_pending_event(a));
+    check(a, 0); assert(memory.read16(0x2006U) == 0U);
+    assert(!kernel.next_ready_event());
     const auto q = queue();
     change(q, 77, filter_timer, event_add | event_one_shot, timer_note_nanoseconds, 1000);
     kevent(a, q); deadline = *kernel.thread_waits_[0]->deadline;
