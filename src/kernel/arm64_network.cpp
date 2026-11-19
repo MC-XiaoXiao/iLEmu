@@ -100,6 +100,14 @@ Arm64DarwinKernel::socket_kevent_ready(int fd, bool read) const
     if (socket.local_endpoint) {
         const auto& endpoint = *socket.local_endpoint;
         std::lock_guard lock { shared_state_->socket_mutex };
+        if (socket.pipe) {
+            const bool readable = (socket.status & darwin::open_flag::access_mode) ==
+                                  darwin::open_flag::read_only;
+            if (read != readable)
+                return std::nullopt;
+            if (!read)
+                return SocketReady { .eof = !endpoint.peer_read_open() };
+        }
         if (!read)
             return SocketReady { };
         if (socket.type == socket_abi::datagram) {
@@ -191,6 +199,40 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_pair(
     return { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::pipe()
+{
+    const auto first = available_descriptor();
+    const auto second = first >= 0 ? available_descriptor(first + 1) : -1;
+    if (second < 0)
+        return ReturnValue::failure(error::too_many_open_files);
+
+    try {
+        const std::lock_guard lock { shared_state_->socket_mutex };
+        auto [read_end, write_end] =
+            make_socket_pair_endpoints(shared_state_->next_socket_pair++);
+        read_end.shutdown_write();
+        write_end.shutdown_read();
+        const auto endpoint = [](SocketPairEndpoint value, std::uint32_t access) {
+            auto result = std::make_shared<NetworkSocket>();
+            result->family = socket_abi::local;
+            result->type = socket_abi::stream;
+            result->pipe = true;
+            result->status = access;
+            result->local_endpoint.emplace(std::move(value));
+            return result;
+        };
+        std::map<int, OpenSocket> pending;
+        pending.emplace(first, OpenSocket {
+            endpoint(std::move(read_end), darwin::open_flag::read_only) });
+        pending.emplace(second, OpenSocket {
+            endpoint(std::move(write_end), darwin::open_flag::write_only) });
+        sockets_.merge(pending);
+    } catch (const std::bad_alloc&) {
+        return ReturnValue::failure(error::no_memory);
+    }
+    return { static_cast<std::uint64_t>(first), static_cast<std::uint64_t>(second) };
+}
+
 std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket(
     NetworkSocket& socket, std::uint64_t address, std::size_t length)
 {
@@ -227,6 +269,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read_socket(int fd,
     std::uint64_t address, std::uint64_t length)
 {
     const auto socket = sockets_.at(fd).socket;
+    if (socket->pipe && (socket->status & darwin::open_flag::access_mode) ==
+                            darwin::open_flag::write_only)
+        return ReturnValue::failure(error::bad_file_descriptor);
     if (!socket->local_endpoint)
         return ReturnValue::failure(socket->family == socket_abi::local
                                        ? error::not_connected
@@ -301,13 +346,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write_socket(
     int fd, std::vector<std::byte> bytes)
 {
     auto& socket = *sockets_.at(fd).socket;
+    if (socket.pipe && (socket.status & darwin::open_flag::access_mode) ==
+                           darwin::open_flag::read_only)
+        return ReturnValue::failure(error::bad_file_descriptor);
     if (!socket.local_endpoint)
         return ReturnValue::failure(socket.family == socket_abi::local
                                        ? error::not_connected
                                        : error::not_supported);
     if (bytes.empty() && socket.type == socket_abi::stream)
         return { };
-    return send_local_socket(socket, std::move(bytes));
+    const auto result = send_local_socket(socket, std::move(bytes));
+    if (socket.pipe && result.error == error::broken_pipe)
+        post_process_signal(darwin::signal::broken_pipe, 0, current_thread_slot_);
+    return result;
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_fcntl(
@@ -576,7 +627,7 @@ Arm64DarwinKernel::complete_local_accept(const SocketAcceptWait& wait)
     auto socket = std::make_shared<NetworkSocket>();
     socket->family = socket_abi::local;
     socket->type = socket_abi::stream;
-    socket->status = listen_socket->status;
+    socket->status = static_cast<std::uint32_t>(listen_socket->status);
     socket->local_endpoint.emplace(std::move(connection.endpoint));
     socket->options = std::move(connection.options);
     socket->local_address = listener->address;
@@ -654,6 +705,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
                 ? not_socket : error::bad_file_descriptor);
     }
     auto& socket = *found->second.socket;
+    if (socket.pipe)
+        return ReturnValue::failure(not_socket);
 
     switch (number) {
     case 98: // connect

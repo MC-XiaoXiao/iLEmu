@@ -169,6 +169,8 @@ private:
     void collect_ready_file_locks(std::vector<Arm64ThreadWake>& ready);
 
     using NetworkSocket = Arm64SocketDescription;
+    ReturnValue record_lock(int fd, std::uint32_t operation, std::uint64_t address);
+    void release_record_locks(std::uint32_t file);
     struct Kqueue;
     struct DescriptorTransfer;
     struct OpenSocket {
@@ -187,6 +189,7 @@ private:
 
         void exchange_with(Arm64DarwinKernel& kernel) noexcept;
     };
+        std::vector<std::uint32_t> record_lock_releases;
 
     struct ProcessPreparation {
         std::unique_ptr<PreparedFiles> descriptors;
@@ -215,7 +218,8 @@ private:
         bool stopped, std::uint32_t signal, std::uint32_t sender);
     [[nodiscard]] std::optional<ReturnValue> try_wait4_locked(ChildWait& wait);
     void collect_ready_child_waits_locked(std::vector<Arm64ThreadWake>& ready);
-    std::uint32_t apply_spawn_file_action(const Arm64SpawnFileAction& action);
+    std::uint32_t apply_spawn_file_action(
+        const Arm64SpawnFileAction& action, bool release_record_locks = true);
     void update_process_image(const Arm64ProcessRequest& request);
     ReturnValue create_session();
     ReturnValue credential_call(std::uint32_t number, const Arguments& args);
@@ -250,7 +254,7 @@ private:
     ReturnValue open(const Arguments& args);
     ReturnValue open_path(std::string_view path, std::uint32_t flags,
         std::uint32_t mode, int target_fd = -1);
-    ReturnValue close(int fd);
+    ReturnValue close(int fd, bool release_record_locks = true);
     ReturnValue guarded_descriptor(std::uint32_t number, const Arguments& args);
     ReturnValue change_descriptor_guard(const Arguments& args);
     [[nodiscard]] bool valid_descriptor(int fd) const;
@@ -299,6 +303,7 @@ private:
         int fd, bool read) const;
     ReturnValue socket_pair(const Arguments& args);
     ReturnValue local_bind_or_connect(NetworkSocket& socket, int fd,
+    ReturnValue pipe();
         bool binding, std::vector<std::byte> address);
     ReturnValue listen_local_socket(NetworkSocket& socket, int backlog);
     ReturnValue accept_local_socket(int fd, const Arguments& args);
@@ -500,3 +505,8 @@ struct Arm64SpawnResult {
 };
 
 } // namespace ilemu
+    struct RecordLockWait {
+        std::shared_ptr<bsd::RegularFileOpenDescription> description;
+        bsd::RecordLockRange range;
+    };
+    std::map<std::uint32_t, RecordLockWait> record_lock_waits_;

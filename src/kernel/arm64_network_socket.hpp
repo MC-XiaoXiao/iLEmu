@@ -10,7 +10,8 @@ namespace ilemu {
 struct Arm64SocketDescription {
     std::uint32_t family { };
     std::uint32_t type { };
-    std::uint32_t status { darwin::open_flag::read_write };
+    OpenFileStatusFlags status { darwin::open_flag::read_write };
+    bool pipe { };
     std::shared_ptr<HostSocket> host;
     std::shared_ptr<bsd::VirtualUdpSocket> udp;
     std::shared_ptr<bsd::IsolatedStreamSocket> isolated_stream;

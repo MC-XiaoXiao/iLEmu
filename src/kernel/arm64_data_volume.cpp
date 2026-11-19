@@ -712,6 +712,99 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::flock(
     return { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::record_lock(
+    int fd, std::uint32_t operation, std::uint64_t address)
+{
+    const auto file = files_.find(fd);
+    if (file == files_.end() || file->second.description->posix_shared_memory)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    const auto& opened = file->second;
+    const auto& description = opened.description;
+    const auto vnode = description->permanent_file_id();
+    if (vnode == 0)
+        return ReturnValue::failure(error::not_supported);
+    namespace wire = darwin::record_lock;
+    if (!memory_.accessible(address, wire::size, MemoryPermission::Read))
+        return ReturnValue::failure(error::bad_address);
+    const auto start = memory_.read64(address + wire::start_offset);
+    const auto length = memory_.read64(address + wire::length_offset);
+    const auto kind = memory_.read16(address + wire::type_offset);
+    const auto whence = memory_.read16(address + wire::whence_offset);
+    if (!start || !length || !kind || !whence)
+        return ReturnValue::failure(error::bad_address);
+    if (*kind != wire::read && *kind != wire::write && *kind != wire::unlock)
+        return ReturnValue::failure(error::invalid_argument);
+
+    std::int64_t base = 0;
+    switch (*whence) {
+    case SEEK_SET:
+        break;
+    case SEEK_CUR:
+        base = ::lseek(opened.descriptor(), 0, SEEK_CUR);
+        if (base < 0)
+            return ReturnValue::failure(file_error());
+        break;
+    case SEEK_END: {
+        struct stat status { };
+        if (::fstat(opened.descriptor(), &status) < 0)
+            return ReturnValue::failure(file_error());
+        base = status.st_size;
+        break;
+    }
+    default:
+        return ReturnValue::failure(error::invalid_argument);
+    }
+    constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
+    const auto relative = std::bit_cast<std::int64_t>(*start);
+    const auto span = std::bit_cast<std::int64_t>(*length);
+    if (base < 0 || relative < -base)
+        return ReturnValue::failure(error::invalid_argument);
+    if (relative > maximum - base)
+        return ReturnValue::failure(error::value_too_large);
+    const auto beginning = base + relative;
+    if (span < -beginning)
+        return ReturnValue::failure(error::invalid_argument);
+    if (span > 0 && span - 1 > maximum - beginning)
+        return ReturnValue::failure(error::value_too_large);
+
+    const auto mode = *kind == wire::write ? bsd::AdvisoryLockKind::Exclusive
+                                           : bsd::AdvisoryLockKind::Shared;
+    const auto low = static_cast<std::uint64_t>(beginning + std::min<std::int64_t>(span, 0));
+    const auto high = static_cast<std::uint64_t>(beginning) +
+                      static_cast<std::uint64_t>(std::max<std::int64_t>(span, 0));
+    const bsd::RecordLockRange range { mode, low,
+        span == 0 ? std::nullopt : std::optional { high } };
+    const auto owner = bsd::RecordLockOwner::process(pid());
+    const auto& registry = shared_state_->advisory_file_locks;
+    if (*kind == wire::unlock) {
+        registry->unlock_record_lock(vnode, owner, range);
+        shared_state_->note_io_event_transition();
+        return { };
+    }
+    const auto access = opened.status_flags & flags::access_mode;
+    if ((*kind == wire::read && access == flags::write_only) ||
+        (*kind == wire::write && access == flags::read_only))
+        return ReturnValue::failure(error::bad_file_descriptor);
+    if (registry->try_set_record_lock(vnode, owner, range)) {
+        shared_state_->note_io_event_transition();
+        return { };
+    }
+    if (operation != darwin::fcntl_command::set_record_lock_wait)
+        return ReturnValue::failure(error::would_block);
+    record_lock_waits_.emplace(current_thread_slot_, RecordLockWait { description, range });
+    thread_blocked_ = true;
+    return { };
+}
+
+void Arm64DarwinKernel::release_record_locks(std::uint32_t file)
+{
+    if (file == 0)
+        return;
+    shared_state_->advisory_file_locks->unlock_record_lock(file,
+        bsd::RecordLockOwner::process(pid()),
+        bsd::RecordLockRange { bsd::AdvisoryLockKind::Shared, 0, std::nullopt });
+}
+
 void Arm64DarwinKernel::collect_ready_file_locks(
     std::vector<Arm64ThreadWake>& ready)
 {
@@ -732,6 +825,18 @@ void Arm64DarwinKernel::collect_ready_file_locks(
         ready.push_back({ slot, result.error ? result.error : result.first,
             result.error != 0 });
         entry = file_lock_waits_.erase(entry);
+    }
+    const auto owner = bsd::RecordLockOwner::process(pid());
+    for (auto entry = record_lock_waits_.begin(); entry != record_lock_waits_.end();) {
+        const auto& [slot, wait] = *entry;
+        if (!shared_state_->advisory_file_locks->try_set_record_lock(
+                wait.description->permanent_file_id(), owner, wait.range)) {
+            ++entry;
+            continue;
+        }
+        shared_state_->note_io_event_transition();
+        ready.push_back({ slot, 0, false });
+        entry = record_lock_waits_.erase(entry);
     }
 }
 
@@ -892,7 +997,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
         if (file == files_.end()) {
             if (console == console_fds_.end() || console->second == 0)
                 return ReturnValue::failure(error::bad_file_descriptor);
-        } else if (file->second.description->posix_shared_memory) {
+        } else if (file->second.description->posix_shared_memory ||
+                   file->second.description->posix_semaphore) {
             return ReturnValue::failure(error::not_supported);
         } else if ((file->second.status_flags & flags::access_mode) ==
                    flags::read_only) {

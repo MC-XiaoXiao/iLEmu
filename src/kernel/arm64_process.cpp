@@ -158,8 +158,20 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
             socket.close_on_exec = true;
     }
     std::set<int> inherited_console;
+    const auto stage_lock_release = [&](int fd) {
+        if (const auto file = files_.find(fd); file != files_.end())
+            prepared->record_lock_releases.push_back(
+                file->second.description->permanent_file_id());
+    };
     for (const auto& action : attributes.file_actions) {
-        if (const auto status = apply_spawn_file_action(action))
+        if (replacing) {
+            if (action.kind == FileAction::Open || action.kind == FileAction::Close)
+                stage_lock_release(action.descriptor);
+            if (action.kind == FileAction::Duplicate &&
+                action.open_flags_or_destination != static_cast<std::uint32_t>(action.descriptor))
+                stage_lock_release(static_cast<int>(action.open_flags_or_destination));
+        }
+        if (const auto status = apply_spawn_file_action(action, false))
             return { nullptr, status };
 
         if (action.kind == FileAction::Inherit)
@@ -168,8 +180,12 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
             inherited_console.insert(
                 static_cast<int>(action.open_flags_or_destination));
     }
-    std::erase_if(
-        files_, [](const auto& entry) { return entry.second.close_on_exec; });
+    std::erase_if(files_, [&](const auto& entry) {
+        if (replacing && entry.second.close_on_exec)
+            prepared->record_lock_releases.push_back(
+                entry.second.description->permanent_file_id());
+        return entry.second.close_on_exec;
+    });
     std::erase_if(
         sockets_, [](const auto& entry) { return entry.second.close_on_exec; });
     std::erase_if(console_fds_, [&](const auto& entry) {
@@ -186,7 +202,7 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
 }
 
 std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
-    const Arm64SpawnFileAction& action)
+    const Arm64SpawnFileAction& action, bool release_locks)
 {
     const auto fd = action.descriptor;
     const auto limit =
@@ -202,7 +218,7 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
             action.path, action.open_flags_or_destination, action.mode, fd)
             .error;
     if (action.kind == FileAction::Close)
-        return close(fd).error;
+        return close(fd, release_locks).error;
 
     const auto file = files_.find(fd);
     const auto console = console_fds_.find(fd);
@@ -235,20 +251,20 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
     }
     if (socket != sockets_.end()) {
         const auto description = socket->second.socket;
-        static_cast<void>(close(target));
+        static_cast<void>(close(target, release_locks));
         sockets_.emplace(target, OpenSocket { description, false });
         return 0;
     }
     if (file == files_.end()) {
         const auto stream = console->second;
-        static_cast<void>(close(target));
+        static_cast<void>(close(target, release_locks));
         console_fds_.emplace(target, stream);
         return 0;
     }
 
     auto copy = file->second;
     copy.close_on_exec = false;
-    static_cast<void>(close(target));
+    static_cast<void>(close(target, release_locks));
     files_.emplace(target, std::move(copy));
     return 0;
 }
@@ -271,6 +287,10 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
         throw std::logic_error("no prepared ARM64 exec descriptor table");
 
     auto watchports = std::move(prepared_exec_files_->watchports);
+    for (const auto file : prepared_exec_files_->record_lock_releases)
+        release_record_locks(file);
+    if (!prepared_exec_files_->record_lock_releases.empty())
+        shared_state_->note_io_event_transition();
     prepared_exec_files_->exchange_with(*this);
     prepared_exec_files_.reset();
     kevent_waits_.clear();
@@ -531,6 +551,7 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
 {
     process_->execution_policy->importance()->retire();
     clear_semaphore_waits();
+    shared_state_->advisory_file_locks->release_process_record_locks(process_->pid);
     clear_mach_waits();
     clear_psynch_waits();
     child_waits_.clear();

@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "arm64_network_socket.hpp"
 #include "bsd/posix_shared_memory.hpp"
 #include "bsd/vm/protection.hpp"
 
@@ -473,7 +474,7 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
     return -1;
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd, bool release_locks)
 {
     forget_kevent_descriptor(fd);
     descriptor_guards_.erase(fd);
@@ -484,7 +485,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
     }
     if (console_fds_.erase(fd) != 0U || kqueues_.erase(fd) != 0U)
         return { };
-    if (files_.erase(fd) != 0) {
+    if (const auto file = files_.find(fd); file != files_.end()) {
+        if (release_locks)
+            release_record_locks(file->second.description->permanent_file_id());
+        files_.erase(file);
         shared_state_->note_io_event_transition();
         return { };
     }
@@ -538,11 +542,23 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     const auto follow = number != 340;
     int descriptor = -1;
     if (number == 339) {
-        const auto found = files_.find(word(args[0]));
+        const auto fd = word(args[0]);
+        const auto found = files_.find(fd);
         if (found == files_.end()) {
-            if (!console_fds_.contains(word(args[0])))
+            if (const auto socket = sockets_.find(fd); socket != sockets_.end()) {
+                const auto& description = *socket->second.socket;
+                status.st_mode = (description.pipe ? S_IFIFO : S_IFSOCK) | 0600;
+                if (description.pipe && description.local_endpoint) {
+                    const auto& endpoint = *description.local_endpoint;
+                    const std::lock_guard lock { shared_state_->socket_mutex };
+                    status.st_ino = endpoint.pair;
+                    status.st_size = static_cast<off_t>(endpoint.receive_queue().bytes.size());
+                }
+            } else if (console_fds_.contains(fd)) {
+                status.st_mode = S_IFCHR | 0666;
+            } else {
                 return ReturnValue::failure(error::bad_file_descriptor);
-            status.st_mode = S_IFCHR | 0666;
+            }
             status.st_nlink = 1;
         } else {
             if (const auto& object = found->second.description->posix_shared_memory) {
@@ -686,6 +702,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
 
     switch (static_cast<std::uint32_t>(args[1])) {
     case fcntl_command::get_status_flags:
+    if (operation == fcntl_command::set_record_lock ||
+        operation == fcntl_command::set_record_lock_wait)
+        return record_lock(fd, operation, args[2]);
         return { file.status_flags };
     case fcntl_command::set_status_flags:
         file.status_flags =
@@ -1420,6 +1439,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             !sockets_.contains(descriptor))
             return ReturnValue::failure(error::bad_file_descriptor);
         const auto target =
+    case 42: // pipe returns both descriptors in x0/x1
+        return pipe();
             number == 41 ? available_descriptor() : word(args[1]);
         if (target < 0)
             return ReturnValue::failure(number == 41

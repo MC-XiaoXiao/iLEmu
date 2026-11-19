@@ -42,6 +42,8 @@ struct Arm64DarwinKernel::DescriptorTransfer {
     {
         Shared transfer;
         if (const auto file = kernel.files_.find(fd); file != kernel.files_.end()) {
+            if (file->second.description->posix_semaphore)
+                return std::nullopt;
             transfer.kind = Shared::Kind::File;
             transfer.file_path = file->second.path;
             transfer.guest_file_path = file->second.guest_path;
@@ -49,7 +51,14 @@ struct Arm64DarwinKernel::DescriptorTransfer {
             transfer.regular_file_open_description = file->second.description;
         } else if (const auto socket = kernel.sockets_.find(fd);
                    socket != kernel.sockets_.end()) {
-            transfer.arm64_socket = socket->second.socket;
+            const auto& description = socket->second.socket;
+            transfer.arm64_socket = description;
+            if (description->pipe) {
+                transfer.socket_endpoint = description->local_endpoint;
+                transfer.file_status_flags = description->status;
+                transfer.virtual_type = (description->status & darwin::open_flag::access_mode) ==
+                        darwin::open_flag::read_only ? "pipe-read" : "pipe-write";
+            }
         } else if (const auto stream = kernel.console_fds_.find(fd);
                    stream != kernel.console_fds_.end()) {
             transfer.arm64_console = stream->second;
@@ -64,6 +73,15 @@ struct Arm64DarwinKernel::DescriptorTransfer {
     {
         if (transfer.arm64_socket) {
             pending.sockets.emplace(fd, OpenSocket { transfer.arm64_socket, close_on_exec });
+        } else if (transfer.socket_endpoint &&
+                   (transfer.virtual_type == "pipe-read" || transfer.virtual_type == "pipe-write")) {
+            auto socket = std::make_shared<NetworkSocket>();
+            socket->family = abi::local;
+            socket->type = abi::stream;
+            socket->pipe = true;
+            socket->status = transfer.file_status_flags;
+            socket->local_endpoint = transfer.socket_endpoint;
+            pending.sockets.emplace(fd, OpenSocket { std::move(socket), close_on_exec });
         } else if (transfer.arm64_console) {
             pending.console.emplace(fd, *transfer.arm64_console);
             if (close_on_exec)
@@ -240,6 +258,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_message(
         return ReturnValue::failure(open ? not_socket : error::bad_file_descriptor);
     }
     const auto socket = found->second.socket;
+    if (socket->pipe)
+        return ReturnValue::failure(not_socket);
     if (socket->family != abi::local || socket->type != abi::stream)
         return ReturnValue::failure(error::not_supported);
     if (!socket->local_endpoint)
@@ -293,7 +313,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_socket_message(
             return ReturnValue::failure(error::operation_not_permitted);
         auto transfer = DescriptorTransfer::capture(*this, fd);
         if (!transfer) {
-            return ReturnValue::failure(kqueues_.contains(fd)
+            return ReturnValue::failure(valid_descriptor(fd)
                 ? error::invalid_argument : error::bad_file_descriptor);
         }
         transfers.push_back(std::move(*transfer));

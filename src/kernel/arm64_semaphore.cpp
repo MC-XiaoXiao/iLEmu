@@ -355,3 +355,4 @@ void Arm64DarwinKernel::clear_semaphore_waits()
 }
 
 } // namespace ilemu
+    record_lock_waits_.clear();
