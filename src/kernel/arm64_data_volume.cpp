@@ -426,10 +426,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     std::uint32_t number, const Arguments& args)
 {
     using namespace darwin::extended_attribute;
-    const bool writing = number == darwin::syscall::set_extended_attribute;
-    const bool descriptor_form = number == darwin::syscall::list_extended_attributes_fd;
-    const bool listing = descriptor_form ||
-                         number == darwin::syscall::list_extended_attributes;
+    const bool writing = number == darwin::syscall::set_extended_attribute ||
+                         number == darwin::syscall::set_extended_attribute_fd;
+    const bool descriptor_form = number == darwin::syscall::set_extended_attribute_fd ||
+                                 number == darwin::syscall::list_extended_attributes_fd;
+    const bool listing = number == darwin::syscall::list_extended_attributes ||
+                         number == darwin::syscall::list_extended_attributes_fd;
     const auto options = static_cast<std::uint32_t>(args[listing ? 3U : 5U]);
     const auto forbidden = descriptor_form ? no_follow | no_security | no_default
                          : writing         ? ~(no_follow | create | replace)
@@ -439,22 +441,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
         return ReturnValue::failure(error::invalid_argument);
     const bool follow = (options & no_follow) == 0;
     std::optional<std::string> path;
-    const OpenFile* opened = nullptr;
-    if (descriptor_form) {
-        const auto fd = signed_word(args[0]);
-        const auto file = files_.find(fd);
-        if (console_fds_.contains(fd))
-            return ReturnValue::failure(error::operation_not_permitted);
-        if (file == files_.end() || file->second.descriptor() < 0)
-            return ReturnValue::failure(valid_descriptor(fd)
-                    ? error::invalid_argument : error::bad_file_descriptor);
-        opened = &file->second;
-        const auto relative = opened->path.lexically_relative(rootfs_);
-        // Device vnodes have no HFS extended attributes. In particular, the
-        // raw partition descriptor points to a host backing image.
-        if (relative.empty() || *relative.begin() == "..")
-            return ReturnValue::failure(error::operation_not_permitted);
-    } else {
+    if (!descriptor_form) {
         path = memory_.read_c_string(args[0], pathname_size);
         if (!path)
             return ReturnValue::failure(error::bad_address);
@@ -478,6 +465,24 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
                                  *name != bsd::file_security::attribute_name))
             return ReturnValue::failure(error::operation_not_permitted);
     }
+    if (writing && descriptor_form && args[3] != 0 && args[2] == 0)
+        return ReturnValue::failure(error::invalid_argument);
+    const OpenFile* opened = nullptr;
+    if (descriptor_form) {
+        const auto fd = signed_word(args[0]);
+        const auto file = files_.find(fd);
+        if (console_fds_.contains(fd))
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (file == files_.end() || file->second.descriptor() < 0)
+            return ReturnValue::failure(valid_descriptor(fd)
+                    ? error::invalid_argument : error::bad_file_descriptor);
+        opened = &file->second;
+        const auto relative = opened->path.lexically_relative(rootfs_);
+        // Device vnodes have no HFS extended attributes. In particular, the
+        // raw partition descriptor points to a host backing image.
+        if (relative.empty() || *relative.begin() == "..")
+            return ReturnValue::failure(error::operation_not_permitted);
+    }
     const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const auto host = opened ? opened->path : resolve_guest_path(*path, follow);
@@ -488,7 +493,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
             return ReturnValue::failure(status);
     }
     const auto descriptor = opened ? opened->descriptor() : -1;
-    const auto metadata = guest_vnode_metadata_locked(host, follow, descriptor);
+    auto linked = opened ? linked_descriptor_path(descriptor) : host;
+    const auto relative = linked.lexically_relative(rootfs_);
+    if (relative.empty() || *relative.begin() == "..") {
+        if (opened && writing && !linked.empty())
+            return ReturnValue::failure(readonly_filesystem);
+        linked.clear();
+    }
+    const auto& live = linked.empty() ? host : linked;
+    const auto metadata = guest_vnode_metadata_locked(live, follow, descriptor);
     if (!metadata)
         return ReturnValue::failure(opened ? file_error() : error::no_entry);
     const auto operation = writing ? "file-write-xattr" : "file-read-xattr";
@@ -504,11 +517,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     if (listing) {
         // Read attributes from the pinned vnode even when its original path
         // has been replaced. A resource sidecar is usable only at a live link.
-        const auto linked = opened ? linked_descriptor_path(descriptor) : host;
-        const auto relative = linked.lexically_relative(rootfs_);
-        const auto stored = hfs_metadata_.named_attributes(
-            relative.empty() || *relative.begin() == ".." ? std::filesystem::path { } : linked,
-            follow, descriptor);
+        const auto stored = hfs_metadata_.named_attributes(linked, follow, descriptor);
         std::set<std::string> names(stored.begin(), stored.end());
         const auto& overrides = shared_state_->hfs_named_attribute_overrides;
         if (const auto inode = overrides.find(metadata->host_identity);
@@ -537,11 +546,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
                    : ReturnValue::failure(error::bad_address);
     }
 
+    const bool resource = *name == resource_fork_name;
+    // The sidecar representation needs a live, unique directory entry.
+    // Named attributes backed by host xattrs use the inode directly.
+    if (resource && opened && (linked.empty() || metadata->link_count != 1U))
+        return ReturnValue::failure(error::not_supported);
     const auto existing = named_attribute_locked(*metadata, *name, follow);
     const auto position = static_cast<std::uint32_t>(args[4]);
     const auto value = args[2];
     const auto size = args[3];
-    const bool resource = *name == resource_fork_name;
     const bool size_query =
         value == 0 || size == UINT64_MAX || size == UINT32_MAX;
     if (position != 0 && !resource && (writing || !size_query))
@@ -586,7 +599,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
         auto bytes = existing.value_or(std::vector<std::byte> { });
         bytes.resize(std::max<std::size_t>(bytes.size(), position + size));
         std::copy(incoming.begin(), incoming.end(), bytes.begin() + position);
-        const auto sidecar = hfs::MetadataProvider::resource_sidecar(host);
+        const auto sidecar = hfs::MetadataProvider::resource_sidecar(live);
         auto temporary = sidecar.string() + ".tmp-XXXXXX";
         const auto fd = ::mkstemp(temporary.data());
         if (fd < 0)
@@ -616,8 +629,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
             named_overrides.erase(overrides);
     }
     auto& update = shared_state_->hfs_metadata_overrides[metadata->host_identity];
-    update.observe(*metadata);
+    update.observe(hfs_metadata_.query(live, follow, false, descriptor).value_or(*metadata));
     update.change_time = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
+    if (!linked.empty())
+        static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
+            linked, descriptor, GuestFileMutationKind::Metadata));
+    shared_state_->note_io_event_transition();
     return { };
 }
 

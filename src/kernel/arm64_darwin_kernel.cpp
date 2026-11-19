@@ -2252,6 +2252,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return open_data_protected(args);
     case darwin::syscall::get_extended_attribute:
     case darwin::syscall::set_extended_attribute:
+    case darwin::syscall::set_extended_attribute_fd:
     case darwin::syscall::list_extended_attributes:
     case darwin::syscall::list_extended_attributes_fd:
         return extended_attribute(number, args);
