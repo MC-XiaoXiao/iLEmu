@@ -16,7 +16,8 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
     KernelSharedState::MachMessage& request, std::uint32_t identifier);
 MethodResult arm64_method_locked(KernelSharedState& state,
     std::uint32_t connection, std::uint32_t selector,
-    std::span<const std::uint64_t> scalars, std::span<const std::byte> input);
+    std::span<const std::uint64_t> scalars, std::span<const std::byte> input,
+    std::uint32_t scalar_output_capacity);
 void close_arm64_connection_locked(
     AddressSpace64& memory, KernelSharedState& state, std::uint32_t connection);
 

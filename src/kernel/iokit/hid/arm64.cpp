@@ -257,8 +257,23 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
 
 MethodResult arm64_method_locked(KernelSharedState& state,
     std::uint32_t connection, std::uint32_t selector,
-    std::span<const std::uint64_t> scalars, std::span<const std::byte> input)
+    std::span<const std::uint64_t> scalars, std::span<const std::byte> input,
+    std::uint32_t scalar_output_capacity)
 {
+    if (selector == 2) { // IOHIDEventServiceUserClient::copyEvent
+        if (scalars.size() != 2 || scalar_output_capacity != 0)
+            return { iokit_abi::bad_argument, { }, { } };
+        const auto client = state.iokit_connections.find(connection);
+        if (client == state.iokit_connections.end())
+            return { iokit_abi::bad_argument, { }, { } };
+        // N51 AppleEmbeddedKeyboard inherits the provider's null copyEvent.
+        // The touchscreen's digitizer reports cannot match keyboard queries.
+        // Both devices still deliver their physical input on the queue.
+        constexpr std::uint32_t keyboard = 3;
+        if (client->second.service_port == state.native_button_hid_service ||
+            static_cast<std::uint32_t>(scalars.front()) == keyboard)
+            return { iokit_abi::error, { }, { } };
+    }
     if (selector > 1)
         return { iokit_abi::unsupported, { }, { } };
     if (scalars.size() != 1 || !input.empty())

@@ -562,6 +562,7 @@ std::uint32_t Arm64DisplayResources::submit_swap(
     background_argb_ = background;
     display_.replace_pixels(std::move(pixels), pid);
     display_.present(pid);
+    current_swap_token_ = read_word(packet, 0x18);
     return abi::success;
 }
 

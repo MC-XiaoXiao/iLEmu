@@ -22,6 +22,7 @@
 #include "mach/device_mig_ids.hpp"
 
 #include <array>
+#include <limits>
 
 namespace ilemu::kernel_iokit {
 namespace {
@@ -623,6 +624,36 @@ namespace {
             mach_support::terminate_receive_object_locked(state, object);
     }
 
+    std::uint32_t wait_framebuffer_swap(const KernelSharedState& state,
+        std::uint32_t token, std::uint32_t flags)
+    {
+        constexpr std::uint32_t nonblocking = 0x80000000U;
+        const bool poll = (flags & nonblocking) != 0;
+        const auto mode = flags & ~nonblocking;
+        switch (mode) {
+        case 0: // Wait until the specified swap has left scanout.
+            if (state.arm64_display->current_swap_token() != token)
+                return iokit_abi::success;
+            return poll ? iokit_abi::busy : iokit_abi::unsupported;
+        case 1: // Wait for the specified submitted swap.
+        case 2: // Drain all submitted swaps.
+            // SwapEnd completes composition and scanout before replying.
+            return iokit_abi::success;
+        case 3:
+        case 4: {
+            // The N51 driver checks the panel power state after any active
+            // power transition. This device commits power updates inline.
+            const auto power = state.requested_display_power_state.value_or(1U);
+            const bool available = power != std::numeric_limits<std::uint32_t>::max();
+            if (available == (mode == 3))
+                return iokit_abi::success;
+            return poll ? iokit_abi::busy : iokit_abi::bad_argument;
+        }
+        default:
+            return iokit_abi::unsupported;
+        }
+    }
+
     std::optional<display::MethodResult> framebuffer_method(
         KernelSharedState& state, const ProcessContext& process,
         std::uint32_t connection, const ConnectMethodCodec::Request& request)
@@ -675,6 +706,27 @@ namespace {
             if (result == iokit_abi::success)
                 current->second.pending_swap_token = 0;
             return error(result);
+        }
+        case Selector::SwapWait:
+            if (request.scalar_input_count != 3 || !request.inband_input.empty() ||
+                request.scalar_output_capacity != 0)
+                return error(iokit_abi::bad_argument);
+            return error(wait_framebuffer_swap(state,
+                static_cast<std::uint32_t>(request.scalar_input[0]),
+                static_cast<std::uint32_t>(request.scalar_input[1])));
+        case Selector::GetDotPitch: {
+            if (!no_inputs || request.scalar_output_capacity < 1)
+                return error(iokit_abi::bad_argument);
+            const auto provider = find_registry_path_locked(
+                state, "IODeviceTree:/arm-io/disp0");
+            if (provider == 0)
+                return error(iokit_abi::not_found);
+            const auto& properties = state.iokit_services.at(provider).properties;
+            const auto pitch = properties.find("dot-pitch");
+            if (pitch == properties.end() || pitch->second.value.size() != 4)
+                return error(iokit_abi::not_found);
+            return display::MethodResult { iokit_abi::success,
+                { read_little_word(pitch->second.value, 0) }, { } };
         }
         default:
             return std::nullopt;
@@ -749,7 +801,8 @@ namespace {
         } else if (kind == UserClient::HidEventService) {
             auto hid_result =
                 hid::arm64_method_locked(state, message.destination,
-                    request->selector, scalars, request->inband_input);
+                    request->selector, scalars, request->inband_input,
+                    request->scalar_output_capacity);
             result = display::MethodResult { hid_result.return_code,
                 std::move(hid_result.scalar_output),
                 std::move(hid_result.inband_output) };

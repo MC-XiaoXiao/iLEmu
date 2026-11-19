@@ -24,6 +24,10 @@ public:
     [[nodiscard]] DisplayState& display() noexcept { return display_; }
     [[nodiscard]] bool allocate_default_surface();
     [[nodiscard]] std::uint32_t next_swap_token() noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> current_swap_token() const noexcept
+    {
+        return current_swap_token_;
+    }
     [[nodiscard]] std::shared_ptr<SurfaceTransportLease> export_surface(
         std::uint32_t pid, std::uint32_t id) const;
     [[nodiscard]] std::optional<SurfaceStore::SharedPages> retain_surface_pages(
@@ -81,6 +85,7 @@ private:
     std::shared_ptr<SurfaceTransportLease> default_surface_;
     std::shared_ptr<SurfaceState> default_surface_state_;
     std::uint32_t next_swap_token_ { 1 };
+    std::optional<std::uint32_t> current_swap_token_;
     std::map<Client, std::map<std::uint32_t, Mapping>> clients_;
     std::map<std::uint32_t, std::weak_ptr<SurfaceState>> surface_states_;
     std::array<Layer, 4> layers_;

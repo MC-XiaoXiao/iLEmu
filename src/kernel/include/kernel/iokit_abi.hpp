@@ -63,6 +63,7 @@ enum class MobileFramebufferSelector : std::uint32_t {
     GetLayerDefaultSurface = 3,
     SwapBegin = 4,
     SwapEnd = 5,
+    SwapWait = 6,
     // The framebuffer user client also uses selector 8 for a two-scalar
     // native canvas-size query. Its empty input and output count distinguish
     // it from the older two-input vsync registration contract.
@@ -80,6 +81,7 @@ enum class MobileFramebufferSelector : std::uint32_t {
     SetTVOutSignalType = 16,
     IsMainDisplay = 18,
     GetDigitalOutState = 25,
+    GetDotPitch = 28,
     // Four-scalar callback registration used by the display user client.
     EnableNotifications = 72,
     // IOMobileFramebuffer enumerates frame-information names through the
@@ -115,6 +117,7 @@ constexpr bool is_mobile_framebuffer_power_selector(std::uint32_t selector)
 }
 
 inline constexpr std::uint32_t success = 0;
+inline constexpr std::uint32_t error = 0xe00002bcU;
 inline constexpr std::uint32_t no_memory = 0xe00002bdU;
 inline constexpr std::uint32_t ipc_error = 0xe00002bfU;
 inline constexpr std::uint32_t no_device = 0xe00002c0U;
@@ -123,6 +126,7 @@ inline constexpr std::uint32_t not_privileged = 0xe00002c1U;
 inline constexpr std::uint32_t bad_argument = 0xe00002c2U;
 inline constexpr std::uint32_t unsupported = 0xe00002c7U;
 inline constexpr std::uint32_t offline = 0xe00002d7U;
+inline constexpr std::uint32_t busy = 0xe00002d5U;
 inline constexpr std::uint32_t not_permitted = 0xe00002e2U;
 inline constexpr std::uint32_t aborted = 0xe00002ebU;
 
