@@ -82,10 +82,17 @@ std::uint32_t name_port_locked(KernelSharedState& state, std::uint32_t pid)
 
 bool initialize_root(KernelSharedState& state, ProcessContext& process)
 {
+    return initialize_root(
+        state, process, InitialBootstrapPort::CompatibilityReceive);
+}
+
+bool initialize_root(KernelSharedState& state, ProcessContext& process,
+    InitialBootstrapPort bootstrap)
+{
     process.task_port = initial_task_self_name;
     process.thread_port = initial_thread_self_name;
     process.host_port = initial_host_self_name;
-    process.bootstrap_port = initial_bootstrap_name;
+    process.bootstrap_port = xnu::ipc::null_name;
     process.clock_port = initial_clock_name;
     process.calendar_clock_port = initial_calendar_clock_name;
     process.io_master_port = initial_io_master_name;
@@ -93,11 +100,8 @@ bool initialize_root(KernelSharedState& state, ProcessContext& process)
 
     const auto task_object = state.allocate_mach_object();
     const auto thread_object = state.allocate_mach_object();
-    const auto bootstrap_object = state.allocate_mach_object();
-
     if (!state.mach_port_objects.create(task_object) ||
-        !state.mach_port_objects.create(thread_object) ||
-        !state.mach_port_objects.create(bootstrap_object, process.pid)) {
+        !state.mach_port_objects.create(thread_object)) {
         return false;
     }
 
@@ -105,9 +109,7 @@ bool initialize_root(KernelSharedState& state, ProcessContext& process)
     if (!state.mach_namespaces.install(
             process.pid, process.task_port, task_object, send_right) ||
         !state.mach_namespaces.install(
-            process.pid, process.thread_port, thread_object, send_right) ||
-        !state.mach_namespaces.install(process.pid, process.bootstrap_port,
-            bootstrap_object, receive_right)) {
+            process.pid, process.thread_port, thread_object, send_right)) {
         return false;
     }
 
@@ -117,10 +119,16 @@ bool initialize_root(KernelSharedState& state, ProcessContext& process)
     state.task_special_ports[task_object][2] = initial_host_self_name;
     ++state.mach_kernel_send_rights[task_object];
     ++state.mach_kernel_send_rights[initial_host_self_name];
-    state.task_special_ports[task_object][4] = bootstrap_object;
-    // The task structure owns a kernel-held reference independent of the
-    // bootstrap receive name installed in the root ipc_space.
-    ++state.mach_kernel_send_rights[bootstrap_object];
+    if (bootstrap == InitialBootstrapPort::CompatibilityReceive) {
+        const auto object = state.allocate_mach_object();
+        if (!state.mach_port_objects.create(object, process.pid) ||
+            !state.mach_namespaces.install(
+                process.pid, initial_bootstrap_name, object, receive_right))
+            return false;
+        process.bootstrap_port = initial_bootstrap_name;
+        state.task_special_ports[task_object][4] = object;
+        ++state.mach_kernel_send_rights[object];
+    }
     return install_kernel_send_port(state, process, process.host_port) &&
            install_kernel_send_port(state, process, process.clock_port) &&
            install_kernel_send_port(

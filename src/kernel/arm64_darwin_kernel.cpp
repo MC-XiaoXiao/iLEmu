@@ -258,9 +258,12 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         shared_state_->device_cpu_subtype =
             mach_cpu_subtype_for_model(device_.processor.model);
     }
+    // XNU initializes the parentless task's itk_bootstrap with IP_NULL.
+    // launchd publishes the bootstrap send right its children inherit.
     if (!namespace_.contains_task(process_->pid) &&
         (process_->pid != 1U ||
-            !mach_task_identity::initialize_root(*shared_state_, *process_))) {
+            !mach_task_identity::initialize_root(*shared_state_, *process_,
+                mach_task_identity::InitialBootstrapPort::Null))) {
         throw std::runtime_error(
             "could not initialize the ARM64 task's Mach namespace");
     }
