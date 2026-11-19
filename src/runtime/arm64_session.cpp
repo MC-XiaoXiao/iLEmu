@@ -26,6 +26,7 @@
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_iokit_hid.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "runtime/boot_options.hpp"
 #include "runtime/live_button_scheduler.hpp"
@@ -204,6 +205,8 @@ namespace {
             Arm64ProcessStart& mapped);
         bool advance_to_next_thread_deadline();
         void wake_threads();
+        std::size_t resident_guest_pages() const;
+        void update_vm_pressure_locked();
         void configure_kernel(Arm64Process& process);
         void install_gles(Arm64Process& process, std::uint32_t slide);
         void present_frame();
@@ -231,6 +234,7 @@ namespace {
             counter_frequency / xnu::scheduler::scheduler_ticks_per_second, 1,
             counter_frequency };
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
+        std::uint64_t vm_pressure_sample_at_ { };
         std::uint32_t next_pid_ { initial_pid + 1U };
         std::uint64_t clock_ { VirtualClock::default_initial_time *
             counter_frequency / nanoseconds_per_second };
@@ -340,6 +344,7 @@ namespace {
             deliver_due_clock_alarms_locked(*shared_, shared_->clock.now());
             kernel_iokit::display::deliver_due_vsync_locked(
                 *shared_, shared_->clock.now());
+            update_vm_pressure_locked();
         }
         for (auto& [pid, process] : processes_) {
             for (const auto& wake :
@@ -360,18 +365,42 @@ namespace {
         }
     }
 
+    std::size_t Arm64Session::resident_guest_pages() const
+    {
+        std::vector<const AddressSpace64*> spaces;
+        spaces.reserve(processes_.size());
+        for (const auto& [pid, process] : processes_)
+            spaces.push_back(process->memory.get());
+        return AddressSpace64::resident_page_count(spaces);
+    }
+
+    void Arm64Session::update_vm_pressure_locked()
+    {
+        if (clock_ < vm_pressure_sample_at_)
+            return;
+        vm_pressure_sample_at_ = clock_ + counter_frequency;
+        const auto& notes = shared_->kevent_notifications;
+        if (!notes || !notes->has_vm_pressure_watches())
+            return;
+        notes->update_vm_pressure(
+            shared_->device_ram_bytes / AddressSpace64::page_size,
+            resident_guest_pages(), [this](std::uint32_t pid) -> std::size_t {
+                const auto task = processes_.find(pid);
+                const auto record = shared_->processes.find(pid);
+                if (task == processes_.end() || record == shared_->processes.end() ||
+                    record->second.exited || record->second.pid_suspended ||
+                    record->second.signal_stopped)
+                    return 0;
+                return task->second->memory->resident_page_count();
+            });
+    }
+
     void Arm64Session::configure_kernel(Arm64Process& process)
     {
         auto& kernel = *process.kernel;
         kernel.set_host_network_policy(options_.network);
         kernel.attach_scheduler(scheduler_);
-        kernel.set_resident_guest_pages_query([this] {
-            std::vector<const AddressSpace64*> spaces;
-            spaces.reserve(processes_.size());
-            for (const auto& entry : processes_)
-                spaces.push_back(entry.second->memory.get());
-            return AddressSpace64::resident_page_count(spaces);
-        });
+        kernel.set_resident_guest_pages_query([this] { return resident_guest_pages(); });
         kernel.set_scheduler_runnable_query([this] {
             return scheduler_.peek_next_for_processor(0).has_value();
         });

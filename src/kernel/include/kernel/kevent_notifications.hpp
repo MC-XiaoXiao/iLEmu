@@ -25,6 +25,12 @@ public:
         std::uint32_t pending { };
     };
 
+    struct VmPressure {
+        std::uint32_t pid;
+        bool pending { };
+        bool notified { };
+    };
+
     std::shared_ptr<Signal> watch_signal(std::uint32_t pid,
         std::uint64_t number)
     {
@@ -41,6 +47,57 @@ public:
             [](const auto& watch) { return watch.expired(); });
         filesystems_.push_back(note);
         return note;
+    }
+
+    std::shared_ptr<VmPressure> watch_vm_pressure(std::uint32_t pid)
+    {
+        auto note = std::make_shared<VmPressure>(VmPressure { pid });
+        std::erase_if(vm_pressure_, [](const auto& watch) { return watch.expired(); });
+        vm_pressure_.push_back(note);
+        return note;
+    }
+
+    [[nodiscard]] bool has_vm_pressure_watches() const
+    {
+        return std::ranges::any_of(vm_pressure_,
+            [](const auto& watch) { return !watch.expired(); });
+    }
+
+    template <typename Footprint>
+    void update_vm_pressure(std::uint64_t total_pages, std::uint64_t resident_pages,
+        const Footprint& eligible_footprint)
+    {
+        // N51 uses the Darwin 13 jetsam pressure threshold without a device
+        // tree override. Track a notification per eligible task per episode.
+        constexpr std::uint64_t delta_percent = 5;
+        constexpr std::uint64_t pressure_percent = 15;
+        const auto threshold = (pressure_percent / delta_percent) *
+                               (total_pages * delta_percent / 100U);
+        const auto available = total_pages - std::min(total_pages, resident_pages);
+        std::uint32_t candidate = 0;
+        std::uint64_t largest = 0;
+        for (const auto& watch : vm_pressure_) {
+            const auto note = watch.lock();
+            if (!note)
+                continue;
+            if (available > threshold || total_pages == 0) {
+                note->notified = false;
+            } else if (!note->notified) {
+                const auto footprint = eligible_footprint(note->pid);
+                if (footprint > largest) {
+                    largest = footprint;
+                    candidate = note->pid;
+                }
+            }
+        }
+        if (candidate == 0)
+            return;
+        for (const auto& watch : vm_pressure_) {
+            if (const auto note = watch.lock(); note && note->pid == candidate) {
+                note->notified = true;
+                note->pending = true;
+            }
+        }
     }
 
     void post_signal(std::uint32_t pid, std::uint32_t number)
@@ -67,6 +124,7 @@ public:
 private:
     std::vector<std::weak_ptr<Signal>> signals_;
     std::vector<std::weak_ptr<Filesystem>> filesystems_;
+    std::vector<std::weak_ptr<VmPressure>> vm_pressure_;
 };
 
 } // namespace ilemu

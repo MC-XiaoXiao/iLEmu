@@ -35,6 +35,7 @@ inline constexpr std::int16_t filter_timer = -7;
 inline constexpr std::int16_t filter_mach_port = -8;
 inline constexpr std::int16_t filter_filesystem = -9;
 inline constexpr std::int16_t filter_user = -10;
+inline constexpr std::int16_t filter_vm = -12;
 
 inline constexpr std::uint16_t event_add = 0x0001;
 inline constexpr std::uint16_t event_delete = 0x0002;
@@ -76,6 +77,7 @@ inline constexpr std::uint32_t user_note_ff_or = 0x80000000U;
 inline constexpr std::uint32_t user_note_ff_copy = 0xc0000000U;
 inline constexpr std::uint32_t user_note_ff_control_mask = 0xc0000000U;
 inline constexpr std::uint32_t user_note_flags_mask = 0x00ffffffU;
+inline constexpr std::uint32_t vm_note_pressure = 0x80000000U;
 
 namespace arm32_event {
     inline constexpr std::uint32_t identifier_offset = 0;

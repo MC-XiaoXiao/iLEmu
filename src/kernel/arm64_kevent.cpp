@@ -26,6 +26,7 @@ struct Arm64DarwinKernel::Kqueue {
     struct Registration : KeventRegistration {
         std::shared_ptr<KeventNotifications::Signal> signal;
         std::shared_ptr<KeventNotifications::Filesystem> filesystem;
+        std::shared_ptr<KeventNotifications::VmPressure> vm_pressure;
         std::uint64_t process_fork_generation { };
         std::uint32_t mach_receive_object { };
     };
@@ -259,6 +260,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
                 }
                 break;
             }
+            case filter_vm: {
+                if ((event.filter_flags & vm_note_pressure) == 0)
+                    return error::not_supported;
+                auto& notifications = shared_state_->kevent_notifications;
+                if (!notifications)
+                    notifications = std::make_shared<KeventNotifications>();
+                update.flags |= event_clear;
+                update.vm_pressure = note == notes.end()
+                    ? notifications->watch_vm_pressure(process_->pid)
+                    : note->vm_pressure;
+                break;
+            }
             case filter_timer: {
                 if (event.data < 0)
                     return error::invalid_argument;
@@ -438,6 +451,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
             event.data = note->timer->expirations(now_ns);
             ready = event.data != 0;
             break;
+        case filter_vm:
+            ready = note->vm_pressure->pending;
+            if (ready)
+                event.filter_flags = vm_note_pressure;
+            break;
         case filter_user:
             ready = note->user_triggered;
             event.data = note->data;
@@ -531,6 +549,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
                 note->signal->pending = 0;
             if (note->filesystem)
                 note->filesystem->pending = 0;
+            if (note->vm_pressure)
+                note->vm_pressure->pending = false;
             if (note->filter == filter_process) {
                 const auto& process = shared_state_->process_kevent_states.at(ident);
                 note->process_exec_generation = process.exec_generation;
