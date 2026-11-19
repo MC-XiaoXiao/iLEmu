@@ -39,12 +39,16 @@ namespace {
     constexpr std::uint64_t fsopt_pack_invalid = 8;
     constexpr std::size_t statfs64_size = 2168;
     constexpr std::size_t hfs_mount_arguments_size = 48;
+    constexpr std::uint32_t mount_read_only = 0x00000001U;
     constexpr std::uint32_t mount_local = 0x00001000U;
     constexpr std::uint32_t mount_quota = 0x00002000U;
     constexpr std::uint32_t mount_root = 0x00004000U;
     constexpr std::uint32_t mount_update = 0x00010000U;
     constexpr std::uint32_t mount_reload = 0x00040000U;
+    constexpr std::uint32_t mount_force = 0x00080000U;
     constexpr std::uint32_t mount_union = 0x00000020U;
+    constexpr std::uint32_t user_settable_file_flags = 0x0000ffffU;
+    constexpr std::uint32_t read_only_filesystem = 30U;
     constexpr std::uint32_t not_block_device = 15U;
     constexpr std::uint32_t no_such_device = 19U;
     // Darwin 13 flags selectable by mount(2), excluding transient commands.
@@ -73,6 +77,13 @@ namespace {
             .generic_string();
     }
 
+    bool on_mount(std::string_view path, std::string_view mount)
+    {
+        return mount == "/" || path == mount ||
+               (path.starts_with(mount) && path.size() > mount.size() &&
+                   path[mount.size()] == '/');
+    }
+
     // fstab describes available volumes. Only mounted entries are visible to
     // statfs and getfsstat64.
     std::optional<KernelSharedState::MountEntry> mounted_volume_for_path(
@@ -81,11 +92,7 @@ namespace {
         const std::scoped_lock lock { state.mach_mutex };
         const KernelSharedState::MountEntry* selected = nullptr;
         for (const auto& mount : state.mounts) {
-            const auto contains = mount.path == "/" || path == mount.path ||
-                                  (path.starts_with(mount.path) &&
-                                      path.size() > mount.path.size() &&
-                                      path[mount.path.size()] == '/');
-            if (contains &&
+            if (on_mount(path, mount.path) &&
                 (!selected || selected->path.size() < mount.path.size()))
                 selected = &mount;
         }
@@ -473,6 +480,112 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mount_filesystem(
     }
     output_.line("[vfs] arm64 " + std::string(update ? "remount " : "mount ") +
                  *source + " on " + target);
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::unmount_filesystem(
+    const Arguments& args)
+{
+    using namespace darwin::error;
+    const auto path = memory_.read_c_string(args[0], pathname_size);
+    if (!path)
+        return ReturnValue::failure(bad_address);
+    if (path->empty())
+        return ReturnValue::failure(no_entry);
+    const auto host = resolve_guest_path(*path);
+    if (host.empty())
+        return ReturnValue::failure(permission_denied);
+    struct stat status { };
+    if (::stat(host.c_str(), &status) < 0)
+        return ReturnValue::failure(host_error());
+
+    const auto target = guest_path_for(rootfs_, host);
+    const auto flags = static_cast<std::uint32_t>(args[1]);
+    std::string source;
+    {
+        const std::scoped_lock lock { shared_state_->mach_mutex };
+        auto& mounts = shared_state_->mounts;
+        const auto current = std::ranges::find(
+            mounts, target, &KernelSharedState::MountEntry::path);
+        if (current == mounts.end())
+            return ReturnValue::failure(invalid_argument);
+        // ARM64 HFS mounts are owned by root.
+        if (process_->effective_uid != 0)
+            return ReturnValue::failure(operation_not_permitted);
+        if ((current->flags & mount_root) != 0 || current->path == "/")
+            return ReturnValue::failure(device_busy);
+        if ((flags & mount_force) == 0 &&
+            (on_mount(working_directory_.generic_string(), target) ||
+                std::ranges::any_of(files_, [&](const auto& file) {
+                    return on_mount(file.second.guest_path, target);
+                }))) {
+            return ReturnValue::failure(device_busy);
+        }
+        source = std::move(current->source);
+        mounts.erase(current);
+        if (const auto& notes = shared_state_->kevent_notifications)
+            notes->post_filesystem(darwin::kqueue::filesystem_note_unmount);
+        shared_state_->note_io_event_transition();
+    }
+    output_.line("[vfs] arm64 unmount " + source + " from " + target);
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_file_flags(
+    const Arguments& args)
+{
+    using namespace darwin::error;
+    const auto path = memory_.read_c_string(args[0], pathname_size);
+    if (!path)
+        return ReturnValue::failure(bad_address);
+    if (path->empty())
+        return ReturnValue::failure(no_entry);
+    const auto host = resolve_guest_path(*path);
+    if (host.empty())
+        return ReturnValue::failure(permission_denied);
+    const auto mount =
+        mounted_volume_for_path(*shared_state_, guest_path_for(rootfs_, host));
+    {
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        struct stat status { };
+        if (::stat(host.c_str(), &status) < 0)
+            return ReturnValue::failure(host_error());
+        if (!mount || (mount->flags & mount_read_only) != 0 ||
+            !writable_guest_path(host))
+            return ReturnValue::failure(read_only_filesystem);
+        auto metadata = hfs_metadata_.query(host, true, false);
+        if (!metadata)
+            return ReturnValue::failure(io);
+        auto& overrides = shared_state_->hfs_metadata_overrides;
+        const auto existing = overrides.find(metadata->host_identity);
+        if (existing != overrides.end())
+            hfs::MetadataProvider::apply_override(*metadata, existing->second);
+
+        const auto requested = static_cast<std::uint32_t>(args[1]);
+        const auto changed = requested ^ metadata->flags;
+        if (changed == 0)
+            return { };
+        const auto uid = process_->effective_uid;
+        if (uid != 0 &&
+            (uid != metadata->owner || (changed & ~user_settable_file_flags) != 0))
+            return ReturnValue::failure(operation_not_permitted);
+
+        auto& update = overrides[metadata->host_identity];
+        update.observe(*metadata);
+        update.flags = requested;
+        if (hfs::MetadataProvider::persist_override(*metadata, update)) {
+            if (const auto after = hfs_metadata_.query(host, true, false))
+                update.observe(*after);
+        }
+        update.change_time =
+            bsd_support::guest_filesystem_timestamp(shared_state_->clock);
+        static_cast<void>(shared_state_->guest_file_generation_registry->publish(
+            host, GuestFileMutationKind::Observation));
+    }
+    {
+        const std::scoped_lock lock { shared_state_->mach_mutex };
+        shared_state_->note_io_event_transition();
+    }
     return { };
 }
 

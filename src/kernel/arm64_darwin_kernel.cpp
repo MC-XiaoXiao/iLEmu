@@ -578,14 +578,24 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         encode_stat64(data, status);
     }
     if (!disk && path_within(rootfs_, host_path)) {
-        const auto metadata =
-            hfs_metadata_.query(host_path, follow, false, descriptor);
+        auto metadata = hfs_metadata_.query(host_path, follow, false, descriptor);
         if (metadata) {
+            {
+                const std::scoped_lock lock { shared_state_->filesystem_mutex };
+                const auto& overrides = shared_state_->hfs_metadata_overrides;
+                const auto update = overrides.find(metadata->host_identity);
+                if (update != overrides.end())
+                    hfs::MetadataProvider::apply_override(*metadata, update->second);
+            }
             encode(data, 0, mounted_device_for_path(host_path));
             encode(data, 4, static_cast<std::uint16_t>(metadata->mode));
             encode(data, 8, static_cast<std::uint64_t>(metadata->catalog_id));
             encode(data, 16, metadata->owner);
             encode(data, 20, metadata->group);
+            encode(data, 64,
+                static_cast<std::int64_t>(metadata->change_time.seconds));
+            encode(data, 72,
+                static_cast<std::int64_t>(metadata->change_time.nanoseconds));
             encode(data, 116, metadata->flags);
         }
     }
@@ -1534,12 +1544,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 339:
     case 340:
         return stat(number, args);
+    case 34:
+        return change_file_flags(args);
     case 344:
         return getdirentries64(args);
     case 345:
     case 346:
     case 347:
         return statfs(number, args);
+    case 159:
+        return unmount_filesystem(args);
     case 167:
         return mount_filesystem(args);
     case darwin::syscall::get_audit_address: {

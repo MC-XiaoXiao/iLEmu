@@ -225,6 +225,8 @@ private:
     ReturnValue fchdir(int fd);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
     ReturnValue mount_filesystem(const Arguments& args);
+    ReturnValue unmount_filesystem(const Arguments& args);
+    ReturnValue change_file_flags(const Arguments& args);
     [[nodiscard]] std::uint32_t mounted_device_for_path(
         const std::filesystem::path& host) const;
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
