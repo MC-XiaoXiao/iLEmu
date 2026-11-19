@@ -60,6 +60,7 @@ void Arm64DarwinKernel::PreparedFiles::exchange_with(
     console.swap(kernel.console_fds_);
     sockets.swap(kernel.sockets_);
     kqueues.swap(kernel.kqueues_);
+    guards.swap(kernel.descriptor_guards_);
 }
 
 Arm64DarwinKernel::ProcessPreparation

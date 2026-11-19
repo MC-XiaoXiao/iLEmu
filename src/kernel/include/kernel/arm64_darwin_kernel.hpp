@@ -9,6 +9,7 @@
 #include "kernel/arm64_process_request.hpp"
 #include "kernel/arm64_shared_region.hpp"
 #include "kernel/arm64_signals.hpp"
+#include "kernel/darwin_file_guard.hpp"
 #include "kernel/arm64_threads.hpp"
 #include "kernel/open_file_status.hpp"
 #include "mach/mach_namespace.hpp"
@@ -147,6 +148,7 @@ private:
         std::map<int, int> console;
         std::map<int, OpenSocket> sockets;
         std::map<int, std::shared_ptr<Kqueue>> kqueues;
+        std::map<int, DarwinFileGuard> guards;
 
         ~PreparedFiles();
         void exchange_with(Arm64DarwinKernel& kernel) noexcept;
@@ -203,6 +205,8 @@ private:
     ReturnValue open_path(std::string_view path, std::uint32_t flags,
         std::uint32_t mode, int target_fd = -1);
     ReturnValue close(int fd);
+    ReturnValue guarded_descriptor(std::uint32_t number, const Arguments& args);
+    bool reject_guarded_descriptor(int fd, std::uint32_t requested_flags);
     ReturnValue read(int fd, std::uint64_t address, std::uint64_t length,
         std::uint64_t offset, bool positioned);
     struct WriteVector {
@@ -375,6 +379,7 @@ private:
     std::uint32_t next_thread_slot_ { 1 };
     bool thread_terminated_ { };
     std::optional<Arm64ProcessSignal> pending_process_signal_;
+    std::map<int, DarwinFileGuard> descriptor_guards_;
 };
 
 struct Arm64SpawnResult {
