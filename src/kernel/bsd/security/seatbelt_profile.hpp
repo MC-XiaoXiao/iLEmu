@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace ilemu::bsd::sandbox {
+
+enum class Decision { Allow, Deny, Unavailable };
+
+struct Request {
+    std::string_view operation;
+    std::optional<std::string_view> guest_path { };
+    std::optional<std::uint16_t> file_mode { };
+    bool known_missing_vnode { };
+    std::optional<std::string_view> global_name { };
+    std::optional<std::string_view> user_client_class { };
+    std::optional<bool> signal_self { };
+    std::optional<std::string_view> information_type { };
+};
+
+class SeatbeltProfile {
+public:
+    // Decode the individual policy format used by 11A470a. Operation
+    // names come from the matching firmware's Seatbelt tables.
+    [[nodiscard]] static std::shared_ptr<const SeatbeltProfile> decode_ios7(
+        std::span<const std::byte> bytes, std::span<const std::string_view> operations);
+
+    [[nodiscard]] Decision decide(const Request& request) const;
+
+private:
+    struct Policy;
+    explicit SeatbeltProfile(std::shared_ptr<const Policy> policy);
+    std::shared_ptr<const Policy> policy_;
+};
+
+} // namespace ilemu::bsd::sandbox

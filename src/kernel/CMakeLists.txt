@@ -282,7 +282,8 @@ add_library(ilemu_kernel_bsd_security STATIC
     bsd/security/entropy.cpp
     bsd/security/extensions.cpp
     bsd/security/mac.cpp
-    bsd/security/sandbox.cpp)
+    bsd/security/sandbox.cpp
+    bsd/security/seatbelt_profile.cpp)
 add_library(iLEmu::kernel_bsd_security ALIAS
     ilemu_kernel_bsd_security)
 ilemu_configure_module(ilemu_kernel_bsd_security)
