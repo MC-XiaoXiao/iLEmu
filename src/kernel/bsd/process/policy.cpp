@@ -7,20 +7,56 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-2422.1.72/bsd/kern/process_policy.c
 
 #include "policy.hpp"
+#include "foundation/address_space64.hpp"
 #include "kernel/kernel.hpp"
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_process_policy_abi.hpp"
 
+#include "../../mach/support.hpp"
+
+#include <array>
 #include <cstdint>
 #include <mutex>
 
 namespace ilemu {
 
-std::uint32_t kernel_bsd::process_policy::control(KernelSharedState& state,
+template <typename Memory, typename Address>
+static std::uint32_t change_cpu_monitor(const Memory& memory, Address address,
+    const KernelSharedState::ProcessRecord& record)
+{
+    // The stock libproc SET request supplies a proc_policy_cpuusage_attr_t.
+    // Its two uint32_t values and two uint64_t values use this layout on
+    // both Darwin ABIs.
+    std::array<std::byte, 24> attributes { };
+    if (!address || !memory.copy_out(address, attributes))
+        return darwin::error::bad_address;
+    const auto mode = mach_support::read_little_word(attributes, 0);
+    const auto percent = mach_support::read_little_word(attributes, 4) & 0xffU;
+    constexpr std::uint32_t notify_exception = 5U;
+    constexpr std::uint32_t disable_monitor = 0xffU;
+    if (mode != notify_exception || percent != disable_monitor ||
+        mach_support::read_little_word(attributes, 16) != 0U ||
+        mach_support::read_little_word(attributes, 20) != 0U)
+        return darwin::error::not_supported;
+    constexpr auto cs_valid = 1U;
+    if ((record.code_signing_flags & cs_valid) == 0U ||
+        !CodeSignature::has_boolean_entitlement(record.code_signature_entitlements,
+            "com.apple.private.kernel.override-cpumon")) {
+        // XNU requests default monitoring for an unentitled caller.
+        return darwin::error::not_supported;
+    }
+
+    // The resource provider starts with monitoring disabled. XNU's
+    // authenticated disable succeeds even when the monitor was inactive.
+    return 0;
+}
+
+template <typename Memory, typename Address>
+static std::uint32_t control_impl(Memory& memory, KernelSharedState& state,
     const ProcessContext& caller, Output& output, std::uint32_t scope,
     std::uint32_t action, std::uint32_t policy, std::uint32_t subtype,
-    std::int32_t target_pid)
+    Address attributes, std::int32_t target_pid)
 {
     using namespace darwin::process_policy;
     if ((scope != scope_process && scope != scope_thread) ||
@@ -102,6 +138,9 @@ std::uint32_t kernel_bsd::process_policy::control(KernelSharedState& state,
             if (subtype == 3U && action != action_get && action != action_set &&
                 action != action_apply && action != action_restore)
                 result = darwin::error::invalid_argument;
+            if (subtype == 3U && scope == scope_process && action == action_set &&
+                resolved_pid == caller.pid)
+                result = change_cpu_monitor(memory, attributes, record);
             break;
         case policy_app_lifecycle:
             result = subtype <= 3U
@@ -123,6 +162,24 @@ std::uint32_t kernel_bsd::process_policy::control(KernelSharedState& state,
     return result;
 }
 
+std::uint32_t kernel_bsd::process_policy::control(AddressSpace& memory,
+    KernelSharedState& state, const ProcessContext& caller, Output& output,
+    std::uint32_t scope, std::uint32_t action, std::uint32_t policy,
+    std::uint32_t subtype, std::uint32_t attributes, std::int32_t target_pid)
+{
+    return control_impl(memory, state, caller, output, scope, action, policy,
+        subtype, attributes, target_pid);
+}
+
+std::uint32_t kernel_bsd::process_policy::control(AddressSpace64& memory,
+    KernelSharedState& state, const ProcessContext& caller, Output& output,
+    std::uint32_t scope, std::uint32_t action, std::uint32_t policy,
+    std::uint32_t subtype, std::uint64_t attributes, std::int32_t target_pid)
+{
+    return control_impl(memory, state, caller, output, scope, action, policy,
+        subtype, attributes, target_pid);
+}
+
 bool CompatibilityKernel::dispatch_bsd_process_policy(
     Cpu& cpu, std::uint32_t number)
 {
@@ -130,8 +187,8 @@ bool CompatibilityKernel::dispatch_bsd_process_policy(
         return false;
     const auto& registers = cpu.registers();
     const auto result = kernel_bsd::process_policy::control(
-        *shared_state_, process_, output_, registers[0], registers[1],
-        registers[2], registers[3], static_cast<std::int32_t>(registers[5]));
+        memory_, *shared_state_, process_, output_, registers[0], registers[1],
+        registers[2], registers[3], registers[4], static_cast<std::int32_t>(registers[5]));
     if (result != 0U)
         bsd_error(cpu, result);
     else

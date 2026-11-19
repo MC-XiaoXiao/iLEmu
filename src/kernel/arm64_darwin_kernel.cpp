@@ -1045,8 +1045,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         if (percent > 100U)
             return ReturnValue::failure(error::invalid_argument);
         // The LP64 scheduler has no per-thread CPU quota enforcement.
-        if (percent != 0)
+        if (percent != 0) {
+            output_.line("[arm64] Unsupported kern.setthread_cpupercent pid=" +
+                std::to_string(process_->pid) + " percent=" + std::to_string(percent) +
+                " refill_ms=" + std::to_string(*limit >> 8U));
             return ReturnValue::failure(error::io);
+        }
         return args[3] == 0 || memory_.write64(args[3], sizeof(std::uint32_t))
             ? ReturnValue { } : ReturnValue::failure(error::bad_address);
     } else if (args[4] != 0) {
@@ -1620,9 +1624,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return iopolicysys(args);
     case darwin::process_policy::syscall_number:
         return ReturnValue::failure(kernel_bsd::process_policy::control(
-            *shared_state_, *process_, output_, static_cast<std::uint32_t>(args[0]),
+            memory_, *shared_state_, *process_, output_, static_cast<std::uint32_t>(args[0]),
             static_cast<std::uint32_t>(args[1]), static_cast<std::uint32_t>(args[2]),
-            static_cast<std::uint32_t>(args[3]), word(args[5])));
+            static_cast<std::uint32_t>(args[3]), args[4], word(args[5])));
     case kernel_bsd::resource_monitor::syscall_number:
         return ReturnValue::failure(kernel_bsd::resource_monitor::control(
             memory_, *shared_state_, *process_, static_cast<std::uint32_t>(args[0]),
