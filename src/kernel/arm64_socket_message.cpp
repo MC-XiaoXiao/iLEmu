@@ -15,10 +15,7 @@
 
 #include <algorithm>
 #include <bit>
-#include <cerrno>
-#include <fcntl.h>
 #include <span>
-#include <unistd.h>
 #include <vector>
 
 namespace ilemu {
@@ -180,19 +177,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_socket_message(
             transfer.file_path = file->second.path;
             transfer.guest_file_path = file->second.guest_path;
             transfer.file_status_flags = file->second.status_flags;
-            const auto duplicate = ::fcntl(file->second.descriptor, F_DUPFD_CLOEXEC, 0);
-            if (duplicate < 0) {
-                return ReturnValue::failure(errno == EBADF
-                    ? error::bad_file_descriptor : error::too_many_open_files);
-            }
-            try {
-                transfer.regular_file_open_description =
-                    std::make_shared<bsd::RegularFileOpenDescription>(0, 0,
-                        duplicate, std::weak_ptr<bsd::AdvisoryFileLockRegistry> {});
-            } catch (...) {
-                ::close(duplicate);
-                throw;
-            }
+            transfer.regular_file_open_description = file->second.description;
         } else if (const auto passed_socket = sockets_.find(fd);
                    passed_socket != sockets_.end()) {
             transfer.arm64_socket = passed_socket->second.socket;
@@ -264,14 +249,10 @@ Arm64DarwinKernel::receive_socket_message(NetworkSocket& socket,
                 } else if (transfer.arm64_console) {
                     pending.console.emplace(fd, *transfer.arm64_console);
                 } else if (transfer.regular_file_open_description) {
-                    auto& file = pending.files.emplace(fd, OpenFile { -1,
-                        transfer.file_path, transfer.guest_file_path,
-                        transfer.file_status_flags, false }).first->second;
-                    file.descriptor = ::fcntl(
-                        transfer.regular_file_open_description->host_descriptor(),
-                        F_DUPFD_CLOEXEC, 0);
-                    if (file.descriptor < 0)
-                        return message_too_large;
+                    pending.files.emplace(fd,
+                        OpenFile { transfer.regular_file_open_description,
+                            transfer.file_path, transfer.guest_file_path,
+                            transfer.file_status_flags, false });
                 } else {
                     return error::not_supported;
                 }

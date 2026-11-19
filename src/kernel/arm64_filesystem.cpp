@@ -249,7 +249,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
             darwin::open_flag::write_only) {
         return ReturnValue::failure(bad_file_descriptor);
     }
-    const auto host_fd = file->second.descriptor;
+    const auto host_fd = file->second.descriptor();
     struct stat status { };
     if (::fstat(host_fd, &status) < 0)
         return ReturnValue::failure(host_error());

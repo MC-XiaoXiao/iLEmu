@@ -64,6 +64,8 @@ namespace open_flag {
     inline constexpr std::uint32_t read_write = 0x0002;
     inline constexpr std::uint32_t non_block = 0x0004;
     inline constexpr std::uint32_t append = 0x0008;
+    inline constexpr std::uint32_t shared_lock = 0x0010;
+    inline constexpr std::uint32_t exclusive_lock = 0x0020;
     inline constexpr std::uint32_t create = 0x0200;
     inline constexpr std::uint32_t truncate = 0x0400;
     inline constexpr std::uint32_t exclusive = 0x0800;

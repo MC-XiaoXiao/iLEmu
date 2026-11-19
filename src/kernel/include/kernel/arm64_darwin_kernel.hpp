@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "filesystem/bsd_file_lock.hpp"
 #include "filesystem/hfs_volume_layout.hpp"
 #include "foundation/device_model.hpp"
 #include "kernel/arm64_process_request.hpp"
@@ -132,12 +133,28 @@ private:
     };
 
     struct OpenFile {
-        int descriptor;
+        std::shared_ptr<bsd::RegularFileOpenDescription> description;
         std::filesystem::path path;
         std::string guest_path;
         OpenFileStatusFlags status_flags;
         bool close_on_exec;
+
+        [[nodiscard]] int descriptor() const
+        {
+            return description->host_descriptor();
+        }
     };
+
+    struct FileLockWait {
+        std::shared_ptr<bsd::RegularFileOpenDescription> description;
+        bsd::AdvisoryLockKind kind;
+        std::optional<OpenFile> opening;
+        bool truncate { };
+    };
+    std::map<std::uint32_t, FileLockWait> file_lock_waits_;
+    ReturnValue flock(int fd, std::uint32_t operation);
+    ReturnValue install_open_file(int fd, OpenFile file, bool truncate);
+    void collect_ready_file_locks(std::vector<Arm64ThreadWake>& ready);
 
     using NetworkSocket = Arm64SocketDescription;
     struct Kqueue;
@@ -154,7 +171,6 @@ private:
         std::map<int, DarwinFileGuard> guards;
         std::map<int, std::uint32_t> extra_descriptor_flags;
 
-        ~PreparedFiles();
         void exchange_with(Arm64DarwinKernel& kernel) noexcept;
     };
 
@@ -165,7 +181,8 @@ private:
 
     ProcessPreparation prepare_process_files(
         const Arm64SpawnAttributes& attributes, bool replacing);
-    [[nodiscard]] ProcessPreparation duplicate_process_files(bool replacing) const;
+    [[nodiscard]] std::unique_ptr<PreparedFiles>
+    duplicate_process_files(bool replacing) const;
     [[nodiscard]] Arm64SpawnResult create_child(AddressSpace64& child_memory,
         std::uint32_t child_pid, PreparedFiles& files,
         const Arm64SpawnAttributes* attributes);
@@ -312,6 +329,7 @@ private:
     ReturnValue fcntl(const Arguments& args);
     ReturnValue mmap(const Arguments& args);
     ReturnValue sysctl(const Arguments& args);
+    ReturnValue sysctl_network_statistics(const Arguments& args);
     ReturnValue sysctl_process_table(const Arguments& args);
     ReturnValue sysctl_hostname(const Arguments& args);
     ReturnValue sysctl_vfs_no_remote_hang(const Arguments& args);

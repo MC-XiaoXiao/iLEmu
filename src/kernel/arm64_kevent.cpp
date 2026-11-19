@@ -446,7 +446,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
             if (file != files_.end()) {
                 const auto poll_event = static_cast<short>(
                     note->filter == filter_read ? POLLIN : POLLOUT);
-                pollfd status { file->second.descriptor, poll_event, 0 };
+                pollfd status { file->second.descriptor(), poll_event, 0 };
                 if (::poll(&status, 1, 0) > 0 &&
                     (status.revents & (poll_event | POLLHUP)) != 0) {
                     ready = true;
@@ -604,7 +604,7 @@ std::optional<bool> Arm64DarwinKernel::select_ready(int fd,
         const auto requested = poll_interests[static_cast<std::size_t>(interest)];
         const auto result_flags = interest == SelectInterest::Exception
                                       ? requested : requested | POLLHUP | POLLERR;
-        pollfd status { file->second.descriptor, requested, 0 };
+        pollfd status { file->second.descriptor(), requested, 0 };
         return ::poll(&status, 1, 0) > 0 && (status.revents & result_flags) != 0;
     }
     if (sockets_.contains(fd)) {

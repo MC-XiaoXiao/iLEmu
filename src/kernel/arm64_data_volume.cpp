@@ -264,7 +264,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             process_->resource_limits[darwin::resource::open_files].current)
         return ReturnValue::failure(error::too_many_open_files);
 
-    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const std::scoped_lock filesystem_lock { shared_state_->filesystem_mutex };
     const bool exclusive = (guest_flags & (flags::create | flags::exclusive)) ==
                            (flags::create | flags::exclusive);
     const auto host = resolve_guest_path(
@@ -272,7 +272,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
     {
-        const std::scoped_lock lock { shared_state_->socket_mutex };
+        const std::scoped_lock socket_lock { shared_state_->socket_mutex };
         if (shared_state_->unix_socket_nodes.contains(host.generic_string())) {
             if (exclusive)
                 return ReturnValue::failure(error::file_exists);
@@ -283,7 +283,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     }
     const auto guest =
         ("/" / host.lexically_relative(rootfs_)).lexically_normal();
-    const auto host_flags = open_flags(guest_flags);
+    const auto lock_kind = (guest_flags & flags::exclusive_lock) != 0
+                               ? std::optional { bsd::AdvisoryLockKind::Exclusive }
+                           : (guest_flags & flags::shared_lock) != 0
+                               ? std::optional { bsd::AdvisoryLockKind::Shared }
+                               : std::nullopt;
+    const bool truncate_after_lock =
+        lock_kind && (guest_flags & flags::truncate) != 0;
+    const auto host_flags =
+        open_flags(guest_flags) & ~(truncate_after_lock ? O_TRUNC : 0);
     const bool writes =
         access != flags::read_only || (guest_flags & flags::truncate) != 0;
     const bool creates = (guest_flags & flags::create) != 0;
@@ -292,6 +300,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         guest == "/dev/random" || guest == "/dev/urandom";
     auto where = host;
     Descriptor descriptor;
+    bool filesystem_vnode = false;
     if (const auto disk = bsd::hfs_disk::partition(guest.generic_string());
         disk && hfs_volumes_.for_mounted_device(disk->block_name())
                         .mounted_device == disk->block_name()) {
@@ -326,6 +335,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         descriptor.reset(
             ::open(where.c_str(), host_flags & ~(O_CREAT | O_EXCL | O_TRUNC)));
     } else {
+        filesystem_vnode = true;
         const bool writable = writable_guest_path(host);
         if (writes && !writable)
             return ReturnValue::failure(readonly_filesystem);
@@ -365,16 +375,48 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     if (!descriptor)
         return ReturnValue::failure(file_error());
 
-    OpenFile opened { descriptor.get(), std::move(where),
+    // Resolve the vnode identity once while the descriptor and pathname agree.
+    // Renames, unlinks, and descriptor transfers retain this open description.
+    std::uint32_t vnode = 0;
+    if (filesystem_vnode) {
+        if (const auto metadata =
+                hfs_metadata_.query(where, true, false, descriptor.get()))
+            vnode = metadata->permanent_id;
+    }
+    auto description =
+        shared_state_->advisory_file_locks->open(vnode, descriptor.get());
+    static_cast<void>(descriptor.release());
+    OpenFile opened { description, std::move(where),
         guest.generic_string(), OpenFileStatusFlags { guest_flags },
         (guest_flags & flags::close_on_exec) != 0 };
-    auto [entry, inserted] = files_.try_emplace(fd, std::move(opened));
-    if (!inserted) {
-        const auto previous = entry->second.descriptor;
-        entry->second = std::move(opened);
-        ::close(previous);
+    if (lock_kind) {
+        if (vnode == 0)
+            return ReturnValue::failure(error::not_supported);
+        if (!shared_state_->advisory_file_locks->try_acquire(
+                *description, *lock_kind)) {
+            if ((guest_flags & flags::non_block) != 0 || target_fd >= 0)
+                return ReturnValue::failure(error::would_block);
+            file_lock_waits_.emplace(current_thread_slot_,
+                FileLockWait { std::move(description), *lock_kind,
+                    std::move(opened), truncate_after_lock });
+            thread_blocked_ = true;
+            return { };
+        }
     }
-    static_cast<void>(descriptor.release());
+    return install_open_file(fd, std::move(opened), truncate_after_lock);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
+    int fd, OpenFile opened, bool truncate)
+{
+    if (truncate) {
+        if (::ftruncate(opened.descriptor(), 0) < 0)
+            return ReturnValue::failure(file_error());
+        static_cast<void>(shared_state_->guest_file_generation_registry
+                ->publish_descriptor(opened.path, opened.descriptor(),
+                    GuestFileMutationKind::Truncate));
+    }
+    files_.insert_or_assign(fd, std::move(opened));
     forget_kevent_descriptor(fd);
     console_fds_.erase(fd);
     sockets_.erase(fd);
@@ -382,6 +424,72 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     descriptor_guards_.erase(fd);
     extra_descriptor_flags_.erase(fd);
     return { .first = static_cast<std::uint64_t>(fd) };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::flock(
+    int fd, std::uint32_t operation)
+{
+    const auto file = files_.find(fd);
+    if (file == files_.end())
+        return ReturnValue::failure(valid_descriptor(fd)
+                                        ? error::not_supported
+                                        : error::bad_file_descriptor);
+    const auto& description = file->second.description;
+    if (description->permanent_file_id() == 0)
+        return ReturnValue::failure(error::not_supported);
+    const auto& locks = shared_state_->advisory_file_locks;
+    using namespace darwin::flock_operation;
+    if ((operation & unlock) != 0) {
+        locks->release(*description);
+        shared_state_->note_io_event_transition();
+        return { };
+    }
+    const auto kind = (operation & exclusive) != 0
+                          ? std::optional { bsd::AdvisoryLockKind::Exclusive }
+                      : (operation & shared) != 0
+                          ? std::optional { bsd::AdvisoryLockKind::Shared }
+                          : std::nullopt;
+    if (!kind)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    if (locks->try_acquire(*description, *kind)) {
+        shared_state_->note_io_event_transition();
+        return { };
+    }
+    if ((operation & non_blocking) != 0)
+        return ReturnValue::failure(error::would_block);
+
+    // XNU drops a shared lock when a blocking upgrade has to wait.
+    if (*kind == bsd::AdvisoryLockKind::Exclusive) {
+        locks->release(*description);
+        shared_state_->note_io_event_transition();
+    }
+    file_lock_waits_.emplace(current_thread_slot_,
+        FileLockWait { description, *kind, std::nullopt });
+    thread_blocked_ = true;
+    return { };
+}
+
+void Arm64DarwinKernel::collect_ready_file_locks(
+    std::vector<Arm64ThreadWake>& ready)
+{
+    for (auto entry = file_lock_waits_.begin(); entry != file_lock_waits_.end();) {
+        auto& [slot, wait] = *entry;
+        if (!shared_state_->advisory_file_locks->try_acquire(
+                *wait.description, wait.kind)) {
+            ++entry;
+            continue;
+        }
+        ReturnValue result;
+        if (wait.opening) {
+            const auto fd = available_descriptor();
+            result = fd >= 0
+                         ? install_open_file(fd, std::move(*wait.opening), wait.truncate)
+                         : ReturnValue::failure(error::too_many_open_files);
+        }
+        ready.push_back({ slot, result.error ? result.error : result.first,
+            result.error != 0 });
+        entry = file_lock_waits_.erase(entry);
+    }
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
@@ -396,7 +504,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
     }
 
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
-    const auto descriptor = file->second.descriptor;
+    const auto descriptor = file->second.descriptor();
     struct stat opened { };
     if (::fstat(descriptor, &opened) < 0)
         return ReturnValue::failure(file_error());
@@ -468,7 +576,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::disk_ioctl(
         break;
     case 0x40086419U: { // DKIOCGETBLOCKCOUNT
         struct stat status { };
-        if (::fstat(file->second.descriptor, &status) < 0)
+        if (::fstat(file->second.descriptor(), &status) < 0)
             return ReturnValue::failure(file_error());
         copied = memory_.write64(args[2], status.st_size / sector_size);
         break;
@@ -581,7 +689,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(int fd,
     }
 
     const auto& opened = file->second;
-    const auto host_fd = opened.descriptor;
+    const auto host_fd = opened.descriptor();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const bool virtual_null = opened.guest_path == "/dev/null";
     if (!virtual_null && !writable_guest_path(opened.path))
@@ -627,7 +735,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     if (descriptor_form && file == files_.end())
         return ReturnValue::failure(error::bad_file_descriptor);
     if (number == 95) // fsync does not require write access to the descriptor.
-        return ::fsync(file->second.descriptor) == 0
+        return ::fsync(file->second.descriptor()) == 0
                    ? ReturnValue { }
                    : ReturnValue::failure(file_error());
 
@@ -759,7 +867,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     Descriptor opened;
     int host_fd;
     if (descriptor_form) {
-        host_fd = file->second.descriptor;
+        host_fd = file->second.descriptor();
     } else {
         const auto anchor = anchor_path(rootfs_, host);
         if (!anchor)

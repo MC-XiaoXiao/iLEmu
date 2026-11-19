@@ -1331,6 +1331,7 @@ struct KernelSharedState {
     std::string hostname { "localhost" };
     std::array<std::uint32_t, 2> task_for_pid_groups { };
     mutable std::mutex network_mutex;
+    std::uint32_t network_statistics_collection { 1 };
     std::shared_ptr<darwin::necp::Clients> network_policy_clients {
         std::make_shared<darwin::necp::Clients>()
     };

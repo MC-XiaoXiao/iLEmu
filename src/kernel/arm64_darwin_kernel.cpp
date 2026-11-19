@@ -64,6 +64,8 @@ namespace {
     // Stable local OID for XNU's dynamically registered VFS policy leaf.
     constexpr std::array vfs_no_remote_hang_oid { darwin::sysctl::control_vfs,
         darwin::sysctl::vfs_generic, 1000U };
+    // The third OID_AUTO child registered under CTL_NET in the N51 kernel.
+    constexpr std::uint32_t network_statistics_oid = 102;
     constexpr std::uint32_t proc_set_control = 5;
     constexpr std::uint32_t proc_set_thread_name = 2;
     constexpr std::size_t thread_name_size = 64;
@@ -305,8 +307,6 @@ Arm64DarwinKernel::~Arm64DarwinKernel()
 {
     clear_semaphore_waits();
     clear_mach_waits();
-    for (const auto& [number, file] : files_)
-        ::close(file.descriptor);
 }
 
 bool Arm64DarwinKernel::exited() const { return process_->exited; }
@@ -470,11 +470,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
     }
     if (console_fds_.erase(fd) != 0U || kqueues_.erase(fd) != 0U)
         return { };
-    if (const auto found = files_.find(fd); found != files_.end()) {
-        const auto host_fd = found->second.descriptor;
-        files_.erase(found);
-        if (::close(host_fd) < 0)
-            return ReturnValue::failure(guest_error(errno));
+    if (files_.erase(fd) != 0) {
+        shared_state_->note_io_event_transition();
         return { };
     }
     return ReturnValue::failure(error::bad_file_descriptor);
@@ -503,7 +500,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
         return ReturnValue::failure(error::bad_address);
 
     std::vector<std::byte> data(static_cast<std::size_t>(length));
-    const auto host_fd = found->second.descriptor;
+    const auto host_fd = found->second.descriptor();
     const auto count = positioned ? ::pread(host_fd, data.data(), data.size(),
                                         static_cast<off_t>(offset))
                                   : ::read(host_fd, data.data(), data.size());
@@ -532,7 +529,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
             status.st_mode = S_IFCHR | 0666;
             status.st_nlink = 1;
         } else {
-            descriptor = found->second.descriptor;
+            descriptor = found->second.descriptor();
             host_path = found->second.path;
             if (const auto device =
                     bsd::hfs_disk::partition(found->second.guest_path);
@@ -679,12 +676,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         const auto target = available_descriptor(minimum);
         if (target < 0)
             return ReturnValue::failure(error::too_many_open_files);
-        const auto duplicate = ::fcntl(file.descriptor, F_DUPFD_CLOEXEC, 0);
-        if (duplicate < 0)
-            return ReturnValue::failure(guest_error(errno));
-        files_.emplace(target,
-            OpenFile { duplicate, file.path, file.guest_path, file.status_flags,
-                args[1] == fcntl_command::duplicate_descriptor_close_on_exec });
+        auto copy = file;
+        copy.close_on_exec =
+            args[1] == fcntl_command::duplicate_descriptor_close_on_exec;
+        files_.emplace(target, std::move(copy));
         return { static_cast<std::uint64_t>(target) };
     }
     case fcntl_command::add_file_signatures: {
@@ -700,7 +695,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
             return ReturnValue::failure(error::argument_list_too_long);
 
         struct stat status { };
-        if (::fstat(file.descriptor, &status) < 0)
+        if (::fstat(file.descriptor(), &status) < 0)
             return ReturnValue::failure(guest_error(errno));
         if (!S_ISREG(status.st_mode) || status.st_size < 0)
             return ReturnValue::failure(error::invalid_argument);
@@ -716,7 +711,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         if (*signature_size > available + eof_padding)
             return ReturnValue::failure(error::invalid_argument);
         const auto mapping = ::mmap(nullptr, static_cast<std::size_t>(size),
-            PROT_READ, MAP_PRIVATE, file.descriptor, 0);
+            PROT_READ, MAP_PRIVATE, file.descriptor(), 0);
         if (mapping == MAP_FAILED)
             return ReturnValue::failure(guest_error(errno));
         const std::span file_data { static_cast<const std::byte*>(mapping),
@@ -793,10 +788,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
         const auto& file = found->second;
         if (!fixed) {
             mapped = memory_.allocate_file(length, permissions, file.path,
-                offset, address, file.descriptor, guest_page_size, attributes);
+                offset, address, file.descriptor(), guest_page_size, attributes);
         } else if (memory_.map_file(address, length, permissions, file.path,
                        offset, AddressSpace64::MappingMode::Replace,
-                       file.descriptor, attributes)) {
+                       file.descriptor(), attributes)) {
             mapped = address;
         }
     }
@@ -819,6 +814,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (*control == sysctl::control_network &&
         *selector == darwin::route::protocol_family)
         return sysctl_route_interfaces(args);
+    const bool n51_kernel = device_.identity.product_type == "iPhone6,1" &&
+        shared_state_->darwin_kernel_identity.build_version == "11A470a";
+    if (n51_kernel && *control == sysctl::control_network &&
+        *selector == network_statistics_oid && args[1] == 2)
+        return sysctl_network_statistics(args);
     if (*control == sysctl::control_kernel) {
         if (*selector == sysctl::kernel_process)
             return sysctl_process_table(args);
@@ -858,11 +858,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             name.pop_back();
         // These optional IOPMRootDomain nodes are absent from the N51
         // kernelcache. The stock HFS checker explicitly accepts ENOENT.
-        if (shared_state_->darwin_kernel_identity.build_version == "11A470a" &&
-            device_.identity.product_type == "iPhone6,1" &&
+        if (n51_kernel &&
             (name == "kern.progressmeter" || name == "kern.progressmeterenable"))
             return ReturnValue::failure(error::no_entry);
-        if (name == "hw.cputype")
+        if (n51_kernel && name == "net.statistics")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_network, network_statistics_oid }, 2
+            };
+        else if (name == "hw.cputype")
             oid = sysctl::ObjectIdentifier { { sysctl::control_hardware, 1005 },
                 2 };
         else if (name == "hw.cpusubtype")
@@ -1010,6 +1013,44 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         return ReturnValue::failure(error::bad_address);
     return capacity >= value.size() ? ReturnValue { }
                                     : ReturnValue::failure(error::no_memory);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_network_statistics(
+    const Arguments& args)
+{
+    const bool writing = args[4] != 0;
+    if (writing && process_->effective_uid != 0)
+        return ReturnValue::failure(error::operation_not_permitted);
+
+    const std::lock_guard lock { shared_state_->network_mutex };
+    auto& collect = shared_state_->network_statistics_collection;
+    constexpr auto value_size = sizeof(collect);
+    if (args[2] != 0) {
+        const auto capacity = memory_.read64(args[3]);
+        if (!capacity)
+            return ReturnValue::failure(error::bad_address);
+        std::array<std::byte, value_size> value { };
+        encode(value, 0, collect);
+        const auto copied = std::min<std::uint64_t>(*capacity, value_size);
+        if (!memory_.copy_to_user(args[2], std::span(value).first(copied)))
+            return ReturnValue::failure(error::bad_address);
+        if (*capacity < value_size) {
+            if (!memory_.write64(args[3], copied))
+                return ReturnValue::failure(error::bad_address);
+            return ReturnValue::failure(error::no_memory);
+        }
+    }
+    if (args[3] != 0 && !memory_.write64(args[3], value_size))
+        return ReturnValue::failure(error::bad_address);
+    if (writing) {
+        if (args[5] < value_size)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto replacement = memory_.read32(args[4]);
+        if (!replacement)
+            return ReturnValue::failure(error::bad_address);
+        collect = *replacement;
+    }
+    return { };
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_vfs_no_remote_hang(
@@ -1433,6 +1474,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 93: // select
     case 407: // select_nocancel
         return select(cpu, args);
+    case darwin::syscall::flock:
+        return flock(word(args[0]), static_cast<std::uint32_t>(args[1]));
     case 27: // recvmsg
     case 28: // sendmsg
     case 401: // recvmsg_nocancel
@@ -1519,7 +1562,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return ReturnValue::failure(error::bad_file_descriptor);
         if (args[2] > 2U)
             return ReturnValue::failure(error::invalid_argument);
-        const auto position = ::lseek(found->second.descriptor,
+        const auto position = ::lseek(found->second.descriptor(),
             std::bit_cast<std::int64_t>(args[1]), static_cast<int>(args[2]));
         return position < 0
                    ? ReturnValue::failure(guest_error(errno))
@@ -1633,7 +1676,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return ReturnValue::failure(shared_region_.map(found->second.path,
             static_cast<std::uint32_t>(args[1]), args[2],
             static_cast<std::uint32_t>(args[3]), args[4],
-            static_cast<std::uint32_t>(args[5]), found->second.descriptor));
+            static_cast<std::uint32_t>(args[5]), found->second.descriptor()));
     }
     case darwin::syscall::fileport_makeport:
         if (reject_guarded_descriptor(word(args[0]), DarwinFileGuard::fileport))

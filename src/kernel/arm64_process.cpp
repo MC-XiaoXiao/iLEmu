@@ -15,11 +15,8 @@
 
 #include <algorithm>
 #include <bit>
-#include <cerrno>
-#include <fcntl.h>
 #include <limits>
 #include <stdexcept>
-#include <unistd.h>
 #include <utility>
 
 namespace ilemu {
@@ -28,13 +25,6 @@ namespace {
     namespace error = darwin::error;
     using FileAction = Arm64SpawnFileAction::Kind;
 
-    std::uint32_t duplicate_error()
-    {
-        return errno == EBADF                       ? error::bad_file_descriptor
-               : errno == EMFILE || errno == ENFILE ? error::too_many_open_files
-                                                    : error::io;
-    }
-
     void reset_credentials(
         ProcessContext& process, const Arm64SpawnAttributes& attributes)
     {
@@ -42,14 +32,6 @@ namespace {
             process.effective_uid = process.uid;
             process.effective_gid = process.gid;
         }
-    }
-}
-
-Arm64DarwinKernel::PreparedFiles::~PreparedFiles()
-{
-    for (const auto& [number, file] : files) {
-        if (file.descriptor >= 0)
-            ::close(file.descriptor);
     }
 }
 
@@ -64,7 +46,7 @@ void Arm64DarwinKernel::PreparedFiles::exchange_with(
     extra_descriptor_flags.swap(kernel.extra_descriptor_flags_);
 }
 
-Arm64DarwinKernel::ProcessPreparation
+std::unique_ptr<Arm64DarwinKernel::PreparedFiles>
 Arm64DarwinKernel::duplicate_process_files(bool replacing) const
 {
     auto prepared = std::make_unique<PreparedFiles>();
@@ -81,16 +63,8 @@ Arm64DarwinKernel::duplicate_process_files(bool replacing) const
             prepared->sockets.emplace(number, socket);
     }
     for (const auto& [number, file] : files_) {
-        if (!keep(number))
-            continue;
-        auto& copy =
-            prepared->files
-                .emplace(number, OpenFile { -1, file.path, file.guest_path,
-                                     file.status_flags, file.close_on_exec })
-                .first->second;
-        copy.descriptor = ::fcntl(file.descriptor, F_DUPFD_CLOEXEC, 0);
-        if (copy.descriptor < 0)
-            return { nullptr, duplicate_error() };
+        if (keep(number))
+            prepared->files.emplace(number, file);
     }
     const auto prepared_descriptor = [&](int fd) {
         return prepared->console.contains(fd) || prepared->sockets.contains(fd) ||
@@ -108,15 +82,13 @@ Arm64DarwinKernel::duplicate_process_files(bool replacing) const
                 prepared->guards.emplace(number, guard);
         }
     }
-    return { std::move(prepared), 0 };
+    return prepared;
 }
 
 Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
     const Arm64SpawnAttributes& attributes, bool replacing)
 {
-    auto [prepared, copy_status] = duplicate_process_files(replacing);
-    if (copy_status != 0)
-        return { nullptr, copy_status };
+    auto prepared = duplicate_process_files(replacing);
 
     // File actions use the same descriptor operations as a running kernel.
     // Stage them on duplicates so failures preserve the original exec table.
@@ -146,14 +118,8 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
             inherited_console.insert(
                 static_cast<int>(action.open_flags_or_destination));
     }
-    for (auto entry = files_.begin(); entry != files_.end();) {
-        if (entry->second.close_on_exec) {
-            ::close(entry->second.descriptor);
-            entry = files_.erase(entry);
-        } else {
-            ++entry;
-        }
-    }
+    std::erase_if(
+        files_, [](const auto& entry) { return entry.second.close_on_exec; });
     std::erase_if(
         sockets_, [](const auto& entry) { return entry.second.close_on_exec; });
     std::erase_if(console_fds_, [&](const auto& entry) {
@@ -230,18 +196,10 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
         return 0;
     }
 
-    OpenFile copy { -1, file->second.path, file->second.guest_path,
-        file->second.status_flags, false };
-    copy.descriptor = ::fcntl(file->second.descriptor, F_DUPFD_CLOEXEC, 0);
-    if (copy.descriptor < 0)
-        return duplicate_error();
+    auto copy = file->second;
+    copy.close_on_exec = false;
     static_cast<void>(close(target));
-    try {
-        files_.emplace(target, std::move(copy));
-    } catch (...) {
-        ::close(copy.descriptor);
-        throw;
-    }
+    files_.emplace(target, std::move(copy));
     return 0;
 }
 
@@ -397,8 +355,6 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     if (child_pid < 2U || child_pid == process_->pid)
         return { nullptr, error::invalid_argument };
     auto prepared = duplicate_process_files(false);
-    if (prepared.error != 0)
-        return { nullptr, prepared.error };
 
     const auto name = thread_names_.find(current_thread_slot_);
     std::map<std::uint32_t, std::string> names;
@@ -411,7 +367,7 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
         parent = shared_state_->processes.at(process_->pid);
     }
     auto result =
-        create_child(child_memory, child_pid, *prepared.descriptors, nullptr);
+        create_child(child_memory, child_pid, *prepared, nullptr);
     if (!result.kernel)
         return result;
     auto& child = *result.kernel;
