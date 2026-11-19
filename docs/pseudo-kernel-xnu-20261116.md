@@ -315,4 +315,22 @@ XNU 对照为 `sys_ulock.c::ulock_resolve_owner` 的当前 task thread capabilit
 
 `file_table_kevent.cpp` 在已有 proc/timer 用例外补上空闲 socket、pipe、vnode、Mach port 的状态转换；fileport 用例验证 close 原 fd 后保活、makefd 的 FD_CLOEXEC 与同一 glob、kernel-held send 延迟销毁、port 销毁后 imported fd 保活，最后 close 激活 pipe reader。host socket sampled 与 Mach port-set topology 另由 multiplex 回归覆盖。
 
-验证：Release/IPO 产品链接和 file-table 回归通过。120 秒 fresh iPhone5,1 10A405 boot exit=0，175 check-ins，fork/vfork=96/4，spawn=91；fsck/SpringBoard/151=2.645/13.450/49.093s。3.3 为 94/4；差异如有来自该轮服务重启，单轮不作性能结论。`build/runs/goal-stage34-*`、`../runs/v2-stage34-final.*` 为本机路径。
+验证：Release/IPO 产品链接和 file-table 回归通过。120 秒 fresh iPhone5,1 10A405 boot exit=0，175 check-ins，fork/vfork=96/4，spawn=91；fsck/SpringBoard/151=2.645/13.450/49.093s。3.3 为 94/4；本轮 mDNSResponderHelper 与 securityd 各多一次 spawn，单轮不作性能结论。`build/runs/goal-stage34-*`、`../runs/v2-stage34-final.*` 为本机路径。
+
+## V2 收尾：3.5 radix 稀疏度、lookup 与写入口成本
+
+新增 stop-time layout snapshot，在 guest worker 停止、runtime 回收前，以 leaf 身份去重统计活跃地址空间。没有对 page lookup 增加计数或计时。`perf-memory-writes` 在实际 non-null → null 的 JIT 写指针清除处计数，分 refresh、exclusive reservation、shared tracking、bulk clear；fork 是 refresh 的子集。refresh 可以重新安装同一指针，bulk 包括 teardown，因此这些数不是 JIT 代码重新翻译次数。另记录实际 metadata leaf copy/entry 数和既有 byte-storage COW detach 数；mutation counters 使用 relaxed atomic，最终测量包含其成本。
+
+1024-page leaf 诊断 boot（120s，175 check-ins，94/4/89）在停止时有 42 个地址空间、2418 个 unique live leaves、118576 个 entries；按 1–16 / 17–64 / 65–256 / 257+ 页分桶为 981 / 954 / 416 / 67。1935/2418（80.0%）leaf 至多 64 页。root/leaf 的 `sizeof` 总量为 688464 / 159123744 B；该时刻按同一 occupancy/sharing 拆成 256 页的结构估计为 2752848 / 106769040 B，净少 50290320 B（47.96 MiB）。估计不含 allocator/control block 开销，不是峰值 RSS 预测，也不能直接当作相对旧 std::map + pointer-index 的净差。该数据解释了当前稀疏 leaf 的可测量代价，不能把历史 193.418 MiB RSS 差全部归因于它。
+
+据此固定 leaf 为 256 页（1 MiB VA），root 为 4096 项，删除旧 1024-page 粒度；没有并行表示、fallback 或配置开关。更小的 leaf 限制稀疏 allocation 和元数据分离粒度，代价是每个 root 从 16392 B 增至 65544 B，fork 需要复制更大的目录。当前选择并不声称全局最优；进一步缩小 leaf 会再次扩大每个地址空间的根目录和 fork 复制量。
+
+`tests/vm/radix_lookup_benchmark.cpp` 保留 `8ea9aa8` 的 map-owned Page + 1024×1024 pointer index 作为比较形状，Page 大小同为 48 B。dense 与 sparse 各 65536 页，固定 seed 的 hit/miss 各半，每项取五次 timed sample 的中位数。1024-page radix 的 dense 为 baseline 4.079 / radix 4.051 ns，sparse 为 8.600 / 10.070 ns；256-page candidate 为 dense 4.553 / 4.575 ns，sparse 7.917 / 4.784 ns。每组以同轮 baseline 作比较：dense 接近，sparse 1024 的比例 1.171，256 的比例 0.604。这个特定 sparse pattern 的 miss 在 finer leaf 下可更早发现空 leaf；这些是隔离 index 的实验，不能外推为真实启动加速或归因全部 CPU +2.24%。
+
+同一 1024-page 诊断 boot 的全生命周期计数：byte COW detach 16295；metadata leaf copy 1748、处理 occupied entries 50973；JIT refresh clear 162005（其中 fork 2972）、exclusive clear 9347410、shared clear 0、bulk clear 3035。exclusive revocation 是频繁的真实路径；没有同样 instrument 的旧 baseline 就不能把这些次数称为增量，且它们不等于 JIT translation。历史 CPU +2.24% / JIT +1.81% 仍没有完整因果归因，保留为已知代价，最终十轮只在匹配 cohort 内给出更新观测。
+
+共享 vnode fork snapshot 继续预先 page-in：file-cache generation 只识别当前版本，不保存任意历史内容；其他共享 mapping 或 descriptor 可以在本 task 的 COW trap 之外修改同一文件。仅保存 vnode generation 再延后读取会得到新字节，破坏 child 的 point-in-time snapshot。版本化方案需要所有写入路径在覆盖前保留旧内容及其生命周期，当前实现不提供这个存储契约，因此保留 eager materialization；普通 private file mapping 仍 lazy。此限制明确保留，不增加失效 fallback。XNU 对照为 `vm_map.c` 的 needs_copy 和 `vm_object.c` 的 delayed copy / shadow 所有权，现有 alias、fork、多代 snapshot 和 JIT regressions 验证当前语义。
+
+最终 256-page 产品 Release/IPO 构建和全部九组 assertion 回归通过（七组共享一次 product-library link，另有 Mach unit suite 与独立 radix test）。fresh 120s boot exit=0，175 check-ins，fork/vfork=96/4、spawn=91；fsck/SpringBoard/151=2.788/13.888/50.941s。与 1024 诊断的 94/4 workload 不同，不能据两次 wall time 推断性能变化。停止时 42 个空间、6487 个 unique leaves、118729 entries；root/leaf=2752848/106801968 B，分桶 4878/1186/423/0。相近 resident entries 下实际 leaf metadata 接近诊断 projection，但仍非峰值 RSS 的因果分解。metadata copies 2157、entries copied 41946；byte COW detach 16562；JIT refresh/exclusive/shared/bulk=162794/9139488/0/3121，fork 子集 3098。细 leaf 的 copy 次数增多但处理 entries 减少，是目录与分离粒度的实际 tradeoff。更细 64-page 的 occupancy projection 仍有空间，本项选择 256 作为已验证固定粒度，未声称最优。
+
+入库 [VM 测量摘要](pseudo-kernel-v2-vm.json) 保留两轮全量 service/workload 和 diagnostics。`build/runs/goal-stage35-*`、`../runs/v2-stage35-{diagnostic,final}.*` 是本机未入库路径；benchmark 源与复跑命令见 `tests/vm/`。最终交替验收另见 3.6。

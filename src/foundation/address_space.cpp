@@ -46,6 +46,11 @@ namespace {
     std::atomic<std::uint64_t> write_batch_operations { };
     std::atomic<std::uint64_t> write_batch_failures { };
     std::atomic<std::uint64_t> write_touched_pages { };
+    std::atomic<std::uint64_t> jit_write_refresh_clears {};
+    std::atomic<std::uint64_t> jit_write_exclusive_clears {};
+    std::atomic<std::uint64_t> jit_write_shared_clears {};
+    std::atomic<std::uint64_t> jit_write_bulk_clears {};
+    std::atomic<std::uint64_t> jit_write_fork_clears {};
 
     constexpr std::uint32_t page_base(std::uint32_t address)
     {
@@ -437,8 +442,10 @@ void AddressSpace::disable_jit_write_page_table()
 {
     auto lock = write_lock();
     jit_write_page_table_enabled_ = false;
-    if (jit_write_page_table_)
+    if (jit_write_page_table_) {
+        jit_write_bulk_clears.fetch_add(direct_jit_write_pages_.size(), std::memory_order_relaxed);
         jit_write_page_table_->clear();
+    }
     clear_parallel_views_locked();
     direct_jit_write_pages_.clear();
     direct_shared_jit_write_pages_.clear();
@@ -484,6 +491,7 @@ void AddressSpace::guard_exclusive_jit_page_locked(std::uint32_t address)
     if (entry == nullptr)
         return;
     entry = nullptr;
+    jit_write_exclusive_clears.fetch_add(1U, std::memory_order_relaxed);
     direct_jit_write_pages_.erase(base);
     direct_shared_jit_write_pages_.erase(base);
 }
@@ -1782,6 +1790,7 @@ void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
     if (write_entry) {
         if (*write_entry != nullptr) {
             *write_entry = nullptr;
+            jit_write_refresh_clears.fetch_add(1U, std::memory_order_relaxed);
             direct_jit_write_pages_.erase(base);
             direct_shared_jit_write_pages_.erase(base);
         }
@@ -1862,7 +1871,10 @@ void AddressSpace::invalidate_shared_write_jit_pages_locked()
         const auto* page = find_page_locked(*address);
         if (page && page->backing &&
             page->backing->shared_write_tracking_enabled()) {
-            entries[*address / page_size] = nullptr;
+            if (entries[*address / page_size] != nullptr) {
+                entries[*address / page_size] = nullptr;
+                jit_write_shared_clears.fetch_add(1U, std::memory_order_relaxed);
+            }
             direct_shared_jit_write_pages_.erase(*address);
             address = direct_jit_write_pages_.erase(address);
         } else {
@@ -1892,8 +1904,10 @@ void AddressSpace::clear_jit_page_table_locked()
         jit_instruction_page_table_->clear();
     if (jit_read_page_table_)
         jit_read_page_table_->clear();
-    if (jit_write_page_table_)
+    if (jit_write_page_table_) {
+        jit_write_bulk_clears.fetch_add(direct_jit_write_pages_.size(), std::memory_order_relaxed);
         jit_write_page_table_->clear();
+    }
     clear_parallel_views_locked();
     direct_jit_write_pages_.clear();
     direct_shared_jit_write_pages_.clear();
@@ -1946,7 +1960,14 @@ AddressSpaceWriteStats address_space_write_stats() noexcept
         write_batch_operations.load(std::memory_order_relaxed),
         write_batch_failures.load(std::memory_order_relaxed),
         write_touched_pages.load(std::memory_order_relaxed),
-        GuestPageBacking::copy_on_write_detaches() };
+        GuestPageBacking::copy_on_write_detaches(),
+        jit_write_refresh_clears.load(std::memory_order_relaxed),
+        jit_write_exclusive_clears.load(std::memory_order_relaxed),
+        jit_write_shared_clears.load(std::memory_order_relaxed),
+        jit_write_bulk_clears.load(std::memory_order_relaxed),
+        jit_write_fork_clears.load(std::memory_order_relaxed),
+        AddressSpace::radix_copy_statistics().first,
+        AddressSpace::radix_copy_statistics().second };
 }
 
 bool AddressSpace::reservation_invalidation_required_locked(
@@ -2834,6 +2855,17 @@ AddressSpace::ResidentPageStatistics AddressSpace::resident_page_statistics() co
     return resident_pages_;
 }
 
+RadixPageTableLayout AddressSpace::radix_layout() const
+{
+    auto lock = read_lock();
+    return pages_.layout_snapshot();
+}
+
+std::pair<std::uint64_t, std::uint64_t> AddressSpace::radix_copy_statistics()
+{
+    return PageMap::copy_statistics();
+}
+
 std::size_t AddressSpace::resident_page_count() const
 {
     return resident_page_statistics().current;
@@ -2936,8 +2968,11 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
     for (const auto address : direct_writes) {
         const auto region = vm_map_.region_at_or_after(address);
         if (region && region->address <= address &&
-            region->inheritance == VmInheritance::Copy)
+            region->inheritance == VmInheritance::Copy) {
+            if (jit_write_page_table_->entries()[address / page_size] != nullptr)
+                jit_write_fork_clears.fetch_add(1U, std::memory_order_relaxed);
             source->refresh_jit_page_locked(address, JitPageRefresh::Write);
+        }
     }
     result->vm_map_ = vm_map_;
     result->translation_profile_map_ = translation_profile_map_;

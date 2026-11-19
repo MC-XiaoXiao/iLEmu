@@ -5446,6 +5446,35 @@ void EmulatorSession::run()
         };
     }
     if (report_performance) {
+        // Guest workers have stopped; measure live metadata before reaping.
+        std::unordered_set<const void*> leaves;
+        std::uint64_t spaces {}, roots {}, leaf_bytes {}, pages {}, quarter_roots {}, quarter_leaves {};
+        std::array<std::uint64_t, 4> occupancy {};
+        for (const auto& runtime : runtimes) {
+            ++spaces;
+            const auto layout = runtime->memory->radix_layout();
+            roots += layout.root_bytes;
+            quarter_roots += layout.quarter_root_bytes;
+            for (const auto& leaf : layout.leaves) {
+                if (!leaves.insert(leaf.identity).second) continue;
+                leaf_bytes += layout.leaf_bytes;
+                pages += leaf.pages;
+                ++occupancy[leaf.pages <= 16U ? 0U : leaf.pages <= 64U ? 1U : leaf.pages <= 256U ? 2U : 3U];
+                for (const auto count : leaf.quarter_pages)
+                    if (count) quarter_leaves += layout.quarter_leaf_bytes;
+            }
+        }
+        output.line("[perf-radix-layout] spaces=" + std::to_string(spaces) +
+            " unique-leaves=" + std::to_string(leaves.size()) +
+            " pages=" + std::to_string(pages) +
+            " roots-bytes=" + std::to_string(roots) +
+            " leaves-bytes=" + std::to_string(leaf_bytes) +
+            " leaves-1-16=" + std::to_string(occupancy[0]) +
+            " leaves-17-64=" + std::to_string(occupancy[1]) +
+            " leaves-65-256=" + std::to_string(occupancy[2]) +
+            " leaves-257-plus=" + std::to_string(occupancy[3]) +
+            " quarter-roots-bytes=" + std::to_string(quarter_roots) +
+            " quarter-leaves-bytes=" + std::to_string(quarter_leaves));
         stopped_guest = performance_counters().snapshot();
         file_cache_stats = initial_runtime->memory->file_page_cache_stats();
         file_page_cache_bytes =
@@ -6333,7 +6362,14 @@ void EmulatorSession::run()
             " batch-failures=" + std::to_string(write_stats.batch_failures) +
             " touched-pages=" + std::to_string(write_stats.touched_pages) +
             " copy-on-write-detaches=" +
-            std::to_string(write_stats.copy_on_write_detaches));
+            std::to_string(write_stats.copy_on_write_detaches) +
+            " jit-write-refresh-clears=" + std::to_string(write_stats.jit_write_refresh_clears) +
+            " jit-write-exclusive-clears=" + std::to_string(write_stats.jit_write_exclusive_clears) +
+            " jit-write-shared-clears=" + std::to_string(write_stats.jit_write_shared_clears) +
+            " jit-write-bulk-clears=" + std::to_string(write_stats.jit_write_bulk_clears) +
+            " jit-write-fork-clears=" + std::to_string(write_stats.jit_write_fork_clears) +
+            " radix-leaf-copies=" + std::to_string(write_stats.radix_leaf_copies) +
+            " radix-entries-copied=" + std::to_string(write_stats.radix_entries_copied));
         // Preserve stopped-guest live/current values, then include Runtime
         // destructor latency measured by the reaper in the final snapshot.
         auto final_snapshot = performance_counters().snapshot();

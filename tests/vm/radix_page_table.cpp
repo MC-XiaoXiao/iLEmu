@@ -33,7 +33,7 @@ int main()
     parent.mark_copy_range(0xfffff000U, std::uint64_t {1} << 32U);
     Table child = parent;
     assert(MetadataCopy::copies == 0U);
-    assert(parent.leaf_count() == 3U && child.size() == 4U);
+    assert(parent.leaf_count() == 4U && child.size() == 4U);
     assert(child.find(0x123U) == parent.find(0U));
     assert(child.find(0x1000U) == nullptr);
     assert(child.lower_bound(1U)->first == 0x003ff000U);
@@ -41,7 +41,7 @@ int main()
     // Reading retains both metadata and backing identity.
     assert(child.metadata_shared(0U) && MetadataCopy::copies == 0U);
     auto* changed = child.writable(0U);
-    assert(changed->needs_copy && MetadataCopy::copies == 2U);
+    assert(changed->needs_copy && MetadataCopy::copies == 1U);
     assert(changed->backing == parent.find(0U)->backing);
     assert(!child.metadata_shared(0U) && child.metadata_shared(0x00400000U));
     changed->backing = std::make_shared<unsigned>(*changed->backing);

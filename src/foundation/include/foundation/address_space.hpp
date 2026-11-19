@@ -63,6 +63,15 @@ struct AddressSpaceWriteStats {
     std::uint64_t batch_failures { };
     std::uint64_t touched_pages { };
     std::uint64_t copy_on_write_detaches { };
+    // Actual non-null -> null pointer stores; refresh clears may restore the
+    // same pointer. Fork clears are a subset of refresh clears, not additive.
+    std::uint64_t jit_write_refresh_clears {};
+    std::uint64_t jit_write_exclusive_clears {};
+    std::uint64_t jit_write_shared_clears {};
+    std::uint64_t jit_write_bulk_clears {};
+    std::uint64_t jit_write_fork_clears {};
+    std::uint64_t radix_leaf_copies {};
+    std::uint64_t radix_entries_copied {};
 };
 
 // A shared-region syscall maps several file ranges from one descriptor. Keep
@@ -483,6 +492,8 @@ public:
     [[nodiscard]] std::size_t mapped_page_count() const;
     // Demand-zero mappings do not become resident until their first write.
     [[nodiscard]] std::size_t resident_page_count() const;
+    [[nodiscard]] RadixPageTableLayout radix_layout() const;
+    [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t> radix_copy_statistics();
     struct ResidentPageStatistics {
         std::size_t current { };
         std::size_t maximum { };

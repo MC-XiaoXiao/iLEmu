@@ -14,15 +14,31 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace ilemu {
 
+// A stop-time snapshot: no counters or allocation on the lookup path.
+struct RadixPageTableLayout {
+    struct Leaf {
+        const void* identity;
+        std::size_t pages;
+        std::array<std::size_t, 4> quarter_pages;
+    };
+    std::size_t root_bytes;
+    std::size_t leaf_bytes;
+    std::size_t pages_per_leaf;
+    std::size_t quarter_root_bytes;
+    std::size_t quarter_leaf_bytes;
+    std::vector<Leaf> leaves;
+};
+
 template <typename Value, typename MetadataCopy>
 class RadixPageTable {
-    static constexpr std::size_t index_bits = 10U;
+    static constexpr std::size_t index_bits = 8U;
     static constexpr std::size_t page_bits = 12U;
     static constexpr std::size_t leaf_size = std::size_t { 1 } << index_bits;
-    static constexpr std::size_t root_size = leaf_size;
+    static constexpr std::size_t root_size = std::size_t { 1 } << (32U - page_bits - index_bits);
     static constexpr std::size_t index_count = root_size * leaf_size;
     static constexpr std::size_t word_bits = 64U;
     static constexpr std::size_t leaf_words = leaf_size / word_bits;
@@ -239,6 +255,27 @@ public:
             count += leaf ? 1U : 0U;
         return count;
     }
+    [[nodiscard]] RadixPageTableLayout layout_snapshot() const
+    {
+        RadixPageTableLayout result { sizeof(*this), sizeof(Leaf), leaf_size,
+            sizeof(roots_) * 4U + sizeof(size_),
+            sizeof(Leaf) - (leaf_size - leaf_size / 4U) * sizeof(std::optional<Entry>) -
+                2U * (leaf_words - leaf_words / 4U) * sizeof(std::uint64_t), {} };
+        for (const auto& leaf : roots_) {
+            if (!leaf) continue;
+            RadixPageTableLayout::Leaf item { leaf.get(), leaf->size, {} };
+            for (std::size_t word = 0; word < leaf_words; ++word)
+                item.quarter_pages[word / (leaf_words / 4U)] +=
+                    std::popcount(leaf->occupied[word]);
+            result.leaves.push_back(item);
+        }
+        return result;
+    }
+    [[nodiscard]] static std::pair<std::uint64_t, std::uint64_t> copy_statistics()
+    {
+        return { leaf_copies_.load(std::memory_order_relaxed),
+            copied_entries_.load(std::memory_order_relaxed) };
+    }
     void swap(RadixPageTable& other) noexcept
     {
         roots_.swap(other.roots_);
@@ -265,8 +302,12 @@ private:
         if (!owner)
             owner = std::make_shared<Leaf>();
         else if (owner.use_count() != 1U ||
-                 owner->has_copy_ranges.load(std::memory_order_acquire))
+                 owner->has_copy_ranges.load(std::memory_order_acquire)) {
+            const auto copied = owner->size;
             owner = std::make_shared<Leaf>(*owner);
+            leaf_copies_.fetch_add(1U, std::memory_order_relaxed);
+            copied_entries_.fetch_add(copied, std::memory_order_relaxed);
+        }
         return *owner;
     }
 
@@ -293,6 +334,8 @@ private:
         return index_count;
     }
 
+    inline static std::atomic<std::uint64_t> leaf_copies_ {};
+    inline static std::atomic<std::uint64_t> copied_entries_ {};
     std::array<std::shared_ptr<Leaf>, root_size> roots_ { };
     std::size_t size_ { };
 };
