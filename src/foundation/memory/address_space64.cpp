@@ -923,6 +923,12 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     if (const auto& verified = mapping->second.verified) {
         const auto first = std::max(offset, verified->start);
         const auto end = std::min(offset + size, verified->end);
+        // Views can retain different verified spans of the same immutable
+        // file. A partial proof belongs to this view's physical page.
+        if (first != offset || end != offset + page_size) {
+            backing = std::make_shared<GuestPageBacking>(*backing);
+            backing->invalidate_verified_code();
+        }
         if (end > first)
             backing->mark_verified_code(static_cast<std::uint32_t>(first - offset),
                 static_cast<std::uint32_t>(end - offset));
