@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -33,6 +34,7 @@
 #include "graphics/surface_store.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/process_table_boundary.hpp"
 #include "surface_plane_reader.hpp"
 #include "surface_transport_hle.hpp"
 
@@ -81,12 +83,14 @@ namespace {
     // this is the DisplayState 0xAARRGGBB representation without conversion.
     constexpr std::uint32_t success = 0;
 
+    // The caller holds ProcessTableBoundary.
     std::optional<ApplicationDisplay> application_display_for_process(
         const std::shared_ptr<KernelSharedState>& shared_state,
         std::uint32_t process_id)
     {
         if (!shared_state)
             return std::nullopt;
+        assert(ProcessTableBoundary::owns(*shared_state));
         const auto process = shared_state->processes.find(process_id);
         return process == shared_state->processes.end()
                    ? std::nullopt
@@ -521,6 +525,7 @@ std::uint32_t CoreSurfaceHle::lookup_from_mach_port(UserlandHleCall& call,
     return surface_id ? lookup_buffer(call, *surface_id, transport) : 0U;
 }
 
+// The caller holds ProcessTableBoundary.
 std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
     std::uint32_t base, std::uint32_t size, std::uint32_t width,
     std::uint32_t height, std::uint32_t bytes_per_row,
@@ -581,6 +586,7 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
             display_->width() * core_surface_abi::bytes_per_bgra_pixel) {
         const auto published = surfaces_->find(id);
         if (published && published->provenance.publication_sequence != 0U) {
+            assert(ProcessTableBoundary::owns(*shared_state_));
             std::lock_guard lock { shared_state_->mach_mutex };
             const auto process =
                 shared_state_->processes.find(call.process_id());
@@ -741,6 +747,7 @@ void CoreSurfaceHle::release_imported_mapping(AddressSpace& memory,
     }
 }
 
+// The caller holds ProcessTableBoundary.
 void CoreSurfaceHle::submit(Buffer& buffer, UserlandHleCall& call)
 {
     if (!display_)
@@ -756,6 +763,7 @@ void CoreSurfaceHle::submit(Buffer& buffer, UserlandHleCall& call)
     }
     std::optional<ApplicationDisplay> profile;
     if (shared_state_) {
+        assert(ProcessTableBoundary::owns(*shared_state_));
         std::lock_guard lock { shared_state_->mach_mutex };
         const auto process = shared_state_->processes.find(call.process_id());
         if (process != shared_state_->processes.end() &&

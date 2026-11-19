@@ -533,6 +533,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     mobile_framebuffer_hle_.set_scene_coordinator(scene_coordinator_);
     mobile_framebuffer_hle_.set_frame_presented_handler(
         [this](std::uint32_t process_id) {
+            // HLE completion runs inside the caller's ProcessTableBoundary.
+            assert(ProcessTableBoundary::owns(*shared_state_));
             const auto frame_sequence = display_state_->presented_frames();
             {
                 std::lock_guard lock { shared_state_->mach_mutex };
@@ -546,6 +548,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         });
     mobile_framebuffer_hle_.set_semantic_presentation_handler(
         [this](std::uint32_t process_id) {
+            // HLE completion runs inside the caller's ProcessTableBoundary.
+            assert(ProcessTableBoundary::owns(*shared_state_));
             const auto frame_sequence = display_state_->presented_frames();
             const auto content_revision = display_state_->content_revision();
             std::lock_guard lock { shared_state_->mach_mutex };

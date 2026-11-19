@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -51,8 +52,10 @@
 
 namespace ilemu {
 
+// The caller holds ProcessTableBoundary.
 void CompatibilityKernel::release_process_mach_rights()
 {
+    assert(ProcessTableBoundary::owns(*shared_state_));
     scene_coordinator_->retire_process(process_.pid);
     presentation_tracker_->retire_process(
         process_.pid, surface_store_->publication_watermark());
@@ -215,8 +218,10 @@ void CompatibilityKernel::exit_process(
         "\n");
 }
 
+// The caller holds ProcessTableBoundary.
 void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
 {
+    assert(ProcessTableBoundary::owns(*shared_state_));
     if (number == 491U || number == 492U) {
         dispatch_bsd_stackshot(cpu, number);
         return;

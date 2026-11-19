@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -30,6 +31,7 @@
 #include "graphics/gles_renderer_owner.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/process_table_boundary.hpp"
 #include "graphics/mobile_framebuffer_abi.hpp"
 #include "foundation/output.hpp"
 #include "foundation/performance.hpp"
@@ -49,12 +51,14 @@ namespace {
     };
     std::atomic<std::uint64_t> next_scanout_surface { 1 };
 
+    // The caller holds ProcessTableBoundary.
     std::optional<ApplicationDisplay> application_display_for_process(
         const std::shared_ptr<KernelSharedState>& shared_state,
         std::uint32_t process_id)
     {
         if (!shared_state)
             return std::nullopt;
+        assert(ProcessTableBoundary::owns(*shared_state));
         const auto process = shared_state->processes.find(process_id);
         return process == shared_state->processes.end()
                    ? std::nullopt
@@ -267,12 +271,14 @@ void MobileFramebufferHle::set_semantic_presentation_handler(
     semantic_presentation_handler_ = std::move(handler);
 }
 
+// The caller holds ProcessTableBoundary.
 bool MobileFramebufferHle::display_write_allowed(UserlandHleCall& call) const
 {
     if (is_external_framebuffer(call))
         return false;
     if (!shared_state_)
         return true;
+    assert(ProcessTableBoundary::owns(*shared_state_));
     std::lock_guard lock { shared_state_->mach_mutex };
     const auto process = shared_state_->processes.find(call.process_id());
     if (process == shared_state_->processes.end() ||

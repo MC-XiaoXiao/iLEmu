@@ -9,8 +9,10 @@
 
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/process_table_boundary.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -59,12 +61,14 @@ std::uint32_t ensure_service_locked(KernelSharedState& state)
     return object;
 }
 
+// The caller holds ProcessTableBoundary.
 std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     const ProcessContext& process, std::uint32_t connection_object,
     std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
     std::span<const std::byte> inband_input,
     std::uint32_t scalar_output_capacity, std::uint32_t inband_output_capacity)
 {
+    assert(ProcessTableBoundary::owns(state));
     std::lock_guard lock { state.mach_mutex };
     const auto connection = state.iokit_connections.find(connection_object);
     if (connection == state.iokit_connections.end() ||

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +38,7 @@
 #include "graphics/surface_store.hpp"
 #include "graphics/surface_transport_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/process_table_boundary.hpp"
 #include "surface_transport_hle.hpp"
 
 namespace ilemu {
@@ -104,12 +106,14 @@ namespace {
         EglConfigDescriptor { 4, 4, 4, 4, 4, 0, 0 },
     };
 
+    // The caller holds ProcessTableBoundary.
     std::optional<ApplicationDisplay> application_display_for_process(
         const std::shared_ptr<KernelSharedState>& shared_state,
         std::uint32_t process_id)
     {
         if (!shared_state)
             return std::nullopt;
+        assert(ProcessTableBoundary::owns(*shared_state));
         const auto process = shared_state->processes.find(process_id);
         return process == shared_state->processes.end()
                    ? std::nullopt
@@ -326,10 +330,12 @@ void OpenGlesHle::set_scene_coordinator(
     scene_coordinator_ = std::move(scenes);
 }
 
+// The caller holds ProcessTableBoundary.
 bool OpenGlesHle::display_write_allowed(UserlandHleCall& call) const
 {
     if (!shared_state_)
         return true;
+    assert(ProcessTableBoundary::owns(*shared_state_));
     std::lock_guard lock { shared_state_->mach_mutex };
     const auto process = shared_state_->processes.find(call.process_id());
     if (process == shared_state_->processes.end() ||

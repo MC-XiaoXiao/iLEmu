@@ -12,8 +12,10 @@
 #include "graphics/surface_store.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/process_table_boundary.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <utility>
 
 namespace ilemu {
@@ -48,6 +50,7 @@ void CoreSurfaceHle::discard_default_scanout()
     pending_scanout_.reset();
 }
 
+// The caller holds ProcessTableBoundary.
 bool CoreSurfaceHle::refresh_default_scanout(
     AddressSpace& memory, std::uint32_t owner_process_id)
 try {
@@ -178,6 +181,7 @@ try {
 
     std::optional<ApplicationDisplay> profile;
     if (shared_state_) {
+        assert(ProcessTableBoundary::owns(*shared_state_));
         const auto process = shared_state_->processes.find(owner_process_id);
         if (process != shared_state_->processes.end() &&
             process->second.application_display.kind !=

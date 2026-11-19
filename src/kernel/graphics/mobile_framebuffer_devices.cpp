@@ -12,8 +12,10 @@
 #include "graphics/display.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/process_table_boundary.hpp"
 
 #include <bit>
+#include <cassert>
 #include <mutex>
 #include <string>
 
@@ -71,9 +73,11 @@ void MobileFramebufferHle::register_device_functions(
         });
     registry.register_function(std::string { image },
         "_IOMobileFramebufferGetDisplaySize", [this](UserlandHleCall& call) {
+            // HLE dispatch holds ProcessTableBoundary.
             auto geometry =
                 display_ ? display_->geometry() : default_display_geometry;
             if (shared_state_) {
+                assert(ProcessTableBoundary::owns(*shared_state_));
                 std::lock_guard lock { shared_state_->mach_mutex };
                 if (is_external_framebuffer(call)) {
                     geometry = shared_state_->external_framebuffer.geometry;
