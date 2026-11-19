@@ -4124,46 +4124,7 @@ bool CompatibilityKernel::write_guest_statfs(
 bool CompatibilityKernel::write_guest_statfs64(
     std::uint32_t address, const hfs::VolumeMetadata& volume)
 {
-    // Darwin 9's 32-bit statfs64 ABI.  See xnu bsd/sys/mount.h:
-    // two 32-bit sizes, five 64-bit counters, fsid_t, owner/type/flags/subtype,
-    // then fixed-size type and path strings.
-    std::array<std::byte, 2168> bytes { };
-    const auto put32 = [&](std::size_t offset, std::uint32_t value) {
-        for (std::size_t index = 0; index < 4; ++index) {
-            bytes[offset + index] =
-                static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
-        }
-    };
-    const auto put64 = [&](std::size_t offset, std::uint64_t value) {
-        for (std::size_t index = 0; index < 8; ++index) {
-            bytes[offset + index] =
-                static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
-        }
-    };
-    const auto put_string = [&](std::size_t offset, std::size_t capacity,
-                                std::string_view value) {
-        const auto count = std::min(capacity - 1, value.size());
-        for (std::size_t index = 0; index < count; ++index) {
-            bytes[offset + index] = static_cast<std::byte>(value[index]);
-        }
-    };
-
-    put32(0, volume.block_size);
-    put32(4, volume.io_block_size);
-    put64(8, volume.total_blocks);
-    put64(16, volume.free_blocks);
-    put64(24, volume.free_blocks);
-    put64(32, 0xffff'ffffULL); // HFS reports no practical inode ceiling
-    put64(40, 0xffff'ffffULL - volume.next_catalog_id);
-    put32(48, 1); // fsid[0]
-    put32(56, 0); // owner
-    put32(60, volume.filesystem_type);
-    put32(64, volume.mount_flags);
-    put32(68, 0); // f_fssubtype
-    put_string(72, 16, "hfs");
-    put_string(88, 1024, volume.mount_point);
-    put_string(1112, 1024, volume.mounted_device);
-    return memory_.copy_in(address, bytes);
+    return memory_.copy_in(address, hfs::pack_statfs64(volume));
 }
 
 std::filesystem::path CompatibilityKernel::resolve_guest_path(

@@ -19,6 +19,10 @@
 
 namespace ilemu::hfs {
 
+// XNU uses this wire layout for statfs64 on both ILP32 and LP64.
+[[nodiscard]] std::array<std::byte, 2168> pack_statfs64(
+    const VolumeMetadata& volume);
+
 // Guest-visible HFS volumes discovered from the firmware's own fstab. This
 // keeps partition identity in the filesystem layer and avoids leaking host
 // filesystem geometry through statfs/getattrlist.

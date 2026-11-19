@@ -1372,44 +1372,28 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                     static_cast<std::byte>(value >> (byte * 8U));
             }
         };
-        const auto put64 = [&](std::size_t offset, std::uint64_t value) {
-            for (std::size_t byte = 0; byte < 8; ++byte) {
-                bytes[offset + byte] =
-                    static_cast<std::byte>(value >> (byte * 8U));
-            }
-        };
         while (entry_index < entries.size()) {
             const auto& entry = entries[entry_index];
-            const auto record_size =
-                extended_entries
-                    ? static_cast<std::uint16_t>(
-                          (25U + entry.name.size() + 7U) & ~7U)
-                    : static_cast<std::uint16_t>(
-                          (8U + entry.name.size() + 1U + 3U) & ~3U);
+            if (extended_entries) {
+                if (!hfs::append_directory_entry64(bytes, registers[2],
+                        entry.name, entry.catalog_id, entry_index + 1U, entry.type))
+                    break;
+                ++entry_index;
+                continue;
+            }
+            const auto record_size = static_cast<std::uint16_t>(
+                (8U + entry.name.size() + 1U + 3U) & ~3U);
             if (record_size > registers[2] - bytes.size())
                 break;
             const auto start = bytes.size();
             bytes.resize(start + record_size);
-            if (extended_entries) {
-                put64(start, entry.catalog_id);
-                put64(start + 8, entry_index + 1U);
-                put16(start + 16, record_size);
-                put16(
-                    start + 18, static_cast<std::uint16_t>(entry.name.size()));
-                bytes[start + 20] = static_cast<std::byte>(entry.type);
-                for (std::size_t byte = 0; byte < entry.name.size(); ++byte) {
-                    bytes[start + 21 + byte] =
-                        static_cast<std::byte>(entry.name[byte]);
-                }
-            } else {
-                put32(start, entry.catalog_id);
-                put16(start + 4, record_size);
-                bytes[start + 6] = static_cast<std::byte>(entry.type);
-                bytes[start + 7] = static_cast<std::byte>(entry.name.size());
-                for (std::size_t byte = 0; byte < entry.name.size(); ++byte) {
-                    bytes[start + 8 + byte] =
-                        static_cast<std::byte>(entry.name[byte]);
-                }
+            put32(start, entry.catalog_id);
+            put16(start + 4, record_size);
+            bytes[start + 6] = static_cast<std::byte>(entry.type);
+            bytes[start + 7] = static_cast<std::byte>(entry.name.size());
+            for (std::size_t byte = 0; byte < entry.name.size(); ++byte) {
+                bytes[start + 8 + byte] =
+                    static_cast<std::byte>(entry.name[byte]);
             }
             ++entry_index;
         }

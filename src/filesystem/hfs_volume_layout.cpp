@@ -165,8 +165,8 @@ VolumeLayout::VolumeLayout(
     // Retain just the extracted volume header, never the disk image, when
     // original firmware geometry is available.
     std::array<std::byte, 512> header { };
-    std::ifstream metadata { rootfs.parent_path() / "firmware/system.hfsx.header",
-        std::ios::binary };
+    const auto firmware = rootfs.parent_path() / "firmware";
+    std::ifstream metadata { firmware / "system.hfsx.header", std::ios::binary };
     const auto has_header = static_cast<bool>(metadata.read(
         reinterpret_cast<char*>(header.data()), header.size()));
     if (has_header) {
@@ -190,6 +190,10 @@ VolumeLayout::VolumeLayout(
         system.next_catalog_id = word(64);
         system.encodings_used = (static_cast<std::uint64_t>(word(72)) << 32U) | word(76);
         std::copy_n(header.begin() + 104, 8, system.finder_identifier.begin());
+        std::ifstream volume_name { firmware / "system.hfsx.name" };
+        std::string name;
+        if (std::getline(volume_name, name) && !name.empty() && name.size() <= 255)
+            system.name = std::move(name);
     }
     const auto fstab = rootfs / "private/etc/fstab";
     std::ifstream input { fstab };
@@ -233,6 +237,47 @@ VolumeLayout::VolumeLayout(
         }
         volume.uuid = volume_uuid(volume.finder_identifier);
     }
+}
+
+std::array<std::byte, 2168> pack_statfs64(const VolumeMetadata& volume)
+{
+    std::array<std::byte, 2168> bytes { };
+    const auto put32 = [&](std::size_t offset, std::uint32_t value) {
+        for (std::size_t index = 0; index < 4; ++index) {
+            bytes[offset + index] =
+                static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
+        }
+    };
+    const auto put64 = [&](std::size_t offset, std::uint64_t value) {
+        for (std::size_t index = 0; index < 8; ++index) {
+            bytes[offset + index] =
+                static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
+        }
+    };
+    const auto put_string = [&](std::size_t offset, std::size_t capacity,
+                                std::string_view value) {
+        const auto count = std::min(capacity - 1, value.size());
+        for (std::size_t index = 0; index < count; ++index) {
+            bytes[offset + index] = static_cast<std::byte>(value[index]);
+        }
+    };
+
+    put32(0, volume.block_size);
+    put32(4, volume.io_block_size);
+    put64(8, volume.total_blocks);
+    put64(16, volume.free_blocks);
+    put64(24, volume.free_blocks);
+    put64(32, 0xffff'ffffULL); // HFS reports no practical inode ceiling
+    put64(40, 0xffff'ffffULL - volume.next_catalog_id);
+    put32(48, 1); // fsid[0]
+    put32(56, 0); // owner
+    put32(60, volume.filesystem_type);
+    put32(64, volume.mount_flags);
+    put32(68, 0); // f_fssubtype
+    put_string(72, 16, "hfs");
+    put_string(88, 1024, volume.mount_point);
+    put_string(1112, 1024, volume.mounted_device);
+    return bytes;
 }
 
 std::uint64_t VolumeLayout::device_size(const VolumeMetadata& volume)

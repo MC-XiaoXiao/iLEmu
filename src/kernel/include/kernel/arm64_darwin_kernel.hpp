@@ -74,6 +74,9 @@ private:
         std::uint64_t offset, bool positioned);
     ReturnValue write(int fd, std::uint64_t address, std::uint64_t length);
     ReturnValue stat(std::uint32_t number, const Arguments& args);
+    ReturnValue getattrlist(const Arguments& args);
+    ReturnValue getdirentries64(const Arguments& args);
+    ReturnValue statfs(std::uint32_t number, const Arguments& args);
     ReturnValue fcntl(const Arguments& args);
     ReturnValue mmap(const Arguments& args);
     ReturnValue sysctl(const Arguments& args);
