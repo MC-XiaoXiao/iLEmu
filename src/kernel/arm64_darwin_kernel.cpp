@@ -49,13 +49,13 @@ namespace {
     constexpr std::uint32_t carry_flag = 1U << 29U;
     constexpr std::uint32_t platform_trap = 0x80000000U;
     constexpr std::uint32_t no_syscall = 78;
-    constexpr std::size_t maximum_io_size = 16U * 1024U * 1024U;
     constexpr std::uint32_t no_mac_policy = 103;
     constexpr std::uint32_t kernel_user_stack64 = 59;
     constexpr std::uint32_t kernel_thread_name = 71;
     constexpr std::uint32_t proc_set_control = 5;
     constexpr std::uint32_t proc_set_thread_name = 2;
     constexpr std::size_t thread_name_size = 64;
+    constexpr std::size_t maximum_io_size = 16U * 1024U * 1024U;
     constexpr std::size_t pathname_size = 1024;
     constexpr int maximum_file_descriptors = 1024;
     constexpr std::uint32_t vm_protection_failure = 2;
@@ -278,8 +278,8 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
 Arm64DarwinKernel::~Arm64DarwinKernel()
 {
     clear_semaphore_waits();
-    for (const auto& [number, file] : files_)
     clear_mach_waits();
+    for (const auto& [number, file] : files_)
         ::close(file.descriptor);
 }
 
@@ -321,8 +321,6 @@ void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
     // Darwin uses x16 for ARM64 SVC dispatch. The exception handler does not
     // inspect the SVC immediate, although system libraries encode 0x80.
     auto& state = cpu.state();
-    const auto number = word(state.x[16]);
-    if (static_cast<std::uint32_t>(number) == platform_trap) {
     if (user_stack_top_ == 0U && state.sp != 0U) {
         const auto stack = memory_.region_at_or_after(state.sp - 1U);
         if (stack && stack->address < state.sp &&
@@ -330,6 +328,8 @@ void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
             user_stack_top_ = stack->end;
         }
     }
+    const auto number = word(state.x[16]);
+    if (static_cast<std::uint32_t>(number) == platform_trap) {
         dispatch_platform(cpu);
         return;
     }
@@ -685,11 +685,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     const auto selector = memory_.read32(args[0] + 4U);
     if (!control || !selector)
         return ReturnValue::failure(error::bad_address);
-
-    std::array<std::byte, 8> numeric { };
     if (*control == sysctl::control_kernel && *selector == kernel_thread_name &&
         args[1] == 2)
         return sysctl_thread_name(args);
+
+    std::array<std::byte, 8> numeric { };
     std::span<const std::byte> value;
     auto set_number = [&]<class Number>(Number number) {
         encode(numeric, 0, number);
@@ -715,8 +715,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         else if (name == "hw.cpusubtype")
             oid = sysctl::ObjectIdentifier { { sysctl::control_hardware, 1006 },
                 2 };
-        if (oid) {
-            for (std::size_t index = 0; index < oid->size; ++index)
         else if (name == "kern.usrstack64")
             oid = sysctl::ObjectIdentifier {
                 { sysctl::control_kernel, kernel_user_stack64 }, 2
@@ -725,6 +723,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             oid = sysctl::ObjectIdentifier {
                 { sysctl::control_kernel, kernel_thread_name }, 2
             };
+        if (oid) {
+            for (std::size_t index = 0; index < oid->size; ++index)
                 encode(numeric, 4 * index, oid->components[index]);
             value = std::span { numeric }.first(4 * oid->size);
         }
@@ -782,11 +782,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         case sysctl::kernel_version:
             set_string(shared_state_->darwin_kernel_identity.version.c_str());
             break;
-        case sysctl::kernel_build_version:
-            set_string(
         case kernel_user_stack64:
             set_number(user_stack_top_);
             break;
+        case sysctl::kernel_build_version:
+            set_string(
                 shared_state_->darwin_kernel_identity.build_version.c_str());
             break;
         case sysctl::kernel_maximum_files_per_process:
@@ -822,8 +822,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
                                     : ReturnValue::failure(error::no_memory);
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
-    Cpu64& cpu, std::uint32_t number, const Arguments& args)
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_thread_name(
     std::uint64_t address, std::uint64_t length)
 {
@@ -861,6 +859,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_thread_name(
     return args[4] != 0U ? set_thread_name(args[4], args[5]) : ReturnValue { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
+    Cpu64& cpu, std::uint32_t number, const Arguments& args)
 {
     switch (number) {
     case 1:
@@ -1157,8 +1157,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_thread_name(
         return getattrlist(args);
     case 294:
         return ReturnValue::failure(shared_region_.check(args[0]));
-    case 338:
-    case 339:
     case 336: {
         if (static_cast<std::uint32_t>(args[0]) != proc_set_control ||
             static_cast<std::uint32_t>(args[2]) != proc_set_thread_name) {
@@ -1189,6 +1187,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_thread_name(
         return ReturnValue::failure(
             *policy == "Sandbox" ? no_syscall : no_mac_policy);
     }
+    case 338:
+    case 339:
     case 340:
         return stat(number, args);
     case 344:
