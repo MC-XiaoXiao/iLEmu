@@ -4,8 +4,9 @@
 
 #pragma once
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
-#include <foundation/address_space.hpp>
+#include <foundation/guest_copy_window.hpp>
 #include <kernel/darwin_abi.hpp>
 #include <network/darwin_socket_abi.hpp>
 #include <network/darwin_version_route.hpp>
@@ -17,6 +18,35 @@ struct GuestReadVector {
     std::uint32_t address;
     std::uint32_t length;
 };
+
+inline bool read_guest_iovec_array(AddressSpace& memory, std::uint32_t address,
+    std::uint32_t count, std::vector<GuestReadVector>& vectors)
+{
+    // kern_subr.c: copyin_user_iovec_array imports the array before unpacking.
+    if (count > darwin::io::maximum_vector_count ||
+        (count != 0U && address == 0U))
+        return false;
+    std::vector<std::byte> bytes(
+        static_cast<std::size_t>(count) * darwin::socket::arm32_iovec::size);
+    if (!GuestCopyWindow { memory }.read(address, bytes))
+        return false;
+    const auto word = [&](std::size_t offset) {
+        std::uint32_t value = 0U;
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            value |= std::to_integer<std::uint32_t>(bytes[offset + i]) << (i * 8U);
+        return value;
+    };
+    vectors.reserve(vectors.size() + count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto entry =
+            static_cast<std::size_t>(i) * darwin::socket::arm32_iovec::size;
+        vectors.push_back({
+            word(entry + darwin::socket::arm32_iovec::base_offset),
+            word(entry + darwin::socket::arm32_iovec::length_offset),
+        });
+    }
+    return true;
+}
 
 // A scalar target stays allocation-free. Imported vectors are owned by the
 // syscall until completion, or moved into its existing pending read record.
@@ -33,22 +63,15 @@ public:
         // sys_generic.c:readv; kern_subr.c:copyin_user_iovec_array.
         if (count == 0 || count > darwin::io::maximum_vector_count)
             return 22; // EINVAL
-        if (address == 0 || !memory.accessible(address,
-                count * darwin::socket::arm32_iovec::size, MemoryPermission::Read))
+        const auto first = vectors.size();
+        if (!read_guest_iovec_array(memory, address, count, vectors))
             return 14; // EFAULT
-        vectors.reserve(count);
         residual = 0;
-        for (std::uint32_t i = 0; i < count; ++i) {
-            const auto entry = address + i * darwin::socket::arm32_iovec::size;
-            const auto base = memory.read32(entry + darwin::socket::arm32_iovec::base_offset);
-            const auto length = memory.read32(entry + darwin::socket::arm32_iovec::length_offset);
-            if (!base || !length)
-                return 14;
-            vectors.push_back({*base, *length});
+        for (auto i = first; i < vectors.size(); ++i) {
             // Native uio_calculateresid excludes null bases. The vector
             // remains present: a later nonzero residual still faults on it.
-            if (*base != 0)
-                residual += *length;
+            if (vectors[i].address != 0)
+                residual += vectors[i].length;
         }
         // xnu-2422+ rejects residuals beyond a native ARM32 signed long.
         if ((version >= DarwinGeneration::Ios7) && residual > 0x7fffffffULL)
@@ -67,13 +90,14 @@ public:
             if (transferred) *transferred = copied;
             return result;
         };
+        const GuestCopyWindow window { memory };
         if (vectors_.empty())
-            return memory.copy_to_user(address_, bytes, transferred);
+            return window.write(address_, bytes, transferred);
         if (bytes.empty()) return finish(true);
         for (const auto& vector : vectors_) {
             const auto count = std::min<std::size_t>(vector.length, bytes.size() - copied);
             std::size_t written = 0;
-            const auto ok = memory.copy_to_user(vector.address,
+            const auto ok = window.write(vector.address,
                 bytes.subspan(copied, count), &written);
             copied += written;
             if (!ok) return finish(false);

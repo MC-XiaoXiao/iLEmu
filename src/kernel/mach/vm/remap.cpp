@@ -196,10 +196,6 @@ bool CompatibilityKernel::dispatch_mach_vm_remap_message(
 
     bool mapped = false;
     if (result == kern_success) {
-        if (*copy != 0U) {
-            for (auto& page : source->pages)
-                page = std::make_shared<GuestPageBacking>(*page);
-        }
         mapped = memory_.map_shared_mapping(target_address, *source,
             *copy != 0U ? AddressSpace::PageMappingMode::CopyOnWrite
                         : AddressSpace::PageMappingMode::Shared,

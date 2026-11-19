@@ -16,10 +16,10 @@ AddressSpace::load_exclusive(std::uint32_t address, unsigned size)
     if (!initialized)
         return std::nullopt;
     auto& page = *initialized;
-    // Resolve lazy/zero/COW storage before publishing the stamp, just as the
-    // existing shared synchronization-identity path does. No guest write.
     bool changed = false;
-    auto& backing = writable_backing_locked(page, &changed);
+    if (!page.backing)
+        static_cast<void>(writable_backing_locked(page, &changed));
+    auto& backing = *page.backing;
     if (changed) {
         refresh_jit_page_locked(address);
         bump_executable_content_generation_locked();
@@ -39,7 +39,7 @@ AddressSpace::load_exclusive(std::uint32_t address, unsigned size)
     const auto offset = address & (page_size - 1U);
     for (unsigned i = 0; i < size; ++i)
         result.value |= std::uint64_t { std::to_integer<std::uint8_t>(
-                            backing.bytes[offset + i]) } << (i * 8U);
+                            backing.bytes()[offset + i]) } << (i * 8U);
     result.key = exclusive_reservation_key(address);
     // Never accept the legacy virtual fallback as a physical reservation.
     if ((result.key & (std::uint64_t { 1 } << 63U)) == 0)
@@ -62,7 +62,8 @@ void AddressSpace::retire_exclusive(std::uint32_t address,
     // Even if a kernel copy revoked it already, a newer unstamped legacy
     // monitor must not retain a valid reservation behind an unguarded page.
     if (auto* page = find_page_locked(address); page && page->backing) {
-        auto physical = page->backing->lock_instruction_write(page->shared_writable);
+        auto physical = page->backing->lock_instruction_write(
+            page->shared_writable || page->backing->storage_may_change());
         page->backing->invalidate_reservation_identity(
             address & (page_size - 1U), reservation.size);
     }

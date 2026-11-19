@@ -31,6 +31,7 @@
 #include "foundation/guest_memory_gate.hpp"
 #include "foundation/jit_page_table.hpp"
 #include "foundation/memory_permission.hpp"
+#include "foundation/radix_page_table.hpp"
 #include "foundation/vm_map.hpp"
 #include "foundation/shared_memory_identity.hpp"
 
@@ -181,12 +182,12 @@ public:
     [[nodiscard]] std::uint8_t** jit_instruction_page_table();
     [[nodiscard]] bool prepare_instruction_fetch(std::uint32_t address, std::size_t size);
     // Requires this thread's ExclusiveAccess and an already prepared Execute
-    // translation. Empty optional is unavailable; empty bytes denote a stable
-    // demand-zero page. Bytes include instruction overlays and are borrowed
-    // only for this ExclusiveAccess. Lock each distinct backing before reading.
+    // translation. Empty optional is unavailable; no backing denotes a stable
+    // demand-zero page. Lock each distinct backing before choosing its current
+    // bytes or instruction overlay, and retain the lock through the read.
     struct InstructionPageView {
         std::shared_ptr<GuestPageBacking> backing;
-        std::span<const std::byte> bytes;
+        std::shared_ptr<const GuestPageBytes> instructions;
         std::uint64_t write_generation = 0;
     };
     [[nodiscard]] std::optional<InstructionPageView>
@@ -518,6 +519,7 @@ private:
     [[nodiscard]] ParallelAccess* parallel_scope() const noexcept;
     void grant_parallel_page_locked(std::uint32_t address, bool writing);
     void invalidate_parallel_page_locked(std::uint32_t address);
+    void invalidate_parallel_write_page_locked(std::uint32_t address);
     void clear_parallel_views_locked();
     [[nodiscard]] std::uint8_t** parallel_table_locked(bool writing);
 
@@ -533,8 +535,20 @@ private:
         // Avoid an atomic shared_ptr use-count read on every guest store. This
         // is set only when fork/file/private-object sharing can require a
         // detach.
-        mutable bool copy_on_write_possible { };
+        bool copy_on_write_possible { };
         std::shared_ptr<const std::array<std::byte, page_size>> instructions;
+        [[nodiscard]] std::shared_lock<std::shared_mutex> lock_backing_read() const
+        {
+            return backing->lock_instruction_read(
+                shared_writable || backing->storage_may_change());
+        }
+    };
+    struct PageMetadataCopy {
+        void operator()(Page& page, bool needs_copy) const noexcept
+        {
+            page.copy_on_write_possible |=
+                needs_copy && page.backing && !page.shared_writable;
+        }
     };
     struct FileMapping {
         std::uint64_t end { };
@@ -557,14 +571,10 @@ private:
         bool observation_only { };
         std::weak_ptr<std::atomic_bool> observation { };
     };
-    static constexpr std::size_t page_lookup_chunk_size = 1024;
-    static constexpr std::size_t page_lookup_chunk_count =
-        page_count / page_lookup_chunk_size;
     static constexpr std::size_t page_permission_chunk_size = 4096;
     static constexpr std::size_t page_permission_chunk_count =
         page_count / page_permission_chunk_size;
-    using PageMap = std::map<std::uint32_t, Page>;
-    using PageLookupChunk = std::array<Page*, page_lookup_chunk_size>;
+    using PageMap = RadixPageTable<Page, PageMetadataCopy>;
     using PagePermissionChunk =
         std::array<std::uint8_t, page_permission_chunk_size>;
     using ReadLock = std::unique_lock<GuestMemoryGate>;
@@ -588,7 +598,9 @@ private:
     [[nodiscard]] bool range_accessible_locked(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
     [[nodiscard]] const Page* find_page_locked(std::uint32_t address) const;
-    [[nodiscard]] Page* find_page_locked(std::uint32_t address);
+    [[nodiscard]] Page* writable_page_locked(std::uint32_t address);
+    [[nodiscard]] bool page_needs_copy_locked(
+        std::uint32_t address, const Page& page) const noexcept;
     [[nodiscard]] const FileMapping* find_file_mapping_locked(
         std::uint32_t address) const;
     [[nodiscard]] Page* ensure_page_locked(std::uint32_t address);
@@ -606,6 +618,7 @@ private:
     void invalidate_mapping_leases_locked(
         std::uint32_t address, std::uint64_t end);
     void privatize_range_locked(std::uint32_t address, std::uint64_t end);
+    void privatize_file_mappings_locked(std::uint32_t address, std::uint64_t end);
     bool map_page_ranges(std::uint32_t address, std::uint32_t size,
         std::span<const std::shared_ptr<GuestPageBacking>> backings,
         std::span<const MappingRegion> regions, PageMappingMode mode,
@@ -615,10 +628,6 @@ private:
     bool fault_file_page_locked(std::uint32_t address, Page& page,
         const FileMapping& mapping, std::uint64_t file_offset,
         std::uint32_t byte_count);
-    void cache_page_locked(std::uint32_t address, Page& page);
-    void uncache_page_locked(std::uint32_t address);
-    void ensure_unique_page_map_locked();
-    void rebuild_page_lookup_locked();
     void ensure_jit_page_tables_locked();
     enum class JitPageRefresh { All, Write };
     void refresh_jit_page_locked(std::uint32_t address,
@@ -633,7 +642,8 @@ private:
         const Page* page, std::uint32_t offset);
     [[nodiscard]] GuestPageBacking& writable_backing_locked(
         Page& page, bool* jit_eligibility_changed = nullptr,
-        bool guest_write = false);
+        bool guest_write = false, bool physical_locked = false,
+        std::shared_ptr<GuestPageBacking>* replaced_backing = nullptr);
     [[nodiscard]] bool reservation_invalidation_required_locked(
         const Page& page) const noexcept;
     void track_exclusive_backing_locked(const GuestPageBacking* backing);
@@ -690,15 +700,12 @@ private:
     void set_vm_translation_locked(std::size_t index, std::uint8_t permissions);
     void trim_vm_translations_locked(std::uint32_t address, std::uint64_t end,
         std::uint8_t permissions);
-    std::shared_ptr<PageMap> pages_ { std::make_shared<PageMap>() };
+    PageMap pages_;
+    std::unordered_set<std::uint32_t> shared_writable_pages_;
     // File-backed vm_map entries remain range metadata until a guest access
     // faults an individual page into pages_. This mirrors XNU's vnode pager and
     // avoids constructing thousands of page objects during mmap.
     std::map<std::uint32_t, FileMapping> file_mappings_;
-    // Sparse two-level lookup for resident pages. Tree ownership preserves
-    // efficient range unmap while CPU callbacks avoid a tree search.
-    std::array<std::unique_ptr<PageLookupChunk>, page_lookup_chunk_count>
-        page_lookup_ { };
     // The interval map remains the source of truth for VM operations. A sparse
     // chunked byte index keeps callback permission checks O(1) while fork
     // clones share untouched chunks and detach only metadata ranges they

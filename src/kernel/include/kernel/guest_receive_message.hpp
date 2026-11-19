@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
+#include <foundation/guest_copy_window.hpp>
 #include <kernel/guest_read_buffer.hpp>
 #include <kernel/guest_socket_address_output.hpp>
 #include <array>
@@ -18,13 +19,14 @@ public:
         using namespace darwin::socket;
         const TaskVmEvents::Scope user_access { memory.task_vm_events() };
         address_ = address;
-        if (!memory.accessible(address, arm32_message::size, MemoryPermission::Read))
+        std::array<std::byte, arm32_message::size> bytes { };
+        if (!GuestCopyWindow { memory }.read(address, bytes))
             return 14; // EFAULT; write access is checked only at final copyout
-        for (std::uint32_t i = 0; i < header_.size(); ++i) {
-            const auto word = memory.read32(address + i * 4U);
-            if (!word) return 14;
-            header_[i] = *word;
-        }
+        header_.fill(0U);
+        for (std::size_t i = 0; i < header_.size(); ++i)
+            for (std::size_t byte = 0; byte < sizeof(std::uint32_t); ++byte)
+                header_[i] |= std::to_integer<std::uint32_t>(
+                    bytes[i * sizeof(std::uint32_t) + byte]) << (byte * 8U);
         const auto count = field(arm32_message::iov_count_offset);
         if (count == 0 || count > darwin::io::maximum_vector_count)
             return 40; // EMSGSIZE, unlike readv
@@ -64,6 +66,7 @@ public:
         std::uint32_t result_flags)
     {
         using namespace darwin::socket;
+        const TaskVmEvents::Scope user_access { memory.task_vm_events() };
         if (control_address() != 0)
             field(arm32_message::control_length_offset) = control_length;
         field(arm32_message::flags_offset) |= result_flags;
@@ -73,7 +76,8 @@ public:
                 bytes[i * 4 + b] = static_cast<std::byte>(header_[i] >> (b * 8));
         // Preserve native full-header copyout, including prefix faults and
         // original pointers when payload/another thread overwrote the header.
-        return GuestReadBuffer {address_}.copy(memory, bytes);
+        std::size_t transferred = 0;
+        return GuestCopyWindow { memory }.write(address_, bytes, &transferred);
     }
 
 private:

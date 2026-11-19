@@ -45,19 +45,18 @@ bool AddressSpace::overlay_instructions(
             if (inserted) {
                 entry->second = std::make_shared<Bytes>(
                     page->instructions ? *page->instructions
-                                       : page->backing->bytes);
+                                       : page->backing->bytes());
             }
             std::copy_n(operation.data.data() + (current - operation.address),
                 count, entry->second->data() + offset);
             current += count;
         }
     }
-    ensure_unique_page_map_locked();
     for (auto& [base, bytes] : prepared) {
         // Use the normal executable-write notification. The HLE installer also
         // invalidates CPU code ranges, as for ordinary entry patches.
         mark_written_locked(base, page_size);
-        find_page_locked(base)->instructions = std::move(bytes);
+        writable_page_locked(base)->instructions = std::move(bytes);
         refresh_jit_page_locked(base);
     }
     return true;

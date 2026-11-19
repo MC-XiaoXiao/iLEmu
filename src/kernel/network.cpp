@@ -1666,6 +1666,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
     const auto queue = files_.get<&KqueueBackend::queue>(queue_fd);
     if (queue == nullptr)
         return std::nullopt;
+    std::optional<GuestCopyWindow> output;
+    if (!selected && event_count != 0U)
+        output.emplace(memory_);
     std::uint32_t written = 0;
     for (const auto key : queue->take_active(shared_state_->clock.now())) {
         queue->deactivate(key);
@@ -1730,7 +1733,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             };
             if (selected)
                 selected->push_back(deletion);
-            else if (!wire.write(memory_, event_address + written * wire.size(),
+            else if (!wire.write(*output, event_address + written * wire.size(),
                     deletion)) {
                 queue->activate(*registration);
                 return std::nullopt;
@@ -1906,7 +1909,7 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->user_data, extension, registration->qos };
         if (selected)
             selected->push_back(value);
-        else if (!wire.write(memory_, event, value)) {
+        else if (!wire.write(*output, event, value)) {
             queue->activate(*registration);
             return std::nullopt;
         }

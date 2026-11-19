@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include "foundation/address_space.hpp"
+#include "foundation/guest_copy_window.hpp"
 #include "foundation/darwin_version.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/iokit_abi.hpp"
@@ -194,16 +194,15 @@ public:
         // MIG_RETURN_ERROR leaves the initial mig_reply_error_t size intact.
         if (receive_size < darwin::mig_wire::simple_reply_payload_base)
             return mach_rcv_invalid_data;
-        const std::array<std::uint32_t, 9> reply { mach_reply_bits,
+        const std::array<std::uint32_t, 9> words { mach_reply_bits,
             darwin::mig_wire::simple_reply_payload_base, local_port, 0, 0,
             message_id + mig_reply_id_delta, mach_ndr_native,
             mach_ndr_little_endian, error };
-        for (std::size_t index = 0; index < reply.size(); ++index) {
-            if (!memory.write32(
-                    address + static_cast<std::uint32_t>(index * 4U),
-                    reply[index]))
-                return mach_rcv_invalid_data;
-        }
+        std::array<std::byte, sizeof(words)> reply { };
+        for (std::size_t index = 0; index < words.size(); ++index)
+            store_word(reply, index * sizeof(std::uint32_t), words[index]);
+        if (!GuestCopyWindow { memory }.write(address, reply))
+            return mach_rcv_invalid_data;
         return 0;
     }
 
@@ -251,51 +250,46 @@ public:
             static_cast<std::uint32_t>(ool_output_offset + ool_reply_size);
         if (encoded_reply_size > receive_size)
             return mach_rcv_invalid_data;
-        const std::vector<std::byte> cleared_reply(encoded_reply_size);
-        if (!memory.copy_in(address, cleared_reply))
-            return mach_rcv_invalid_data;
+        std::vector<std::byte> reply(encoded_reply_size);
         const auto write = [&](std::uint32_t offset, std::uint32_t value) {
-            return memory.write32(address + offset, value);
+            store_word(reply, offset, value);
         };
-        if (!write(darwin::mig_wire::header_bits_offset, mach_reply_bits) ||
-            !write(darwin::mig_wire::header_size_offset, encoded_reply_size) ||
-            !write(darwin::mig_wire::header_remote_port_offset, local_port) ||
-            !write(darwin::mig_wire::header_identifier_offset,
-                message_id + mig_reply_id_delta) ||
-            !write(darwin::mig_wire::message_header_size, mach_ndr_native) ||
-            !write(darwin::mig_wire::message_header_size +
-                       darwin::mig_wire::word_size,
-                mach_ndr_little_endian) ||
-            !write(return_code_offset, result.return_code) ||
-            !write(scalar_count_offset, scalar_count) ||
-            !write(inband_count_offset, inband_count)) {
-            return mach_rcv_invalid_data;
-        }
+        write(darwin::mig_wire::header_bits_offset, mach_reply_bits);
+        write(darwin::mig_wire::header_size_offset, encoded_reply_size);
+        write(darwin::mig_wire::header_remote_port_offset, local_port);
+        write(darwin::mig_wire::header_identifier_offset,
+            message_id + mig_reply_id_delta);
+        write(darwin::mig_wire::message_header_size, mach_ndr_native);
+        write(darwin::mig_wire::message_header_size +
+            darwin::mig_wire::word_size, mach_ndr_little_endian);
+        write(return_code_offset, result.return_code);
+        write(scalar_count_offset, scalar_count);
+        write(inband_count_offset, inband_count);
         for (std::uint32_t index = 0; index < scalar_count; ++index) {
-            const auto scalar_offset =
-                scalar_bytes_offset + index * scalar_size;
-            if (!write(scalar_offset,
-                    static_cast<std::uint32_t>(result.scalar_output[index])) ||
-                !write(scalar_offset + sizeof(std::uint32_t),
-                    static_cast<std::uint32_t>(
-                        result.scalar_output[index] >> 32U))) {
-                return mach_rcv_invalid_data;
-            }
+            const auto scalar_offset = scalar_bytes_offset + index * scalar_size;
+            write(scalar_offset,
+                static_cast<std::uint32_t>(result.scalar_output[index]));
+            write(scalar_offset + sizeof(std::uint32_t),
+                static_cast<std::uint32_t>(result.scalar_output[index] >> 32U));
         }
-        if (inband_count != 0 &&
-            !memory.copy_in(address + inband_bytes_offset,
-                std::span<const std::byte> {
-                    result.inband_output.data(), inband_count })) {
+        std::copy_n(result.inband_output.begin(), inband_count,
+            reply.begin() + inband_bytes_offset);
+        write(ool_output_offset,
+            static_cast<std::uint32_t>(out_of_line_output_size));
+        if (mach_vm64_ool)
+            write(ool_output_offset + sizeof(std::uint32_t),
+                static_cast<std::uint32_t>(out_of_line_output_size >> 32U));
+        if (!GuestCopyWindow { memory }.write(address, reply))
             return mach_rcv_invalid_data;
-        }
-        if (!write(ool_output_offset,
-                static_cast<std::uint32_t>(out_of_line_output_size)) ||
-            (mach_vm64_ool && !write(ool_output_offset + sizeof(std::uint32_t),
-                                  static_cast<std::uint32_t>(
-                                      out_of_line_output_size >> 32U)))) {
-            return mach_rcv_invalid_data;
-        }
         return 0;
+    }
+
+private:
+    static void store_word(std::span<std::byte> bytes,
+        std::size_t offset, std::uint32_t value)
+    {
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            bytes[offset + i] = static_cast<std::byte>(value >> (i * 8U));
     }
 };
 

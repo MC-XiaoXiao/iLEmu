@@ -6,6 +6,7 @@
 // UDP paths.
 
 #include "kernel/kernel.hpp"
+#include "kernel/guest_read_buffer.hpp"
 
 #include "kernel/darwin_abi.hpp"
 #include <kernel/socket_control_buffer.hpp>
@@ -132,11 +133,8 @@ bool CompatibilityKernel::send_socket_message(Cpu& cpu, std::uint32_t fd,
         bsd_error(cpu, bsd_support::invalid_argument);
         return true;
     }
-    const auto iovec_bytes =
-        static_cast<std::size_t>(*iov_count) * arm32_iovec::size;
-    if ((*iov_count != 0 &&
-            (*iov_address == 0 || !memory_.accessible(*iov_address, iovec_bytes,
-                                      MemoryPermission::Read))) ||
+    std::vector<GuestReadVector> vectors;
+    if (!read_guest_iovec_array(memory_, *iov_address, *iov_count, vectors) ||
         (*name_length != 0 && (*name_address == 0 ||
                                   !memory_.accessible(*name_address,
                                       *name_length, MemoryPermission::Read)))) {
@@ -154,22 +152,19 @@ bool CompatibilityKernel::send_socket_message(Cpu& cpu, std::uint32_t fd,
     const auto terminal_error = defunct_socket_send_error(fd, flags);
     std::vector<std::byte> payload;
     std::size_t payload_size = 0;
-    for (std::uint32_t index = 0; index < *iov_count; ++index) {
-        const auto entry = *iov_address + index * arm32_iovec::size;
-        const auto base = memory_.read32(entry + arm32_iovec::base_offset);
-        const auto size = memory_.read32(entry + arm32_iovec::length_offset);
-        if (!base || !size || (!terminal_error && *size != 0 && *base == 0) ||
-            *size > bsd_support::maximum_io ||
-            payload_size > bsd_support::maximum_io - *size) {
-            bsd_error(cpu, !base || !size || (!terminal_error && *size != 0 && *base == 0)
+    for (const auto& vector : vectors) {
+        if ((!terminal_error && vector.length != 0 && vector.address == 0) ||
+            vector.length > bsd_support::maximum_io ||
+            payload_size > bsd_support::maximum_io - vector.length) {
+            bsd_error(cpu, !terminal_error && vector.length != 0 && vector.address == 0
                                ? bsd_support::bad_address
                                : bsd_support::invalid_argument);
             return true;
         }
-        payload_size += *size;
-        if (*size == 0 || terminal_error)
+        payload_size += vector.length;
+        if (vector.length == 0 || terminal_error)
             continue;
-        const auto bytes = memory_.read_bytes(*base, *size);
+        const auto bytes = memory_.read_bytes(vector.address, vector.length);
         if (!bytes) {
             bsd_error(cpu, bsd_support::bad_address);
             return true;

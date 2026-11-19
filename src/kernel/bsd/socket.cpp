@@ -9,6 +9,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/uipc_syscalls.c
 
 #include "kernel/kernel.hpp"
+#include "kernel/guest_read_buffer.hpp"
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kernel_control_abi.hpp"
@@ -123,11 +124,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, bsd_support::invalid_argument);
             return;
         }
-        const auto iovec_bytes = static_cast<std::size_t>(*iov_count) *
-                                 darwin::socket::arm32_iovec::size;
-        if (*iov_count != 0 &&
-            (*iov_address == 0 || !memory_.accessible(*iov_address, iovec_bytes,
-                                      MemoryPermission::Read))) {
+        std::vector<GuestReadVector> vectors;
+        if (!read_guest_iovec_array(memory_, *iov_address, *iov_count, vectors)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
@@ -147,22 +145,19 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         }
         std::uint32_t total = 0;
         std::vector<std::byte> outgoing;
-        for (std::uint32_t index = 0; index < *iov_count; ++index) {
-            const auto base = memory_.read32(*iov_address + index * 8U);
-            const auto size = memory_.read32(*iov_address + index * 8U + 4U);
-            if (!base || !size || *size > bsd_support::maximum_io ||
-                total > bsd_support::maximum_io - *size) {
-                bsd_error(cpu, !base || !size ? bsd_support::bad_address
-                                              : bsd_support::invalid_argument);
+        for (const auto& vector : vectors) {
+            if (vector.length > bsd_support::maximum_io ||
+                total > bsd_support::maximum_io - vector.length) {
+                bsd_error(cpu, bsd_support::invalid_argument);
                 return;
             }
-            const auto bytes = memory_.read_bytes(*base, *size);
+            const auto bytes = memory_.read_bytes(vector.address, vector.length);
             if (!bytes) {
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }
             outgoing.insert(outgoing.end(), bytes->begin(), bytes->end());
-            total += *size;
+            total += vector.length;
         }
         if (const auto error = control.validate()) {
             bsd_error(cpu, error);
@@ -1173,39 +1168,19 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             bsd_success(cpu, 0);
             return;
         }
-        const auto vector_bytes = static_cast<std::size_t>(vector_count) *
-                                  darwin::socket::arm32_iovec::size;
-        if (vector_address == 0 || !memory_.accessible(vector_address,
-                                       vector_bytes, MemoryPermission::Read)) {
+        std::vector<GuestReadVector> iovecs;
+        if (!read_guest_iovec_array(memory_, vector_address, vector_count, iovecs)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
-
-        struct GuestIovec {
-            std::uint32_t base { };
-            std::uint32_t size { };
-        };
-        std::vector<GuestIovec> iovecs;
-        iovecs.reserve(vector_count);
         std::size_t payload_size = 0;
-        for (std::uint32_t index = 0; index < vector_count; ++index) {
-            const auto entry =
-                vector_address + index * darwin::socket::arm32_iovec::size;
-            const auto base = memory_.read32(
-                entry + darwin::socket::arm32_iovec::base_offset);
-            const auto size = memory_.read32(
-                entry + darwin::socket::arm32_iovec::length_offset);
-            if (!base || !size) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            if (*size > bsd_support::maximum_io ||
-                payload_size > bsd_support::maximum_io - *size) {
+        for (const auto& vector : iovecs) {
+            if (vector.length > bsd_support::maximum_io ||
+                payload_size > bsd_support::maximum_io - vector.length) {
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
             }
-            iovecs.push_back(GuestIovec { *base, *size });
-            payload_size += *size;
+            payload_size += vector.length;
         }
 
         auto host_fd = fd;
@@ -1222,9 +1197,9 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             std::vector<std::byte> payload;
             payload.reserve(payload_size);
             for (const auto& iovec : iovecs) {
-                if (iovec.size == 0U)
+                if (iovec.length == 0U)
                     continue;
-                const auto bytes = memory_.read_bytes(iovec.base, iovec.size);
+                const auto bytes = memory_.read_bytes(iovec.address, iovec.length);
                 if (!bytes) {
                     bsd_error(cpu, bsd_support::bad_address);
                     return;
@@ -1238,20 +1213,16 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             return;
         }
         if (files_.has<&VnodeBackend::path>(host_fd)) {
-            std::vector<GuestReadVector> vectors;
-            vectors.reserve(iovecs.size());
-            for (const auto& vector : iovecs)
-                vectors.push_back({ vector.base, vector.size });
             if (auto operation = prepare_file_io(cpu, host_fd, FileIoOperation::Kind::Write,
-                    0, payload_size, std::nullopt, std::move(vectors)))
+                    0, payload_size, std::nullopt, std::move(iovecs)))
                 wait_for_file_io(cpu, std::move(operation));
             return;
         }
         std::uint32_t total = 0;
         for (const auto& iovec : iovecs) {
             registers[0] = fd;
-            registers[1] = iovec.base;
-            registers[2] = iovec.size;
+            registers[1] = iovec.address;
+            registers[2] = iovec.length;
             dispatch_bsd(cpu, darwin::syscall::write);
             if ((cpu.cpsr() & bsd_support::carry_flag) != 0) {
                 if (total != 0)
@@ -1259,7 +1230,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 return;
             }
             total += registers[0];
-            if (registers[0] < iovec.size)
+            if (registers[0] < iovec.length)
                 break;
         }
         bsd_success(cpu, total);

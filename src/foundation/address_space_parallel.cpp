@@ -131,7 +131,7 @@ AddressSpace::WriteLock AddressSpace::scalar_access_lock(
     if (size == 0 || size > page_size ||
         (address & (page_size - 1U)) > page_size - size ||
         !page || !page->backing || page->shared_writable || page->file_cached ||
-        page->copy_on_write_possible || exclusive_write_observer_ ||
+        page_needs_copy_locked(address, *page) || exclusive_write_observer_ ||
         page->backing->shared_write_tracking_enabled()) {
         mutex_.quiesce();
         return lock;
@@ -142,9 +142,9 @@ AddressSpace::WriteLock AddressSpace::scalar_access_lock(
     } access { address / page_size, writing };
     mutex_.quiesce([](const void* resource, const void* operation) noexcept {
         const auto& view = *static_cast<const ParallelView*>(resource);
-        const auto& access = *static_cast<const Access*>(operation);
-        return view.writes.entries()[access.index] ||
-            (access.writing && view.reads.entries()[access.index]);
+        const auto& request = *static_cast<const Access*>(operation);
+        return view.writes.entries()[request.index] ||
+            (request.writing && view.reads.entries()[request.index]);
     }, &access);
     return lock;
 }
@@ -188,6 +188,18 @@ void AddressSpace::invalidate_parallel_page_locked(std::uint32_t address)
             entry->reads.entries()[base / page_size] = nullptr;
             entry->writes.entries()[base / page_size] = nullptr;
         }
+    }
+}
+
+void AddressSpace::invalidate_parallel_write_page_locked(std::uint32_t address)
+{
+    if (!parallel_state_)
+        return;
+    const auto base = address & ~(page_size - 1U);
+    for (auto& [slot, entry] : parallel_state_->views) {
+        static_cast<void>(slot);
+        if (entry->touched.contains(base))
+            entry->writes.entries()[base / page_size] = nullptr;
     }
 }
 

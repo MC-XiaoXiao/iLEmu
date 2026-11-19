@@ -83,53 +83,54 @@ void CompatibilityKernel::dispatch_bsd_kqueue(Cpu& cpu, std::uint32_t number)
             bsd_error(cpu, bsd_support::invalid_argument);
             return;
         }
-        const auto valid_range = [&](std::uint32_t address, std::uint32_t count,
-                                     MemoryPermission permission) {
+        const auto valid_range = [&](std::uint32_t address, std::uint32_t count) {
             const auto bytes = static_cast<std::uint64_t>(count) * wire.size();
             return count == 0U ||
                    (address != 0U &&
                        static_cast<std::uint64_t>(address) + bytes <=
-                           (1ULL << 32U) &&
-                       memory_.accessible(address,
-                           static_cast<std::uint32_t>(bytes), permission));
+                           (1ULL << 32U));
         };
-        if (!valid_range(registers[1], registers[2], MemoryPermission::Read) ||
-            !valid_range(registers[3], registers[4], MemoryPermission::Write)) {
+        if (!valid_range(registers[1], registers[2]) ||
+            !valid_range(registers[3], registers[4])) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
         std::uint32_t receipts_written = 0;
-        const auto write_receipt = [&](KeventValue value,
-                                       std::uint32_t error) {
-            if (receipts_written >= registers[4] || registers[3] == 0)
-                return false;
-            value.flags |= darwin::kqueue::event_error;
-            value.data = error;
-            if (!wire.write(memory_,
-                    registers[3] + receipts_written * wire.size(), value))
-                return false;
-            ++receipts_written;
-            return true;
-        };
-        for (std::uint32_t index = 0; index < registers[2]; ++index) {
-            const auto value =
-                wire.read(memory_, registers[1] + index * wire.size());
-            if (!value) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
-            }
-            const auto change_error = apply_kevent_change(fd, *value);
-            if (change_error != 0U) {
-                if ((call_flags & 2U) != 0U &&
-                    write_receipt(*value, change_error))
-                    continue;
-                bsd_error(cpu, change_error);
-                return;
-            }
-            if ((value->flags & darwin::kqueue::event_receipt) != 0U &&
-                !write_receipt(*value, 0U)) {
-                bsd_error(cpu, bsd_support::bad_address);
-                return;
+        {
+            const GuestCopyWindow output { memory_ };
+            const auto write_receipt = [&](KeventValue value,
+                                           std::uint32_t error) {
+                if (receipts_written >= registers[4] || registers[3] == 0)
+                    return false;
+                value.flags |= darwin::kqueue::event_error;
+                value.data = error;
+                if (!wire.write(output,
+                        registers[3] + receipts_written * wire.size(), value))
+                    return false;
+                ++receipts_written;
+                return true;
+            };
+            for (std::uint32_t index = 0; index < registers[2]; ++index) {
+                const auto change = wire.read(output,
+                    registers[1] + index * wire.size());
+                if (!change) {
+                    bsd_error(cpu, bsd_support::bad_address);
+                    return;
+                }
+                const auto& value = *change;
+                const auto change_error = apply_kevent_change(fd, value);
+                if (change_error != 0U) {
+                    if ((call_flags & 2U) != 0U &&
+                        write_receipt(value, change_error))
+                        continue;
+                    bsd_error(cpu, change_error);
+                    return;
+                }
+                if ((value.flags & darwin::kqueue::event_receipt) != 0U &&
+                    !write_receipt(value, 0U)) {
+                    bsd_error(cpu, bsd_support::bad_address);
+                    return;
+                }
             }
         }
         if (workqueue_queue &&

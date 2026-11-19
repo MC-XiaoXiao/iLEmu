@@ -11,6 +11,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/osfmk/kern/syscall_sw.c
 
 #include "foundation/host_file_pager.hpp"
+#include "foundation/guest_copy_window.hpp"
 #include "kernel/kernel.hpp"
 #include "kernel/task_syscall_counters.hpp"
 #include "bsd/security/extensions.hpp"
@@ -2597,7 +2598,7 @@ bool CompatibilityKernel::write_guest_stat(std::uint32_t address,
     put64(56, (metadata->data_allocation_size + 511U) / 512U); // st_blocks
     put32(64, AddressSpace::page_size); // st_blksize
     put32(68, metadata->flags); // st_flags
-    return memory_.copy_in(address, bytes);
+    return GuestCopyWindow { memory_ }.write(address, bytes);
 }
 
 bool CompatibilityKernel::write_guest_device_stat(
@@ -2620,7 +2621,7 @@ bool CompatibilityKernel::write_guest_device_stat(
     put16(10, 1); // st_nlink
     put32(20, (virtual_disk_major << 24U) | minor); // Darwin device rdev
     put32(64, AddressSpace::page_size); // st_blksize
-    return memory_.copy_in(address, bytes);
+    return GuestCopyWindow { memory_ }.write(address, bytes);
 }
 
 bool CompatibilityKernel::write_guest_kqueue_stat(std::uint32_t address,
@@ -2652,12 +2653,12 @@ bool CompatibilityKernel::write_guest_kqueue_stat(std::uint32_t address,
         put16(4, fifo_mode); // st_mode
         put64(60, pending_event_count); // st_size
         put32(76, darwin::kqueue::arm32_event::size); // st_blksize
-        return memory_.copy_in(address, bytes);
+        return GuestCopyWindow { memory_ }.write(address, bytes);
     }
     put16(8, fifo_mode); // st_mode
     put64(48, pending_event_count); // st_size
     put32(64, darwin::kqueue::arm32_event::size); // st_blksize
-    return memory_.copy_in(address,
+    return GuestCopyWindow { memory_ }.write(address,
         std::span<const std::byte> { bytes }.first(96));
 }
 
@@ -2711,7 +2712,7 @@ bool CompatibilityKernel::write_guest_stat64(std::uint32_t address,
     put64(68, (metadata->data_allocation_size + 511U) / 512U);
     put32(76, AddressSpace::page_size);
     put32(80, metadata->flags);
-    return memory_.copy_in(address, bytes);
+    return GuestCopyWindow { memory_ }.write(address, bytes);
 }
 
 bool CompatibilityKernel::write_guest_device_stat64(
@@ -2739,7 +2740,7 @@ bool CompatibilityKernel::write_guest_device_stat64(
     put64(8, 0x100U + minor); // stable virtual inode
     put32(24, (virtual_disk_major << 24U) | minor);
     put32(76, AddressSpace::page_size);
-    return memory_.copy_in(address, bytes);
+    return GuestCopyWindow { memory_ }.write(address, bytes);
 }
 
 bool CompatibilityKernel::write_guest_statfs(
@@ -2777,7 +2778,7 @@ bool CompatibilityKernel::write_guest_statfs(
     put_string(60, 15, "hfs");
     put_string(75, 90, volume.mount_point);
     put_string(165, 90, volume.mounted_device);
-    return memory_.copy_in(address, bytes);
+    return GuestCopyWindow { memory_ }.write(address, bytes);
 }
 
 bool CompatibilityKernel::write_guest_statfs64(
@@ -2822,7 +2823,7 @@ bool CompatibilityKernel::write_guest_statfs64(
     put_string(72, 16, "hfs");
     put_string(88, 1024, volume.mount_point);
     put_string(1112, 1024, volume.mounted_device);
-    return memory_.copy_in(address, bytes);
+    return GuestCopyWindow { memory_ }.write(address, bytes);
 }
 
 std::filesystem::path CompatibilityKernel::resolve_guest_path(

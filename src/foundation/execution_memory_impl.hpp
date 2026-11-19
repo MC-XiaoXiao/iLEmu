@@ -137,12 +137,11 @@ public:
                     if (continued_ && continued_->count == continued_->pages.size())
                         return {};
                     auto ready = owner_.memory_.instruction_page_view(pc);
-                    if (!ready || !ready->backing || ready->bytes.size() != AddressSpace::page_size)
+                    if (!ready || !ready->backing)
                         return {};
                     Page candidate;
                     candidate.base = base;
                     candidate.backing = std::move(ready->backing);
-                    candidate.bytes = ready->bytes;
                     candidate.write_generation = ready->write_generation;
                     bool already_locked = false;
                     for (unsigned i = 0; i < count_; ++i)
@@ -155,6 +154,9 @@ public:
                         if (!candidate.lock.owns_lock())
                             return {};
                     }
+                    candidate.bytes = ready->instructions
+                        ? std::span<const std::byte> { *ready->instructions }
+                        : std::span<const std::byte> { candidate.backing->bytes() };
                     if (!continued_)
                         continued_ = std::make_unique<ContinuedPages>();
                     page = &continued_->pages[continued_->count++];
@@ -214,13 +216,16 @@ public:
             auto& page = pages_[count_];
             page.base = base;
             page.backing = std::move(view->backing);
-            page.bytes = view->bytes;
             page.write_generation = view->write_generation;
             bool duplicate = false;
             for (unsigned i = 0; i < count_; ++i)
                 duplicate |= page.backing == pages_[i].backing;
             if (page.backing && !duplicate)
                 page.lock = page.backing->lock_instruction_read();
+            if (page.backing)
+                page.bytes = view->instructions
+                    ? std::span<const std::byte> { *view->instructions }
+                    : std::span<const std::byte> { page.backing->bytes() };
             ++count_;
             return { };
         }

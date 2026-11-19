@@ -331,9 +331,7 @@ bool CompatibilityKernel::complete_multiplex_wait(Cpu& cpu)
     } else if (!error) {
         const auto& kevent = std::get<PendingKevent>(pending.invocation);
         const KeventWireFormat wire { kevent.format };
-        for (std::size_t i = 0; i < pending.kevents.size(); ++i)
-            copied &= wire.write(memory_, kevent.event_address +
-                static_cast<std::uint32_t>(i * wire.size()), pending.kevents[i]);
+        copied = wire.write_array(memory_, kevent.event_address, pending.kevents);
     }
     if (error || !copied)
         bsd_error(cpu, error ? error : darwin::error::bad_address);

@@ -357,13 +357,27 @@ private:
 };
 
 struct GuestPageBacking {
-    // Preserve vector and cache-line alignment in shared allocations.
-    alignas(64) mutable GuestPageBytes bytes { };
-
     GuestPageBacking();
     ~GuestPageBacking();
     GuestPageBacking(const GuestPageBacking& other);
     GuestPageBacking& operator=(const GuestPageBacking&) = delete;
+
+    [[nodiscard]] const GuestPageBytes& bytes() const noexcept
+    {
+        return storage_->bytes;
+    }
+    [[nodiscard]] GuestPageBytes& writable_bytes(bool guest_write = false);
+    [[nodiscard]] std::shared_ptr<GuestPageBacking> fork_snapshot();
+    [[nodiscard]] bool storage_may_change() const noexcept
+    {
+        return asymmetric_copy_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool shares_storage() const
+    {
+        const auto physical = lock_instruction_read(storage_may_change());
+        return storage_.use_count() != 1;
+    }
+    [[nodiscard]] static std::uint64_t copy_on_write_detaches() noexcept;
 
     // The initial reservation seed uniquely names this physical storage and
     // stays fixed when individual exclusive granules are invalidated. Reading
@@ -376,9 +390,13 @@ struct GuestPageBacking {
     // Instruction views share this physical lock across address-space aliases.
     // Checked shared writers hold the write lock through generation publication.
     // Private writes are excluded by their AddressSpace lease or detach via COW.
-    [[nodiscard]] std::shared_lock<std::shared_mutex> lock_instruction_read() const
+    [[nodiscard]] std::shared_lock<std::shared_mutex> lock_instruction_read(
+        bool required = true) const
     {
-        return std::shared_lock { instruction_mutex_ };
+        std::shared_lock lock { instruction_mutex_, std::defer_lock };
+        if (required)
+            lock.lock();
+        return lock;
     }
     [[nodiscard]] std::shared_lock<std::shared_mutex> try_lock_instruction_read() const
     {
@@ -427,6 +445,14 @@ private:
     friend class SharedFileWriteback;
     friend class FilePageRead;
     friend class PreparedFilePages;
+
+    struct alignas(64) Storage {
+        GuestPageBytes bytes { };
+    };
+    explicit GuestPageBacking(std::shared_ptr<Storage> storage);
+    std::shared_ptr<Storage> storage_;
+    bool storage_needs_copy_ { };
+    std::atomic<bool> asymmetric_copy_ { };
 
     mutable std::mutex mutex_;
     mutable std::shared_mutex instruction_mutex_;

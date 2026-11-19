@@ -1,8 +1,8 @@
 # 伪 XNU 改造记录（2026-11-16 起）
 
-本记录对应分支 `perf/pseudo-kernel-xnu-20261116`。阶段 0–4 及阶段 5 的名字表、路由、队列归属改造已经提交；阶段 5 的 IPC 锁细化仍需补齐。阶段 6、7 的实现和最终验证见后续补充。本文保留未通过或工作量不同的测量，不据此宣称全部性能验收通过。
+本记录对应分支 `perf/pseudo-kernel-xnu-20261116`。阶段 5 的 Mach IPC 锁细化、阶段 6 的 FileTable/kqueue、阶段 7 的 GuestCopyWindow/radix/fork COW 均已完成，Release/IPO 构建、定向回归和最终六轮 120 秒固件验收通过。最终中位数显示事件处理成本降低，第 151 个请求提前，但早期启动时间略增、RSS 增加；具体数字、工作量差异及语义边界均在下文保留。
 
-工作仅写入 `/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository`。主仓库、XNU 源码、原始固件保持只读；未使用 stash、回滚或旧提交读取，未 push。
+代码与测试仅写入 `/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository`，构建及日志保存在其上层工作树目录。最后将本文单独提交到主仓库 `docs/`；用户已有的键盘/输入文件和 dynarmic 子模块改动保持原样。XNU 源码及原始固件只读，未使用 stash、reset 或 push。
 
 ## 提交与实现
 
@@ -17,6 +17,10 @@
 | 3d | `ab25bb7` | 清理 deadline 兼容路径；按实际生产者失效，补齐 interval/audio/HID/WiFi/workqueue 来源。 |
 | 4 | `6618979` | 信号生产者取消目标可中断等待，对目标 CPU 请求 AST；保留已选中的成功 completion 和 Mach handoff。 |
 | 5 | `1ef8dc9` | Mach 名字数组索引、MIG bucket 路由、port-owned queue、设备 observer side table。该提交仍保留全局 IPC 事务锁，不能据此认定锁细化完成。 |
+| 3 补充 | `d0ff05e` | 将 timer wait 统一到串行内核边界。 |
+| 6 | `4b53db1` | FileTable/FileGlob 所有权、生产者驱动的 KNOTE 活动队列及 fd 调用点完整迁移。 |
+| 5 锁细化 | `d241b2b` | task namespace 与 port/mqueue 事务局部化，移除普通 IPC 路径的全局事务锁。 |
+| 7 | 本次 VM 提交 | GuestCopyWindow、共享 radix leaf、按 region 标记 fork COW 与 delayed Storage shadow；附最终重复验收。 |
 
 ### 阶段 0：启动回归根因
 
@@ -54,7 +58,7 @@ Mach RPC 不再因同进程其他线程存在挂起 receive 而一律进入慢�
 
 消息及 receive 索引归属 port/port set，删除全局 `mach_queues`。访问队列时持有 port mutex，先选取/移除 receive，再释放队列锁进行 rights copyout，避免重入 notification 时仍持有队列锁。设备字段移动到以消息身份为键的 observer side table；通用 send 不再解释 audio/graphics 协议。
 
-`1ef8dc9` 仍以 `mach_mutex` 保护 task rights、端口拓扑和 receive-ticket 事务，部分 port mutex 在此锁内取得。对象所有权的完成不等于全局串行化已消除。后续锁细化必须另附实现、锁顺序和验证结果。
+`1ef8dc9` 仍以 `mach_mutex` 保护 task rights、端口拓扑和 receive-ticket 事务，部分 port mutex 在此锁内取得。对象所有权的完成不等于全局串行化已消除。以下记录 `d241b2b` 完成的锁细化、锁顺序和验证结果。
 
 <!-- STAGE5_LOCK_REFINEMENT -->
 
@@ -149,23 +153,84 @@ FileTable 用 vector 索引 FileProc；FileProc 保有独立的 descriptor flags
 
 KnoteQueue 用 (ident, filter, udata-specific/udata) 哈希注册项，链表保持注册身份；来源的 IoEventSource/HostSocket subscription 在真实变化时将对应 key 放入活动队列。kevent 扫描活动项，按 EV_CLEAR、EV_DISPATCH、EV_ONESHOT 和 deferred-delete 转移状态。fd close 沿 FileGlob 的 klist 精确 detach 当前进程、当前 fd 的 knote；dup 的其他 fd 不受影响。timer 和 QoS bucket 分别维护 deadline 索引，嵌套队列通过源事件传递变化，并拒绝环。对应 XNU `file_internal.h:90/141`、`kern_event.c:2399/2624/2051/2503`。
 
-这批未提交改动属于阶段 6 的完整迁移；结构、fd 调用点和活动队列相互依赖，作为一个可构建提交保存。附带 guarded-open 的异步 namespace 等待修复：保留原始 guarded syscall 和参数，完成等待后重新执行 guarded-open，避免以普通 open 的中间寄存器安装 guard。产品链接回归覆盖独立 flags、共享 offset/status、传递与关闭、fd 复用、guarded-open 等待、EV_*、process/timer、嵌套队列、select/poll 和 pthread workqueue。
+`4b53db1` 保存了阶段 6 的完整迁移；结构、fd 调用点和活动队列相互依赖，作为一个可构建提交保存。附带 guarded-open 的异步 namespace 等待修复：保留原始 guarded syscall 和参数，完成等待后重新执行 guarded-open，避免以普通 open 的中间寄存器安装 guard。产品链接回归覆盖独立 flags、共享 offset/status、传递与关闭、fd 复用、guarded-open 等待、EV_*、process/timer、嵌套队列、select/poll 和 pthread workqueue。
 
 2026-11-18 收尾验证：上层 `../build` Release/IPO 构建成功，三个产品链接回归 `tests/kernel/{file_table_kevent,multiplex_waits,workqueue_events}.cpp` 均 exit 0。日志位于 `../runs/goal-stage6-build.log`、`goal-file-table-kevent.log`、`goal-multiplex-waits.log`、`goal-workqueue-events.log`。原有 graphics、clock、psynch 和 fmt IPO 警告仍存在，未据此声称全项目零警告。
 
 `../runs/goal-stage6-iphone51-1` 使用工作树内 pristine 10A405 的独立副本，120 秒正常退出，最终 ready 172；fork/vfork=96/4、spawn-setexec=91、svc=458779、cpu-ticks=8448662759，fsck/SpringBoard/151 个不同 check-in 请求为 5.659/19.194/59.285 秒。相邻 `goal-baseline-iphone51-1`（保存的 8ea9aa8）也到达相同的 172 个服务名，98/4、93、494728、8574189825，时间为 3.371/17.691/67.147 秒；基线多启动 backupd 和 CommCenter 各一次。两者都有 assistantd SIGKILL 和 fud SIGSEGV，基线另有 backupd SIGILL。这些是实际工作量差异，不能宣称 fork 计数完全相等或据单轮证明提速。
 
-首轮阶段 6 只启用 perf-summary，没有 kernel-event-poll 延迟样本；基线启用 perf-cpu-phases 后 p95 为 10 us（直方图桶）。因此这两轮只作功能/差异记录，不作延迟或内存的配对性能结论。最终验收将统一参数、记录 RSS、重复 3–5 次取中位数；请求集合时间不等同于服务成功 check-in 的精确时刻。首选主仓库 iPhone5,1 rootfs 缺 launchd/SystemVersion.plist，未修改它；本次使用的是工作树内已有完整 pristine 快照。
+首轮阶段 6 只启用 perf-summary，没有 kernel-event-poll 延迟样本；基线启用 perf-cpu-phases 后 p95 为 10 us（直方图桶）。因此这两轮只作功能/差异记录，不作延迟或内存的配对性能结论。下文最终验收已统一参数、记录 RSS、各重复 3 次取中位数；请求集合时间不等同于服务成功 check-in 的精确时刻。首选主仓库 iPhone5,1 rootfs 缺 launchd/SystemVersion.plist，未修改它；本次使用的是工作树内已有完整 pristine 快照。
+
+阶段 6 提交后复测 `goal-stage6-iphone51-2` 正常退出：175 请求、96/4 forks/vforks、91 次 spawn-setexec、svc=475004、cpu-ticks=8553844869、fsck/SpringBoard/151 请求=2.711/15.437/50.793 秒、RSS=4380092 KiB；统一启用 phases 后 event-poll p95=10 us 桶。
+
+阶段 5 锁细化提交 `d241b2b` 后复测 `goal-stage5-iphone51-2` 也正常退出：174 请求、92/4、87 次 spawn-setexec、svc=473448、cpu-ticks=8524708743、fsck/SpringBoard/151 请求=2.593/12.579/43.732 秒、RSS=4425132 KiB，event-poll p95=10 us 桶。本轮没有 assistantd SIGKILL；相较保存基线，少了 assistantd/ReportCrash 和一次 securityd，以及 CommCenter、backupd、mDNSResponderHelper 各一次启动。缺少的服务名只有 ReportCrash.SimulateCrash，另有三个 APS 名称；fud SIGSEGV 仍在。未把单轮较少的 fork 当作优化效果。
 
 <!-- STAGE7_RESULTS -->
 
-## 阶段 7：VM（待最终补充）
+## 阶段 7：VM
 
-GuestCopyWindow、两级 radix 页表、entry/region COW 正在实现。尚需记录实际 API、调用点迁移、fork/JIT 写隔离验证、最终提交及固件结果，不能提前视为完成。
+`GuestCopyWindow` 在作用域内保有 AddressSpace::ExclusiveAccess，checked copy 按页 memcpy，并复用已持有的 gate；保留权限、缺页、COW、写代数和 user-copy 的成功前缀。Mach 24 字节头一次导入，iovec 一次导入后按窗口输出，stat/stat64/statfs 与 IOKit reply 先编码字节缓冲再拷贝。kevent 变化和 receipt 在一个窗口内逐项处理；普通事件/workqueue 输出共用一个窗口，但每条事件仍先成功 copyout 再执行 EV_CLEAR、EV_DISPATCH、EV_ONESHOT 转移。`kern_event.c:1409/1418` 的逐项故障边界保留，避免先消费整批事件后才发现输出地址无效。
+
+resident 页表替换为 32 位 1024×1024 两级 radix；occupied bitmap 跳过空槽，leaf 元数据本身也能共享。fork 按 VmMap region 标记 Copy 区间，只撤销已有 JIT 写入口；子进程共享 radix leaf 和 backing，第一次修改 leaf 时才分离元数据，第一次写页时才分离字节。VM_INHERIT_SHARE 保留逻辑对象，VM_INHERIT_NONE 从子进程移除；私有 file mapping 保持未缺页状态。
+
+既有共享逻辑对象需要与其别名继续共享写入，又要与 fork 的私有快照隔离，因此 GuestPageBacking 将逻辑对象和 Storage 分开。fork、vm_map/remap(copy=TRUE) 和 VM_PROT_COPY 建立共享 Storage 的 delayed shadow；源对象或 shadow 第一次写时复制 Storage，同一次快照内的别名复用同一 shadow。共享写跟踪 epoch 撤销所有相关地址空间的旧 JIT 指针，checked/instruction 访问持有物理锁。对应 `vm_map.c:8483/8586` 的 needs-copy，以及 `vm_map.c:7929`、`vm_object.c:3475–3507/3817` 的 delayed copy。没有按 true_share 标记直接深拷贝整页。
+
+共享文件区间在 fork 前仍需 page-in，以保留其他 mapping/descriptor 写入前的内容；这一步不复制 snapshot 字节，但不是完全 lazy 的共享 vnode 快照。去掉这些 page-in 还需要 vnode 版本快照或在宿主写前拦截；本次不声称实现了该机制。
+
+定向测试覆盖 radix 边界、128 个私有页跨 leaf 的零写入 fork、首次/重复写入复制数、LDREX/失败 CAS 不复制、私有文件懒缺页、多代快照、共享内外部别名、descriptor 可见性、JIT 指针撤销、named-memory copy 和 VM_PROT_COPY。完整 Release/IPO 产品构建通过（`../runs/goal-stage7-build{,-final}.log`）；Mach transport、FileTable、multiplex、workqueue、kevent copy fault、radix fork、GuestCopyWindow、HID、exception 九组产品库回归全部通过（`goal-stage7-bundle-final.log`）。新增改动行无编译告警，既有 shared-region signedness、ProcessRecord/DarwinWorkqueueItem aggregate 与 fmt IPO 告警仍在。最终重复固件结果见下文。
+
+## 最终重复验收（2026-11-18）
+
+基线为保存的 `8ea9aa8` 可执行文件 `../ilemu-baseline`，最终版本为验收时构建的阶段 7 `../build/ilemu`。按 final-1、baseline-1、final-2、baseline-2、final-3、baseline-3 交替运行，每轮使用同一 pristine 10A405 rootfs 的新副本。六轮均在 120 秒后经 control-stdin 请求退出，exit 0，完成 fsck、SpringBoard exec 和至少 151 个不同 check-in 请求；结束汇总为 ready。所有轮次没有并发模拟器、构建、链接或回归测试，swap 均为 0，最低 MemAvailable 为 9488 MiB，没有触发 memory-stop。
+
+参数统一为 `--device iPhone5,1 --activation activated --network isolated --display headless --gles-backend vulkan --control-stdin --jit-profile-mode off --jit-catalog-warming no-enqueue --perf-summary --perf-cpu-phases`。驱动在约第 1/119 秒发出 perf-begin/perf-end；下表 latency 与 phase 总时长取该采样窗口，svc、cpu-ticks 和最终请求数取整轮汇总。RSS 通过 `/proc/<pid>/status` 采样，匿名/文件分类每秒保留一次；分类样本取峰值附近，未将它们假定为同一时刻的精确峰值。
+
+| 指标（各 3 轮中位数） | 基线 `8ea9aa8` | 最终版本 | 变化 |
+| --- | ---: | ---: | ---: |
+| svc | 477459 | 474929 | -0.53% |
+| cpu-ticks | 8545539719 | 8545332128 | -0.0024% |
+| fsck | 2.778 s | 2.831 s | +1.92% |
+| SpringBoard exec | 13.150 s | 13.304 s | +1.17% |
+| 第 151 个不同请求 | 49.540 s | 46.011 s | -7.12% |
+| kernel-event-poll p95 | 10 us | 10 us | 同一桶 |
+| kernel-event-poll 总时间 | 4.343 s | 2.319 s | -46.59% |
+| kernel-event-delivery 总时间 | 3.741 s | 0.868 s | -76.79% |
+| runtime-host-events 总时间 | 11.889 s | 5.854 s | -50.77% |
+| CPU execution 总时间 | 57.810 s | 59.104 s | +2.24% |
+| JIT translation 总时间 | 11.721 s | 11.934 s | +1.81% |
+| process-clone-memory p95 | 510 us | 100 us | -80.39% |
+| RSS 峰值 | 4168.445 MiB | 4361.863 MiB | +4.64% |
+| RSS 匿名部分（峰值附近） | 4039.906 MiB | 4237.824 MiB | +4.90% |
+| JIT shared committed | 1083.801 MiB | 1083.605 MiB | -0.02% |
+| JIT cache peak | 1319.492 MiB | 1327.762 MiB | +0.63% |
+
+| 运行 | fork/vfork/spawn-setexec | 请求数 | svc | cpu-ticks | fsck / SpringBoard / 151 请求（秒） | RSS（MiB） |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| final-1 | 94/4/89 | 175 | 474329 | 8624009935 | 2.831 / 13.304 / 46.011 | 4357.0 |
+| baseline-1 | 95/4/90 | 175 | 478493 | 8545539719 | 2.811 / 13.679 / 49.617 | 4190.7 |
+| final-2 | 94/4/89 | 175 | 474955 | 8545332128 | 2.859 / 13.698 / 48.137 | 4361.9 |
+| baseline-2 | 94/4/89 | 175 | 477459 | 8555704668 | 2.778 / 12.947 / 47.552 | 4132.2 |
+| final-3 | 92/4/87 | 174 | 474929 | 8491190145 | 2.645 / 13.097 / 44.810 | 4364.1 |
+| baseline-3 | 95/4/90 | 172 | 469505 | 8456945227 | 2.686 / 13.150 / 49.540 | 4168.4 |
+
+除 ReportCrash、assistantd、securityd 外，六轮各镜像的启动次数完全一致。第二对的服务集合、镜像集合与各镜像次数完全一致，均为 94/4/89；但第 151 个请求最终版本为 48.137 秒，基线为 47.552 秒，单对并未提速。第一对基线多一次 securityd 正常重启（退出 status 0）；第三对基线也多一次 securityd，且最终版本没有 assistantd 的 SIGKILL/重启，因而也没有 ReportCrash 与 `ReportCrash.SimulateCrash` 请求。assistantd 在基线为 [2,2,2] 次、最终为 [2,2,1]；ReportCrash 为 [1,1,1] / [1,1,0]；securityd 为 [3,2,3] / [2,2,2]。fud SIGSEGV 在两版本仍存在。基线第三轮另少三个 itunescloudd APS 注册。保留全部轮次及这些时间窗口差异，不宣称 fork 数普遍相等，也不把较少的重启归因于确定的修复。
+
+来源驱动的等待完成减少了无效 delivery/host-event 尝试，实际 poll 与 delivery 总开销显著降低；p95 都落在直方图的 10 us 最小桶，无法据此量化桶内变化。CPU execution 与 JIT translation 仍占主要时间，且本次略增；phase 之间可能嵌套，不能相加当作独立 wall time。第 151 个请求中位数下降只描述这六轮观测，不能证明所有启动节点普遍改善或服务成功 check-in 提前。fsck 和 SpringBoard 的中位数略慢，与第二对结果一并保留。
+
+RSS 中位峰值增加 193.418 MiB，匿名部分增加 197.918 MiB，而 JIT shared committed 基本持平、cache peak 仅增约 8.271 MiB；这些计量不能直接相减作归因，但不支持将全部 RSS 增量解释为 JIT cache 增长。布局探针 `../runs/goal-vm-layout.cpp` 对阶段 5 与阶段 7 的同编译器头文件输出：Page 均为 48 B；std::map 对象为 48 B，单条节点分配 96 B；radix 根为 16392 B，单个 leaf 为 65808 B，首次插入的 heap 增量为 65840 B。该探针未计旧的独立 page_lookup 索引，不能直接当作完整地址空间占用对比。radix 为含少量 resident 页的 4 MiB 区间也分配完整 leaf，元数据修改按 leaf 分离，因而稀疏度和 fork 后修改分布会影响占用。GuestPageBacking 从内联 4352 B 变为 232 B 逻辑对象加独立 4096 B Storage，另有共享所有权/分配器布局成本。它们解释了可能的内存来源；当前没有按真实进程统计 leaf、shadow 与 allocator 分布，不能定量声称哪项造成了多少 RSS。COW 改善了 clone 延迟，本次没有实现整体内存下降。
+
+运行依据保存在上层 `../runs/`：`goal-accept-driver.log`、`goal-accept-{final,baseline}-iphone51-{1,2,3}.{log,stdout,timings.json,summary.json}`、`goal-accept-medians.json`、`goal-accept-report.md`、`goal-vm-layout.log`。驱动/汇总脚本为 `goal-final-acceptance.py`、`goal-boot-profile.py`、`goal-summarize.py`、`goal-accept-report.py`。`goal-accept-manifest.json` 保留这六轮实际使用的可执行文件身份（后续重建会更新内嵌 build timestamp，因此哈希可变化）：
+
+```text
+final    81734290223dd9d1717695d57fbb14fdf9377badcf0b3f6e6e4d062b8f25febb
+baseline 021d6598551906d250d55af1940562c476c57aa5d47ab49fd0782235375be00f
+```
+
+共享 vnode snapshot 的预先 page-in 限制、结束 ready 的请求集合语义和既有 guest 崩溃仍如前述。代码没有为这些限制增加 fallback 或配置开关；后续优化应分别针对 vnode 版本快照、稀疏 leaf/allocator 占用和剩余 CPU/JIT 成本测量。
 
 ## 构建、回归与复跑
 
-所有命令在工作树中执行，产物也留在该树内。主机曾因内存压力杀死 Codex；构建限制为 `-j2`，IPO 链接使用 `-flto=2`。构建、独立测试和固件测量顺序执行，开始测量前确认所有代理停止构建/链接/测试。不要为追求并行度让多个 LTO 或模拟器同时争用内存。
+所有命令在工作树中执行，产物也留在该树内。历史验证曾因内存压力限制为 `-j2`/`-flto=2`；本轮在内存充足时以 `-j10` 构建上层 `../build` 和独立 `../goal-stage5-build`，Release/IPO 均通过。构建、产品链接测试与固件测量顺序执行，测量期间没有编译、链接或第二个模拟器。
 
 ```sh
 cd /home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository
@@ -178,7 +243,7 @@ ninja -C build/validation/product-build -j2 ilemu
 
 阶段 3 记录的 focused checks 覆盖 precise deadline、HID、HLE、exception、completion ownership、synchronization、host readiness、socket receive、multiplex、workqueue。阶段 4 增加信号 producer/target AST 分离、mask、sigsuspend/sigwait、ARM/Thumb restart 及成功 completion 优先级。阶段 5 覆盖 namespace generation/alias、MIG 路由、receive-wait 所有权、HID、signal、multiplex、exception，以及 `MACH_RCV_LARGE` 不消费消息、body copyout 失败时保留已安装 rights 并释放 message-held references。
 
-已有阶段的 Release/IPO 构建通过；日志中仍有未修改位置的 graphics、aggregate 初始化和 fmt IPO 等原有警告。阶段 4/5 的记录表明改动行没有新增编译警告，不能据此称整个项目零警告。阶段 6/7 的最终编译诊断在对应结果中补充。
+已有阶段的 Release/IPO 构建通过；日志中仍有未修改位置的 graphics、aggregate 初始化和 fmt IPO 等原有警告。阶段 4/5 的记录表明改动行没有新增编译警告，不能据此称整个项目零警告。阶段 6/7 的最终编译诊断见对应结果。
 
 长期回归可独立运行：
 
@@ -190,7 +255,7 @@ python3 tests/mach/run-transport.py build/validation/product-build build/validat
 python3 tests/mach/run-transport.py build/validation/product-build build/validation tests/kernel/workqueue_events.cpp
 ```
 
-transport runner 使用产品的编译/链接设置并启用 assert，会链接库；不能与测量重叠。阶段 6 的测试描述见 `tests/kernel/README.md`，阶段 5 的说明见 `tests/mach/README.md`。
+transport runner 使用产品的编译/链接设置并启用 assert，会链接库；不能与测量重叠。阶段 6 和 kevent 故障边界的测试说明见 `tests/kernel/README.md`，阶段 5 见 `tests/mach/README.md`，radix/COW/GuestCopyWindow 见 `tests/vm/README.md`。测试均作为长期回归提交；临时布局探针、链接 bundle 与固件驱动保留在未跟踪的 `../runs/`，不作为产品代码提交。
 
 每轮使用一个未使用过的标签及新 rootfs 副本。以下示例标签应在实际复跑时改为新名字；不要覆盖或复用已运行目录。`--reflink=auto` 在文件系统支持时减少复制开销，guest 修改只落到副本。
 
@@ -207,4 +272,4 @@ profile 脚本保留 command、退出码、events 和 elapsed；当前版本另�
 
 启动参数为 activated、isolated network、headless、Vulkan、control-stdin、JIT profile off、catalog warming no-enqueue、perf summary/CPU phases。不用 `--ticks` 做功能或性能验收，该模式的 clock RPC 空转不能代表正常启动。scanout 只记录“首次日志记录”，没有真正第一帧计时。
 
-原始依据包括 `build/validation/stage3{a,b,c,d}-commit-message.txt`、`stage4-commit-message.txt`、`stage5-commit-message.txt`、`historical-profile-summary.jsonl`，以及 `build/runs/<label>.{log,stdout,timings.json}`。构建和测试日志位于 `build/validation/`。这些构建/运行产物通常被 git 忽略，文档表格保留关键数字，复查时应保留相应本地产物。
+早期阶段原始依据包括 `build/validation/stage3{a,b,c,d}-commit-message.txt`、`stage4-commit-message.txt`、`stage5-commit-message.txt`、`historical-profile-summary.jsonl`，以及 `build/runs/<label>.{log,stdout,timings.json}`。构建和测试日志位于 `build/validation/`。这些构建/运行产物通常被 git 忽略，文档表格保留关键数字，复查时应保留相应本地产物。

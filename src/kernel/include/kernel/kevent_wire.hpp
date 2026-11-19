@@ -3,11 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
 
-#include "foundation/address_space.hpp"
+#include "foundation/guest_copy_window.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace ilemu {
 
@@ -41,68 +43,118 @@ public:
         return qos() ? 72U : wide() ? 48U : 20U;
     }
     std::optional<KeventValue> read(
-        const AddressSpace& memory, std::uint32_t address) const
+        AddressSpace& memory, std::uint32_t address) const
     {
-        if (!memory.accessible(address, size(), MemoryPermission::Read))
+        return read(GuestCopyWindow { memory }, address);
+    }
+    std::optional<KeventValue> read(
+        const GuestCopyWindow& window, std::uint32_t address) const
+    {
+        std::array<std::byte, 72> bytes { };
+        const auto record = std::span { bytes }.first(size());
+        if (!window.read(address, record))
             return std::nullopt;
-        KeventValue value;
-        value.ident =
-            wide() ? *memory.read64(address) : *memory.read32(address);
-        value.filter = static_cast<std::int16_t>(
-            *memory.read16(address + filter_offset()));
-        value.flags = *memory.read16(address + filter_offset() + 2U);
-        value.filter_flags = *memory.read32(address + flags_offset());
-        value.data = wide() ? static_cast<std::int64_t>(
-                                  *memory.read64(address + data_offset()))
-                            : static_cast<std::int32_t>(
-                                  *memory.read32(address + data_offset()));
-        value.user_data = wide() ? *memory.read64(address + user_offset())
-                                 : *memory.read32(address + user_offset());
-        if (qos())
-            value.qos = *memory.read32(address + 12U);
-        for (std::uint32_t i = 0; i < extension_count(); ++i)
-            value.extension[i] =
-                *memory.read64(address + extension_offset() + i * 8U);
-        return value;
+        return decode(record);
     }
     bool write(AddressSpace& memory, std::uint32_t address,
         const KeventValue& value) const
     {
-        if (!memory.accessible(address, size(), MemoryPermission::Write))
-            return false;
-        if (wide()) {
-            if (!memory.write64(address, value.ident) ||
-                !memory.write64(address + data_offset(),
-                    static_cast<std::uint64_t>(value.data)) ||
-                !memory.write64(address + user_offset(), value.user_data))
-                return false;
-        } else if (!memory.write32(
-                       address, static_cast<std::uint32_t>(value.ident)) ||
-                   !memory.write32(address + data_offset(),
-                       static_cast<std::uint32_t>(value.data)) ||
-                   !memory.write32(address + user_offset(),
-                       static_cast<std::uint32_t>(value.user_data))) {
-            return false;
-        }
-        for (std::uint32_t i = 0; i < extension_count(); ++i) {
-            if (!memory.write64(
-                    address + extension_offset() + i * 8U, value.extension[i]))
-                return false;
-        }
-        // Preserve the registered QoS class for workqueue delivery; xflags
-        // and the unused extension words remain reserved and zeroed.
-        if (qos() && (!memory.write32(address + 12U, value.qos) ||
-                         !memory.write32(address + 28U, 0U) ||
-                         !memory.write64(address + 56U, 0U) ||
-                         !memory.write64(address + 64U, 0U)))
-            return false;
-        return memory.write16(address + filter_offset(),
-                   static_cast<std::uint16_t>(value.filter)) &&
-               memory.write16(address + filter_offset() + 2U, value.flags) &&
-               memory.write32(address + flags_offset(), value.filter_flags);
+        return write(GuestCopyWindow { memory }, address, value);
+    }
+    bool write(const GuestCopyWindow& window, std::uint32_t address,
+        const KeventValue& value) const
+    {
+        std::array<std::byte, 72> bytes { };
+        const auto record = std::span { bytes }.first(size());
+        encode(record, value);
+        return window.write(address, record);
+    }
+    std::optional<std::vector<KeventValue>> read_array(AddressSpace& memory,
+        std::uint32_t address, std::uint32_t count) const
+    {
+        std::vector<std::byte> bytes(static_cast<std::size_t>(count) * size());
+        if (!GuestCopyWindow { memory }.read(address, bytes))
+            return std::nullopt;
+        std::vector<KeventValue> values;
+        values.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i)
+            values.push_back(decode(std::span { bytes }.subspan(
+                static_cast<std::size_t>(i) * size(), size())));
+        return values;
+    }
+    bool write_array(AddressSpace& memory, std::uint32_t address,
+        std::span<const KeventValue> values) const
+    {
+        std::vector<std::byte> bytes(values.size() * size());
+        for (std::size_t i = 0; i < values.size(); ++i)
+            encode(std::span { bytes }.subspan(i * size(), size()), values[i]);
+        return GuestCopyWindow { memory }.write(address, bytes);
     }
 
 private:
+    template <typename T>
+    static T load(std::span<const std::byte> bytes, std::size_t offset)
+    {
+        assert(offset + sizeof(T) <= bytes.size());
+        std::uint64_t value = 0;
+        for (std::size_t i = 0; i < sizeof(T); ++i)
+            value |= std::to_integer<std::uint64_t>(bytes[offset + i]) << (i * 8U);
+        return static_cast<T>(value);
+    }
+    template <typename T>
+    static void store(std::span<std::byte> bytes, std::size_t offset, T value)
+    {
+        assert(offset + sizeof(T) <= bytes.size());
+        for (std::size_t i = 0; i < sizeof(T); ++i)
+            bytes[offset + i] = static_cast<std::byte>(value >> (i * 8U));
+    }
+    KeventValue decode(std::span<const std::byte> bytes) const
+    {
+        assert(bytes.size() == size());
+        KeventValue value;
+        value.ident = wide() ? load<std::uint64_t>(bytes, 0U)
+                             : load<std::uint32_t>(bytes, 0U);
+        value.filter = static_cast<std::int16_t>(
+            load<std::uint16_t>(bytes, filter_offset()));
+        value.flags = load<std::uint16_t>(bytes, filter_offset() + 2U);
+        value.filter_flags = load<std::uint32_t>(bytes, flags_offset());
+        value.data = wide()
+            ? static_cast<std::int64_t>(load<std::uint64_t>(bytes, data_offset()))
+            : static_cast<std::int32_t>(load<std::uint32_t>(bytes, data_offset()));
+        value.user_data = wide() ? load<std::uint64_t>(bytes, user_offset())
+                                 : load<std::uint32_t>(bytes, user_offset());
+        if (qos())
+            value.qos = load<std::uint32_t>(bytes, 12U);
+        for (std::uint32_t i = 0; i < extension_count(); ++i)
+            value.extension[i] =
+                load<std::uint64_t>(bytes, extension_offset() + i * 8U);
+        return value;
+    }
+    void encode(std::span<std::byte> bytes, const KeventValue& value) const
+    {
+        assert(bytes.size() == size());
+        if (wide()) {
+            store(bytes, 0U, value.ident);
+            store(bytes, data_offset(), static_cast<std::uint64_t>(value.data));
+            store(bytes, user_offset(), value.user_data);
+        } else {
+            store(bytes, 0U, static_cast<std::uint32_t>(value.ident));
+            store(bytes, data_offset(), static_cast<std::uint32_t>(value.data));
+            store(bytes, user_offset(), static_cast<std::uint32_t>(value.user_data));
+        }
+        store(bytes, filter_offset(), static_cast<std::uint16_t>(value.filter));
+        store(bytes, filter_offset() + 2U, value.flags);
+        store(bytes, flags_offset(), value.filter_flags);
+        for (std::uint32_t i = 0; i < extension_count(); ++i)
+            store(bytes, extension_offset() + i * 8U, value.extension[i]);
+        // kern_event.c: kevent_copyout exports the complete ABI record.
+        if (qos()) {
+            store(bytes, 12U, value.qos);
+            store(bytes, 28U, std::uint32_t { 0U });
+            store(bytes, 56U, std::uint64_t { 0U });
+            store(bytes, 64U, std::uint64_t { 0U });
+        }
+    }
     constexpr bool wide() const { return format_ != Format::Legacy32; }
     constexpr bool qos() const { return format_ == Format::QualityOfService; }
     constexpr std::uint32_t filter_offset() const { return wide() ? 8U : 4U; }

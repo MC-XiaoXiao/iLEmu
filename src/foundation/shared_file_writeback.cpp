@@ -147,6 +147,7 @@ SharedFileWriteback::SharedFileWriteback(
 
 void SharedFileWriteback::append(const std::shared_ptr<GuestPageBacking>& page)
 {
+    auto physical = page->lock_instruction_read();
     const auto& file = page->file_writeback_;
     files_.insert(file->io_state);
     const std::scoped_lock lock { page->mutex_ };
@@ -155,7 +156,7 @@ void SharedFileWriteback::append(const std::shared_ptr<GuestPageBacking>& page)
         (page->file_writeback_request_ == request_ ||
             (page->file_writeback_request_->ready() &&
                 page->file_writeback_request_->succeeded())) &&
-        std::equal(page->bytes.begin(), page->bytes.begin() + count,
+        std::equal(page->bytes().begin(), page->bytes().begin() + count,
             page->file_flushed_bytes_->begin()))
         return;
     if (range_.file &&
@@ -168,10 +169,10 @@ void SharedFileWriteback::append(const std::shared_ptr<GuestPageBacking>& page)
         range_.offset = page->file_offset_;
     }
     range_.bytes.insert(
-        range_.bytes.end(), page->bytes.begin(), page->bytes.begin() + count);
+        range_.bytes.end(), page->bytes().begin(), page->bytes().begin() + count);
     range_.pages.push_back(page);
     page->file_flushed_bytes_ =
-        std::make_shared<const GuestPageBytes>(page->bytes);
+        std::make_shared<const GuestPageBytes>(page->bytes());
     page->file_writeback_request_ = request_;
     range_.snapshots.emplace_back(
         page->file_offset_, page->file_flushed_bytes_);

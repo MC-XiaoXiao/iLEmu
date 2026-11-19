@@ -5,6 +5,7 @@
 #include "foundation/address_space.hpp"
 #include <algorithm>
 #include <limits>
+#include <unordered_map>
 
 namespace ilemu {
 AddressSpace::ProtectResult AddressSpace::protect_with_result(
@@ -30,11 +31,10 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
         set_page_permissions_locked(static_cast<std::uint32_t>(cursor),
             region_end, region->permissions);
         if (has_permission(region->permissions, MemoryPermission::Write)) {
-            ensure_unique_page_map_locked();
-            for (auto page = pages_->lower_bound(static_cast<std::uint32_t>(cursor));
-                page != pages_->end() && page->first < region_end; ++page) {
+            for (auto page = pages_.lower_bound(static_cast<std::uint32_t>(cursor));
+                page != pages_.end() && page->first < region_end; ++page) {
                 if (page->second.file_writeback_capable)
-                    page->second.file_writeback = true;
+                    writable_page_locked(page->first)->file_writeback = true;
             }
         }
         cursor = region_end;
@@ -54,7 +54,7 @@ bool AddressSpace::protect(
     return protect_with_result(address, size, permissions).succeeded;
 }
 
-void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t end)
+void AddressSpace::privatize_file_mappings_locked(std::uint32_t address, std::uint64_t end)
 {
     // Keep demand paging lazy. Split file intervals without duplicating their
     // retained file descriptors or changing neighbouring shared mappings.
@@ -77,20 +77,33 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
     for (auto entry = file_mappings_.lower_bound(address);
         entry != file_mappings_.end() && entry->first < end; ++entry)
         entry->second.needs_copy = true;
+}
 
-    ensure_unique_page_map_locked();
+void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t end)
+{
+    privatize_file_mappings_locked(address, end);
     // Publish previous shared writes before removing their writeback owner.
     // Subsequent writes use the same private-backing detach path as fork.
     static_cast<void>(flush_shared_file_pages_locked(address, end));
-    for (auto entry = pages_->lower_bound(address);
-        entry != pages_->end() && entry->first < end; ++entry) {
-        auto& page = entry->second;
+    std::unordered_map<const GuestPageBacking*, std::shared_ptr<GuestPageBacking>> snapshots;
+    for (auto entry = pages_.lower_bound(address);
+        entry != pages_.end() && entry->first < end; ++entry) {
+        auto& page = *writable_page_locked(entry->first);
+        if (page.shared_writable && page.backing) {
+            auto [snapshot, inserted] = snapshots.try_emplace(page.backing.get());
+            if (inserted)
+                snapshot->second = page.backing->fork_snapshot();
+            page.backing = snapshot->second;
+        }
+        shared_writable_pages_.erase(entry->first);
         page.shared_writable = false;
         page.copy_on_write_possible = true;
         page.file_cached |= page.backing && page.backing->file_backed();
         page.file_writeback = false;
         page.file_writeback_capable = false;
     }
+    if (!snapshots.empty())
+        invalidate_shared_write_jit_pages_locked();
 }
 
 } // namespace ilemu

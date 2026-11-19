@@ -784,26 +784,30 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                 files_.insert<&KqueueBackend::queue>(darwin::kqueue::workqueue_descriptor,
                     KernelSharedState::KnoteQueue { });
                 std::uint32_t errors = 0U;
-                for (std::uint32_t index = 0U; index < affinity; ++index) {
-                    const auto value = wire.read(memory_, item_address +
-                        index * wire.size());
-                    if (!value) {
-                        bsd_error(cpu, bsd_support::bad_address);
-                        return true;
-                    }
-                    const auto error = apply_kevent_change(
-                        darwin::kqueue::workqueue_descriptor, *value);
-                    if (error != 0U ||
-                        (value->flags & darwin::kqueue::event_receipt) != 0U) {
-                        auto receipt = *value;
-                        receipt.flags |= darwin::kqueue::event_error;
-                        receipt.data = error;
-                        if (!wire.write(memory_, item_address +
-                                errors * wire.size(), receipt)) {
+                {
+                    const GuestCopyWindow output { memory_ };
+                    for (std::uint32_t index = 0; index < affinity; ++index) {
+                        const auto change = wire.read(output,
+                            item_address + index * wire.size());
+                        if (!change) {
                             bsd_error(cpu, bsd_support::bad_address);
                             return true;
                         }
-                        ++errors;
+                        const auto& value = *change;
+                        const auto error = apply_kevent_change(
+                            darwin::kqueue::workqueue_descriptor, value);
+                        if (error != 0U ||
+                            (value.flags & darwin::kqueue::event_receipt) != 0U) {
+                            auto receipt = value;
+                            receipt.flags |= darwin::kqueue::event_error;
+                            receipt.data = error;
+                            if (!wire.write(output, item_address +
+                                    errors * wire.size(), receipt)) {
+                                bsd_error(cpu, bsd_support::bad_address);
+                                return true;
+                            }
+                            ++errors;
+                        }
                     }
                 }
                 if (errors != 0U) {

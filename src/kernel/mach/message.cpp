@@ -8,6 +8,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/osfmk/ipc/mach_msg.c
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/osfmk/ipc/ipc_mqueue.c
 
+#include "foundation/guest_copy_window.hpp"
 #include "port/rights.hpp"
 #include "port/attributes.hpp"
 #include "port/membership.hpp"
@@ -92,14 +93,12 @@ namespace {
     bool write_message_words(AddressSpace& memory, std::uint32_t address,
         std::span<const std::uint32_t> words)
     {
-        for (std::size_t index = 0; index < words.size(); ++index) {
-            if (!memory.write32(address + static_cast<std::uint32_t>(
-                                              index * sizeof(std::uint32_t)),
-                    words[index])) {
-                return false;
-            }
-        }
-        return true;
+        std::vector<std::byte> bytes(words.size() * sizeof(std::uint32_t));
+        for (std::size_t index = 0; index < words.size(); ++index)
+            for (std::size_t byte = 0; byte < sizeof(std::uint32_t); ++byte)
+                bytes[index * sizeof(std::uint32_t) + byte] =
+                    static_cast<std::byte>(words[index] >> (byte * 8U));
+        return GuestCopyWindow { memory }.write(address, bytes);
     }
 
     bool write_bootstrap_lookup_failure(AddressSpace& memory,
@@ -138,20 +137,25 @@ void CompatibilityKernel::dispatch_mach_message(
         }
         return;
     }
-    auto bits =
-        memory_.read32(message_address + darwin::mig_wire::header_bits_offset);
-    const auto remote_port = memory_.read32(
-        message_address + darwin::mig_wire::header_remote_port_offset);
-    const auto local_port = memory_.read32(
-        message_address + darwin::mig_wire::header_local_port_offset);
-    const auto message_id = memory_.read32(
-        message_address + darwin::mig_wire::header_identifier_offset);
-    // A send-only mach_msg legitimately carries MACH_PORT_NULL in the local
-    // header slot.  Keep the optional reply port distinct from a failed read.
-    if (!bits || !remote_port || !local_port || !message_id) {
+    std::array<std::byte, darwin::mig_wire::message_header_size> header;
+    if (!GuestCopyWindow { memory_ }.read(message_address, header)) {
         registers[0] = 0x1000000eU; // MACH_SEND_INVALID_MEMORY
         return;
     }
+    const auto header_word = [&](std::size_t offset) {
+        std::uint32_t value = 0U;
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            value |= std::to_integer<std::uint32_t>(header[offset + i]) << (i * 8U);
+        return value;
+    };
+    std::optional<std::uint32_t> bits =
+        header_word(darwin::mig_wire::header_bits_offset);
+    const std::optional<std::uint32_t> remote_port =
+        header_word(darwin::mig_wire::header_remote_port_offset);
+    const std::optional<std::uint32_t> local_port =
+        header_word(darwin::mig_wire::header_local_port_offset);
+    const std::optional<std::uint32_t> message_id =
+        header_word(darwin::mig_wire::header_identifier_offset);
     if (wants_send) {
         bits = mach_transport::UserHeader::copyin_bits(
             *bits, *local_port, shared_state_->darwin_version);
@@ -215,8 +219,8 @@ void CompatibilityKernel::dispatch_mach_message(
     // Voucher preflight precedes legacy providers and ordinary IPC before
     // any destination or reply right is committed.
     if (wants_send && (*bits & 0x001f0000U) != 0U) {
-        const auto voucher_name = memory_.read32(
-            message_address + darwin::mig_wire::header_voucher_offset);
+        const std::optional<std::uint32_t> voucher_name =
+            header_word(darwin::mig_wire::header_voucher_offset);
         std::uint32_t error = darwin::mach_message::send_invalid_data;
         if (voucher_name) {
 
@@ -604,9 +608,7 @@ void CompatibilityKernel::dispatch_mach_message(
         }
         std::uint32_t remote_object = 0;
         const auto caller_header_size =
-            memory_
-                .read32(message_address + darwin::mig_wire::header_size_offset)
-                .value_or(0);
+            header_word(darwin::mig_wire::header_size_offset);
         bool routable = false;
         if (bytes && mach_ipc::normalize_send_header(*bytes, registers[2], *bits)) {
             const auto descriptor_table = mach_transport::preflight_copyin_descriptors(*bytes);
@@ -1138,10 +1140,7 @@ void CompatibilityKernel::dispatch_mach_message(
     message << "[mach_msg] unsupported id=" << *message_id
             << mig_message_label(shared_state_->mig_reference, *message_id) << " bits=0x" << std::hex << *bits
             << " header=0x"
-            << memory_
-                   .read32(
-                       message_address + darwin::mig_wire::header_size_offset)
-                   .value_or(0xffffffffU)
+            << header_word(darwin::mig_wire::header_size_offset)
             << " send=0x" << registers[2] << " remote=0x" << *remote_port
             << " object=0x" << unsupported_object << " known_right=" << std::dec
             << unsupported_known_right << " owner=" << unsupported_owner;

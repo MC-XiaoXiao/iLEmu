@@ -18,3 +18,10 @@ The syscall-level multiplex and pthread workqueue regressions use the same runne
 python3 tests/mach/run-transport.py build/validation/product-build build/validation tests/kernel/multiplex_waits.cpp
 python3 tests/mach/run-transport.py build/validation/product-build build/validation tests/kernel/workqueue_events.cpp
 ```
+
+The copy-window fault regression checks successful-prefix event consumption,
+receipt stopping, and IOKit scalar/structure ordering and copyout faults:
+
+```sh
+python3 tests/mach/run-transport.py build/validation/product-build build/validation tests/kernel/kevent_copy_fault.cpp
+```

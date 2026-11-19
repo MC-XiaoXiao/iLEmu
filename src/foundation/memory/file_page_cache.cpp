@@ -8,6 +8,7 @@
 #include "foundation/file_page_cache.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/prepared_file_pages.hpp"
+#include "foundation/task_vm_events.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -38,6 +39,7 @@ namespace {
 
     std::atomic<std::uint64_t> global_shared_write_tracking_epoch { };
     std::atomic<std::uint64_t> next_reservation_identity { 1 };
+    std::atomic<std::uint64_t> backing_copy_on_write_detaches { };
 
     [[nodiscard]] int open_file_descriptor(const std::filesystem::path& path)
     {
@@ -1575,7 +1577,8 @@ bool GuestFileIoState::synchronize()
 }
 
 GuestPageBacking::GuestPageBacking()
-    : reservation_identity_ { next_reservation_identity.fetch_add(
+    : storage_ { std::make_shared<Storage>() }
+    , reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {
 }
@@ -1584,10 +1587,54 @@ GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
 {
     other.materialize();
     const std::scoped_lock lock { other.mutex_ };
-    bytes = other.bytes;
+    storage_ = std::make_shared<Storage>(*other.storage_);
+    backing_copy_on_write_detaches.fetch_add(1U, std::memory_order_relaxed);
     reservation_identity_.store(
         next_reservation_identity.fetch_add(1, std::memory_order_relaxed),
         std::memory_order_release);
+}
+
+GuestPageBacking::GuestPageBacking(std::shared_ptr<Storage> storage)
+    : storage_ { std::move(storage) }
+    , storage_needs_copy_ { true }
+    , asymmetric_copy_ { true }
+    , reservation_identity_ { next_reservation_identity.fetch_add(
+          1, std::memory_order_relaxed) }
+{
+}
+
+GuestPageBytes& GuestPageBacking::writable_bytes(bool guest_write)
+{
+    if (storage_needs_copy_) {
+        if (storage_.use_count() != 1U) {
+            storage_ = std::make_shared<Storage>(*storage_);
+            backing_copy_on_write_detaches.fetch_add(1U, std::memory_order_relaxed);
+            if (guest_write)
+                if (auto* actor = TaskVmEvents::current())
+                    actor->copy_on_write();
+        }
+        storage_needs_copy_ = false;
+    }
+    return storage_->bytes;
+}
+
+std::shared_ptr<GuestPageBacking> GuestPageBacking::fork_snapshot()
+{
+    auto physical = lock_instruction_write();
+    materialize();
+    // vm_object.c: vm_object_copy_delayed keeps the shared object and its
+    // private copy on the same physical storage until either object writes.
+    auto result = std::shared_ptr<GuestPageBacking>(new GuestPageBacking(storage_));
+    storage_needs_copy_ = true;
+    asymmetric_copy_.store(true, std::memory_order_release);
+    static_cast<void>(enable_shared_write_tracking());
+    static_cast<void>(result->enable_shared_write_tracking());
+    return result;
+}
+
+std::uint64_t GuestPageBacking::copy_on_write_detaches() noexcept
+{
+    return backing_copy_on_write_detaches.load(std::memory_order_relaxed);
 }
 
 GuestPageBacking::~GuestPageBacking()
@@ -1658,6 +1705,7 @@ void GuestPageBacking::materialize() const
         return;
 
     const auto file = file_backing_;
+    auto& bytes = storage_->bytes;
     std::fill(bytes.begin(), bytes.end(), std::byte { });
     if (file->immutable_file_view) {
         const auto snapshot =
@@ -1955,19 +2003,20 @@ void FilePageCache::publish_pages(PreparedFilePages& prepared, bool shared_vnode
             const std::lock_guard pending_lock { vnode->writeback_mutex };
             if (const auto pending = vnode->pending_writeback_pages.find(key.file_offset);
                 pending != vnode->pending_writeback_pages.end())
-                std::copy_n(pending->second->begin(), key.byte_count, candidate->bytes.begin());
+                std::copy_n(pending->second->begin(), key.byte_count, candidate->writable_bytes().begin());
             insert_page_locked(key, candidate);
             continue;
         }
+        auto physical = page->lock_instruction_write();
         const std::lock_guard page_lock { page->mutex_ };
         // Resident aliases, including completed descriptor writes, win.
         if (!page->file_backing_)
             continue;
         const std::lock_guard pending_lock { vnode->writeback_mutex };
-        page->bytes = candidate->bytes;
+        page->writable_bytes() = candidate->bytes();
         if (const auto pending = vnode->pending_writeback_pages.find(key.file_offset);
             pending != vnode->pending_writeback_pages.end())
-            std::copy_n(pending->second->begin(), key.byte_count, page->bytes.begin());
+            std::copy_n(pending->second->begin(), key.byte_count, page->writable_bytes().begin());
         page->file_backing_.reset();
     }
     maintain_pages_locked();
@@ -2491,7 +2540,7 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
             std::copy_n(
                 bytes.begin() + static_cast<std::ptrdiff_t>(source_offset),
                 count,
-                page->bytes.begin() + static_cast<std::ptrdiff_t>(page_offset));
+                page->writable_bytes().begin() + static_cast<std::ptrdiff_t>(page_offset));
             page->file_flushed_bytes_.reset();
         }
         page->invalidate_reservation_identity(

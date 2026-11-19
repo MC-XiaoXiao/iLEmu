@@ -22,9 +22,7 @@ AddressSpace::instruction_page_view(std::uint32_t address)
         const auto changed = page->backing->enable_shared_write_tracking();
         finish_shared_write_tracking_locked(epoch, changed ? 1U : 0U, true);
     }
-    return InstructionPageView { page->backing,
-        page->instructions ? std::span<const std::byte> { *page->instructions }
-                           : std::span<const std::byte> { page->backing->bytes },
+    return InstructionPageView { page->backing, page->instructions,
         page->write_generation };
 }
 }
