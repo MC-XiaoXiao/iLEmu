@@ -63,6 +63,7 @@ target_sources(ilemu_kernel PRIVATE
     arm64_network.cpp
     arm64_process.cpp
     arm64_process_identity.cpp
+    arm64_process_information.cpp
     arm64_process_request.cpp
     arm64_semaphore.cpp
     arm64_signals.cpp

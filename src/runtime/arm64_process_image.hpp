@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 
@@ -18,6 +20,7 @@ struct Arm64ProcessStart {
     std::uint64_t pc { };
     std::uint64_t sp { };
     std::uint64_t main_header { };
+    std::array<std::byte, 16> executable_uuid { };
 };
 
 [[nodiscard]] Arm64ProcessStart load_arm64_process(

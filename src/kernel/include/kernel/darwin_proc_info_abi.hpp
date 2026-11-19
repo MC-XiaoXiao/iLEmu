@@ -2,8 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Define guest process-information selectors and ARM32 result
-// layouts.
+// Define guest process-information selectors and fixed-width result layouts.
 //
 // Apple public ABI/behavior references (guest profiles may differ):
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-1228.15.4/bsd/sys/proc_info.h
@@ -36,6 +35,8 @@ inline constexpr std::uint32_t flavor_pid_bsd_info_with_identity = 18U;
 inline constexpr std::uint32_t short_bsd_info_size = 64U;
 inline constexpr std::uint32_t unique_identifier_info_size = 56U;
 inline constexpr std::uint32_t bsd_info_size = 136U;
+inline constexpr std::uint32_t flag_lp64 = 0x00000010U;
+inline constexpr std::uint32_t flag_exec = 0x00004000U;
 inline constexpr std::uint32_t flag_adaptive = 0x00100000U;
 inline constexpr std::uint32_t flag_adaptive_important = 0x00200000U;
 inline constexpr std::uint32_t flag_importance_donor = 0x00400000U;

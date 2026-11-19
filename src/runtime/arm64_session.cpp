@@ -225,6 +225,7 @@ namespace {
         record.command =
             std::filesystem::path(options.binary).filename().string();
         record.executable_path = options.binary;
+        record.executable_uuid = mapped.executable_uuid;
         record.arguments = options.initial_arguments();
         record.has_executed = true;
         process->threads.activate(0, process->cpu);
@@ -315,6 +316,11 @@ namespace {
             if (inherited.error != 0)
                 return discard(inherited.error);
             child.kernel = std::move(inherited.kernel);
+            {
+                const std::lock_guard lock { shared_->mach_mutex };
+                shared_->processes.at(pid).executable_uuid =
+                    mapped.executable_uuid;
+            }
             configure_kernel(*child.kernel);
         } catch (const std::bad_alloc&) {
             return discard(darwin::error::no_memory);
@@ -370,6 +376,11 @@ namespace {
             return error;
         parent.memory->replace_contents(*memory);
         parent.kernel->finish_exec(request);
+        {
+            const std::lock_guard lock { shared_->mach_mutex };
+            auto& record = shared_->processes.at(caller.process);
+            record.executable_uuid = mapped.executable_uuid;
+        }
         scheduler_.replace_process_threads(
             caller, xnu::scheduler::default_base_priority);
         parent.threads.reset_after_exec(

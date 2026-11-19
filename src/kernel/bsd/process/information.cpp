@@ -6,6 +6,7 @@
 
 #include "kernel/kernel.hpp"
 #include "../../mach/task/trace_memory.hpp"
+#include "information.hpp"
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_proc_info_abi.hpp"
@@ -35,6 +36,77 @@ namespace {
         }
         return flags;
     }
+
+    template <typename Value>
+    void encode_integer(std::span<std::byte> output, std::size_t offset,
+        Value value)
+    {
+        for (std::size_t byte = 0; byte < sizeof(value); ++byte)
+            output[offset + byte] = static_cast<std::byte>(value >> (8U * byte));
+    }
+
+    void encode_command(std::span<std::byte> output, std::string_view command)
+    {
+        const auto count = std::min(command.size(), output.size() - 1U);
+        std::ranges::copy(std::as_bytes(std::span { command }).first(count),
+            output.begin());
+    }
+}
+
+void kernel_bsd::process_information::encode_short_bsd_info(
+    std::span<std::byte, darwin::proc_info::short_bsd_info_size> output,
+    std::uint32_t pid, const KernelSharedState::ProcessRecord& record,
+    std::uint32_t extra_flags)
+{
+    encode_integer(output, 0, pid);
+    encode_integer(output, 4, record.parent_pid);
+    encode_integer(output, 8, record.membership->group());
+    // BSD p_stat records job-control stops independently of task suspension.
+    encode_integer(output, 12, record.exited ? 5U : record.signal_stopped ? 4U : 2U);
+    encode_command(output.subspan<16, 16>(), record.command);
+    encode_integer(output, 32, extra_flags | (record.exited ? 4U : 0U) |
+            execution_policy_flags(*record.execution_policy));
+    encode_integer(output, 36, record.effective_uid);
+    encode_integer(output, 40, record.effective_gid);
+    encode_integer(output, 44, record.uid);
+    encode_integer(output, 48, record.gid);
+    // The guest credential model uses the effective IDs as saved IDs.
+    encode_integer(output, 52, record.effective_uid);
+    encode_integer(output, 56, record.effective_gid);
+}
+
+void kernel_bsd::process_information::encode_bsd_info(
+    std::span<std::byte, darwin::proc_info::bsd_info_size> output,
+    std::uint32_t pid, const KernelSharedState::ProcessRecord& record,
+    std::uint32_t extra_flags, std::uint32_t terminal_group)
+{
+    encode_integer(output, 0, extra_flags |
+            execution_policy_flags(*record.execution_policy));
+    encode_integer(output, 4, record.exited ? 5U : record.signal_stopped ? 4U : 2U);
+    encode_integer(output, 12, pid);
+    encode_integer(output, 16, record.parent_pid);
+    encode_integer(output, 20, record.effective_uid);
+    encode_integer(output, 24, record.effective_gid);
+    encode_integer(output, 28, record.uid);
+    encode_integer(output, 32, record.gid);
+    encode_integer(output, 36, record.effective_uid);
+    encode_integer(output, 40, record.effective_gid);
+    encode_command(output.subspan<48, 16>(), record.command);
+    encode_integer(output, 100, record.membership->group());
+    encode_integer(output, 108, UINT32_MAX); // NODEV
+    encode_integer(output, 112, terminal_group);
+    encode_integer(output, 116, static_cast<std::uint32_t>(record.nice_value));
+    encode_integer(output, 120, record.start_wall_nanoseconds / 1'000'000'000ULL);
+    encode_integer(output, 128, record.start_wall_nanoseconds / 1'000U % 1'000'000U);
+}
+
+void kernel_bsd::process_information::encode_unique_identifier(
+    std::span<std::byte, darwin::proc_info::unique_identifier_info_size> output,
+    const KernelSharedState::ProcessRecord& record)
+{
+    std::ranges::copy(record.executable_uuid, output.begin());
+    encode_integer(output, 16, record.incarnation);
+    encode_integer(output, 24, record.parent_incarnation);
 }
 
 bool CompatibilityKernel::dispatch_bsd_process_information(
@@ -164,11 +236,7 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
             bsd_error(cpu, darwin::error::no_memory);
             return true;
         }
-        std::vector<std::byte> output(size, std::byte { 0 });
-        const auto word = [&](std::size_t offset, std::uint32_t value) {
-            for (std::size_t byte = 0; byte < 4; ++byte)
-                output[offset + byte] = static_cast<std::byte>(value >> (8U * byte));
-        };
+        std::array<std::byte, size> output { };
         {
             std::lock_guard lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(
@@ -177,25 +245,8 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
                 bsd_error(cpu, darwin::error::no_such_process);
                 return true;
             }
-            const auto& record = target->second;
-            word(0, static_cast<std::uint32_t>(target_pid));
-            word(4, record.parent_pid);
-            word(8, record.membership->group());
-            // BSD p_stat records job-control stops, independently of the
-            // task suspension used by the host scheduler.
-            word(12, record.exited ? 5U : record.signal_stopped ? 4U : 2U);
-            const auto count = std::min<std::size_t>(record.command.size(), 15U);
-            for (std::size_t index = 0; index < count; ++index)
-                output[16U + index] = static_cast<std::byte>(record.command[index]);
-            word(32, (record.exited ? 4U : 0U) |
-                         execution_policy_flags(*record.execution_policy));
-            word(36, record.effective_uid);
-            word(40, record.effective_gid);
-            word(44, record.uid);
-            word(48, record.gid);
-            // The current credential model has no separate saved-ID state.
-            word(52, record.effective_uid);
-            word(56, record.effective_gid);
+            kernel_bsd::process_information::encode_short_bsd_info(output,
+                static_cast<std::uint32_t>(target_pid), target->second);
         }
         if (output_address == 0 || !memory_.copy_to_user(output_address, output)) {
             bsd_error(cpu, darwin::error::bad_address);
@@ -222,13 +273,9 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
             bsd_error(cpu, darwin::error::no_memory);
             return true;
         }
-        std::vector<std::byte> output(size, std::byte { 0 });
-        const auto integer = [&](std::size_t offset, std::uint64_t value,
-                                 unsigned bytes = 4U) {
-            for (unsigned index = 0; index < bytes; ++index)
-                output[offset + index] =
-                    static_cast<std::byte>(value >> (8U * index));
-        };
+        std::array<std::byte, darwin::proc_info::bsd_info_size +
+                darwin::proc_info::unique_identifier_info_size>
+            output { };
         {
             std::lock_guard lock { shared_state_->mach_mutex };
             const auto target = shared_state_->processes.find(
@@ -238,36 +285,19 @@ bool CompatibilityKernel::dispatch_bsd_process_information(
                 bsd_error(cpu, darwin::error::no_such_process);
                 return true;
             }
-            const auto& record = target->second;
             if (include_identity) {
-                std::copy(record.executable_uuid.begin(), record.executable_uuid.end(),
-                    output.begin() + identity_offset);
-                integer(identity_offset + 16U, record.incarnation, 8U);
-                integer(identity_offset + 24U, record.parent_incarnation, 8U);
+                const auto span = std::span { output }.subspan(identity_offset);
+                kernel_bsd::process_information::encode_unique_identifier(
+                    span.first<darwin::proc_info::unique_identifier_info_size>(),
+                    target->second);
             }
-            if (include_bsd) {
-                integer(0, execution_policy_flags(*record.execution_policy));
-                integer(4, record.signal_stopped ? 4U : 2U);
-                integer(12, static_cast<std::uint32_t>(target_pid));
-                integer(16, record.parent_pid);
-                integer(20, record.effective_uid);
-                integer(24, record.effective_gid);
-                integer(28, record.uid);
-                integer(32, record.gid);
-                integer(36, record.effective_uid);
-                integer(40, record.effective_gid);
-                const auto count = std::min<std::size_t>(record.command.size(), 15U);
-                for (std::size_t index = 0; index < count; ++index)
-                    output[48U + index] = static_cast<std::byte>(record.command[index]);
-                integer(100, record.membership->group());
-                integer(108, UINT32_MAX); // NODEV: no controlling terminal.
-                integer(112, UINT32_MAX);
-                integer(116, static_cast<std::uint32_t>(record.nice_value));
-                integer(120, record.start_wall_nanoseconds / 1'000'000'000ULL, 8U);
-                integer(128, record.start_wall_nanoseconds / 1'000ULL % 1'000'000ULL, 8U);
-            }
+            if (include_bsd)
+                kernel_bsd::process_information::encode_bsd_info(
+                    std::span { output }.first<darwin::proc_info::bsd_info_size>(),
+                    static_cast<std::uint32_t>(target_pid), target->second);
         }
-        if (output_address == 0 || !memory_.copy_to_user(output_address, output)) {
+        if (output_address == 0 ||
+            !memory_.copy_to_user(output_address, std::span { output }.first(size))) {
             bsd_error(cpu, darwin::error::bad_address);
             return true;
         }

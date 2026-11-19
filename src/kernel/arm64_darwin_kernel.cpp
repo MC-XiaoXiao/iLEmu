@@ -13,6 +13,7 @@
 #include "foundation/output.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_proc_info_abi.hpp"
 #include "kernel/darwin_sysctl.hpp"
 #include "kernel/kernel_display_configuration.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
@@ -271,6 +272,11 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         record.effective_gid = process_->effective_gid;
         record.groups = process_->groups;
         record.incarnation = shared_state_->next_process_incarnation++;
+        if (const auto parent =
+                shared_state_->processes.find(process_->parent_pid);
+            parent != shared_state_->processes.end()) {
+            record.parent_incarnation = parent->second.incarnation;
+        }
         record.audit_identity_version =
             shared_state_->next_audit_identity_version++;
         record.start_wall_nanoseconds = shared_state_->clock.wall_time();
@@ -1192,7 +1198,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return getattrlist(args);
     case 294:
         return ReturnValue::failure(shared_region_.check(args[0]));
-    case 336: {
+    case darwin::proc_info::syscall_number: {
+        if (static_cast<std::uint32_t>(args[0]) ==
+            darwin::proc_info::call_pid_info)
+            return process_information(args);
         if (static_cast<std::uint32_t>(args[0]) != proc_set_control ||
             static_cast<std::uint32_t>(args[2]) != proc_set_thread_name) {
             output_.line("[arm64] Unsupported proc_info call=" +
