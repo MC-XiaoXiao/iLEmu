@@ -5,10 +5,10 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 
 namespace ilemu {
 struct GuestPageBacking;
@@ -37,9 +37,10 @@ public:
 
 private:
     void discard_contents_locked();
+    [[nodiscard]] bool refilled_since_discard_locked() const;
 
     std::mutex mutex_;
-    std::set<std::weak_ptr<GuestPageBacking>, std::owner_less<>> pages_;
+    std::map<std::weak_ptr<GuestPageBacking>, std::uint64_t, std::owner_less<>> pages_;
     std::uint32_t state_ { vm_purgable::nonvolatile };
     bool discard_when_volatile_ { };
 };

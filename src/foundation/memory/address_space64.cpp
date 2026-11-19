@@ -104,23 +104,33 @@ void VmPurgableObject::track_page(
     const std::shared_ptr<GuestPageBacking>& page)
 {
     const std::lock_guard lock { mutex_ };
-    pages_.insert(page);
+    static_cast<void>(page->enable_shared_write_tracking());
+    pages_.try_emplace(page, page->shared_write_generation());
 }
 
 void VmPurgableObject::discard_contents_locked()
 {
     for (auto entry = pages_.begin(); entry != pages_.end();) {
-        if (const auto page = entry->lock()) {
+        if (const auto page = entry->first.lock()) {
             const auto lock = page->lock_instruction_write();
             page->bytes.fill(std::byte { });
             page->invalidate_reservation_identity();
             page->mark_shared_write();
+            entry->second = page->shared_write_generation();
             ++entry;
         } else {
             entry = pages_.erase(entry);
         }
     }
     state_ = vm_purgable::empty;
+}
+
+bool VmPurgableObject::refilled_since_discard_locked() const
+{
+    return std::ranges::any_of(pages_, [](const auto& entry) {
+        const auto page = entry.first.lock();
+        return page && page->shared_write_generation() != entry.second;
+    });
 }
 
 std::optional<std::uint32_t> VmPurgableObject::control(
@@ -142,7 +152,8 @@ std::optional<std::uint32_t> VmPurgableObject::control(
         (requested == volatile_memory && discard_when_volatile_)) {
         if (previous != empty)
             discard_contents_locked();
-    } else if (requested != volatile_memory || previous != empty) {
+    } else if (requested != volatile_memory || previous != empty ||
+               refilled_since_discard_locked()) {
         state_ = requested;
     }
     return previous;
