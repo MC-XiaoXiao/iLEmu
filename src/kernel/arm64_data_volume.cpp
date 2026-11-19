@@ -550,35 +550,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     return { };
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_stat_descriptor(
-    const Arguments& args)
-{
-    const auto basic = stat(339U, args);
-    if (basic.error != 0 || args[2] == 0)
-        return basic;
-    const auto label = seatbelt_label();
-    const std::scoped_lock lock { shared_state_->filesystem_mutex };
-    std::optional<std::vector<std::byte>> security;
-    const auto file = files_.find(signed_word(args[0]));
-    if (file != files_.end() && !file->second.description->posix_shared_memory) {
-        if (const auto status = check_seatbelt_fd_locked(label, "file-read-xattr", file->second))
-            return ReturnValue::failure(status);
-        const auto metadata = hfs_metadata_.query(
-            file->second.path, true, false, file->second.descriptor());
-        if (metadata)
-            security = named_attribute_locked(
-                *metadata, bsd::file_security::attribute_name, true);
-    }
-    const auto capacity = security ? memory_.read64(args[3])
-                                   : std::optional<std::uint64_t> { 0 };
-    const auto size = security ? security->size() : 0U;
-    if (!capacity || !memory_.write64(args[3], size))
-        return ReturnValue::failure(error::bad_address);
-    if (security && *capacity >= size && !memory_.copy_to_user(args[2], *security))
-        return ReturnValue::failure(error::bad_address);
-    return { };
-}
-
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
     std::uint32_t operation, const Arguments& args)
 {
@@ -1013,11 +984,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             return { };
         }
     }
-    return install_open_file(fd, std::move(opened), truncate_after_lock);
+    // A fixed descriptor is installed in the staged exec table. Its live
+    // knotes are retired only when that table commits.
+    return install_open_file(fd, std::move(opened), truncate_after_lock, target_fd < 0);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
-    int fd, OpenFile opened, bool truncate)
+    int fd, OpenFile opened, bool truncate, bool retire_kevents)
 {
     if (truncate) {
         if (::ftruncate(opened.descriptor(), 0) < 0)
@@ -1028,7 +1001,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::install_open_file(
                     GuestFileMutationKind::Truncate));
     }
     files_.insert_or_assign(fd, std::move(opened));
-    forget_kevent_descriptor(fd);
+    if (retire_kevents)
+        forget_kevent_descriptor(fd);
     console_fds_.erase(fd);
     sockets_.erase(fd);
     kqueues_.erase(fd);

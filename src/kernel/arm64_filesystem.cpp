@@ -334,6 +334,76 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
     return { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::setattrlist(const Arguments& args)
+{
+    using namespace darwin::error;
+    const auto path = memory_.read_c_string(args[0], pathname_size);
+    AttributeList list;
+    if (!path || !memory_.copy_out(args[1], std::as_writable_bytes(std::span(&list, 1))))
+        return ReturnValue::failure(bad_address);
+    if (path->empty())
+        return ReturnValue::failure(no_entry);
+    if (list.bitmap_count != 5 || list.volume || list.directory || list.file || list.fork ||
+        (args[4] & ~fsopt_no_follow) != 0)
+        return ReturnValue::failure(invalid_argument);
+    if ((list.common & ~hfs::attribute::common_creation_time) != 0)
+        return ReturnValue::failure(not_supported);
+
+    const bool follow = (args[4] & fsopt_no_follow) == 0;
+    const auto host = resolve_guest_path(*path, follow);
+    if (host.empty())
+        return ReturnValue::failure(permission_denied);
+    const auto label = seatbelt_label();
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    if (const auto status = check_guest_search_locked(host))
+        return ReturnValue::failure(status);
+    const auto metadata = guest_vnode_metadata_locked(host, follow);
+    if (!metadata)
+        return ReturnValue::failure(no_entry);
+    if (list.common == 0)
+        return { };
+
+    // The 11A470a carrier overlay copies a user64_timespec, without the
+    // length prefix used by getattrlist's output buffer.
+    std::array<std::int64_t, 2> creation;
+    if (args[3] < sizeof(creation))
+        return ReturnValue::failure(invalid_argument);
+    if (args[3] > 8192U)
+        return ReturnValue::failure(no_memory);
+    if (!memory_.accessible(args[2], args[3], MemoryPermission::Read) ||
+        !memory_.copy_out(args[2], std::as_writable_bytes(std::span(creation))))
+        return ReturnValue::failure(bad_address);
+    if (creation[1] < 0 || creation[1] >= 1'000'000'000)
+        return ReturnValue::failure(invalid_argument);
+    if (creation[0] < std::numeric_limits<std::int32_t>::min() ||
+        creation[0] > std::numeric_limits<std::int32_t>::max())
+        return ReturnValue::failure(value_too_large);
+    if (!writable_guest_path(host))
+        return ReturnValue::failure(read_only_filesystem);
+    if (const auto denied = check_seatbelt_vnode(label, "file-write-times", host, metadata->mode))
+        return ReturnValue::failure(denied);
+    if ((process_->effective_uid != 0 && process_->effective_uid != metadata->owner) ||
+        (metadata->flags & 0x0006'0006U) != 0)
+        return ReturnValue::failure(operation_not_permitted);
+
+    hfs::MetadataOverride update;
+    // The extracted HFS catalog carries creation dates at second precision.
+    update.creation_time = hfs::Timestamp { static_cast<std::int32_t>(creation[0]), 0 };
+    if (metadata->object_type != 5U && !hfs::MetadataProvider::persist_override(*metadata, update))
+        return ReturnValue::failure(io);
+    auto& current = shared_state_->hfs_metadata_overrides[metadata->host_identity];
+    current.creation_time = update.creation_time;
+    // Linux cannot store user xattrs on a link. Its guest date stays on the
+    // link's vnode, separately from the target's persisted HFS date.
+    const auto after = hfs_metadata_.query(host, follow, false);
+    current.observe(after ? *after : *metadata);
+    current.change_time = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
+    static_cast<void>(shared_state_->guest_file_generation_registry->publish(
+        host, GuestFileMutationKind::Metadata));
+    shared_state_->note_io_event_transition();
+    return { };
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getdirentries64(
     const Arguments& args)
 {

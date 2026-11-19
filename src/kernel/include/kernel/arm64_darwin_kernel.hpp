@@ -394,7 +394,7 @@ private:
     ReturnValue fileport(std::uint32_t number, const Arguments& args);
     ReturnValue extended_attribute(std::uint32_t number, const Arguments& args);
     ReturnValue filesystem_control(const Arguments& args);
-    ReturnValue extended_stat_descriptor(const Arguments& args);
+    ReturnValue setattrlist(const Arguments& args);
     ReturnValue file_protection(std::uint32_t operation, const Arguments& args);
     [[nodiscard]] bool guest_vnode_allows(
         const hfs::Metadata& metadata, std::uint32_t mode) const;

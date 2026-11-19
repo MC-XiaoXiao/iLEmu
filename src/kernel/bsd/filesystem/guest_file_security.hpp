@@ -72,6 +72,23 @@ struct GuestFileSecurity {
             return darwin::error::bad_address;
         return 0U;
     }
+
+    template<class Memory>
+    [[nodiscard]] static std::uint32_t copy_out64(Memory& memory,
+        std::uint64_t address, std::uint64_t size_address,
+        const std::optional<std::vector<std::byte>>& stored)
+    {
+        if (address == 0)
+            return 0;
+        if (!stored)
+            return memory.write64(size_address, 0) ? 0U : darwin::error::bad_address;
+        const auto capacity = memory.read64(size_address);
+        if (!capacity || !memory.write64(size_address, stored->size()))
+            return darwin::error::bad_address;
+        if (*capacity >= stored->size() && !memory.copy_to_user(address, *stored))
+            return darwin::error::bad_address;
+        return 0;
+    }
 };
 
 } // namespace ilemu::bsd::file_security

@@ -6,6 +6,7 @@
 #include "arm64_network_socket.hpp"
 #include "arm64_signal_context.hpp"
 #include "bsd/debug/tracing.hpp"
+#include "bsd/filesystem/guest_file_security.hpp"
 #include "bsd/posix_shared_memory.hpp"
 #include "bsd/vm/protection.hpp"
 
@@ -577,9 +578,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
     std::filesystem::path host_path;
     std::optional<bsd::hfs_disk::Partition> disk;
     std::optional<UnixSocketNode> socket_node;
-    const auto follow = number != 340;
+    const bool follow = number != 340U && number != 342U;
+    const bool extended = number >= 341U && args[2] != 0;
+    std::optional<std::vector<std::byte>> security;
+    const auto finish = [&](const std::array<std::byte, 144>& data) {
+        if (!memory_.copy_to_user(args[1], data))
+            return ReturnValue::failure(error::bad_address);
+        return extended ? ReturnValue::failure(bsd::file_security::GuestFileSecurity::copy_out64(
+                              memory_, args[2], args[3], security)) : ReturnValue { };
+    };
     int descriptor = -1;
-    if (number == 339) {
+    const OpenFile* opened = nullptr;
+    if (number == 339U || number == 343U) {
         const auto fd = word(args[0]);
         const auto found = files_.find(fd);
         if (found == files_.end()) {
@@ -610,10 +620,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
                 status.st_size = static_cast<off_t>(object->extent.value_or(0));
                 std::array<std::byte, 144> data { };
                 encode_stat64(data, status);
-                return memory_.copy_to_user(args[1], data)
-                           ? ReturnValue { }
-                           : ReturnValue::failure(error::bad_address);
+                return finish(data);
             }
+            opened = &found->second;
             descriptor = found->second.descriptor();
             host_path = found->second.path;
             if (label) {
@@ -702,6 +711,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
                 const auto update = overrides.find(metadata->host_identity);
                 if (update != overrides.end())
                     hfs::MetadataProvider::apply_override(*metadata, update->second);
+                if (extended) {
+                    const auto denied = opened
+                        ? check_seatbelt_fd_locked(label, "file-read-xattr", *opened)
+                        : check_seatbelt_vnode(label, "file-read-xattr", host_path, metadata->mode);
+                    if (denied != 0)
+                        return ReturnValue::failure(denied);
+                    security = named_attribute_locked(
+                        *metadata, bsd::file_security::attribute_name, follow);
+                }
             }
             encode(data, 0, mounted_device_for_path(host_path));
             encode(data, 4, static_cast<std::uint16_t>(metadata->mode));
@@ -712,12 +730,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
                 static_cast<std::int64_t>(metadata->change_time.seconds));
             encode(data, 72,
                 static_cast<std::int64_t>(metadata->change_time.nanoseconds));
+            encode(data, 80,
+                static_cast<std::int64_t>(metadata->creation_time.seconds));
+            encode(data, 88,
+                static_cast<std::int64_t>(metadata->creation_time.nanoseconds));
             encode(data, 116, metadata->flags);
         }
     }
-    return memory_.copy_to_user(args[1], data)
-               ? ReturnValue { }
-               : ReturnValue::failure(error::bad_address);
+    return finish(data);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
@@ -2180,6 +2200,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return sysctl(args);
     case 220:
         return getattrlist(args);
+    case 221:
+        return setattrlist(args);
     case 216: // open_dprotected_np
         return open_data_protected(args);
     case darwin::syscall::get_extended_attribute:
@@ -2255,9 +2277,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 338:
     case 339:
     case 340:
-        return stat(number, args);
+    case 341: // stat64_extended
+    case 342: // lstat64_extended
     case 343: // fstat64_extended
-        return extended_stat_descriptor(args);
+        return stat(number, args);
     case 34:
         return change_file_flags(args);
     case 344:
