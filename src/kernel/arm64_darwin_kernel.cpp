@@ -1419,6 +1419,18 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
         return mach_support::modify_port_references_locked(
             *shared_state_, process_->pid, port, right, word(args[3]));
     }
+    case 20:
+    case 22:
+    case 23: {
+        using Operation = mach_support::PortMembershipOperation;
+        const auto operation = trap == 20U   ? Operation::Move
+            : trap == 22U                    ? Operation::Insert
+                                             : Operation::Extract;
+        return mach_support::modify_port_membership_locked(*shared_state_,
+            process_->pid, static_cast<std::uint32_t>(args[1]),
+            static_cast<std::uint32_t>(args[2]), operation)
+            .result;
+    }
     case 21:
         return mach_support::insert_port_right_locked(*shared_state_,
             process_->pid, process_->pid, static_cast<std::uint32_t>(args[1]),
