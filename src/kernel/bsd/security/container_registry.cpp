@@ -5,6 +5,7 @@
 #include "foundation/code_signature.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "foundation/macho.hpp"
+#include "foundation/process_loader.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
 #include <algorithm>
@@ -197,9 +198,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_container_path(
                 continue;
             const auto executable =
                 resolve_guest_path((app / info->executable).generic_string());
-            if (executable.empty() || !MachOImage64::supports(executable))
+            if (executable.empty())
                 continue;
-            const auto signature = MachOImage::parse_arm64(executable).code_signature();
+            const auto architecture = arm_architecture_for_model(device_.processor.model);
+            const auto abi = select_process_image_abi(executable, architecture);
+            const auto signature = abi == ProcessImageAbi::Arm64
+                ? MachOImage::parse_arm64(executable).code_signature()
+                : MachOImage::parse(executable, architecture).code_signature();
             if (signature && signature->identifier == *signing_id &&
                 trust->contains(signature->hash)) {
                 verified = true;
