@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "arm64_network_socket.hpp"
+#include "arm64_signal_context.hpp"
 #include "bsd/posix_shared_memory.hpp"
 #include "bsd/vm/protection.hpp"
 
@@ -406,6 +407,11 @@ void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
     // x1 through x8. XNU treats its selector as BSD even if x0 is negative.
     const auto selector = number == 0 ? word(state.x[0]) : number;
     std::copy_n(state.x.begin() + (number == 0), args.size(), args.begin());
+    if (selector == darwin::arm64_signal_context::sigreturn_syscall) {
+        if (const auto error = restore_signal_context(cpu, args[0]))
+            return_bsd(cpu, ReturnValue::failure(error));
+        return;
+    }
     return_bsd(
         cpu, dispatch_bsd(cpu, static_cast<std::uint32_t>(selector), args));
 }
@@ -1522,6 +1528,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { process_->credentials_changed ? 1U : 0U };
     case darwin::syscall::pthread_kill:
         return signal_thread(args);
+    case darwin::arm64_signal_context::sigsuspend_nocancel:
+        return suspend_for_signal(args);
     case darwin::syscall::disable_thread_signal:
         // Darwin ignores the argument and opts the exiting thread out of
         // normal process signal selection.

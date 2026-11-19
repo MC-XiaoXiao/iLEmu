@@ -821,11 +821,12 @@ namespace {
             const auto quantum =
                 options_.ticks ? std::min(slice_limit, *options_.ticks - ticks)
                                : slice_limit;
-            const auto result = cpu.run(quantum);
+            kernel.prepare_signal_delivery(cpu);
+            const auto result = kernel.exited() ? Cpu64RunResult { } : cpu.run(quantum);
             ticks += result.ticks_consumed;
             shared_->clock.advance_to(counter_nanoseconds(cpu.counter_ticks()));
-            if (result.fault || result.exception ||
-                (!result.svc && result.ticks_consumed == 0)) {
+            if (!kernel.exited() && (result.fault || result.exception ||
+                    (!result.svc && result.ticks_consumed == 0))) {
                 const auto error = describe_cpu_error(
                     slice->thread, state, result, process.last_svc);
                 output_.marker("[cpu] fatal " + error);

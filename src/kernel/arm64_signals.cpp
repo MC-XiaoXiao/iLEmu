@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_signals.hpp"
 
+#include "arm64_signal_context.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
@@ -25,6 +26,7 @@ namespace {
 
     // XNU 2422 bsd/sys/signal.h and bsd/kern/kern_sig.c.
     constexpr std::uint32_t on_stack = 0x0001U;
+    constexpr std::uint32_t reset_action = 0x0004U;
     constexpr std::uint32_t no_defer = 0x0010U;
     constexpr std::uint32_t with_info = 0x0040U;
     constexpr std::uint32_t user_action_flags = 0x007fU;
@@ -182,16 +184,17 @@ std::uint32_t Arm64SignalState::pending(std::size_t thread) const
     return masks_.pending(thread);
 }
 
-void Arm64SignalState::post(std::uint32_t signum, std::optional<std::size_t> target)
+std::optional<std::size_t> Arm64SignalState::post(
+    std::uint32_t signum, std::optional<std::size_t> target)
 {
     if (signum == 0 || signum >= actions_.size())
-        return;
+        return std::nullopt;
     const auto handler = actions_[signum].handler;
     const auto ignored =
         handler == signal::ignore_action ||
         (handler == signal::default_action && ignored_by_default(signum));
     if (ignored && signum != signal::resume)
-        return;
+        return std::nullopt;
     const auto bit = 1U << (signum - 1U);
     if (!target) {
         target = masks_.select(bit, [&](std::size_t slot) {
@@ -203,6 +206,52 @@ void Arm64SignalState::post(std::uint32_t signum, std::optional<std::size_t> tar
         if (ignored)
             masks_.consume(*target, bit);
     }
+    return ignored ? std::nullopt : target;
+}
+
+std::optional<std::uint32_t> Arm64SignalState::caught_signal(
+    std::size_t thread) const
+{
+    auto ready = masks_.ready(thread);
+    while (ready) {
+        const auto signum = static_cast<std::uint32_t>(std::countr_zero(ready)) + 1U;
+        ready &= ready - 1U;
+        const auto handler = actions_[signum].handler;
+        if (handler != signal::default_action && handler != signal::ignore_action)
+            return signum;
+    }
+    return std::nullopt;
+}
+
+std::optional<Arm64SignalState::CaughtSignal> Arm64SignalState::take_caught_signal(
+    std::size_t thread)
+{
+    const auto signum = caught_signal(thread);
+    if (!signum)
+        return std::nullopt;
+    auto& action = actions_[*signum];
+    const auto return_mask = masks_.inherited_mask(thread);
+    const auto bit = 1U << (*signum - 1U);
+    const auto mask = masks_.mask(thread) | action.mask |
+                      ((action.flags & no_defer) == 0 ? bit : 0U);
+    const CaughtSignal caught { *signum, return_mask, action.handler,
+        action.trampoline, (action.flags & with_info) != 0 };
+    masks_.consume(thread, bit);
+    restore_mask(thread, mask);
+    if ((action.flags & reset_action) != 0)
+        action = { };
+    return caught;
+}
+
+void Arm64SignalState::suspend(std::size_t thread, std::uint32_t mask)
+{
+    masks_.suspend(thread, mask);
+}
+
+void Arm64SignalState::restore_mask(std::size_t thread, std::uint32_t mask)
+{
+    masks_.resume(thread);
+    static_cast<void>(masks_.update(thread, 3U, mask, DarwinSignalState::Scope::Thread));
 }
 
 std::optional<std::uint32_t> Arm64SignalState::take_default_action()
@@ -385,6 +434,7 @@ void Arm64DarwinKernel::post_process_signal(
     if (exited() || (target_thread && !signals_.thread_signals_enabled(*target_thread)))
         return;
     bool stopped = false;
+    std::uint32_t uid = 0;
     {
         const std::lock_guard lock { shared_state_->mach_mutex };
         if (const auto& notes = shared_state_->kevent_notifications;
@@ -393,13 +443,124 @@ void Arm64DarwinKernel::post_process_signal(
         stopped = target_thread && signum != signal::kill &&
                   signum != signal::resume &&
                   shared_state_->processes.at(pid()).signal_stopped;
+        if (const auto origin = shared_state_->processes.find(sender);
+            origin != shared_state_->processes.end())
+            uid = origin->second.uid;
         shared_state_->note_io_event_transition();
     }
     if (signum == signal::resume)
         transition_signal_stop(false, signum, sender);
-    signals_.post(signum, target_thread);
+    if (const auto slot = signals_.post(signum, target_thread)) {
+        signal_sources_.insert_or_assign(
+            { static_cast<std::uint32_t>(*slot), signum }, SignalSource { sender, uid });
+    }
     if (!stopped)
         apply_default_signal_actions();
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::suspend_for_signal(
+    const Arguments& args)
+{
+    signals_.suspend(current_thread_slot_, static_cast<std::uint32_t>(args[0]));
+    apply_default_signal_actions();
+    if (!exited()) {
+        signal_suspends_.insert(current_thread_slot_);
+        thread_blocked_ = true;
+    }
+    return ReturnValue::failure(error::interrupted);
+}
+
+void Arm64DarwinKernel::collect_ready_signal_suspends(
+    std::vector<Arm64ThreadWake>& ready)
+{
+    for (auto wait = signal_suspends_.begin(); wait != signal_suspends_.end();) {
+        if (!signals_.caught_signal(*wait)) {
+            ++wait;
+            continue;
+        }
+        ready.push_back({ *wait, error::interrupted, true });
+        wait = signal_suspends_.erase(wait);
+    }
+}
+
+void Arm64DarwinKernel::retire_thread_signals(std::uint32_t slot)
+{
+    signals_.retire_thread(slot);
+    signal_suspends_.erase(slot);
+    std::erase_if(signal_sources_,
+        [slot](const auto& pending) { return pending.first.first == slot; });
+}
+
+void Arm64DarwinKernel::prepare_signal_delivery(Cpu64& cpu)
+{
+    using namespace darwin::arm64_signal_context;
+    const auto caught = signals_.take_caught_signal(current_thread_slot_);
+    if (!caught)
+        return;
+    auto& state = cpu.state();
+    if (state.sp < sizeof(Frame) + red_zone) {
+        terminate_process(0, 4); // SIGILL on invalid sendsig stack
+        return;
+    }
+    const auto frame_address =
+        (state.sp - sizeof(Frame) - red_zone) & ~std::uint64_t { 15U };
+    const auto user_address = frame_address + offsetof(Frame, user);
+    const auto source = signal_sources_.extract({ current_thread_slot_, caught->number });
+
+    Frame frame { };
+    frame.information.signal = caught->number;
+    frame.information.status = caught->number;
+    frame.information.address = state.pc;
+    if (source) {
+        frame.information.pid = source.mapped().pid;
+        frame.information.uid = source.mapped().uid;
+    }
+    frame.user.signal_mask = caught->return_mask;
+    frame.user.stack_address = frame_address;
+    frame.user.machine_size = sizeof(MachineContext);
+    frame.user.machine_address = frame_address + offsetof(Frame, machine);
+    frame.machine.general = { state.x, state.sp, state.pc, state.pstate, 0U };
+    frame.machine.neon = { state.v, state.fpsr, state.fpcr };
+    if (!memory_.copy_to_user(frame_address, std::as_bytes(std::span { &frame, 1 }))) {
+        terminate_process(0, 4);
+        return;
+    }
+    state.x[0] = caught->handler;
+    state.x[1] = caught->with_information ? with_information : traditional;
+    state.x[2] = caught->number;
+    state.x[3] = frame_address;
+    state.x[4] = user_address;
+    state.sp = frame_address;
+    state.pc = caught->trampoline;
+    state.pstate = 0;
+    cpu.clear_exclusive_state();
+}
+
+std::uint32_t Arm64DarwinKernel::restore_signal_context(
+    Cpu64& cpu, std::uint64_t user_address)
+{
+    using namespace darwin::arm64_signal_context;
+    UserContext user { };
+    if (!memory_.copy_out(user_address, std::as_writable_bytes(std::span { &user, 1 })))
+        return error::bad_address;
+    if (user.machine_size != sizeof(MachineContext))
+        return error::invalid_argument;
+    MachineContext machine { };
+    if (!memory_.copy_out(user.machine_address,
+            std::as_writable_bytes(std::span { &machine, 1 })))
+        return error::bad_address;
+    auto& state = cpu.state();
+    state.x = machine.general.registers;
+    state.sp = machine.general.sp;
+    state.pc = machine.general.pc;
+    state.pstate = machine.general.cpsr & nzcv;
+    state.v = machine.neon.registers;
+    state.fpsr = machine.neon.fpsr;
+    state.fpcr = machine.neon.fpcr;
+    signals_.restore_mask(current_thread_slot_, user.signal_mask);
+    cpu.clear_exclusive_state();
+    apply_default_signal_actions();
+    return 0;
 }
 
 void Arm64DarwinKernel::apply_default_signal_actions()

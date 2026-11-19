@@ -25,8 +25,18 @@ public:
         std::uint64_t input, std::uint64_t output);
     [[nodiscard]] bool suppress_child_exit_signal() const;
     [[nodiscard]] std::uint32_t pending(std::size_t thread) const;
-    void post(std::uint32_t signum, std::optional<std::size_t> target = std::nullopt);
+    [[nodiscard]] std::optional<std::size_t> post(std::uint32_t signum,
+        std::optional<std::size_t> target = std::nullopt);
     [[nodiscard]] std::optional<std::uint32_t> take_default_action();
+    struct CaughtSignal {
+        std::uint32_t number, return_mask;
+        std::uint64_t handler, trampoline;
+        bool with_information;
+    };
+    [[nodiscard]] std::optional<std::uint32_t> caught_signal(std::size_t thread) const;
+    [[nodiscard]] std::optional<CaughtSignal> take_caught_signal(std::size_t thread);
+    void suspend(std::size_t thread, std::uint32_t mask);
+    void restore_mask(std::size_t thread, std::uint32_t mask);
 
     void initialize_thread(std::size_t thread, std::size_t parent);
     void disable_thread_signals(std::size_t thread);

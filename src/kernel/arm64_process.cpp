@@ -305,6 +305,8 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     std::erase_if(thread_names_,
         [&](const auto& entry) { return entry.first != current_thread_slot_; });
     thread_terminated_ = false;
+    signal_suspends_.clear();
+    signal_sources_.clear();
     inherit_signals_for_image(*this, true, request.attributes);
     reset_credentials(*process_, request.attributes, shared_state_->darwin_version);
     update_process_image(request);

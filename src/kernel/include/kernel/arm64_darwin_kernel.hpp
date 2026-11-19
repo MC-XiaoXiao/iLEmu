@@ -111,6 +111,7 @@ public:
         std::optional<std::uint32_t> target_thread);
     [[nodiscard]] bool accepts_thread_signal(std::uint32_t slot) const;
     void set_thread_signal_query(std::function<bool(XnuThreadId)> query);
+    void prepare_signal_delivery(Cpu64& cpu);
     void complete_process_request(Cpu64& cpu, std::uint32_t error);
     [[nodiscard]] std::uint32_t prepare_exec(
         const Arm64ProcessRequest& request);
@@ -213,6 +214,11 @@ private:
     ReturnValue wait4(const Arguments& args);
     ReturnValue signal_processes(const Arguments& args);
     ReturnValue signal_thread(const Arguments& args);
+    ReturnValue suspend_for_signal(const Arguments& args);
+    [[nodiscard]] std::uint32_t restore_signal_context(
+        Cpu64& cpu, std::uint64_t user_address);
+    void collect_ready_signal_suspends(std::vector<Arm64ThreadWake>& ready);
+    void retire_thread_signals(std::uint32_t slot);
     void apply_default_signal_actions();
     void transition_signal_stop(
         bool stopped, std::uint32_t signal, std::uint32_t sender);
@@ -505,6 +511,11 @@ private:
         bsd::RecordLockRange range;
     };
     std::map<std::uint32_t, RecordLockWait> record_lock_waits_;
+    std::set<std::uint32_t> signal_suspends_;
+    struct SignalSource {
+        std::uint32_t pid, uid;
+    };
+    std::map<std::pair<std::uint32_t, std::uint32_t>, SignalSource> signal_sources_;
 };
 
 struct Arm64SpawnResult {

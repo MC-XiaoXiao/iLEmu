@@ -418,6 +418,7 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
     collect_ready_file_locks(ready);
     collect_ready_child_waits_locked(ready);
     collect_ready_psynch_waits(now, ready);
+    collect_ready_signal_suspends(ready);
     return ready;
 }
 
