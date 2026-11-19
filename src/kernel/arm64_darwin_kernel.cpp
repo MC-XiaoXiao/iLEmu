@@ -2322,6 +2322,39 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
     case mach::scheduler::swtch_trap:
     case mach::scheduler::thread_switch_trap:
         return mach_scheduler_trap(cpu, trap, args);
+    case 44: { // task_name_for_pid
+        const auto requested = word(args[1]);
+        const auto control = mach_support::target_task_for_port(*shared_state_,
+            process_->pid, static_cast<std::uint32_t>(args[0]));
+        const auto target = shared_state_->processes.find(
+            static_cast<std::uint32_t>(requested));
+        std::uint32_t name = ipc::null_name;
+        if (control && requested > 0 && target != shared_state_->processes.end() &&
+            !target->second.exited &&
+            (target->first == process_->pid || process_->effective_uid == 0 ||
+                (target->second.uid == process_->uid &&
+                    target->second.effective_uid == process_->effective_uid)) &&
+            bsd::sandbox::enforce_locked(*shared_state_, process_->pid,
+                { .operation = "mach-task-name" }) == 0) {
+            const auto object = mach_task_identity::name_port_locked(
+                *shared_state_, target->first);
+            name = mach_self_port(object);
+        }
+        // Darwin writes MACH_PORT_NULL on lookup failure. A copyout fault
+        // does not change the status of the task-name lookup.
+        static_cast<void>(memory_.write32(args[2], name));
+        const auto result = name == ipc::null_name ? mach::failure : mach::success;
+        output_.line("[mach-task-name] caller=" + std::to_string(process_->pid) +
+            " target=" + std::to_string(requested) +
+            " result=" + std::to_string(result));
+        return result;
+    }
+    case 46: { // pid_for_task accepts a task-name right
+        const auto target = mach_support::target_task_name_for_port(*shared_state_,
+            process_->pid, static_cast<std::uint32_t>(args[0]));
+        static_cast<void>(memory_.write32(args[1], target.value_or(UINT32_MAX)));
+        return target ? mach::success : mach::failure;
+    }
     case 62:
     case 90:
         return mach_clock_wait(cpu, trap, args);
