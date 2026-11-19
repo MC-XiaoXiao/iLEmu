@@ -32,6 +32,7 @@ class AddressSpace64;
 class Cpu64;
 class Output;
 struct KernelSharedState;
+struct Arm64SocketDescription;
 struct ProcessContext;
 struct XnuTaskStatistics;
 struct Arm64SpawnResult;
@@ -134,7 +135,7 @@ private:
         bool close_on_exec;
     };
 
-    struct NetworkSocket;
+    using NetworkSocket = Arm64SocketDescription;
     struct Kqueue;
     struct OpenSocket {
         std::shared_ptr<NetworkSocket> socket;

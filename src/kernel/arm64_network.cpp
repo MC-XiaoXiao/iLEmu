@@ -4,6 +4,8 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "arm64_network_socket.hpp"
+
 #include "bsd/support.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
@@ -26,20 +28,6 @@
 #include <vector>
 
 namespace ilemu {
-
-struct Arm64DarwinKernel::NetworkSocket {
-    std::uint32_t family { };
-    std::uint32_t type { };
-    std::uint32_t status { darwin::open_flag::read_write };
-    std::shared_ptr<HostSocket> host;
-    std::shared_ptr<bsd::VirtualUdpSocket> udp;
-    std::shared_ptr<bsd::IsolatedStreamSocket> isolated_stream;
-    std::optional<SocketPairEndpoint> local_endpoint;
-    std::weak_ptr<NetworkSocket> datagram_peer;
-    std::deque<std::vector<std::byte>> local_datagrams;
-    std::uint64_t datagram_generation { };
-    SocketOptions options;
-};
 
 namespace {
 
