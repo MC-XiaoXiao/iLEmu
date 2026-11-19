@@ -232,6 +232,19 @@ std::shared_ptr<SurfaceTransportLease> Arm64DisplayResources::export_surface(
     return { retained, retained->pages.get() };
 }
 
+std::optional<SurfaceStore::SharedPages>
+Arm64DisplayResources::retain_surface_pages(
+    std::uint32_t pid, std::uint32_t id) const
+{
+    auto retained = export_surface(pid, id);
+    if (!retained)
+        return std::nullopt;
+    auto pages = surfaces_.shared_pages(id);
+    if (pages)
+        pages->lease = std::move(retained);
+    return pages;
+}
+
 kernel_iokit::display::MethodResult Arm64DisplayResources::import_surface(
     AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
     std::uint32_t id, std::uint32_t output_capacity)
@@ -461,9 +474,7 @@ std::uint32_t Arm64DisplayResources::submit_swap(
             return abi::bad_argument;
         if (read_word(packet, transforms + index * 4U) != 0)
             return abi::unsupported;
-        if (!may_access_surface(pid, id))
-            return abi::not_found;
-        auto pages = surfaces_.shared_pages(id);
+        auto pages = retain_surface_pages(pid, id);
         if (!pages)
             return abi::not_found;
         if (!surface_is_32bit(pages->mapping.metadata.pixel_format))

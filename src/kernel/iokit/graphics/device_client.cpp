@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "device_client.hpp"
+#include "arm64_surface_resource.hpp"
 
 #include "../../mach/support.hpp"
 #include "foundation/address_space.hpp"
@@ -73,6 +74,9 @@ namespace {
     constexpr std::uint64_t arm64_arena_size =
         2 * AddressSpace64::user_page_size;
     constexpr std::uint32_t n51_device_mapping_reply_size = 0x160U;
+    // The N51 kernelcache maps GPU registers 0x00013200 and 0x00014100
+    // to this chip ID. Use this supported revision for the virtual G6430.
+    constexpr std::uint32_t n51_virtual_agx_chip_id = 0x01320403U;
     constexpr std::uint64_t maximum_memory_bytes = 512ULL * 1024U * 1024U;
 
     void word(std::vector<std::byte>& bytes, std::size_t offset,
@@ -181,8 +185,13 @@ MethodResult dispatch_arm64_device_method_locked(AddressSpace64& memory,
 {
     const auto client = state.iokit_connections.find(connection_object);
     if (client == state.iokit_connections.end() ||
-        client->second.type != arm64_device_connection_type || selector > 2 ||
         state.graphics_accelerator != GraphicsAcceleratorKind::PowerVrG6430)
+        return { iokit_abi::unsupported, { }, { } };
+    if (client->second.type == arm64_shared_connection_type)
+        return dispatch_arm64_surface_resource_locked(memory, state,
+            client->second.owner_pid, connection_object, selector, scalar_input,
+            inband_input, scalar_output_capacity, inband_output_capacity);
+    if (client->second.type != arm64_device_connection_type)
         return { iokit_abi::unsupported, { }, { } };
     if (!scalar_input.empty() || !inband_input.empty() ||
         scalar_output_capacity != 0)
@@ -227,6 +236,12 @@ MethodResult dispatch_arm64_device_method_locked(AddressSpace64& memory,
         result.resize(name_reply_size);
         string(result, 0, agx_g6430_service_class);
         break;
+    case 5:
+        if (arena == 0 || inband_output_capacity < sizeof(n51_virtual_agx_chip_id))
+            return { iokit_abi::bad_argument, { }, { } };
+        result.resize(sizeof(n51_virtual_agx_chip_id));
+        word(result, 0, n51_virtual_agx_chip_id);
+        break;
     default:
         return { iokit_abi::unsupported, { }, { } };
     }
@@ -241,6 +256,10 @@ void close_arm64_device_locked(AddressSpace64& memory, KernelSharedState& state,
         return;
     if (const auto arena = found->second.arm64_device_arena; arena != 0)
         static_cast<void>(memory.unmap(arena, arm64_arena_size));
+    for (const auto& [id, resource] : found->second.arm64_surfaces) {
+        static_cast<void>(id);
+        static_cast<void>(memory.unmap(resource.base, resource.size));
+    }
     state.iokit_graphics_connections.erase(found);
 }
 

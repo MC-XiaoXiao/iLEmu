@@ -26,6 +26,8 @@ public:
     [[nodiscard]] std::uint32_t next_swap_token() noexcept;
     [[nodiscard]] std::shared_ptr<SurfaceTransportLease> export_surface(
         std::uint32_t pid, std::uint32_t id) const;
+    [[nodiscard]] std::optional<SurfaceStore::SharedPages> retain_surface_pages(
+        std::uint32_t pid, std::uint32_t id) const;
     [[nodiscard]] kernel_iokit::display::MethodResult import_surface(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
         std::uint32_t id, std::uint32_t output_capacity);

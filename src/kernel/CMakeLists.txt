@@ -402,13 +402,15 @@ if(TARGET iLEmu::plist)
 endif()
 
 add_library(ilemu_kernel_iokit_graphics STATIC
+    iokit/graphics/arm64_surface_resource.cpp
     iokit/graphics/device_client.cpp
     iokit/graphics/service.cpp)
 add_library(iLEmu::kernel_iokit_graphics ALIAS
     ilemu_kernel_iokit_graphics)
 ilemu_configure_module(ilemu_kernel_iokit_graphics)
 target_link_libraries(ilemu_kernel_iokit_graphics PRIVATE
-    iLEmu::foundation)
+    iLEmu::foundation
+    iLEmu::kernel_iokit_display)
 
 add_library(ilemu_kernel_iokit_hid STATIC
     iokit/hid/arm64.cpp

@@ -993,8 +993,16 @@ struct KernelSharedState {
             std::uint32_t exposed_size { };
         };
 
+        struct Arm64SurfaceResource {
+            std::uint64_t base { };
+            std::uint64_t size { };
+            std::shared_ptr<SurfaceTransportLease> surface;
+        };
+
         std::map<std::uint32_t, MemoryMapping> memory_mappings;
         std::uint64_t arm64_device_arena { };
+        std::uint32_t next_arm64_resource_id { 1 };
+        std::map<std::uint32_t, Arm64SurfaceResource> arm64_surfaces;
         bool shared_created { };
         bool context_created { };
         // Connection object named by IOConnectAddClient.  The SGX shared
