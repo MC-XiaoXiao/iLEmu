@@ -44,6 +44,7 @@
 #include "mach/vm/arm64_transfer.hpp"
 #include "mach/vm/arm64_memory_entry.hpp"
 #include "mach/vm/arm64_purgable.hpp"
+#include "mach/vm/arm64_region.hpp"
 #include "mach/vm/arm64_remap.hpp"
 
 #include <algorithm>
@@ -302,6 +303,9 @@ namespace {
     {
         const auto id =
             read_little_word(request.bytes, header_identifier_offset);
+        if (id == vm_mig::arm64_region::identifier)
+            return vm_mig::arm64_region::dispatch_locked(
+                state, memory, process, request);
         if (vm_mig::arm64_transfer::handles(id))
             return vm_mig::arm64_transfer::dispatch_locked(state, request, id);
         if (vm_mig::arm64_memory_entry::handles(id))

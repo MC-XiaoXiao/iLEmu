@@ -97,6 +97,13 @@ public:
 
     [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
         std::uint64_t address) const;
+    struct MappingInfo {
+        MappingRegion region;
+        std::uint64_t backing_offset { };
+        bool shared { };
+    };
+    [[nodiscard]] std::optional<MappingInfo> user_mapping_at_or_after(
+        std::uint64_t address) const;
     [[nodiscard]] std::size_t resident_page_count() const;
     [[nodiscard]] static std::size_t resident_page_count(
         std::span<const AddressSpace64* const> spaces);

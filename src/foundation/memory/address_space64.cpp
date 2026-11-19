@@ -825,6 +825,44 @@ std::optional<AddressSpace64::MappingRegion> AddressSpace64::region_at_or_after(
     return mappings_->map.region_at_or_after(address);
 }
 
+std::optional<AddressSpace64::MappingInfo> AddressSpace64::user_mapping_at_or_after(
+    std::uint64_t address) const
+{
+    if (address >= user_address_end)
+        return std::nullopt;
+    const auto lock = lock_mappings();
+    auto region = mappings_->map.region_at_or_after(address);
+    if (!region || region->address >= user_address_end)
+        return std::nullopt;
+    region->end = std::min(region->end, user_address_end);
+    const auto point = std::max(address, region->address);
+    // Protection intervals may coalesce over distinct backing objects.
+    const auto clip_to_backing = [&](const auto& mappings) {
+        const auto next = mappings.upper_bound(point);
+        if (next != mappings.begin()) {
+            const auto previous = std::prev(next);
+            if (point < previous->second.end) {
+                region->address = std::max(region->address, previous->first);
+                region->end = std::min(region->end, previous->second.end);
+                return previous;
+            }
+            region->address = std::max(region->address, previous->second.end);
+        }
+        if (next != mappings.end())
+            region->end = std::min(region->end, next->first);
+        return mappings.end();
+    };
+    const auto file = clip_to_backing(mappings_->files);
+    const auto shared = clip_to_backing(mappings_->shared_mappings);
+    MappingInfo result { *region, 0, shared != mappings_->shared_mappings.end() };
+    if (file != mappings_->files.end()) {
+        result.backing_offset =
+            file->second.file_offset + region->address - file->first;
+        result.shared |= file->second.shared_vnode;
+    }
+    return result;
+}
+
 std::size_t AddressSpace64::resident_page_count() const
 {
     const auto lock = lock_mappings();
