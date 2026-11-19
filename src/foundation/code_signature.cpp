@@ -4,7 +4,9 @@
 #include "foundation/code_signature.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <limits>
+#include <utility>
 #include <openssl/evp.h>
 #if defined(ILEMU_HAS_LIBPLIST)
 #include <plist/plist.h>
@@ -232,19 +234,23 @@ std::optional<CodeSignature> CodeSignature::inspect(
     }
     // Embedded special slots (requirements, entitlements) are covered by the
     // directory too. External bundle resources are not executable pages.
+    std::vector<std::byte> entitlements;
     for (std::size_t i = 0; i < count; ++i) {
         const auto slot = be32(signature, 12 + i * 8);
         if (slot == 0 || slot > special_count)
             continue;
         const auto offset = be32(signature, 16 + i * 8);
-        if (!digest_matches(
-                signature.subspan(offset, be32(signature, offset + 4)),
+        const auto blob = signature.subspan(offset, be32(signature, offset + 4));
+        if (!digest_matches(blob,
                 directory.subspan(hash_offset - slot * hash_size, hash_size),
                 algorithm))
             return std::nullopt;
+        if (slot == 5U && be32(blob, 0) == 0xfade7171U)
+            entitlements.assign(blob.begin() + 8, blob.end());
     }
     CodeSignature result {
-        .hash = { }, .flags = be32(directory, 12), .identifier = { }
+        .hash = { }, .flags = be32(directory, 12), .identifier = { },
+        .entitlements = std::move(entitlements)
     };
     const auto identifier_offset = be32(directory, 20);
     if (identifier_offset < directory.size()) {
@@ -265,6 +271,24 @@ std::optional<CodeSignature> CodeSignature::inspect(
     std::copy_n(reinterpret_cast<const std::byte*>(digest.data()),
         result.hash.size(), result.hash.begin());
     return result;
+}
+
+PlatformTrustCache PlatformTrustCache::from_kernel_file(
+    const std::filesystem::path& path)
+{
+    constexpr auto maximum_kernel_size = 256 * 1024 * 1024;
+    std::ifstream file { path, std::ios::binary | std::ios::ate };
+    if (!file)
+        return { };
+    const auto size = file.tellg();
+    if (size <= 0 || size > maximum_kernel_size)
+        return { };
+    std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size())))
+        return { };
+    return from_kernel(bytes);
 }
 
 PlatformTrustCache PlatformTrustCache::from_kernel(

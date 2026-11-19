@@ -220,6 +220,8 @@ private:
     ReturnValue create_session();
     ReturnValue credential_call(std::uint32_t number, const Arguments& args);
     ReturnValue ptrace(const Arguments& args);
+    ReturnValue code_signing_operations(const Arguments& args,
+        bool require_audit_token);
     ReturnValue process_priority(std::uint32_t number, const Arguments& args);
     void publish_credentials_locked();
     ReturnValue get_login(std::uint64_t address, std::uint32_t length);

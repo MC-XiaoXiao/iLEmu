@@ -63,6 +63,27 @@ namespace {
     constexpr std::uint32_t bad_architecture = 86U;
     constexpr std::uint32_t carry_flag = 1U << 29U;
 
+    void publish_executable_metadata(KernelSharedState& state,
+        std::uint32_t pid, Arm64ProcessStart& image)
+    {
+        const std::lock_guard lock { state.mach_mutex };
+        auto& record = state.processes.at(pid);
+        record.executable_uuid = image.executable_uuid;
+        record.code_signing_flags = 0;
+        record.code_signing_identity.clear();
+        record.code_signature_entitlements.clear();
+        auto& signature = image.code_signature;
+        if (signature && state.platform_trust_cache &&
+            state.platform_trust_cache->contains(signature->hash)) {
+            // XNU retains this subset of CodeDirectory policy bits at exec.
+            constexpr auto executable_policy_flags = 0x00701300U;
+            record.code_signing_flags =
+                1U | (signature->flags & executable_policy_flags);
+            record.code_signing_identity = std::move(signature->identifier);
+            record.code_signature_entitlements = std::move(signature->entitlements);
+        }
+    }
+
     std::uint64_t counter_nanoseconds(std::uint64_t ticks)
     {
         return VirtualClock::counter_nanoseconds(ticks, counter_frequency);
@@ -180,7 +201,7 @@ namespace {
         std::uint32_t spawn(Arm64Process& parent,
             const Arm64ProcessRequest& request,
             std::unique_ptr<AddressSpace64> memory,
-            const Arm64ProcessStart& mapped);
+            Arm64ProcessStart& mapped);
         bool advance_to_next_thread_deadline();
         void wake_threads();
         void configure_kernel(Arm64Process& process);
@@ -256,7 +277,10 @@ namespace {
                 scheduler_.suspend_process(pid);
         };
         auto memory = std::make_unique<AddressSpace64>();
-        const auto mapped = load_arm64_process(*memory, options);
+        auto mapped = load_arm64_process(*memory, options);
+        shared_->platform_trust_cache.emplace(
+            PlatformTrustCache::from_kernel_file(options.rootfs.parent_path() /
+                                                 "firmware" / "kernelcache.macho"));
         initialize_arm64_commpage(*memory, options.device);
         auto process = std::make_unique<Arm64Process>(
             scheduler_, initial_pid, std::move(memory), initial_state(mapped));
@@ -267,7 +291,7 @@ namespace {
         record.command =
             std::filesystem::path(options.binary).filename().string();
         record.executable_path = options.binary;
-        record.executable_uuid = mapped.executable_uuid;
+        publish_executable_metadata(*shared_, initial_pid, mapped);
         record.arguments = options.initial_arguments();
         record.has_executed = true;
         process->threads.activate(0, process->cpu);
@@ -573,7 +597,7 @@ namespace {
 
     std::uint32_t Arm64Session::spawn(Arm64Process& parent,
         const Arm64ProcessRequest& request,
-        std::unique_ptr<AddressSpace64> memory, const Arm64ProcessStart& mapped)
+        std::unique_ptr<AddressSpace64> memory, Arm64ProcessStart& mapped)
     {
         if (next_pid_ <= initial_pid)
             return darwin::error::would_block;
@@ -596,11 +620,7 @@ namespace {
             if (inherited.error != 0)
                 return discard(inherited.error);
             child.kernel = std::move(inherited.kernel);
-            {
-                const std::lock_guard lock { shared_->mach_mutex };
-                shared_->processes.at(pid).executable_uuid =
-                    mapped.executable_uuid;
-            }
+            publish_executable_metadata(*shared_, pid, mapped);
             configure_kernel(child);
         } catch (const std::bad_alloc&) {
             return discard(darwin::error::no_memory);
@@ -745,11 +765,7 @@ namespace {
         shared_->arm64_display->retire_process(caller.process);
         kernel_iokit::hid::retire_arm64_input(*shared_, caller.process);
         parent.kernel->finish_exec(request);
-        {
-            const std::lock_guard lock { shared_->mach_mutex };
-            auto& record = shared_->processes.at(caller.process);
-            record.executable_uuid = mapped.executable_uuid;
-        }
+        publish_executable_metadata(*shared_, caller.process, mapped);
         scheduler_.replace_process_threads(
             caller, parent.kernel->task_base_priority());
         parent.threads.reset_after_exec(

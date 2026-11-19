@@ -169,6 +169,7 @@ public:
     {
         return stack_size_;
     }
+    [[nodiscard]] std::optional<CodeSignature> code_signature() const;
     // File offsets are relative to the selected slice or cache member.
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept
     {
@@ -200,6 +201,7 @@ private:
     std::optional<std::uint64_t> entry_point_;
     std::optional<std::uint64_t> thread_stack_pointer_;
     std::optional<std::uint64_t> stack_size_;
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> code_signature_range_;
 };
 
 class MachOImage {

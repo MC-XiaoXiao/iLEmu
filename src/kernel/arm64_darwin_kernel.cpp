@@ -1778,6 +1778,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return unmount_filesystem(args);
     case 167:
         return mount_filesystem(args);
+    case darwin::syscall::code_signing_operations:
+    case darwin::syscall::code_signing_audit_operations:
+        return code_signing_operations(
+            args, number == darwin::syscall::code_signing_audit_operations);
     case darwin::syscall::get_audit_address: {
         // Darwin auditinfo_addr_t uses the same fixed-width fields in LP64:
         // audit user, two masks, terminal identity, session ID, and flags.

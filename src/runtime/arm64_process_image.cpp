@@ -309,7 +309,8 @@ Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
         dyld ? std::optional { main_header } : std::nullopt);
     mappings.commit();
     return { entry, stack_pointer, main_header,
-        executable.uuid().value_or(std::array<std::byte, 16> { }) };
+        executable.uuid().value_or(std::array<std::byte, 16> { }),
+        executable.code_signature() };
 }
 
 } // namespace ilemu

@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -19,6 +20,7 @@ struct CodeSignature {
     CodeDirectoryHash hash;
     std::uint32_t flags;
     std::string identifier;
+    std::vector<std::byte> entitlements;
     // Validates the embedded directory and its executable page hashes.
     // Trust is determined separately by the firmware's trust cache.
     [[nodiscard]] static std::optional<CodeSignature> inspect(
@@ -38,6 +40,8 @@ public:
     // SHA1 suffixes. The leading byte is implicit in the bucket number.
     [[nodiscard]] static PlatformTrustCache from_kernel(
         std::span<const std::byte> kernel);
+    [[nodiscard]] static PlatformTrustCache from_kernel_file(
+        const std::filesystem::path& path);
     [[nodiscard]] bool contains(const CodeDirectoryHash& hash) const;
     [[nodiscard]] std::size_t size() const { return hashes_.size(); }
 

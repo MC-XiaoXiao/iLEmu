@@ -884,6 +884,14 @@ MachOImage64 MachOImage::parse_arm64_image(
             std::copy_n(command.begin() + 8U, image.uuid_->size(),
                 image.uuid_->begin());
             break;
+        case lc_code_signature:
+            if (size < 16U)
+                throw std::runtime_error { "truncated LC_CODE_SIGNATURE" };
+            if (!image_header_offset) {
+                image.code_signature_range_ = std::pair { read_u32(command, 8U),
+                    read_u32(command, 12U) };
+            }
+            break;
         default:
             if (!is_dylib_command(type))
                 break;
@@ -1427,6 +1435,18 @@ std::optional<CodeSignature> MachOImage::code_signature() const
     if (offset > bytes.size() || size > bytes.size() - offset)
         return std::nullopt;
     return CodeSignature::inspect(bytes.first(offset), bytes.subspan(offset, size));
+}
+
+std::optional<CodeSignature> MachOImage64::code_signature() const
+{
+    if (!code_signature_range_)
+        return std::nullopt;
+    const auto image = bytes();
+    const auto [offset, size] = *code_signature_range_;
+    if (offset > image.size() || size > image.size() - offset)
+        return std::nullopt;
+    return CodeSignature::inspect(
+        image.first(offset), image.subspan(offset, size));
 }
 
 std::span<const std::byte> MachOImage::byte_span() const noexcept

@@ -592,6 +592,7 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
     record.command =
         std::filesystem::path(request.image.path).filename().string();
     record.executable_path = request.image.path;
+    record.audit_identity_version = shared_state_->next_audit_identity_version++;
     record.arguments = request.image.arguments;
     record.environment = request.image.environment;
     publish_credentials_locked();

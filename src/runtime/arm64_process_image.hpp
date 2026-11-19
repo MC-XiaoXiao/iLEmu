@@ -8,7 +8,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 
+#include "foundation/code_signature.hpp"
 #include "foundation/process_image_request.hpp"
 
 namespace ilemu {
@@ -21,6 +23,7 @@ struct Arm64ProcessStart {
     std::uint64_t sp { };
     std::uint64_t main_header { };
     std::array<std::byte, 16> executable_uuid { };
+    std::optional<CodeSignature> code_signature;
 };
 
 [[nodiscard]] Arm64ProcessStart load_arm64_process(
