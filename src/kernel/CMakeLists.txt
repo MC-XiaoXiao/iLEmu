@@ -532,6 +532,8 @@ target_link_libraries(ilemu_kernel_mach_input PUBLIC
     iLEmu::mach)
 
 target_sources(ilemu_kernel PRIVATE
+    arm64_commpage.cpp
+    arm64_shared_region.cpp
     mach/support.cpp
     mach/ipc.cpp
     mach/kevent_receive.cpp
