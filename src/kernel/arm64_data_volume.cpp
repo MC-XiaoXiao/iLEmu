@@ -1716,12 +1716,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     if (descriptor_form && file->second.description->posix_shared_memory) {
         if (number != 201)
             return ReturnValue::failure(error::invalid_argument);
+        auto& object = *file->second.description->posix_shared_memory;
         if (const auto denied = bsd::sandbox::evaluate(seatbelt_label(),
-                { .operation = "ipc-posix-shm-write-data" }))
+                { .operation = "ipc-posix-shm-write-data",
+                    .posix_ipc_name = object.name }))
             return ReturnValue::failure(denied);
         return ReturnValue::failure(bsd::posix_shm::truncate(*shared_state_,
-            *file->second.description->posix_shared_memory,
-            file->second.status_flags, args[1], AddressSpace64::user_page_size));
+            object, file->second.status_flags, args[1], AddressSpace64::user_page_size));
     }
     if (number == 95) { // fsync does not change guest data or attributes.
         if (!memory_.flush_shared_file_descriptor(file->second.descriptor()))

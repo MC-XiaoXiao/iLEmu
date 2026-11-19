@@ -184,11 +184,13 @@ namespace {
     enum class Filter : std::uint8_t {
         Path = 0x01,
         FileMode = 0x04,
+        PosixIpcName = 0x05,
         GlobalName = 0x06,
         SignalTarget = 0x0e,
         UserClientClass = 0x11,
         InformationType = 0x22,
         PathRegex = 0x81,
+        ExtensionClassRegex = 0x98,
     };
 
     struct Rule {
@@ -248,7 +250,7 @@ std::shared_ptr<const SeatbeltProfile> SeatbeltProfile::decode_ios7(
 {
     if (operations.empty() || operations.size() > 512 ||
         operations.front() != "default" || bytes.size() < header_size ||
-        bytes.size() > 64U * 1024U || word(bytes, 0) != 1)
+        bytes.size() > 64U * 1024U || word(bytes, 0) > 1)
         return { };
     const auto first_rule = (header_size + 2 * operations.size() + node_size - 1) / node_size;
     const auto regex_table = word(bytes, 2);
@@ -303,6 +305,7 @@ std::shared_ptr<const SeatbeltProfile> SeatbeltProfile::decode_ios7(
             rule.miss = *miss;
             switch (rule.filter) {
             case Filter::Path:
+            case Filter::PosixIpcName:
             case Filter::GlobalName:
             case Filter::UserClientClass:
             case Filter::InformationType:
@@ -314,6 +317,7 @@ std::shared_ptr<const SeatbeltProfile> SeatbeltProfile::decode_ios7(
                     return { };
                 break;
             case Filter::PathRegex:
+            case Filter::ExtensionClassRegex:
                 if (rule.operand >= policy->regexes.size())
                     return { };
                 break;
@@ -374,6 +378,10 @@ Decision SeatbeltProfile::decide(const Request& request) const
             if (request.guest_path)
                 matched = regex_matches(policy_->regexes[rule.operand], *request.guest_path);
             break;
+        case Filter::ExtensionClassRegex:
+            if (request.extension_class && request.extension_class->size() < maximum_path)
+                matched = regex_matches(policy_->regexes[rule.operand], *request.extension_class);
+            break;
         case Filter::FileMode:
             if (request.file_mode)
                 matched = (*request.file_mode & rule.operand) == rule.operand;
@@ -382,6 +390,9 @@ Decision SeatbeltProfile::decide(const Request& request) const
             break;
         case Filter::GlobalName:
             matched = match_string(request.global_name, rule);
+            break;
+        case Filter::PosixIpcName:
+            matched = match_string(request.posix_ipc_name, rule);
             break;
         case Filter::UserClientClass:
             matched = match_string(request.user_client_class, rule);

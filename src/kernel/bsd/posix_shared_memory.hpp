@@ -25,6 +25,7 @@ struct PosixSharedMemoryObject {
     // XNU permits only one allocation. A zero-sized allocation still
     // prevents later ftruncate or shm_open(O_TRUNC).
     std::optional<std::uint64_t> extent;
+    std::string name;
 
     [[nodiscard]] bool permits(const ProcessContext& process,
         std::uint32_t requested) const
@@ -81,17 +82,20 @@ namespace posix_shm {
                 if ((options & flags::create) == 0)
                     return { nullptr, error::no_entry };
                 if (const auto denied = sandbox::evaluate(
-                        label, { .operation = "ipc-posix-shm-write-create" }))
+                        label, { .operation = "ipc-posix-shm-write-create",
+                                   .posix_ipc_name = name }))
                     return { nullptr, denied };
             } else {
                 if (access != flags::write_only) {
                     if (const auto denied = sandbox::evaluate(
-                            label, { .operation = "ipc-posix-shm-read-data" }))
+                            label, { .operation = "ipc-posix-shm-read-data",
+                                       .posix_ipc_name = name }))
                         return { nullptr, denied };
                 }
                 if (access != flags::read_only || (options & flags::truncate) != 0) {
                     if (const auto denied = sandbox::evaluate(
-                            label, { .operation = "ipc-posix-shm-write-data" }))
+                            label, { .operation = "ipc-posix-shm-write-data",
+                                       .posix_ipc_name = name }))
                         return { nullptr, denied };
                 }
             }
@@ -118,7 +122,7 @@ namespace posix_shm {
                 seed.empty() ? process.effective_gid : 0U,
                 seed.empty() ? (mode & 0777U & ~process.file_creation_mask)
                              : 0444U, std::make_shared<SharedAnonymousPages>(),
-                std::nullopt });
+                std::nullopt, name });
         if (!seed.empty()) {
             object->extent = (seed.size() + seed_mask) & ~seed_mask;
             for (std::size_t offset = 0; offset < seed.size();) {
@@ -134,7 +138,8 @@ namespace posix_shm {
     }
 
     inline std::uint32_t unlink(KernelSharedState& state,
-        const ProcessContext& process, std::string name)
+        const ProcessContext& process, std::string name,
+        const std::shared_ptr<const sandbox::SeatbeltProfile>& label = { })
     {
         if (const auto code = name_error(name))
             return code;
@@ -143,6 +148,9 @@ namespace posix_shm {
         const auto found = objects.find(name);
         if (found == objects.end())
             return error::no_entry;
+        if (const auto denied = sandbox::evaluate(label,
+                { .operation = "ipc-posix-shm-write-unlink", .posix_ipc_name = name }))
+            return denied;
         if (found->second->owner != process.effective_uid &&
             !found->second->permits(process, 2U))
             return error::permission_denied;

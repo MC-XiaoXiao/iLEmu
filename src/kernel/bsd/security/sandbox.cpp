@@ -219,7 +219,8 @@ void configure_arm64_enforcement_locked(KernelSharedState& state)
 }
 
 std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& state,
-    std::uint32_t caller, std::uint64_t argument, const std::filesystem::path& rootfs)
+    std::uint32_t caller, std::uint64_t argument, const std::filesystem::path& rootfs,
+    std::string_view* installed_name)
 {
     namespace error = darwin::error;
     constexpr std::size_t name_limit = 1024;
@@ -232,7 +233,8 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
         return error::bad_address;
     if (name->empty() || read_slot(raw, 1) != 0 || read_slot(raw, 2) != 0)
         return error::invalid_argument;
-    if (*name != "mDNSResponder")
+    const auto* identity = ios7_named_profile(*name);
+    if (!identity)
         return error::no_syscall;
 
     std::uint32_t generation;
@@ -249,12 +251,12 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
                 !state.platform_trust_cache)
                 return error::no_syscall;
             if (found->second.seatbelt_profile ||
-                !code_identity(found->second, "com.apple.mDNSResponder"))
+                !code_identity(found->second, identity->signing_identifier))
                 return error::operation_not_permitted;
             generation = found->second.audit_identity_version;
             trust = state.platform_trust_cache;
         }
-        auto profile = load_ios7_mdns_profile(rootfs, *trust);
+        auto profile = load_ios7_named_profile(rootfs, *trust, identity->name);
         if (!profile)
             return error::invalid_argument;
         const auto execution = profile->decide({ .operation = "load-unsigned-code" });
@@ -271,6 +273,8 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
         if (execution == Decision::Deny)
             memory.require_verified_execution(true);
         found->second.seatbelt_profile = std::move(profile);
+        if (installed_name)
+            *installed_name = identity->name;
         return 0;
     } catch (const std::bad_alloc&) {
         return error::no_memory;

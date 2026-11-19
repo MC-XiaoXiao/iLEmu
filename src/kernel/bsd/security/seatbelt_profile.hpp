@@ -21,6 +21,8 @@ struct Request {
     std::optional<std::string_view> user_client_class { };
     std::optional<bool> signal_self { };
     std::optional<std::string_view> information_type { };
+    std::optional<std::string_view> posix_ipc_name { };
+    std::optional<std::string_view> extension_class { };
 };
 
 class SeatbeltProfile {

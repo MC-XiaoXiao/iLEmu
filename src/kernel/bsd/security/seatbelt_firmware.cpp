@@ -21,8 +21,6 @@ namespace {
     constexpr std::size_t kernel_size = 17'117'184;
     constexpr std::string_view kernel_digest =
         "36b711a7efe3c40c341afc4ea14a4cdc700c8f0da3c90ae12aa72abac197ba90";
-    constexpr std::string_view mdns_digest =
-        "7817b2bc87e90e9bde7bffb770ec8050cbd439908685c1c1a20d6d423c49f80c";
     constexpr std::size_t kernel_names = 0xaf2548;
     constexpr std::size_t second_kernel_names = 0xaf28d8;
     constexpr std::size_t operation_count =
@@ -32,6 +30,27 @@ namespace {
     constexpr std::uint64_t daemon_names = 0x10000cad0ULL;
     constexpr std::uint64_t daemon_descriptors = 0x10000ccd0ULL;
     constexpr std::size_t daemon_profile_count = 63;
+
+    struct FirmwareProfile {
+        FirmwareProfileIdentity identity;
+        std::size_t size;
+        std::string_view digest;
+    };
+
+    constexpr std::array profiles {
+        FirmwareProfile { { "mDNSResponder", "com.apple.mDNSResponder" }, 4058,
+            "7817b2bc87e90e9bde7bffb770ec8050cbd439908685c1c1a20d6d423c49f80c" },
+        FirmwareProfile { { "com.apple.tccd", "com.apple.tccd" }, 1283,
+            "420eda765e7e1519ab0a459a11c69e3c7799f8ae38e95049beb508f2c046d7fd" },
+    };
+
+    const FirmwareProfile* firmware_profile(std::string_view name)
+    {
+        const auto found = std::ranges::find_if(profiles, [name](const auto& entry) {
+            return entry.identity.name == name;
+        });
+        return found == profiles.end() ? nullptr : &*found;
+    }
 
     std::optional<std::uint64_t> read_pointer(
         std::span<const std::byte> data, std::uint64_t offset)
@@ -79,7 +98,8 @@ namespace {
         return { };
     }
 
-    std::span<const std::byte> named_policy(const MachOImage64& daemon)
+    std::span<const std::byte> named_policy(const MachOImage64& daemon,
+        const FirmwareProfile& profile)
     {
         constexpr std::size_t width = sizeof(std::uint64_t);
         const auto name_pointers =
@@ -91,7 +111,7 @@ namespace {
             if (!pointer)
                 return { };
             const auto name = read_name(file_range(daemon, *pointer, 128), 0);
-            if (name != "mDNSResponder")
+            if (name != profile.identity.name)
                 continue;
             const auto descriptor = read_pointer(descriptors, index * width);
             if (!descriptor)
@@ -99,17 +119,27 @@ namespace {
             const auto record = file_range(daemon, *descriptor, width * 2);
             const auto address = read_pointer(record, 0);
             const auto size = read_pointer(record, width);
-            if (!address || size != 4058)
+            if (!address || size != profile.size)
                 return { };
-            return file_range(daemon, *address, static_cast<std::size_t>(*size));
+            return file_range(daemon, *address, profile.size);
         }
         return { };
     }
 } // namespace
 
-std::shared_ptr<const SeatbeltProfile> load_ios7_mdns_profile(
-    const std::filesystem::path& rootfs, const PlatformTrustCache& trust)
+const FirmwareProfileIdentity* ios7_named_profile(std::string_view name)
 {
+    const auto* profile = firmware_profile(name);
+    return profile ? &profile->identity : nullptr;
+}
+
+std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(
+    const std::filesystem::path& rootfs, const PlatformTrustCache& trust,
+    std::string_view name)
+{
+    const auto* expected = firmware_profile(name);
+    if (!expected)
+        return { };
     const auto path = rootfs.parent_path() / "firmware" / "kernelcache.macho";
     std::ifstream file { path, std::ios::binary | std::ios::ate };
     if (!file || file.tellg() != kernel_size)
@@ -127,10 +157,10 @@ std::shared_ptr<const SeatbeltProfile> load_ios7_mdns_profile(
         const auto second = read_pointer(kernel, second_kernel_names + offset);
         if (!first || first != second || *first < kernel_address_to_file)
             return { };
-        const auto name = read_name(kernel, *first - kernel_address_to_file);
-        if (!name)
+        const auto operation = read_name(kernel, *first - kernel_address_to_file);
+        if (!operation)
             return { };
-        operations[index] = *name;
+        operations[index] = *operation;
     }
 
     const auto daemon = MachOImage::parse_arm64(
@@ -139,8 +169,8 @@ std::shared_ptr<const SeatbeltProfile> load_ios7_mdns_profile(
     if (!signature || signature->identifier != "com.apple.sandboxd" ||
         !trust.contains(signature->hash))
         return { };
-    const auto profile = named_policy(daemon);
-    if (profile.empty() || sha256(profile).hex() != mdns_digest)
+    const auto profile = named_policy(daemon, *expected);
+    if (profile.empty() || sha256(profile).hex() != expected->digest)
         return { };
     return SeatbeltProfile::decode_ios7(profile, operations);
 }

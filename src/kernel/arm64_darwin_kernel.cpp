@@ -625,7 +625,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         } else {
             if (const auto& object = found->second.description->posix_shared_memory) {
                 if (const auto denied = bsd::sandbox::evaluate(label,
-                        { .operation = "ipc-posix-shm-read-metadata" }))
+                        { .operation = "ipc-posix-shm-read-metadata",
+                            .posix_ipc_name = object->name }))
                     return ReturnValue::failure(denied);
                 const std::lock_guard lock { shared_state_->filesystem_mutex };
                 status.st_mode = object->mode;
@@ -1007,7 +1008,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
     if (shared_object) {
         const auto label = seatbelt_label();
         if (const auto denied = bsd::sandbox::evaluate(label,
-                { .operation = "ipc-posix-shm-read-data" }))
+                { .operation = "ipc-posix-shm-read-data",
+                    .posix_ipc_name = shared_object->name }))
             return ReturnValue::failure(denied);
         auto access = bsd_vm::Protection { shared_state_->darwin_version }
             .file_mapping(permissions, found->second.status_flags,
@@ -1016,7 +1018,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
         if (access.error)
             return ReturnValue::failure(access.error);
         if (const auto denied = bsd::sandbox::evaluate(label,
-                { .operation = "ipc-posix-shm-write-data" })) {
+                { .operation = "ipc-posix-shm-write-data",
+                    .posix_ipc_name = shared_object->name })) {
             if (has_permission(permissions, MemoryPermission::Write))
                 return ReturnValue::failure(denied);
             access.attributes.maximum_permissions = MemoryPermission::Read;
@@ -1098,13 +1101,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::posix_shared_memory(
     if (!name)
         return ReturnValue::failure(error::bad_address);
     const auto label = seatbelt_label();
-    if (number == 267) {
-        if (const auto denied = bsd::sandbox::evaluate(label,
-                { .operation = "ipc-posix-shm-write-unlink" }))
-            return ReturnValue::failure(denied);
+    if (number == 267)
         return ReturnValue::failure(
-            bsd::posix_shm::unlink(*shared_state_, *process_, *name));
-    }
+            bsd::posix_shm::unlink(*shared_state_, *process_, *name, label));
 
     const auto fd = available_descriptor();
     if (fd < 0)
@@ -2302,11 +2301,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             if (operation == bsd::sandbox::register_container_operation)
                 return set_container_path(args[2]);
             if (operation == bsd::sandbox::named_profile_operation) {
+                std::string_view profile;
                 const auto result = bsd::sandbox::install_named_arm64(
-                    memory_, *shared_state_, pid(), args[2], rootfs_);
+                    memory_, *shared_state_, pid(), args[2], rootfs_, &profile);
                 if (result == 0)
-                    output_.line("[security] applied stock ARM64 Seatbelt profile mDNSResponder pid=" +
-                        std::to_string(pid()));
+                    output_.line("[security] applied stock ARM64 Seatbelt profile " +
+                        std::string(profile) + " pid=" + std::to_string(pid()));
                 return ReturnValue::failure(result);
             }
             if (operation == bsd::sandbox::check_operation) {

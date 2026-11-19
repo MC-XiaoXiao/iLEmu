@@ -64,9 +64,16 @@ void configure_arm64_enforcement_locked(KernelSharedState& state);
     std::span<const AuditToken> authenticated_senders = { });
 [[nodiscard]] std::uint32_t install_named_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
-    const std::filesystem::path& rootfs);
-[[nodiscard]] std::shared_ptr<const SeatbeltProfile> load_ios7_mdns_profile(
-    const std::filesystem::path& rootfs, const PlatformTrustCache& trust);
+    const std::filesystem::path& rootfs, std::string_view* installed_name = nullptr);
+struct FirmwareProfileIdentity {
+    std::string_view name;
+    std::string_view signing_identifier;
+};
+
+[[nodiscard]] const FirmwareProfileIdentity* ios7_named_profile(std::string_view name);
+[[nodiscard]] std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(
+    const std::filesystem::path& rootfs, const PlatformTrustCache& trust,
+    std::string_view name);
 
 } // namespace bsd::sandbox
 } // namespace ilemu
