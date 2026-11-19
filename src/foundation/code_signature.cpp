@@ -61,6 +61,27 @@ namespace {
                std::equal(expected.begin(), expected.end(),
                    reinterpret_cast<const std::byte*>(digest.data()));
     }
+
+    bool contiguous_scatter(std::span<const std::byte> directory,
+        std::uint32_t offset, std::uint32_t code_slots)
+    {
+        constexpr std::size_t entry_size = 24U;
+        if (offset < 48U || directory.size() < entry_size)
+            return false;
+        std::uint32_t covered_pages = 0;
+        for (std::size_t entry = offset; entry <= directory.size() - entry_size;
+            entry += entry_size) {
+            const auto count = be32(directory, entry);
+            if (count == 0U)
+                return covered_pages != 0U;
+            if (be32(directory, entry + 4U) != covered_pages ||
+                count > code_slots - covered_pages) {
+                return false;
+            }
+            covered_pages += count;
+        }
+        return false;
+    }
 }
 
 std::optional<std::uint64_t> CodeSignature::covered_end_offset(
@@ -82,8 +103,8 @@ std::optional<std::uint64_t> CodeSignature::covered_end_offset(
             return std::nullopt;
         const auto directory = signature.subspan(offset);
         const auto directory_size = be32(directory, 4U);
-        if (be32(directory, 0U) != 0xfade0c02U ||
-            directory_size < 44U || directory_size > directory.size())
+        if (be32(directory, 0U) != 0xfade0c02U || directory_size < 44U ||
+            directory_size > directory.size())
             return std::nullopt;
         const auto version = be32(directory, 8U);
         const auto hash_offset = be32(directory, 16U);
@@ -112,8 +133,8 @@ std::optional<std::uint64_t> CodeSignature::covered_end_offset(
                 bool terminated = false;
                 std::uint32_t scattered_pages = 0U;
                 for (std::size_t entry = scatter_offset;
-                     entry <= directory_size - scatter_entry_size;
-                     entry += scatter_entry_size) {
+                    entry <= directory_size - scatter_entry_size;
+                    entry += scatter_entry_size) {
                     const auto count = be32(directory, entry);
                     if (count == 0U) {
                         terminated = true;
@@ -128,8 +149,8 @@ std::optional<std::uint64_t> CodeSignature::covered_end_offset(
             }
         }
         const auto page_size = std::uint64_t { 1 } << page_shift;
-        if (code_limit > std::numeric_limits<std::uint64_t>::max() -
-                             (page_size - 1U))
+        if (code_limit >
+            std::numeric_limits<std::uint64_t>::max() - (page_size - 1U))
             return std::nullopt;
         if (code_slots != (code_limit + page_size - 1U) / page_size)
             return std::nullopt;
@@ -139,7 +160,8 @@ std::optional<std::uint64_t> CodeSignature::covered_end_offset(
 }
 
 std::optional<CodeSignature> CodeSignature::inspect(
-    std::span<const std::byte> image, std::span<const std::byte> signature)
+    std::span<const std::byte> image, std::span<const std::byte> signature,
+    bool allow_contiguous_scatter)
 {
     if (signature.size() < 12 || be32(signature, 0) != 0xfade0cc0U)
         return std::nullopt;
@@ -173,17 +195,29 @@ std::optional<CodeSignature> CodeSignature::inspect(
                             : (hash_type == 2 || hash_type == 3) ? EVP_sha256()
                                                                  : nullptr;
     const auto expected_size = hash_type == 2 ? 32U : 20U;
-    // Scatter directories need a different page mapping; never treat them as
-    // a contiguous signature. The extended 64-bit code limit is unnecessary
-    // for this 32-bit loader and is likewise rejected when selected.
+    // The currently supported images use the 32-bit CodeDirectory size limit.
     if (!algorithm || hash_size != expected_size || page_shift > 30 ||
         code_limit == 0 || code_limit > image.size() ||
-        (version >= 0x20100 &&
-            (directory.size() < 48 || be32(directory, 44) != 0)) ||
         code_limit == 0xffffffffU || hash_offset > directory.size() ||
         special_count > hash_offset / hash_size ||
         page_count > (directory.size() - hash_offset) / hash_size)
         return std::nullopt;
+    if (version >= 0x20100U) {
+        if (directory.size() < 48U)
+            return std::nullopt;
+        const auto scatter_offset = be32(directory, 44U);
+        if (scatter_offset != 0U) {
+            // Early dyld caches list the mapped prefix in the scatter table.
+            // The CodeDirectory still hashes every file page up to codeLimit,
+            // including the local symbols outside those mappings.
+            const auto hashes_begin = hash_offset - special_count * hash_size;
+            if (!allow_contiguous_scatter ||
+                !contiguous_scatter(directory.first(hashes_begin),
+                    scatter_offset, page_count)) {
+                return std::nullopt;
+            }
+        }
+    }
     const std::size_t page_size =
         page_shift == 0 ? code_limit : std::size_t { 1 } << page_shift;
     if (page_count != (code_limit + page_size - 1) / page_size)
@@ -215,7 +249,8 @@ std::optional<CodeSignature> CodeSignature::inspect(
     const auto identifier_offset = be32(directory, 20);
     if (identifier_offset < directory.size()) {
         const auto identifier = directory.subspan(identifier_offset);
-        const auto end = std::find(identifier.begin(), identifier.end(), std::byte { 0 });
+        const auto end =
+            std::find(identifier.begin(), identifier.end(), std::byte { 0 });
         if (end != identifier.end())
             result.identifier.assign(
                 reinterpret_cast<const char*>(identifier.data()),
@@ -266,8 +301,8 @@ PlatformTrustCache PlatformTrustCache::from_kernel(
             for (unsigned j = 0; j < word(base + bucket * 4); ++j, ++index) {
                 CodeDirectoryHash hash;
                 hash[0] = static_cast<std::byte>(bucket);
-                std::copy_n(
-                    kernel.subspan(data + index * 19, 19).begin(), 19, hash.begin() + 1);
+                std::copy_n(kernel.subspan(data + index * 19, 19).begin(), 19,
+                    hash.begin() + 1);
                 if (!hashes.empty() && hash <= hashes.back()) {
                     valid = false;
                     break;

@@ -550,6 +550,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         const auto signature_size = memory_.read64(args[2] + 16U);
         if (!start || !signature_offset || !signature_size)
             return ReturnValue::failure(error::bad_address);
+        constexpr std::uint64_t max_signature_size = 2560U * 1024U;
+        if (*signature_size > max_signature_size)
+            return ReturnValue::failure(error::argument_list_too_long);
 
         struct stat status { };
         if (::fstat(file.descriptor, &status) < 0)
@@ -557,9 +560,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         if (!S_ISREG(status.st_mode) || status.st_size < 0)
             return ReturnValue::failure(error::invalid_argument);
         const auto size = static_cast<std::uint64_t>(status.st_size);
-        if (*start > size || *signature_offset > size - *start ||
-            *signature_size > size - *start - *signature_offset || size == 0 ||
+        if (*start > size || *signature_offset >= size - *start || size == 0 ||
             size > std::numeric_limits<std::size_t>::max())
+            return ReturnValue::failure(error::invalid_argument);
+        const auto available = size - *start - *signature_offset;
+        // dyld's signature mapping rounds its length to the cache's 4K page
+        // boundary. Accept missing EOF padding only within that final page.
+        constexpr auto file_page_mask = AddressSpace64::page_size - 1U;
+        const auto eof_padding = (0U - size) & file_page_mask;
+        if (*signature_size > available + eof_padding)
             return ReturnValue::failure(error::invalid_argument);
         const auto mapping = ::mmap(nullptr, static_cast<std::size_t>(size),
             PROT_READ, MAP_PRIVATE, file.descriptor, 0);
@@ -570,8 +579,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         const auto image = file_data.subspan(static_cast<std::size_t>(*start));
         const auto signature =
             image.subspan(static_cast<std::size_t>(*signature_offset),
-                static_cast<std::size_t>(*signature_size));
-        const auto verified = CodeSignature::inspect(image, signature);
+                static_cast<std::size_t>(std::min(*signature_size, available)));
+        const auto verified = CodeSignature::inspect(
+            image, signature, /*allow_contiguous_scatter=*/true);
         ::munmap(mapping, static_cast<std::size_t>(size));
         return verified ? ReturnValue { }
                         : ReturnValue::failure(error_bad_executable);

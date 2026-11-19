@@ -22,7 +22,8 @@ struct CodeSignature {
     // Validates the embedded directory and its executable page hashes.
     // Trust is determined separately by the firmware's trust cache.
     [[nodiscard]] static std::optional<CodeSignature> inspect(
-        std::span<const std::byte> image, std::span<const std::byte> signature);
+        std::span<const std::byte> image, std::span<const std::byte> signature,
+        bool allow_contiguous_scatter = false);
     // Return the page-rounded extent covered by a structurally valid embedded
     // CodeDirectory, relative to the start of its image.
     [[nodiscard]] static std::optional<std::uint64_t> covered_end_offset(
