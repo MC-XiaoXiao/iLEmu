@@ -153,8 +153,6 @@ void FileIoQueue::subscribe_host()
 }
 void FileIoQueue::service_completions()
 {
-    if (!completions_->pending())
-        return;
     for (const auto token : completions_->take()) {
         if (token.generation != generation_)
             continue;

@@ -27,8 +27,6 @@ void CompatibilityKernel::service_host_wait_completions()
 {
     for (const auto object : shared_state_->io_events->take())
         shared_state_->waitq.notify({ WaitKind::SocketRead, object });
-    if (!host_completions_->pending())
-        return;
     for (const auto token : host_completions_->take()) {
         auto& record = *thread_waits_[token.processor];
         if (record.generation != token.generation || record.result != WaitResult::Waiting)

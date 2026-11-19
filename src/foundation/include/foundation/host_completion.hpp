@@ -42,6 +42,8 @@ public:
     }
     [[nodiscard]] std::vector<HostCompletionToken> take()
     {
+        if (!pending())
+            return {};
         std::lock_guard lock { mutex_ };
         std::vector<HostCompletionToken> result;
         result.swap(pending_);

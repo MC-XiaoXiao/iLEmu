@@ -34,7 +34,7 @@ public:
         if (!posted_.insert(object).second)
             return;
         pending_.push_back(object);
-        pending_count_.store(pending_.size(), std::memory_order_release);
+        update_work_locked();
         if (wake_)
             wake_();
     }
@@ -46,39 +46,62 @@ public:
             deadlines_.upsert(object, *deadline);
         else
             deadlines_.erase(object);
-        if (previous != deadlines_.next_deadline() && wake_)
-            wake_();
+        if (previous != deadlines_.next_deadline()) {
+            update_work_locked();
+            if (wake_)
+                wake_();
+        }
     }
     [[nodiscard]] bool pending() const
     {
-        return pending_count_.load(std::memory_order_acquire) != 0;
+        return (work_.load(std::memory_order_acquire) & posted_events) != 0;
     }
     [[nodiscard]] std::optional<Clock::time_point> next_deadline() const
     {
+        if ((work_.load(std::memory_order_acquire) & scheduled_deadlines) == 0)
+            return std::nullopt;
         std::lock_guard lock { mutex_ };
         return deadlines_.next_deadline();
     }
     std::vector<std::uint64_t> take()
     {
+        if (work_.load(std::memory_order_acquire) == 0)
+            return {};
         std::lock_guard lock { mutex_ };
-        for (const auto object : deadlines_.keys_due(Clock::now())) {
-            deadlines_.erase(object);
-            if (posted_.insert(object).second)
-                pending_.push_back(object);
+        if (deadlines_.size() != 0) {
+            for (const auto object : deadlines_.keys_due(Clock::now())) {
+                deadlines_.erase(object);
+                if (posted_.insert(object).second)
+                    pending_.push_back(object);
+            }
         }
+        if (pending_.empty())
+            return {};
         std::vector<std::uint64_t> result;
         result.swap(pending_);
         posted_.clear();
-        pending_count_.store(0, std::memory_order_release);
+        update_work_locked();
         return result;
     }
 
 private:
+    static constexpr unsigned posted_events = 1U;
+    static constexpr unsigned scheduled_deadlines = 2U;
+
+    // Publish both sources together before waking the serial event consumer.
+    void update_work_locked()
+    {
+        const unsigned work = (pending_.empty() ? 0U : posted_events) |
+            (deadlines_.size() == 0 ? 0U : scheduled_deadlines);
+        if (work != work_.load(std::memory_order_relaxed))
+            work_.store(work, std::memory_order_release);
+    }
+
     mutable std::mutex mutex_;
     std::vector<std::uint64_t> pending_;
     std::unordered_set<std::uint64_t> posted_;
     DeadlineQueue<std::uint64_t, Clock::time_point> deadlines_;
-    std::atomic<std::size_t> pending_count_ { };
+    std::atomic<unsigned> work_ { };
     std::function<void()> wake_;
 };
 
