@@ -5,17 +5,21 @@
 #include "arm64_session.hpp"
 
 #include "arm64_process_image.hpp"
+#include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
 #include "kernel/arm64_commpage.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "kernel/kernel_shared_state.hpp"
+#include "mach/xnu_scheduler.hpp"
 #include "runtime/boot_options.hpp"
 #include "runtime/session_host.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <iomanip>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -90,17 +94,28 @@ namespace {
 
 } // namespace
 
-void run_arm64_session(
-    const BootOptions& options, SessionHost& host, Output& output)
+void run_arm64_session(const BootOptions& options,
+    const DarwinConfiguration& configuration, SessionHost& host, Output& output)
 {
     AddressSpace64 memory;
     const auto process = load_arm64_process(memory, options);
     initialize_arm64_commpage(memory, options.device);
-    Arm64DarwinKernel kernel { memory, output, options.rootfs };
+    auto kernel_state = std::make_shared<KernelSharedState>(
+        configuration.version, configuration.identity.operating_system_release,
+        configuration.version_name);
+    kernel_state->darwin_kernel_identity = configuration.identity;
+    Arm64DarwinKernel kernel { memory, output, options.rootfs, kernel_state,
+        { }, options.device };
     Cpu64 cpu { memory };
     auto& state = cpu.state();
     state.pc = process.pc;
     state.sp = process.sp;
+
+    const auto clock_hz = options.device.processor.frequency_hz();
+    XnuScheduler scheduler { clock_hz / xnu::scheduler::default_preemption_rate,
+        clock_hz / xnu::scheduler::scheduler_ticks_per_second, 1, clock_hz };
+    constexpr XnuThreadId initial_thread { 1U, 0U };
+    scheduler.register_thread(initial_thread);
 
     std::ostringstream startup;
     startup << "[boot] architecture=arm64 product="
@@ -113,9 +128,15 @@ void run_arm64_session(
     std::optional<SupervisorCall> last_svc;
     while ((!options.ticks || ticks < *options.ticks) &&
            !host.stop_requested() && !kernel.exited()) {
+        const auto slice = scheduler.choose_next();
+        if (!slice)
+            throw std::runtime_error {
+                "ARM64 scheduler has no runnable thread"
+            };
+        const auto slice_limit = std::min(run_quantum, slice->tick_budget);
         const auto quantum = options.ticks
-                                 ? std::min(run_quantum, *options.ticks - ticks)
-                                 : run_quantum;
+                                 ? std::min(slice_limit, *options.ticks - ticks)
+                                 : slice_limit;
         const auto result = cpu.run(quantum);
         ticks += result.ticks_consumed;
         if (result.fault || result.exception ||
@@ -130,6 +151,9 @@ void run_arm64_session(
             };
             kernel.dispatch(cpu, *result.svc);
         }
+        scheduler.complete_slice(slice->thread, result.ticks_consumed,
+            kernel.exited() ? XnuSliceCompletion::Terminate
+                            : XnuSliceCompletion::Continue);
     }
 
     std::ostringstream stopped;

@@ -210,7 +210,7 @@ void EmulatorSession::run()
             RootfsPathResolver { options.rootfs }.resolve(options.binary);
         if (select_process_image_abi(binary, guest_architecture) ==
             ProcessImageAbi::Arm64) {
-            run_arm64_session(options, host, output);
+            run_arm64_session(options, darwin_configuration, host, output);
             return;
         }
     }
