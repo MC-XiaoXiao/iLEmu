@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/code_signature.hpp"
 #include "foundation/cpu64.hpp"
@@ -11,7 +12,11 @@
 #include "foundation/rootfs_path_resolver.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_sysctl.hpp"
+#include "kernel/kernel_mach_task_identity.hpp"
+#include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_clock_abi.hpp"
+#include "mach/port/lifecycle.hpp"
+#include "mach/support.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -23,6 +28,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <type_traits>
@@ -58,6 +64,30 @@ namespace {
     constexpr std::uint64_t guest_page_size = 16U * 1024U;
     constexpr std::uint64_t page_mask = guest_page_size - 1U;
     using darwin::mach::clock::nanoseconds_per_second;
+
+    std::shared_ptr<KernelSharedState> make_kernel_state(
+        const std::filesystem::path& rootfs)
+    {
+        auto config = resolve_darwin_configuration(rootfs);
+        if (config.identity.build_version == "11A470a") {
+            config.identity.version =
+                "Darwin Kernel Version 14.0.0: "
+                "Mon Sep  9 20:56:02 PDT 2013; "
+                "root:xnu-2423.1.74~2/RELEASE_ARM64_S5L8960X";
+        }
+        auto state = std::make_shared<KernelSharedState>(config.version,
+            config.identity.operating_system_release, config.version_name);
+        state->darwin_kernel_identity = std::move(config.identity);
+        return state;
+    }
+
+    const DeviceModel& default_arm64_device()
+    {
+        const auto device = DeviceModel::find("iPhone6,1");
+        if (!device)
+            throw std::logic_error("missing iPhone6,1 device profile");
+        return *device;
+    }
 
     std::uint64_t nanoseconds_to_ticks(
         std::uint64_t nanoseconds, std::uint64_t frequency)
@@ -183,18 +213,81 @@ namespace {
 
 Arm64DarwinKernel::Arm64DarwinKernel(
     AddressSpace64& memory, Output& output, std::filesystem::path rootfs)
+    : Arm64DarwinKernel(
+          memory, output, std::move(rootfs), default_arm64_device())
+{
+}
+
+Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
+    std::filesystem::path rootfs, const DeviceModel& device)
+    : Arm64DarwinKernel(memory, output, rootfs, make_kernel_state(rootfs),
+          ProcessContext { }, device)
+{
+}
+
+Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
+    std::filesystem::path rootfs,
+    std::shared_ptr<KernelSharedState> shared_state, ProcessContext process,
+    const DeviceModel& device)
     : memory_ { memory }
     , output_ { output }
     , rootfs_ { std::filesystem::canonical(std::move(rootfs)) }
+    , device_ { device }
+    , hfs_volumes_ { rootfs_, device_.memory.storage_bytes }
+    , hfs_metadata_ { rootfs_ }
     , shared_region_ { memory }
+    , shared_state_ { std::move(shared_state) }
+    , process_ { std::make_unique<ProcessContext>(std::move(process)) }
+    , namespace_ { shared_state_->mach_namespaces }
 {
-    namespace_.create_task(guest_pid);
+    std::lock_guard lock { shared_state_->mach_mutex };
+    if (shared_state_->device_product_type.empty()) {
+        shared_state_->device_product_type = device_.identity.product_type;
+        shared_state_->device_board_config = device_.identity.board_config;
+        shared_state_->device_hardware_model =
+            device_.identity.hardware_model();
+        shared_state_->device_model_number = device_.identity.model_number;
+        shared_state_->device_ram_bytes = device_.memory.ram_bytes;
+        shared_state_->device_cpu_type = arm64_mach_cpu_type;
+        shared_state_->device_cpu_subtype =
+            mach_cpu_subtype_for_model(device_.processor.model);
+    }
+    if (!namespace_.contains_task(process_->pid) &&
+        (process_->pid != 1U ||
+            !mach_task_identity::initialize_root(*shared_state_, *process_))) {
+        throw std::runtime_error(
+            "could not initialize the ARM64 task's Mach namespace");
+    }
+    const auto [entry, inserted] =
+        shared_state_->processes.try_emplace(process_->pid);
+    if (inserted) {
+        auto& record = entry->second;
+        record.parent_pid = process_->parent_pid;
+        record.membership = process_->membership;
+        record.execution_policy = process_->execution_policy;
+        record.uid = process_->uid;
+        record.effective_uid = process_->effective_uid;
+        record.gid = process_->gid;
+        record.effective_gid = process_->effective_gid;
+        record.groups = process_->groups;
+        record.incarnation = shared_state_->next_process_incarnation++;
+        record.audit_identity_version =
+            shared_state_->next_audit_identity_version++;
+        record.start_wall_nanoseconds = shared_state_->clock.wall_time();
+    }
 }
 
 Arm64DarwinKernel::~Arm64DarwinKernel()
 {
     for (const auto& [number, file] : files_)
         ::close(file.descriptor);
+}
+
+bool Arm64DarwinKernel::exited() const { return process_->exited; }
+
+int Arm64DarwinKernel::exit_status() const
+{
+    return static_cast<int>(process_->exit_status);
 }
 
 void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
@@ -211,6 +304,7 @@ void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
     Arguments args { };
     if (number < 0) {
         std::copy_n(state.x.begin(), args.size(), args.begin());
+        std::lock_guard lock { shared_state_->mach_mutex };
         state.x[0] =
             dispatch_mach(cpu, static_cast<std::uint32_t>(-number), args);
         return;
@@ -261,6 +355,8 @@ std::filesystem::path Arm64DarwinKernel::resolve_guest_path(
 {
     const auto resolved = RootfsPathResolver { rootfs_ }.resolve(
         path, working_directory_, follow_final_symlink);
+    if (resolved.lexically_normal() == rootfs_)
+        return rootfs_;
     std::error_code error;
     const auto checked = std::filesystem::weakly_canonical(
         follow_final_symlink ? resolved : resolved.parent_path(), error);
@@ -271,7 +367,10 @@ std::filesystem::path Arm64DarwinKernel::resolve_guest_path(
 
 int Arm64DarwinKernel::available_descriptor(int minimum) const
 {
-    for (int fd = std::max(3, minimum); fd < maximum_file_descriptors; ++fd) {
+    const auto ceiling = std::min<std::uint64_t>(maximum_file_descriptors,
+        process_->resource_limits[darwin::resource::open_files].current);
+    for (int fd = std::max(3, minimum);
+        static_cast<std::uint64_t>(fd) < ceiling; ++fd) {
         if (!files_.contains(fd))
             return fd;
     }
@@ -595,10 +694,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     } else if (*control == sysctl::control_hardware && args[1] == 2) {
         switch (*selector) {
         case sysctl::hardware_machine:
-            set_string("iPhone6,1");
+            set_string(shared_state_->device_product_type.c_str());
             break;
         case sysctl::hardware_model:
-            set_string("N51AP");
+            set_string(shared_state_->device_hardware_model.c_str());
             break;
         case sysctl::hardware_target_type:
             set_string("n51");
@@ -607,11 +706,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             set_number(std::uint32_t { guest_page_size });
             break;
         case sysctl::hardware_memory_size:
-            set_number(std::uint64_t { 1024U * 1024U * 1024U });
+            set_number(shared_state_->device_ram_bytes);
             break;
         case sysctl::hardware_physical_memory:
         case sysctl::hardware_user_memory:
-            set_number(std::uint32_t { 1024U * 1024U * 1024U });
+            set_number(
+                static_cast<std::uint32_t>(shared_state_->device_ram_bytes));
             break;
         case sysctl::hardware_byte_order:
             set_number(std::uint32_t { 1234 });
@@ -620,31 +720,32 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             set_number(std::uint32_t { 64 });
             break;
         case 1005:
-            set_number(std::uint32_t { 0x0100000c });
+            set_number(shared_state_->device_cpu_type);
             break;
         case 1006:
-            set_number(std::uint32_t { 0 });
+            set_number(shared_state_->device_cpu_subtype);
             break;
         default:
             if (sysctl::is_hardware_cpu_count_selector(*selector))
-                set_number(std::uint32_t { 2 });
+                set_number(device_.processor.topology.logical_cpu_count);
             break;
         }
     } else if (*control == sysctl::control_kernel && args[1] == 2) {
         switch (*selector) {
         case sysctl::kernel_operating_system_type:
-            set_string("Darwin");
+            set_string(shared_state_->darwin_kernel_identity
+                    .operating_system_type.c_str());
             break;
         case sysctl::kernel_operating_system_release:
-            set_string("14.0.0");
+            set_string(shared_state_->darwin_kernel_identity
+                    .operating_system_release.c_str());
             break;
         case sysctl::kernel_version:
-            set_string(
-                "Darwin Kernel Version 14.0.0: Mon Sep  9 20:56:02 PDT 2013; "
-                "root:xnu-2423.1.74~2/RELEASE_ARM64_S5L8960X");
+            set_string(shared_state_->darwin_kernel_identity.version.c_str());
             break;
         case sysctl::kernel_build_version:
-            set_string("11A470a");
+            set_string(
+                shared_state_->darwin_kernel_identity.build_version.c_str());
             break;
         case sysctl::kernel_maximum_files_per_process:
             set_number(std::uint32_t { maximum_file_descriptors });
@@ -683,10 +784,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     std::uint32_t number, const Arguments& args)
 {
     switch (number) {
-    case 1:
-        exited_ = true;
-        exit_status_ = word(args[0]) & 0xff;
+    case 1: {
+        process_->exited = true;
+        process_->exit_status = static_cast<std::uint32_t>(args[0]) & 0xffU;
+        std::lock_guard lock { shared_state_->mach_mutex };
+        auto& record = shared_state_->processes.at(process_->pid);
+        record.exited = true;
+        record.exit_status = process_->exit_status;
         return { };
+    }
     case 3:
     case 396:
         return read(word(args[0]), args[1], args[2], 0, false);
@@ -717,12 +823,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { };
     }
     case 20:
-        return { guest_pid };
-    case 24: // getuid
-    case 25: // geteuid
-    case 39: // getppid
-    case 43: // getegid
-    case 47: // getgid
+        return { process_->pid };
+    case 24:
+        return { process_->uid };
+    case 25:
+        return { process_->effective_uid };
+    case 39:
+        return { process_->parent_pid };
+    case 43:
+        return { process_->effective_gid };
+    case 47:
+        return { process_->gid };
     case 327: // issetugid
         return { };
     case 54:
@@ -751,8 +862,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { static_cast<std::uint64_t>(length) };
     }
     case 60: {
-        const auto previous = umask_;
-        umask_ = static_cast<std::uint32_t>(args[0]) & 0777U;
+        const auto previous = process_->file_creation_mask;
+        process_->file_creation_mask =
+            static_cast<std::uint32_t>(args[0]) & 0777U;
         return { previous };
     }
     case 73:
@@ -796,28 +908,44 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 153:
     case 414:
         return read(word(args[0]), args[1], args[2], args[3], true);
-    case 194: {
-        const auto resource = static_cast<std::uint32_t>(args[0]) & 0x7fffffffU;
-        if (resource > 8U)
+    case 194: // getrlimit
+    case 195: { // setrlimit
+        namespace resource = darwin::resource;
+        const auto raw_resource = static_cast<std::uint32_t>(args[0]);
+        const auto selector = resource::selector(raw_resource);
+        if (selector >= process_->resource_limits.size())
             return ReturnValue::failure(error::invalid_argument);
-        constexpr auto infinity = static_cast<std::uint64_t>(INT64_MAX);
-        constexpr std::array<std::uint64_t, 9> limits {
-            infinity,
-            infinity,
-            infinity,
-            8U * 1024U * 1024U,
-            0,
-            infinity,
-            266,
-            maximum_file_descriptors,
-            infinity,
-        };
-        std::array<std::byte, 16> data { };
-        encode(data, 0, limits[resource]);
-        encode(data, 8, limits[resource]);
-        return memory_.copy_to_user(args[1], data)
-                   ? ReturnValue { }
-                   : ReturnValue::failure(error::bad_address);
+        auto& limit = process_->resource_limits[selector];
+        if (number == 194) {
+            std::array<std::byte, 16> data { };
+            encode(data, 0, limit.current);
+            encode(data, 8, limit.maximum);
+            return memory_.copy_to_user(args[1], data)
+                       ? ReturnValue { }
+                       : ReturnValue::failure(error::bad_address);
+        }
+        if (!memory_.accessible(args[1], 16U, MemoryPermission::Read))
+            return ReturnValue::failure(error::bad_address);
+        const auto current = memory_.read64(args[1]);
+        const auto maximum = memory_.read64(args[1] + 8U);
+        if (!current || !maximum)
+            return ReturnValue::failure(error::bad_address);
+        if (*current > *maximum)
+            return ReturnValue::failure(error::invalid_argument);
+        if (*maximum > limit.maximum && process_->effective_uid != 0)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (selector == resource::open_files) {
+            if (*current != limit.current &&
+                *current > maximum_file_descriptors &&
+                resource::requests_posix_behavior(raw_resource))
+                return ReturnValue::failure(error::invalid_argument);
+            limit.maximum =
+                std::min<std::uint64_t>(*maximum, maximum_file_descriptors);
+            limit.current = std::min(*current, limit.maximum);
+        } else {
+            limit = { *current, *maximum };
+        }
+        return { };
     }
     case 197:
         return mmap(args);
@@ -907,26 +1035,26 @@ std::uint32_t Arm64DarwinKernel::mach_vm_allocate(
 
 std::uint32_t Arm64DarwinKernel::mach_self_port(std::uint32_t object)
 {
+    if (object == ipc::null_name || object == ipc::dead_name)
+        return object;
+    if (!shared_state_->mach_port_objects.contains(object))
+        return ipc::dead_name;
     return namespace_
-        .copyout(guest_pid, object, ipc::type_mask(ipc::Right::Send))
+        .copyout(process_->pid, object, ipc::type_mask(ipc::Right::Send))
         .value_or(ipc::null_name);
 }
 
 std::uint32_t Arm64DarwinKernel::mach_port_allocate(const Arguments& args)
 {
-    const auto right =
-        static_cast<ipc::Right>(static_cast<std::uint32_t>(args[1]));
-    if (right != ipc::Right::Receive && right != ipc::Right::PortSet &&
-        right != ipc::Right::DeadName)
-        return mach::invalid_value;
     if (!memory_.accessible(args[2], 4, MemoryPermission::Write))
         return mach::invalid_address;
-    const auto name = namespace_.allocate(
-        guest_pid, next_port_object_++, ipc::type_mask(right));
-    if (!name)
-        return mach::no_space;
-    if (!memory_.write32(args[2], *name)) {
-        static_cast<void>(namespace_.destroy_name(guest_pid, *name));
+    const auto allocated = port_mig::Lifecycle::allocate_locked(
+        *shared_state_, process_->pid, static_cast<std::uint32_t>(args[1]));
+    if (allocated.error != mach::success)
+        return allocated.error;
+    if (!memory_.write32(args[2], allocated.name)) {
+        static_cast<void>(mach_support::destroy_port_name_locked(
+            *shared_state_, process_->pid, allocated.name));
         return mach::invalid_address;
     }
     return mach::success;
@@ -935,12 +1063,12 @@ std::uint32_t Arm64DarwinKernel::mach_port_allocate(const Arguments& args)
 std::uint64_t Arm64DarwinKernel::dispatch_mach(
     Cpu64& cpu, std::uint32_t trap, const Arguments& args)
 {
-    if (trap >= 10U && trap <= 25U) {
+    if ((trap >= 10U && trap <= 25U) || trap == 41U || trap == 42U) {
         const auto port = static_cast<std::uint32_t>(args[0]);
-        const auto task = namespace_.lookup(guest_pid, port);
-        if (!task || task->object != task_object ||
-            (task->type & ipc::type_mask(ipc::Right::Send)) == 0)
-            return mach::invalid_task;
+        const auto target = mach_support::target_task_for_port(
+            *shared_state_, process_->pid, port);
+        if (!target || *target != process_->pid)
+            return darwin::mach_message::send_invalid_destination;
     }
     switch (trap) {
     case 3:
@@ -972,38 +1100,54 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
         return mach_vm_allocate(args, true);
     case 16:
         return mach_port_allocate(args);
-    case 17:
-        return namespace_.destroy_name(
-                   guest_pid, static_cast<std::uint32_t>(args[1]))
+    case 17: {
+        const auto name = static_cast<std::uint32_t>(args[1]);
+        return name == ipc::null_name || name == ipc::dead_name ||
+                       mach_support::destroy_port_name_locked(
+                           *shared_state_, process_->pid, name)
                    ? mach::success
                    : mach::invalid_name;
+    }
     case 18:
-        return namespace_.deallocate(
-                   guest_pid, static_cast<std::uint32_t>(args[1]))
-                   ? mach::success
-                   : mach::invalid_right;
+        return port_mig::Lifecycle::deallocate_locked(
+            *shared_state_, process_->pid, static_cast<std::uint32_t>(args[1]));
     case 19: {
         const auto port = static_cast<std::uint32_t>(args[1]);
         const auto right =
             static_cast<ipc::Right>(static_cast<std::uint32_t>(args[2]));
         if (right > ipc::Right::DeadName)
-            return mach::invalid_right;
-        return namespace_.modify_references(
-                   guest_pid, port, right, word(args[3]))
-                   ? mach::success
-                   : mach::invalid_right;
+            return mach::invalid_value;
+        return mach_support::modify_port_references_locked(
+            *shared_state_, process_->pid, port, right, word(args[3]));
     }
-    case 26:
-        return namespace_
-            .allocate(guest_pid, next_port_object_++,
-                ipc::type_mask(ipc::Right::Receive))
-            .value_or(ipc::null_name);
-    case 27:
-        return mach_self_port(thread_object);
+    case 21:
+        return mach_support::insert_port_right_locked(*shared_state_,
+            process_->pid, process_->pid, static_cast<std::uint32_t>(args[1]),
+            static_cast<std::uint32_t>(args[2]),
+            static_cast<std::uint32_t>(args[3]));
+    case 26: {
+        const auto allocated =
+            port_mig::Lifecycle::allocate_locked(*shared_state_, process_->pid,
+                static_cast<std::uint32_t>(ipc::Right::Receive));
+        return allocated.error == mach::success ? allocated.name
+                                                : ipc::null_name;
+    }
+    case 27: {
+        const auto task =
+            shared_state_->task_thread_port_objects.find(process_->pid);
+        if (task == shared_state_->task_thread_port_objects.end())
+            return ipc::null_name;
+        const auto thread = task->second.find(0);
+        return thread == task->second.end() ? ipc::null_name
+                                            : mach_self_port(thread->second);
+    }
     case 28:
-        return mach_self_port(task_object);
-    case 29:
-        return mach_self_port(host_object);
+    case 29: {
+        const auto task =
+            mach_task_identity::control_port_locked(*shared_state_, *process_);
+        return mach_self_port(mach_task_identity::special_port_locked(
+            *shared_state_, task, trap == 28 ? 1U : 2U));
+    }
     case 62: {
         using namespace darwin::mach::clock;
         const auto clock = static_cast<std::uint32_t>(args[0]);

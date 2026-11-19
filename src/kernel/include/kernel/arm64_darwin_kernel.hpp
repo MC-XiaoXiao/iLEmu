@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "filesystem/hfs_volume_layout.hpp"
+#include "foundation/device_model.hpp"
 #include "kernel/arm64_shared_region.hpp"
 #include "mach/mach_namespace.hpp"
 
@@ -11,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -20,26 +23,29 @@ namespace ilemu {
 class AddressSpace64;
 class Cpu64;
 class Output;
+struct KernelSharedState;
+struct ProcessContext;
 
 class Arm64DarwinKernel {
 public:
     Arm64DarwinKernel(
         AddressSpace64& memory, Output& output, std::filesystem::path rootfs);
+    Arm64DarwinKernel(AddressSpace64& memory, Output& output,
+        std::filesystem::path rootfs, const DeviceModel& device);
+    Arm64DarwinKernel(AddressSpace64& memory, Output& output,
+        std::filesystem::path rootfs,
+        std::shared_ptr<KernelSharedState> shared_state, ProcessContext process,
+        const DeviceModel& device);
     ~Arm64DarwinKernel();
     Arm64DarwinKernel(const Arm64DarwinKernel&) = delete;
     Arm64DarwinKernel& operator=(const Arm64DarwinKernel&) = delete;
 
     void dispatch(Cpu64& cpu, std::uint32_t svc_immediate);
-    [[nodiscard]] bool exited() const { return exited_; }
-    [[nodiscard]] int exit_status() const { return exit_status_; }
+    [[nodiscard]] bool exited() const;
+    [[nodiscard]] int exit_status() const;
 
 private:
     using Arguments = std::array<std::uint64_t, 8>;
-
-    static constexpr std::uint32_t guest_pid = 1;
-    static constexpr std::uint32_t task_object = 1;
-    static constexpr std::uint32_t thread_object = 2;
-    static constexpr std::uint32_t host_object = 3;
 
     struct ReturnValue {
         std::uint64_t first { };
@@ -88,15 +94,16 @@ private:
     AddressSpace64& memory_;
     Output& output_;
     std::filesystem::path rootfs_;
+    DeviceModel device_;
+    hfs::VolumeLayout hfs_volumes_;
+    hfs::MetadataProvider hfs_metadata_;
     std::filesystem::path working_directory_ = "/";
     Arm64SharedRegion shared_region_;
-    xnu::ipc::MachNamespaceTable namespace_;
+    std::shared_ptr<KernelSharedState> shared_state_;
+    std::unique_ptr<ProcessContext> process_;
+    xnu::ipc::MachNamespaceTable& namespace_;
     std::map<int, OpenFile> files_;
     std::set<std::int32_t> unknown_calls_;
-    std::uint32_t next_port_object_ = 4;
-    std::uint32_t umask_ = 0022;
-    bool exited_ = false;
-    int exit_status_ = 0;
 };
 
 } // namespace ilemu
