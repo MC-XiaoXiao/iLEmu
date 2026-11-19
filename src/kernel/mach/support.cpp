@@ -1194,6 +1194,8 @@ namespace mach_support {
             state.mach_inflight_send_rights.erase(inflight);
         static_cast<void>(
             enqueue_no_senders_notification_locked(state, object));
+        if (state.iokit_interest_notifications.contains(object))
+            release_unreferenced_iokit_object_locked(state, object);
         release_unreferenced_fileport_locked(state, object);
         release_unreferenced_voucher_locked(state, object);
         release_unreferenced_memory_entry_locked(state, object);
@@ -1300,6 +1302,8 @@ namespace mach_support {
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
             release_unreferenced_surface_transport_locked(state, entry->object);
+            if (state.iokit_interest_notifications.contains(entry->object))
+                release_unreferenced_iokit_object_locked(state, entry->object);
         }
         return true;
     }
@@ -1389,6 +1393,8 @@ namespace mach_support {
             release_unreferenced_fileport_locked(state, entry->object);
             release_unreferenced_voucher_locked(state, entry->object);
             release_unreferenced_surface_transport_locked(state, entry->object);
+            if (state.iokit_interest_notifications.contains(entry->object))
+                release_unreferenced_iokit_object_locked(state, entry->object);
         }
         return kern_success;
     }
