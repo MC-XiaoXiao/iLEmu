@@ -1713,6 +1713,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 55: // reboot
         if (process_->effective_uid != 0U)
             return ReturnValue::failure(error::operation_not_permitted);
+        if (const auto denied = bsd::sandbox::enforce(
+                *shared_state_, pid(), { .operation = "system-reboot" }))
+            return ReturnValue::failure(denied);
         pending_shutdown_ =
             Arm64ShutdownRequest { process_->pid, static_cast<std::uint32_t>(args[0]) };
         return { };

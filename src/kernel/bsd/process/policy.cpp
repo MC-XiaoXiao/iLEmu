@@ -14,6 +14,7 @@
 #include "kernel/darwin_process_policy_abi.hpp"
 
 #include "../../mach/support.hpp"
+#include "../security/sandbox.hpp"
 
 #include <array>
 #include <cstdint>
@@ -80,6 +81,16 @@ static std::uint32_t control_impl(Memory& memory, KernelSharedState& state,
             caller.effective_uid != record.effective_uid &&
             caller.uid != record.effective_uid)
             return darwin::error::operation_not_permitted;
+        const bool checks_scheduling =
+            (policy != policy_boost && policy != policy_resource_usage) ||
+            (policy == policy_boost && subtype == boost_donation) ||
+            (policy == policy_resource_usage && subtype == 3U &&
+                resolved_pid != caller.pid);
+        if (checks_scheduling) {
+            if (const auto denied = bsd::sandbox::enforce_locked(
+                    state, caller.pid, { .operation = "system-sched" }))
+                return denied;
+        }
 
         switch (policy) {
         case policy_apptype:

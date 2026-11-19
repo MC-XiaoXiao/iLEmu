@@ -2,6 +2,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "bsd/process/groups.hpp"
+#include "bsd/security/sandbox.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "kernel/darwin_abi.hpp"
@@ -245,6 +246,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_priority(
                 result = error::operation_not_permitted;
             } else if (euid != 0 && requested < target.nice_value) {
                 result = error::permission_denied;
+            } else if (const auto denied = bsd::sandbox::enforce_locked(
+                           *shared_state_, process_->pid,
+                           { .operation = "system-sched" })) {
+                result = denied;
             } else {
                 updated.push_back(pid);
                 target.nice_value = requested;
