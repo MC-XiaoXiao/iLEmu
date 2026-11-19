@@ -705,7 +705,8 @@ namespace {
         } else if (kind == UserClient::CoreSurface) {
             result = state.arm64_display->surface_method(memory, process.pid,
                 message.destination, request->selector, scalars,
-                request->inband_input, output_capacity);
+                request->inband_input, request->scalar_output_capacity,
+                output_capacity);
         } else if (kind == UserClient::HidEventService) {
             auto hid_result =
                 hid::arm64_method_locked(state, message.destination,

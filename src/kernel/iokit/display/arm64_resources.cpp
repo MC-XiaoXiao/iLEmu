@@ -393,7 +393,8 @@ bool Arm64DisplayResources::may_access_surface(
 kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
     AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
     std::uint32_t selector, std::span<const std::uint64_t> scalars,
-    std::span<const std::byte> input, std::uint32_t output_capacity)
+    std::span<const std::byte> input, std::uint32_t scalar_output_capacity,
+    std::uint32_t output_capacity)
 {
     const Client client { pid, connection };
     switch (selector) {
@@ -464,6 +465,18 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         write_integer(limits, 12, maximum_surface_dimension);
         write_integer(limits, 16, maximum_surface_dimension);
         return { abi::success, { }, std::move(limits) };
+    }
+    case 25: { // IOSurfaceClientIsTiled
+        if (!input.empty() || scalars.size() != 1 ||
+            scalars.front() > std::numeric_limits<std::uint32_t>::max() ||
+            scalar_output_capacity < 1)
+            break;
+        const auto owner = clients_.find(client);
+        const auto id = static_cast<std::uint32_t>(scalars.front());
+        if (owner == clients_.end() || !owner->second.contains(id))
+            return status(abi::not_found);
+        // Both created and imported surfaces use linear, row-strided pages.
+        return { abi::success, { 0 }, { } };
     }
     default:
         return status(abi::unsupported);

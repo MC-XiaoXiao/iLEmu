@@ -37,7 +37,8 @@ public:
     [[nodiscard]] kernel_iokit::display::MethodResult surface_method(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
         std::uint32_t selector, std::span<const std::uint64_t> scalars,
-        std::span<const std::byte> input, std::uint32_t output_capacity);
+        std::span<const std::byte> input, std::uint32_t scalar_output_capacity,
+        std::uint32_t output_capacity);
     [[nodiscard]] std::uint32_t submit_swap(
         std::uint32_t pid, std::span<const std::byte> packet);
     void close_surface_client(
