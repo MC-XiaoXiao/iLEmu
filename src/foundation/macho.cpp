@@ -34,12 +34,13 @@ namespace {
     constexpr std::uint32_t mh_magic_64 = 0xfeedfacfU;
     constexpr std::uint32_t fat_magic = 0xcafebabeU;
     constexpr std::uint32_t fat_magic_64 = 0xcafebabfU;
-    constexpr std::uint32_t cpu_type_arm = 12;
-    constexpr std::uint32_t cpu_type_arm64 = 0x0100000cU;
+    constexpr auto cpu_type_arm = arm_mach_cpu_type;
+    constexpr auto cpu_type_arm64 = arm64_mach_cpu_type;
     constexpr std::uint32_t cpu_subtype_arm64_v8 = 1U;
     constexpr std::uint32_t cpu_subtype_mask = 0x00ffffffU;
     constexpr std::uint32_t cpu_subtype_arm_v6 = 6U;
     constexpr std::uint32_t cpu_subtype_arm_v7 = 9U;
+    constexpr std::uint32_t cpu_subtype_arm_v7s = 11U;
     constexpr std::uint32_t lc_segment = 0x1;
     constexpr std::uint32_t lc_symtab = 0x2;
     constexpr std::uint32_t lc_dysymtab = 0xb;
@@ -878,8 +879,15 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     // images always compute this value locally because a caller-provided
     // identity from an older catalog may have named only a selected slice.
     const auto container_magic = read_be_u32(container, 0U);
+    // An ARMv8 process can request this ARM32 parser after the runtime has
+    // selected its compatibility ABI.
+    const bool armv8_compatibility =
+        architecture == ArmArchitectureVersion::Armv8;
+    const bool wide_fat_container =
+        armv8_compatibility && container_magic == fat_magic_64;
     const bool fat_container =
-        !image_header_offset.has_value() && container_magic == fat_magic;
+        !image_header_offset.has_value() &&
+        (container_magic == fat_magic || wide_fat_container);
     if (fat_container && image.immutable_file_view_) {
         throw std::runtime_error {
             "FAT Mach-O cannot use a shared cache file view"
@@ -890,40 +898,51 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     if (fat_container) {
         image.fat_container_ = true;
         const auto architecture_count = read_be_u32(container, 4U);
-        constexpr std::size_t fat_arch_size = 20U;
+        const std::size_t fat_arch_size = wide_fat_container ? 32U : 20U;
         if (container.size() < 8U || !architecture_count ||
             *architecture_count > (container.size() - 8U) / fat_arch_size) {
             throw std::runtime_error { "truncated FAT Mach-O header" };
         }
         const auto requested_subtype =
-            architecture == ArmArchitectureVersion::Armv7 ? cpu_subtype_arm_v7
-                                                          : cpu_subtype_arm_v6;
-        std::optional<std::pair<std::uint32_t, std::uint32_t>> selected;
-        std::optional<std::pair<std::uint32_t, std::uint32_t>> compatible;
-        std::optional<std::pair<std::uint32_t, std::uint32_t>> fallback;
+            armv8_compatibility ? cpu_subtype_arm_v7s
+            : architecture == ArmArchitectureVersion::Armv7
+                ? cpu_subtype_arm_v7
+                : cpu_subtype_arm_v6;
+        using Slice = std::pair<std::size_t, std::size_t>;
+        std::optional<Slice> selected;
+        std::optional<Slice> compatible;
+        std::optional<Slice> fallback;
         for (std::uint32_t index = 0; index < *architecture_count; ++index) {
             const auto offset =
                 8U + static_cast<std::size_t>(index) * fat_arch_size;
             const auto fat_architecture = read_be_u32(container, offset);
-            const auto subtype = read_be_u32(container, offset + 4U);
-            const auto slice_offset = read_be_u32(container, offset + 8U);
-            const auto slice_size = read_be_u32(container, offset + 12U);
-            if (!fat_architecture || !subtype || !slice_offset || !slice_size ||
-                *fat_architecture != cpu_type_arm ||
-                *slice_offset > container.size() ||
-                *slice_size > container.size() - *slice_offset) {
+            if (fat_architecture != cpu_type_arm)
+                continue;
+            const auto subtype =
+                read_be_u32(container, offset + 4U).value() &
+                (armv8_compatibility ? cpu_subtype_mask : 0xffU);
+            const auto slice_offset = read_fat_slice_field(
+                container, offset + 8U, wide_fat_container);
+            const auto slice_size = read_fat_slice_field(container,
+                offset + (wide_fat_container ? 16U : 12U), wide_fat_container);
+            if (slice_offset > container.size() ||
+                slice_size > container.size() - slice_offset) {
                 continue;
             }
-            if ((*subtype & 0xffU) == requested_subtype) {
-                selected = std::pair { *slice_offset, *slice_size };
+            const Slice slice { static_cast<std::size_t>(slice_offset),
+                static_cast<std::size_t>(slice_size) };
+            if (subtype == requested_subtype) {
+                selected = slice;
                 break;
             }
-            if (architecture == ArmArchitectureVersion::Armv7 &&
-                (*subtype & 0xffU) == cpu_subtype_arm_v6 && !compatible) {
-                compatible = std::pair { *slice_offset, *slice_size };
+            if (!compatible &&
+                ((architecture == ArmArchitectureVersion::Armv7 &&
+                     subtype == cpu_subtype_arm_v6) ||
+                    (armv8_compatibility && subtype == cpu_subtype_arm_v7))) {
+                compatible = slice;
             }
-            if ((*subtype & 0xffU) == 0U && !fallback)
-                fallback = std::pair { *slice_offset, *slice_size };
+            if (subtype == 0U && !fallback)
+                fallback = slice;
         }
         if (!selected)
             selected = compatible ? compatible : fallback;
@@ -970,6 +989,10 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
             "only 32-bit ARM Mach-O images are supported"
         };
     }
+    const auto subtype = image.cpu_subtype_ & cpu_subtype_mask;
+    if (armv8_compatibility && subtype != cpu_subtype_arm_v7s &&
+        subtype != cpu_subtype_arm_v7 && subtype != 0U)
+        throw std::runtime_error { "unsupported ARM32 compatibility subtype" };
     if (command_bytes > bytes.size() - header - 28U) {
         throw std::runtime_error { "Mach-O load command area is truncated" };
     }
