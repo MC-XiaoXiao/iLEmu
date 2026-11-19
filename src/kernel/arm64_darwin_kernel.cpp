@@ -16,6 +16,7 @@
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_clock_abi.hpp"
 #include "kernel/mach_scheduler_abi.hpp"
+#include "mach/port/guarded.hpp"
 #include "mach/port/lifecycle.hpp"
 #include "mach/support.hpp"
 
@@ -1282,7 +1283,12 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
         const auto port = static_cast<std::uint32_t>(args[0]);
         const auto target = mach_support::target_task_for_port(
             *shared_state_, process_->pid, port);
-        if (!target || *target != process_->pid)
+        const auto task = target && *target == process_->pid ? *target : 0U;
+        if (trap == 24U || trap == 25U || trap == 41U || trap == 42U) {
+            return dispatch_guarded_port_trap(
+                *shared_state_, memory_, task, args, trap);
+        }
+        if (task == 0U)
             return darwin::mach_message::send_invalid_destination;
     }
     switch (trap) {
