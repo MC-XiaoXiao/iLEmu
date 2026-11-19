@@ -18,6 +18,7 @@
 #include <exception>
 #include <limits>
 #include <new>
+#include <sstream>
 #include <utility>
 
 namespace ilemu::runtime_detail {
@@ -35,6 +36,13 @@ namespace {
     constexpr std::uint32_t renderer_id = 0x01020000U;
     constexpr std::uint32_t rgba8 = 0x8058;
     constexpr std::uint32_t maximum_target_dimension = 4096;
+    constexpr std::size_t maximum_format_words = 50;
+
+    bool format_attribute_has_value(std::uint32_t attribute)
+    {
+        return attribute == 7 || attribute == 8 || attribute == 11 ||
+               attribute == 12 || attribute == 13 || attribute == 14;
+    }
 
     std::uint64_t allocate_handle(AddressSpace64& memory)
     {
@@ -175,16 +183,48 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
 }
 
 std::uint32_t Arm64HostGles::choose_pixel_format(AddressSpace64& memory,
-    std::uint64_t output, std::uint64_t attributes)
+    std::uint64_t output, std::uint64_t attributes, std::uint32_t pid)
 {
-    if (!output || !attributes || attributes > UINT64_MAX - 50U * 4U ||
+    const auto reject = [&](std::uint32_t result, std::string_view reason,
+        std::size_t index, std::optional<std::uint32_t> attribute = {},
+        std::optional<std::uint32_t> value = {},
+        std::optional<std::uint32_t> maximum = {}) {
+        if (!output_ || reported_context_results_.test(1))
+            return result;
+        std::ostringstream line;
+        line << "[gles-pixel-format] pid=" << pid << " result=" << result
+             << " reason=" << reason << " word_index=" << index;
+        if (attribute)
+            line << " attribute=" << *attribute;
+        if (value)
+            line << " value=" << *value;
+        if (maximum)
+            line << " maximum=" << *maximum;
+        line << " raw_words=";
+        if (attributes && attributes <= UINT64_MAX - maximum_format_words * 4U) {
+            bool value_word = false;
+            for (std::size_t i = 0; i < maximum_format_words; ++i) {
+                const auto word = memory.read32(attributes + i * 4U);
+                if (!word)
+                    break;
+                line << (i ? "," : "") << *word;
+                if (*word == 0 && !value_word)
+                    break;
+                value_word = !value_word && format_attribute_has_value(*word);
+            }
+        }
+        output_->marker(line.str());
+        return result;
+    };
+    if (!output || !attributes || attributes > UINT64_MAX - maximum_format_words * 4U ||
         !memory.write64(output, 0))
-        return bad_address;
+        return reject(bad_address, "invalid-argument-address", 0);
     bool terminated = false;
-    for (std::size_t i = 0; i < 50; ++i) {
+    std::optional<std::size_t> depth_request;
+    for (std::size_t i = 0; i < maximum_format_words; ++i) {
         const auto attribute = memory.read32(attributes + 4U * i);
         if (!attribute)
-            return bad_address;
+            return reject(bad_address, "attribute-unreadable", i);
         if (*attribute == 0) {
             terminated = true;
             break;
@@ -192,27 +232,34 @@ std::uint32_t Arm64HostGles::choose_pixel_format(AddressSpace64& memory,
         if (*attribute == 4 || *attribute == 5 || *attribute == 51 ||
             *attribute == 52 || *attribute == 73 || *attribute == 74)
             continue;
-        if (*attribute != 7 && *attribute != 8 && *attribute != 11 &&
-            *attribute != 12 && *attribute != 13 && *attribute != 14)
-            return bad_attribute;
-        if (++i >= 50)
-            return bad_attribute;
+        if (!format_attribute_has_value(*attribute))
+            return reject(bad_attribute, "unsupported-enum", i, *attribute);
+        if (++i >= maximum_format_words)
+            return reject(bad_attribute, "value-beyond-list-limit", i, *attribute);
         const auto value = memory.read32(attributes + 4U * i);
         if (!value)
-            return bad_address;
-        const auto maximum = *attribute == 8 ? 32U : *attribute == 11 ? 8U : 0U;
+            return reject(bad_address, "value-unreadable", i, *attribute);
+        const auto maximum = *attribute == 8 ? 32U : *attribute == 11 ? 8U
+            : *attribute == 12 ? 24U : 0U;
         if (*value > maximum)
-            return bad_attribute;
+            return reject(bad_attribute, "unsupported-value", i, *attribute, *value, maximum);
+        if (*attribute == 12 && *value != 0U) {
+            if (*value != 24U)
+                return reject(bad_attribute, "unsupported-depth-size", i, *attribute, *value);
+            depth_request = i;
+        }
     }
     if (!terminated)
-        return bad_attribute;
+        return reject(bad_attribute, "missing-terminator", maximum_format_words);
     if (!renderer_) {
         try {
             renderer_ = shared_gles_renderer();
         } catch (const std::exception&) {
-            return bad_renderer;
+            return reject(bad_renderer, "renderer-unavailable", 0);
         }
     }
+    if (depth_request && !renderer_->supports_depth24())
+        return reject(bad_attribute, "renderer-depth24-unavailable", *depth_request, 12, 24);
     if (pixel_format_ == 0) {
         // The first field is the linked format pointer, followed by the
         // renderer identifier and the color-format fields used by EAGL.
@@ -317,7 +364,7 @@ std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cp
     const auto& x = cpu.x;
     switch (entry) {
     case Entry::Choose:
-        return choose_pixel_format(memory, x[0], x[1]);
+        return choose_pixel_format(memory, x[0], x[1], pid);
     case Entry::DestroyFormat:
         // EAGL may make a copy of the chosen format for each sharegroup.
         // The immutable format template stays valid for the task lifetime.
@@ -396,6 +443,7 @@ std::shared_ptr<Arm64HostGles::Storage> Arm64HostGles::make_storage(
             return nullptr;
         storage->width = width;
         storage->height = height;
+        storage->internal_format = rgba8;
         return storage;
     } catch (const std::exception&) {
         return nullptr;
@@ -550,29 +598,37 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 if (context.renderbuffer == *name)
                     context.renderbuffer = 0;
                 if (auto fb = context.framebuffers.find(context.framebuffer);
-                    fb != context.framebuffers.end() && fb->second.color == found->second)
-                    fb->second.color.reset();
+                    fb != context.framebuffers.end()) {
+                    if (fb->second.color == found->second)
+                        fb->second.color.reset();
+                    if (fb->second.depth == found->second)
+                        fb->second.depth.reset();
+                }
                 group.renderbuffers.erase(found);
             }
         }
         return;
     }
     case Gl::FramebufferRenderbuffer: {
-        if (arg(1) != framebuffer || arg(2) != color_attachment0 || arg(3) != renderbuffer)
+        if (arg(1) != framebuffer ||
+            (arg(2) != color_attachment0 && arg(2) != depth_attachment) ||
+            arg(3) != renderbuffer)
             return set_error(context, invalid_enum);
         const auto fb = context.framebuffers.find(context.framebuffer);
         if (fb == context.framebuffers.end())
             return set_error(context, invalid_operation);
+        auto& attachment = arg(2) == depth_attachment ? fb->second.depth : fb->second.color;
         if (arg(4) == 0)
-            fb->second.color.reset();
+            attachment.reset();
         else if (const auto rb = group.renderbuffers.find(arg(4)); rb != group.renderbuffers.end())
-            fb->second.color = rb->second;
+            attachment = rb->second;
         else
             return set_error(context, invalid_operation);
         return;
     }
     case Gl::RenderbufferStorage: {
-        if (arg(1) != renderbuffer || arg(2) != rgba8)
+        if (arg(1) != renderbuffer ||
+            (arg(2) != rgba8 && arg(2) != depth_component24))
             return set_error(context, invalid_enum);
         const auto rb = group.renderbuffers.find(context.renderbuffer);
         if (rb == group.renderbuffers.end())
@@ -580,8 +636,19 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         if (integer(3) < 0 || integer(4) < 0 || arg(3) > maximum_target_dimension ||
             arg(4) > maximum_target_dimension)
             return set_error(context, invalid_value);
+        if (arg(2) == depth_component24 && !renderer_->supports_depth24())
+            return set_error(context, invalid_enum);
         if (!arg(3) || !arg(4)) {
             rb->second->storage.reset();
+        } else if (arg(2) == depth_component24) {
+            auto storage = std::make_shared<Storage>();
+            storage->depth = renderer_->create_depth24(arg(3), arg(4));
+            if (!storage->depth)
+                return set_error(context, out_of_memory);
+            storage->width = arg(3);
+            storage->height = arg(4);
+            storage->internal_format = depth_component24;
+            rb->second->storage = std::move(storage);
         } else {
             auto storage = make_storage(arg(3), arg(4), surface_pixel_format_bgra);
             if (!storage)
@@ -590,9 +657,36 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         }
         return;
     }
+    case Gl::RenderbufferParameter: {
+        if (arg(1) != renderbuffer)
+            return set_error(context, invalid_enum);
+        const auto rb = group.renderbuffers.find(context.renderbuffer);
+        if (rb == group.renderbuffers.end())
+            return set_error(context, invalid_operation);
+        const auto& storage = rb->second->storage;
+        std::uint32_t value;
+        switch (arg(2)) {
+        case 0x8d42: value = storage ? storage->width : 0; break;
+        case 0x8d43: value = storage ? storage->height : 0; break;
+        case 0x8d44: value = storage ? storage->internal_format : rgba8; break;
+        case 0x8d50: value = storage && storage->depth ? 24 : 0; break;
+        default: return set_error(context, invalid_enum);
+        }
+        if (!memory.write32(cpu.x[3], value))
+            set_error(context, invalid_operation);
+        return;
+    }
     case Gl::ClearColor:
         context.color = (channel(cpu.v[3][0]) << 24U) | (channel(cpu.v[0][0]) << 16U) |
                         (channel(cpu.v[1][0]) << 8U) | channel(cpu.v[2][0]);
+        return;
+    case Gl::ClearDepth: {
+        const auto value = std::bit_cast<float>(static_cast<std::uint32_t>(cpu.v[0][0]));
+        context.clear_depth = std::isnan(value) ? 0.0F : std::clamp(value, 0.0F, 1.0F);
+        return;
+    }
+    case Gl::DepthMask:
+        context.depth_mask = static_cast<std::uint8_t>(arg(1)) != 0;
         return;
     case Gl::Enable:
     case Gl::Disable:
@@ -621,23 +715,32 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     }
 
     const auto buffer = context.framebuffers.find(context.framebuffer);
-    const auto target = buffer != context.framebuffers.end() && buffer->second.color
-        ? buffer->second.color->storage : nullptr;
+    const auto* attachments = buffer == context.framebuffers.end() ? nullptr : &buffer->second;
+    const auto target = attachments && attachments->color ? attachments->color->storage : nullptr;
+    const auto depth = attachments && attachments->depth ? attachments->depth->storage : nullptr;
+    constexpr std::uint32_t missing_attachment = 0x8cd7;
+    constexpr std::uint32_t incomplete_dimensions = 0x8cd9;
+    auto status = framebuffer_complete;
+    if (!attachments || (!attachments->color && !attachments->depth)) {
+        status = missing_attachment;
+    } else if ((attachments->color && (!target || !target->target)) ||
+               (attachments->depth && (!depth || !depth->depth))) {
+        status = framebuffer_incomplete_attachment;
+    } else if (target && depth && (target->width != depth->width || target->height != depth->height)) {
+        status = incomplete_dimensions;
+    }
     if (operation == Gl::FramebufferStatus) {
         if (arg(1) != framebuffer) {
             cpu.x[0] = 0;
             return set_error(context, invalid_enum);
         }
-        constexpr std::uint32_t missing_attachment = 0x8cd7;
-        cpu.x[0] = target ? framebuffer_complete
-            : buffer != context.framebuffers.end() && buffer->second.color
-                  ? framebuffer_incomplete_attachment : missing_attachment;
+        cpu.x[0] = status;
         return;
     }
     if (operation == Gl::Flush || operation == Gl::Finish) {
         // Draws in this subset finish synchronously. Renderers still flush or
         // finish the currently attached target at the corresponding boundary.
-        if (target && !(operation == Gl::Flush ? renderer_->flush(target->key)
+        if (target && target->target && !(operation == Gl::Flush ? renderer_->flush(target->key)
                                                : renderer_->finish(target->key)))
             set_error(context, invalid_operation);
         return;
@@ -645,13 +748,23 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     if (operation == Gl::Clear && arg(1) == 0)
         return;
     constexpr std::uint32_t invalid_framebuffer_operation = 0x0506;
-    if (!target)
+    if (status != framebuffer_complete)
         return set_error(context, invalid_framebuffer_operation);
     try {
         DisplayFrame frame;
         if (operation == Gl::Clear) {
-            if (arg(1) != color_buffer_bit || context.scissor || !context.full_color_mask)
+            const auto mask = arg(1);
+            const bool clear_color = target && (mask & color_buffer_bit) != 0;
+            const bool clear_depth = depth && context.depth_mask && (mask & depth_buffer_bit) != 0;
+            if ((mask & ~(color_buffer_bit | depth_buffer_bit | stencil_buffer_bit)) != 0)
+                return set_error(context, invalid_value);
+            if ((context.scissor && (clear_color || clear_depth)) ||
+                (clear_color && !context.full_color_mask))
                 return set_error(context, invalid_operation);
+            if (clear_depth && !depth->depth->clear(context.clear_depth))
+                return set_error(context, invalid_operation);
+            if (!clear_color)
+                return;
             auto encoder = renderer_->create_command_encoder();
             if (!encoder || !encoder->fill(target->target,
                     { 0, 0, target->width, target->height }, context.color) || !encoder->finish())
@@ -661,6 +774,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 return set_error(context, invalid_operation);
             return;
         }
+        if (!target)
+            return set_error(context, invalid_operation);
         if (arg(5) != rgba || arg(6) != unsigned_byte)
             return set_error(context, invalid_enum);
         if (integer(3) < 0 || integer(4) < 0 || integer(1) < 0 || integer(2) < 0 ||

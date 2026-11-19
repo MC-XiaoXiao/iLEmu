@@ -8,7 +8,9 @@
 #include "graphics/gles_renderer.hpp"
 #include "graphics/gles_program_renderer.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -19,16 +21,49 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "graphics/display.hpp"
 
 namespace ilemu {
 namespace {
 
+    class ReferenceDepth24 final : public GlesDepth24Attachment {
+    public:
+        ReferenceDepth24(std::uint32_t width, std::uint32_t height)
+            : samples_(static_cast<std::size_t>(width) * height)
+        {
+        }
+
+        bool clear(float depth) override
+        {
+            if (!std::isfinite(depth))
+                return false;
+            constexpr std::uint32_t maximum = 0xffffffU;
+            const auto sample = static_cast<std::uint32_t>(
+                std::lround(static_cast<double>(std::clamp(depth, 0.0F, 1.0F)) * maximum));
+            std::ranges::fill(samples_, sample);
+            return true;
+        }
+
+    private:
+        std::vector<std::uint32_t> samples_;
+    };
+
     // Standalone core tests do not install a host adapter. The application
     // always installs one, including a failing factory in non-Vulkan builds.
     class ReferenceGlesRenderer final : public GlesRenderer {
     public:
+        bool supports_depth24() const noexcept override { return true; }
+
+        std::shared_ptr<GlesDepth24Attachment> create_depth24(
+            std::uint32_t width, std::uint32_t height) override
+        {
+            if (width == 0 || height == 0 || width > 4096 || height > 4096)
+                return {};
+            return std::make_shared<ReferenceDepth24>(width, height);
+        }
+
         bool draw(DisplayFrame& frame, GlesRenderTargetKey target,
             std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
             const GlesRasterState& state) override

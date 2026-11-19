@@ -40,6 +40,12 @@ enum class GlesDeviceSelection : std::uint8_t {
 
 using GlesRenderTargetKey = HostSurfaceKey;
 
+class GlesDepth24Attachment {
+public:
+    virtual ~GlesDepth24Attachment() = default;
+    [[nodiscard]] virtual bool clear(float depth) = 0;
+};
+
 // Host-side renderer boundary for the guest GLES state model. Backends consume
 // already decoded GLES vertices and fixed-function state; they do not depend on
 // EGL, CoreSurface, LayerKit, or any guest process details.
@@ -147,6 +153,12 @@ public:
     [[nodiscard]] virtual std::uint64_t resource_bytes() const noexcept
     {
         return 0;
+    }
+    [[nodiscard]] virtual bool supports_depth24() const noexcept { return false; }
+    [[nodiscard]] virtual std::shared_ptr<GlesDepth24Attachment> create_depth24(
+        std::uint32_t, std::uint32_t)
+    {
+        return {};
     }
 };
 
