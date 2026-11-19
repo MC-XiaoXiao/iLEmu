@@ -15,6 +15,7 @@ class AddressSpace64;
 class Arm64SharedRegion {
 public:
     explicit Arm64SharedRegion(AddressSpace64& memory) : memory_(memory) {}
+    void reset();
     [[nodiscard]] int check(std::uint64_t destination) const;
     [[nodiscard]] int map(const std::filesystem::path& file, std::uint32_t count,
         std::uint64_t records, std::uint32_t slide, std::uint64_t slide_info,

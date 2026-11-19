@@ -132,6 +132,13 @@ int rebase(AddressSpace64& memory, const Mapping& data, std::uint32_t slide,
 
 } // namespace
 
+void Arm64SharedRegion::reset()
+{
+    const std::scoped_lock lock { mutex_ };
+    start_ = 0;
+    slide_ = 0;
+}
+
 int Arm64SharedRegion::check(std::uint64_t destination) const
 {
     const std::scoped_lock lock { mutex_ };
