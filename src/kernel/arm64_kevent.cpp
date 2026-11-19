@@ -271,7 +271,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
     std::uint64_t address, std::uint32_t capacity, std::uint64_t now,
-    std::uint32_t frequency)
+    std::uint32_t frequency, bool peek)
 {
     const auto now_ns = convert_time(now, frequency, nanoseconds_per_second);
     std::uint32_t count = 0;
@@ -384,6 +384,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
             ++note;
             continue;
         }
+        if (peek)
+            return { .first = 1 };
         if (!wire.write(memory_, address + count * wire.size(), event))
             return ReturnValue::failure(error::bad_address);
         ++count;
@@ -411,6 +413,129 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
     return { .first = count };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::select(
+    Cpu64& cpu, const Arguments& args)
+{
+    const auto descriptors = static_cast<std::uint32_t>(args[0]);
+    if (descriptors > maximum_file_descriptors)
+        return ReturnValue::failure(error::invalid_argument);
+    SelectWait wait { };
+    wait.addresses = { args[1], args[2], args[3] };
+    wait.descriptors = descriptors;
+    wait.frequency = cpu.counter_frequency();
+    const auto now = cpu.counter_ticks();
+    if (args[4] != 0) {
+        if (!memory_.accessible(args[4], 16, MemoryPermission::Read))
+            return ReturnValue::failure(error::bad_address);
+        const auto seconds = memory_.read64(args[4]);
+        const auto microseconds = memory_.read32(args[4] + 8U);
+        if (!seconds || !microseconds)
+            return ReturnValue::failure(error::bad_address);
+        if ((*seconds >> 63U) != 0 || *microseconds >= 1'000'000U)
+            return ReturnValue::failure(error::invalid_argument);
+        const auto seconds_ticks = *seconds > maximum_time / wait.frequency
+            ? maximum_time
+            : *seconds * wait.frequency;
+        wait.deadline = add_time(add_time(now, seconds_ticks),
+            convert_time(*microseconds, 1'000'000U, wait.frequency, true));
+    }
+
+    const auto words = (descriptors + 31U) / 32U;
+    for (std::size_t set = 0; set < wait.addresses.size(); ++set) {
+        const auto address = wait.addresses[set];
+        if (address == 0 || words == 0)
+            continue;
+        if (!memory_.accessible(address, words * sizeof(std::uint32_t),
+                MemoryPermission::Read | MemoryPermission::Write))
+            return ReturnValue::failure(error::bad_address);
+        for (std::uint32_t word = 0; word < words; ++word) {
+            const auto mask = memory_.read32(address + word * 4U);
+            if (!mask)
+                return ReturnValue::failure(error::bad_address);
+            const auto bits = std::min(descriptors - word * 32U, 32U);
+            wait.requested[set][word] = *mask & (UINT32_MAX >> (32U - bits));
+        }
+    }
+
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    if (const auto result = collect_select(wait, now))
+        return *result;
+    select_waits_.emplace(current_thread_slot_, std::move(wait));
+    thread_blocked_ = true;
+    return { };
+}
+
+std::optional<bool> Arm64DarwinKernel::select_ready(int fd,
+    SelectInterest interest, std::uint64_t now, std::uint32_t frequency)
+{
+    if (const auto queue = kqueues_.find(fd); queue != kqueues_.end()) {
+        return interest == SelectInterest::Read &&
+               collect_kevents(*queue->second, 0, 1, now, frequency, true).first != 0;
+    }
+    if (const auto file = files_.find(fd); file != files_.end()) {
+        constexpr std::array<short, 3> poll_interests { POLLIN, POLLOUT, POLLPRI };
+        const auto requested = poll_interests[static_cast<std::size_t>(interest)];
+        const auto result_flags = interest == SelectInterest::Exception
+                                      ? requested : requested | POLLHUP | POLLERR;
+        pollfd status { file->second.descriptor, requested, 0 };
+        return ::poll(&status, 1, 0) > 0 && (status.revents & result_flags) != 0;
+    }
+    if (sockets_.contains(fd)) {
+        return interest != SelectInterest::Exception &&
+               socket_kevent_ready(fd, interest == SelectInterest::Read).has_value();
+    }
+    if (const auto console = console_fds_.find(fd); console != console_fds_.end()) {
+        return interest == (console->second == 0
+                ? SelectInterest::Read : SelectInterest::Write);
+    }
+    return std::nullopt;
+}
+
+std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::collect_select(
+    const SelectWait& wait, std::uint64_t now)
+{
+    const auto words = (wait.descriptors + 31U) / 32U;
+    decltype(wait.requested) results { };
+    std::uint32_t count = 0;
+    for (std::size_t set = 0; set < wait.addresses.size(); ++set) {
+        for (std::uint32_t word = 0; word < words; ++word) {
+            auto pending = wait.requested[set][word];
+            while (pending != 0) {
+                const auto bit = static_cast<std::uint32_t>(std::countr_zero(pending));
+                const auto fd = static_cast<int>(word * 32U + bit);
+                pending &= pending - 1U;
+                const auto ready = select_ready(fd, static_cast<SelectInterest>(set),
+                    now, wait.frequency);
+                if (!ready)
+                    return ReturnValue::failure(error::bad_file_descriptor);
+                if (*ready) {
+                    results[set][word] |= std::uint32_t { 1 } << bit;
+                    ++count;
+                }
+            }
+        }
+    }
+    if (count == 0 && (!wait.deadline || *wait.deadline > now))
+        return std::nullopt;
+
+    for (const auto address : wait.addresses) {
+        if (address != 0 && words != 0 &&
+            !memory_.accessible(address, words * sizeof(std::uint32_t),
+                MemoryPermission::Write))
+            return ReturnValue::failure(error::bad_address);
+    }
+    for (std::size_t set = 0; set < wait.addresses.size(); ++set) {
+        const auto address = wait.addresses[set];
+        if (address == 0)
+            continue;
+        for (std::uint32_t word = 0; word < words; ++word) {
+            if (!memory_.write32(address + word * 4U, results[set][word]))
+                return ReturnValue::failure(error::bad_address);
+        }
+    }
+    return ReturnValue { .first = count };
+}
+
 void Arm64DarwinKernel::collect_ready_kevents_locked(
     std::uint64_t now, std::vector<Arm64ThreadWake>& ready)
 {
@@ -430,6 +555,17 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
             result.error != 0 });
         entry = kevent_waits_.erase(entry);
     }
+    for (auto entry = select_waits_.begin(); entry != select_waits_.end();) {
+        const auto result = collect_select(entry->second, now);
+        if (!result) {
+            ++entry;
+            continue;
+        }
+        ready.push_back({ entry->first,
+            result->error != 0 ? result->error : result->first,
+            result->error != 0 });
+        entry = select_waits_.erase(entry);
+    }
 }
 
 std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
@@ -439,17 +575,30 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
         if (!deadline || candidate < *deadline)
             deadline = candidate;
     };
+    const auto consider_timers = [&](const Kqueue& queue, std::uint32_t frequency) {
+        for (const auto& note : queue.registrations) {
+            if (note.enabled && note.timer) {
+                if (const auto timer = note.timer->deadline())
+                    consider(convert_time(*timer, nanoseconds_per_second,
+                        frequency, true));
+            }
+        }
+    };
     for (const auto& [slot, wait] : kevent_waits_) {
         if (wait.deadline)
             consider(*wait.deadline);
-        if (const auto queue = wait.queue.lock()) {
-            for (const auto& note : queue->registrations) {
-                if (note.enabled && note.timer) {
-                    if (const auto timer = note.timer->deadline())
-                        consider(convert_time(*timer, nanoseconds_per_second,
-                            wait.frequency, true));
-                }
-            }
+        if (const auto queue = wait.queue.lock())
+            consider_timers(*queue, wait.frequency);
+    }
+    for (const auto& [slot, wait] : select_waits_) {
+        if (wait.deadline)
+            consider(*wait.deadline);
+        const auto& reads = wait.requested[static_cast<std::size_t>(SelectInterest::Read)];
+        for (const auto& [fd, queue] : kqueues_) {
+            const auto descriptor = static_cast<std::uint32_t>(fd);
+            if (descriptor < wait.descriptors &&
+                (reads[descriptor / 32U] & (std::uint32_t { 1 } << (descriptor % 32U))) != 0)
+                consider_timers(*queue, wait.frequency);
         }
     }
     return deadline;

@@ -58,7 +58,6 @@ namespace {
     constexpr std::size_t thread_name_size = 64;
     constexpr std::size_t maximum_io_size = 16U * 1024U * 1024U;
     constexpr std::size_t pathname_size = 1024;
-    constexpr int maximum_file_descriptors = 1024;
     constexpr std::uint32_t vm_protection_failure = 2;
     constexpr std::uint32_t readonly_filesystem = 30;
     constexpr std::uint32_t symlink_loop = 62;
@@ -1095,6 +1094,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 92:
     case 406:
         return fcntl(args);
+    case 93: // select
+    case 407: // select_nocancel
+        return select(cpu, args);
     case 31: // getpeername
     case 32: // getsockname
     case 97: // socket

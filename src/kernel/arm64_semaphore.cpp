@@ -337,6 +337,7 @@ void Arm64DarwinKernel::clear_semaphore_waits()
     semaphore_waits_.clear();
     clock_waits_.clear();
     kevent_waits_.clear();
+    select_waits_.clear();
     thread_blocked_ = false;
 }
 

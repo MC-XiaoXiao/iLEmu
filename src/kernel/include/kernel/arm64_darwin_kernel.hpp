@@ -169,7 +169,23 @@ private:
     ReturnValue kqueue();
     ReturnValue kevent(Cpu64& cpu, const Arguments& args);
     ReturnValue collect_kevents(Kqueue& queue, std::uint64_t address,
-        std::uint32_t capacity, std::uint64_t now, std::uint32_t frequency);
+        std::uint32_t capacity, std::uint64_t now, std::uint32_t frequency,
+        bool peek = false);
+    static constexpr int maximum_file_descriptors = 1024;
+    enum class SelectInterest : std::size_t { Read, Write, Exception };
+    struct SelectWait {
+        std::array<std::uint64_t, 3> addresses { };
+        std::array<std::array<std::uint32_t, maximum_file_descriptors / 32>, 3>
+            requested { };
+        std::uint32_t descriptors { };
+        std::uint32_t frequency { };
+        std::optional<std::uint64_t> deadline;
+    };
+    ReturnValue select(Cpu64& cpu, const Arguments& args);
+    [[nodiscard]] std::optional<ReturnValue> collect_select(
+        const SelectWait& wait, std::uint64_t now);
+    [[nodiscard]] std::optional<bool> select_ready(int fd,
+        SelectInterest interest, std::uint64_t now, std::uint32_t frequency);
     void collect_ready_kevents_locked(std::uint64_t now,
         std::vector<Arm64ThreadWake>& ready);
     [[nodiscard]] std::optional<std::uint64_t> next_kevent_deadline() const;
@@ -233,6 +249,7 @@ private:
         std::optional<std::uint64_t> deadline;
     };
     std::map<std::uint32_t, KeventWait> kevent_waits_;
+    std::map<std::uint32_t, SelectWait> select_waits_;
     std::map<int, int> console_fds_ { { 0, 0 }, { 1, 1 }, { 2, 2 } };
     std::map<std::uint32_t, std::string> thread_names_;
     std::uint64_t user_stack_top_ { };
