@@ -11,6 +11,7 @@
 #include "kernel/kernel_mach_ipc.hpp"
 #include "mach/mig_wire_abi.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -18,7 +19,7 @@ namespace ilemu::mach_ipc {
 namespace {
 
     std::uint32_t read_word(
-        const std::vector<std::byte>& bytes, std::size_t offset)
+        std::span<const std::byte> bytes, std::size_t offset)
     {
         std::uint32_t value = 0;
         for (std::size_t byte = 0; byte < 4; ++byte) {
@@ -97,6 +98,25 @@ std::size_t receive_buffer_size(std::size_t message_size,
 {
     return ((message_size + 3U) & ~std::size_t { 3U }) +
            requested_trailer_size(receive_options, version);
+}
+
+std::size_t lp64_message_size(std::span<const std::byte> message)
+{
+    using namespace darwin::mig_wire;
+    auto size = message.size();
+    if (size < complex_descriptor_base ||
+        (read_word(message, header_bits_offset) & message_complex_bit) == 0)
+        return size;
+    const auto count = std::min<std::size_t>(
+        read_word(message, complex_descriptor_count_offset),
+        (size - complex_descriptor_base) / descriptor_size);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto type = read_word(message, descriptor_metadata_offset(index)) >>
+            descriptor_type_shift;
+        if (type >= ool_descriptor_type && type <= ool_volatile_descriptor_type)
+            size += sizeof(std::uint32_t);
+    }
+    return size;
 }
 
 std::optional<ReceivedMessage> prepare_received_message(

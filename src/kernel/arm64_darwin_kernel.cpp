@@ -278,6 +278,7 @@ Arm64DarwinKernel::~Arm64DarwinKernel()
 {
     clear_semaphore_waits();
     for (const auto& [number, file] : files_)
+    clear_mach_waits();
         ::close(file.descriptor);
 }
 
@@ -1357,7 +1358,7 @@ std::uint64_t Arm64DarwinKernel::dispatch_mach(
     }
     case 31:
     case 32:
-        return mach_message(trap, args);
+        return mach_message(cpu, trap, args);
     case 33:
     case 34:
     case 35:

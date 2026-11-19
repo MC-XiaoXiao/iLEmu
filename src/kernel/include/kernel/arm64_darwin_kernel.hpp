@@ -124,7 +124,12 @@ private:
     static void return_bsd(Cpu64& cpu, ReturnValue result);
     std::uint64_t dispatch_mach(
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
-    std::uint32_t mach_message(std::uint32_t trap, const Arguments& args);
+    std::uint32_t mach_message(
+        Cpu64& cpu, std::uint32_t trap, const Arguments& args);
+    [[nodiscard]] std::optional<std::uint64_t> next_mach_deadline() const;
+    void collect_ready_mach_receives_locked(
+        std::uint64_t now, std::vector<Arm64ThreadWake>& ready);
+    void clear_mach_waits();
     void dispatch_platform(Cpu64& cpu);
 
     [[nodiscard]] std::filesystem::path resolve_guest_path(
@@ -217,6 +222,12 @@ private:
         std::uint32_t pthread_size;
     };
     std::optional<PthreadRegistration> pthread_registration_;
+    struct MachReceiveWait {
+        std::uint64_t address;
+        std::uint64_t ticket;
+        std::optional<std::uint64_t> deadline;
+    };
+    std::map<std::uint32_t, MachReceiveWait> mach_receive_waits_;
     std::optional<Arm64ThreadStart> started_thread_;
     std::uint32_t current_thread_slot_ { };
     std::uint32_t next_thread_slot_ { 1 };

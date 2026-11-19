@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "kernel/kernel_shared_state.hpp"
@@ -40,6 +41,7 @@ struct ReceivedMessage {
 // Allocation-free counterpart used when assigning a message to a waiter.
 [[nodiscard]] std::size_t receive_buffer_size(std::size_t message_size,
     std::uint32_t receive_options, DarwinVersion version);
+[[nodiscard]] std::size_t lp64_message_size(std::span<const std::byte> message);
 
 // Converts a sender-form Mach header into receiver form and appends the
 // format-0 trailer requested through MACH_RCV_TRAILER_ELEMENTS.

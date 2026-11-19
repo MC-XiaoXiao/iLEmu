@@ -7,6 +7,26 @@
 
 namespace ilemu {
 
+KernelSharedState::MachReceiveWaiters::Ticket*
+KernelSharedState::preferred_mach_receive_waiter_locked(std::uint32_t destination)
+{
+    auto* selected = mach_receive_waiters.first(destination);
+    auto position =
+        selected ? selected->receive.wait_queue_sequence : UINT64_MAX;
+    if (const auto links = mach_port_set_links_by_member.find(destination);
+        links != mach_port_set_links_by_member.end()) {
+        for (const auto& link : links->second) {
+            if (link.wait_queue_sequence >= position)
+                continue;
+            if (auto* receiver = mach_receive_waiters.first(link.set_object)) {
+                selected = receiver;
+                position = link.wait_queue_sequence;
+            }
+        }
+    }
+    return selected;
+}
+
 bool KernelSharedState::handoff_mach_message_locked(
     std::uint32_t destination, MachMessage& message)
 {
@@ -18,21 +38,7 @@ bool KernelSharedState::handoff_mach_message_locked(
     if (queue != mach_queues.end() && !queue->second.empty())
         return false;
     for (;;) {
-        auto* selected = mach_receive_waiters.first(destination);
-        auto position =
-            selected ? selected->receive.wait_queue_sequence : UINT64_MAX;
-        if (const auto links = mach_port_set_links_by_member.find(destination);
-            links != mach_port_set_links_by_member.end()) {
-            for (const auto& link : links->second) {
-                if (link.wait_queue_sequence >= position)
-                    continue;
-                if (auto* receiver =
-                        mach_receive_waiters.first(link.set_object)) {
-                    selected = receiver;
-                    position = link.wait_queue_sequence;
-                }
-            }
-        }
+        auto* selected = preferred_mach_receive_waiter_locked(destination);
         if (!selected)
             return false;
         const auto& receive = selected->receive;
@@ -53,13 +59,15 @@ bool KernelSharedState::handoff_mach_message_locked(
             mach_queue_generation.note_enqueue(object);
             continue;
         }
-        selected->message_size =
-            static_cast<std::uint32_t>(message.bytes.size());
+        const auto message_size = selected->wide_descriptors
+            ? mach_ipc::lp64_message_size(message.bytes)
+            : message.bytes.size();
+        selected->message_size = static_cast<std::uint32_t>(message_size);
         if ((receive.options & darwin::mach_message::option_receive_large) !=
                 0 &&
             receive.receive_size <
                 mach_ipc::receive_buffer_size(
-                    message.bytes.size(), receive.options, darwin_version)) {
+                    message_size, receive.options, darwin_version)) {
             // LARGE reports size without consuming. Continue with the next
             // waiter before publishing this message to the port queue.
             mach_receive_waiters.complete(*selected, State::TooLarge);

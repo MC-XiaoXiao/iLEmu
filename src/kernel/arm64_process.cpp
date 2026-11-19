@@ -195,6 +195,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     prepared_exec_files_.reset();
     shared_region_.reset();
     clear_semaphore_waits();
+    clear_mach_waits();
     pthread_registration_.reset();
     started_thread_.reset();
     thread_terminated_ = false;

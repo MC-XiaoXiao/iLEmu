@@ -20,18 +20,21 @@ public:
         std::uint32_t task;
         Receive receive;
         State state { State::Waiting };
-        std::optional<Message> message;
+        std::optional<Message> message { };
         std::uint32_t destination { };
         std::uint32_t sequence_number { };
         std::uint32_t message_size { };
+        bool wide_descriptors { };
     };
-    void wait(std::uint32_t task, const Receive& receive)
+    void wait(std::uint32_t task, const Receive& receive, bool wide_descriptors = false)
     {
         auto [it, inserted] = tickets_.try_emplace(
             receive.wait_queue_sequence, Ticket { task, receive });
-        if (inserted)
+        if (inserted) {
+            it->second.wide_descriptors = wide_descriptors;
             waiting_[*receive.receive_object].emplace(
                 receive.wait_queue_sequence, &it->second);
+        }
     }
     Ticket* find(std::uint64_t sequence)
     {

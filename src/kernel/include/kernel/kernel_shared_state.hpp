@@ -1525,6 +1525,8 @@ struct KernelSharedState {
     MachSendWaiters mach_send_waiters;
     using MachReceiveWaiters = MachReceiveWaitQueue<MachMessage, PendingMachReceive>;
     MachReceiveWaiters mach_receive_waiters;
+    [[nodiscard]] MachReceiveWaiters::Ticket* preferred_mach_receive_waiter_locked(
+        std::uint32_t destination);
     bool handoff_mach_message_locked(std::uint32_t destination, MachMessage& message);
     void cancel_mach_receives_locked(std::uint32_t task,
         std::optional<std::uint32_t> processor = std::nullopt);

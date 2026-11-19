@@ -5,6 +5,7 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "foundation/address_space64.hpp"
+#include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_mach_ipc.hpp"
@@ -14,6 +15,7 @@
 #include "mach/host/information.hpp"
 #include "mach/host/service_ports.hpp"
 #include "mach/support.hpp"
+#include "mach/task/semaphore.hpp"
 #include "mach/task/special_ports.hpp"
 #include "mach/transport/copyin_cleanup.hpp"
 #include "mach/transport/port_copyin.hpp"
@@ -22,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <span>
 #include <string>
 
@@ -274,6 +277,10 @@ namespace {
         if (state.task_port_pids.contains(request.destination) &&
             task_mig::SpecialPorts::handles(id))
             return task_mig::SpecialPorts::dispatch_locked(
+                state, request.destination, request);
+        if (state.task_port_pids.contains(request.destination) &&
+            task_mig::Semaphore::handles(id))
+            return task_mig::Semaphore::dispatch_locked(
                 state, request.destination, request);
         if (host_mig::ServicePorts::handles(id))
             return host_mig::ServicePorts::dispatch_locked(
@@ -585,58 +592,107 @@ namespace {
         return true;
     }
 
-    std::uint32_t receive_message(KernelSharedState& state,
+    std::uint32_t receive_large_status(AddressSpace64& memory,
+        std::uint64_t address, std::uint32_t capacity, std::uint32_t size)
+    {
+        if (capacity >= header_remote_port_offset &&
+            (!memory.accessible(
+                 address, header_remote_port_offset, MemoryPermission::Write) ||
+                !memory.write32(address + header_size_offset, size)))
+            return receive_invalid_data;
+        return receive_too_large;
+    }
+
+    std::optional<std::uint32_t> receive_message(KernelSharedState& state,
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t receive_name,
         std::uint64_t address, std::uint32_t capacity, std::uint32_t options,
-        std::uint32_t timeout)
+        std::uint32_t timeout,
+        KernelSharedState::MachReceiveWaiters::Ticket* ticket = nullptr)
     {
-        const auto object = resolve_receive_object(state, pid, receive_name);
+        using WaitState = KernelSharedState::MachReceiveWaiters::State;
+        if (ticket) {
+            if (ticket->state == WaitState::TooLarge)
+                return receive_large_status(
+                    memory, address, capacity, ticket->message_size);
+            if (ticket->state == WaitState::PortChanged)
+                return receive_port_changed;
+            if (ticket->state == WaitState::TimedOut)
+                return receive_timed_out;
+        }
+        const auto object =
+            ticket ? ticket->receive.receive_object
+                   : resolve_receive_object(state, pid, receive_name);
         if (!object)
             return receive_invalid_name;
+        const bool handed_off = ticket && ticket->message.has_value();
+        if (ticket && !handed_off) {
+            const auto port_set = ticket->receive.receive_is_port_set;
+            const auto right =
+                port_set ? ipc::Right::PortSet : ipc::Right::Receive;
+            if (!(port_set ? state.mach_port_sets.contains(*object)
+                           : state.mach_port_objects.contains(*object)) ||
+                !state.mach_namespaces.owns_right(pid, *object, right))
+                return receive_port_changed;
+        }
         const auto queued = [&](std::uint32_t candidate) {
             const auto queue = state.mach_queues.find(candidate);
+            const auto* first =
+                state.preferred_mach_receive_waiter_locked(candidate);
             return queue != state.mach_queues.end() && !queue->second.empty() &&
-                   !state.mach_receive_waiters.first(candidate);
+                   (!first || first == ticket);
         };
-        auto destination = *object;
-        if (const auto set = state.mach_port_set_preposts.find(*object);
-            set != state.mach_port_set_preposts.end()) {
-            const auto member = std::ranges::find_if(set->second, queued);
-            if (member != set->second.end())
-                destination = *member;
-        }
-        if (!queued(destination)) {
-            return (options & option_receive_timeout) != 0U && timeout == 0U
-                       ? receive_timed_out
-                       : receive_interrupted;
+        auto destination = handed_off ? ticket->destination : *object;
+        if (!handed_off) {
+            if (const auto set = state.mach_port_set_preposts.find(*object);
+                set != state.mach_port_set_preposts.end()) {
+                const auto member = std::ranges::find_if(set->second, queued);
+                if (member != set->second.end())
+                    destination = *member;
+            }
+            if (!queued(destination)) {
+                if ((options & option_receive_timeout) != 0U && timeout == 0U)
+                    return receive_timed_out;
+                return std::nullopt;
+            }
         }
 
-        auto& queue = state.mach_queues.at(destination);
         const auto context = state.mach_port_contexts.find(destination);
         const auto sequence =
-            state.mach_port_objects.sequence_number(destination).value_or(0);
-        const auto local_name = state.mach_namespaces.copyout(
-            pid, destination, ipc::type_mask(ipc::Right::Receive));
+            handed_off ? ticket->sequence_number
+                       : state.mach_port_objects.sequence_number(destination)
+                             .value_or(0);
+        const auto local_name = [&]() -> std::optional<std::uint32_t> {
+            if (handed_off && !state.mach_port_objects.contains(destination))
+                return ipc::dead_name;
+            if (handed_off && !state.mach_namespaces.owns_right(
+                                  pid, destination, ipc::Right::Receive))
+                return ipc::null_name;
+            return state.mach_namespaces.copyout(
+                pid, destination, ipc::type_mask(ipc::Right::Receive));
+        }();
         if (!local_name)
             return receive_invalid_name;
+        auto& source = handed_off ? *ticket->message
+                                  : state.mach_queues.at(destination).front();
         auto received =
-            make_receive_wire(queue.front(), *local_name, options, sequence,
+            make_receive_wire(source, *local_name, options, sequence,
                 context == state.mach_port_contexts.end() ? 0 : context->second,
                 state.darwin_version);
-        if (received && received->bytes.size() > capacity &&
+        if (!handed_off && received && received->bytes.size() > capacity &&
             (options & option_receive_large) != 0) {
-            if (capacity >= header_remote_port_offset &&
-                !memory.write32(address + header_size_offset,
-                    static_cast<std::uint32_t>(received->message_size)))
-                return receive_invalid_data;
-            return receive_too_large;
+            return receive_large_status(memory, address, capacity,
+                static_cast<std::uint32_t>(received->message_size));
         }
 
-        auto message = std::move(queue.front());
-        queue.pop_front();
-        state.note_mach_message_dequeued_locked(destination);
-        static_cast<void>(
-            state.mach_port_objects.increment_sequence_number(destination));
+        auto message = std::move(source);
+        if (handed_off) {
+            ticket->message.reset();
+        } else {
+            state.mach_queues.at(destination).pop_front();
+            state.note_mach_message_dequeued_locked(destination);
+            static_cast<void>(
+                state.mach_port_objects.increment_sequence_number(destination));
+        }
         if (message.destination_send_once_object) {
             state.mach_port_objects.release_send_once(
                 *message.destination_send_once_object);
@@ -677,7 +733,7 @@ namespace {
 } // namespace
 
 std::uint32_t Arm64DarwinKernel::mach_message(
-    std::uint32_t trap, const Arguments& args)
+    Cpu64& cpu, std::uint32_t trap, const Arguments& args)
 {
     const auto options = static_cast<std::uint32_t>(args[1]);
     const auto timeout = static_cast<std::uint32_t>(args[5]);
@@ -691,9 +747,100 @@ std::uint32_t Arm64DarwinKernel::mach_message(
     if ((options & option_receive) == 0)
         return 0;
     const auto address = trap == 32 && args[7] != 0 ? args[7] : args[0];
-    return receive_message(*shared_state_, memory_, process_->pid,
-        static_cast<std::uint32_t>(args[4]), address,
-        static_cast<std::uint32_t>(args[3]), options, timeout);
+    const auto name = static_cast<std::uint32_t>(args[4]);
+    const auto capacity = static_cast<std::uint32_t>(args[3]);
+    if (const auto result = receive_message(*shared_state_, memory_,
+            process_->pid, name, address, capacity, options, timeout))
+        return *result;
+
+    const auto object =
+        resolve_receive_object(*shared_state_, process_->pid, name);
+    if (!object)
+        return receive_invalid_name;
+    const auto ticket =
+        shared_state_->allocate_mach_wait_queue_sequence_locked();
+    std::optional<std::uint64_t> deadline;
+    std::optional<std::uint64_t> shared_deadline;
+    if ((options & option_receive_timeout) != 0) {
+        const auto scaled = std::uint64_t { timeout } * cpu.counter_frequency();
+        const auto ticks = scaled / 1000 + (scaled % 1000 != 0);
+        const auto now = cpu.counter_ticks();
+        deadline = now + std::min(ticks,
+                             std::numeric_limits<std::uint64_t>::max() - now);
+        const auto ns = static_cast<std::uint64_t>(timeout) * 1'000'000;
+        const auto clock = shared_state_->clock.now();
+        shared_deadline =
+            clock +
+            std::min(ns, std::numeric_limits<std::uint64_t>::max() - clock);
+    }
+    const auto [entry, inserted] = mach_receive_waits_.try_emplace(
+        current_thread_slot_, MachReceiveWait { address, ticket, deadline });
+    if (!inserted)
+        return receive_interrupted;
+    shared_state_->mach_receive_waiters.wait(process_->pid,
+        PendingMachReceive {
+            .receive_size = capacity,
+            .receive_name = name,
+            .options = options,
+            .processor = current_thread_slot_,
+            .deadline = shared_deadline,
+            .receive_object = object,
+            .receive_is_port_set =
+                shared_state_->mach_port_sets.contains(*object),
+            .wait_queue_sequence = ticket,
+        },
+        true);
+    thread_blocked_ = true;
+    return 0;
+}
+
+std::optional<std::uint64_t> Arm64DarwinKernel::next_mach_deadline() const
+{
+    std::optional<std::uint64_t> earliest;
+    for (const auto& [slot, wait] : mach_receive_waits_) {
+        if (wait.deadline && (!earliest || *wait.deadline < *earliest))
+            earliest = wait.deadline;
+    }
+    return earliest;
+}
+
+void Arm64DarwinKernel::collect_ready_mach_receives_locked(
+    std::uint64_t now, std::vector<Arm64ThreadWake>& ready)
+{
+    auto& waiters = shared_state_->mach_receive_waiters;
+    for (auto entry = mach_receive_waits_.begin();
+        entry != mach_receive_waits_.end();) {
+        const auto& [slot, wait] = *entry;
+        auto* ticket = waiters.find(wait.ticket);
+        std::optional<std::uint32_t> result = receive_port_changed;
+        if (ticket) {
+            const auto& receive = ticket->receive;
+            result = receive_message(*shared_state_, memory_, process_->pid,
+                receive.receive_name, wait.address, receive.receive_size,
+                receive.options, 1, ticket);
+        }
+        if (!result && wait.deadline && *wait.deadline <= now)
+            result = receive_timed_out;
+        if (!result) {
+            ++entry;
+            continue;
+        }
+        // A selected message that could not copy out still owns its rights.
+        if (ticket && ticket->message)
+            shared_state_->cancel_mach_receives_locked(process_->pid, slot);
+        else
+            waiters.retire(wait.ticket);
+        ready.push_back({ slot, *result, std::nullopt });
+        entry = mach_receive_waits_.erase(entry);
+    }
+}
+
+void Arm64DarwinKernel::clear_mach_waits()
+{
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    for (const auto& [slot, wait] : mach_receive_waits_)
+        shared_state_->cancel_mach_receives_locked(process_->pid, slot);
+    mach_receive_waits_.clear();
 }
 
 } // namespace ilemu

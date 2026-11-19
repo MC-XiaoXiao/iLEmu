@@ -264,7 +264,7 @@ void Arm64DarwinKernel::copyout_clock_wakeup(
 
 std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
 {
-    std::optional<std::uint64_t> deadline;
+    auto deadline = next_mach_deadline();
     for (const auto& [slot, wait] : semaphore_waits_) {
         if (wait.deadline && (!deadline || *wait.deadline < *deadline))
             deadline = wait.deadline;
@@ -321,6 +321,7 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
         }
         entry = semaphore_waits_.erase(entry);
     }
+    collect_ready_mach_receives_locked(now, ready);
     return ready;
 }
 
