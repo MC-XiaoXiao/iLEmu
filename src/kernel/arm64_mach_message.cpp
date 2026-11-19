@@ -11,6 +11,7 @@
 #include "kernel/mach_descriptor_transport.hpp"
 #include "mach/mig_wire_abi.hpp"
 
+#include "mach/host/information.hpp"
 #include "mach/host/service_ports.hpp"
 #include "mach/support.hpp"
 #include "mach/task/special_ports.hpp"
@@ -265,7 +266,8 @@ namespace {
     }
 
     std::optional<std::uint32_t> dispatch_kernel_message(
-        KernelSharedState& state, Output& output, Message& request)
+        KernelSharedState& state, AddressSpace64& memory,
+        const DeviceModel& device, Output& output, Message& request)
     {
         const auto id =
             read_little_word(request.bytes, header_identifier_offset);
@@ -276,6 +278,10 @@ namespace {
         if (host_mig::ServicePorts::handles(id))
             return host_mig::ServicePorts::dispatch_locked(
                 state, request.destination, request);
+        if (host_mig::Information::handles(id))
+            return host_mig::Information::dispatch_locked(memory, state,
+                device.processor.topology.logical_cpu_count,
+                device.memory.usable_ram_bytes, request.destination, request);
         output.line(
             "[arm64] unimplemented kernel MIG id=" + std::to_string(id));
         const std::array<std::uint32_t, 3> reply { 0, 1, darwin::mig::bad_id };
@@ -283,7 +289,8 @@ namespace {
     }
 
     std::uint32_t send_message(KernelSharedState& state, AddressSpace64& memory,
-        Output& output, const ProcessContext& process, std::uint64_t address,
+        const DeviceModel& device, Output& output,
+        const ProcessContext& process, std::uint64_t address,
         std::uint32_t size, std::uint32_t options, std::uint32_t timeout)
     {
         if (size < message_header_size || size % word_size != 0)
@@ -379,7 +386,8 @@ namespace {
                     *message.destination_send_once_object);
                 message.destination_send_once_object.reset();
             }
-            static_cast<void>(dispatch_kernel_message(state, output, message));
+            static_cast<void>(dispatch_kernel_message(
+                state, memory, device, output, message));
         } else {
             state.enqueue_mach_message_locked(
                 message.destination, std::move(message));
@@ -675,8 +683,8 @@ std::uint32_t Arm64DarwinKernel::mach_message(
     const auto timeout = static_cast<std::uint32_t>(args[5]);
     if ((options & option_send) != 0) {
         const auto error =
-            send_message(*shared_state_, memory_, output_, *process_, args[0],
-                static_cast<std::uint32_t>(args[2]), options, timeout);
+            send_message(*shared_state_, memory_, device_, output_, *process_,
+                args[0], static_cast<std::uint32_t>(args[2]), options, timeout);
         if (error)
             return error;
     }

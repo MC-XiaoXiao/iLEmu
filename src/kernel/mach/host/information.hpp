@@ -24,8 +24,9 @@ public:
                identifier == id(Routine::host_statistics64) ||
                identifier == id(Routine::host_page_size);
     }
+    template<typename Memory>
     static std::optional<std::uint32_t> dispatch_locked(
-        AddressSpace& memory, KernelSharedState& state,
+        Memory& memory, KernelSharedState& state,
         std::uint32_t processor_count, std::uint64_t usable_ram,
         std::uint32_t host, KernelSharedState::MachMessage& request)
     {
@@ -79,7 +80,8 @@ public:
     }
 private:
     using Result = InformationResult;
-    static Result evaluate(AddressSpace& memory, const KernelSharedState& state,
+    template<typename Memory>
+    static Result evaluate(Memory& memory, const KernelSharedState& state,
         std::uint32_t processor_count, std::uint64_t usable_ram,
         std::uint32_t host, std::span<const std::byte> bytes)
     {
@@ -100,7 +102,10 @@ private:
                                 ? darwin::mach::invalid_host : darwin::mach::invalid_argument };
         if (page_size) {
             Result result;
-            result.words[3] = AddressSpace::page_size;
+            if constexpr (requires { Memory::user_page_size; })
+                result.words[3] = static_cast<std::uint32_t>(Memory::user_page_size);
+            else
+                result.words[3] = Memory::page_size;
             result.count = 4U;
             return result;
         }
