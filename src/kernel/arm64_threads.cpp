@@ -199,10 +199,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_terminate(
 
     signals_.retire_thread(current_thread_slot_);
     thread_terminated_ = true;
-    if (last_thread) {
-        process_->exited = true;
-        process_->exit_status = 0;
-    }
+    if (last_thread)
+        terminate_process(0);
     output_.line("[pthread] arm64 terminate pid=" + std::to_string(pid) +
         " slot=" + std::to_string(current_thread_slot_));
     return { };
