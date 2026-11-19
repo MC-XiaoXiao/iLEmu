@@ -31,6 +31,7 @@
 #include "mach/support.hpp"
 #include "mach/task/enumeration.hpp"
 #include "mach/task/exception_ports.hpp"
+#include "mach/task/information.hpp"
 #include "mach/task/registered_ports.hpp"
 #include "mach/task/semaphore.hpp"
 #include "mach/task/special_ports.hpp"
@@ -378,6 +379,9 @@ namespace {
             return task_mig::Enumeration::dispatch_locked(
                 state, request.destination, request);
         }
+        if (task_mig::Information::handles(id))
+            return task_mig::Information::dispatch_arm64_locked(
+                state, process, request, scheduler);
         if (state.task_port_pids.contains(request.destination) &&
             task_mig::Semaphore::handles(id))
             return task_mig::Semaphore::dispatch_locked(

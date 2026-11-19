@@ -866,6 +866,18 @@ std::optional<AddressSpace64::MappingInfo> AddressSpace64::user_mapping_at_or_af
 std::size_t AddressSpace64::resident_page_count() const
 {
     const auto lock = lock_mappings();
+    return resident_page_count_locked();
+}
+
+AddressSpace64::MemoryUsage AddressSpace64::memory_usage() const
+{
+    const auto lock = lock_mappings();
+    return { mappings_->map.page_count(page_size) * page_size,
+        resident_page_count_locked() * page_size };
+}
+
+std::size_t AddressSpace64::resident_page_count_locked() const
+{
     const auto shared_lock = lock_shared_pages();
     auto count = mappings_->pages.size();
     for (const auto& [start, mapping] : mappings_->shared_mappings) {

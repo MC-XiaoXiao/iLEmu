@@ -35,7 +35,8 @@ public:
             const auto us = live ? stats.live_user_microseconds
                 : scale(stats.terminated_user_ticks, 1'000'000, stats.ticks_per_second);
             const auto offset = live ? 0U :
-                flavor == darwin::mach::task_info::mach_basic_flavor ? 6U : 3U;
+                flavor == darwin::mach::task_info::mach_basic_flavor ? 6U :
+                flavor == darwin::mach::task_info::basic_64_2_flavor ? 5U : 3U;
             words[offset] = static_cast<std::uint32_t>(us / 1'000'000);
             words[offset + 1] = static_cast<std::uint32_t>(us % 1'000'000);
         }

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Define ARM32 task-information flavors and result layouts.
+// Define task-information flavors and result layouts.
 //
 // Apple public ABI/behavior references (guest profiles may differ):
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/osfmk/mach/task_info.h
@@ -58,6 +58,11 @@ inline constexpr std::size_t mach_basic_word_count = 12;
 
 inline constexpr std::uint32_t dyld_info_flavor = 17;
 inline constexpr std::size_t dyld_info_word_count = 5;
+
+// The embedded 64-bit record packs suspend_count, two mach_vm_size_t
+// fields, two time_value_t fields, and policy at four-byte alignment.
+inline constexpr std::uint32_t basic_64_2_flavor = 18;
+inline constexpr std::size_t basic_64_2_word_count = 10;
 
 inline constexpr std::uint32_t timeshare_policy = 1;
 

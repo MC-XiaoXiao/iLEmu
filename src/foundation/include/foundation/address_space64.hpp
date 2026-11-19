@@ -104,6 +104,11 @@ public:
     };
     [[nodiscard]] std::optional<MappingInfo> user_mapping_at_or_after(
         std::uint64_t address) const;
+    struct MemoryUsage {
+        std::uint64_t virtual_bytes;
+        std::uint64_t resident_bytes;
+    };
+    [[nodiscard]] MemoryUsage memory_usage() const;
     [[nodiscard]] std::size_t resident_page_count() const;
     [[nodiscard]] static std::size_t resident_page_count(
         std::span<const AddressSpace64* const> spaces);
@@ -213,6 +218,7 @@ private:
     [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
+    [[nodiscard]] std::size_t resident_page_count_locked() const;
     [[nodiscard]] bool read_locked(std::uint64_t address,
         std::span<std::byte> data, bool verified = false) const;
     void write_locked(std::uint64_t address, std::span<const std::byte> data,
