@@ -5,8 +5,10 @@
 #pragma once
 
 #include "graphics/display.hpp"
+#include "graphics/framebuffer_composition.hpp"
 #include "graphics/surface_store.hpp"
 #include "kernel/kernel_iokit_display.hpp"
+#include <array>
 #include <map>
 
 namespace ilemu {
@@ -54,6 +56,11 @@ private:
         std::shared_ptr<SurfaceTransportLease> pages;
         std::shared_ptr<SurfaceState> state;
     };
+    struct Layer {
+        std::shared_ptr<const SurfaceStore::SharedPages> surface;
+        FramebufferRectangle source;
+        FramebufferRectangle destination;
+    };
     using Client = std::pair<std::uint32_t, std::uint32_t>;
 
     kernel_iokit::display::MethodResult create_surface(AddressSpace64& memory,
@@ -70,6 +77,8 @@ private:
     std::uint32_t next_swap_token_ { 1 };
     std::map<Client, std::map<std::uint32_t, Mapping>> clients_;
     std::map<std::uint32_t, std::weak_ptr<SurfaceState>> surface_states_;
+    std::array<Layer, 4> layers_;
+    std::uint32_t background_argb_ { 0xff000000 };
 };
 
 } // namespace ilemu

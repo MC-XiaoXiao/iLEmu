@@ -5,6 +5,7 @@
 add_library(ilemu_graphics STATIC
     boot_logo.cpp
     display.cpp
+    framebuffer_composition.cpp
     core_animation_remote_abi.cpp
     gles_renderer.cpp
     gles_frame_draw.cpp

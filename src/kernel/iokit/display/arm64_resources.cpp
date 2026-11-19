@@ -8,6 +8,7 @@
 #include "graphics/surface_transport_abi.hpp"
 #include "kernel/iokit_abi.hpp"
 #include <array>
+#include <bit>
 #include <limits>
 #include <string>
 #ifdef ILEMU_HAS_LIBPLIST
@@ -417,50 +418,82 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
 std::uint32_t Arm64DisplayResources::submit_swap(
     std::uint32_t pid, std::span<const std::byte> packet)
 {
-    // The native IOMobileFramebuffer sends a packed 312-byte swap structure.
-    // This scanout supports one untransformed layer covering the entire LCD.
+    // N51 SwapBegin clears the working packet. SwapSetLayer marks only the
+    // planes supplied by this transaction, so keep previously submitted planes
+    // and their IOSurface leases until a later change replaces them.
     if (packet.size() != 0x138)
         return abi::bad_argument;
-    constexpr std::size_t layer_count = 4;
     constexpr std::size_t surface_ids = 0x1c;
-    constexpr std::size_t destination_rectangles = 0x2c;
-    constexpr std::size_t source_rectangles = 0xcc;
+    constexpr std::size_t source_rectangles = 0x2c;
+    constexpr std::size_t destination_rectangles = 0xcc;
+    constexpr std::size_t changed_planes = 0x10c;
+    constexpr std::size_t background_color = 0x114;
     constexpr std::size_t transforms = 0x11c;
-    std::optional<std::size_t> layer;
-    for (std::size_t index = 0; index < layer_count; ++index) {
-        if (read_word(packet, surface_ids + index * 4U) == 0)
-            continue;
-        if (layer)
-            return abi::unsupported;
-        layer = index;
-    }
-    if (!layer)
+    constexpr std::uint32_t plane_mask = 0x0f;
+    constexpr std::uint32_t background_bit = 0x80000000;
+    const auto changed = read_word(packet, changed_planes);
+    if ((changed & (plane_mask | background_bit)) == 0)
         return abi::success;
-    const auto width = display_.width();
-    const auto height = display_.height();
-    const auto full = [&](std::size_t rectangles) {
-        const auto offset = rectangles + *layer * 16U;
-        return read_word(packet, offset) == 0 &&
-               read_word(packet, offset + 4U) == 0 &&
-               read_word(packet, offset + 8U) == width &&
-               read_word(packet, offset + 12U) == height;
+
+    const auto read_rect = [&](std::size_t offset) {
+        const auto value = [&](std::size_t position) {
+            return static_cast<float>(
+                std::bit_cast<std::int32_t>(read_word(packet, position)));
+        };
+        return FramebufferRectangle {
+            value(offset), value(offset + 4), value(offset + 8), value(offset + 12)
+        };
     };
-    if (!full(destination_rectangles) || !full(source_rectangles) ||
-        read_word(packet, transforms + *layer * 4U) != 0)
-        return abi::unsupported;
-    const auto id = read_word(packet, surface_ids + *layer * 4U);
-    if (!may_access_surface(pid, id))
-        return abi::not_found;
-    const auto surface = surfaces_.shared_pages(id);
-    if (!surface)
-        return abi::not_found;
-    const auto& backing = surface->mapping.metadata;
-    if (backing.width != width || backing.height != height)
-        return abi::unsupported;
-    auto pixels = SurfaceStore::read_shared_argb(*surface);
-    if (!pixels)
-        return abi::ipc_error;
-    display_.replace_pixels(std::move(*pixels), pid);
+    auto layers = layers_;
+    for (std::size_t index = 0; index < layers.size(); ++index) {
+        if ((changed & (1U << index)) == 0)
+            continue;
+        const auto id = read_word(packet, surface_ids + index * 4U);
+        const auto source = read_rect(source_rectangles + index * 16U);
+        const auto destination = read_rect(destination_rectangles + index * 16U);
+        if (id == 0 || source.width == 0 || source.height == 0 ||
+            destination.width == 0 || destination.height == 0) {
+            layers[index] = { };
+            continue;
+        }
+        if (source.width < 0 || source.height < 0 ||
+            destination.width < 0 || destination.height < 0)
+            return abi::bad_argument;
+        if (read_word(packet, transforms + index * 4U) != 0)
+            return abi::unsupported;
+        if (!may_access_surface(pid, id))
+            return abi::not_found;
+        auto pages = surfaces_.shared_pages(id);
+        if (!pages)
+            return abi::not_found;
+        if (!surface_is_32bit(pages->mapping.metadata.pixel_format))
+            return abi::unsupported;
+        layers[index] = {
+            std::make_shared<SurfaceStore::SharedPages>(std::move(*pages)),
+            source, destination
+        };
+    }
+    auto background = background_argb_;
+    if ((changed & background_bit) != 0) {
+        const auto abgr = read_word(packet, background_color);
+        background = (abgr & 0xff00ff00U) | ((abgr & 0xffU) << 16U) |
+                     ((abgr >> 16U) & 0xffU);
+    }
+    const auto geometry = display_.geometry();
+    std::vector<std::uint32_t> pixels(geometry.pixel_count(), background);
+    for (const auto& layer : layers) {
+        if (!layer.surface)
+            continue;
+        auto source = SurfaceStore::read_shared_argb(*layer.surface);
+        if (!source)
+            return abi::ipc_error;
+        const auto& backing = layer.surface->mapping.metadata;
+        blend_framebuffer_layer(pixels, geometry, *source,
+            { backing.width, backing.height }, layer.source, layer.destination);
+    }
+    layers_ = std::move(layers);
+    background_argb_ = background;
+    display_.replace_pixels(std::move(pixels), pid);
     display_.present(pid);
     return abi::success;
 }

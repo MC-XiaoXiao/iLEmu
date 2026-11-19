@@ -1,0 +1,30 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#pragma once
+
+#include "foundation/display_geometry.hpp"
+
+#include <cstdint>
+#include <vector>
+
+namespace ilemu {
+
+struct FramebufferRectangle {
+    float x { };
+    float y { };
+    float width { };
+    float height { };
+
+    bool operator==(const FramebufferRectangle&) const = default;
+};
+
+// Both buffers use premultiplied ARGB and contain their full geometry.
+// An opaque full-size layer can transfer the source storage to the panel.
+void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
+    DisplayGeometry geometry, std::vector<std::uint32_t>& source_pixels,
+    DisplayGeometry source_geometry, const FramebufferRectangle& source,
+    const FramebufferRectangle& destination);
+
+} // namespace ilemu
