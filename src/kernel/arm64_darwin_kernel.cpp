@@ -36,6 +36,7 @@
 #include "mach/port/lifecycle.hpp"
 #include "mach/support.hpp"
 #include "network/darwin_route_socket.hpp"
+#include "mach/xnu_scheduler.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -942,7 +943,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         memory_.read32(args[0] + 8U) == vfs_no_remote_hang_oid[2])
         return sysctl_vfs_no_remote_hang(args);
 
-    std::array<std::byte, 16> numeric { };
+    std::array<std::byte, 40> numeric { };
     std::span<const std::byte> value;
     auto set_number = [&]<class Number>(Number number) {
         encode(numeric, 0, number);
@@ -969,7 +970,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         if (n51_kernel &&
             (name == "kern.progressmeter" || name == "kern.progressmeterenable"))
             return ReturnValue::failure(error::no_entry);
-        if (n51_kernel && name == "net.statistics")
+        if (n51_kernel && name == "kern.monotonicclock")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_kernel, sysctl::kernel_monotonic_clock }, 2 };
+        else if (n51_kernel && name == "kern.memorystatus_level")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_kernel, sysctl::kernel_memory_status_level }, 2 };
+        else if (n51_kernel && name == "kern.setthread_cpupercent")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_kernel, sysctl::kernel_thread_cpu_percentage }, 2 };
+        else if (name == "vm.loadavg")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_vm, sysctl::vm_load_average }, 2 };
+        else if (n51_kernel && name == "net.statistics")
             oid = sysctl::ObjectIdentifier {
                 { sysctl::control_network, network_statistics_oid }, 2
             };
@@ -1000,8 +1013,84 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         for (std::size_t index = 0; index < components.size(); ++index)
             encode(numeric, 4 * index, components[index]);
         value = std::span { numeric }.first(4 * components.size());
+    } else if (n51_kernel && *control == sysctl::control_kernel &&
+        *selector == sysctl::kernel_thread_cpu_percentage && args[1] == 2) {
+        if (args[4] == 0) {
+            return args[3] == 0 || memory_.write64(args[3], 0)
+                       ? ReturnValue { }
+                       : ReturnValue::failure(error::bad_address);
+        }
+        if (args[2] != 0) {
+            const auto capacity = memory_.read64(args[3]);
+            if (!capacity)
+                return ReturnValue::failure(error::bad_address);
+            if (*capacity < sizeof(std::uint32_t))
+                return ReturnValue::failure(error::no_memory);
+            if (!memory_.write32(args[2], 0))
+                return ReturnValue::failure(error::bad_address);
+        }
+        if (args[5] < sizeof(std::uint32_t))
+            return ReturnValue::failure(error::invalid_argument);
+        const auto limit = memory_.read32(args[4]);
+        if (!limit)
+            return ReturnValue::failure(error::bad_address);
+        if (args[5] == sizeof(std::uint64_t)) {
+            const auto wide = memory_.read64(args[4]);
+            if (!wide)
+                return ReturnValue::failure(error::bad_address);
+            if (std::bit_cast<std::int64_t>(*wide) != std::bit_cast<std::int32_t>(*limit))
+                return ReturnValue::failure(error::result_too_large);
+        }
+        const auto percent = *limit & 0xffU;
+        if (percent > 100U)
+            return ReturnValue::failure(error::invalid_argument);
+        // The LP64 scheduler has no per-thread CPU quota enforcement.
+        if (percent != 0)
+            return ReturnValue::failure(error::io);
+        return args[3] == 0 || memory_.write64(args[3], sizeof(std::uint32_t))
+            ? ReturnValue { } : ReturnValue::failure(error::bad_address);
     } else if (args[4] != 0) {
         return ReturnValue::failure(error::operation_not_permitted);
+    } else if (*control == sysctl::control_vm && *selector == sysctl::vm_load_average &&
+        args[1] == 2) {
+        if (!scheduler_)
+            return ReturnValue::failure(error::not_supported);
+        const auto& average = scheduler_->load_average();
+        for (std::size_t index = 0; index < average.size(); ++index)
+            encode(numeric, sizeof(std::uint32_t) * index, average[index]);
+        encode(numeric, 16, XnuScheduler::load_average_scale);
+        value = std::span { numeric }.first(24);
+    } else if (*control == sysctl::control_vfs && *selector == sysctl::vfs_generic) {
+        if (args[1] == 2)
+            return ReturnValue::failure(error::is_directory);
+        const auto leaf = memory_.read32(args[0] + 8U);
+        if (!leaf)
+            return ReturnValue::failure(error::bad_address);
+        if (*leaf == sysctl::vfs_max_type_number) {
+            set_number(sysctl::vfs_max_type_number_value);
+        } else if (*leaf == sysctl::vfs_conf) {
+            if (args[1] < 4)
+                return ReturnValue::failure(error::not_directory);
+            const auto type = memory_.read32(args[0] + 12U);
+            if (!type)
+                return ReturnValue::failure(error::bad_address);
+            constexpr auto hfs_type = 17U;
+            constexpr auto devfs_type = 19U;
+            if (*type != hfs_type && *type != devfs_type)
+                return ReturnValue::failure(error::not_supported);
+            const std::string_view name = *type == hfs_type ? "hfs" : "devfs";
+            std::memcpy(numeric.data() + 4, name.data(), name.size());
+            encode(numeric, 20, *type);
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            const auto count = std::ranges::count(
+                shared_state_->mounts, name, &KernelSharedState::MountEntry::type);
+            encode(numeric, 24, static_cast<std::uint32_t>(count));
+            // Darwin 13 vfsconf reports permanent filesystem flags.
+            encode(numeric, 28, *type == hfs_type ? 0x00009000U : 0x04100000U);
+            value = numeric;
+        } else {
+            return ReturnValue::failure(error::no_entry);
+        }
     } else if (*control == sysctl::control_hardware && args[1] == 2) {
         switch (*selector) {
         case sysctl::hardware_machine:
@@ -1075,12 +1164,26 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         case sysctl::kernel_monotonic_clock_usecs:
             set_number(shared_state_->clock.now() / 1000U);
             break;
+        case sysctl::kernel_monotonic_clock:
+            if (n51_kernel)
+                set_number(static_cast<std::uint32_t>(
+                    shared_state_->clock.now() / nanoseconds_per_second));
+            break;
+        case sysctl::kernel_memory_status_level:
+            if (n51_kernel) {
+                const auto pages = shared_state_->device_ram_bytes / AddressSpace64::page_size;
+                const auto used = resident_guest_pages_query_
+                    ? resident_guest_pages_query_() : memory_.resident_page_count();
+                const auto free = pages - std::min<std::uint64_t>(used, pages);
+                set_number(static_cast<std::uint32_t>(pages ? (100U * free / pages) : 0U));
+            }
+            break;
         case sysctl::kernel_boot_time: {
             const auto boot = shared_state_->clock.boot_time();
             encode(numeric, 0, boot / nanoseconds_per_second);
             encode(numeric, 8, static_cast<std::uint32_t>(
                                    boot % nanoseconds_per_second / 1000U));
-            value = numeric;
+            value = std::span { numeric }.first(16);
             break;
         }
         case kernel_user_stack64:

@@ -74,6 +74,8 @@ public:
     [[nodiscard]] std::optional<MappingRegion> region_at_or_after(
         std::uint64_t address) const;
     [[nodiscard]] std::size_t resident_page_count() const;
+    [[nodiscard]] static std::size_t resident_page_count(
+        std::span<const AddressSpace64* const> spaces);
     [[nodiscard]] bool accessible(
         std::uint64_t address, std::size_t size, MemoryPermission access) const;
 

@@ -8,6 +8,7 @@
 #include <bit>
 #include <iterator>
 #include <limits>
+#include <unordered_set>
 
 namespace ilemu {
 namespace {
@@ -612,6 +613,25 @@ std::size_t AddressSpace64::resident_page_count() const
             resident.lower_bound(start), resident.lower_bound(mapping.end)));
     }
     return count;
+}
+
+std::size_t AddressSpace64::resident_page_count(
+    std::span<const AddressSpace64* const> spaces)
+{
+    std::unordered_set<const GuestPageBacking*> pages;
+    for (const auto* space : spaces) {
+        const auto lock = space->lock_mappings();
+        const auto shared_lock = space->lock_shared_pages();
+        for (const auto& entry : space->mappings_->pages)
+            pages.insert(entry.second.backing.get());
+        for (const auto& [start, mapping] : space->mappings_->shared_mappings) {
+            const auto& resident = mapping.backing->resident;
+            const auto end = resident.lower_bound(mapping.end);
+            for (auto page = resident.lower_bound(start); page != end; ++page)
+                pages.insert(page->second.backing.get());
+        }
+    }
+    return pages.size();
 }
 
 bool AddressSpace64::accessible(

@@ -22,7 +22,9 @@ public:
     static std::optional<std::uint32_t> dispatch_locked(
         KernelSharedState& state, std::uint32_t object,
         KernelSharedState::MachMessage& request, const Apply& apply,
-        const LegacyApply& legacy_apply, const Query& query)
+        const LegacyApply& legacy_apply, const Query& query,
+        std::uint64_t absolute_time_frequency =
+            darwin::mach::thread_policy::absolute_time_units_per_second)
     {
         using namespace mach_support;
         using namespace darwin::mach::thread_policy;
@@ -91,7 +93,7 @@ public:
             auto realtime = policy.realtime;
             if (get_default) {
                 const auto quantum = static_cast<std::uint32_t>(
-                    statistics->quantum_ticks * absolute_time_units_per_second /
+                    statistics->quantum_ticks * absolute_time_frequency /
                     statistics->ticks_per_second);
                 realtime = { 0U, quantum / 2U, quantum, 1U };
             }

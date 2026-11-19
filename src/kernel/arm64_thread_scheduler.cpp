@@ -23,6 +23,17 @@ namespace {
 
 } // namespace
 
+void Arm64DarwinKernel::attach_scheduler(XnuScheduler& scheduler) noexcept
+{
+    scheduler_ = &scheduler;
+}
+
+void Arm64DarwinKernel::set_resident_guest_pages_query(
+    std::function<std::size_t()> query)
+{
+    resident_guest_pages_query_ = std::move(query);
+}
+
 void Arm64DarwinKernel::set_scheduler_runnable_query(
     std::function<bool()> query)
 {

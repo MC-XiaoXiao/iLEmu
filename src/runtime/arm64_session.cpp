@@ -364,6 +364,14 @@ namespace {
     {
         auto& kernel = *process.kernel;
         kernel.set_host_network_policy(options_.network);
+        kernel.attach_scheduler(scheduler_);
+        kernel.set_resident_guest_pages_query([this] {
+            std::vector<const AddressSpace64*> spaces;
+            spaces.reserve(processes_.size());
+            for (const auto& entry : processes_)
+                spaces.push_back(entry.second->memory.get());
+            return AddressSpace64::resident_page_count(spaces);
+        });
         kernel.set_scheduler_runnable_query([this] {
             return scheduler_.peek_next_for_processor(0).has_value();
         });

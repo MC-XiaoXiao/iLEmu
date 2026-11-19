@@ -26,6 +26,7 @@ inline constexpr std::size_t maximum_name_components = 12; // CTL_MAXNAME
 
 inline constexpr std::uint32_t control_unspecified = 0;
 inline constexpr std::uint32_t control_kernel = 1;
+inline constexpr std::uint32_t control_vm = 2;
 inline constexpr std::uint32_t control_vfs = 3;
 inline constexpr std::uint32_t control_network = 4;
 inline constexpr std::uint32_t control_hardware = 6;
@@ -35,6 +36,10 @@ inline constexpr std::uint32_t operation_oid_format = 4;
 inline constexpr std::uint32_t vfs_generic = 0;
 inline constexpr std::uint32_t vfs_max_type_number = 1;
 inline constexpr std::uint32_t vfs_conf = 2;
+inline constexpr std::uint32_t vm_load_average = 2;
+inline constexpr std::uint32_t kernel_monotonic_clock = 1004;
+inline constexpr std::uint32_t kernel_memory_status_level = 1005;
+inline constexpr std::uint32_t kernel_thread_cpu_percentage = 1006;
 // The built-in VFS table reserves the type slots through devfs (type 19), so
 // VFS_MAXTYPENUM returns the next available type number.
 inline constexpr std::uint32_t vfs_max_type_number_value = 20;

@@ -264,7 +264,8 @@ public:
     bool set_realtime(XnuThreadId thread, std::uint64_t period_ticks,
         std::uint64_t computation_ticks, std::uint64_t constraint_ticks,
         bool preemptible);
-    bool set_realtime_policy(XnuThreadId thread, XnuRealtimePolicy policy);
+    bool set_realtime_policy(XnuThreadId thread, XnuRealtimePolicy policy,
+        std::uint64_t absolute_time_frequency = 1'000'000'000U);
     // Realtime policy deadlines are defined from mach_absolute_time(), not
     // from the amount of guest execution that has completed. The interactive
     // host loop updates this converted device-clock value before processing
@@ -318,6 +319,11 @@ public:
         return processor_run_queues_.size();
     }
     [[nodiscard]] std::size_t runnable_count() const { return runnable_count_; }
+    static constexpr std::uint64_t load_average_scale = 2048;
+    [[nodiscard]] const std::array<std::uint32_t, 3>& load_average() const noexcept
+    {
+        return load_average_;
+    }
     [[nodiscard]] std::size_t host_await_count() const { return host_await_count_; }
     [[nodiscard]] bool host_continuation_allowed(XnuThreadId thread) const;
     // Host cooperation may use this read-only count to bound one wall-clock
@@ -506,6 +512,8 @@ private:
     std::size_t waiting_count_ { };
     std::size_t host_await_count_ { };
     XnuSchedulerLoad scheduler_load_;
+    std::array<std::uint32_t, 3> load_average_ { };
+    std::uint64_t load_average_sample_tick_ { };
     std::uint64_t quantum_ticks_ { };
     std::uint64_t scheduler_tick_ticks_ { };
     std::uint32_t guest_ticks_per_second_ { };

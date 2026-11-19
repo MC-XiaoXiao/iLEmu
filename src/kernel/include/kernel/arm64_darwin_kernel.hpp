@@ -34,6 +34,7 @@ namespace ilemu {
 class AddressSpace64;
 class Cpu64;
 class Output;
+class XnuScheduler;
 struct KernelSharedState;
 struct Arm64SocketDescription;
 struct ProcessContext;
@@ -85,6 +86,8 @@ public:
     take_started_thread() noexcept;
     [[nodiscard]] bool take_thread_termination() noexcept;
     [[nodiscard]] bool take_thread_block() noexcept;
+    void attach_scheduler(XnuScheduler& scheduler) noexcept;
+    void set_resident_guest_pages_query(std::function<std::size_t()> query);
     void set_scheduler_runnable_query(std::function<bool()> query);
     void set_task_priority_handler(
         std::function<void(std::uint32_t, std::int32_t)> handler);
@@ -491,6 +494,8 @@ private:
     };
     std::map<std::uint32_t, ClockWait> clock_waits_;
     bool thread_blocked_ { };
+    XnuScheduler* scheduler_ { };
+    std::function<std::size_t()> resident_guest_pages_query_;
     std::function<bool()> scheduler_runnable_query_;
     std::function<void(std::uint32_t, std::int32_t)> task_priority_handler_;
     std::optional<Arm64ThreadSchedule> scheduler_request_;

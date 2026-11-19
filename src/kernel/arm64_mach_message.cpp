@@ -32,6 +32,8 @@
 #include "mach/task/registered_ports.hpp"
 #include "mach/task/semaphore.hpp"
 #include "mach/task/special_ports.hpp"
+#include "mach/thread/info_server.hpp"
+#include "mach/thread/policy.hpp"
 #include "mach/transport/copyin_cleanup.hpp"
 #include "mach/transport/port_copyin.hpp"
 #include "mach/transport/port_copyout.hpp"
@@ -289,7 +291,7 @@ namespace {
     std::optional<std::uint32_t> dispatch_kernel_message(
         KernelSharedState& state, AddressSpace64& memory,
         const DeviceModel& device, Output& output, const ProcessContext& process,
-        Message& request)
+        Message& request, XnuScheduler* scheduler, const Cpu64& cpu)
     {
         const auto id =
             read_little_word(request.bytes, header_identifier_offset);
@@ -332,6 +334,63 @@ namespace {
             task_mig::Semaphore::handles(id))
             return task_mig::Semaphore::dispatch_locked(
                 state, request.destination, request);
+        if ((thread_mig::Information::handles(id) || thread_mig::Policy::handles(id)) &&
+            find_thread_owner(state, request.destination)) {
+            const std::function<std::optional<XnuThreadStatistics>(
+                std::uint32_t, std::uint32_t)> query =
+                [scheduler](std::uint32_t pid, std::uint32_t slot) {
+                    return scheduler ? scheduler->statistics({ pid, slot })
+                                     : std::nullopt;
+                };
+            if (thread_mig::Information::handles(id))
+                return thread_mig::Information::dispatch_locked(
+                    state, request.destination, request, query);
+
+            const auto priority = [&](std::uint32_t pid) {
+                return xnu::scheduler::default_base_priority -
+                       state.processes.at(pid).nice_value;
+            };
+            const std::function<bool(std::uint32_t, std::uint32_t,
+                std::uint32_t, std::int32_t)> legacy =
+                [&](std::uint32_t pid, std::uint32_t slot,
+                    std::uint32_t policy, std::int32_t requested) {
+                    return scheduler && state.processes.contains(pid) &&
+                           scheduler->set_legacy_policy({ pid, slot },
+                               policy == darwin::mach::thread_policy::legacy_timeshare_policy,
+                               priority(pid), requested);
+                };
+            const std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t,
+                std::span<const std::uint32_t>)> apply =
+                [&](std::uint32_t pid, std::uint32_t slot, std::uint32_t flavor,
+                    std::span<const std::uint32_t> words) {
+                    using namespace darwin::mach::thread_policy;
+                    const XnuThreadId thread { pid, slot };
+                    if (!scheduler || !state.processes.contains(pid))
+                        return false;
+                    if (flavor == extended_policy) {
+                        return scheduler->set_requested_qos(thread, { }) &&
+                               scheduler->set_timeshare(thread,
+                                   words.empty() || words.front() == 1U);
+                    }
+                    if (flavor == time_constraint_policy &&
+                        words.size() >= time_constraint_policy_word_count) {
+                        return scheduler->set_realtime_policy(thread,
+                                   { words[realtime_period_index],
+                                       words[realtime_computation_index],
+                                       words[realtime_constraint_index],
+                                       words[realtime_preemptible_index] },
+                                   cpu.counter_frequency()) &&
+                               scheduler->set_requested_qos(thread, { });
+                    }
+                    if (flavor == precedence_policy && !words.empty()) {
+                        return scheduler->set_precedence(thread, priority(pid),
+                            std::bit_cast<std::int32_t>(words.front()));
+                    }
+                    return false;
+                };
+            return thread_mig::Policy::dispatch_locked(state, request.destination,
+                request, apply, legacy, query, cpu.counter_frequency());
+        }
         if (id == xnu::mig::task::id(
                       xnu::mig::task::Routine::task_get_exception_ports) &&
             state.task_port_pids.contains(request.destination))
@@ -411,7 +470,8 @@ namespace {
         const DeviceModel& device, Output& output,
         const ProcessContext& process, std::uint32_t slot,
         std::uint64_t address, std::uint32_t size, std::uint32_t options,
-        std::uint32_t timeout, SendWaiters::Handle& pending)
+        std::uint32_t timeout, SendWaiters::Handle& pending,
+        XnuScheduler* scheduler, const Cpu64& cpu)
     {
         if (size < message_header_size || size % word_size != 0)
             return send_message_too_small;
@@ -500,7 +560,7 @@ namespace {
                 message.destination_send_once_object.reset();
             }
             static_cast<void>(dispatch_kernel_message(
-                state, memory, device, output, process, message));
+                state, memory, device, output, process, message, scheduler, cpu));
             return 0;
         }
 
@@ -1015,7 +1075,7 @@ std::uint32_t Arm64DarwinKernel::mach_message(
         const auto error =
             send_message(*shared_state_, memory_, device_, output_, *process_,
                 current_thread_slot_, args[0], static_cast<std::uint32_t>(args[2]),
-                options, timeout, pending);
+                options, timeout, pending, scheduler_, cpu);
         if (error)
             return error;
         if (pending) {

@@ -837,15 +837,20 @@ bool XnuScheduler::set_realtime(XnuThreadId thread, std::uint64_t period_ticks,
     return true;
 }
 
-bool XnuScheduler::set_realtime_policy(XnuThreadId thread, XnuRealtimePolicy policy)
+bool XnuScheduler::set_realtime_policy(XnuThreadId thread,
+    XnuRealtimePolicy policy, std::uint64_t absolute_time_frequency)
 {
     // XNU validates absolute-time values before execution-clock conversion.
-    if (policy.constraint < policy.computation ||
-        policy.computation < 50'000U || policy.computation > 50'000'000U)
+    if (!absolute_time_frequency)
         return false;
-    const auto ticks = [this](std::uint32_t value) {
+    const auto computation_ns = static_cast<std::uint64_t>(policy.computation) *
+                                1'000'000'000U / absolute_time_frequency;
+    if (policy.constraint < policy.computation ||
+        computation_ns < 50'000U || computation_ns > 50'000'000U)
+        return false;
+    const auto ticks = [&](std::uint32_t value) {
         return static_cast<std::uint64_t>(value) * guest_ticks_per_second_ /
-               1'000'000'000U;
+               absolute_time_frequency;
     };
     if (!set_realtime(thread, ticks(policy.period), ticks(policy.computation),
             ticks(policy.constraint), policy.preemptible != 0))
@@ -1393,6 +1398,26 @@ void XnuScheduler::advance_scheduler_time(std::uint64_t consumed_ticks)
     elapsed_since_scheduler_tick_ %= scheduler_tick_ticks_;
     if (elapsed_ticks == 0)
         return;
+    // XNU samples the runnable thread count every five seconds using
+    // fixed-point exponential averages with 1, 5, and 15 minute constants.
+    const auto sample_interval = 5ULL * guest_ticks_per_second_;
+    auto samples = (elapsed_ticks_ - load_average_sample_tick_) / sample_interval;
+    load_average_sample_tick_ += samples * sample_interval;
+    const auto runnable = std::min<std::uint64_t>(scheduler_load_.runnable_threads(),
+        std::numeric_limits<std::uint32_t>::max() / load_average_scale);
+    const std::array<std::uint32_t, 3> decay { 1884, 2014, 2036 };
+    while (samples != 0) {
+        --samples;
+        const auto previous = load_average_;
+        for (std::size_t index = 0; index < decay.size(); ++index) {
+            load_average_[index] = static_cast<std::uint32_t>(
+                (decay[index] * static_cast<std::uint64_t>(previous[index]) +
+                    runnable * load_average_scale * (load_average_scale - decay[index])) /
+                load_average_scale);
+        }
+        if (previous == load_average_)
+            break;
+    }
     scheduler_tick_ = saturating_add(scheduler_tick_, elapsed_ticks);
     age_priorities(elapsed_ticks);
 }
