@@ -5,6 +5,7 @@
 #include "arm64_display.hpp"
 #include "../mach/transport/kernel_reply.hpp"
 #include "connect_method.hpp"
+#include "device_tree.hpp"
 #include "hid/arm64.hpp"
 
 #include "foundation/address_space64.hpp"
@@ -201,6 +202,35 @@ namespace {
             state.iokit_notifications.push_back({ process.pid, wake_object,
                 std::move(notification), std::move(serialized) });
         }
+    }
+
+    void registry_entry_from_path(
+        KernelSharedState& state, Message& request, std::uint32_t id)
+    {
+        constexpr auto path_argument =
+            xnu::mig::device::io_registry_entry_from_path_arguments[1];
+        const std::span<const std::byte> bytes { request.bytes };
+        const auto path = notification_argument(
+            bytes, path_argument.request_count_offset, path_argument.wire_size);
+        if ((read_little_word(bytes, header_bits_offset) &
+                message_complex_bit) != 0 ||
+            path.empty() ||
+            path_argument.request_offset + ((path.size() + 3U) & ~3U) !=
+                bytes.size()) {
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+        }
+        if (request.destination != mach_task_identity::initial_io_master_name)
+            return status_reply(state, request, id, iokit_abi::not_privileged);
+
+        const std::string_view name {
+            reinterpret_cast<const char*>(path.data()), path.size() - 1U
+        };
+        auto object = find_registry_path_locked(state, name);
+        if (object == 0) {
+            static_cast<void>(matching_services_locked(state, path));
+            object = find_registry_path_locked(state, name);
+        }
+        static_cast<void>(port_reply(state, request, id, object));
     }
 
     UserClient connection_kind(KernelSharedState& state,
@@ -526,6 +556,12 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     constexpr std::uint32_t matching_notification_ool_lp64 = 2870;
     const auto id = read_little_word(request.bytes, header_identifier_offset);
     const auto object = request.destination;
+    if (id == static_cast<std::uint32_t>(Routine::RegistryEntryFromPath) &&
+        (object == mach_task_identity::initial_io_master_name ||
+            state.iokit_services.contains(object))) {
+        registry_entry_from_path(state, request, id);
+        return true;
+    }
     if (id == static_cast<std::uint32_t>(Routine::ConnectMethod) &&
         state.arm64_display) {
         const auto transfer =

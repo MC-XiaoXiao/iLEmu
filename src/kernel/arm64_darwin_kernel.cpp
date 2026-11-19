@@ -22,6 +22,7 @@
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_clock_abi.hpp"
 #include "kernel/mach_scheduler_abi.hpp"
+#include "iokit/device_tree.hpp"
 #include "mach/port/guarded.hpp"
 #include "mach/port/lifecycle.hpp"
 #include "mach/support.hpp"
@@ -258,6 +259,7 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         shared_state_->device_cpu_type = arm64_mach_cpu_type;
         shared_state_->device_cpu_subtype =
             mach_cpu_subtype_for_model(device_.processor.model);
+        kernel_iokit::publish_firmware_device_tree_locked(*shared_state_, rootfs_);
     }
     // XNU initializes the parentless task's itk_bootstrap with IP_NULL.
     // launchd publishes the bootstrap send right its children inherit.
@@ -796,6 +798,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         auto oid = sysctl::resolve_name(name);
         if (name.ends_with('.'))
             name.pop_back();
+        // These optional IOPMRootDomain nodes are absent from the N51
+        // kernelcache. The stock HFS checker explicitly accepts ENOENT.
+        if (shared_state_->darwin_kernel_identity.build_version == "11A470a" &&
+            device_.identity.product_type == "iPhone6,1" &&
+            (name == "kern.progressmeter" || name == "kern.progressmeterenable"))
+            return ReturnValue::failure(error::no_entry);
         if (name == "hw.cputype")
             oid = sysctl::ObjectIdentifier { { sysctl::control_hardware, 1005 },
                 2 };

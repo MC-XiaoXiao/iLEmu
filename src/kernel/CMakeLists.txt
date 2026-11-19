@@ -69,7 +69,9 @@ target_sources(ilemu_kernel PRIVATE
     arm64_signals.cpp
     arm64_thread_scheduler.cpp
     arm64_threads.cpp)
-target_sources(ilemu_kernel PRIVATE iokit/arm64_display.cpp)
+target_sources(ilemu_kernel PRIVATE
+    iokit/arm64_display.cpp
+    iokit/device_tree.cpp)
 target_sources(ilemu_kernel PRIVATE host_socket_waits.cpp)
 set(CONSOLE_PROGRESS_ASSET
     "${PROJECT_SOURCE_DIR}/external/xnu-console/GearImage.bin")
