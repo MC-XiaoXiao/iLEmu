@@ -19,6 +19,7 @@
 #include "mach/port/attributes.hpp"
 #include "mach/port/membership.hpp"
 #include "mach/port/notifications.hpp"
+#include "mach/port/queries.hpp"
 #include "mach/support.hpp"
 #include "mach/task/exception_ports.hpp"
 #include "mach/task/registered_ports.hpp"
@@ -293,6 +294,10 @@ namespace {
         if (state.task_port_pids.contains(request.destination) &&
             port_mig::Attributes::handles(id))
             return port_mig::Attributes::dispatch_locked(
+                state, request.destination, request);
+        if (state.task_port_pids.contains(request.destination) &&
+            port_mig::Queries::handles(id))
+            return port_mig::Queries::dispatch_locked(
                 state, request.destination, request);
         if (state.task_port_pids.contains(request.destination) &&
             task_mig::SpecialPorts::handles(id))
