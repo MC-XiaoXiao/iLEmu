@@ -46,7 +46,7 @@ namespace {
             readable | integer_type },
         NamedObject { "kern.maxvnodes", control_kernel, 5,
             readable | writable | integer_type },
-        NamedObject { "kern.maxproc", control_kernel, 6 },
+        NamedObject { "kern.maxproc", control_kernel, kernel_maximum_processes },
         NamedObject { "kern.maxfiles", control_kernel, 7 },
         NamedObject { "kern.argmax", control_kernel, 8 },
         NamedObject { "kern.securelevel", control_kernel, kernel_security_level,

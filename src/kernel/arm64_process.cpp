@@ -313,6 +313,15 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
     };
     {
         std::lock_guard lock { shared_state_->mach_mutex };
+        auto process_count = shared_state_->processes.size();
+        // A task can have an IPC space before its process record is installed.
+        for (const auto& [object, pid] : shared_state_->task_port_pids) {
+            if (!shared_state_->processes.contains(pid))
+                ++process_count;
+        }
+        const auto limit = maximum_process_count - (process_->uid != 0U);
+        if (process_count >= limit)
+            return { nullptr, error::would_block };
         if (namespace_.contains_task(child_pid))
             return { nullptr, error::would_block };
         try {

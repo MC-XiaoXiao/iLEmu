@@ -96,6 +96,10 @@ public:
 private:
     using Arguments = std::array<std::uint64_t, 8>;
 
+    // RELEASE_ARM64_S5L8960X (11A470a) process limits.
+    static constexpr std::uint32_t maximum_process_count = 200U;
+    static constexpr std::uint32_t default_processes_per_user = 100U;
+
     struct ReturnValue {
         std::uint64_t first { };
         std::uint64_t second { };

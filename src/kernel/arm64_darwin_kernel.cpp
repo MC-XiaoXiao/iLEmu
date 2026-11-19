@@ -289,6 +289,11 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         record.audit_identity_version =
             shared_state_->next_audit_identity_version++;
         record.start_wall_nanoseconds = shared_state_->clock.wall_time();
+        if (process_->pid == 1U) {
+            process_->resource_limits[darwin::resource::process_count] = {
+                default_processes_per_user, maximum_process_count
+            };
+        }
     }
 }
 
@@ -875,6 +880,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             break;
         case sysctl::kernel_version:
             set_string(shared_state_->darwin_kernel_identity.version.c_str());
+            break;
+        case sysctl::kernel_maximum_processes:
+            set_number(maximum_process_count);
             break;
         case sysctl::kernel_boot_arguments:
             // The userspace boot session has no platform boot arguments.

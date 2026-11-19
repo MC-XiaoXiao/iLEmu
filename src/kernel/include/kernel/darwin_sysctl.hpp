@@ -42,6 +42,7 @@ inline constexpr std::uint32_t kernel_operating_system_type = 1;
 inline constexpr std::uint32_t kernel_operating_system_release = 2;
 inline constexpr std::uint32_t kernel_operating_system_revision = 3;
 inline constexpr std::uint32_t kernel_version = 4;
+inline constexpr std::uint32_t kernel_maximum_processes = 6;
 inline constexpr std::uint32_t kernel_clock_rate = 12;
 inline constexpr std::uint32_t kernel_security_level = 9;
 inline constexpr std::uint32_t kernel_hostname = 10;
