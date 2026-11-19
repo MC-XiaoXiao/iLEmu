@@ -11,11 +11,13 @@
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_mach_ipc.hpp"
 #include "kernel/mach_descriptor_transport.hpp"
+#include "mach/host_priv_mig_ids.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "iokit/arm64_display.hpp"
 
 #include "mach/host/information.hpp"
 #include "mach/host/service_ports.hpp"
+#include "mach/host/special_port.hpp"
 #include "mach/port/attributes.hpp"
 #include "mach/port/context.hpp"
 #include "mach/port/membership.hpp"
@@ -328,6 +330,27 @@ namespace {
                       xnu::mig::task::Routine::task_set_exception_ports) &&
             state.task_port_pids.contains(request.destination))
             return mach_exception_ports::task_set_locked(state, request);
+        if (request.destination == mach_task_identity::initial_host_self_name) {
+            namespace host_priv = xnu::mig::host_priv;
+            const auto set_special = id ==
+                host_priv::id(host_priv::Routine::host_set_special_port);
+            const auto set_exception = id ==
+                host_priv::id(host_priv::Routine::host_set_exception_ports);
+            if (set_special || set_exception) {
+                // The compatibility host object represents both public and
+                // privileged host ports. Only root receives host_priv in XNU.
+                if (request.sender_uid != 0U) {
+                    const std::array<std::uint32_t, 3> reply {
+                        0, 1, darwin::mach::invalid_argument
+                    };
+                    return mach_ipc::enqueue_kernel_reply_locked(
+                        state, request, id, reply);
+                }
+                return set_special
+                    ? host_mig::set_special_port_locked(state, request)
+                    : mach_exception_ports::host_set_locked(state, request);
+            }
+        }
         if (host_mig::ServicePorts::handles(id))
             return host_mig::ServicePorts::dispatch_locked(
                 state, request.destination, request);

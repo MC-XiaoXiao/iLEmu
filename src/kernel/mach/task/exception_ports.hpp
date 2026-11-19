@@ -12,5 +12,7 @@ namespace ilemu::mach_exception_ports {
     KernelSharedState& state, KernelSharedState::MachMessage& request);
 [[nodiscard]] std::optional<std::uint32_t> task_set_locked(
     KernelSharedState& state, KernelSharedState::MachMessage& request);
+[[nodiscard]] std::optional<std::uint32_t> host_set_locked(
+    KernelSharedState& state, KernelSharedState::MachMessage& request);
 
 } // namespace ilemu::mach_exception_ports

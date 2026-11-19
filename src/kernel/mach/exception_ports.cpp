@@ -284,19 +284,26 @@ std::optional<std::uint32_t> mach_exception_ports::task_get_locked(
         state, request, identifier, payload, ports, { }, true);
 }
 
-std::optional<std::uint32_t> mach_exception_ports::task_set_locked(
-    KernelSharedState& state, KernelSharedState::MachMessage& request)
+namespace {
+
+std::optional<std::uint32_t> set_exception_ports_locked(
+    KernelSharedState& state, KernelSharedState::MachMessage& request,
+    std::uint32_t identifier, bool host)
 {
     using namespace darwin::mig_wire;
     using namespace xnu::mig::task;
     namespace ipc = xnu::ipc;
 
     const auto reply = [&](std::uint32_t status) {
-        return mach_ipc::enqueue_kernel_reply_locked(state, request,
-            id(Routine::task_set_exception_ports),
+        return mach_ipc::enqueue_kernel_reply_locked(state, request, identifier,
             std::array<std::uint32_t, 3> { 0, 1, status });
     };
     constexpr auto& arguments = task_set_exception_ports_arguments;
+    constexpr auto& host_arguments = xnu::mig::host_priv::host_set_exception_ports_arguments;
+    static_assert(host_arguments[1].request_offset == arguments[1].request_offset);
+    static_assert(host_arguments[2].request_offset == arguments[2].request_offset);
+    static_assert(host_arguments[3].request_offset == arguments[3].request_offset);
+    static_assert(host_arguments[4].request_offset == arguments[4].request_offset);
     constexpr auto port_offset = arguments[2].request_offset;
     const auto& bytes = request.bytes;
     const auto metadata = read_little_word(bytes, port_offset + 8U);
@@ -312,12 +319,16 @@ std::optional<std::uint32_t> mach_exception_ports::task_set_locked(
     const auto mask = read_little_word(bytes, arguments[1].request_offset);
     const auto behavior = read_little_word(bytes, arguments[3].request_offset);
     const auto flavor = read_little_word(bytes, arguments[4].request_offset);
-    const auto target = state.task_port_pids.find(request.destination);
-    if (target == state.task_port_pids.end() || (mask & ~valid_arm64_mask) != 0)
+    if ((mask & ~valid_arm64_mask) != 0)
         return reply(darwin::mach::invalid_argument);
-    const auto process = state.processes.find(target->second);
-    if (process == state.processes.end() || process->second.exited)
-        return reply(darwin::mach::failure);
+    if (!host) {
+        const auto target = state.task_port_pids.find(request.destination);
+        if (target == state.task_port_pids.end())
+            return reply(darwin::mach::invalid_argument);
+        const auto process = state.processes.find(target->second);
+        if (process == state.processes.end() || process->second.exited)
+            return reply(darwin::mach::failure);
+    }
 
     const auto name = read_little_word(bytes, port_offset);
     auto object = name;
@@ -337,10 +348,28 @@ std::optional<std::uint32_t> mach_exception_ports::task_set_locked(
         object = transfers.front().object;
     }
     if (mask != 0U)
-        replace_exception_actions_locked(state,
-            state.exception_port_actions[request.destination], mask,
+        replace_exception_actions_locked(state, host ? state.host_exception_actions
+                : state.exception_port_actions[request.destination], mask,
             { object, behavior, flavor });
     return reply(darwin::mach::success);
+}
+
+} // namespace
+
+std::optional<std::uint32_t> mach_exception_ports::task_set_locked(
+    KernelSharedState& state, KernelSharedState::MachMessage& request)
+{
+    using namespace xnu::mig::task;
+    return set_exception_ports_locked(
+        state, request, id(Routine::task_set_exception_ports), false);
+}
+
+std::optional<std::uint32_t> mach_exception_ports::host_set_locked(
+    KernelSharedState& state, KernelSharedState::MachMessage& request)
+{
+    using namespace xnu::mig::host_priv;
+    return set_exception_ports_locked(
+        state, request, id(Routine::host_set_exception_ports), true);
 }
 
 bool CompatibilityKernel::dispatch_mach_exception_ports_message(
