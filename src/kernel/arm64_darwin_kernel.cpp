@@ -409,7 +409,8 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
         process_->resource_limits[darwin::resource::open_files].current);
     for (int fd = std::max(0, minimum);
         static_cast<std::uint64_t>(fd) < ceiling; ++fd) {
-        if (!files_.contains(fd) && !console_fds_.contains(fd))
+        if (!files_.contains(fd) && !console_fds_.contains(fd) &&
+            !sockets_.contains(fd))
             return fd;
     }
     return -1;
@@ -417,7 +418,7 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
 {
-    if (console_fds_.erase(fd) != 0U)
+    if (console_fds_.erase(fd) != 0U || sockets_.erase(fd) != 0U)
         return { };
     if (const auto found = files_.find(fd); found != files_.end()) {
         const auto host_fd = found->second.descriptor;
@@ -514,6 +515,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
 {
+    if (sockets_.contains(word(args[0])))
+        return socket_fcntl(args);
     const auto found = files_.find(word(args[0]));
     if (found == files_.end())
         return ReturnValue::failure(error::bad_file_descriptor);
@@ -966,7 +969,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_thread_name(
     case 41: // dup
     case 90: { // dup2
         const auto descriptor = word(args[0]);
-        if (!files_.contains(descriptor) && !console_fds_.contains(descriptor))
+        if (!files_.contains(descriptor) &&
+            !console_fds_.contains(descriptor) &&
+            !sockets_.contains(descriptor))
             return ReturnValue::failure(error::bad_file_descriptor);
         const auto target =
             number == 41 ? available_descriptor() : word(args[1]);
@@ -1061,6 +1066,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_thread_name(
     case 92:
     case 406:
         return fcntl(args);
+    case 31: // getpeername
+    case 32: // getsockname
+    case 97: // socket
+    case 98: // connect
+    case 104: // bind
+    case 105: // setsockopt
+    case 118: // getsockopt
+    case 133: // sendto
+    case 134: // shutdown
+    case 409: // connect_nocancel
+    case 413: // sendto_nocancel
+        return socket_call(number, args);
     case 116: {
         auto now = std::chrono::system_clock::now().time_since_epoch();
         auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now);

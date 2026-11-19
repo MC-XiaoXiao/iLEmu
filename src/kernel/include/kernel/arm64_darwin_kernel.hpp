@@ -11,6 +11,7 @@
 #include "kernel/arm64_signals.hpp"
 #include "kernel/arm64_threads.hpp"
 #include "mach/mach_namespace.hpp"
+#include "network/host_network.hpp"
 
 #include <array>
 #include <cstdint>
@@ -54,6 +55,10 @@ public:
     Arm64DarwinKernel& operator=(const Arm64DarwinKernel&) = delete;
 
     void dispatch(Cpu64& cpu, std::uint32_t svc_immediate);
+    void set_host_network_policy(HostNetworkPolicy policy)
+    {
+        network_policy_ = policy;
+    }
     void select_thread(std::uint32_t slot) noexcept;
     [[nodiscard]] std::optional<Arm64ThreadStart>
     take_started_thread() noexcept;
@@ -101,9 +106,16 @@ private:
         bool close_on_exec;
     };
 
+    struct NetworkSocket;
+    struct OpenSocket {
+        std::shared_ptr<NetworkSocket> socket;
+        bool close_on_exec { };
+    };
+
     struct PreparedFiles {
         std::map<int, OpenFile> files;
         std::map<int, int> console;
+        std::map<int, OpenSocket> sockets;
 
         ~PreparedFiles();
         void exchange_with(Arm64DarwinKernel& kernel) noexcept;
@@ -147,6 +159,8 @@ private:
     ReturnValue getattrlist(const Arguments& args);
     ReturnValue getdirentries64(const Arguments& args);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
+    ReturnValue socket_call(std::uint32_t number, const Arguments& args);
+    ReturnValue socket_fcntl(const Arguments& args);
     ReturnValue mutate_file(std::uint32_t number, const Arguments& args);
     // The caller holds the shared filesystem mutex.
     [[nodiscard]] bool writable_guest_path(
@@ -156,6 +170,8 @@ private:
     ReturnValue fcntl(const Arguments& args);
     ReturnValue mmap(const Arguments& args);
     ReturnValue sysctl(const Arguments& args);
+    ReturnValue sysctl_thread_name(const Arguments& args);
+    ReturnValue set_thread_name(std::uint64_t address, std::uint64_t length);
     ReturnValue bsdthread_create(const Arguments& args);
     ReturnValue bsdthread_terminate(const Arguments& args);
     ReturnValue bsdthread_register(const Arguments& args);
@@ -169,8 +185,6 @@ private:
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
     std::uint32_t wait_semaphore_locked(std::uint32_t wait_name,
         std::uint32_t signal_name, std::optional<std::uint64_t> timeout,
-    ReturnValue sysctl_thread_name(const Arguments& args);
-    ReturnValue set_thread_name(std::uint64_t address, std::uint64_t length);
         std::uint64_t now, bool bsd_result, bool truncated = false);
     void clear_semaphore_waits();
     std::uint32_t mach_clock_wait(
@@ -195,7 +209,11 @@ private:
     xnu::ipc::MachNamespaceTable& namespace_;
     Arm64SignalState signals_;
     std::map<int, OpenFile> files_;
+    HostNetworkPolicy network_policy_ { HostNetworkPolicy::Isolated };
+    std::map<int, OpenSocket> sockets_;
     std::map<int, int> console_fds_ { { 0, 0 }, { 1, 1 }, { 2, 2 } };
+    std::map<std::uint32_t, std::string> thread_names_;
+    std::uint64_t user_stack_top_ { };
     std::set<std::int32_t> unknown_calls_;
     std::optional<Arm64ProcessRequest> pending_process_request_;
     std::unique_ptr<PreparedFiles> prepared_exec_files_;
@@ -206,13 +224,17 @@ private:
         bool truncated;
     };
     std::map<std::uint32_t, SemaphoreWait> semaphore_waits_;
+    struct MachReceiveWait {
+        std::uint64_t address;
+        std::uint64_t ticket;
+        std::optional<std::uint64_t> deadline;
+    };
+    std::map<std::uint32_t, MachReceiveWait> mach_receive_waits_;
     struct ClockWait {
         std::uint64_t deadline;
         std::uint64_t wakeup_address;
         std::uint32_t frequency;
     };
-    std::map<std::uint32_t, std::string> thread_names_;
-    std::uint64_t user_stack_top_ { };
     std::map<std::uint32_t, ClockWait> clock_waits_;
     bool thread_blocked_ { };
     std::function<bool()> scheduler_runnable_query_;
@@ -222,12 +244,6 @@ private:
         std::uint32_t pthread_size;
     };
     std::optional<PthreadRegistration> pthread_registration_;
-    struct MachReceiveWait {
-        std::uint64_t address;
-        std::uint64_t ticket;
-        std::optional<std::uint64_t> deadline;
-    };
-    std::map<std::uint32_t, MachReceiveWait> mach_receive_waits_;
     std::optional<Arm64ThreadStart> started_thread_;
     std::uint32_t current_thread_slot_ { };
     std::uint32_t next_thread_slot_ { 1 };

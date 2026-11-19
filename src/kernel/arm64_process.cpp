@@ -52,6 +52,7 @@ void Arm64DarwinKernel::PreparedFiles::exchange_with(
 {
     files.swap(kernel.files_);
     console.swap(kernel.console_fds_);
+    sockets.swap(kernel.sockets_);
 }
 
 Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
@@ -59,6 +60,7 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
 {
     auto prepared = std::make_unique<PreparedFiles>();
     prepared->console = console_fds_;
+    prepared->sockets = sockets_;
     for (const auto& [number, file] : files_) {
         auto& copy =
             prepared->files
@@ -84,6 +86,8 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
     if (close_by_default) {
         for (auto& [number, file] : files_)
             file.close_on_exec = true;
+        for (auto& [number, socket] : sockets_)
+            socket.close_on_exec = true;
     }
     std::set<int> inherited_console;
     for (const auto& action : attributes.file_actions) {
@@ -104,6 +108,8 @@ Arm64DarwinKernel::ProcessPreparation Arm64DarwinKernel::prepare_process_files(
             ++entry;
         }
     }
+    std::erase_if(
+        sockets_, [](const auto& entry) { return entry.second.close_on_exec; });
     if (close_by_default) {
         std::erase_if(console_fds_, [&](const auto& entry) {
             return !inherited_console.contains(entry.first);
@@ -130,11 +136,15 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
 
     const auto file = files_.find(fd);
     const auto console = console_fds_.find(fd);
-    if (file == files_.end() && console == console_fds_.end())
+    const auto socket = sockets_.find(fd);
+    if (file == files_.end() && console == console_fds_.end() &&
+        socket == sockets_.end())
         return error::bad_file_descriptor;
     if (action.kind == FileAction::Inherit) {
         if (file != files_.end())
             file->second.close_on_exec = false;
+        if (socket != sockets_.end())
+            socket->second.close_on_exec = false;
         return 0;
     }
 
@@ -147,6 +157,14 @@ std::uint32_t Arm64DarwinKernel::apply_spawn_file_action(
     if (target == fd) {
         if (file != files_.end())
             file->second.close_on_exec = false;
+        if (socket != sockets_.end())
+            socket->second.close_on_exec = false;
+        return 0;
+    }
+    if (socket != sockets_.end()) {
+        const auto description = socket->second.socket;
+        static_cast<void>(close(target));
+        sockets_.emplace(target, OpenSocket { description, false });
         return 0;
     }
     if (file == files_.end()) {
@@ -198,10 +216,10 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     clear_mach_waits();
     pthread_registration_.reset();
     started_thread_.reset();
-    thread_terminated_ = false;
     user_stack_top_ = 0;
     std::erase_if(thread_names_,
         [&](const auto& entry) { return entry.first != current_thread_slot_; });
+    thread_terminated_ = false;
     inherit_signals_for_image(*this, true, request.attributes);
     reset_credentials(*process_, request.attributes);
     update_process_image(request);
@@ -255,6 +273,7 @@ Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,
 
     auto kernel = std::make_unique<Arm64DarwinKernel>(child_memory, output_,
         rootfs_, shared_state_, std::move(child), device_);
+    kernel->set_host_network_policy(network_policy_);
     prepared.descriptors->exchange_with(*kernel);
     kernel->inherit_signals_for_image(*this, false, request.attributes);
     kernel->update_process_image(request);
