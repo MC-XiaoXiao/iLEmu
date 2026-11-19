@@ -108,6 +108,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::ptrace(const Arguments& args)
     return ReturnValue::failure(result);
 }
 
+Arm64DarwinKernel::PosixIdentity Arm64DarwinKernel::current_posix_identity() const
+{
+    if (const auto identity = assumed_thread_ids_.find(current_thread_slot_);
+        identity != assumed_thread_ids_.end()) {
+        const auto& value = identity->second;
+        return { value.uid, value.uid, value.gid, value.effective_gid, value.groups };
+    }
+    return { process_->uid, process_->effective_uid, process_->gid,
+        process_->effective_gid, process_->groups };
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::credential_call(
     std::uint32_t number, const Arguments& args)
 {
@@ -116,7 +127,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::credential_call(
     const std::lock_guard lock { shared_state_->mach_mutex };
 
     if (number == CredentialGroups::get_syscall) {
-        const auto count = process_->groups.count();
+        const auto credentials = current_posix_identity();
+        const auto count = credentials.groups.count();
         if (value == 0U)
             return { count };
         if (value < count || value > std::numeric_limits<std::int32_t>::max())
@@ -126,19 +138,37 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::credential_call(
             return ReturnValue::failure(error::bad_address);
         for (std::uint32_t index = 0; index < count; ++index) {
             if (!memory_.write32(args[1] + index * sizeof(std::uint32_t),
-                    process_->groups.at(index, process_->effective_gid)))
+                    credentials.groups.at(index, credentials.effective_gid)))
                 return ReturnValue::failure(error::bad_address);
         }
         return { count };
     }
 
+    const auto assumed = assumed_thread_ids_.find(current_thread_slot_);
+    const bool privileged = process_->effective_uid == 0U;
+    if (number == syscall::set_thread_identity) {
+        // KAUTH_UID_NONE is (uid_t)-101 on Darwin 13.
+        constexpr auto restore = std::uint32_t { 0xffff'ff9bU };
+        if (!privileged ||
+            ((value == restore) != (assumed != assumed_thread_ids_.end())))
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (value == restore) {
+            assumed_thread_ids_.erase(assumed);
+        } else {
+            const auto group = static_cast<std::uint32_t>(args[1]);
+            assumed_thread_ids_.emplace(current_thread_slot_,
+                AssumedIdentity { value, group, group, { } });
+        }
+        return { };
+    }
     if (number == syscall::get_thread_identity) {
-        // XNU returns ESRCH before copyout when the calling uthread has
-        // no temporary credential override. ARM64 has only process creds.
-        return ReturnValue::failure(error::no_such_process);
+        if (assumed == assumed_thread_ids_.end())
+            return ReturnValue::failure(error::no_such_process);
+        return memory_.write32(args[0], assumed->second.uid) &&
+                   memory_.write32(args[1], assumed->second.gid)
+            ? ReturnValue { } : ReturnValue::failure(error::bad_address);
     }
 
-    const bool privileged = process_->effective_uid == 0U;
     if (number == syscall::set_groups || number == syscall::init_groups) {
         std::array<std::uint32_t, CredentialGroups::maximum_count> groups { };
         if (value > groups.size())
@@ -158,6 +188,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::credential_call(
             return ReturnValue::failure(error::operation_not_permitted);
         CredentialGroups replacement;
         replacement.assign(std::span { groups }.first(value));
+        if (assumed != assumed_thread_ids_.end()) {
+            assumed->second.effective_gid = groups[0];
+            assumed->second.groups = replacement;
+            return { };
+        }
         process_->credentials_changed |= replacement != process_->groups ||
                                         groups[0] != process_->effective_gid;
         process_->effective_gid = groups[0];

@@ -10,6 +10,7 @@
 #include "kernel/arm64_process_request.hpp"
 #include "kernel/arm64_shared_region.hpp"
 #include "kernel/arm64_signals.hpp"
+#include "kernel/credential_groups.hpp"
 #include "kernel/darwin_file_guard.hpp"
 #include "kernel/arm64_threads.hpp"
 #include "kernel/darwin_pthread_runtime.hpp"
@@ -449,6 +450,8 @@ private:
         std::string_view operation, const OpenFile& file) const;
     [[nodiscard]] std::uint32_t check_guest_search_locked(
         const std::filesystem::path& host) const;
+    [[nodiscard]] std::uint32_t check_assumed_guest_search_locked(
+        std::string_view path, bool follow = true) const;
     [[nodiscard]] std::optional<std::vector<std::byte>> named_attribute_locked(
         const hfs::Metadata& metadata, std::string_view name, bool follow) const;
     ReturnValue mmap(const Arguments& args);
@@ -545,6 +548,20 @@ private:
     std::map<std::uint32_t, SocketAcceptWait> socket_accept_waits_;
     std::map<int, int> console_fds_ { { 0, 0 }, { 1, 1 }, { 2, 2 } };
     std::map<std::uint32_t, std::string> thread_names_;
+    struct AssumedIdentity {
+        std::uint32_t uid;
+        std::uint32_t gid;
+        std::uint32_t effective_gid;
+        CredentialGroups groups;
+    };
+    struct PosixIdentity {
+        std::uint32_t uid;
+        std::uint32_t effective_uid;
+        std::uint32_t gid;
+        std::uint32_t effective_gid;
+        const CredentialGroups& groups;
+    };
+    [[nodiscard]] PosixIdentity current_posix_identity() const;
     std::uint64_t user_stack_top_ { };
     std::set<std::int32_t> unknown_calls_;
     std::optional<Arm64ProcessRequest> pending_process_request_;
@@ -607,6 +624,7 @@ private:
     std::map<std::pair<std::uint32_t, std::uint32_t>, SignalSource> signal_sources_;
     ThreadStateQuery thread_state_query_;
     std::map<std::uint32_t, FseventReadWait> fsevent_read_waits_;
+    std::map<std::uint32_t, AssumedIdentity> assumed_thread_ids_;
 };
 
 struct Arm64SpawnResult {

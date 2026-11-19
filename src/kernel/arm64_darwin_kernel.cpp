@@ -491,6 +491,56 @@ std::filesystem::path Arm64DarwinKernel::resolve_guest_path(
     return follow_final_symlink ? checked : checked / resolved.filename();
 }
 
+std::uint32_t Arm64DarwinKernel::check_assumed_guest_search_locked(
+    std::string_view path, bool follow) const
+{
+    if (!assumed_thread_ids_.contains(current_thread_slot_) ||
+        current_posix_identity().effective_uid == 0)
+        return 0;
+
+    // Include paths inspected before each symbolic link redirects lookup.
+    const auto check = [&](std::string_view pathname, bool follow_final) {
+        std::vector<std::filesystem::path> inspected;
+        static_cast<void>(RootfsPathResolver { rootfs_ }.resolve(
+            pathname, working_directory_, follow_final, &inspected));
+        std::filesystem::path previous;
+        for (const auto& entry : inspected) {
+            const auto directory = entry.parent_path();
+            if (directory == previous)
+                continue;
+            const auto metadata = guest_vnode_metadata_locked(directory, true);
+            if (!metadata)
+                return error::no_entry;
+            if (!S_ISDIR(metadata->mode))
+                return error::not_directory;
+            if (!guest_vnode_allows(*metadata, X_OK))
+                return error::permission_denied;
+            previous = directory;
+        }
+        return 0U;
+    };
+
+    // The ordinary resolver normalizes away a component preceding '..'.
+    // Check directory search on that component before using the normalized path.
+    std::filesystem::path prefix;
+    for (const auto& component : std::filesystem::path(path)) {
+        if (component == "..") {
+            if (const auto status = check(prefix.string(), true))
+                return status;
+            const auto directory = resolve_guest_path(prefix.string());
+            const auto metadata = guest_vnode_metadata_locked(directory, true);
+            if (!metadata)
+                return error::no_entry;
+            if (!S_ISDIR(metadata->mode))
+                return error::not_directory;
+            if (!guest_vnode_allows(*metadata, X_OK))
+                return error::permission_denied;
+        }
+        prefix /= component;
+    }
+    return check(path, follow);
+}
+
 int Arm64DarwinKernel::available_descriptor(int minimum) const
 {
     const auto ceiling = std::min<std::uint64_t>(maximum_file_descriptors,
@@ -668,6 +718,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(
         host_path = resolve_guest_path(*path, follow);
         if (host_path.empty())
             return ReturnValue::failure(error::permission_denied);
+        if (assumed_thread_ids_.contains(current_thread_slot_)) {
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            if (const auto search_error = check_assumed_guest_search_locked(*path, follow))
+                return ReturnValue::failure(search_error);
+        }
         const auto guest = "/" / host_path.lexically_relative(rootfs_);
         if (const auto device =
                 bsd::hfs_disk::partition(guest.generic_string())) {
@@ -1939,6 +1994,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return ReturnValue::failure(guest_error(errno));
         if (!S_ISDIR(status.st_mode))
             return ReturnValue::failure(error::not_directory);
+        if (assumed_thread_ids_.contains(current_thread_slot_)) {
+            if (const auto error = check_assumed_guest_search_locked(*path))
+                return ReturnValue::failure(error);
+            const auto metadata = guest_vnode_metadata_locked(resolved, true);
+            if (metadata && !guest_vnode_allows(*metadata, X_OK))
+                return ReturnValue::failure(error::permission_denied);
+        }
         if (label) {
             const auto metadata = guest_vnode_metadata_locked(resolved, true);
             if (const auto denied = check_seatbelt_vnode(label, "file-read-metadata",
@@ -1953,9 +2015,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 20:
         return { process_->pid };
     case 24:
-        return { process_->uid };
+        return { current_posix_identity().uid };
     case 25:
-        return { process_->effective_uid };
+        return { current_posix_identity().effective_uid };
     case darwin::syscall::ptrace:
         return ptrace(args);
     case darwin::syscall::kdebug_trace:
@@ -1997,20 +2059,24 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             if (const auto denied = check_seatbelt_vnode(label, "file-write-data", host, allowed))
                 return ReturnValue::failure(denied);
         }
-        if (process_->uid == 0U) {
+        const auto credentials = current_posix_identity();
+        if (assumed_thread_ids_.contains(current_thread_slot_)) {
+            if (const auto search_error = check_assumed_guest_search_locked(*path))
+                return ReturnValue::failure(search_error);
+        }
+        if (credentials.uid == 0U) {
             return (mode & X_OK) == 0U || (allowed & 0111U) != 0U
                        ? ReturnValue { }
                        : ReturnValue::failure(error::permission_denied);
         }
-        if (process_->uid == owner) {
+        if (credentials.uid == owner) {
             allowed >>= 6U;
-        } else if (process_->gid == group) {
+        } else if (credentials.gid == group) {
             allowed >>= 3U;
         } else {
-            for (std::uint32_t index = 1U; index < process_->groups.count();
+            for (std::uint32_t index = 1U; index < credentials.groups.count();
                 ++index) {
-                if (process_->groups.at(index, process_->effective_gid) ==
-                    group) {
+                if (credentials.groups.at(index, credentials.effective_gid) == group) {
                     allowed >>= 3U;
                     break;
                 }
@@ -2052,7 +2118,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                            : ReturnValue::failure(result);
     }
     case 43:
-        return { process_->effective_gid };
+        return { current_posix_identity().effective_gid };
     case 46: {
         const auto signum = static_cast<std::uint32_t>(args[0]);
         const auto status = signals_.sigaction(memory_, signum, args[1], args[2]);
@@ -2066,7 +2132,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return ReturnValue::failure(status);
     }
     case 47:
-        return { process_->gid };
+        return { current_posix_identity().gid };
     case 48:
     case darwin::syscall::pthread_sigmask: {
         const auto status = signals_.sigmask(memory_,
@@ -2125,6 +2191,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case darwin::syscall::set_effective_group_id:
     case darwin::syscall::set_effective_user_id:
     case darwin::syscall::init_groups:
+    case darwin::syscall::set_thread_identity:
     case darwin::syscall::get_thread_identity:
         return credential_call(number, args);
     case 96: // setpriority
@@ -2146,6 +2213,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         const auto resolved = resolve_guest_path(*path, false);
         if (resolved.empty())
             return ReturnValue::failure(error::permission_denied);
+        if (const auto status = check_assumed_guest_search_locked(*path, false))
+            return ReturnValue::failure(status);
         const auto count = word(args[2]);
         if (count <= 0)
             return ReturnValue::failure(error::invalid_argument);

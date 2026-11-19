@@ -307,14 +307,15 @@ bool Arm64DarwinKernel::writable_guest_path(
 bool Arm64DarwinKernel::guest_vnode_allows(
     const hfs::Metadata& metadata, std::uint32_t mode) const
 {
-    if (process_->effective_uid == 0)
+    const auto credentials = current_posix_identity();
+    if (credentials.effective_uid == 0)
         return (mode & X_OK) == 0 || (metadata.mode & 0111U) != 0;
-    if (process_->effective_uid == metadata.owner)
+    if (credentials.effective_uid == metadata.owner)
         return ((metadata.mode >> 6U) & mode) == mode;
-    if (process_->effective_gid == metadata.group)
+    if (credentials.effective_gid == metadata.group)
         return ((metadata.mode >> 3U) & mode) == mode;
-    for (std::uint32_t index = 0; index < process_->groups.count(); ++index)
-        if (process_->groups.at(index, process_->effective_gid) == metadata.group)
+    for (std::uint32_t index = 0; index < credentials.groups.count(); ++index)
+        if (credentials.groups.at(index, credentials.effective_gid) == metadata.group)
             return ((metadata.mode >> 3U) & mode) == mode;
     return (metadata.mode & mode) == mode;
 }
@@ -390,7 +391,7 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_fd_locked(const SeatbeltLabel& l
 std::uint32_t Arm64DarwinKernel::check_guest_search_locked(
     const std::filesystem::path& host) const
 {
-    if (process_->effective_uid == 0 || host == rootfs_)
+    if (current_posix_identity().effective_uid == 0 || host == rootfs_)
         return 0;
     const auto relative = host.lexically_relative(rootfs_);
     if (relative.empty() || *relative.begin() == "..")
@@ -462,7 +463,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
                     ? error::name_too_long : error::bad_address);
         if (name->empty())
             return ReturnValue::failure(error::invalid_argument);
-        if (hidden(*name) && (writing || process_->effective_uid != 0 ||
+        if (hidden(*name) && (writing || current_posix_identity().effective_uid != 0 ||
                                  *name != bsd::file_security::attribute_name))
             return ReturnValue::failure(error::operation_not_permitted);
     }
@@ -490,6 +491,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
     if (!opened) {
+        if (const auto status = check_assumed_guest_search_locked(*path, follow))
+            return ReturnValue::failure(status);
         if (const auto status = check_guest_search_locked(host))
             return ReturnValue::failure(status);
     }
@@ -823,6 +826,7 @@ bool Arm64DarwinKernel::create_file_metadata(const std::filesystem::path& host,
     int descriptor, std::uint32_t type, std::uint32_t mode,
     std::optional<std::uint32_t> protection)
 {
+    const auto credentials = current_posix_identity();
     const auto metadata = hfs_metadata_.query(host, true, false, descriptor);
     if (!metadata)
         return false;
@@ -832,8 +836,8 @@ bool Arm64DarwinKernel::create_file_metadata(const std::filesystem::path& host,
         shared_state_->hfs_metadata_overrides[metadata->host_identity];
     update.observe(*metadata);
     update.mode = type | (mode & ~process_->file_creation_mask & 07777U);
-    update.owner = process_->effective_uid;
-    update.group = process_->effective_gid;
+    update.owner = credentials.effective_uid;
+    update.group = credentials.effective_gid;
     update.creation_time = timestamp;
     update.modification_time = timestamp;
     update.change_time = timestamp;
@@ -877,6 +881,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     std::string_view path, std::uint32_t guest_flags, std::uint32_t mode,
     int target_fd, std::optional<std::uint32_t> protection, bool raw_encrypted)
 {
+    const auto credentials = current_posix_identity();
     if (path.empty())
         return ReturnValue::failure(error::no_entry);
     const auto access = guest_flags & flags::access_mode;
@@ -893,6 +898,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     const bool exclusive = (guest_flags & (flags::create | flags::exclusive)) ==
                            (flags::create | flags::exclusive);
     const bool follow = (guest_flags & open_no_follow) == 0 && !exclusive;
+    if (const auto status = check_assumed_guest_search_locked(path, follow))
+        return ReturnValue::failure(status);
     const auto host = resolve_guest_path(
         path, follow);
     if (host.empty())
@@ -949,7 +956,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
     Descriptor descriptor;
     bool filesystem_vnode = false;
     if (guest == bsd::fsevents_device_path) {
-        if (process_->effective_uid != 0)
+        if (credentials.effective_uid != 0)
             return ReturnValue::failure(error::operation_not_permitted);
         if (exclusive)
             return ReturnValue::failure(error::file_exists);
@@ -970,10 +977,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
             return ReturnValue::failure(error::not_directory);
         if (writes)
             return ReturnValue::failure(readonly_filesystem);
-        bool wheel = process_->effective_uid == 0;
-        for (std::uint32_t index = 0; !wheel && index < process_->groups.count();
+        bool wheel = credentials.effective_uid == 0;
+        for (std::uint32_t index = 0; !wheel && index < credentials.groups.count();
              ++index) {
-            wheel = process_->groups.at(index, process_->effective_gid) == 0;
+            wheel = credentials.groups.at(index, credentials.effective_gid) == 0;
         }
         if (!wheel)
             return ReturnValue::failure(error::permission_denied);
@@ -1004,7 +1011,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         if (writes && !writable)
             return ReturnValue::failure(readonly_filesystem);
         std::optional<std::uint32_t> creation_class;
-        if (protection && !raw_encrypted) {
+        const bool determine_protection = protection && !raw_encrypted;
+        if (determine_protection || assumed_thread_ids_.contains(current_thread_slot_)) {
             if (const auto status = check_guest_search_locked(host))
                 return ReturnValue::failure(status);
             if (const auto existing = guest_vnode_metadata_locked(host, follow)) {
@@ -1020,14 +1028,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
                     return ReturnValue::failure(error::no_entry);
                 if (!guest_vnode_allows(*directory, W_OK | X_OK))
                     return ReturnValue::failure(error::permission_denied);
-                const auto inherited = directory->data_protection_class;
-                // Darwin 13 HFS inherits the directory class, then the
-                // volume default (class D) when the caller supplied none.
-                creation_class = *protection >= 1U && *protection <= 6U
-                                     ? *protection
-                                 : inherited >= 1U && inherited <= 4U
-                                     ? inherited
-                                     : 4U;
+                if (determine_protection) {
+                    const auto inherited = directory->data_protection_class;
+                    // Darwin 13 HFS inherits the directory class, then the
+                    // volume default (class D) when the caller supplied none.
+                    creation_class = *protection >= 1U && *protection <= 6U
+                                         ? *protection
+                                     : inherited >= 1U && inherited <= 4U
+                                         ? inherited
+                                         : 4U;
+                }
             }
         }
         const auto anchor = anchor_path(rootfs_, host);
@@ -1325,6 +1335,7 @@ void Arm64DarwinKernel::collect_ready_file_locks(
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
 {
+    const auto credentials = current_posix_identity();
     const auto file = files_.find(fd);
     if (file == files_.end()) {
         if (sockets_.contains(fd) || kqueues_.contains(fd))
@@ -1364,18 +1375,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fchdir(int fd)
             return ReturnValue::failure(status);
     }
 
-    if (process_->effective_uid != 0) {
+    if (credentials.effective_uid != 0) {
         const auto metadata = hfs_metadata_.query(target, true, false, descriptor);
         const auto mode = metadata ? metadata->mode : opened.st_mode;
         const auto owner = metadata ? metadata->owner : opened.st_uid;
         const auto group = metadata ? metadata->group : opened.st_gid;
         auto search = S_IXOTH;
-        if (process_->effective_uid == owner) {
+        if (credentials.effective_uid == owner) {
             search = S_IXUSR;
         } else {
-            for (std::uint32_t index = 0; index < process_->groups.count();
+            for (std::uint32_t index = 0; index < credentials.groups.count();
                  ++index) {
-                if (process_->groups.at(index, process_->effective_gid) == group) {
+                if (credentials.groups.at(index, credentials.effective_gid) == group) {
                     search = S_IXGRP;
                     break;
                 }
@@ -1595,7 +1606,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_vnode_times_locked(
 {
     if ((metadata.flags & immutable_or_append) != 0)
         return ReturnValue::failure(error::operation_not_permitted);
-    const auto uid = process_->effective_uid;
+    const auto uid = current_posix_identity().effective_uid;
     const bool owner = uid == 0 || uid == metadata.owner;
     const auto now = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
     if (use_current_time) {
@@ -1625,6 +1636,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_vnode_times_locked(
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
     std::uint32_t number, const Arguments& args)
 {
+    const auto credentials = current_posix_identity();
     const bool timestamps = number == darwin::syscall::update_file_times_fd;
     std::array<timespec, 2> times { };
     std::optional<std::vector<std::byte>> acl;
@@ -1656,7 +1668,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
     if (!metadata)
         return ReturnValue::failure(file_error());
 
-    const auto uid = process_->effective_uid;
+    const auto uid = credentials.effective_uid;
     const bool owner = uid == 0 || uid == metadata->owner;
     const auto check = [&](std::string_view operation) {
         return check_seatbelt_fd_locked(label, operation, opened);
@@ -1706,8 +1718,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
             if (set_gid || (set_mode && (mode & S_ISGID) != 0)) {
                 const auto group = set_gid ? requested_gid : metadata->group;
                 bool member = false;
-                for (std::uint32_t index = 0; index < process_->groups.count(); ++index)
-                    member |= process_->groups.at(index, process_->effective_gid) == group;
+                for (std::uint32_t index = 0; index < credentials.groups.count(); ++index)
+                    member |= credentials.groups.at(index, credentials.effective_gid) == group;
                 if (!member)
                     return ReturnValue::failure(error::operation_not_permitted);
             }
@@ -1753,6 +1765,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     std::uint32_t number, const Arguments& args)
 {
+    const auto credentials = current_posix_identity();
     const bool descriptor_form =
         number == 95 || number == 123 || number == 124 || number == 201;
     const bool change_mode = number == 15 || number == 124;
@@ -1801,11 +1814,32 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
                                       : resolve_guest_path(*path, follows);
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
+    const bool assumed = assumed_thread_ids_.contains(current_thread_slot_);
+    if (!descriptor_form && assumed) {
+        if (const auto status = check_assumed_guest_search_locked(*path, follows))
+            return ReturnValue::failure(status);
+    }
     if (owner_no_follow || change_times) {
         if (const auto status = check_guest_search_locked(host))
             return ReturnValue::failure(status);
     }
     const bool writable = writable_guest_path(host);
+    const auto check_parent = [&](const std::filesystem::path& object, bool removing) {
+        const auto parent = guest_vnode_metadata_locked(object.parent_path(), true);
+        if (!parent || !guest_vnode_allows(*parent, W_OK | X_OK))
+            return error::permission_denied;
+        if (credentials.effective_uid != 0 && (parent->mode & S_ISVTX) != 0 &&
+            credentials.effective_uid != parent->owner && removing) {
+            if (const auto target = guest_vnode_metadata_locked(object, false);
+                target && credentials.effective_uid != target->owner)
+                return error::operation_not_permitted;
+        }
+        return 0U;
+    };
+    if (assumed && (number == 10 || number == 57 || number == 136 || number == 137 || number == 128)) {
+        if (const auto status = check_parent(host, number == 10 || number == 137 || number == 128))
+            return ReturnValue::failure(status);
+    }
     const auto check_path = [&](std::string_view operation, const std::filesystem::path& object) {
         if (!label)
             return 0U;
@@ -1832,6 +1866,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             return ReturnValue::failure(error::permission_denied);
         if (writable_guest_path(destination) != writable)
             return ReturnValue::failure(cross_device_link);
+        if (assumed) {
+            if (const auto status = check_assumed_guest_search_locked(*new_guest_path, false))
+                return ReturnValue::failure(status);
+            if (const auto status = check_parent(destination, number == 128))
+                return ReturnValue::failure(status);
+        }
         if (!writable)
             return ReturnValue::failure(readonly_filesystem);
         if (host == rootfs_ / "private/var" ||
@@ -1909,8 +1949,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
                                                                    : "file-write-unlink",
                     host, socket->second.mode()))
                 return ReturnValue::failure(status);
-            const auto uid = process_->effective_uid;
-            const auto gid = process_->effective_gid;
+            const auto uid = credentials.effective_uid;
+            const auto gid = credentials.effective_gid;
             if (number == 15)
                 return ReturnValue::failure(socket->second.change_mode(
                     uid, static_cast<std::uint32_t>(args[1])));
@@ -1928,8 +1968,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
                     permissions >>= 6U;
                 else {
                     for (std::uint32_t index = 0;
-                         index < process_->groups.count(); ++index) {
-                        if (process_->groups.at(index, gid) == parent->group) {
+                         index < credentials.groups.count(); ++index) {
+                        if (credentials.groups.at(index, gid) == parent->group) {
                             permissions >>= 3U;
                             break;
                         }
@@ -1954,6 +1994,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     if (truncate &&
         args[1] > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()))
         return ReturnValue::failure(error::invalid_argument);
+    if (truncate && !descriptor_form && assumed) {
+        const auto metadata = guest_vnode_metadata_locked(host, true);
+        if (metadata && !guest_vnode_allows(*metadata, W_OK))
+            return ReturnValue::failure(error::permission_denied);
+    }
     const std::string_view operation = change_mode ? "file-write-mode"
         : change_owner ? "file-write-owner" : change_times ? "file-write-times"
         : truncate ? "file-write-data"
@@ -2072,7 +2117,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             return ReturnValue::failure(status);
         return set_vnode_times_locked(*metadata, times, args[1] == 0, host);
     }
-    const auto uid = process_->effective_uid;
+    const auto uid = credentials.effective_uid;
     const auto owner = static_cast<std::uint32_t>(args[1]);
     const auto group = static_cast<std::uint32_t>(args[2]);
     if (change_owner && owner == UINT32_MAX && group == UINT32_MAX)
@@ -2090,10 +2135,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
     if (change_owner && uid != 0) {
         if (owner != UINT32_MAX && owner != uid)
             return ReturnValue::failure(error::operation_not_permitted);
-        if (group != UINT32_MAX && group != metadata->group && group != process_->effective_gid) {
+        if (group != UINT32_MAX && group != metadata->group && group != credentials.effective_gid) {
             bool member = false;
-            for (std::uint32_t index = 0; index < process_->groups.count(); ++index)
-                member |= process_->groups.at(index, process_->effective_gid) == group;
+            for (std::uint32_t index = 0; index < credentials.groups.count(); ++index)
+                member |= credentials.groups.at(index, credentials.effective_gid) == group;
             if (!member)
                 return ReturnValue::failure(error::operation_not_permitted);
         }

@@ -338,6 +338,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     clear_psynch_waits();
     child_waits_.clear();
     pthread_runtime_.prepare_exec();
+    assumed_thread_ids_.clear();
     started_thread_.reset();
     user_stack_top_ = 0;
     std::erase_if(thread_names_,

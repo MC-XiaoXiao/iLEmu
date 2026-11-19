@@ -164,6 +164,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_create(
         start.priority = static_cast<std::int32_t>(flags & 0xffffU);
     }
     signals_.initialize_thread(slot, current_thread_slot_);
+    if (const auto parent = assumed_thread_ids_.find(current_thread_slot_);
+        parent != assumed_thread_ids_.end())
+        assumed_thread_ids_.emplace(slot, parent->second);
     started_thread_ = start;
     ++next_thread_slot_;
     output_.line("[pthread] arm64 create pid=" + std::to_string(process_->pid) +
@@ -216,6 +219,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_terminate(
         { pid, current_thread_slot_ }, true));
     pthread_runtime_.remove_worker(current_thread_slot_);
     thread_names_.erase(current_thread_slot_);
+    assumed_thread_ids_.erase(current_thread_slot_);
     thread_terminated_ = true;
     if (last_thread)
         terminate_process(0);

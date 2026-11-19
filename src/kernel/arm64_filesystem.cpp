@@ -220,6 +220,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::filesystem_control(
         return ReturnValue::failure(permission_denied);
     {
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        if (const auto status = check_assumed_guest_search_locked(*path, follow))
+            return ReturnValue::failure(status);
         if (const auto status = check_guest_search_locked(host))
             return ReturnValue::failure(status);
         if (!guest_vnode_metadata_locked(host, follow))
@@ -305,6 +307,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getattrlist(
     std::vector<std::byte> result;
     {
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        if (const auto status = check_assumed_guest_search_locked(*path, follow))
+            return ReturnValue::failure(status);
         const auto& overrides = shared_state_->hfs_metadata_overrides;
         if (const auto update = overrides.find(metadata->host_identity);
             update != overrides.end()) {
@@ -356,6 +360,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::setattrlist(const Arguments& a
         return ReturnValue::failure(permission_denied);
     const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    if (const auto status = check_assumed_guest_search_locked(*path, follow))
+        return ReturnValue::failure(status);
     if (const auto status = check_guest_search_locked(host))
         return ReturnValue::failure(status);
     const auto metadata = guest_vnode_metadata_locked(host, follow);
@@ -383,7 +389,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::setattrlist(const Arguments& a
         return ReturnValue::failure(read_only_filesystem);
     if (const auto denied = check_seatbelt_vnode(label, "file-write-times", host, metadata->mode))
         return ReturnValue::failure(denied);
-    if ((process_->effective_uid != 0 && process_->effective_uid != metadata->owner) ||
+    const auto uid = current_posix_identity().effective_uid;
+    if ((uid != 0 && uid != metadata->owner) ||
         (metadata->flags & 0x0006'0006U) != 0)
         return ReturnValue::failure(operation_not_permitted);
 
@@ -611,7 +618,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mount_filesystem(
         return ReturnValue::failure(no_such_device);
     if (path->empty())
         return ReturnValue::failure(no_entry);
-    if (process_->effective_uid != 0)
+    if (current_posix_identity().effective_uid != 0)
         return ReturnValue::failure(operation_not_permitted);
 
     const auto host = resolve_guest_path(*path);
@@ -714,7 +721,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::unmount_filesystem(
         if (current == mounts.end())
             return ReturnValue::failure(invalid_argument);
         // ARM64 HFS mounts are owned by root.
-        if (process_->effective_uid != 0)
+        if (current_posix_identity().effective_uid != 0)
             return ReturnValue::failure(operation_not_permitted);
         if ((current->flags & mount_root) != 0 || current->path == "/")
             return ReturnValue::failure(device_busy);
@@ -782,7 +789,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_file_flags(
         const auto changed = requested ^ metadata->flags;
         if (changed == 0)
             return { };
-        const auto uid = process_->effective_uid;
+        const auto uid = current_posix_identity().effective_uid;
         if (uid != 0 &&
             (uid != metadata->owner || (changed & ~user_settable_file_flags) != 0))
             return ReturnValue::failure(operation_not_permitted);

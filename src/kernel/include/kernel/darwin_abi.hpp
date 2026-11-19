@@ -265,6 +265,7 @@ namespace syscall {
     inline constexpr std::uint32_t get_session_id = 310;
     // gettid(2) reports a thread's temporary credential override, rather than
     // returning a numeric thread identifier.
+    inline constexpr std::uint32_t set_thread_identity = 285;
     inline constexpr std::uint32_t get_thread_identity = 286;
     inline constexpr std::uint32_t get_priority = 100;
     inline constexpr std::uint32_t unlink = 10;
