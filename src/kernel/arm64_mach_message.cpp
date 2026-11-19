@@ -646,7 +646,8 @@ namespace {
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t receive_name,
         std::uint64_t address, std::uint32_t capacity, std::uint32_t options,
         std::uint32_t timeout,
-        KernelSharedState::MachReceiveWaiters::Ticket* ticket = nullptr)
+        KernelSharedState::MachReceiveWaiters::Ticket* ticket = nullptr,
+        std::uint64_t* message_size = nullptr)
     {
         using WaitState = KernelSharedState::MachReceiveWaiters::State;
         if (ticket) {
@@ -717,6 +718,8 @@ namespace {
             make_receive_wire(source, *local_name, options, sequence,
                 context == state.mach_port_contexts.end() ? 0 : context->second,
                 state.darwin_version);
+        if (received && message_size)
+            *message_size = received->message_size;
         if (!handed_off && received && received->bytes.size() > capacity &&
             (options & option_receive_large) != 0) {
             return receive_large_status(memory, address, capacity,
@@ -770,6 +773,20 @@ namespace {
     }
 
 } // namespace
+
+std::optional<std::uint32_t> Arm64DarwinKernel::receive_kevent_mach_message_locked(
+    std::uint32_t receive_name, std::uint64_t address, std::uint64_t capacity,
+    std::uint32_t options, std::uint64_t& message_size)
+{
+    constexpr std::uint32_t trailer_mask = 0xff00'0000U;
+    const auto receive_options =
+        (options & (option_receive | option_receive_large | trailer_mask)) |
+        option_receive_timeout;
+    const auto result = receive_message(*shared_state_, memory_, process_->pid,
+        receive_name, address, static_cast<std::uint32_t>(capacity),
+        receive_options, 0, nullptr, &message_size);
+    return result == receive_timed_out ? std::nullopt : result;
+}
 
 std::uint32_t Arm64DarwinKernel::mach_message(
     Cpu64& cpu, std::uint32_t trap, const Arguments& args)

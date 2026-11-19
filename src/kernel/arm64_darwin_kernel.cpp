@@ -675,16 +675,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
         const auto minimum = word(args[2]);
         if (minimum < 0 || minimum >= maximum_file_descriptors)
             return ReturnValue::failure(error::invalid_argument);
-        const auto fd = available_descriptor(minimum);
-        if (fd < 0)
+        const auto target = available_descriptor(minimum);
+        if (target < 0)
             return ReturnValue::failure(error::too_many_open_files);
         const auto duplicate = ::fcntl(file.descriptor, F_DUPFD_CLOEXEC, 0);
         if (duplicate < 0)
             return ReturnValue::failure(guest_error(errno));
-        files_.emplace(fd,
+        files_.emplace(target,
             OpenFile { duplicate, file.path, file.guest_path, file.status_flags,
                 args[1] == fcntl_command::duplicate_descriptor_close_on_exec });
-        return { static_cast<std::uint64_t>(fd) };
+        return { static_cast<std::uint64_t>(target) };
     }
     case fcntl_command::add_file_signatures: {
         if (!memory_.accessible(args[2], 24, MemoryPermission::Read))
@@ -1606,7 +1606,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 362:
         return kqueue();
     case 363:
-        return kevent(cpu, args);
+    case 369:
+        return kevent(cpu, args, number == 369U);
     case 366:
         return bsdthread_register(args);
     case 372:

@@ -7,6 +7,7 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
 #include "foundation/darwin_errno.hpp"
+#include "kernel/darwin_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/kevent_notifications.hpp"
 #include "kernel/kevent_wire.hpp"
@@ -26,15 +27,18 @@ struct Arm64DarwinKernel::Kqueue {
         std::shared_ptr<KeventNotifications::Signal> signal;
         std::shared_ptr<KeventNotifications::Filesystem> filesystem;
         std::uint64_t process_fork_generation { };
+        std::uint32_t mach_receive_object { };
     };
     std::vector<Registration> registrations;
+    std::optional<darwin::kqueue::WireFormat> wire_format;
 };
 
 namespace {
 
     using namespace darwin::kqueue;
     namespace error = darwin::error;
-    constexpr KeventWireFormat wire { WireFormat::Legacy64 };
+    namespace mach_message = darwin::mach_message;
+    constexpr std::uint32_t receive_large_identity = 0x0000'0008U;
     constexpr std::uint32_t maximum_events = 4096;
     constexpr auto maximum_time = std::numeric_limits<std::uint64_t>::max();
 
@@ -72,7 +76,8 @@ namespace {
                 for (const auto member : ready->second) {
                     if (queued(member)) {
                         if (const auto member_name =
-                                state.mach_namespaces.name_for(pid, member))
+                                state.mach_namespaces.name_for(
+                                    pid, member, xnu::ipc::Right::Receive))
                             return member_name;
                     }
                 }
@@ -94,8 +99,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kqueue()
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
-    Cpu64& cpu, const Arguments& args)
+    Cpu64& cpu, const Arguments& args, bool extended)
 {
+    const auto format = extended ? WireFormat::Extended64 : WireFormat::Legacy64;
+    const KeventWireFormat wire { format };
     const auto fd =
         std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[0]));
     const auto queue = kqueues_.find(fd);
@@ -114,19 +121,23 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     const auto now = cpu.counter_ticks();
     const auto frequency = cpu.counter_frequency();
     std::optional<std::uint64_t> deadline;
-    if (args[5] != 0 && capacity != 0) {
-        if (!memory_.accessible(args[5], 16, MemoryPermission::Read))
+    // Darwin 13 kevent64 reserves the flags word before its timeout pointer.
+    const auto timeout_address = args[extended ? 6 : 5];
+    if (timeout_address != 0 && (extended || capacity != 0)) {
+        if (!memory_.accessible(timeout_address, 16, MemoryPermission::Read))
             return ReturnValue::failure(error::bad_address);
-        const auto seconds = memory_.read64(args[5]);
-        const auto nanoseconds = memory_.read64(args[5] + 8);
+        const auto seconds = memory_.read64(timeout_address);
+        const auto nanoseconds = memory_.read64(timeout_address + 8U);
         if (!seconds || !nanoseconds)
             return ReturnValue::failure(error::bad_address);
-        if ((*seconds >> 63U) != 0 || *nanoseconds >= nanoseconds_per_second)
+        if ((*seconds >> 63U) != 0 || *nanoseconds >= nanoseconds_per_second ||
+            (extended && *seconds > 100'000'000U))
             return ReturnValue::failure(error::invalid_argument);
-        const auto duration =
-            *seconds > maximum_time / nanoseconds_per_second
-                ? maximum_time
-                : add_time(*seconds * nanoseconds_per_second, *nanoseconds);
+        const auto fraction =
+            extended ? *nanoseconds / 1000U * 1000U : *nanoseconds;
+        const auto duration = *seconds > maximum_time / nanoseconds_per_second
+            ? maximum_time
+            : add_time(*seconds * nanoseconds_per_second, fraction);
         deadline = add_time(now,
             convert_time(duration, nanoseconds_per_second, frequency, true));
     }
@@ -141,7 +152,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     }
 
     const std::lock_guard lock { shared_state_->mach_mutex };
-    auto& notes = queue->second->registrations;
+    auto& kqueue = *queue->second;
+    if (kqueue.wire_format && *kqueue.wire_format != format)
+        return ReturnValue::failure(error::invalid_argument);
+    kqueue.wire_format = format;
+    auto& notes = kqueue.registrations;
     const auto apply_change = [&](const KeventValue& event) -> std::uint32_t {
         const auto flags = event.flags;
         const auto ident = static_cast<std::uint32_t>(event.ident);
@@ -163,14 +178,25 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             update.filter_flags = event.filter_flags;
             update.data = event.data;
             update.user_data = event.user_data;
+            update.extension = event.extension;
             switch (event.filter) {
-            case filter_mach_port:
-                if (event.filter_flags != 0 || event.ident > UINT32_MAX)
+            case filter_mach_port: {
+                if ((!extended && event.filter_flags != 0) ||
+                    event.ident > UINT32_MAX)
                     return error::invalid_argument;
-                if (!mach_support::resolve_receive_object(
-                        *shared_state_, process_->pid, ident))
+                const auto object = mach_support::resolve_receive_object(
+                    *shared_state_, process_->pid, ident);
+                if (!object) {
+                    if (extended &&
+                        shared_state_->mach_namespaces.contains(process_->pid, ident))
+                        return error::operation_not_supported;
                     return error::no_entry;
+                }
+                if (extended && !shared_state_->mach_port_sets.contains(*object))
+                    return error::operation_not_supported;
+                update.mach_receive_object = *object;
                 break;
+            }
             case filter_read:
             case filter_write:
             case filter_vnode: {
@@ -267,6 +293,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             }
         } else if (note == notes.end()) {
             return error::no_entry;
+        } else if (extended && event.filter == filter_mach_port) {
+            note->filter_flags = event.filter_flags;
+            note->extension = event.extension;
         } else if (event.filter == filter_user) {
             if ((event.filter_flags & user_note_trigger) != 0)
                 note->user_triggered = true;
@@ -292,12 +321,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
 
     std::uint32_t receipts = 0;
     for (auto change : changes) {
+        if (extended)
+            change.flags &= std::uint16_t { 0x0fff };
         const auto status = apply_change(change);
         if (status == 0 && (change.flags & event_receipt) == 0)
             continue;
-        if (receipts == capacity)
+        if (receipts == capacity) {
+            if (extended && status == 0)
+                continue;
             return ReturnValue::failure(
                 status == 0 ? error::bad_address : status);
+        }
         change.flags = event_error;
         change.data = status;
         if (!wire.write(memory_, args[3] + receipts * wire.size(), change))
@@ -307,7 +341,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     if (receipts != 0 || capacity == 0)
         return { .first = receipts };
     const auto result =
-        collect_kevents(*queue->second, args[3], capacity, now, frequency);
+        collect_kevents(kqueue, args[3], capacity, now, frequency);
     if (result.error != 0 || result.first != 0 || deadline == now)
         return result;
     kevent_waits_.emplace(current_thread_slot_,
@@ -320,6 +354,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
     std::uint64_t address, std::uint32_t capacity, std::uint64_t now,
     std::uint32_t frequency, bool peek)
 {
+    const KeventWireFormat wire { queue.wire_format.value_or(WireFormat::Legacy64) };
+    const bool extended = queue.wire_format == WireFormat::Extended64;
     const auto now_ns = convert_time(now, frequency, nanoseconds_per_second);
     std::uint32_t count = 0;
     for (auto note = queue.registrations.begin();
@@ -331,17 +367,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
         KeventValue event { note->ident, note->filter,
             static_cast<std::uint16_t>(
                 note->flags & (event_one_shot | event_clear | event_dispatch)),
-            0, 0, note->user_data };
+            0, 0, note->user_data, note->extension };
         const auto ident = static_cast<std::uint32_t>(note->ident);
         bool ready = false;
         std::uint64_t source_generation = 0;
         switch (note->filter) {
         case filter_mach_port: {
+            const auto object = mach_support::resolve_receive_object(
+                *shared_state_, process_->pid, ident);
+            if (extended && object != note->mach_receive_object) {
+                event.flags |= event_end_of_file | event_one_shot;
+                ready = true;
+                break;
+            }
             const auto name =
                 ready_mach_name(*shared_state_, process_->pid, ident);
             if (name) {
-                const auto object = mach_support::resolve_receive_object(
-                    *shared_state_, process_->pid, ident);
                 source_generation =
                     shared_state_->mach_receive_generation_snapshot(*object);
                 event.data = *name;
@@ -447,6 +488,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
         }
         if (peek)
             return { .first = 1 };
+        if (extended && note->filter == filter_mach_port &&
+            (event.flags & event_end_of_file) == 0 &&
+            (note->filter_flags & mach_message::option_receive) != 0) {
+            event.extension[1] = 0;
+            const auto result = receive_kevent_mach_message_locked(ident,
+                note->extension[0], note->extension[1], note->filter_flags,
+                event.extension[1]);
+            if (!result) {
+                ++note;
+                continue;
+            }
+            event.filter_flags = *result;
+            if (*result != mach_message::receive_too_large ||
+                (note->filter_flags & receive_large_identity) == 0)
+                event.data = 0;
+        }
         if (!wire.write(memory_, address + count * wire.size(), event))
             return ReturnValue::failure(error::bad_address);
         ++count;

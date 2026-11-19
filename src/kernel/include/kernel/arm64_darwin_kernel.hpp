@@ -267,7 +267,10 @@ private:
     ReturnValue send_local_socket(NetworkSocket& socket, std::vector<std::byte> bytes);
     void collect_ready_socket_reads(std::vector<Arm64ThreadWake>& ready);
     ReturnValue kqueue();
-    ReturnValue kevent(Cpu64& cpu, const Arguments& args);
+    ReturnValue kevent(Cpu64& cpu, const Arguments& args, bool extended);
+    std::optional<std::uint32_t> receive_kevent_mach_message_locked(
+        std::uint32_t receive_name, std::uint64_t address, std::uint64_t capacity,
+        std::uint32_t options, std::uint64_t& message_size);
     ReturnValue collect_kevents(Kqueue& queue, std::uint64_t address,
         std::uint32_t capacity, std::uint64_t now, std::uint32_t frequency,
         bool peek = false);
