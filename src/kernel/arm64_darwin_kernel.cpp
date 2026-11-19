@@ -1135,8 +1135,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 43:
         return { process_->effective_gid };
     case 46: {
-        const auto status = signals_.sigaction(memory_, args[0], args[1], args[2]);
-        if (status == 0 && args[0] == darwin::signal::child && args[1] != 0) {
+        const auto signum = static_cast<std::uint32_t>(args[0]);
+        const auto status = signals_.sigaction(memory_, signum, args[1], args[2]);
+        if (status == 0 && signum == darwin::signal::child && args[1] != 0) {
             const std::lock_guard lock { shared_state_->mach_mutex };
             shared_state_->processes.at(process_->pid).suppress_child_exit_signal =
                 signals_.suppress_child_exit_signal();
