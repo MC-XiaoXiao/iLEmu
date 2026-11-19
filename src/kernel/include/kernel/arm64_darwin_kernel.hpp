@@ -42,6 +42,11 @@ struct Arm64ShutdownRequest {
     std::uint32_t flags;
 };
 
+struct Arm64ProcessSignal {
+    std::uint32_t number;
+    std::vector<std::uint32_t> targets;
+};
+
 enum class Arm64ForkKind { Fork, Vfork };
 
 struct Arm64ThreadWake {
@@ -84,9 +89,12 @@ public:
         bool replace, const Arm64SpawnAttributes& attributes);
     [[nodiscard]] bool exited() const;
     [[nodiscard]] int exit_status() const;
+    [[nodiscard]] std::uint32_t termination_signal() const;
     [[nodiscard]] std::uint32_t pid() const;
     [[nodiscard]] std::optional<Arm64ProcessRequest> take_process_request();
     [[nodiscard]] std::optional<Arm64ShutdownRequest> take_shutdown_request();
+    [[nodiscard]] std::optional<Arm64ProcessSignal> take_process_signal();
+    void post_process_signal(std::uint32_t number, std::uint32_t sender);
     void complete_process_request(Cpu64& cpu, std::uint32_t error);
     [[nodiscard]] std::uint32_t prepare_exec(
         const Arm64ProcessRequest& request);
@@ -162,6 +170,10 @@ private:
         std::optional<std::uint64_t> generation;
     };
     ReturnValue wait4(const Arguments& args);
+    ReturnValue signal_processes(const Arguments& args);
+    void apply_default_signal_actions();
+    void transition_signal_stop(
+        bool stopped, std::uint32_t signal, std::uint32_t sender);
     [[nodiscard]] std::optional<ReturnValue> try_wait4_locked(ChildWait& wait);
     void collect_ready_child_waits_locked(std::vector<Arm64ThreadWake>& ready);
     std::uint32_t apply_spawn_file_action(const Arm64SpawnFileAction& action);
@@ -361,6 +373,7 @@ private:
     std::uint32_t current_thread_slot_ { };
     std::uint32_t next_thread_slot_ { 1 };
     bool thread_terminated_ { };
+    std::optional<Arm64ProcessSignal> pending_process_signal_;
 };
 
 struct Arm64SpawnResult {

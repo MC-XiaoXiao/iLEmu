@@ -314,6 +314,11 @@ int Arm64DarwinKernel::exit_status() const
     return static_cast<int>(process_->exit_status);
 }
 
+std::uint32_t Arm64DarwinKernel::termination_signal() const
+{
+    return process_->termination_signal;
+}
+
 std::uint32_t Arm64DarwinKernel::pid() const { return process_->pid; }
 
 std::optional<Arm64ProcessRequest> Arm64DarwinKernel::take_process_request()
@@ -1223,6 +1228,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         // Guest HFS data and metadata changes go directly to the extracted
         // backing tree, with no deferred guest volume writes to drain.
         return { };
+    case darwin::syscall::kill:
+        return signal_processes(args);
     case 39:
         return { process_->parent_pid };
     case 41: // dup
@@ -1254,17 +1261,28 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             shared_state_->processes.at(process_->pid).suppress_child_exit_signal =
                 signals_.suppress_child_exit_signal();
         }
+        if (status == 0)
+            apply_default_signal_actions();
         return ReturnValue::failure(status);
     }
     case 47:
         return { process_->gid };
     case 48:
-    case darwin::syscall::pthread_sigmask:
-        return ReturnValue::failure(signals_.sigmask(memory_,
+    case darwin::syscall::pthread_sigmask: {
+        const auto status = signals_.sigmask(memory_,
             current_thread_slot_, number == darwin::syscall::pthread_sigmask,
-            args[0], args[1], args[2]));
+            args[0], args[1], args[2]);
+        if (status == 0)
+            apply_default_signal_actions();
+        return ReturnValue::failure(status);
+    }
     case 50: // setlogin
         return set_login(args[0]);
+    case 52: // sigpending
+        if (args[0] != 0)
+            static_cast<void>(
+                memory_.write32(args[0], signals_.pending(current_thread_slot_)));
+        return { };
     case 55: // reboot
         if (process_->effective_uid != 0U)
             return ReturnValue::failure(error::operation_not_permitted);

@@ -176,6 +176,7 @@ namespace {
     private:
         void fork(Arm64Process& parent, XnuThreadId caller, Arm64ForkKind kind);
         void release_vfork_caller(Arm64Process& child);
+        void retire_exited_process(std::uint32_t pid, Arm64Process& process);
         std::uint32_t launch_image(Arm64Process& parent, XnuThreadId caller,
             const Arm64ProcessRequest& request);
         std::uint32_t spawn(Arm64Process& parent,
@@ -633,6 +634,28 @@ namespace {
             scheduler_.wake_thread(*caller);
     }
 
+    void Arm64Session::retire_exited_process(
+        std::uint32_t pid, Arm64Process& process)
+    {
+        auto& kernel = *process.kernel;
+        shared_->arm64_display->retire_process(pid);
+        kernel_iokit::hid::retire_arm64_input(*shared_, pid);
+        kernel.finalize_exit(scheduler_.task_statistics(pid, true)
+                                 .value_or(XnuTaskStatistics { }));
+        release_vfork_caller(process);
+        scheduler_.remove_process(pid);
+        if (pid == initial_pid)
+            return;
+
+        std::string line = "[process] arm64 exit pid=" + std::to_string(pid);
+        if (const auto signal = kernel.termination_signal())
+            line += " signal=" + std::to_string(signal);
+        else
+            line += " status=" + std::to_string(kernel.exit_status());
+        output_.marker(line);
+        processes_.erase(pid);
+    }
+
     std::uint32_t Arm64Session::launch_image(Arm64Process& parent,
         XnuThreadId caller, const Arm64ProcessRequest& request)
     {
@@ -806,6 +829,17 @@ namespace {
 
             if (shutdown)
                 break;
+            if (const auto signal = kernel.take_process_signal()) {
+                for (const auto target : signal->targets) {
+                    const auto recipient = processes_.find(target);
+                    if (recipient == processes_.end())
+                        continue;
+                    auto& task = *recipient->second;
+                    task.kernel->post_process_signal(signal->number, pid);
+                    if (target != pid && task.kernel->exited())
+                        retire_exited_process(target, task);
+                }
+            }
             if (fork_request)
                 fork(process, slice->thread, *fork_request);
             if (request) {
@@ -821,19 +855,9 @@ namespace {
                     kernel.complete_process_request(cpu, error);
             }
             if (kernel.exited()) {
-                shared_->arm64_display->retire_process(pid);
-                kernel_iokit::hid::retire_arm64_input(*shared_, pid);
-                kernel.finalize_exit(scheduler_.task_statistics(pid, true)
-                                         .value_or(XnuTaskStatistics { }));
-                release_vfork_caller(process);
-            }
-            if (kernel.exited() && pid != initial_pid) {
-                output_.marker(
-                    "[process] arm64 exit pid=" + std::to_string(pid) +
-                    " status=" + std::to_string(kernel.exit_status()));
-                scheduler_.remove_process(pid);
-                processes_.erase(pid);
-                active = nullptr;
+                retire_exited_process(pid, process);
+                if (pid != initial_pid)
+                    active = nullptr;
             }
             wake_threads();
         }
@@ -854,8 +878,12 @@ namespace {
         std::ostringstream stopped;
         stopped << "[process] arm64 stop=" << stop_reason << " ticks=" << ticks
                 << " pc=0x" << std::hex << root.cpu.state().pc << std::dec;
-        if (root.kernel->exited())
-            stopped << " status=" << root.kernel->exit_status();
+        if (root.kernel->exited()) {
+            if (const auto signal = root.kernel->termination_signal())
+                stopped << " signal=" << signal;
+            else
+                stopped << " status=" << root.kernel->exit_status();
+        }
         if (shutdown)
             stopped << " requester=" << shutdown->requester << " flags=0x"
                     << std::hex << shutdown->flags;

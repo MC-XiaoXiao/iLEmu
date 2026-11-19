@@ -8,8 +8,13 @@
 #include "foundation/darwin_errno.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/arm64_process_request.hpp"
+#include "kernel/kernel_shared_state.hpp"
+#include "kernel/kevent_notifications.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <span>
+#include <utility>
 
 namespace ilemu {
 namespace {
@@ -49,7 +54,28 @@ namespace {
                signum == signal::information || signum == signal::resume;
     }
 
+    bool stops_by_default(std::uint32_t signum)
+    {
+        return signum == signal::stop || signum == signal::terminal_stop ||
+               signum == signal::terminal_input ||
+               signum == signal::terminal_output;
+    }
+
+    bool can_signal(const ProcessContext& caller, std::uint32_t pid,
+        const KernelSharedState::ProcessRecord& target, std::uint32_t signum)
+    {
+        const auto matches = [&](std::uint32_t uid) {
+            return uid == target.uid || uid == target.effective_uid;
+        };
+        return caller.pid == pid || caller.effective_uid == 0 ||
+               (signum == signal::resume &&
+                   caller.membership->session == target.membership->session) ||
+               matches(caller.uid) || matches(caller.effective_uid);
+    }
+
 } // namespace
+
+Arm64SignalState::Arm64SignalState() { masks_.initialize(0, 0); }
 
 std::uint32_t Arm64SignalState::sigaction(AddressSpace64& memory,
     std::uint64_t raw_signum, std::uint64_t input, std::uint64_t output)
@@ -134,6 +160,54 @@ void Arm64SignalState::retire_thread(std::size_t thread)
     masks_.retire(thread);
 }
 
+std::uint32_t Arm64SignalState::pending(std::size_t thread) const
+{
+    return masks_.pending(thread);
+}
+
+void Arm64SignalState::post(std::uint32_t signum)
+{
+    if (signum == 0 || signum >= actions_.size())
+        return;
+    const auto handler = actions_[signum].handler;
+    const auto ignored =
+        handler == signal::ignore_action ||
+        (handler == signal::default_action && ignored_by_default(signum));
+    if (ignored && signum != signal::resume)
+        return;
+    const auto bit = 1U << (signum - 1U);
+    if (const auto thread =
+            masks_.select(bit, [](std::size_t) { return true; })) {
+        masks_.queue(*thread, bit);
+        if (ignored)
+            masks_.consume(*thread, bit);
+    }
+}
+
+std::optional<std::uint32_t> Arm64SignalState::take_default_action()
+{
+    std::optional<std::uint32_t> selected;
+    masks_.for_each_ready([&](std::size_t thread) {
+        if (selected)
+            return;
+        auto ready = masks_.ready(thread);
+        while (ready) {
+            const auto index =
+                static_cast<std::uint32_t>(std::countr_zero(ready));
+            ready &= ready - 1U;
+            const auto signum = index + 1U;
+            if (actions_[signum].handler != signal::default_action)
+                continue;
+            masks_.consume(thread, 1U << index);
+            if (!ignored_by_default(signum)) {
+                selected = signum;
+                return;
+            }
+        }
+    });
+    return selected;
+}
+
 void Arm64SignalState::discard_ignored(std::uint32_t signum) noexcept
 {
     const auto handler = actions_[signum].handler;
@@ -147,7 +221,14 @@ void Arm64SignalState::inherit_for_image(const Arm64SignalState& parent,
 {
     const auto inherited_mask = replace ? parent.masks_.mask(thread)
                                         : parent.masks_.inherited_mask(thread);
-    masks_.reset(0, attributes.signal_mask.value_or(inherited_mask));
+    if (replace && this == &parent) {
+        masks_.exec(thread);
+        if (attributes.signal_mask)
+            static_cast<void>(masks_.update(thread, 3U, *attributes.signal_mask,
+                DarwinSignalState::Scope::Thread));
+    } else {
+        masks_.reset(0, attributes.signal_mask.value_or(inherited_mask));
+    }
     if (this != &parent)
         actions_ = parent.actions_;
 
@@ -178,6 +259,139 @@ void Arm64SignalState::inherit_for_fork(
 {
     masks_.reset(0, parent.masks_.inherited_mask(thread));
     actions_ = parent.actions_;
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_processes(
+    const Arguments& args)
+{
+    const auto pid =
+        std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[0]));
+    const auto signum = static_cast<std::uint32_t>(args[1]);
+    if (signum >= signal::count)
+        return ReturnValue::failure(error::invalid_argument);
+    Arm64ProcessSignal request { signum, { } };
+    const auto posix = static_cast<std::uint32_t>(args[2]) != 0;
+
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    const auto& processes = shared_state_->processes;
+    if (pid > 0) {
+        const auto target_pid = static_cast<std::uint32_t>(pid);
+        const auto target = processes.find(target_pid);
+        if (target == processes.end())
+            return ReturnValue::failure(error::no_such_process);
+        if (target->second.exited)
+            return { };
+        if (!can_signal(*process_, target_pid, target->second, signum))
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (signum != 0)
+            request.targets.push_back(target_pid);
+    } else {
+        const auto broadcast = pid == -1;
+        const auto group =
+            pid == 0 ? process_->membership->group()
+                     : static_cast<std::uint32_t>(-std::int64_t { pid });
+        bool group_exists = pid == 0 || broadcast;
+        bool permitted = false;
+        for (const auto& [target_pid, process] : processes) {
+            if (!broadcast && process.membership->group() != group)
+                continue;
+            group_exists = true;
+            if (target_pid <= 1 || (!broadcast && process.exited) ||
+                (broadcast && !posix && target_pid == process_->pid) ||
+                !can_signal(*process_, target_pid, process, signum))
+                continue;
+            permitted = true;
+            if (signum != 0 && !process.exited)
+                request.targets.push_back(target_pid);
+        }
+        if (!permitted)
+            return ReturnValue::failure(posix && group_exists
+                                            ? error::operation_not_permitted
+                                            : error::no_such_process);
+    }
+    if (!request.targets.empty())
+        pending_process_signal_ = std::move(request);
+    return { };
+}
+
+std::optional<Arm64ProcessSignal> Arm64DarwinKernel::take_process_signal()
+{
+    return std::exchange(pending_process_signal_, std::nullopt);
+}
+
+void Arm64DarwinKernel::post_process_signal(
+    std::uint32_t signum, std::uint32_t sender)
+{
+    if (exited())
+        return;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        if (const auto& notes = shared_state_->kevent_notifications)
+            notes->post_signal(process_->pid, signum);
+        shared_state_->note_io_event_transition();
+    }
+    if (signum == signal::resume)
+        transition_signal_stop(false, signum, sender);
+    signals_.post(signum);
+    apply_default_signal_actions();
+}
+
+void Arm64DarwinKernel::apply_default_signal_actions()
+{
+    while (const auto signum = signals_.take_default_action()) {
+        if (process_->parent_pid == 0)
+            continue;
+        if (stops_by_default(*signum)) {
+            transition_signal_stop(true, *signum, process_->pid);
+        } else {
+            terminate_process(0, *signum);
+            return;
+        }
+    }
+}
+
+void Arm64DarwinKernel::transition_signal_stop(
+    bool stopped, std::uint32_t signum, std::uint32_t sender)
+{
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        auto& processes = shared_state_->processes;
+        auto& record = processes.at(process_->pid);
+        if (record.signal_stopped == stopped)
+            return;
+        if (stopped && signum != signal::stop) {
+            // Terminal stops are ignored for an orphaned group.
+            const auto& membership = *record.membership;
+            const auto connected =
+                std::ranges::any_of(processes, [&](const auto& entry) {
+                    const auto& child = entry.second;
+                    if (child.exited ||
+                        child.membership->group() != membership.group())
+                        return false;
+                    const auto parent = processes.find(child.parent_pid);
+                    return parent != processes.end() &&
+                           !parent->second.exited &&
+                           parent->second.membership->session ==
+                               membership.session &&
+                           parent->second.membership->group() !=
+                               membership.group();
+                });
+            if (!connected)
+                return;
+        }
+        record.signal_stopped = stopped;
+        if (stopped) {
+            record.child_wait_status.stopped(signum);
+            if (const auto parent = processes.find(record.parent_pid);
+                parent != processes.end())
+                ++parent->second.child_wait_generation;
+        } else {
+            record.child_wait_status.continued(sender);
+        }
+        shared_state_->note_io_event_transition();
+    }
+    if (shared_state_->task_runnable_handler)
+        shared_state_->task_runnable_handler(process_->pid, !stopped);
 }
 
 } // namespace ilemu

@@ -17,12 +17,16 @@ struct Arm64SpawnAttributes;
 
 class Arm64SignalState {
 public:
+    Arm64SignalState();
     [[nodiscard]] std::uint32_t sigaction(AddressSpace64& memory,
         std::uint64_t signum, std::uint64_t input, std::uint64_t output);
     [[nodiscard]] std::uint32_t sigmask(AddressSpace64& memory,
         std::size_t thread, bool thread_only, std::uint64_t how,
         std::uint64_t input, std::uint64_t output);
     [[nodiscard]] bool suppress_child_exit_signal() const;
+    [[nodiscard]] std::uint32_t pending(std::size_t thread) const;
+    void post(std::uint32_t signum);
+    [[nodiscard]] std::optional<std::uint32_t> take_default_action();
 
     void initialize_thread(std::size_t thread, std::size_t parent);
     void retire_thread(std::size_t thread);
