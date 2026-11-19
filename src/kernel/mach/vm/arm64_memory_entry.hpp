@@ -15,6 +15,7 @@ inline constexpr std::uint32_t map_entry = 4811;
 inline constexpr auto page_size = AddressSpace64::user_page_size;
 inline constexpr auto page_mask = page_size - 1U;
 inline constexpr std::uint32_t protection_mask = 7;
+inline constexpr std::uint32_t protection_is_mask = 0x40U;
 inline constexpr std::uint32_t protection_failure = 2;
 
 inline bool handles(std::uint32_t identifier)
@@ -72,8 +73,18 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
         constexpr std::uint32_t purgable = 0x0004'0000U;
         constexpr std::uint32_t vm_copy = 0x0020'0000U;
         constexpr std::uint32_t vm_share = 0x0040'0000U;
-        if ((access & ~(protection_mask | named_create | purgable | vm_copy | vm_share)) != 0)
+        if ((access & ~(protection_mask | protection_is_mask | named_create |
+                 purgable | vm_copy | vm_share)) != 0)
             return error(mach::invalid_value);
+        const bool mask_protection = (access & protection_is_mask) != 0;
+        if (mask_protection) {
+            // Publish an intersection for the caller's existing data mapping.
+            constexpr std::uint32_t data_protection = 3U;
+            if (parent || (access & ~(data_protection | protection_is_mask | vm_share)) != 0)
+                return error(mach::invalid_value);
+            if (state.task_port_pids.at(request.destination) != request.sender_pid)
+                return error(mach::invalid_argument);
+        }
         if (size > mach_support::maximum_ool_payload)
             return error(mach::resource_shortage);
 
@@ -113,6 +124,19 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
                 const auto base = offset & ~page_mask;
                 if (!memory->accessible(base, size, MemoryPermission::None))
                     return error(mach::invalid_address);
+                if (mask_protection) {
+                    constexpr std::array data_permissions {
+                        MemoryPermission::Read, MemoryPermission::Write
+                    };
+                    for (const auto permission : data_permissions) {
+                        const auto bit = static_cast<std::uint32_t>(permission);
+                        if ((result.protection & bit) != 0 &&
+                            !memory->accessible(base, size, permission))
+                            result.protection &= ~bit;
+                    }
+                    if (result.protection == 0)
+                        return error(protection_failure);
+                }
                 if (!memory->accessible(base, size,
                         static_cast<MemoryPermission>(result.protection)))
                     return error(protection_failure);
@@ -170,14 +194,13 @@ inline std::optional<std::uint32_t> dispatch_locked(KernelSharedState& state,
     const auto current = read_little_word(bytes, 88U);
     const auto maximum = read_little_word(bytes, 92U);
     const auto inheritance = read_little_word(bytes, 96U);
-    constexpr std::uint32_t is_mask = 0x40U;
     if (mask == std::numeric_limits<std::uint64_t>::max() ||
         (mask & (mask + 1U)) != 0 || inheritance > 2U ||
-        ((current | maximum) & ~(protection_mask | is_mask)) != 0)
+        ((current | maximum) & ~(protection_mask | protection_is_mask)) != 0)
         return error(mach::invalid_argument);
     const auto allowed = parent ? parent->protection : protection_mask;
     const auto effective = [&](std::uint32_t bits) {
-        return bits & ((bits & is_mask) != 0 ? allowed : protection_mask);
+        return bits & ((bits & protection_is_mask) != 0 ? allowed : protection_mask);
     };
     const auto permissions = effective(current);
     const auto ceiling = effective(maximum);
