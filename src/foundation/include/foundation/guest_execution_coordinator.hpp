@@ -46,6 +46,9 @@ struct GuestExecutionRequest {
         std::chrono::steady_clock::time_point::max() };
     // CPU time on the execution owner; host waits and descheduling are excluded.
     std::uint64_t cpu_time_ns { };
+    bool deferred_kernel_dispatch { };
+    bool measure_wall_time { };
+    std::chrono::steady_clock::time_point wall_started, wall_finished;
 };
 
 // Owns host execution lanes for a batch selected by the Guest scheduler. The
@@ -63,8 +66,8 @@ public:
         const GuestExecutionCoordinator&) = delete;
 
     // The caller owns a request until wait() returns it. Only the control
-    // thread submits/collects. A serial window may own immediate Guest kernel
-    // dispatch; concurrent windows defer dispatch until every lane completes.
+    // thread submits/collects. A single lane may own immediate Guest kernel
+    // dispatch; parallel batches defer dispatch until every lane completes.
     void submit(GuestExecutionRequest& request);
     // Sample before serial readiness polling; do not rebase at submission or
     // worker entry, since a completion in that gap must still interrupt CPU.
@@ -72,8 +75,8 @@ public:
     void arm_host_completions(bool pending);
     void notify_host_completion() noexcept;
     [[nodiscard]] GuestExecutionRequest* wait();
-    // Guest work always stays on its channel. While the commit window is
-    // open, service_host may collect host events but must not mutate Guest
+    // Guest work always stays on its channel. While guest lanes execute,
+    // service_host may collect host events but must not mutate Guest
     // kernel state or the requests. Completion wakes the coordinator directly.
     void run(std::span<GuestExecutionRequest*> requests,
         const std::function<void()>& service_host = {});

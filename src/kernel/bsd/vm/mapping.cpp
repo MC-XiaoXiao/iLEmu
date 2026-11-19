@@ -19,6 +19,7 @@ namespace ilemu {
 
 void CompatibilityKernel::wait_for_file_page(Cpu& cpu, FilePageFault fault)
 {
+    const ProcessTableBoundary boundary { *shared_state_ };
     const std::lock_guard lock { mutex_ };
     auto& record = thread_wait_record(cpu.processor_id());
     const auto read = fault.read;

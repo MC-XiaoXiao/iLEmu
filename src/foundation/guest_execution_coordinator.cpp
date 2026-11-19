@@ -7,6 +7,7 @@
 
 #include "foundation/guest_execution_coordinator.hpp"
 #include "foundation/cpu_run_result.hpp"
+#include "foundation/guest_kernel_phase.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -162,8 +163,10 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
     if (requests.empty())
         return;
     try {
-        for (auto* request : requests)
+        for (auto* request : requests) {
+            request->deferred_kernel_dispatch = requests.size() > 1U;
             submit(*request);
+        }
         for (;;) {
             std::unique_lock lock { impl_->mutex };
             if (impl_->outstanding == 0U)
@@ -199,6 +202,9 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
 
 void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
 {
+#ifndef NDEBUG
+    const GuestKernelPhase phase { request.deferred_kernel_dispatch };
+#endif
     request.result = { };
     request.error = nullptr;
     request.cpu_time_ns = 0;
@@ -264,7 +270,11 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         execution_channel_active = true;
         const auto cpu_started =
             impl_->cpu_time_source ? impl_->cpu_time_source() : 0U;
+        if (request->measure_wall_time)
+            request->wall_started = std::chrono::steady_clock::now();
         execute(*request);
+        if (request->measure_wall_time)
+            request->wall_finished = std::chrono::steady_clock::now();
         if (impl_->cpu_time_source)
             request->cpu_time_ns = impl_->cpu_time_source() - cpu_started;
         execution_channel_active = false;

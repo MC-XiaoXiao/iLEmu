@@ -215,7 +215,7 @@ bool HidEventSystemHle::enqueue_touch(
         if (input.phase == TouchPhase::Down) {
             state_->pending_application_launch_touch_sequence = sequence;
             state_->pending_application_launch_incarnation_boundary =
-                state_->next_process_incarnation;
+                state_->next_process_incarnation.load(std::memory_order_relaxed);
         } else if (input.phase == TouchPhase::Cancel)
             state_->pending_application_launch_touch_sequence.reset();
     }

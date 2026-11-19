@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <numeric>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -3010,6 +3011,19 @@ void EmulatorSession::run()
     std::vector<GuestExecutionRequest*> execution_requests;
     execution_requests.reserve(guest_processor_count);
     std::vector<XnuThreadId> input_receivers;
+    // Observed wall times, including scheduling skew. Budget truncation is
+    // counted separately; removed ticks are not a measurement of lane idleness.
+    std::uint64_t parallel_batches {}, parallel_slices {}, capped_slices {};
+    std::uint64_t capped_ticks {}, parallel_wall_ns {}, barrier_idle_ns {};
+    std::uint64_t commit_wall_ns {}, commit_lane_idle_ns {}, batch_round_wall_ns {};
+    std::array<std::uint64_t, 1001> commit_fraction_per_mille {};
+    std::vector<std::uint64_t> lane_barrier_idle_ns(guest_processor_count);
+    std::vector<std::uint64_t> lane_commit_idle_ns(guest_processor_count);
+    const auto batch_stats_started = std::chrono::steady_clock::now();
+    const auto elapsed_ns = [](auto start, auto end) {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<
+            std::chrono::nanoseconds>(end - start).count());
+    };
     // Retain the type-erased callback as well as the batch buffers. Converting
     // its captured references to std::function on every run allocates a new
     // callback object at each CPU channel handoff.
@@ -3026,6 +3040,8 @@ void EmulatorSession::run()
     while ((!bounded_execution || remaining_ticks != 0) &&
            !initial_runtime->kernel->process().exited && !hard_stop &&
            !host.stop_requested()) {
+        const auto round_started = options.report_performance
+            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
         SerialPhaseDiagnostics serial_phase { output };
         // run() has collected every request from the previous turn. Release
         // its state before lifecycle servicing while retaining batch capacity.
@@ -4259,6 +4275,10 @@ void EmulatorSession::run()
                 })->execution.tick_budget;
             for (auto& prepared : prepared_slices) {
                 if (prepared.execution.tick_budget > shortest) {
+                    if (options.report_performance) {
+                        ++capped_slices;
+                        capped_ticks += prepared.execution.tick_budget - shortest;
+                    }
                     prepared.execution.tick_budget = shortest;
                     prepared.host_tick_budget_limited = true;
                 }
@@ -4266,6 +4286,9 @@ void EmulatorSession::run()
         }
         for (auto& prepared : prepared_slices) {
             prepared.deferred_svc = parallel_guest_batch;
+            prepared.execution.deferred_kernel_dispatch = parallel_guest_batch;
+            prepared.execution.measure_wall_time =
+                options.report_performance && parallel_guest_batch;
             prepared.execution.exclusive_memory =
                 !parallel_guest_batch && !tiered_execution &&
                     prepared.runtime->precompile_tasks.empty()
@@ -4305,7 +4328,20 @@ void EmulatorSession::run()
         if (parallel_guest_batch) {
             for (auto& prepared : prepared_slices)
                 execution_requests.push_back(&prepared.execution);
+            const auto batch_started = options.report_performance
+                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
             guest_execution_coordinator->run(execution_requests, service_host);
+            if (options.report_performance) {
+                const auto returned = std::chrono::steady_clock::now();
+                ++parallel_batches;
+                parallel_slices += prepared_slices.size();
+                parallel_wall_ns += elapsed_ns(batch_started, returned);
+                for (const auto& prepared : prepared_slices) {
+                    const auto idle = elapsed_ns(prepared.execution.wall_finished, returned);
+                    barrier_idle_ns += idle;
+                    lane_barrier_idle_ns[prepared.execution.execution_slot] += idle;
+                }
+            }
         } else {
             for (auto& prepared : prepared_slices) {
                 if (scheduler.contains(prepared.scheduled.thread)) {
@@ -4315,6 +4351,8 @@ void EmulatorSession::run()
             }
         }
 
+        const auto commit_started = options.report_performance
+            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
         serial_phase.checkpoint(PerfLatencyKind::RuntimeKernelCommit);
         // Guest dyld can publish its fixed shared-cache mappings from an SVC.
         // Observe that publication only after every Cpu::run has returned: the
@@ -4717,6 +4755,8 @@ void EmulatorSession::run()
             if (hard_stop)
                 break;
         }
+        const auto commit_elapsed = options.report_performance
+            ? elapsed_ns(commit_started, std::chrono::steady_clock::now()) : 0U;
         serial_phase.checkpoint(PerfLatencyKind::RuntimeDisplayRefresh);
         if (device_time_policy == DeviceTimePolicy::DeterministicExecution) {
             // Bounded runs derive DeterministicTime from executed guest ticks.
@@ -4850,6 +4890,17 @@ void EmulatorSession::run()
                 observation, host_compile_deadline, false);
         }
         serial_phase.checkpoint(PerfLatencyKind::Count);
+        if (options.report_performance && ran_thread) {
+            const auto round_elapsed = elapsed_ns(round_started, std::chrono::steady_clock::now());
+            commit_wall_ns += commit_elapsed;
+            batch_round_wall_ns += round_elapsed;
+            ++commit_fraction_per_mille[commit_elapsed * 1000 / round_elapsed];
+            if (parallel_guest_batch) {
+                commit_lane_idle_ns += commit_elapsed * prepared_slices.size();
+                for (const auto& prepared : prepared_slices)
+                    lane_commit_idle_ns[prepared.execution.execution_slot] += commit_elapsed;
+            }
+        }
         if (!ran_thread) {
             constexpr auto jit_quota_refresh_period =
                 std::chrono::milliseconds { 250 };
@@ -5396,6 +5447,38 @@ void EmulatorSession::run()
                     " bytes=" + std::to_string(baseband_capture_bytes));
     }
     const auto report_performance = options.report_performance;
+    if (report_performance) {
+        const auto rounds = std::accumulate(commit_fraction_per_mille.begin(),
+            commit_fraction_per_mille.end(), std::uint64_t {});
+        std::uint64_t cumulative {}, fraction_p95 {}, fraction_max {};
+        for (std::size_t i = 0; i < commit_fraction_per_mille.size(); ++i) {
+            cumulative += commit_fraction_per_mille[i];
+            if (commit_fraction_per_mille[i]) fraction_max = i;
+            if (cumulative < (rounds * 95 + 99) / 100) fraction_p95 = i + 1;
+        }
+        std::string lane_idle;
+        for (std::size_t slot = 0; slot < lane_barrier_idle_ns.size(); ++slot) {
+            if (slot) lane_idle += ',';
+            lane_idle += std::to_string(slot) + ':' +
+                std::to_string(lane_barrier_idle_ns[slot]) + '/' +
+                std::to_string(lane_commit_idle_ns[slot]);
+        }
+        output.line("[kernel-batches] parallel-batches=" + std::to_string(parallel_batches) +
+            " parallel-slices=" + std::to_string(parallel_slices) +
+            " capped-slices=" + std::to_string(capped_slices) +
+            " removed-budget-ticks=" + std::to_string(capped_ticks) +
+            " parallel-wall-ns=" + std::to_string(parallel_wall_ns) +
+            " returned-lane-barrier-idle-ns=" + std::to_string(barrier_idle_ns) +
+            " parallel-commit-lane-idle-ns=" + std::to_string(commit_lane_idle_ns) +
+            " lane-idle-ns=" + lane_idle +
+            " completed-rounds=" + std::to_string(rounds) +
+            " batch-round-wall-ns=" + std::to_string(batch_round_wall_ns) +
+            " post-run-commit-wall-ns=" + std::to_string(commit_wall_ns) +
+            " round-commit-fraction-p95-per-mille=" + std::to_string(fraction_p95) +
+            " round-commit-fraction-max-per-mille=" + std::to_string(fraction_max) +
+            " loop-wall-ns=" + std::to_string(elapsed_ns(batch_stats_started,
+                std::chrono::steady_clock::now())));
+    }
     if (display_presenter)
         display_presenter->flush_presentation();
     PerformanceSnapshot stopped_guest;

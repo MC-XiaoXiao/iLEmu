@@ -65,6 +65,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1399,9 +1400,11 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
             record.parent_incarnation = parent->second.incarnation;
         record.memory_status =
             darwin::memorystatus::initial_state(shared_state_->darwin_version);
-        record.incarnation = shared_state_->next_process_incarnation++;
+        record.incarnation = shared_state_->next_process_incarnation.fetch_add(
+            1, std::memory_order_relaxed);
         if (record.incarnation == 0U)
-            record.incarnation = shared_state_->next_process_incarnation++;
+            record.incarnation = shared_state_->next_process_incarnation.fetch_add(
+                1, std::memory_order_relaxed);
         record.pid_suspended = false;
         record.signal_stopped = false;
         record.child_wait_status = { };
@@ -2409,13 +2412,15 @@ void CompatibilityKernel::inherit_process_state(
     child_record.voluntary_context_switches = 0;
     child_record.children_resource_usage = { };
     child_record.exit_resource_usage = { };
-    child_record.incarnation = shared_state_->next_process_incarnation++;
+    child_record.incarnation = shared_state_->next_process_incarnation.fetch_add(
+        1, std::memory_order_relaxed);
     child_record.parent_incarnation =
         shared_state_->processes[parent.process_.pid].incarnation;
     child_record.start_wall_nanoseconds = shared_state_->clock.wall_time();
     child_record.audit_identity_version = shared_state_->next_audit_identity_version++;
     if (child_record.incarnation == 0U)
-        child_record.incarnation = shared_state_->next_process_incarnation++;
+        child_record.incarnation = shared_state_->next_process_incarnation.fetch_add(
+            1, std::memory_order_relaxed);
     if (child_record.command.empty())
         child_record.command = "unknown";
     userland_hle_.set_process_incarnation(child_record.incarnation);
@@ -2434,12 +2439,14 @@ void CompatibilityKernel::inherit_process_state(
 
 void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
 {
+    assert(GuestKernelPhase::dispatch_allowed());
     if (svc_immediate == 0x80U && cpu.registers()[12] == 0xfffffffdU) {
         // locore.s: fleh_swi_trap_tb returns without thread_exception_return.
         dispatch_mach_clock_trap(cpu, 3);
         return;
     }
     const ProcessTableBoundary process_table_boundary { *shared_state_ };
+    assert(shared_state_->kernel_commit_owner == std::this_thread::get_id());
     const SvcDispatchDiagnostics diagnostics { output_, process_.pid, cpu,
         svc_immediate };
     if (svc_immediate == 0x80U &&

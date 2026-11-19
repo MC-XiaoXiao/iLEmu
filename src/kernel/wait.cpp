@@ -11,6 +11,7 @@ namespace ilemu {
 
 void CompatibilityKernel::retire_waits()
 {
+    const ProcessTableBoundary boundary { *shared_state_ };
     for (const auto& record : thread_waits_) {
         if (record && record->kind == WaitKind::Psynch)
             apply_psynch_mutex_qos(shared_state_->psynch_runtime->cancel_wait(

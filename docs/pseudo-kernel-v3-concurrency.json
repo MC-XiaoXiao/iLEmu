@@ -1,0 +1,4902 @@
+{
+  "tsan": [
+    {
+      "label": "v3-tsan",
+      "timings": {
+        "command": [
+          "build/validation/tsan-build/ilemu",
+          "boot",
+          "--rootfs",
+          "build/validation/v3-tsan-rootfs",
+          "--device",
+          "iPhone5,1",
+          "--cores",
+          "2",
+          "--activation",
+          "activated",
+          "--network",
+          "isolated",
+          "--display",
+          "headless",
+          "--gles-backend",
+          "vulkan",
+          "--control-stdin",
+          "--jit-profile-mode",
+          "off",
+          "--jit-catalog-warming",
+          "no-enqueue",
+          "--perf-summary",
+          "--perf-cpu-phases",
+          "--output",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/runs/v3-tsan.log"
+        ],
+        "returncode": 66,
+        "events": [
+          {
+            "seconds": 13.873909985995851,
+            "line": "[process] vfork parent=2 child=3 bootstrap=1283"
+          }
+        ],
+        "elapsed_seconds": 121.4284133100009,
+        "memory_stop": false,
+        "peak_rss_kib": 2224352,
+        "memory_samples": [
+          {
+            "second": 0,
+            "rss_kib": 80324,
+            "available_kib": 14798360,
+            "rss_anon_kib": 43516,
+            "rss_file_kib": 36808,
+            "swap_kib": 0
+          },
+          {
+            "second": 1,
+            "rss_kib": 342484,
+            "available_kib": 14517956,
+            "rss_anon_kib": 304844,
+            "rss_file_kib": 37640,
+            "swap_kib": 0
+          },
+          {
+            "second": 2,
+            "rss_kib": 484796,
+            "available_kib": 14414720,
+            "rss_anon_kib": 444964,
+            "rss_file_kib": 39832,
+            "swap_kib": 0
+          },
+          {
+            "second": 3,
+            "rss_kib": 590916,
+            "available_kib": 14254944,
+            "rss_anon_kib": 551020,
+            "rss_file_kib": 39896,
+            "swap_kib": 0
+          },
+          {
+            "second": 4,
+            "rss_kib": 669900,
+            "available_kib": 14174456,
+            "rss_anon_kib": 630004,
+            "rss_file_kib": 39896,
+            "swap_kib": 0
+          },
+          {
+            "second": 5,
+            "rss_kib": 781428,
+            "available_kib": 14000108,
+            "rss_anon_kib": 718444,
+            "rss_file_kib": 62984,
+            "swap_kib": 0
+          },
+          {
+            "second": 6,
+            "rss_kib": 1006396,
+            "available_kib": 13836128,
+            "rss_anon_kib": 908064,
+            "rss_file_kib": 94080,
+            "swap_kib": 0
+          },
+          {
+            "second": 7,
+            "rss_kib": 1029064,
+            "available_kib": 13758492,
+            "rss_anon_kib": 927428,
+            "rss_file_kib": 94080,
+            "swap_kib": 0
+          },
+          {
+            "second": 8,
+            "rss_kib": 1046084,
+            "available_kib": 13815820,
+            "rss_anon_kib": 941352,
+            "rss_file_kib": 94080,
+            "swap_kib": 0
+          },
+          {
+            "second": 9,
+            "rss_kib": 1073680,
+            "available_kib": 13753652,
+            "rss_anon_kib": 968304,
+            "rss_file_kib": 94080,
+            "swap_kib": 0
+          },
+          {
+            "second": 10,
+            "rss_kib": 1153228,
+            "available_kib": 13672700,
+            "rss_anon_kib": 1046364,
+            "rss_file_kib": 95264,
+            "swap_kib": 0
+          },
+          {
+            "second": 11,
+            "rss_kib": 1237652,
+            "available_kib": 13582752,
+            "rss_anon_kib": 1127992,
+            "rss_file_kib": 97888,
+            "swap_kib": 0
+          },
+          {
+            "second": 12,
+            "rss_kib": 1292436,
+            "available_kib": 13563456,
+            "rss_anon_kib": 1179916,
+            "rss_file_kib": 100140,
+            "swap_kib": 0
+          },
+          {
+            "second": 13,
+            "rss_kib": 1376436,
+            "available_kib": 13509184,
+            "rss_anon_kib": 1263880,
+            "rss_file_kib": 100140,
+            "swap_kib": 0
+          },
+          {
+            "second": 14,
+            "rss_kib": 1424128,
+            "available_kib": 13488020,
+            "rss_anon_kib": 1311548,
+            "rss_file_kib": 100140,
+            "swap_kib": 0
+          },
+          {
+            "second": 15,
+            "rss_kib": 1527696,
+            "available_kib": 13373256,
+            "rss_anon_kib": 1415048,
+            "rss_file_kib": 100204,
+            "swap_kib": 0
+          },
+          {
+            "second": 16,
+            "rss_kib": 1575816,
+            "available_kib": 13319932,
+            "rss_anon_kib": 1462848,
+            "rss_file_kib": 100524,
+            "swap_kib": 0
+          },
+          {
+            "second": 17,
+            "rss_kib": 1522192,
+            "available_kib": 13495392,
+            "rss_anon_kib": 1409216,
+            "rss_file_kib": 100524,
+            "swap_kib": 0
+          },
+          {
+            "second": 18,
+            "rss_kib": 1588144,
+            "available_kib": 13466860,
+            "rss_anon_kib": 1475144,
+            "rss_file_kib": 100524,
+            "swap_kib": 0
+          },
+          {
+            "second": 19,
+            "rss_kib": 1622592,
+            "available_kib": 13407800,
+            "rss_anon_kib": 1509400,
+            "rss_file_kib": 100716,
+            "swap_kib": 0
+          },
+          {
+            "second": 20,
+            "rss_kib": 1547264,
+            "available_kib": 13346068,
+            "rss_anon_kib": 1433852,
+            "rss_file_kib": 100716,
+            "swap_kib": 0
+          },
+          {
+            "second": 21,
+            "rss_kib": 1517200,
+            "available_kib": 13431804,
+            "rss_anon_kib": 1403660,
+            "rss_file_kib": 100844,
+            "swap_kib": 0
+          },
+          {
+            "second": 22,
+            "rss_kib": 1571848,
+            "available_kib": 13350940,
+            "rss_anon_kib": 1458236,
+            "rss_file_kib": 100844,
+            "swap_kib": 0
+          },
+          {
+            "second": 23,
+            "rss_kib": 1590488,
+            "available_kib": 13373760,
+            "rss_anon_kib": 1476528,
+            "rss_file_kib": 100844,
+            "swap_kib": 0
+          },
+          {
+            "second": 24,
+            "rss_kib": 1537220,
+            "available_kib": 13375576,
+            "rss_anon_kib": 1423236,
+            "rss_file_kib": 100844,
+            "swap_kib": 0
+          },
+          {
+            "second": 25,
+            "rss_kib": 1593360,
+            "available_kib": 13350872,
+            "rss_anon_kib": 1479340,
+            "rss_file_kib": 100844,
+            "swap_kib": 0
+          },
+          {
+            "second": 26,
+            "rss_kib": 1616180,
+            "available_kib": 13303304,
+            "rss_anon_kib": 1501796,
+            "rss_file_kib": 101164,
+            "swap_kib": 0
+          },
+          {
+            "second": 27,
+            "rss_kib": 1726196,
+            "available_kib": 13194476,
+            "rss_anon_kib": 1611760,
+            "rss_file_kib": 101164,
+            "swap_kib": 0
+          },
+          {
+            "second": 28,
+            "rss_kib": 1840084,
+            "available_kib": 13105164,
+            "rss_anon_kib": 1725648,
+            "rss_file_kib": 101164,
+            "swap_kib": 0
+          },
+          {
+            "second": 29,
+            "rss_kib": 1979012,
+            "available_kib": 12983004,
+            "rss_anon_kib": 1864576,
+            "rss_file_kib": 101164,
+            "swap_kib": 0
+          },
+          {
+            "second": 30,
+            "rss_kib": 2095060,
+            "available_kib": 12894828,
+            "rss_anon_kib": 1980560,
+            "rss_file_kib": 101228,
+            "swap_kib": 0
+          },
+          {
+            "second": 31,
+            "rss_kib": 1078536,
+            "available_kib": 13919012,
+            "rss_anon_kib": 964036,
+            "rss_file_kib": 101228,
+            "swap_kib": 0
+          },
+          {
+            "second": 32,
+            "rss_kib": 1187984,
+            "available_kib": 13837412,
+            "rss_anon_kib": 1073484,
+            "rss_file_kib": 101228,
+            "swap_kib": 0
+          },
+          {
+            "second": 33,
+            "rss_kib": 1286460,
+            "available_kib": 13702388,
+            "rss_anon_kib": 1171960,
+            "rss_file_kib": 101228,
+            "swap_kib": 0
+          },
+          {
+            "second": 34,
+            "rss_kib": 1377500,
+            "available_kib": 13643520,
+            "rss_anon_kib": 1262764,
+            "rss_file_kib": 101228,
+            "swap_kib": 0
+          },
+          {
+            "second": 35,
+            "rss_kib": 1467276,
+            "available_kib": 13581736,
+            "rss_anon_kib": 1352540,
+            "rss_file_kib": 101228,
+            "swap_kib": 0
+          },
+          {
+            "second": 36,
+            "rss_kib": 1558556,
+            "available_kib": 13458040,
+            "rss_anon_kib": 1443820,
+            "rss_file_kib": 101228,
+            "swap_kib": 0
+          },
+          {
+            "second": 37,
+            "rss_kib": 1634456,
+            "available_kib": 13389172,
+            "rss_anon_kib": 1519720,
+            "rss_file_kib": 101228,
+            "swap_kib": 0
+          },
+          {
+            "second": 38,
+            "rss_kib": 1752680,
+            "available_kib": 13303600,
+            "rss_anon_kib": 1637816,
+            "rss_file_kib": 101356,
+            "swap_kib": 0
+          },
+          {
+            "second": 39,
+            "rss_kib": 1795256,
+            "available_kib": 13267396,
+            "rss_anon_kib": 1680392,
+            "rss_file_kib": 101356,
+            "swap_kib": 0
+          },
+          {
+            "second": 40,
+            "rss_kib": 1795256,
+            "available_kib": 13285660,
+            "rss_anon_kib": 1680392,
+            "rss_file_kib": 101356,
+            "swap_kib": 0
+          },
+          {
+            "second": 41,
+            "rss_kib": 1808456,
+            "available_kib": 13264612,
+            "rss_anon_kib": 1693592,
+            "rss_file_kib": 101356,
+            "swap_kib": 0
+          },
+          {
+            "second": 42,
+            "rss_kib": 1900380,
+            "available_kib": 13391032,
+            "rss_anon_kib": 1785516,
+            "rss_file_kib": 101356,
+            "swap_kib": 0
+          },
+          {
+            "second": 43,
+            "rss_kib": 1992732,
+            "available_kib": 13334024,
+            "rss_anon_kib": 1878212,
+            "rss_file_kib": 100940,
+            "swap_kib": 0
+          },
+          {
+            "second": 44,
+            "rss_kib": 2104388,
+            "available_kib": 13228024,
+            "rss_anon_kib": 1989852,
+            "rss_file_kib": 100940,
+            "swap_kib": 0
+          },
+          {
+            "second": 45,
+            "rss_kib": 2163248,
+            "available_kib": 13133740,
+            "rss_anon_kib": 2048172,
+            "rss_file_kib": 101452,
+            "swap_kib": 0
+          },
+          {
+            "second": 46,
+            "rss_kib": 2204384,
+            "available_kib": 13106256,
+            "rss_anon_kib": 2089304,
+            "rss_file_kib": 101452,
+            "swap_kib": 0
+          },
+          {
+            "second": 47,
+            "rss_kib": 1514248,
+            "available_kib": 13813140,
+            "rss_anon_kib": 1399168,
+            "rss_file_kib": 101452,
+            "swap_kib": 0
+          },
+          {
+            "second": 48,
+            "rss_kib": 1639532,
+            "available_kib": 13772476,
+            "rss_anon_kib": 1524452,
+            "rss_file_kib": 101452,
+            "swap_kib": 0
+          },
+          {
+            "second": 49,
+            "rss_kib": 1774556,
+            "available_kib": 13504724,
+            "rss_anon_kib": 1659220,
+            "rss_file_kib": 101708,
+            "swap_kib": 0
+          },
+          {
+            "second": 50,
+            "rss_kib": 1848044,
+            "available_kib": 13382568,
+            "rss_anon_kib": 1732700,
+            "rss_file_kib": 101708,
+            "swap_kib": 0
+          },
+          {
+            "second": 51,
+            "rss_kib": 1860016,
+            "available_kib": 13394656,
+            "rss_anon_kib": 1744572,
+            "rss_file_kib": 101804,
+            "swap_kib": 0
+          },
+          {
+            "second": 52,
+            "rss_kib": 1554144,
+            "available_kib": 13576556,
+            "rss_anon_kib": 1438696,
+            "rss_file_kib": 101804,
+            "swap_kib": 0
+          },
+          {
+            "second": 53,
+            "rss_kib": 1656992,
+            "available_kib": 13542868,
+            "rss_anon_kib": 1541544,
+            "rss_file_kib": 101804,
+            "swap_kib": 0
+          },
+          {
+            "second": 54,
+            "rss_kib": 1770736,
+            "available_kib": 13430536,
+            "rss_anon_kib": 1655288,
+            "rss_file_kib": 101804,
+            "swap_kib": 0
+          },
+          {
+            "second": 55,
+            "rss_kib": 1906448,
+            "available_kib": 13236516,
+            "rss_anon_kib": 1790908,
+            "rss_file_kib": 101804,
+            "swap_kib": 0
+          },
+          {
+            "second": 56,
+            "rss_kib": 1955640,
+            "available_kib": 13073408,
+            "rss_anon_kib": 1840080,
+            "rss_file_kib": 101804,
+            "swap_kib": 0
+          },
+          {
+            "second": 57,
+            "rss_kib": 2061784,
+            "available_kib": 13199288,
+            "rss_anon_kib": 1946224,
+            "rss_file_kib": 101804,
+            "swap_kib": 0
+          },
+          {
+            "second": 58,
+            "rss_kib": 1648992,
+            "available_kib": 13556932,
+            "rss_anon_kib": 1533304,
+            "rss_file_kib": 101932,
+            "swap_kib": 0
+          },
+          {
+            "second": 59,
+            "rss_kib": 1793364,
+            "available_kib": 13463628,
+            "rss_anon_kib": 1677676,
+            "rss_file_kib": 101932,
+            "swap_kib": 0
+          },
+          {
+            "second": 60,
+            "rss_kib": 1859236,
+            "available_kib": 13399092,
+            "rss_anon_kib": 1743548,
+            "rss_file_kib": 101932,
+            "swap_kib": 0
+          },
+          {
+            "second": 61,
+            "rss_kib": 1910788,
+            "available_kib": 13356896,
+            "rss_anon_kib": 1795096,
+            "rss_file_kib": 101932,
+            "swap_kib": 0
+          },
+          {
+            "second": 62,
+            "rss_kib": 1996212,
+            "available_kib": 13287452,
+            "rss_anon_kib": 1880520,
+            "rss_file_kib": 101932,
+            "swap_kib": 0
+          },
+          {
+            "second": 63,
+            "rss_kib": 1746076,
+            "available_kib": 13507024,
+            "rss_anon_kib": 1629616,
+            "rss_file_kib": 102700,
+            "swap_kib": 0
+          },
+          {
+            "second": 64,
+            "rss_kib": 1932428,
+            "available_kib": 13337960,
+            "rss_anon_kib": 1815968,
+            "rss_file_kib": 102700,
+            "swap_kib": 0
+          },
+          {
+            "second": 65,
+            "rss_kib": 2012900,
+            "available_kib": 13289796,
+            "rss_anon_kib": 1896312,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 66,
+            "rss_kib": 2214108,
+            "available_kib": 13069348,
+            "rss_anon_kib": 2097508,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 67,
+            "rss_kib": 1806208,
+            "available_kib": 13443180,
+            "rss_anon_kib": 1689592,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 68,
+            "rss_kib": 1952776,
+            "available_kib": 13315168,
+            "rss_anon_kib": 1836160,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 69,
+            "rss_kib": 2026648,
+            "available_kib": 12644932,
+            "rss_anon_kib": 1910032,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 70,
+            "rss_kib": 2090004,
+            "available_kib": 12683900,
+            "rss_anon_kib": 1973388,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 71,
+            "rss_kib": 2113772,
+            "available_kib": 12922620,
+            "rss_anon_kib": 1997116,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 72,
+            "rss_kib": 2137476,
+            "available_kib": 12994232,
+            "rss_anon_kib": 2020748,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 73,
+            "rss_kib": 1804160,
+            "available_kib": 12991072,
+            "rss_anon_kib": 1687424,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 74,
+            "rss_kib": 1924224,
+            "available_kib": 12866904,
+            "rss_anon_kib": 1807484,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 75,
+            "rss_kib": 2012180,
+            "available_kib": 13501960,
+            "rss_anon_kib": 1895424,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 76,
+            "rss_kib": 2015280,
+            "available_kib": 13477860,
+            "rss_anon_kib": 1898520,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 77,
+            "rss_kib": 2047792,
+            "available_kib": 13451120,
+            "rss_anon_kib": 1931032,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 78,
+            "rss_kib": 1771856,
+            "available_kib": 13463672,
+            "rss_anon_kib": 1655096,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 79,
+            "rss_kib": 1935780,
+            "available_kib": 13224044,
+            "rss_anon_kib": 1818976,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 80,
+            "rss_kib": 2026856,
+            "available_kib": 13083776,
+            "rss_anon_kib": 1910008,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 81,
+            "rss_kib": 2076948,
+            "available_kib": 12964140,
+            "rss_anon_kib": 1960020,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 82,
+            "rss_kib": 2098240,
+            "available_kib": 12927392,
+            "rss_anon_kib": 1981236,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 83,
+            "rss_kib": 2122944,
+            "available_kib": 13403132,
+            "rss_anon_kib": 2005840,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 84,
+            "rss_kib": 2141628,
+            "available_kib": 13185432,
+            "rss_anon_kib": 2024244,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 85,
+            "rss_kib": 1822900,
+            "available_kib": 13359736,
+            "rss_anon_kib": 1705416,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 86,
+            "rss_kib": 1891704,
+            "available_kib": 13266984,
+            "rss_anon_kib": 1774140,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 87,
+            "rss_kib": 1920072,
+            "available_kib": 13229924,
+            "rss_anon_kib": 1802316,
+            "rss_file_kib": 102828,
+            "swap_kib": 0
+          },
+          {
+            "second": 88,
+            "rss_kib": 1943852,
+            "available_kib": 13173616,
+            "rss_anon_kib": 1825784,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 89,
+            "rss_kib": 1967244,
+            "available_kib": 13174192,
+            "rss_anon_kib": 1849064,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 90,
+            "rss_kib": 1986536,
+            "available_kib": 13061684,
+            "rss_anon_kib": 1868356,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 91,
+            "rss_kib": 2007936,
+            "available_kib": 12944116,
+            "rss_anon_kib": 1889752,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 92,
+            "rss_kib": 1907284,
+            "available_kib": 13148680,
+            "rss_anon_kib": 1789100,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 93,
+            "rss_kib": 1951380,
+            "available_kib": 13463972,
+            "rss_anon_kib": 1833196,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 94,
+            "rss_kib": 1977428,
+            "available_kib": 13407172,
+            "rss_anon_kib": 1859152,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 95,
+            "rss_kib": 2003804,
+            "available_kib": 13248884,
+            "rss_anon_kib": 1885248,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 96,
+            "rss_kib": 2018376,
+            "available_kib": 13301572,
+            "rss_anon_kib": 1899760,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 97,
+            "rss_kib": 2029724,
+            "available_kib": 13313044,
+            "rss_anon_kib": 1910948,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 98,
+            "rss_kib": 2048272,
+            "available_kib": 13328504,
+            "rss_anon_kib": 1929248,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 99,
+            "rss_kib": 2067352,
+            "available_kib": 13305596,
+            "rss_anon_kib": 1948128,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 100,
+            "rss_kib": 1924340,
+            "available_kib": 13613268,
+            "rss_anon_kib": 1804808,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 101,
+            "rss_kib": 1998724,
+            "available_kib": 13511792,
+            "rss_anon_kib": 1879092,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 102,
+            "rss_kib": 2043236,
+            "available_kib": 13475748,
+            "rss_anon_kib": 1923216,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 103,
+            "rss_kib": 2070948,
+            "available_kib": 13425876,
+            "rss_anon_kib": 1950852,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 104,
+            "rss_kib": 2090436,
+            "available_kib": 13361380,
+            "rss_anon_kib": 1970068,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 105,
+            "rss_kib": 2096588,
+            "available_kib": 13461808,
+            "rss_anon_kib": 1976104,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 106,
+            "rss_kib": 2102200,
+            "available_kib": 13481704,
+            "rss_anon_kib": 1981696,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 107,
+            "rss_kib": 2107492,
+            "available_kib": 13473628,
+            "rss_anon_kib": 1986984,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 108,
+            "rss_kib": 2113960,
+            "available_kib": 13449060,
+            "rss_anon_kib": 1993432,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 109,
+            "rss_kib": 2120368,
+            "available_kib": 13474552,
+            "rss_anon_kib": 1999832,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 110,
+            "rss_kib": 2134360,
+            "available_kib": 13529976,
+            "rss_anon_kib": 2013748,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 111,
+            "rss_kib": 1968112,
+            "available_kib": 13583700,
+            "rss_anon_kib": 1847404,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 112,
+            "rss_kib": 2046148,
+            "available_kib": 13444300,
+            "rss_anon_kib": 1924920,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 113,
+            "rss_kib": 2085672,
+            "available_kib": 13399068,
+            "rss_anon_kib": 1964088,
+            "rss_file_kib": 102956,
+            "swap_kib": 0
+          },
+          {
+            "second": 114,
+            "rss_kib": 2111388,
+            "available_kib": 13360288,
+            "rss_anon_kib": 1989472,
+            "rss_file_kib": 103020,
+            "swap_kib": 0
+          },
+          {
+            "second": 115,
+            "rss_kib": 2121992,
+            "available_kib": 13405696,
+            "rss_anon_kib": 1999852,
+            "rss_file_kib": 103020,
+            "swap_kib": 0
+          },
+          {
+            "second": 116,
+            "rss_kib": 2131848,
+            "available_kib": 13412776,
+            "rss_anon_kib": 2009552,
+            "rss_file_kib": 103020,
+            "swap_kib": 0
+          },
+          {
+            "second": 117,
+            "rss_kib": 2140268,
+            "available_kib": 13469380,
+            "rss_anon_kib": 2017912,
+            "rss_file_kib": 103020,
+            "swap_kib": 0
+          },
+          {
+            "second": 118,
+            "rss_kib": 2149380,
+            "available_kib": 13406464,
+            "rss_anon_kib": 2026988,
+            "rss_file_kib": 103020,
+            "swap_kib": 0
+          },
+          {
+            "second": 119,
+            "rss_kib": 2157128,
+            "available_kib": 13323564,
+            "rss_anon_kib": 2034652,
+            "rss_file_kib": 103020,
+            "swap_kib": 0
+          }
+        ],
+        "minimum_available_kib": 12510480
+      },
+      "services": [],
+      "fork": 55,
+      "vfork": 4,
+      "parallel": "[kernel-batches] parallel-batches=17180 parallel-slices=34360 capped-slices=1283 removed-budget-ticks=3578864695 parallel-wall-ns=51205677492 returned-lane-barrier-idle-ns=16284659687 parallel-commit-lane-idle-ns=15983975234 completed-rounds=38489 batch-round-wall-ns=115337654473 post-run-commit-wall-ns=8766143049 round-commit-fraction-p95-per-mille=64 round-commit-fraction-max-per-mille=991 loop-wall-ns=115555196595",
+      "warning_counts": {
+        "lock-order-inversion": 1090,
+        "data race": 2364
+      },
+      "summary_locations": {
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/kernel/include/kernel/process_table_boundary.hpp:20 in ilemu::ProcessTableBoundary::ProcessTableBoundary(ilemu::KernelSharedState&)": 114,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/foundation/cpu.cpp:2528 in ilemu::JitExecutor::run(ilemu::Cpu&, unsigned long, bool, bool, std::chrono::duration<long, std::ratio<1l, 1000000000l> >)": 138,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/foundation/guest_exclusive_address_resolver.cpp:69 in ilemu::GuestExclusiveAddressResolver::resolve(unsigned long, unsigned long) const": 52,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/foundation/include/foundation/guest_memory_gate.hpp:89 in ilemu::GuestMemoryGate::lock_metadata()": 774,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/kernel/mach/ipc.cpp:274 in ilemu::CompatibilityKernel::pending_mach_receiver_processor(unsigned int)": 11,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:102 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 57,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:105 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 241,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:107 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 129,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:108 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 130,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:109 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 989,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:106 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 173,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:157 in Dynarmic::ExclusiveMonitor::RecycleReservation(std::__detail::_Node_const_iterator<std::pair<unsigned long const, unsigned long>, false, false>)": 608,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:103 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 3,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/backend/x64/exclusive_monitor.cpp:47 in Dynarmic::ExclusiveMonitor::CheckAndClear(unsigned long, unsigned long)": 33,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:156 in Dynarmic::ExclusiveMonitor::RecycleReservation(std::__detail::_Node_const_iterator<std::pair<unsigned long const, unsigned long>, false, false>)": 1,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/kernel/network.cpp:718 in ilemu::CompatibilityKernel::receive_socket_bytes(unsigned int, unsigned int, unsigned int, ilemu::GuestSocketAddressOutput const&, std::span<ilemu::GuestReadVector const, 18446744073709551615ul>)": 1
+      },
+      "stdout_sha256": "996bb11c400dea231846a0a080e51d51bc27017c409c33b301c2c43d98aeaa85",
+      "source_note": "Before explicit file-page wait / wait retirement boundaries; no final binary hash attributed."
+    },
+    {
+      "label": "v3-tsan-verified",
+      "timings": {
+        "command": [
+          "build/validation/tsan-build/ilemu",
+          "boot",
+          "--rootfs",
+          "build/validation/v3-tsan-verified-rootfs",
+          "--device",
+          "iPhone5,1",
+          "--cores",
+          "2",
+          "--activation",
+          "activated",
+          "--network",
+          "isolated",
+          "--display",
+          "headless",
+          "--gles-backend",
+          "vulkan",
+          "--control-stdin",
+          "--jit-profile-mode",
+          "off",
+          "--jit-catalog-warming",
+          "no-enqueue",
+          "--perf-summary",
+          "--perf-cpu-phases",
+          "--output",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/runs/v3-tsan-verified.log"
+        ],
+        "returncode": 66,
+        "events": [
+          {
+            "seconds": 14.52250137401279,
+            "line": "[process] vfork parent=2 child=3 bootstrap=1283"
+          }
+        ],
+        "elapsed_seconds": 121.4838529000117,
+        "memory_stop": false,
+        "peak_rss_kib": 2208852,
+        "memory_samples": [
+          {
+            "second": 0,
+            "rss_kib": 72736,
+            "available_kib": 14174568,
+            "rss_anon_kib": 35504,
+            "rss_file_kib": 37232,
+            "swap_kib": 0
+          },
+          {
+            "second": 1,
+            "rss_kib": 325268,
+            "available_kib": 13810880,
+            "rss_anon_kib": 287228,
+            "rss_file_kib": 38040,
+            "swap_kib": 0
+          },
+          {
+            "second": 2,
+            "rss_kib": 463836,
+            "available_kib": 13710572,
+            "rss_anon_kib": 423572,
+            "rss_file_kib": 40264,
+            "swap_kib": 0
+          },
+          {
+            "second": 3,
+            "rss_kib": 531340,
+            "available_kib": 13817888,
+            "rss_anon_kib": 491068,
+            "rss_file_kib": 40272,
+            "swap_kib": 0
+          },
+          {
+            "second": 4,
+            "rss_kib": 654172,
+            "available_kib": 13654104,
+            "rss_anon_kib": 613900,
+            "rss_file_kib": 40272,
+            "swap_kib": 0
+          },
+          {
+            "second": 5,
+            "rss_kib": 702312,
+            "available_kib": 13602100,
+            "rss_anon_kib": 655032,
+            "rss_file_kib": 47280,
+            "swap_kib": 0
+          },
+          {
+            "second": 6,
+            "rss_kib": 910952,
+            "available_kib": 13523128,
+            "rss_anon_kib": 813284,
+            "rss_file_kib": 94752,
+            "swap_kib": 0
+          },
+          {
+            "second": 7,
+            "rss_kib": 1063664,
+            "available_kib": 13399292,
+            "rss_anon_kib": 961356,
+            "rss_file_kib": 94752,
+            "swap_kib": 0
+          },
+          {
+            "second": 8,
+            "rss_kib": 1022296,
+            "available_kib": 13418040,
+            "rss_anon_kib": 919584,
+            "rss_file_kib": 94752,
+            "swap_kib": 0
+          },
+          {
+            "second": 9,
+            "rss_kib": 1054028,
+            "available_kib": 13281572,
+            "rss_anon_kib": 948164,
+            "rss_file_kib": 94784,
+            "swap_kib": 0
+          },
+          {
+            "second": 10,
+            "rss_kib": 1090096,
+            "available_kib": 13113248,
+            "rss_anon_kib": 982224,
+            "rss_file_kib": 96320,
+            "swap_kib": 0
+          },
+          {
+            "second": 11,
+            "rss_kib": 1157752,
+            "available_kib": 12803420,
+            "rss_anon_kib": 1047076,
+            "rss_file_kib": 98944,
+            "swap_kib": 0
+          },
+          {
+            "second": 12,
+            "rss_kib": 1205444,
+            "available_kib": 12736312,
+            "rss_anon_kib": 1094380,
+            "rss_file_kib": 98944,
+            "swap_kib": 0
+          },
+          {
+            "second": 13,
+            "rss_kib": 1270972,
+            "available_kib": 12553528,
+            "rss_anon_kib": 1157232,
+            "rss_file_kib": 101260,
+            "swap_kib": 0
+          },
+          {
+            "second": 14,
+            "rss_kib": 1342624,
+            "available_kib": 12463984,
+            "rss_anon_kib": 1228872,
+            "rss_file_kib": 101260,
+            "swap_kib": 0
+          },
+          {
+            "second": 15,
+            "rss_kib": 1395356,
+            "available_kib": 12246988,
+            "rss_anon_kib": 1281580,
+            "rss_file_kib": 101260,
+            "swap_kib": 0
+          },
+          {
+            "second": 16,
+            "rss_kib": 1482052,
+            "available_kib": 12133668,
+            "rss_anon_kib": 1368276,
+            "rss_file_kib": 101260,
+            "swap_kib": 0
+          },
+          {
+            "second": 17,
+            "rss_kib": 1510232,
+            "available_kib": 12888328,
+            "rss_anon_kib": 1396452,
+            "rss_file_kib": 101260,
+            "swap_kib": 0
+          },
+          {
+            "second": 18,
+            "rss_kib": 1482652,
+            "available_kib": 12707104,
+            "rss_anon_kib": 1368848,
+            "rss_file_kib": 101260,
+            "swap_kib": 0
+          },
+          {
+            "second": 19,
+            "rss_kib": 1527612,
+            "available_kib": 12576556,
+            "rss_anon_kib": 1413676,
+            "rss_file_kib": 101388,
+            "swap_kib": 0
+          },
+          {
+            "second": 20,
+            "rss_kib": 1536100,
+            "available_kib": 12490428,
+            "rss_anon_kib": 1422036,
+            "rss_file_kib": 101516,
+            "swap_kib": 0
+          },
+          {
+            "second": 21,
+            "rss_kib": 1440428,
+            "available_kib": 12552796,
+            "rss_anon_kib": 1326144,
+            "rss_file_kib": 101516,
+            "swap_kib": 0
+          },
+          {
+            "second": 22,
+            "rss_kib": 1447548,
+            "available_kib": 12385080,
+            "rss_anon_kib": 1333136,
+            "rss_file_kib": 101644,
+            "swap_kib": 0
+          },
+          {
+            "second": 23,
+            "rss_kib": 1503912,
+            "available_kib": 12171728,
+            "rss_anon_kib": 1389120,
+            "rss_file_kib": 101644,
+            "swap_kib": 0
+          },
+          {
+            "second": 24,
+            "rss_kib": 1479304,
+            "available_kib": 12021532,
+            "rss_anon_kib": 1364468,
+            "rss_file_kib": 101644,
+            "swap_kib": 0
+          },
+          {
+            "second": 25,
+            "rss_kib": 1486572,
+            "available_kib": 11867544,
+            "rss_anon_kib": 1371716,
+            "rss_file_kib": 101644,
+            "swap_kib": 0
+          },
+          {
+            "second": 26,
+            "rss_kib": 1524172,
+            "available_kib": 11692888,
+            "rss_anon_kib": 1409280,
+            "rss_file_kib": 101644,
+            "swap_kib": 0
+          },
+          {
+            "second": 27,
+            "rss_kib": 1561140,
+            "available_kib": 12337308,
+            "rss_anon_kib": 1445520,
+            "rss_file_kib": 102284,
+            "swap_kib": 0
+          },
+          {
+            "second": 28,
+            "rss_kib": 1653800,
+            "available_kib": 12029328,
+            "rss_anon_kib": 1538040,
+            "rss_file_kib": 102412,
+            "swap_kib": 0
+          },
+          {
+            "second": 29,
+            "rss_kib": 1723016,
+            "available_kib": 11832348,
+            "rss_anon_kib": 1607256,
+            "rss_file_kib": 102412,
+            "swap_kib": 0
+          },
+          {
+            "second": 30,
+            "rss_kib": 1831876,
+            "available_kib": 11577040,
+            "rss_anon_kib": 1716116,
+            "rss_file_kib": 102412,
+            "swap_kib": 0
+          },
+          {
+            "second": 31,
+            "rss_kib": 1959600,
+            "available_kib": 12322836,
+            "rss_anon_kib": 1843616,
+            "rss_file_kib": 102412,
+            "swap_kib": 0
+          },
+          {
+            "second": 32,
+            "rss_kib": 968956,
+            "available_kib": 12990804,
+            "rss_anon_kib": 852960,
+            "rss_file_kib": 102412,
+            "swap_kib": 0
+          },
+          {
+            "second": 33,
+            "rss_kib": 1088300,
+            "available_kib": 12746196,
+            "rss_anon_kib": 972304,
+            "rss_file_kib": 102412,
+            "swap_kib": 0
+          },
+          {
+            "second": 34,
+            "rss_kib": 1179716,
+            "available_kib": 12482808,
+            "rss_anon_kib": 1063720,
+            "rss_file_kib": 102412,
+            "swap_kib": 0
+          },
+          {
+            "second": 35,
+            "rss_kib": 1269236,
+            "available_kib": 12203304,
+            "rss_anon_kib": 1152792,
+            "rss_file_kib": 102860,
+            "swap_kib": 0
+          },
+          {
+            "second": 36,
+            "rss_kib": 1382624,
+            "available_kib": 11824820,
+            "rss_anon_kib": 1266180,
+            "rss_file_kib": 102860,
+            "swap_kib": 0
+          },
+          {
+            "second": 37,
+            "rss_kib": 1468176,
+            "available_kib": 12449988,
+            "rss_anon_kib": 1351732,
+            "rss_file_kib": 102860,
+            "swap_kib": 0
+          },
+          {
+            "second": 38,
+            "rss_kib": 1546436,
+            "available_kib": 12274884,
+            "rss_anon_kib": 1429904,
+            "rss_file_kib": 102860,
+            "swap_kib": 0
+          },
+          {
+            "second": 39,
+            "rss_kib": 1654544,
+            "available_kib": 11967592,
+            "rss_anon_kib": 1537984,
+            "rss_file_kib": 102860,
+            "swap_kib": 0
+          },
+          {
+            "second": 40,
+            "rss_kib": 1754764,
+            "available_kib": 12203896,
+            "rss_anon_kib": 1638204,
+            "rss_file_kib": 102860,
+            "swap_kib": 0
+          },
+          {
+            "second": 41,
+            "rss_kib": 1847636,
+            "available_kib": 12023824,
+            "rss_anon_kib": 1731076,
+            "rss_file_kib": 102860,
+            "swap_kib": 0
+          },
+          {
+            "second": 42,
+            "rss_kib": 1944408,
+            "available_kib": 11910388,
+            "rss_anon_kib": 1827848,
+            "rss_file_kib": 102860,
+            "swap_kib": 0
+          },
+          {
+            "second": 43,
+            "rss_kib": 2046800,
+            "available_kib": 11965248,
+            "rss_anon_kib": 1930240,
+            "rss_file_kib": 102860,
+            "swap_kib": 0
+          },
+          {
+            "second": 44,
+            "rss_kib": 2090016,
+            "available_kib": 11803196,
+            "rss_anon_kib": 1973264,
+            "rss_file_kib": 103052,
+            "swap_kib": 0
+          },
+          {
+            "second": 45,
+            "rss_kib": 2129428,
+            "available_kib": 12585828,
+            "rss_anon_kib": 2012672,
+            "rss_file_kib": 103052,
+            "swap_kib": 0
+          },
+          {
+            "second": 46,
+            "rss_kib": 1382168,
+            "available_kib": 13200108,
+            "rss_anon_kib": 1266196,
+            "rss_file_kib": 102268,
+            "swap_kib": 0
+          },
+          {
+            "second": 47,
+            "rss_kib": 1482880,
+            "available_kib": 12951036,
+            "rss_anon_kib": 1366764,
+            "rss_file_kib": 102412,
+            "swap_kib": 0
+          },
+          {
+            "second": 48,
+            "rss_kib": 1662716,
+            "available_kib": 12671840,
+            "rss_anon_kib": 1546600,
+            "rss_file_kib": 102412,
+            "swap_kib": 0
+          },
+          {
+            "second": 49,
+            "rss_kib": 1751588,
+            "available_kib": 12530272,
+            "rss_anon_kib": 1635264,
+            "rss_file_kib": 102612,
+            "swap_kib": 0
+          },
+          {
+            "second": 50,
+            "rss_kib": 1797576,
+            "available_kib": 12384700,
+            "rss_anon_kib": 1680892,
+            "rss_file_kib": 102964,
+            "swap_kib": 0
+          },
+          {
+            "second": 51,
+            "rss_kib": 1430088,
+            "available_kib": 12690448,
+            "rss_anon_kib": 1313292,
+            "rss_file_kib": 102964,
+            "swap_kib": 0
+          },
+          {
+            "second": 52,
+            "rss_kib": 1642796,
+            "available_kib": 12346164,
+            "rss_anon_kib": 1526000,
+            "rss_file_kib": 102964,
+            "swap_kib": 0
+          },
+          {
+            "second": 53,
+            "rss_kib": 1862540,
+            "available_kib": 12076220,
+            "rss_anon_kib": 1745740,
+            "rss_file_kib": 102964,
+            "swap_kib": 0
+          },
+          {
+            "second": 54,
+            "rss_kib": 2000116,
+            "available_kib": 11786412,
+            "rss_anon_kib": 1883316,
+            "rss_file_kib": 102964,
+            "swap_kib": 0
+          },
+          {
+            "second": 55,
+            "rss_kib": 2047984,
+            "available_kib": 12574856,
+            "rss_anon_kib": 1931184,
+            "rss_file_kib": 102964,
+            "swap_kib": 0
+          },
+          {
+            "second": 56,
+            "rss_kib": 2124628,
+            "available_kib": 12354040,
+            "rss_anon_kib": 2007764,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 57,
+            "rss_kib": 1675468,
+            "available_kib": 12963124,
+            "rss_anon_kib": 1558604,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 58,
+            "rss_kib": 1739580,
+            "available_kib": 12804568,
+            "rss_anon_kib": 1622716,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 59,
+            "rss_kib": 1830948,
+            "available_kib": 12481340,
+            "rss_anon_kib": 1714084,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 60,
+            "rss_kib": 1876328,
+            "available_kib": 12438236,
+            "rss_anon_kib": 1759464,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 61,
+            "rss_kib": 1551128,
+            "available_kib": 12659768,
+            "rss_anon_kib": 1434264,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 62,
+            "rss_kib": 1609716,
+            "available_kib": 12463276,
+            "rss_anon_kib": 1492848,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 63,
+            "rss_kib": 1488660,
+            "available_kib": 12518900,
+            "rss_anon_kib": 1371792,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 64,
+            "rss_kib": 1598716,
+            "available_kib": 12342036,
+            "rss_anon_kib": 1481848,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 65,
+            "rss_kib": 1661784,
+            "available_kib": 12916928,
+            "rss_anon_kib": 1544916,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 66,
+            "rss_kib": 1708160,
+            "available_kib": 12550700,
+            "rss_anon_kib": 1591292,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 67,
+            "rss_kib": 1748068,
+            "available_kib": 12462888,
+            "rss_anon_kib": 1631200,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 68,
+            "rss_kib": 1632756,
+            "available_kib": 12434100,
+            "rss_anon_kib": 1515888,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 69,
+            "rss_kib": 1709748,
+            "available_kib": 12365040,
+            "rss_anon_kib": 1592876,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 70,
+            "rss_kib": 1757268,
+            "available_kib": 12116812,
+            "rss_anon_kib": 1640392,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 71,
+            "rss_kib": 1901292,
+            "available_kib": 11807260,
+            "rss_anon_kib": 1784416,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 72,
+            "rss_kib": 2026600,
+            "available_kib": 11668000,
+            "rss_anon_kib": 1909724,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 73,
+            "rss_kib": 2085588,
+            "available_kib": 11651364,
+            "rss_anon_kib": 1968712,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 74,
+            "rss_kib": 2110116,
+            "available_kib": 11671912,
+            "rss_anon_kib": 1993240,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 75,
+            "rss_kib": 2134884,
+            "available_kib": 11476224,
+            "rss_anon_kib": 2018000,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 76,
+            "rss_kib": 2153712,
+            "available_kib": 11963996,
+            "rss_anon_kib": 2036828,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 77,
+            "rss_kib": 1683800,
+            "available_kib": 12465736,
+            "rss_anon_kib": 1566916,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 78,
+            "rss_kib": 1772032,
+            "available_kib": 12396228,
+            "rss_anon_kib": 1655148,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 79,
+            "rss_kib": 1843140,
+            "available_kib": 12244692,
+            "rss_anon_kib": 1726208,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 80,
+            "rss_kib": 1926800,
+            "available_kib": 12208644,
+            "rss_anon_kib": 1809784,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 81,
+            "rss_kib": 1949932,
+            "available_kib": 12194080,
+            "rss_anon_kib": 1832908,
+            "rss_file_kib": 103028,
+            "swap_kib": 0
+          },
+          {
+            "second": 82,
+            "rss_kib": 1990388,
+            "available_kib": 12145264,
+            "rss_anon_kib": 1872372,
+            "rss_file_kib": 103860,
+            "swap_kib": 0
+          },
+          {
+            "second": 83,
+            "rss_kib": 2018748,
+            "available_kib": 12122344,
+            "rss_anon_kib": 1900512,
+            "rss_file_kib": 103860,
+            "swap_kib": 0
+          },
+          {
+            "second": 84,
+            "rss_kib": 1720384,
+            "available_kib": 12987280,
+            "rss_anon_kib": 1602008,
+            "rss_file_kib": 103860,
+            "swap_kib": 0
+          },
+          {
+            "second": 85,
+            "rss_kib": 1827848,
+            "available_kib": 12803452,
+            "rss_anon_kib": 1709320,
+            "rss_file_kib": 103860,
+            "swap_kib": 0
+          },
+          {
+            "second": 86,
+            "rss_kib": 1869168,
+            "available_kib": 12815452,
+            "rss_anon_kib": 1750596,
+            "rss_file_kib": 103860,
+            "swap_kib": 0
+          },
+          {
+            "second": 87,
+            "rss_kib": 1898552,
+            "available_kib": 12778084,
+            "rss_anon_kib": 1779764,
+            "rss_file_kib": 103860,
+            "swap_kib": 0
+          },
+          {
+            "second": 88,
+            "rss_kib": 1921984,
+            "available_kib": 12793904,
+            "rss_anon_kib": 1802964,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 89,
+            "rss_kib": 1943364,
+            "available_kib": 12791544,
+            "rss_anon_kib": 1823928,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 90,
+            "rss_kib": 1781788,
+            "available_kib": 12911976,
+            "rss_anon_kib": 1662116,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 91,
+            "rss_kib": 1830548,
+            "available_kib": 12923368,
+            "rss_anon_kib": 1710856,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 92,
+            "rss_kib": 1862344,
+            "available_kib": 12914556,
+            "rss_anon_kib": 1742616,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 93,
+            "rss_kib": 1877584,
+            "available_kib": 12858856,
+            "rss_anon_kib": 1757848,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 94,
+            "rss_kib": 1897376,
+            "available_kib": 12844940,
+            "rss_anon_kib": 1777640,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 95,
+            "rss_kib": 1920652,
+            "available_kib": 12811524,
+            "rss_anon_kib": 1800916,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 96,
+            "rss_kib": 1945192,
+            "available_kib": 12816768,
+            "rss_anon_kib": 1825400,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 97,
+            "rss_kib": 1967360,
+            "available_kib": 12766756,
+            "rss_anon_kib": 1847480,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 98,
+            "rss_kib": 1873728,
+            "available_kib": 12867340,
+            "rss_anon_kib": 1753832,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 99,
+            "rss_kib": 1915892,
+            "available_kib": 12850928,
+            "rss_anon_kib": 1795996,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 100,
+            "rss_kib": 1939504,
+            "available_kib": 12782960,
+            "rss_anon_kib": 1819604,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 101,
+            "rss_kib": 1968120,
+            "available_kib": 12778224,
+            "rss_anon_kib": 1848220,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 102,
+            "rss_kib": 1992220,
+            "available_kib": 12764756,
+            "rss_anon_kib": 1872300,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 103,
+            "rss_kib": 2013244,
+            "available_kib": 12765008,
+            "rss_anon_kib": 1893320,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 104,
+            "rss_kib": 2037204,
+            "available_kib": 12744960,
+            "rss_anon_kib": 1917268,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 105,
+            "rss_kib": 2064972,
+            "available_kib": 12709932,
+            "rss_anon_kib": 1945032,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 106,
+            "rss_kib": 1951932,
+            "available_kib": 12814644,
+            "rss_anon_kib": 1831992,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 107,
+            "rss_kib": 2009404,
+            "available_kib": 12792932,
+            "rss_anon_kib": 1889464,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 108,
+            "rss_kib": 2048848,
+            "available_kib": 12772576,
+            "rss_anon_kib": 1928904,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 109,
+            "rss_kib": 2081020,
+            "available_kib": 12727632,
+            "rss_anon_kib": 1961048,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 110,
+            "rss_kib": 2117280,
+            "available_kib": 12683524,
+            "rss_anon_kib": 1996844,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 111,
+            "rss_kib": 2137620,
+            "available_kib": 12665796,
+            "rss_anon_kib": 2017020,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 112,
+            "rss_kib": 2146464,
+            "available_kib": 12666072,
+            "rss_anon_kib": 2025720,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 113,
+            "rss_kib": 2152504,
+            "available_kib": 12640696,
+            "rss_anon_kib": 2031668,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 114,
+            "rss_kib": 2163648,
+            "available_kib": 12685128,
+            "rss_anon_kib": 2042744,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 115,
+            "rss_kib": 1947440,
+            "available_kib": 12876832,
+            "rss_anon_kib": 1826404,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 116,
+            "rss_kib": 1977536,
+            "available_kib": 12821632,
+            "rss_anon_kib": 1856332,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 117,
+            "rss_kib": 2030856,
+            "available_kib": 12772440,
+            "rss_anon_kib": 1909260,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 118,
+            "rss_kib": 2098436,
+            "available_kib": 12710356,
+            "rss_anon_kib": 1975812,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          },
+          {
+            "second": 119,
+            "rss_kib": 2137696,
+            "available_kib": 12685472,
+            "rss_anon_kib": 2014804,
+            "rss_file_kib": 103988,
+            "swap_kib": 0
+          }
+        ],
+        "minimum_available_kib": 11430384
+      },
+      "binary_sha256": "3dc63d3c598d78149cefe8f115e023f3c1dfcbe79496e456287b7ce909f79537",
+      "services": [],
+      "fork": 55,
+      "vfork": 4,
+      "parallel": "[kernel-batches] parallel-batches=24876 parallel-slices=49752 capped-slices=6034 removed-budget-ticks=23381357451 parallel-wall-ns=50541699340 returned-lane-barrier-idle-ns=16402721514 parallel-commit-lane-idle-ns=16268205910 completed-rounds=40750 batch-round-wall-ns=114764030536 post-run-commit-wall-ns=8958608340 round-commit-fraction-p95-per-mille=76 round-commit-fraction-max-per-mille=987 loop-wall-ns=115007928623",
+      "warning_counts": {
+        "lock-order-inversion": 1314,
+        "data race": 2560
+      },
+      "summary_locations": {
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/kernel/include/kernel/process_table_boundary.hpp:20 in ilemu::ProcessTableBoundary::ProcessTableBoundary(ilemu::KernelSharedState&)": 131,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/foundation/cpu.cpp:2528 in ilemu::JitExecutor::run(ilemu::Cpu&, unsigned long, bool, bool, std::chrono::duration<long, std::ratio<1l, 1000000000l> >)": 169,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/foundation/guest_exclusive_address_resolver.cpp:69 in ilemu::GuestExclusiveAddressResolver::resolve(unsigned long, unsigned long) const": 75,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/foundation/include/foundation/guest_memory_gate.hpp:89 in ilemu::GuestMemoryGate::lock_metadata()": 927,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/kernel/mach/ipc.cpp:274 in ilemu::CompatibilityKernel::pending_mach_receiver_processor(unsigned int)": 10,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:102 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 64,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:105 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 295,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:107 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 128,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:108 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 139,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:109 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 1102,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:103 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 2,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/backend/x64/exclusive_monitor.cpp:47 in Dynarmic::ExclusiveMonitor::CheckAndClear(unsigned long, unsigned long)": 34,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:157 in Dynarmic::ExclusiveMonitor::RecycleReservation(std::__detail::_Node_const_iterator<std::pair<unsigned long const, unsigned long>, false, false>)": 608,
+        "SUMMARY: ThreadSanitizer: lock-order-inversion (potential deadlock) src/foundation/guest_exclusive_address_resolver.cpp:28 in ilemu::GuestExclusiveAddressResolver::bind(unsigned long, unsigned long, ilemu::AddressSpace&)": 2,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:106 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)::{lambda()#1}::operator()() const": 182,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:134 in Dynarmic::ExclusiveMonitor::RemoveReservation(unsigned long)": 3,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:156 in Dynarmic::ExclusiveMonitor::RecycleReservation(std::__detail::_Node_const_iterator<std::pair<unsigned long const, unsigned long>, false, false>)": 1,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:121 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)": 1,
+        "SUMMARY: ThreadSanitizer: data race external/dynarmic/src/dynarmic/../dynarmic/interface/exclusive_monitor.h:123 in Dynarmic::ExclusiveMonitor::AddReservation(unsigned long, unsigned long)": 1
+      },
+      "stdout_sha256": "275aeaa9e8a64d0fb38c081b24cff9407d9fc97d2e5559f04e4d4ab6f25b9f3a",
+      "source_note": "After all shared-state and phase assertion changes; before adding per-lane breakdown to the existing aggregate diagnostics."
+    }
+  ],
+  "tsan_configuration": {
+    "build_type": "RelWithDebInfo",
+    "cxx_flags": "-O1 -g1 -UNDEBUG -fsanitize=thread -fno-omit-frame-pointer",
+    "c_flags": "-O1 -g1 -UNDEBUG -fsanitize=thread -fno-omit-frame-pointer",
+    "link_flags": "-fsanitize=thread",
+    "IPO": false,
+    "jit_instrumented": false,
+    "suppressions": []
+  },
+  "release_validation": {
+    "build_type": "Release",
+    "IPO": true,
+    "link_flags": "-flto=2",
+    "regressions": [
+      {
+        "group": "Mach unit suite",
+        "command": [
+          "tests/mach/run.sh",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository/build/validation"
+        ],
+        "exit_code": 0
+      },
+      {
+        "group": "radix index compile",
+        "command": [
+          "c++",
+          "-std=c++20",
+          "-O2",
+          "-UNDEBUG",
+          "-Isrc/foundation/include",
+          "tests/vm/radix_page_table.cpp",
+          "-o",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository/build/validation/radix-page-table"
+        ],
+        "exit_code": 0
+      },
+      {
+        "group": "radix index",
+        "command": [
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository/build/validation/radix-page-table"
+        ],
+        "exit_code": 0
+      },
+      {
+        "group": "seven product-linked assertion groups",
+        "command": [
+          "/usr/bin/python3",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/runs/goal-test-bundle.py",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository/build/validation/product-build",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository/build/validation/v3-3.5-bundle",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository",
+          "tests/mach/receive_transport.cpp",
+          "tests/kernel/file_table_kevent.cpp",
+          "tests/kernel/multiplex_waits.cpp",
+          "tests/kernel/workqueue_events.cpp",
+          "tests/kernel/kevent_copy_fault.cpp",
+          "tests/vm/radix_fork.cpp",
+          "tests/vm/guest_copy_window.cpp"
+        ],
+        "exit_code": 0
+      }
+    ],
+    "binary_sha256": "7f54e8ef97e5ff741741f1f40d8dac4551596f5ec478a0a14c7dc8a2e7d173fd",
+    "batch_measurements": {
+      "parallel-batches": 8724,
+      "parallel-slices": 17448,
+      "capped-slices": 3208,
+      "removed-budget-ticks": 13026897391,
+      "parallel-wall-ns": 8052165090,
+      "returned-lane-barrier-idle-ns": 4833356131,
+      "parallel-commit-lane-idle-ns": 1137250908,
+      "completed-rounds": 111776,
+      "batch-round-wall-ns": 65990702605,
+      "post-run-commit-wall-ns": 1329177736,
+      "round-commit-fraction-p95-per-mille": 29,
+      "round-commit-fraction-max-per-mille": 996,
+      "loop-wall-ns": 117748227415
+    },
+    "prior_boot": {
+      "label": "v3-3.5-release",
+      "returncode": 0,
+      "memory_stop": false,
+      "elapsed_seconds": 121.52782857598504,
+      "fork": 94,
+      "vfork": 4,
+      "spawn_setexec": 89,
+      "service_requests": 175,
+      "services": [
+        "PurpleSystemAppPort",
+        "PurpleWorkspacePort",
+        "com.apple.BTAudioHALPlugin.xpc",
+        "com.apple.CARenderServer",
+        "com.apple.CommCenter.lasd",
+        "com.apple.CrashCopy.OTA",
+        "com.apple.FSEvents",
+        "com.apple.FileCoordination",
+        "com.apple.MediaRemote.daemon",
+        "com.apple.MediaRemote.isrunning",
+        "com.apple.MediaRemote.nowplayingserver",
+        "com.apple.MobileAccessoryUpdater",
+        "com.apple.MobileInternetSharing",
+        "com.apple.PersistentURLTranslator.Gatekeeper",
+        "com.apple.PowerManagement.control",
+        "com.apple.ProgressReporting",
+        "com.apple.ReportCrash.SimulateCrash",
+        "com.apple.SBUserNotification",
+        "com.apple.SystemConfiguration.DNSConfiguration",
+        "com.apple.SystemConfiguration.NetworkInformation",
+        "com.apple.SystemConfiguration.PPPController",
+        "com.apple.SystemConfiguration.SCNetworkReachability",
+        "com.apple.SystemConfiguration.USBDeviceConfig",
+        "com.apple.SystemConfiguration.configd",
+        "com.apple.SystemConfiguration.helper",
+        "com.apple.TextInput.rdt",
+        "com.apple.UIKit.statusbarserver",
+        "com.apple.VoiceOverTouch.xpc",
+        "com.apple.accessibility.AXBackBoardServer",
+        "com.apple.accessibility.AXSpringBoardServer",
+        "com.apple.accountsd.accountmanager",
+        "com.apple.accountsd.oauthsigner",
+        "com.apple.addressbook.migrationdaemon",
+        "com.apple.aggregated",
+        "com.apple.apsd",
+        "com.apple.assetsd.changehub",
+        "com.apple.assetsd.keepDaemonAlive",
+        "com.apple.assetsd.messagingServer",
+        "com.apple.assetsd.notificationServer",
+        "com.apple.assistant.client",
+        "com.apple.assistant.dictation",
+        "com.apple.assistant.settings",
+        "com.apple.assistant.sync",
+        "com.apple.atc",
+        "com.apple.audio.AUPBServer",
+        "com.apple.audio.AURemoteIOServer",
+        "com.apple.audio.AudioConverterServer",
+        "com.apple.audio.AudioFileServer",
+        "com.apple.audio.AudioQueueServer",
+        "com.apple.audio.AudioSession",
+        "com.apple.audio.SystemSounds",
+        "com.apple.awdd",
+        "com.apple.backboard.applicationstateconnection",
+        "com.apple.backboard.appwatchdog",
+        "com.apple.backboard.checkin",
+        "com.apple.backboard.display.services",
+        "com.apple.backboard.hid.services",
+        "com.apple.backboard.processassertionconnection",
+        "com.apple.backboard.systemservices",
+        "com.apple.backboard.watchdog",
+        "com.apple.backboard.workspaceserverconnection",
+        "com.apple.backboardd",
+        "com.apple.backupd",
+        "com.apple.bulletinboard.observerconnection",
+        "com.apple.bulletinboard.settingsconnection",
+        "com.apple.bulletinboard.systemstateconnection",
+        "com.apple.bulletinboard.utilitiesconnection",
+        "com.apple.calaccessd",
+        "com.apple.calaccessd.xpc",
+        "com.apple.chatkit.clientcomposeserver.xpc",
+        "com.apple.commcenter.atcs.xpc",
+        "com.apple.commcenter.mobile-helper",
+        "com.apple.commcenter.root-helper",
+        "com.apple.commcenter.xpc",
+        "com.apple.coremedia.admin",
+        "com.apple.coremedia.asset",
+        "com.apple.coremedia.assetimagegenerator",
+        "com.apple.coremedia.audiodeviceclock",
+        "com.apple.coremedia.audioprocessingtap",
+        "com.apple.coremedia.cpe",
+        "com.apple.coremedia.cpeprotector",
+        "com.apple.coremedia.formatreader",
+        "com.apple.coremedia.mutablecomposition",
+        "com.apple.coremedia.recorder",
+        "com.apple.coremedia.remaker",
+        "com.apple.coremedia.sandboxserver",
+        "com.apple.coremedia.videoqueue",
+        "com.apple.coremedia.wirelessdisplayserver",
+        "com.apple.coreservices.appleid.authentication",
+        "com.apple.datamigrator.dz",
+        "com.apple.distributed_notifications@1v3",
+        "com.apple.fairplayd",
+        "com.apple.fairplayd.versioned",
+        "com.apple.fig.movie",
+        "com.apple.iaptransportd.xpc",
+        "com.apple.icfcallserver",
+        "com.apple.imagent.embedded.auth",
+        "com.apple.iohideventsystem",
+        "com.apple.itunescloudd.aps",
+        "com.apple.itunescloudd.aps.demo",
+        "com.apple.itunescloudd.aps.dev",
+        "com.apple.itunescloudd.xpc",
+        "com.apple.itunesstored.aps",
+        "com.apple.itunesstored.aps.dev",
+        "com.apple.itunesstored.xpc",
+        "com.apple.locationd.registration",
+        "com.apple.locationd.simulation",
+        "com.apple.locationd.spi",
+        "com.apple.locationd.synchronous",
+        "com.apple.lockdown.host_watcher",
+        "com.apple.lsd",
+        "com.apple.mDNSResponder",
+        "com.apple.mDNSResponderHelper",
+        "com.apple.managedconfiguration.profiled",
+        "com.apple.managedconfiguration.profiled.public",
+        "com.apple.managedconfiguration.profiled.unlock",
+        "com.apple.mediaserverd",
+        "com.apple.mediastream.mstreamd",
+        "com.apple.mediastream.mstreamd-nowake",
+        "com.apple.mediastream.mstreamd.push-dev",
+        "com.apple.mediastream.mstreamd.push-prod",
+        "com.apple.mediastream.mstreamd.sharing.push-dev",
+        "com.apple.mediastream.mstreamd.sharing.push-prod",
+        "com.apple.mediastream.sharing",
+        "com.apple.mediastream.sharing-nowake",
+        "com.apple.mobile.accessory_device_arbitration",
+        "com.apple.mobile.audio_device_arbitration",
+        "com.apple.mobile.deleted",
+        "com.apple.mobile.installd",
+        "com.apple.mobile.keybagd",
+        "com.apple.mobile.ptp_device_arbitration",
+        "com.apple.mobile.softwareupdated",
+        "com.apple.mobile.storage_mounter",
+        "com.apple.mobile.storage_mounter_buddy",
+        "com.apple.mobile.usb_device_arbitration",
+        "com.apple.mobile.vendor_device_arbitration",
+        "com.apple.mobileassetd",
+        "com.apple.mobilecheckpoint.checkpointd",
+        "com.apple.mobilemail",
+        "com.apple.mobilemail.UIKit.migserver",
+        "com.apple.mobilemail.services.xpc",
+        "com.apple.mobilephone",
+        "com.apple.mobilephone.UIKit.migserver",
+        "com.apple.mobilephone.migserver",
+        "com.apple.network.EAPOLController",
+        "com.apple.network.IPConfiguration",
+        "com.apple.networkd",
+        "com.apple.networkd_privileged",
+        "com.apple.networking.captivenetworksupport",
+        "com.apple.passd.aps",
+        "com.apple.passd.library",
+        "com.apple.purplebuddy",
+        "com.apple.purplebuddy.UIKit.migserver",
+        "com.apple.securityd",
+        "com.apple.softwareupdateservicesd",
+        "com.apple.springboard",
+        "com.apple.springboard.UIKit.migserver",
+        "com.apple.springboard.alerts",
+        "com.apple.springboard.backgroundappservices",
+        "com.apple.springboard.blockableservices",
+        "com.apple.springboard.carditemscontroller",
+        "com.apple.springboard.icongeneration",
+        "com.apple.springboard.remotenotifications",
+        "com.apple.springboard.services",
+        "com.apple.springboard.watchdogserver",
+        "com.apple.syncdefaultsd",
+        "com.apple.system.logger",
+        "com.apple.system.notification_center",
+        "com.apple.tccd",
+        "com.apple.timed.xpc",
+        "com.apple.unfreed",
+        "com.apple.videoconference.avconference",
+        "com.apple.videoconference.camera",
+        "com.apple.voiced",
+        "com.apple.wifi.manager"
+      ],
+      "images": {
+        "/Applications/MobileMail.app/MobileMail": 1,
+        "/Applications/MobilePhone.app/MobilePhone": 1,
+        "/Applications/Setup.app/Setup": 1,
+        "/Applications/kbd.app/kbd": 1,
+        "/System/Library/CoreServices/AppleIDAuthAgent": 1,
+        "/System/Library/CoreServices/DumpPanic": 1,
+        "/System/Library/CoreServices/MobileStorageMounter.app/MobileStorageMounter": 1,
+        "/System/Library/CoreServices/OTACrashCopier": 1,
+        "/System/Library/CoreServices/ReportCrash": 1,
+        "/System/Library/CoreServices/SpringBoard.app/SpringBoard": 1,
+        "/System/Library/CoreServices/USBDeviceArbitrator.app/USBDeviceArbitrator": 1,
+        "/System/Library/CoreServices/powerd.bundle/powerd": 1,
+        "/System/Library/CoreServices/prdaily": 1,
+        "/System/Library/Frameworks/Accounts.framework/accountsd": 1,
+        "/System/Library/Frameworks/AddressBook.framework/Support/ABDatabaseDoctor": 1,
+        "/System/Library/Frameworks/AssetsLibrary.framework/Support/assetsd": 1,
+        "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter": 1,
+        "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterMobileHelper": 1,
+        "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterRootHelper": 2,
+        "/System/Library/Frameworks/EventKit.framework/Support/calaccessd": 1,
+        "/System/Library/Frameworks/PassKit.framework/passd": 2,
+        "/System/Library/Frameworks/SystemConfiguration.framework/SCHelper": 1,
+        "/System/Library/PrivateFrameworks/AggregateDictionary.framework/Support/aggregated": 1,
+        "/System/Library/PrivateFrameworks/ApplePushService.framework/apsd": 1,
+        "/System/Library/PrivateFrameworks/AssistantServices.framework/assistantd": 2,
+        "/System/Library/PrivateFrameworks/DataMigration.framework/Support/DataMigrator": 1,
+        "/System/Library/PrivateFrameworks/HomeSharing.framework/Support/itunescloudd": 1,
+        "/System/Library/PrivateFrameworks/IAP.framework/Support/iaptransportd": 1,
+        "/System/Library/PrivateFrameworks/IMCore.framework/imagent.app/imagent": 1,
+        "/System/Library/PrivateFrameworks/ManagedConfiguration.framework/Support/profiled": 2,
+        "/System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted": 1,
+        "/System/Library/PrivateFrameworks/MediaStream.framework/Support/mstreamd": 1,
+        "/System/Library/PrivateFrameworks/MobileAccessoryUpdater.framework/Resources/fud": 1,
+        "/System/Library/PrivateFrameworks/MobileBackup.framework/backupd": 2,
+        "/System/Library/PrivateFrameworks/MobileSoftwareUpdate.framework/Versions/A/Resources/softwareupdated": 1,
+        "/System/Library/PrivateFrameworks/SoftwareUpdateServices.framework/Support/softwareupdateservicesd": 1,
+        "/System/Library/PrivateFrameworks/SyncedDefaults.framework/Support/syncdefaultsd": 1,
+        "/System/Library/PrivateFrameworks/TCC.framework/tccd": 1,
+        "/System/Library/PrivateFrameworks/VoiceServices.framework/Support/voiced": 1,
+        "/System/Library/PrivateFrameworks/WirelessDiagnostics.framework/Support/awdd": 1,
+        "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored": 1,
+        "/bin/launchctl": 1,
+        "/usr/libexec/CrashHousekeeping": 1,
+        "/usr/libexec/UserEventAgent": 1,
+        "/usr/libexec/accessory_device_arbitrator": 1,
+        "/usr/libexec/atc": 1,
+        "/usr/libexec/atwakeup": 1,
+        "/usr/libexec/audio_device_arbitrator": 1,
+        "/usr/libexec/backboardd": 1,
+        "/usr/libexec/checkpointd": 1,
+        "/usr/libexec/configd": 1,
+        "/usr/libexec/deleted": 1,
+        "/usr/libexec/fseventsd": 1,
+        "/usr/libexec/installd": 1,
+        "/usr/libexec/keybagd": 1,
+        "/usr/libexec/locationd": 1,
+        "/usr/libexec/lockbot": 1,
+        "/usr/libexec/lockdownd": 1,
+        "/usr/libexec/lsd": 1,
+        "/usr/libexec/lskdd": 1,
+        "/usr/libexec/misd": 1,
+        "/usr/libexec/mobileassetd": 2,
+        "/usr/libexec/mtmergeprops": 1,
+        "/usr/libexec/networkd": 1,
+        "/usr/libexec/networkd_privileged": 1,
+        "/usr/libexec/ptp_device_arbitrator": 1,
+        "/usr/libexec/ptpd": 1,
+        "/usr/libexec/securityd": 2,
+        "/usr/libexec/timed": 1,
+        "/usr/libexec/vendor_device_arbitrator": 1,
+        "/usr/libexec/wifiFirmwareLoader": 1,
+        "/usr/sbin/BTServer": 1,
+        "/usr/sbin/daily": 1,
+        "/usr/sbin/distnoted": 1,
+        "/usr/sbin/fairplayd.N41": 1,
+        "/usr/sbin/filecoordinationd": 1,
+        "/usr/sbin/mDNSResponder": 1,
+        "/usr/sbin/mDNSResponderHelper": 1,
+        "/usr/sbin/mediaserverd": 1,
+        "/usr/sbin/notifyd": 1,
+        "/usr/sbin/syslogd": 1,
+        "/usr/sbin/wifid": 1
+      },
+      "signal_exits": [
+        "[process] exit pid=53 status=0 signal=9",
+        "[process] exit pid=30 status=0 signal=11"
+      ],
+      "svc": 474007,
+      "cpu_ticks": 8540487903,
+      "peak_rss_kib": 4246720,
+      "minimum_available_kib": 10633984,
+      "fsck_seconds": 2.5857201860053465,
+      "springboard_seconds": 12.950233566982206,
+      "requests_151_seconds": 46.74241397998412,
+      "latency": {
+        "process-clone-memory": [
+          98,
+          70000,
+          100000,
+          140000,
+          132299,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu-run-execute": [
+          136309,
+          200000,
+          1690000,
+          3530000,
+          174573480,
+          3,
+          3,
+          1,
+          1
+        ],
+        "runtime-host-events": [
+          118558,
+          40000,
+          120000,
+          270000,
+          32143974,
+          1,
+          1,
+          0,
+          0
+        ],
+        "kernel-event-poll": [
+          6306419,
+          10000,
+          10000,
+          10000,
+          2306580,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel-event-delivery": [
+          59517,
+          10000,
+          50000,
+          130000,
+          7417647,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "cpu_phase_total_ns": {
+        "cpu-run-execute": 59571449768,
+        "kernel-event-poll": 2328878227,
+        "kernel-event-delivery": 809698893,
+        "runtime-host-events": 6017232277,
+        "runtime-kernel-commit": 1323546245
+      },
+      "rss_component_sample": {
+        "second": 70,
+        "rss_kib": 4244300,
+        "available_kib": 10658756,
+        "rss_anon_kib": 4116348,
+        "rss_file_kib": 74064,
+        "swap_kib": 0
+      },
+      "jit_translation_total_ns": 12497347052,
+      "jit_shared_committed": 1136222208,
+      "jit_cache_peak_bytes": 1392207043,
+      "timings": {
+        "command": [
+          "build/validation/product-build/ilemu",
+          "boot",
+          "--rootfs",
+          "build/validation/v3-3.5-release-rootfs",
+          "--device",
+          "iPhone5,1",
+          "--cores",
+          "2",
+          "--activation",
+          "activated",
+          "--network",
+          "isolated",
+          "--display",
+          "headless",
+          "--gles-backend",
+          "vulkan",
+          "--control-stdin",
+          "--jit-profile-mode",
+          "off",
+          "--jit-catalog-warming",
+          "no-enqueue",
+          "--perf-summary",
+          "--perf-cpu-phases",
+          "--output",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/runs/v3-3.5-release.log"
+        ],
+        "returncode": 0,
+        "events": [
+          {
+            "seconds": 2.5857201860053465,
+            "line": "[process] vfork parent=2 child=3 bootstrap=1283"
+          },
+          {
+            "seconds": 12.316135498986114,
+            "line": "[display] scanout-owner pid=49"
+          },
+          {
+            "seconds": 12.950233566982206,
+            "line": "[process] spawn-setexec pid=64 parent=1 suspended=0 /System/Library/CoreServices/SpringBoard.app/SpringBoard argv=\"/System/Library/CoreServices/SpringBoard.app/SpringBoard\""
+          },
+          {
+            "seconds": 46.74241397998412,
+            "line": "151 unique bootstrap check-in requests"
+          }
+        ],
+        "elapsed_seconds": 121.52782857598504,
+        "memory_stop": false,
+        "peak_rss_kib": 4246720,
+        "memory_samples": [
+          {
+            "second": 0,
+            "rss_kib": 36864,
+            "available_kib": 15217532,
+            "rss_anon_kib": 11748,
+            "rss_file_kib": 25116,
+            "swap_kib": 0
+          },
+          {
+            "second": 1,
+            "rss_kib": 162916,
+            "available_kib": 15105056,
+            "rss_anon_kib": 135232,
+            "rss_file_kib": 27684,
+            "swap_kib": 0
+          },
+          {
+            "second": 2,
+            "rss_kib": 216192,
+            "available_kib": 15086192,
+            "rss_anon_kib": 188220,
+            "rss_file_kib": 27972,
+            "swap_kib": 0
+          },
+          {
+            "second": 3,
+            "rss_kib": 523980,
+            "available_kib": 14793088,
+            "rss_anon_kib": 454680,
+            "rss_file_kib": 54692,
+            "swap_kib": 0
+          },
+          {
+            "second": 4,
+            "rss_kib": 707288,
+            "available_kib": 14629748,
+            "rss_anon_kib": 637504,
+            "rss_file_kib": 54872,
+            "swap_kib": 0
+          },
+          {
+            "second": 5,
+            "rss_kib": 972468,
+            "available_kib": 14347952,
+            "rss_anon_kib": 902112,
+            "rss_file_kib": 55080,
+            "swap_kib": 0
+          },
+          {
+            "second": 6,
+            "rss_kib": 1194364,
+            "available_kib": 14124136,
+            "rss_anon_kib": 1123480,
+            "rss_file_kib": 55080,
+            "swap_kib": 0
+          },
+          {
+            "second": 7,
+            "rss_kib": 1335508,
+            "available_kib": 13993200,
+            "rss_anon_kib": 1262672,
+            "rss_file_kib": 55080,
+            "swap_kib": 0
+          },
+          {
+            "second": 8,
+            "rss_kib": 1468292,
+            "available_kib": 13875344,
+            "rss_anon_kib": 1391816,
+            "rss_file_kib": 55364,
+            "swap_kib": 0
+          },
+          {
+            "second": 9,
+            "rss_kib": 1600252,
+            "available_kib": 13738100,
+            "rss_anon_kib": 1521748,
+            "rss_file_kib": 55364,
+            "swap_kib": 0
+          },
+          {
+            "second": 10,
+            "rss_kib": 1740748,
+            "available_kib": 13588504,
+            "rss_anon_kib": 1659600,
+            "rss_file_kib": 55548,
+            "swap_kib": 0
+          },
+          {
+            "second": 11,
+            "rss_kib": 1875228,
+            "available_kib": 13448720,
+            "rss_anon_kib": 1793428,
+            "rss_file_kib": 55580,
+            "swap_kib": 0
+          },
+          {
+            "second": 12,
+            "rss_kib": 1977896,
+            "available_kib": 13352540,
+            "rss_anon_kib": 1895244,
+            "rss_file_kib": 55580,
+            "swap_kib": 0
+          },
+          {
+            "second": 13,
+            "rss_kib": 2106228,
+            "available_kib": 13236428,
+            "rss_anon_kib": 2004380,
+            "rss_file_kib": 73060,
+            "swap_kib": 0
+          },
+          {
+            "second": 14,
+            "rss_kib": 2166912,
+            "available_kib": 13154536,
+            "rss_anon_kib": 2063888,
+            "rss_file_kib": 73060,
+            "swap_kib": 0
+          },
+          {
+            "second": 15,
+            "rss_kib": 2251688,
+            "available_kib": 13063848,
+            "rss_anon_kib": 2147408,
+            "rss_file_kib": 73060,
+            "swap_kib": 0
+          },
+          {
+            "second": 16,
+            "rss_kib": 2336388,
+            "available_kib": 13005608,
+            "rss_anon_kib": 2230160,
+            "rss_file_kib": 73060,
+            "swap_kib": 0
+          },
+          {
+            "second": 17,
+            "rss_kib": 2336864,
+            "available_kib": 12999664,
+            "rss_anon_kib": 2229524,
+            "rss_file_kib": 73060,
+            "swap_kib": 0
+          },
+          {
+            "second": 18,
+            "rss_kib": 2399472,
+            "available_kib": 12964412,
+            "rss_anon_kib": 2291720,
+            "rss_file_kib": 73060,
+            "swap_kib": 0
+          },
+          {
+            "second": 19,
+            "rss_kib": 2490788,
+            "available_kib": 12826316,
+            "rss_anon_kib": 2382744,
+            "rss_file_kib": 73060,
+            "swap_kib": 0
+          },
+          {
+            "second": 20,
+            "rss_kib": 2566200,
+            "available_kib": 12753132,
+            "rss_anon_kib": 2457916,
+            "rss_file_kib": 73060,
+            "swap_kib": 0
+          },
+          {
+            "second": 21,
+            "rss_kib": 2624496,
+            "available_kib": 12707556,
+            "rss_anon_kib": 2515252,
+            "rss_file_kib": 73180,
+            "swap_kib": 0
+          },
+          {
+            "second": 22,
+            "rss_kib": 2683816,
+            "available_kib": 12653824,
+            "rss_anon_kib": 2573928,
+            "rss_file_kib": 73180,
+            "swap_kib": 0
+          },
+          {
+            "second": 23,
+            "rss_kib": 2735452,
+            "available_kib": 12635928,
+            "rss_anon_kib": 2624736,
+            "rss_file_kib": 73180,
+            "swap_kib": 0
+          },
+          {
+            "second": 24,
+            "rss_kib": 2777284,
+            "available_kib": 12546272,
+            "rss_anon_kib": 2665880,
+            "rss_file_kib": 73232,
+            "swap_kib": 0
+          },
+          {
+            "second": 25,
+            "rss_kib": 2816976,
+            "available_kib": 12456572,
+            "rss_anon_kib": 2705244,
+            "rss_file_kib": 73232,
+            "swap_kib": 0
+          },
+          {
+            "second": 26,
+            "rss_kib": 2918144,
+            "available_kib": 12388704,
+            "rss_anon_kib": 2805472,
+            "rss_file_kib": 73304,
+            "swap_kib": 0
+          },
+          {
+            "second": 27,
+            "rss_kib": 2987220,
+            "available_kib": 12458924,
+            "rss_anon_kib": 2873476,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 28,
+            "rss_kib": 3034220,
+            "available_kib": 12318988,
+            "rss_anon_kib": 2919816,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 29,
+            "rss_kib": 3108100,
+            "available_kib": 12100500,
+            "rss_anon_kib": 2993504,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 30,
+            "rss_kib": 3185532,
+            "available_kib": 12111352,
+            "rss_anon_kib": 3070408,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 31,
+            "rss_kib": 3215820,
+            "available_kib": 11950060,
+            "rss_anon_kib": 3100320,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 32,
+            "rss_kib": 3217928,
+            "available_kib": 12053156,
+            "rss_anon_kib": 3102120,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 33,
+            "rss_kib": 3240792,
+            "available_kib": 12051804,
+            "rss_anon_kib": 3124488,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 34,
+            "rss_kib": 3254384,
+            "available_kib": 12028128,
+            "rss_anon_kib": 3137212,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 35,
+            "rss_kib": 3292696,
+            "available_kib": 11993504,
+            "rss_anon_kib": 3175288,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 36,
+            "rss_kib": 3318188,
+            "available_kib": 11958900,
+            "rss_anon_kib": 3200648,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 37,
+            "rss_kib": 3322268,
+            "available_kib": 11960120,
+            "rss_anon_kib": 3204616,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 38,
+            "rss_kib": 3378636,
+            "available_kib": 11906728,
+            "rss_anon_kib": 3260804,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 39,
+            "rss_kib": 3372700,
+            "available_kib": 11780900,
+            "rss_anon_kib": 3254224,
+            "rss_file_kib": 74208,
+            "swap_kib": 0
+          },
+          {
+            "second": 40,
+            "rss_kib": 3397428,
+            "available_kib": 11904948,
+            "rss_anon_kib": 3278812,
+            "rss_file_kib": 74016,
+            "swap_kib": 0
+          },
+          {
+            "second": 41,
+            "rss_kib": 3453068,
+            "available_kib": 11853744,
+            "rss_anon_kib": 3334396,
+            "rss_file_kib": 74016,
+            "swap_kib": 0
+          },
+          {
+            "second": 42,
+            "rss_kib": 3436544,
+            "available_kib": 11846920,
+            "rss_anon_kib": 3317840,
+            "rss_file_kib": 74016,
+            "swap_kib": 0
+          },
+          {
+            "second": 43,
+            "rss_kib": 3437684,
+            "available_kib": 11846772,
+            "rss_anon_kib": 3318576,
+            "rss_file_kib": 74016,
+            "swap_kib": 0
+          },
+          {
+            "second": 44,
+            "rss_kib": 3478496,
+            "available_kib": 11807144,
+            "rss_anon_kib": 3358832,
+            "rss_file_kib": 74016,
+            "swap_kib": 0
+          },
+          {
+            "second": 45,
+            "rss_kib": 3514288,
+            "available_kib": 11793136,
+            "rss_anon_kib": 3394496,
+            "rss_file_kib": 74016,
+            "swap_kib": 0
+          },
+          {
+            "second": 46,
+            "rss_kib": 3557668,
+            "available_kib": 11489544,
+            "rss_anon_kib": 3437216,
+            "rss_file_kib": 74016,
+            "swap_kib": 0
+          },
+          {
+            "second": 47,
+            "rss_kib": 3579932,
+            "available_kib": 11440672,
+            "rss_anon_kib": 3459244,
+            "rss_file_kib": 74016,
+            "swap_kib": 0
+          },
+          {
+            "second": 48,
+            "rss_kib": 3604024,
+            "available_kib": 11224788,
+            "rss_anon_kib": 3481740,
+            "rss_file_kib": 74248,
+            "swap_kib": 0
+          },
+          {
+            "second": 49,
+            "rss_kib": 3634052,
+            "available_kib": 11572464,
+            "rss_anon_kib": 3511444,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 50,
+            "rss_kib": 3660496,
+            "available_kib": 11494708,
+            "rss_anon_kib": 3537668,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 51,
+            "rss_kib": 3650604,
+            "available_kib": 11499868,
+            "rss_anon_kib": 3527728,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 52,
+            "rss_kib": 3631000,
+            "available_kib": 11514632,
+            "rss_anon_kib": 3507692,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 53,
+            "rss_kib": 3642152,
+            "available_kib": 11510200,
+            "rss_anon_kib": 3518236,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 54,
+            "rss_kib": 3693448,
+            "available_kib": 11403832,
+            "rss_anon_kib": 3569340,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 55,
+            "rss_kib": 3737120,
+            "available_kib": 11317392,
+            "rss_anon_kib": 3612480,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 56,
+            "rss_kib": 3775148,
+            "available_kib": 11383764,
+            "rss_anon_kib": 3650160,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 57,
+            "rss_kib": 3825152,
+            "available_kib": 11394672,
+            "rss_anon_kib": 3699688,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 58,
+            "rss_kib": 3872008,
+            "available_kib": 11300928,
+            "rss_anon_kib": 3746380,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 59,
+            "rss_kib": 3891320,
+            "available_kib": 11248452,
+            "rss_anon_kib": 3765440,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 60,
+            "rss_kib": 3902648,
+            "available_kib": 11215868,
+            "rss_anon_kib": 3776660,
+            "rss_file_kib": 74280,
+            "swap_kib": 0
+          },
+          {
+            "second": 61,
+            "rss_kib": 4126200,
+            "available_kib": 11037424,
+            "rss_anon_kib": 4000164,
+            "rss_file_kib": 74188,
+            "swap_kib": 0
+          },
+          {
+            "second": 62,
+            "rss_kib": 4084452,
+            "available_kib": 11077052,
+            "rss_anon_kib": 3958280,
+            "rss_file_kib": 74188,
+            "swap_kib": 0
+          },
+          {
+            "second": 63,
+            "rss_kib": 4103064,
+            "available_kib": 11043000,
+            "rss_anon_kib": 3976692,
+            "rss_file_kib": 74172,
+            "swap_kib": 0
+          },
+          {
+            "second": 64,
+            "rss_kib": 4122228,
+            "available_kib": 11017124,
+            "rss_anon_kib": 3995684,
+            "rss_file_kib": 74172,
+            "swap_kib": 0
+          },
+          {
+            "second": 65,
+            "rss_kib": 4138084,
+            "available_kib": 10993540,
+            "rss_anon_kib": 4011312,
+            "rss_file_kib": 74172,
+            "swap_kib": 0
+          },
+          {
+            "second": 66,
+            "rss_kib": 4168964,
+            "available_kib": 10963408,
+            "rss_anon_kib": 4041916,
+            "rss_file_kib": 74172,
+            "swap_kib": 0
+          },
+          {
+            "second": 67,
+            "rss_kib": 4201344,
+            "available_kib": 10929356,
+            "rss_anon_kib": 4074096,
+            "rss_file_kib": 74172,
+            "swap_kib": 0
+          },
+          {
+            "second": 68,
+            "rss_kib": 4223032,
+            "available_kib": 10907964,
+            "rss_anon_kib": 4095612,
+            "rss_file_kib": 74172,
+            "swap_kib": 0
+          },
+          {
+            "second": 69,
+            "rss_kib": 4237624,
+            "available_kib": 10690720,
+            "rss_anon_kib": 4110084,
+            "rss_file_kib": 74052,
+            "swap_kib": 0
+          },
+          {
+            "second": 70,
+            "rss_kib": 4244300,
+            "available_kib": 10658756,
+            "rss_anon_kib": 4116348,
+            "rss_file_kib": 74064,
+            "swap_kib": 0
+          },
+          {
+            "second": 71,
+            "rss_kib": 4230624,
+            "available_kib": 10664940,
+            "rss_anon_kib": 4102648,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 72,
+            "rss_kib": 4230652,
+            "available_kib": 10666488,
+            "rss_anon_kib": 4102676,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 73,
+            "rss_kib": 4216116,
+            "available_kib": 10678852,
+            "rss_anon_kib": 4088140,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 74,
+            "rss_kib": 4219144,
+            "available_kib": 10674148,
+            "rss_anon_kib": 4091168,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 75,
+            "rss_kib": 4153876,
+            "available_kib": 10767944,
+            "rss_anon_kib": 4025900,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 76,
+            "rss_kib": 4123332,
+            "available_kib": 10783388,
+            "rss_anon_kib": 3995356,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 77,
+            "rss_kib": 4079176,
+            "available_kib": 10802476,
+            "rss_anon_kib": 3951200,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 78,
+            "rss_kib": 4060356,
+            "available_kib": 10813508,
+            "rss_anon_kib": 3932368,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 79,
+            "rss_kib": 4029028,
+            "available_kib": 10842132,
+            "rss_anon_kib": 3901040,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 80,
+            "rss_kib": 4029240,
+            "available_kib": 10849256,
+            "rss_anon_kib": 3901252,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 81,
+            "rss_kib": 4029240,
+            "available_kib": 10851312,
+            "rss_anon_kib": 3901252,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 82,
+            "rss_kib": 4029332,
+            "available_kib": 10852512,
+            "rss_anon_kib": 3901344,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 83,
+            "rss_kib": 4031412,
+            "available_kib": 10833860,
+            "rss_anon_kib": 3903424,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 84,
+            "rss_kib": 4004592,
+            "available_kib": 10863684,
+            "rss_anon_kib": 3876604,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 85,
+            "rss_kib": 4006640,
+            "available_kib": 10867008,
+            "rss_anon_kib": 3878652,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 86,
+            "rss_kib": 4006648,
+            "available_kib": 10868084,
+            "rss_anon_kib": 3878660,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 87,
+            "rss_kib": 4006648,
+            "available_kib": 10868440,
+            "rss_anon_kib": 3878660,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 88,
+            "rss_kib": 4006884,
+            "available_kib": 10865212,
+            "rss_anon_kib": 3878896,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 89,
+            "rss_kib": 3969384,
+            "available_kib": 11023768,
+            "rss_anon_kib": 3841396,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 90,
+            "rss_kib": 3969400,
+            "available_kib": 10941392,
+            "rss_anon_kib": 3841412,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 91,
+            "rss_kib": 3969412,
+            "available_kib": 10772032,
+            "rss_anon_kib": 3841424,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 92,
+            "rss_kib": 3969412,
+            "available_kib": 10791084,
+            "rss_anon_kib": 3841424,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 93,
+            "rss_kib": 3969428,
+            "available_kib": 11082792,
+            "rss_anon_kib": 3841440,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 94,
+            "rss_kib": 3969428,
+            "available_kib": 11065028,
+            "rss_anon_kib": 3841440,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 95,
+            "rss_kib": 3971240,
+            "available_kib": 11053752,
+            "rss_anon_kib": 3843216,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 96,
+            "rss_kib": 3971248,
+            "available_kib": 11053728,
+            "rss_anon_kib": 3843224,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 97,
+            "rss_kib": 3944360,
+            "available_kib": 11065820,
+            "rss_anon_kib": 3816336,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 98,
+            "rss_kib": 3944388,
+            "available_kib": 11066836,
+            "rss_anon_kib": 3816364,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 99,
+            "rss_kib": 3944388,
+            "available_kib": 11071576,
+            "rss_anon_kib": 3816364,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 100,
+            "rss_kib": 3944388,
+            "available_kib": 11074660,
+            "rss_anon_kib": 3816364,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 101,
+            "rss_kib": 3944388,
+            "available_kib": 11089832,
+            "rss_anon_kib": 3816364,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 102,
+            "rss_kib": 3944388,
+            "available_kib": 11108476,
+            "rss_anon_kib": 3816364,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 103,
+            "rss_kib": 3944388,
+            "available_kib": 11116548,
+            "rss_anon_kib": 3816364,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 104,
+            "rss_kib": 3944424,
+            "available_kib": 11116708,
+            "rss_anon_kib": 3816400,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 105,
+            "rss_kib": 3944484,
+            "available_kib": 11111764,
+            "rss_anon_kib": 3816460,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 106,
+            "rss_kib": 3944484,
+            "available_kib": 11122380,
+            "rss_anon_kib": 3816460,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 107,
+            "rss_kib": 3944484,
+            "available_kib": 11111496,
+            "rss_anon_kib": 3816460,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 108,
+            "rss_kib": 3944484,
+            "available_kib": 11109132,
+            "rss_anon_kib": 3816460,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 109,
+            "rss_kib": 3944484,
+            "available_kib": 11110520,
+            "rss_anon_kib": 3816460,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 110,
+            "rss_kib": 3944484,
+            "available_kib": 11125600,
+            "rss_anon_kib": 3816460,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 111,
+            "rss_kib": 3944484,
+            "available_kib": 11116428,
+            "rss_anon_kib": 3816460,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 112,
+            "rss_kib": 3944484,
+            "available_kib": 11132152,
+            "rss_anon_kib": 3816460,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 113,
+            "rss_kib": 3945080,
+            "available_kib": 11144352,
+            "rss_anon_kib": 3817056,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 114,
+            "rss_kib": 3926992,
+            "available_kib": 11164740,
+            "rss_anon_kib": 3798968,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 115,
+            "rss_kib": 3926992,
+            "available_kib": 11170284,
+            "rss_anon_kib": 3798968,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 116,
+            "rss_kib": 3926992,
+            "available_kib": 11169740,
+            "rss_anon_kib": 3798968,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 117,
+            "rss_kib": 3926996,
+            "available_kib": 11170404,
+            "rss_anon_kib": 3798972,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 118,
+            "rss_kib": 3926996,
+            "available_kib": 11169368,
+            "rss_anon_kib": 3798972,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          },
+          {
+            "second": 119,
+            "rss_kib": 3927096,
+            "available_kib": 11162436,
+            "rss_anon_kib": 3799072,
+            "rss_file_kib": 74084,
+            "swap_kib": 0
+          }
+        ],
+        "minimum_available_kib": 10633984
+      }
+    },
+    "boot": {
+      "label": "v3-3.5-lanes",
+      "returncode": 0,
+      "memory_stop": false,
+      "elapsed_seconds": 121.52707765399828,
+      "fork": 92,
+      "vfork": 4,
+      "spawn_setexec": 87,
+      "service_requests": 174,
+      "services": [
+        "PurpleSystemAppPort",
+        "PurpleWorkspacePort",
+        "com.apple.BTAudioHALPlugin.xpc",
+        "com.apple.CARenderServer",
+        "com.apple.CommCenter.lasd",
+        "com.apple.CrashCopy.OTA",
+        "com.apple.FSEvents",
+        "com.apple.FileCoordination",
+        "com.apple.MediaRemote.daemon",
+        "com.apple.MediaRemote.isrunning",
+        "com.apple.MediaRemote.nowplayingserver",
+        "com.apple.MobileAccessoryUpdater",
+        "com.apple.MobileInternetSharing",
+        "com.apple.PersistentURLTranslator.Gatekeeper",
+        "com.apple.PowerManagement.control",
+        "com.apple.ProgressReporting",
+        "com.apple.SBUserNotification",
+        "com.apple.SystemConfiguration.DNSConfiguration",
+        "com.apple.SystemConfiguration.NetworkInformation",
+        "com.apple.SystemConfiguration.PPPController",
+        "com.apple.SystemConfiguration.SCNetworkReachability",
+        "com.apple.SystemConfiguration.USBDeviceConfig",
+        "com.apple.SystemConfiguration.configd",
+        "com.apple.SystemConfiguration.helper",
+        "com.apple.TextInput.rdt",
+        "com.apple.UIKit.statusbarserver",
+        "com.apple.VoiceOverTouch.xpc",
+        "com.apple.accessibility.AXBackBoardServer",
+        "com.apple.accessibility.AXSpringBoardServer",
+        "com.apple.accountsd.accountmanager",
+        "com.apple.accountsd.oauthsigner",
+        "com.apple.addressbook.migrationdaemon",
+        "com.apple.aggregated",
+        "com.apple.apsd",
+        "com.apple.assetsd.changehub",
+        "com.apple.assetsd.keepDaemonAlive",
+        "com.apple.assetsd.messagingServer",
+        "com.apple.assetsd.notificationServer",
+        "com.apple.assistant.client",
+        "com.apple.assistant.dictation",
+        "com.apple.assistant.settings",
+        "com.apple.assistant.sync",
+        "com.apple.atc",
+        "com.apple.audio.AUPBServer",
+        "com.apple.audio.AURemoteIOServer",
+        "com.apple.audio.AudioConverterServer",
+        "com.apple.audio.AudioFileServer",
+        "com.apple.audio.AudioQueueServer",
+        "com.apple.audio.AudioSession",
+        "com.apple.audio.SystemSounds",
+        "com.apple.awdd",
+        "com.apple.backboard.applicationstateconnection",
+        "com.apple.backboard.appwatchdog",
+        "com.apple.backboard.checkin",
+        "com.apple.backboard.display.services",
+        "com.apple.backboard.hid.services",
+        "com.apple.backboard.processassertionconnection",
+        "com.apple.backboard.systemservices",
+        "com.apple.backboard.watchdog",
+        "com.apple.backboard.workspaceserverconnection",
+        "com.apple.backboardd",
+        "com.apple.backupd",
+        "com.apple.bulletinboard.observerconnection",
+        "com.apple.bulletinboard.settingsconnection",
+        "com.apple.bulletinboard.systemstateconnection",
+        "com.apple.bulletinboard.utilitiesconnection",
+        "com.apple.calaccessd",
+        "com.apple.calaccessd.xpc",
+        "com.apple.chatkit.clientcomposeserver.xpc",
+        "com.apple.commcenter.atcs.xpc",
+        "com.apple.commcenter.mobile-helper",
+        "com.apple.commcenter.root-helper",
+        "com.apple.commcenter.xpc",
+        "com.apple.coremedia.admin",
+        "com.apple.coremedia.asset",
+        "com.apple.coremedia.assetimagegenerator",
+        "com.apple.coremedia.audiodeviceclock",
+        "com.apple.coremedia.audioprocessingtap",
+        "com.apple.coremedia.cpe",
+        "com.apple.coremedia.cpeprotector",
+        "com.apple.coremedia.formatreader",
+        "com.apple.coremedia.mutablecomposition",
+        "com.apple.coremedia.recorder",
+        "com.apple.coremedia.remaker",
+        "com.apple.coremedia.sandboxserver",
+        "com.apple.coremedia.videoqueue",
+        "com.apple.coremedia.wirelessdisplayserver",
+        "com.apple.coreservices.appleid.authentication",
+        "com.apple.datamigrator.dz",
+        "com.apple.distributed_notifications@1v3",
+        "com.apple.fairplayd",
+        "com.apple.fairplayd.versioned",
+        "com.apple.fig.movie",
+        "com.apple.iaptransportd.xpc",
+        "com.apple.icfcallserver",
+        "com.apple.imagent.embedded.auth",
+        "com.apple.iohideventsystem",
+        "com.apple.itunescloudd.aps",
+        "com.apple.itunescloudd.aps.demo",
+        "com.apple.itunescloudd.aps.dev",
+        "com.apple.itunescloudd.xpc",
+        "com.apple.itunesstored.aps",
+        "com.apple.itunesstored.aps.dev",
+        "com.apple.itunesstored.xpc",
+        "com.apple.locationd.registration",
+        "com.apple.locationd.simulation",
+        "com.apple.locationd.spi",
+        "com.apple.locationd.synchronous",
+        "com.apple.lockdown.host_watcher",
+        "com.apple.lsd",
+        "com.apple.mDNSResponder",
+        "com.apple.mDNSResponderHelper",
+        "com.apple.managedconfiguration.profiled",
+        "com.apple.managedconfiguration.profiled.public",
+        "com.apple.managedconfiguration.profiled.unlock",
+        "com.apple.mediaserverd",
+        "com.apple.mediastream.mstreamd",
+        "com.apple.mediastream.mstreamd-nowake",
+        "com.apple.mediastream.mstreamd.push-dev",
+        "com.apple.mediastream.mstreamd.push-prod",
+        "com.apple.mediastream.mstreamd.sharing.push-dev",
+        "com.apple.mediastream.mstreamd.sharing.push-prod",
+        "com.apple.mediastream.sharing",
+        "com.apple.mediastream.sharing-nowake",
+        "com.apple.mobile.accessory_device_arbitration",
+        "com.apple.mobile.audio_device_arbitration",
+        "com.apple.mobile.deleted",
+        "com.apple.mobile.installd",
+        "com.apple.mobile.keybagd",
+        "com.apple.mobile.ptp_device_arbitration",
+        "com.apple.mobile.softwareupdated",
+        "com.apple.mobile.storage_mounter",
+        "com.apple.mobile.storage_mounter_buddy",
+        "com.apple.mobile.usb_device_arbitration",
+        "com.apple.mobile.vendor_device_arbitration",
+        "com.apple.mobileassetd",
+        "com.apple.mobilecheckpoint.checkpointd",
+        "com.apple.mobilemail",
+        "com.apple.mobilemail.UIKit.migserver",
+        "com.apple.mobilemail.services.xpc",
+        "com.apple.mobilephone",
+        "com.apple.mobilephone.UIKit.migserver",
+        "com.apple.mobilephone.migserver",
+        "com.apple.network.EAPOLController",
+        "com.apple.network.IPConfiguration",
+        "com.apple.networkd",
+        "com.apple.networkd_privileged",
+        "com.apple.networking.captivenetworksupport",
+        "com.apple.passd.aps",
+        "com.apple.passd.library",
+        "com.apple.purplebuddy",
+        "com.apple.purplebuddy.UIKit.migserver",
+        "com.apple.securityd",
+        "com.apple.softwareupdateservicesd",
+        "com.apple.springboard",
+        "com.apple.springboard.UIKit.migserver",
+        "com.apple.springboard.alerts",
+        "com.apple.springboard.backgroundappservices",
+        "com.apple.springboard.blockableservices",
+        "com.apple.springboard.carditemscontroller",
+        "com.apple.springboard.icongeneration",
+        "com.apple.springboard.remotenotifications",
+        "com.apple.springboard.services",
+        "com.apple.springboard.watchdogserver",
+        "com.apple.syncdefaultsd",
+        "com.apple.system.logger",
+        "com.apple.system.notification_center",
+        "com.apple.tccd",
+        "com.apple.timed.xpc",
+        "com.apple.unfreed",
+        "com.apple.videoconference.avconference",
+        "com.apple.videoconference.camera",
+        "com.apple.voiced",
+        "com.apple.wifi.manager"
+      ],
+      "images": {
+        "/Applications/MobileMail.app/MobileMail": 1,
+        "/Applications/MobilePhone.app/MobilePhone": 1,
+        "/Applications/Setup.app/Setup": 1,
+        "/Applications/kbd.app/kbd": 1,
+        "/System/Library/CoreServices/AppleIDAuthAgent": 1,
+        "/System/Library/CoreServices/DumpPanic": 1,
+        "/System/Library/CoreServices/MobileStorageMounter.app/MobileStorageMounter": 1,
+        "/System/Library/CoreServices/OTACrashCopier": 1,
+        "/System/Library/CoreServices/SpringBoard.app/SpringBoard": 1,
+        "/System/Library/CoreServices/USBDeviceArbitrator.app/USBDeviceArbitrator": 1,
+        "/System/Library/CoreServices/powerd.bundle/powerd": 1,
+        "/System/Library/CoreServices/prdaily": 1,
+        "/System/Library/Frameworks/Accounts.framework/accountsd": 1,
+        "/System/Library/Frameworks/AddressBook.framework/Support/ABDatabaseDoctor": 1,
+        "/System/Library/Frameworks/AssetsLibrary.framework/Support/assetsd": 1,
+        "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter": 1,
+        "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterMobileHelper": 1,
+        "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterRootHelper": 2,
+        "/System/Library/Frameworks/EventKit.framework/Support/calaccessd": 1,
+        "/System/Library/Frameworks/PassKit.framework/passd": 2,
+        "/System/Library/Frameworks/SystemConfiguration.framework/SCHelper": 1,
+        "/System/Library/PrivateFrameworks/AggregateDictionary.framework/Support/aggregated": 1,
+        "/System/Library/PrivateFrameworks/ApplePushService.framework/apsd": 1,
+        "/System/Library/PrivateFrameworks/AssistantServices.framework/assistantd": 1,
+        "/System/Library/PrivateFrameworks/DataMigration.framework/Support/DataMigrator": 1,
+        "/System/Library/PrivateFrameworks/HomeSharing.framework/Support/itunescloudd": 1,
+        "/System/Library/PrivateFrameworks/IAP.framework/Support/iaptransportd": 1,
+        "/System/Library/PrivateFrameworks/IMCore.framework/imagent.app/imagent": 1,
+        "/System/Library/PrivateFrameworks/ManagedConfiguration.framework/Support/profiled": 2,
+        "/System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted": 1,
+        "/System/Library/PrivateFrameworks/MediaStream.framework/Support/mstreamd": 1,
+        "/System/Library/PrivateFrameworks/MobileAccessoryUpdater.framework/Resources/fud": 1,
+        "/System/Library/PrivateFrameworks/MobileBackup.framework/backupd": 2,
+        "/System/Library/PrivateFrameworks/MobileSoftwareUpdate.framework/Versions/A/Resources/softwareupdated": 1,
+        "/System/Library/PrivateFrameworks/SoftwareUpdateServices.framework/Support/softwareupdateservicesd": 1,
+        "/System/Library/PrivateFrameworks/SyncedDefaults.framework/Support/syncdefaultsd": 1,
+        "/System/Library/PrivateFrameworks/TCC.framework/tccd": 1,
+        "/System/Library/PrivateFrameworks/VoiceServices.framework/Support/voiced": 1,
+        "/System/Library/PrivateFrameworks/WirelessDiagnostics.framework/Support/awdd": 1,
+        "/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored": 1,
+        "/bin/launchctl": 1,
+        "/usr/libexec/CrashHousekeeping": 1,
+        "/usr/libexec/UserEventAgent": 1,
+        "/usr/libexec/accessory_device_arbitrator": 1,
+        "/usr/libexec/atc": 1,
+        "/usr/libexec/atwakeup": 1,
+        "/usr/libexec/audio_device_arbitrator": 1,
+        "/usr/libexec/backboardd": 1,
+        "/usr/libexec/checkpointd": 1,
+        "/usr/libexec/configd": 1,
+        "/usr/libexec/deleted": 1,
+        "/usr/libexec/fseventsd": 1,
+        "/usr/libexec/installd": 1,
+        "/usr/libexec/keybagd": 1,
+        "/usr/libexec/locationd": 1,
+        "/usr/libexec/lockbot": 1,
+        "/usr/libexec/lockdownd": 1,
+        "/usr/libexec/lsd": 1,
+        "/usr/libexec/lskdd": 1,
+        "/usr/libexec/misd": 1,
+        "/usr/libexec/mobileassetd": 2,
+        "/usr/libexec/mtmergeprops": 1,
+        "/usr/libexec/networkd": 1,
+        "/usr/libexec/networkd_privileged": 1,
+        "/usr/libexec/ptp_device_arbitrator": 1,
+        "/usr/libexec/ptpd": 1,
+        "/usr/libexec/securityd": 2,
+        "/usr/libexec/timed": 1,
+        "/usr/libexec/vendor_device_arbitrator": 1,
+        "/usr/libexec/wifiFirmwareLoader": 1,
+        "/usr/sbin/BTServer": 1,
+        "/usr/sbin/daily": 1,
+        "/usr/sbin/distnoted": 1,
+        "/usr/sbin/fairplayd.N41": 1,
+        "/usr/sbin/filecoordinationd": 1,
+        "/usr/sbin/mDNSResponder": 1,
+        "/usr/sbin/mDNSResponderHelper": 1,
+        "/usr/sbin/mediaserverd": 1,
+        "/usr/sbin/notifyd": 1,
+        "/usr/sbin/syslogd": 1,
+        "/usr/sbin/wifid": 1
+      },
+      "signal_exits": [
+        "[process] exit pid=30 status=0 signal=11"
+      ],
+      "svc": 479559,
+      "cpu_ticks": 8468097331,
+      "peak_rss_kib": 4343988,
+      "minimum_available_kib": 10359020,
+      "fsck_seconds": 2.6873088979918975,
+      "springboard_seconds": 13.136862466984894,
+      "requests_151_seconds": 44.23255962898838,
+      "latency": {
+        "process-clone-memory": [
+          96,
+          70000,
+          100000,
+          150000,
+          146587,
+          0,
+          0,
+          0,
+          0
+        ],
+        "cpu-run-execute": [
+          134517,
+          190000,
+          1690000,
+          3600000,
+          177967841,
+          2,
+          2,
+          1,
+          1
+        ],
+        "runtime-host-events": [
+          117810,
+          40000,
+          120000,
+          260000,
+          38297815,
+          1,
+          1,
+          1,
+          0
+        ],
+        "kernel-event-poll": [
+          6332851,
+          10000,
+          10000,
+          10000,
+          2336265,
+          0,
+          0,
+          0,
+          0
+        ],
+        "kernel-event-delivery": [
+          59312,
+          10000,
+          50000,
+          130000,
+          6764024,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "cpu_phase_total_ns": {
+        "cpu-run-execute": 56653624402,
+        "kernel-event-poll": 2220584480,
+        "kernel-event-delivery": 788990890,
+        "runtime-host-events": 5732292084,
+        "runtime-kernel-commit": 1325645273
+      },
+      "rss_component_sample": {
+        "second": 69,
+        "rss_kib": 4342280,
+        "available_kib": 10629612,
+        "rss_anon_kib": 4217700,
+        "rss_file_kib": 70648,
+        "swap_kib": 0
+      },
+      "jit_translation_total_ns": 11432737241,
+      "jit_shared_committed": 1135067136,
+      "jit_cache_peak_bytes": 1393211560,
+      "timings": {
+        "command": [
+          "build/validation/product-build/ilemu",
+          "boot",
+          "--rootfs",
+          "build/validation/v3-3.5-lanes-rootfs",
+          "--device",
+          "iPhone5,1",
+          "--cores",
+          "2",
+          "--activation",
+          "activated",
+          "--network",
+          "isolated",
+          "--display",
+          "headless",
+          "--gles-backend",
+          "vulkan",
+          "--control-stdin",
+          "--jit-profile-mode",
+          "off",
+          "--jit-catalog-warming",
+          "no-enqueue",
+          "--perf-summary",
+          "--perf-cpu-phases",
+          "--output",
+          "/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/runs/v3-3.5-lanes.log"
+        ],
+        "returncode": 0,
+        "events": [
+          {
+            "seconds": 2.6873088979918975,
+            "line": "[process] vfork parent=2 child=3 bootstrap=1283"
+          },
+          {
+            "seconds": 11.787137970008189,
+            "line": "[display] scanout-owner pid=49"
+          },
+          {
+            "seconds": 13.136862466984894,
+            "line": "[process] spawn-setexec pid=64 parent=1 suspended=0 /System/Library/CoreServices/SpringBoard.app/SpringBoard argv=\"/System/Library/CoreServices/SpringBoard.app/SpringBoard\""
+          },
+          {
+            "seconds": 44.23255962898838,
+            "line": "151 unique bootstrap check-in requests"
+          }
+        ],
+        "elapsed_seconds": 121.52707765399828,
+        "memory_stop": false,
+        "peak_rss_kib": 4343988,
+        "memory_samples": [
+          {
+            "second": 0,
+            "rss_kib": 36384,
+            "available_kib": 14781840,
+            "rss_anon_kib": 11568,
+            "rss_file_kib": 24816,
+            "swap_kib": 0
+          },
+          {
+            "second": 1,
+            "rss_kib": 161432,
+            "available_kib": 14688792,
+            "rss_anon_kib": 134068,
+            "rss_file_kib": 27364,
+            "swap_kib": 0
+          },
+          {
+            "second": 2,
+            "rss_kib": 208512,
+            "available_kib": 14643952,
+            "rss_anon_kib": 181012,
+            "rss_file_kib": 27500,
+            "swap_kib": 0
+          },
+          {
+            "second": 3,
+            "rss_kib": 499708,
+            "available_kib": 14296856,
+            "rss_anon_kib": 422932,
+            "rss_file_kib": 54140,
+            "swap_kib": 0
+          },
+          {
+            "second": 4,
+            "rss_kib": 678308,
+            "available_kib": 14152120,
+            "rss_anon_kib": 600724,
+            "rss_file_kib": 54340,
+            "swap_kib": 0
+          },
+          {
+            "second": 5,
+            "rss_kib": 1036592,
+            "available_kib": 13776080,
+            "rss_anon_kib": 958072,
+            "rss_file_kib": 54484,
+            "swap_kib": 0
+          },
+          {
+            "second": 6,
+            "rss_kib": 1169708,
+            "available_kib": 13545740,
+            "rss_anon_kib": 1090768,
+            "rss_file_kib": 54484,
+            "swap_kib": 0
+          },
+          {
+            "second": 7,
+            "rss_kib": 1298924,
+            "available_kib": 13509152,
+            "rss_anon_kib": 1216088,
+            "rss_file_kib": 54484,
+            "swap_kib": 0
+          },
+          {
+            "second": 8,
+            "rss_kib": 1454828,
+            "available_kib": 13346932,
+            "rss_anon_kib": 1367468,
+            "rss_file_kib": 54484,
+            "swap_kib": 0
+          },
+          {
+            "second": 9,
+            "rss_kib": 1655972,
+            "available_kib": 13169296,
+            "rss_anon_kib": 1566104,
+            "rss_file_kib": 54612,
+            "swap_kib": 0
+          },
+          {
+            "second": 10,
+            "rss_kib": 1802920,
+            "available_kib": 12979824,
+            "rss_anon_kib": 1711872,
+            "rss_file_kib": 53516,
+            "swap_kib": 0
+          },
+          {
+            "second": 11,
+            "rss_kib": 1935200,
+            "available_kib": 12877576,
+            "rss_anon_kib": 1842988,
+            "rss_file_kib": 53580,
+            "swap_kib": 0
+          },
+          {
+            "second": 12,
+            "rss_kib": 2069900,
+            "available_kib": 12805868,
+            "rss_anon_kib": 1959948,
+            "rss_file_kib": 70264,
+            "swap_kib": 0
+          },
+          {
+            "second": 13,
+            "rss_kib": 2164560,
+            "available_kib": 12693488,
+            "rss_anon_kib": 2053284,
+            "rss_file_kib": 70264,
+            "swap_kib": 0
+          },
+          {
+            "second": 14,
+            "rss_kib": 2255828,
+            "available_kib": 12572376,
+            "rss_anon_kib": 2143404,
+            "rss_file_kib": 70264,
+            "swap_kib": 0
+          },
+          {
+            "second": 15,
+            "rss_kib": 2328444,
+            "available_kib": 12476712,
+            "rss_anon_kib": 2215204,
+            "rss_file_kib": 70264,
+            "swap_kib": 0
+          },
+          {
+            "second": 16,
+            "rss_kib": 2411120,
+            "available_kib": 12413400,
+            "rss_anon_kib": 2296512,
+            "rss_file_kib": 70252,
+            "swap_kib": 0
+          },
+          {
+            "second": 17,
+            "rss_kib": 2502380,
+            "available_kib": 12188592,
+            "rss_anon_kib": 2387288,
+            "rss_file_kib": 70252,
+            "swap_kib": 0
+          },
+          {
+            "second": 18,
+            "rss_kib": 2519492,
+            "available_kib": 12166624,
+            "rss_anon_kib": 2404296,
+            "rss_file_kib": 70252,
+            "swap_kib": 0
+          },
+          {
+            "second": 19,
+            "rss_kib": 2590604,
+            "available_kib": 12241304,
+            "rss_anon_kib": 2475344,
+            "rss_file_kib": 70252,
+            "swap_kib": 0
+          },
+          {
+            "second": 20,
+            "rss_kib": 2672928,
+            "available_kib": 12161228,
+            "rss_anon_kib": 2556984,
+            "rss_file_kib": 70372,
+            "swap_kib": 0
+          },
+          {
+            "second": 21,
+            "rss_kib": 2732176,
+            "available_kib": 12120044,
+            "rss_anon_kib": 2616136,
+            "rss_file_kib": 70372,
+            "swap_kib": 0
+          },
+          {
+            "second": 22,
+            "rss_kib": 2784984,
+            "available_kib": 12094880,
+            "rss_anon_kib": 2667672,
+            "rss_file_kib": 70372,
+            "swap_kib": 0
+          },
+          {
+            "second": 23,
+            "rss_kib": 2822932,
+            "available_kib": 12068304,
+            "rss_anon_kib": 2705348,
+            "rss_file_kib": 70372,
+            "swap_kib": 0
+          },
+          {
+            "second": 24,
+            "rss_kib": 2869508,
+            "available_kib": 11999836,
+            "rss_anon_kib": 2751780,
+            "rss_file_kib": 70372,
+            "swap_kib": 0
+          },
+          {
+            "second": 25,
+            "rss_kib": 2967648,
+            "available_kib": 11898384,
+            "rss_anon_kib": 2849200,
+            "rss_file_kib": 70408,
+            "swap_kib": 0
+          },
+          {
+            "second": 26,
+            "rss_kib": 3057324,
+            "available_kib": 11776356,
+            "rss_anon_kib": 2937132,
+            "rss_file_kib": 72136,
+            "swap_kib": 0
+          },
+          {
+            "second": 27,
+            "rss_kib": 3145368,
+            "available_kib": 11704096,
+            "rss_anon_kib": 3025044,
+            "rss_file_kib": 72112,
+            "swap_kib": 0
+          },
+          {
+            "second": 28,
+            "rss_kib": 3199140,
+            "available_kib": 11646060,
+            "rss_anon_kib": 3078572,
+            "rss_file_kib": 72112,
+            "swap_kib": 0
+          },
+          {
+            "second": 29,
+            "rss_kib": 3268684,
+            "available_kib": 11578372,
+            "rss_anon_kib": 3147704,
+            "rss_file_kib": 72112,
+            "swap_kib": 0
+          },
+          {
+            "second": 30,
+            "rss_kib": 3331168,
+            "available_kib": 11504308,
+            "rss_anon_kib": 3210172,
+            "rss_file_kib": 72112,
+            "swap_kib": 0
+          },
+          {
+            "second": 31,
+            "rss_kib": 3346720,
+            "available_kib": 11455328,
+            "rss_anon_kib": 3225652,
+            "rss_file_kib": 72112,
+            "swap_kib": 0
+          },
+          {
+            "second": 32,
+            "rss_kib": 3347632,
+            "available_kib": 11449592,
+            "rss_anon_kib": 3226376,
+            "rss_file_kib": 72112,
+            "swap_kib": 0
+          },
+          {
+            "second": 33,
+            "rss_kib": 3398116,
+            "available_kib": 11444708,
+            "rss_anon_kib": 3276012,
+            "rss_file_kib": 72112,
+            "swap_kib": 0
+          },
+          {
+            "second": 34,
+            "rss_kib": 3436288,
+            "available_kib": 11394624,
+            "rss_anon_kib": 3313740,
+            "rss_file_kib": 72112,
+            "swap_kib": 0
+          },
+          {
+            "second": 35,
+            "rss_kib": 3441980,
+            "available_kib": 11412348,
+            "rss_anon_kib": 3319316,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 36,
+            "rss_kib": 3480060,
+            "available_kib": 11363560,
+            "rss_anon_kib": 3357340,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 37,
+            "rss_kib": 3467880,
+            "available_kib": 11374204,
+            "rss_anon_kib": 3345008,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 38,
+            "rss_kib": 3514664,
+            "available_kib": 11332888,
+            "rss_anon_kib": 3391744,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 39,
+            "rss_kib": 3510788,
+            "available_kib": 11379852,
+            "rss_anon_kib": 3387816,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 40,
+            "rss_kib": 3487516,
+            "available_kib": 11387000,
+            "rss_anon_kib": 3364544,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 41,
+            "rss_kib": 3514648,
+            "available_kib": 11374884,
+            "rss_anon_kib": 3391552,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 42,
+            "rss_kib": 3555984,
+            "available_kib": 11347028,
+            "rss_anon_kib": 3432700,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 43,
+            "rss_kib": 3576360,
+            "available_kib": 11141268,
+            "rss_anon_kib": 3452940,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 44,
+            "rss_kib": 3630956,
+            "available_kib": 11074644,
+            "rss_anon_kib": 3507008,
+            "rss_file_kib": 72140,
+            "swap_kib": 0
+          },
+          {
+            "second": 45,
+            "rss_kib": 3658664,
+            "available_kib": 11162352,
+            "rss_anon_kib": 3536112,
+            "rss_file_kib": 70512,
+            "swap_kib": 0
+          },
+          {
+            "second": 46,
+            "rss_kib": 3703984,
+            "available_kib": 11113944,
+            "rss_anon_kib": 3580868,
+            "rss_file_kib": 70564,
+            "swap_kib": 0
+          },
+          {
+            "second": 47,
+            "rss_kib": 3749416,
+            "available_kib": 11118768,
+            "rss_anon_kib": 3626276,
+            "rss_file_kib": 70576,
+            "swap_kib": 0
+          },
+          {
+            "second": 48,
+            "rss_kib": 3766112,
+            "available_kib": 11084424,
+            "rss_anon_kib": 3642920,
+            "rss_file_kib": 70576,
+            "swap_kib": 0
+          },
+          {
+            "second": 49,
+            "rss_kib": 3772548,
+            "available_kib": 11322392,
+            "rss_anon_kib": 3649096,
+            "rss_file_kib": 70576,
+            "swap_kib": 0
+          },
+          {
+            "second": 50,
+            "rss_kib": 3759176,
+            "available_kib": 11339476,
+            "rss_anon_kib": 3635512,
+            "rss_file_kib": 70576,
+            "swap_kib": 0
+          },
+          {
+            "second": 51,
+            "rss_kib": 3787052,
+            "available_kib": 11318188,
+            "rss_anon_kib": 3663348,
+            "rss_file_kib": 70576,
+            "swap_kib": 0
+          },
+          {
+            "second": 52,
+            "rss_kib": 3823336,
+            "available_kib": 11251340,
+            "rss_anon_kib": 3699568,
+            "rss_file_kib": 70548,
+            "swap_kib": 0
+          },
+          {
+            "second": 53,
+            "rss_kib": 3888676,
+            "available_kib": 11196496,
+            "rss_anon_kib": 3764828,
+            "rss_file_kib": 70548,
+            "swap_kib": 0
+          },
+          {
+            "second": 54,
+            "rss_kib": 3919800,
+            "available_kib": 11160792,
+            "rss_anon_kib": 3795896,
+            "rss_file_kib": 70572,
+            "swap_kib": 0
+          },
+          {
+            "second": 55,
+            "rss_kib": 3957836,
+            "available_kib": 11136916,
+            "rss_anon_kib": 3833856,
+            "rss_file_kib": 70572,
+            "swap_kib": 0
+          },
+          {
+            "second": 56,
+            "rss_kib": 4035040,
+            "available_kib": 11055260,
+            "rss_anon_kib": 3911032,
+            "rss_file_kib": 70572,
+            "swap_kib": 0
+          },
+          {
+            "second": 57,
+            "rss_kib": 4072464,
+            "available_kib": 11025352,
+            "rss_anon_kib": 3948452,
+            "rss_file_kib": 70572,
+            "swap_kib": 0
+          },
+          {
+            "second": 58,
+            "rss_kib": 4123032,
+            "available_kib": 10843616,
+            "rss_anon_kib": 3999008,
+            "rss_file_kib": 70572,
+            "swap_kib": 0
+          },
+          {
+            "second": 59,
+            "rss_kib": 4189764,
+            "available_kib": 10735408,
+            "rss_anon_kib": 4065680,
+            "rss_file_kib": 70620,
+            "swap_kib": 0
+          },
+          {
+            "second": 60,
+            "rss_kib": 4216980,
+            "available_kib": 10714856,
+            "rss_anon_kib": 4092824,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 61,
+            "rss_kib": 4230024,
+            "available_kib": 10698020,
+            "rss_anon_kib": 4105808,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 62,
+            "rss_kib": 4269156,
+            "available_kib": 10653276,
+            "rss_anon_kib": 4144940,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 63,
+            "rss_kib": 4288752,
+            "available_kib": 10624008,
+            "rss_anon_kib": 4164448,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 64,
+            "rss_kib": 4323500,
+            "available_kib": 10563280,
+            "rss_anon_kib": 4199152,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 65,
+            "rss_kib": 4321768,
+            "available_kib": 10588036,
+            "rss_anon_kib": 4197388,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 66,
+            "rss_kib": 4330536,
+            "available_kib": 10662356,
+            "rss_anon_kib": 4206132,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 67,
+            "rss_kib": 4337104,
+            "available_kib": 10644284,
+            "rss_anon_kib": 4212700,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 68,
+            "rss_kib": 4342252,
+            "available_kib": 10630492,
+            "rss_anon_kib": 4217672,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 69,
+            "rss_kib": 4342280,
+            "available_kib": 10629612,
+            "rss_anon_kib": 4217700,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 70,
+            "rss_kib": 4296284,
+            "available_kib": 10669800,
+            "rss_anon_kib": 4171704,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 71,
+            "rss_kib": 4267412,
+            "available_kib": 10683896,
+            "rss_anon_kib": 4142832,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 72,
+            "rss_kib": 4219788,
+            "available_kib": 10721252,
+            "rss_anon_kib": 4095208,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 73,
+            "rss_kib": 4178716,
+            "available_kib": 10767972,
+            "rss_anon_kib": 4054132,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 74,
+            "rss_kib": 4157916,
+            "available_kib": 10786660,
+            "rss_anon_kib": 4033332,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 75,
+            "rss_kib": 4132292,
+            "available_kib": 10805836,
+            "rss_anon_kib": 4007708,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 76,
+            "rss_kib": 4132816,
+            "available_kib": 10806684,
+            "rss_anon_kib": 4008232,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 77,
+            "rss_kib": 4133132,
+            "available_kib": 10809024,
+            "rss_anon_kib": 4008548,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 78,
+            "rss_kib": 4103416,
+            "available_kib": 10838872,
+            "rss_anon_kib": 3978832,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 79,
+            "rss_kib": 4103420,
+            "available_kib": 10836088,
+            "rss_anon_kib": 3978836,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 80,
+            "rss_kib": 4103680,
+            "available_kib": 10836152,
+            "rss_anon_kib": 3979096,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 81,
+            "rss_kib": 4103712,
+            "available_kib": 10835648,
+            "rss_anon_kib": 3979128,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 82,
+            "rss_kib": 4078984,
+            "available_kib": 10860656,
+            "rss_anon_kib": 3954400,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 83,
+            "rss_kib": 4079000,
+            "available_kib": 10861436,
+            "rss_anon_kib": 3954416,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 84,
+            "rss_kib": 4079232,
+            "available_kib": 10857156,
+            "rss_anon_kib": 3954648,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 85,
+            "rss_kib": 4079240,
+            "available_kib": 10853076,
+            "rss_anon_kib": 3954656,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 86,
+            "rss_kib": 4041756,
+            "available_kib": 10884412,
+            "rss_anon_kib": 3917172,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 87,
+            "rss_kib": 4041768,
+            "available_kib": 10890124,
+            "rss_anon_kib": 3917184,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 88,
+            "rss_kib": 4041768,
+            "available_kib": 10863272,
+            "rss_anon_kib": 3917184,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 89,
+            "rss_kib": 4042296,
+            "available_kib": 10879184,
+            "rss_anon_kib": 3917708,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 90,
+            "rss_kib": 4042544,
+            "available_kib": 10879240,
+            "rss_anon_kib": 3917956,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 91,
+            "rss_kib": 4042544,
+            "available_kib": 10880320,
+            "rss_anon_kib": 3917956,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 92,
+            "rss_kib": 4042584,
+            "available_kib": 10906140,
+            "rss_anon_kib": 3917996,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 93,
+            "rss_kib": 4042584,
+            "available_kib": 10907540,
+            "rss_anon_kib": 3917996,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 94,
+            "rss_kib": 4042604,
+            "available_kib": 10909960,
+            "rss_anon_kib": 3918016,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 95,
+            "rss_kib": 4042948,
+            "available_kib": 10918596,
+            "rss_anon_kib": 3918360,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 96,
+            "rss_kib": 4043044,
+            "available_kib": 10915836,
+            "rss_anon_kib": 3918456,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 97,
+            "rss_kib": 4043048,
+            "available_kib": 10911288,
+            "rss_anon_kib": 3918460,
+            "rss_file_kib": 70648,
+            "swap_kib": 0
+          },
+          {
+            "second": 98,
+            "rss_kib": 4043000,
+            "available_kib": 10911784,
+            "rss_anon_kib": 3918460,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 99,
+            "rss_kib": 4043000,
+            "available_kib": 10914328,
+            "rss_anon_kib": 3918460,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 100,
+            "rss_kib": 4043000,
+            "available_kib": 10918716,
+            "rss_anon_kib": 3918460,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 101,
+            "rss_kib": 4043000,
+            "available_kib": 10916412,
+            "rss_anon_kib": 3918460,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 102,
+            "rss_kib": 4043036,
+            "available_kib": 10917052,
+            "rss_anon_kib": 3918496,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 103,
+            "rss_kib": 4043036,
+            "available_kib": 10921212,
+            "rss_anon_kib": 3918496,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 104,
+            "rss_kib": 4043036,
+            "available_kib": 10919072,
+            "rss_anon_kib": 3918496,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 105,
+            "rss_kib": 4043252,
+            "available_kib": 10919164,
+            "rss_anon_kib": 3918712,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 106,
+            "rss_kib": 4043252,
+            "available_kib": 10918808,
+            "rss_anon_kib": 3918712,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 107,
+            "rss_kib": 4043252,
+            "available_kib": 10920144,
+            "rss_anon_kib": 3918712,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 108,
+            "rss_kib": 4043252,
+            "available_kib": 10934308,
+            "rss_anon_kib": 3918712,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 109,
+            "rss_kib": 4043252,
+            "available_kib": 10933700,
+            "rss_anon_kib": 3918712,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 110,
+            "rss_kib": 4043824,
+            "available_kib": 10934520,
+            "rss_anon_kib": 3919284,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 111,
+            "rss_kib": 4043824,
+            "available_kib": 10936840,
+            "rss_anon_kib": 3919284,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 112,
+            "rss_kib": 4025804,
+            "available_kib": 10933012,
+            "rss_anon_kib": 3901264,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 113,
+            "rss_kib": 4025804,
+            "available_kib": 10952292,
+            "rss_anon_kib": 3901264,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 114,
+            "rss_kib": 4025804,
+            "available_kib": 10931100,
+            "rss_anon_kib": 3901264,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 115,
+            "rss_kib": 4025804,
+            "available_kib": 10930272,
+            "rss_anon_kib": 3901264,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 116,
+            "rss_kib": 4025888,
+            "available_kib": 10925064,
+            "rss_anon_kib": 3901348,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 117,
+            "rss_kib": 4025908,
+            "available_kib": 10924152,
+            "rss_anon_kib": 3901368,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 118,
+            "rss_kib": 4025908,
+            "available_kib": 10924868,
+            "rss_anon_kib": 3901368,
+            "rss_file_kib": 70600,
+            "swap_kib": 0
+          },
+          {
+            "second": 119,
+            "rss_kib": 4025912,
+            "available_kib": 10922764,
+            "rss_anon_kib": 3901368,
+            "rss_file_kib": 70604,
+            "swap_kib": 0
+          }
+        ],
+        "minimum_available_kib": 10359020
+      }
+    },
+    "per_lane_idle_ns": {
+      "0": {
+        "return_to_barrier_ns": 2661886221,
+        "post_run_commit_idle_ns": 568625454
+      },
+      "1": {
+        "return_to_barrier_ns": 2171469910,
+        "post_run_commit_idle_ns": 568625454
+      }
+    }
+  }
+}

@@ -72,6 +72,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1701,7 +1702,9 @@ struct KernelSharedState {
     // A delayed SETEXEC in an older background child cannot have been caused
     // by this physical gesture. Exact PID-owned handoffs remain independent.
     std::uint64_t pending_application_launch_incarnation_boundary { };
-    std::uint64_t next_process_incarnation { 1 };
+    // Allocated at the process-table boundary; touch enqueue samples the
+    // watermark without taking that boundary.
+    std::atomic<std::uint64_t> next_process_incarnation { 1 };
     std::uint32_t next_audit_identity_version { 1 };
     std::uint64_t next_foreground_transition_generation { 1 };
     // One active immutable observation is sufficient for the current
@@ -1934,6 +1937,9 @@ struct KernelSharedState {
     // boundary. Display callbacks outside that boundary use the
     // immutable view below.
     std::mutex process_table_mutex;
+    // Debug ownership is updated only while holding process_table_mutex.
+    // Keep the layout identical for assertion-enabled product-linked tests.
+    std::thread::id kernel_commit_owner;
     std::map<std::uint32_t, ProcessRecord> processes;
     std::atomic<std::shared_ptr<const ProcessDisplaySnapshot>>
         process_display_snapshot {
@@ -2296,7 +2302,8 @@ struct KernelSharedState {
     // routing observations; clock/timer deadlines, semaphore counts and
     // scheduler snapshots. IPC names use each namespace's lock; ports and
     // messages use their mqueue lock (namespace before port when nested).
-    // Process/identity registries and waitq use the serial kernel boundary.
+    // Process/identity registries and waitq use ProcessTableBoundary.
+    // Guest lanes execute in parallel; kernel dispatch in a commit window is serial.
     // Nested order: process_table_mutex -> DisplayState::mutex_ -> mach_mutex;
     // never call DisplayState methods while holding mach_mutex.
     std::mutex mach_mutex;

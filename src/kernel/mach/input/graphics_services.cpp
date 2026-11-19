@@ -21,6 +21,7 @@
 #include "kernel/graphics_services_input_abi.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_iokit_display.hpp"
+#include "kernel/process_table_boundary.hpp"
 #include "mach/mig_wire_abi.hpp"
 
 namespace ilemu::graphics_services_input {
@@ -1691,6 +1692,7 @@ void record_lock_wake_request(KernelSharedState& state)
 EnqueueResult enqueue_ringer_switch_change(
     KernelSharedState& state, bool active)
 {
+    const ProcessTableBoundary boundary { state };
     std::lock_guard lock { state.mach_mutex };
     const auto input_sequence = state.allocate_physical_input_sequence_locked();
     constexpr auto input_kind =
