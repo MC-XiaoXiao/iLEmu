@@ -15,10 +15,11 @@ namespace {
     constexpr auto page_size = AddressSpace64::page_size;
     constexpr auto page_mask = page_size - 1;
     constexpr auto address_limit = std::numeric_limits<std::uint64_t>::max();
-    // Keep anywhere allocations in the A7 user address range. Fixed system
-    // mappings may also occupy high addresses, including the Darwin commpage.
-    constexpr std::uint64_t allocation_base = 0x200000000;
-    constexpr std::uint64_t user_address_end = 0x8000000000;
+    // N51's 64-bit task maps end at 0x1a0000000. Start above the usual
+    // Mach-O __PAGEZERO and keep dyld's images representable in libobjc's
+    // compact isa pointer. Fixed system mappings include the high commpage.
+    constexpr std::uint64_t allocation_base = 0x1'0000'0000;
+    constexpr std::uint64_t user_address_end = 0x1'a000'0000;
     constexpr auto all_permissions = MemoryPermission::Read |
                                      MemoryPermission::Write |
                                      MemoryPermission::Execute;
