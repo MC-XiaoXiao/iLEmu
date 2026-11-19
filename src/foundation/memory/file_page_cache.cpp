@@ -37,6 +37,7 @@ namespace ilemu {
 namespace {
 
     std::atomic<std::uint64_t> global_shared_write_tracking_epoch { };
+    std::atomic<std::uint64_t> global_shared_execution_generation { };
     std::atomic<std::uint64_t> next_reservation_identity { 1 };
 
     [[nodiscard]] int open_file_descriptor(const std::filesystem::path& path)
@@ -1681,6 +1682,17 @@ std::uint64_t GuestPageBacking::shared_write_generation() const
     return shared_write_generation_.load(std::memory_order_acquire);
 }
 
+void GuestPageBacking::enable_shared_execution_tracking()
+{
+    shared_execution_tracking_.store(true, std::memory_order_release);
+    static_cast<void>(enable_shared_write_tracking());
+}
+
+std::uint64_t GuestPageBacking::shared_execution_generation() noexcept
+{
+    return global_shared_execution_generation.load(std::memory_order_acquire);
+}
+
 void GuestPageBacking::mark_shared_write()
 {
     if (!shared_write_tracking_enabled())
@@ -1692,6 +1704,9 @@ void GuestPageBacking::publish_shared_write() noexcept
 {
     static_cast<void>(
         shared_write_generation_.fetch_add(1, std::memory_order_release));
+    if (shared_execution_tracking_.load(std::memory_order_acquire))
+        global_shared_execution_generation.fetch_add(
+            1, std::memory_order_release);
 }
 
 bool GuestPageBacking::file_backed() const

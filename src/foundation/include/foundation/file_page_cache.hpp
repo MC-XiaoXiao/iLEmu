@@ -387,6 +387,8 @@ struct GuestPageBacking {
     [[nodiscard]] bool shared_write_tracking_enabled() const;
     [[nodiscard]] static std::uint64_t shared_write_tracking_epoch();
     [[nodiscard]] std::uint64_t shared_write_generation() const;
+    void enable_shared_execution_tracking();
+    [[nodiscard]] static std::uint64_t shared_execution_generation() noexcept;
     void mark_shared_write();
     // A firmware synchronization boundary can publish a completed range of
     // direct Guest writes once, without keeping every individual store on the
@@ -423,6 +425,7 @@ private:
     bool has_file_source_ { };
     bool shared_vnode_ { };
     std::atomic<bool> shared_write_tracking_ { };
+    std::atomic<bool> shared_execution_tracking_ { };
     std::atomic<std::uint64_t> shared_write_generation_ { };
 };
 
