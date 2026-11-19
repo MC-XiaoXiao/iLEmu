@@ -1767,7 +1767,42 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::memorystatus_control(
     const auto size = args[4];
     if (process_->effective_uid != 0)
         return ReturnValue::failure(error::operation_not_permitted);
-    if (size > status::maximum_buffer_size || command != status::get_priority_list)
+    if (size > status::maximum_buffer_size)
+        return ReturnValue::failure(error::invalid_argument);
+    if (command == status::set_priority_properties) {
+        const auto target_pid = static_cast<std::uint32_t>(args[1]);
+        const auto count = size / status::arm64_properties_size;
+        if (target_pid == 0 || buffer == 0 || count == 0 ||
+            size % status::arm64_properties_size != 0 ||
+            count > status::maximum_property_count)
+            return ReturnValue::failure(error::invalid_argument);
+        std::array<std::byte,
+            status::arm64_properties_size * status::maximum_property_count> bytes;
+        if (!memory_.copy_out(buffer, std::span { bytes }.first(size)))
+            return ReturnValue::failure(error::bad_address);
+
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto target = shared_state_->processes.find(target_pid);
+        if (target == shared_state_->processes.end() || target->second.exited)
+            return ReturnValue::failure(error::no_such_process);
+        for (std::size_t offset = 0; offset < size; offset += status::arm64_properties_size) {
+            auto priority = std::bit_cast<std::int32_t>(
+                mach_support::read_little_word(bytes, offset));
+            if (priority == -1)
+                priority = status::default_band;
+            else if (priority == -2 || priority == status::deferred_idle_priority)
+                priority = status::idle_priority;
+            else if (priority < status::idle_priority || priority > status::maximum_priority)
+                return ReturnValue::failure(error::invalid_argument);
+            const auto user_data_offset = offset + status::arm64_properties_user_data;
+            const auto user_data = std::uint64_t { mach_support::read_little_word(
+                bytes, user_data_offset + sizeof(std::uint32_t)) } << 32U |
+                mach_support::read_little_word(bytes, user_data_offset);
+            target->second.memory_status = { priority, user_data };
+        }
+        return { };
+    }
+    if (command != status::get_priority_list)
         return ReturnValue::failure(error::invalid_argument);
 
     struct PriorityEntry {
