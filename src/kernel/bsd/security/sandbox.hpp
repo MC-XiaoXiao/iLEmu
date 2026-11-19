@@ -45,7 +45,10 @@ enum class Enforcement : std::uint32_t {
     Iokit = 1U << 3U,
     Process = 1U << 4U,
     System = 1U << 5U,
+    VerifiedExecution = 1U << 6U,
 };
+
+void configure_arm64_enforcement_locked(KernelSharedState& state);
 
 [[nodiscard]] std::uint32_t enforce_locked(const KernelSharedState& state,
     std::uint32_t subject, const Request& request);

@@ -43,7 +43,8 @@ namespace {
         static_cast<std::uint32_t>(Enforcement::MachAndIpc) |
         static_cast<std::uint32_t>(Enforcement::Iokit) |
         static_cast<std::uint32_t>(Enforcement::Process) |
-        static_cast<std::uint32_t>(Enforcement::System);
+        static_cast<std::uint32_t>(Enforcement::System) |
+        static_cast<std::uint32_t>(Enforcement::VerifiedExecution);
 
     std::uint64_t read_slot(std::span<const std::byte> bytes, std::size_t index)
     {
@@ -211,6 +212,12 @@ std::uint32_t enforce(KernelSharedState& state, std::uint32_t subject,
     return enforce_locked(state, subject, request);
 }
 
+void configure_arm64_enforcement_locked(KernelSharedState& state)
+{
+    if (state.darwin_kernel_identity.build_version == "11A470a")
+        state.seatbelt_enforcement = required_enforcement;
+}
+
 std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t caller, std::uint64_t argument, const std::filesystem::path& rootfs)
 {
@@ -250,6 +257,9 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
         auto profile = load_ios7_mdns_profile(rootfs, *trust);
         if (!profile)
             return error::invalid_argument;
+        const auto execution = profile->decide({ .operation = "load-unsigned-code" });
+        if (execution == Decision::Unavailable)
+            return error::not_supported;
         const std::lock_guard lock { state.mach_mutex };
         const auto found = state.processes.find(caller);
         if (found == state.processes.end() || found->second.exited ||
@@ -258,6 +268,8 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
         if (found->second.seatbelt_profile ||
             (state.seatbelt_enforcement & required_enforcement) != required_enforcement)
             return error::operation_not_permitted;
+        if (execution == Decision::Deny)
+            memory.require_verified_execution(true);
         found->second.seatbelt_profile = std::move(profile);
         return 0;
     } catch (const std::bad_alloc&) {

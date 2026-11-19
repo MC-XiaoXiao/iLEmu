@@ -276,6 +276,7 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
     std::lock_guard lock { shared_state_->mach_mutex };
     if (shared_state_->device_product_type.empty()) {
         configure_kernel_display(*shared_state_, rootfs_, device_);
+        bsd::sandbox::configure_arm64_enforcement_locked(*shared_state_);
         shared_state_->device_product_type = device_.identity.product_type;
         shared_state_->device_board_config = device_.identity.board_config;
         shared_state_->device_hardware_model =
@@ -2153,8 +2154,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             if (operation == bsd::sandbox::register_container_operation)
                 return set_container_path(args[2]);
             if (operation == bsd::sandbox::named_profile_operation) {
-                return ReturnValue::failure(bsd::sandbox::install_named_arm64(
-                    memory_, *shared_state_, pid(), args[2], rootfs_));
+                const auto result = bsd::sandbox::install_named_arm64(
+                    memory_, *shared_state_, pid(), args[2], rootfs_);
+                if (result == 0)
+                    output_.line("[security] applied stock ARM64 Seatbelt profile mDNSResponder pid=" +
+                        std::to_string(pid()));
+                return ReturnValue::failure(result);
             }
             if (operation == bsd::sandbox::check_operation) {
                 const auto sender = sandbox_audit_senders_.find(current_thread_slot_);
