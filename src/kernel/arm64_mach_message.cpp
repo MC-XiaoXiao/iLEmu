@@ -16,6 +16,7 @@
 #include "mach/host/service_ports.hpp"
 #include "mach/support.hpp"
 #include "mach/task/exception_ports.hpp"
+#include "mach/task/registered_ports.hpp"
 #include "mach/task/semaphore.hpp"
 #include "mach/task/special_ports.hpp"
 #include "mach/transport/copyin_cleanup.hpp"
@@ -278,6 +279,10 @@ namespace {
         if (state.task_port_pids.contains(request.destination) &&
             task_mig::SpecialPorts::handles(id))
             return task_mig::SpecialPorts::dispatch_locked(
+                state, request.destination, request);
+        if (state.task_port_pids.contains(request.destination) &&
+            task_mig::RegisteredPorts::handles(id))
+            return task_mig::RegisteredPorts::dispatch_locked(
                 state, request.destination, request);
         if (state.task_port_pids.contains(request.destination) &&
             task_mig::Semaphore::handles(id))
