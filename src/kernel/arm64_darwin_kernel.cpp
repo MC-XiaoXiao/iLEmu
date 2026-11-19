@@ -1423,6 +1423,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { };
     case 2: // fork
     case 66: // vfork
+        if (const auto error = bsd::sandbox::enforce(
+                *shared_state_, pid(), { .operation = "process-fork" }))
+            return ReturnValue::failure(error);
         pending_fork_request_ = number == 2 ? Arm64ForkKind::Fork
                                              : Arm64ForkKind::Vfork;
         return { };
@@ -1692,6 +1695,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             number == 59 ? Arm64ProcessOperation::Exec
                          : Arm64ProcessOperation::Spawn,
             args, working_directory_);
+        if (result.request) {
+            if (const auto error = bsd::sandbox::enforce(
+                    *shared_state_, pid(), { .operation = "process-exec" }))
+                return ReturnValue::failure(error);
+            if (!result.request->replace) {
+                if (const auto error = bsd::sandbox::enforce(
+                        *shared_state_, pid(), { .operation = "process-fork" }))
+                    return ReturnValue::failure(error);
+            }
+        }
         pending_process_request_ = std::move(result.request);
         return ReturnValue::failure(result.error);
     }
@@ -1905,10 +1918,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                     : error::bad_address);
         }
         const auto operation = static_cast<std::uint32_t>(args[1]);
-        if (*policy == "Sandbox" &&
-            operation == bsd::sandbox::check_operation) {
-            return ReturnValue::failure(bsd::sandbox::check_arm64(
-                memory_, *shared_state_, process_->pid, args[2]));
+        if (*policy == "Sandbox") {
+            if (operation == bsd::sandbox::named_profile_operation) {
+                return ReturnValue::failure(bsd::sandbox::install_named_arm64(
+                    memory_, *shared_state_, pid(), args[2], rootfs_));
+            }
+            if (operation == bsd::sandbox::check_operation) {
+                const auto sender = sandbox_audit_senders_.find(current_thread_slot_);
+                const auto authenticated_senders = sender == sandbox_audit_senders_.end()
+                    ? std::span<const bsd::sandbox::AuditToken> { }
+                    : std::span<const bsd::sandbox::AuditToken> { sender->second };
+                return ReturnValue::failure(bsd::sandbox::check_arm64(
+                    memory_, *shared_state_, pid(), args[2], authenticated_senders));
+            }
         }
         output_.line("[security] unsupported arm64 mac_syscall policy=" +
                      *policy + " call=" + std::to_string(operation));

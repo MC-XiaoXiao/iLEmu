@@ -128,7 +128,7 @@ class KeyStore;
 class SurfaceTransportLease;
 class TaskSyscallCounters;
 class TaskVmEvents;
-namespace bsd::sandbox { class Extensions; }
+namespace bsd::sandbox { class Extensions; class SeatbeltProfile; }
 namespace bsd::kernel_control { struct Endpoint; }
 
 // Shared with the process table so remote setpgid is visible immediately.
@@ -829,6 +829,7 @@ struct KernelSharedState {
         Darwin11_0,
     };
     std::optional<PlatformTrustCache> platform_trust_cache;
+    std::uint32_t seatbelt_enforcement { };
     struct ProcessRecord {
         std::uint32_t parent_pid { };
         std::shared_ptr<ProcessMembership> membership { std::make_shared<ProcessMembership>() };
@@ -861,6 +862,7 @@ struct KernelSharedState {
         std::vector<std::byte> code_signature_entitlements;
         std::uint32_t code_signing_flags { };
         std::string code_signing_identity;
+        std::shared_ptr<const bsd::sandbox::SeatbeltProfile> seatbelt_profile;
         std::optional<CoreAnimationRemoteAbi> core_animation_remote_abi;
         DisplayOrientation display_orientation { DisplayOrientation::Portrait };
         ApplicationDisplay application_display;

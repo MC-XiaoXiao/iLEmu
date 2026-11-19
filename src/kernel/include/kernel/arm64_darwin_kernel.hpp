@@ -338,12 +338,14 @@ private:
     void collect_ready_socket_reads(std::vector<Arm64ThreadWake>& ready);
     ReturnValue kqueue();
     ReturnValue kevent(Cpu64& cpu, const Arguments& args, bool extended);
+    using SandboxAuditSenders = std::vector<std::array<std::uint32_t, 8>>;
     std::optional<std::uint32_t> receive_kevent_mach_message_locked(
         std::uint32_t receive_name, std::uint64_t address, std::uint64_t capacity,
-        std::uint32_t options, std::uint64_t& message_size);
+        std::uint32_t options, std::uint64_t& message_size,
+        SandboxAuditSenders* senders);
     ReturnValue collect_kevents(Kqueue& queue, std::uint64_t address,
         std::uint32_t capacity, std::uint64_t now, std::uint32_t frequency,
-        bool peek = false);
+        bool peek = false, std::uint32_t slot = 0);
     static constexpr int maximum_file_descriptors = 1024;
     enum class SelectInterest : std::size_t { Read, Write, Exception };
     struct SelectWait {
@@ -497,6 +499,7 @@ private:
         std::optional<std::uint64_t> deadline;
     };
     std::map<std::uint32_t, MachReceiveWait> mach_receive_waits_;
+    std::map<std::uint32_t, SandboxAuditSenders> sandbox_audit_senders_;
     struct ClockWait {
         std::uint64_t deadline;
         std::uint64_t wakeup_address;

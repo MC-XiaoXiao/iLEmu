@@ -341,7 +341,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     if (receipts != 0 || capacity == 0)
         return { .first = receipts };
     const auto result =
-        collect_kevents(kqueue, args[3], capacity, now, frequency);
+        collect_kevents(kqueue, args[3], capacity, now, frequency, false,
+            current_thread_slot_);
     if (result.error != 0 || result.first != 0 || deadline == now)
         return result;
     kevent_waits_.emplace(current_thread_slot_,
@@ -352,8 +353,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
     std::uint64_t address, std::uint32_t capacity, std::uint64_t now,
-    std::uint32_t frequency, bool peek)
+    std::uint32_t frequency, bool peek, std::uint32_t slot)
 {
+    auto* senders = !peek && pid() == 1U ? &sandbox_audit_senders_[slot] : nullptr;
+    if (senders)
+        senders->clear();
     const KeventWireFormat wire { queue.wire_format.value_or(WireFormat::Legacy64) };
     const bool extended = queue.wire_format == WireFormat::Extended64;
     const auto now_ns = convert_time(now, frequency, nanoseconds_per_second);
@@ -494,7 +498,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
             event.extension[1] = 0;
             const auto result = receive_kevent_mach_message_locked(ident,
                 note->extension[0], note->extension[1], note->filter_flags,
-                event.extension[1]);
+                event.extension[1], senders);
             if (!result) {
                 ++note;
                 continue;
@@ -504,8 +508,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
                 (note->filter_flags & receive_large_identity) == 0)
                 event.data = 0;
         }
-        if (!wire.write(memory_, address + count * wire.size(), event))
+        if (!wire.write(memory_, address + count * wire.size(), event)) {
+            if (senders)
+                senders->clear();
             return ReturnValue::failure(error::bad_address);
+        }
         ++count;
         if ((event.flags & event_one_shot) != 0) {
             note = queue.registrations.erase(note);
@@ -671,7 +678,7 @@ void Arm64DarwinKernel::collect_ready_kevents_locked(
         const auto queue = wait.queue.lock();
         const auto result =
             queue ? collect_kevents(*queue, wait.address, wait.capacity, now,
-                        wait.frequency)
+                        wait.frequency, false, slot)
                   : ReturnValue::failure(error::bad_file_descriptor);
         if (result.error == 0 && result.first == 0 &&
             (!wait.deadline || *wait.deadline > now)) {

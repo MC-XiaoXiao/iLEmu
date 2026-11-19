@@ -11,13 +11,17 @@
 #include "foundation/darwin_errno.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
+#include <utility>
 
 namespace ilemu::bsd::sandbox {
 namespace {
@@ -30,6 +34,35 @@ namespace {
     constexpr std::size_t maximum_operation_size = 256U;
     constexpr std::size_t maximum_path_size = 4096U;
     constexpr std::size_t maximum_policy_update_size = 1U << 20U;
+
+    // Legacy 32-bit declarations live above. Native ARM64 installs a
+    // signed firmware profile only after all execution scopes can check it.
+    constexpr std::uint32_t required_enforcement =
+        static_cast<std::uint32_t>(Enforcement::Vfs) |
+        static_cast<std::uint32_t>(Enforcement::Network) |
+        static_cast<std::uint32_t>(Enforcement::MachAndIpc) |
+        static_cast<std::uint32_t>(Enforcement::Iokit) |
+        static_cast<std::uint32_t>(Enforcement::Process) |
+        static_cast<std::uint32_t>(Enforcement::System);
+
+    std::uint64_t read_slot(std::span<const std::byte> bytes, std::size_t index)
+    {
+        constexpr std::size_t width = sizeof(std::uint64_t);
+        std::uint64_t value = 0;
+        for (std::size_t byte = 0; byte < width; ++byte) {
+            value |= std::to_integer<std::uint64_t>(bytes[index * width + byte])
+                << (byte * 8U);
+        }
+        return value;
+    }
+
+    bool code_identity(const KernelSharedState::ProcessRecord& process,
+        std::string_view expected)
+    {
+        constexpr std::uint32_t code_signing_valid = 1U;
+        return (process.code_signing_flags & code_signing_valid) != 0U &&
+            process.code_signing_identity == expected;
+    }
 
 } // namespace
 
@@ -147,73 +180,185 @@ CallResult dispatch(AddressSpace& memory, DarwinVersion version,
     return CallResult::Success;
 }
 
-std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
-    std::uint32_t caller, std::uint64_t argument)
+std::shared_ptr<const SeatbeltProfile> active_profile(
+    KernelSharedState& state, std::uint32_t subject)
+{
+    const std::lock_guard lock { state.mach_mutex };
+    const auto found = state.processes.find(subject);
+    return found == state.processes.end() ? nullptr : found->second.seatbelt_profile;
+}
+
+std::uint32_t evaluate(const std::shared_ptr<const SeatbeltProfile>& profile,
+    const Request& request)
+{
+    return !profile || profile->decide(request) == Decision::Allow
+        ? 0U : darwin::error::operation_not_permitted;
+}
+
+std::uint32_t enforce_locked(const KernelSharedState& state, std::uint32_t subject,
+    const Request& request)
+{
+    const auto found = state.processes.find(subject);
+    if (found == state.processes.end() || found->second.exited)
+        return darwin::error::no_such_process;
+    return evaluate(found->second.seatbelt_profile, request);
+}
+
+std::uint32_t enforce(KernelSharedState& state, std::uint32_t subject,
+    const Request& request)
+{
+    const std::lock_guard lock { state.mach_mutex };
+    return enforce_locked(state, subject, request);
+}
+
+std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t caller, std::uint64_t argument, const std::filesystem::path& rootfs)
 {
     namespace error = darwin::error;
-    constexpr std::size_t slot_size = sizeof(std::uint64_t);
-    constexpr std::size_t darwin_path_max = 1024U;
-    constexpr std::uint64_t check_flags_mask = 3U;
-    // iOS 7 libsystem_sandbox supplies six 64-bit slots on ARM64:
-    // verdict pointer, signed PID, operation name, filter, filter value, flags.
-    std::array<std::byte, request_word_count * slot_size> raw;
-    if (argument == 0U || !memory.copy_out(argument, raw))
+    constexpr std::size_t name_limit = 1024;
+    std::array<std::byte, 3 * sizeof(std::uint64_t)> raw;
+    if (argument == 0 || !memory.copy_out(argument, raw))
         return error::bad_address;
-    const auto slot = [&](std::size_t index) {
-        std::uint64_t value = 0;
-        for (std::size_t byte = 0; byte < slot_size; ++byte) {
-            value |=
-                std::to_integer<std::uint64_t>(raw[index * slot_size + byte])
-                << (byte * 8U);
-        }
-        return value;
-    };
-    const auto verdict_address = slot(0);
-    const auto raw_pid = slot(1);
-    const auto operation_address = slot(2);
-    const auto filter = slot(3);
-    const auto path_address = slot(4);
-    if (raw_pid == 0 || raw_pid > std::numeric_limits<std::int32_t>::max() ||
-        (slot(5) & ~check_flags_mask) != 0U)
+    const auto name_address = read_slot(raw, 0);
+    const auto name = memory.read_c_string(name_address, name_limit);
+    if (!name)
+        return error::bad_address;
+    if (name->empty() || read_slot(raw, 1) != 0 || read_slot(raw, 2) != 0)
         return error::invalid_argument;
-    if (filter != path_filter)
-        return error::not_supported;
+    if (*name != "mDNSResponder")
+        return error::no_syscall;
+
+    std::uint32_t generation;
+    try {
+        std::optional<PlatformTrustCache> trust;
+        {
+            const std::lock_guard lock { state.mach_mutex };
+            const auto found = state.processes.find(caller);
+            if (found == state.processes.end() || found->second.exited)
+                return error::no_such_process;
+            if ((state.seatbelt_enforcement & required_enforcement) !=
+                    required_enforcement ||
+                state.darwin_kernel_identity.build_version != "11A470a" ||
+                !state.platform_trust_cache)
+                return error::no_syscall;
+            if (found->second.seatbelt_profile ||
+                !code_identity(found->second, "com.apple.mDNSResponder"))
+                return error::operation_not_permitted;
+            generation = found->second.audit_identity_version;
+            trust = state.platform_trust_cache;
+        }
+        auto profile = load_ios7_mdns_profile(rootfs, *trust);
+        if (!profile)
+            return error::invalid_argument;
+        const std::lock_guard lock { state.mach_mutex };
+        const auto found = state.processes.find(caller);
+        if (found == state.processes.end() || found->second.exited ||
+            found->second.audit_identity_version != generation)
+            return error::no_such_process;
+        if (found->second.seatbelt_profile ||
+            (state.seatbelt_enforcement & required_enforcement) != required_enforcement)
+            return error::operation_not_permitted;
+        found->second.seatbelt_profile = std::move(profile);
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return error::no_memory;
+    } catch (const std::exception&) {
+        return error::invalid_argument;
+    }
+}
+
+std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t caller, std::uint64_t argument,
+    std::span<const AuditToken> authenticated_senders)
+{
+    namespace error = darwin::error;
+    constexpr std::size_t darwin_path_max = 1024;
+    constexpr std::uint64_t global_name_filter = 6;
+    constexpr std::uint64_t local_name_filter = 7;
+    constexpr std::uint64_t check_flags_mask = 3;
+    // The guest submits a verdict pointer, PID, operation, filter,
+    // filter argument and flags in six 64-bit slots.
+    std::array<std::byte, request_word_count * sizeof(std::uint64_t)> raw;
+    if (argument == 0 || !memory.copy_out(argument, raw))
+        return error::bad_address;
+    const auto verdict_address = read_slot(raw, 0);
+    const auto raw_pid = read_slot(raw, 1);
+    const auto operation_address = read_slot(raw, 2);
+    const auto filter = read_slot(raw, 3);
+    const auto filter_argument_address = read_slot(raw, 4);
+    if (raw_pid == 0 || raw_pid > std::numeric_limits<std::int32_t>::max() ||
+        (read_slot(raw, 5) & ~check_flags_mask) != 0)
+        return error::invalid_argument;
     const auto operation =
         memory.read_c_string(operation_address, maximum_operation_size);
     if (!operation)
         return memory.accessible(operation_address, maximum_operation_size,
                    MemoryPermission::Read)
-                   ? error::name_too_long
-                   : error::bad_address;
+                   ? error::name_too_long : error::bad_address;
     if (operation->empty())
         return error::invalid_argument;
-    if (*operation != "file-read-data")
+
+    const bool named_operation = *operation == "mach-lookup" ||
+                                 *operation == "mach-register";
+    const bool launchd_operation = named_operation || *operation == "job-creation";
+    const bool file_query = filter == path_filter && *operation == "file-read-data";
+    if (!launchd_operation && !file_query)
         return error::not_supported;
-    const auto path = memory.read_c_string(path_address, darwin_path_max);
-    if (!path)
-        return memory.accessible(
-                   path_address, darwin_path_max, MemoryPermission::Read)
-                   ? error::name_too_long
-                   : error::bad_address;
-    if (path->empty())
-        return error::invalid_argument;
+
+    std::optional<std::string> argument_text;
+    if (file_query || (named_operation &&
+            (filter == global_name_filter || filter == local_name_filter))) {
+        argument_text = memory.read_c_string(filter_argument_address, darwin_path_max);
+        if (!argument_text)
+            return memory.accessible(filter_argument_address, darwin_path_max,
+                       MemoryPermission::Read)
+                       ? error::name_too_long : error::bad_address;
+        if (argument_text->empty())
+            return error::invalid_argument;
+    }
 
     const auto pid = static_cast<std::uint32_t>(raw_pid);
+    std::shared_ptr<const SeatbeltProfile> profile;
+    bool source_proved = pid == caller;
     {
         const std::lock_guard lock { state.mach_mutex };
         const auto subject = state.processes.find(pid);
         if (subject == state.processes.end() || subject->second.exited)
             return error::no_such_process;
-        if (pid != caller)
-            return error::operation_not_permitted;
+        profile = subject->second.seatbelt_profile;
+        if (!source_proved) {
+            const auto manager = state.processes.find(caller);
+            if (!launchd_operation || caller != 1U ||
+                manager == state.processes.end() || manager->second.exited ||
+                manager->second.effective_uid != 0 ||
+                !code_identity(manager->second, "com.apple.launchd"))
+                return file_query ? error::operation_not_permitted : error::not_supported;
+            // launchd extracts the PID from its Mach trailer before making
+            // sandbox_check. Only the matching kernel-delivered generation
+            // proves that this is the subject whose request it is servicing.
+            source_proved = std::ranges::any_of(authenticated_senders,
+                [&](const AuditToken& token) {
+                    return token[5] == pid &&
+                        token[7] == subject->second.audit_identity_version;
+                });
+        }
     }
+    if (!profile && !file_query)
+        return error::not_supported;
 
-    // The guest record carries no evaluated exec-time Seatbelt label. Path
-    // existence and unsigned entitlement data cannot establish permission.
-    // A nonzero verdict fails closed in libsystem_sandbox even when callers
-    // distinguish policy denial from an unsupported syscall.
-    constexpr std::uint64_t denied = 1U;
-    return memory.write64(verdict_address, denied) ? 0U : error::bad_address;
+    auto verdict = Decision::Deny;
+    if (profile && source_proved && !file_query) {
+        Request request { .operation = *operation };
+        if (named_operation && filter == global_name_filter)
+            request.global_name = *argument_text;
+        else if (named_operation && filter == local_name_filter)
+            request.global_name = std::string_view {};
+        verdict = profile->decide(request);
+    }
+    // launchd recognizes a positive denial verdict. An unevaluable active
+    // policy must be represented as a denial rather than an errno fallback.
+    return memory.write64(verdict_address, verdict == Decision::Allow ? 0U : 1U)
+        ? 0U : error::bad_address;
 }
 
 } // namespace ilemu::bsd::sandbox

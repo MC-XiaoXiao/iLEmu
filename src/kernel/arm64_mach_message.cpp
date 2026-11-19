@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "bsd/security/sandbox.hpp"
 #include "clock/server.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
@@ -919,7 +920,8 @@ namespace {
         std::uint64_t address, std::uint32_t capacity, std::uint32_t options,
         std::uint32_t timeout,
         KernelSharedState::MachReceiveWaiters::Ticket* ticket = nullptr,
-        std::uint64_t* message_size = nullptr)
+        std::uint64_t* message_size = nullptr,
+        std::vector<bsd::sandbox::AuditToken>* senders = nullptr)
     {
         using WaitState = KernelSharedState::MachReceiveWaiters::State;
         if (ticket) {
@@ -1041,6 +1043,16 @@ namespace {
         if (!memory.copy_to_user(address, received->bytes))
             return finish(receive_invalid_data);
         mappings.commit();
+        const auto trailer =
+            (options >> trailer_elements_shift) & trailer_elements_mask;
+        if (senders && trailer >= trailer_audit && message.sender_pid != 0 &&
+            message.sender_audit_token[5] == message.sender_pid) {
+            try {
+                senders->push_back(message.sender_audit_token);
+            } catch (const std::bad_alloc&) {
+                // Copyout completed. A later query can only deny without proof.
+            }
+        }
         return finish(0);
     }
 
@@ -1056,7 +1068,7 @@ struct Arm64DarwinKernel::MachSendWait {
 
 std::optional<std::uint32_t> Arm64DarwinKernel::receive_kevent_mach_message_locked(
     std::uint32_t receive_name, std::uint64_t address, std::uint64_t capacity,
-    std::uint32_t options, std::uint64_t& message_size)
+    std::uint32_t options, std::uint64_t& message_size, SandboxAuditSenders* senders)
 {
     constexpr std::uint32_t trailer_mask = 0xff00'0000U;
     const auto receive_options =
@@ -1064,7 +1076,7 @@ std::optional<std::uint32_t> Arm64DarwinKernel::receive_kevent_mach_message_lock
         option_receive_timeout;
     const auto result = receive_message(*shared_state_, memory_, process_->pid,
         receive_name, address, static_cast<std::uint32_t>(capacity),
-        receive_options, 0, nullptr, &message_size);
+        receive_options, 0, nullptr, &message_size, senders);
     return result == receive_timed_out ? std::nullopt : result;
 }
 
@@ -1116,12 +1128,16 @@ std::optional<std::uint32_t> Arm64DarwinKernel::begin_mach_receive_locked(
     const auto options = static_cast<std::uint32_t>(args[1]);
     if ((options & option_receive) == 0)
         return 0;
+    auto* senders = pid() == 1U ? &sandbox_audit_senders_[slot] : nullptr;
+    if (senders)
+        senders->clear();
     const auto timeout = static_cast<std::uint32_t>(args[5]);
     const auto address = trap == 32 && args[7] != 0 ? args[7] : args[0];
     const auto name = static_cast<std::uint32_t>(args[4]);
     const auto capacity = static_cast<std::uint32_t>(args[3]);
     if (const auto result = receive_message(*shared_state_, memory_,
-            process_->pid, name, address, capacity, options, timeout))
+            process_->pid, name, address, capacity, options, timeout,
+            nullptr, nullptr, senders))
         return *result;
 
     const auto object =
@@ -1224,9 +1240,10 @@ void Arm64DarwinKernel::collect_ready_mach_messages_locked(
         std::optional<std::uint32_t> result = receive_port_changed;
         if (ticket) {
             const auto& receive = ticket->receive;
+            auto* senders = pid() == 1U ? &sandbox_audit_senders_[slot] : nullptr;
             result = receive_message(*shared_state_, memory_, process_->pid,
                 receive.receive_name, wait.address, receive.receive_size,
-                receive.options, 1, ticket);
+                receive.options, 1, ticket, nullptr, senders);
         }
         if (!result && wait.deadline && *wait.deadline <= now)
             result = receive_timed_out;
@@ -1247,6 +1264,7 @@ void Arm64DarwinKernel::collect_ready_mach_messages_locked(
 void Arm64DarwinKernel::clear_mach_waits()
 {
     const std::lock_guard lock { shared_state_->mach_mutex };
+    sandbox_audit_senders_.clear();
     if (!mach_send_waits_.empty()) {
         shared_state_->cancel_mach_sends_locked(process_->pid);
         mach_send_waits_.clear();

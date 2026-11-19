@@ -413,6 +413,11 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
     try {
         auto kernel = std::make_unique<Arm64DarwinKernel>(child_memory, output_,
             rootfs_, shared_state_, std::move(child), device_);
+        {
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            const auto& parent = shared_state_->processes.at(process_->pid);
+            shared_state_->processes.at(child_pid).seatbelt_profile = parent.seatbelt_profile;
+        }
         kernel->set_host_network_policy(network_policy_);
         files.exchange_with(*kernel);
         return { std::move(kernel), 0 };

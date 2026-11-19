@@ -8,6 +8,8 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
+
+#include "bsd/security/sandbox.hpp"
 #include "kernel/arm64_process_request.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/support.hpp"
@@ -344,6 +346,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_processes(
 
     const std::lock_guard lock { shared_state_->mach_mutex };
     const auto& processes = shared_state_->processes;
+    const auto sandbox_permits_target = [&](std::uint32_t target) {
+        return bsd::sandbox::enforce_locked(*shared_state_, process_->pid,
+            { .operation = "signal", .signal_self = target == process_->pid }) == 0;
+    };
     if (pid > 0) {
         const auto target_pid = static_cast<std::uint32_t>(pid);
         const auto target = processes.find(target_pid);
@@ -351,7 +357,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_processes(
             return ReturnValue::failure(error::no_such_process);
         if (target->second.exited)
             return { };
-        if (!can_signal(*process_, target_pid, target->second, signum))
+        if (!can_signal(*process_, target_pid, target->second, signum) ||
+            !sandbox_permits_target(target_pid))
             return ReturnValue::failure(error::operation_not_permitted);
         if (signum != 0)
             request.targets.push_back(target_pid);
@@ -368,7 +375,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_processes(
             group_exists = true;
             if (target_pid <= 1 || (!broadcast && process.exited) ||
                 (broadcast && !posix && target_pid == process_->pid) ||
-                !can_signal(*process_, target_pid, process, signum))
+                !can_signal(*process_, target_pid, process, signum) ||
+                !sandbox_permits_target(target_pid))
                 continue;
             permitted = true;
             if (signum != 0 && !process.exited)
@@ -413,6 +421,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::signal_thread(
     if (signum >= signal::count)
         return ReturnValue::failure(error::invalid_argument);
     const auto [target, slot] = *thread;
+    if (const auto error = bsd::sandbox::enforce(*shared_state_, pid(),
+            { .operation = "signal", .signal_self = target == pid() }))
+        return ReturnValue::failure(error);
     const auto available = target == pid() ? accepts_thread_signal(slot)
         : thread_signal_query_ && thread_signal_query_({ target, slot });
     if (!available)
@@ -486,6 +497,7 @@ void Arm64DarwinKernel::collect_ready_signal_suspends(
 void Arm64DarwinKernel::retire_thread_signals(std::uint32_t slot)
 {
     signals_.retire_thread(slot);
+    sandbox_audit_senders_.erase(slot);
     signal_suspends_.erase(slot);
     std::erase_if(signal_sources_,
         [slot](const auto& pending) { return pending.first.first == slot; });

@@ -6,13 +6,17 @@
 
 #pragma once
 
+#include "seatbelt_profile.hpp"
 #include "foundation/darwin_version.hpp"
+#include <array>
 #include <cstdint>
+#include <filesystem>
 
 namespace ilemu {
 
 class AddressSpace;
 class AddressSpace64;
+class PlatformTrustCache;
 struct KernelSharedState;
 
 namespace bsd::sandbox {
@@ -29,8 +33,36 @@ enum class CallResult {
     std::uint32_t operation, std::uint32_t argument);
 
 inline constexpr std::uint32_t check_operation = 2U;
+inline constexpr std::uint32_t named_profile_operation = 1U;
+
+using AuditToken = std::array<std::uint32_t, 8>;
+
+enum class Enforcement : std::uint32_t {
+    Vfs = 1U << 0U,
+    Network = 1U << 1U,
+    MachAndIpc = 1U << 2U,
+    Iokit = 1U << 3U,
+    Process = 1U << 4U,
+    System = 1U << 5U,
+};
+
+[[nodiscard]] std::uint32_t enforce_locked(const KernelSharedState& state,
+    std::uint32_t subject, const Request& request);
+[[nodiscard]] std::uint32_t enforce(KernelSharedState& state,
+    std::uint32_t subject, const Request& request);
+[[nodiscard]] std::shared_ptr<const SeatbeltProfile> active_profile(
+    KernelSharedState& state, std::uint32_t subject);
+[[nodiscard]] std::uint32_t evaluate(
+    const std::shared_ptr<const SeatbeltProfile>& profile, const Request& request);
+
 [[nodiscard]] std::uint32_t check_arm64(AddressSpace64& memory,
-    KernelSharedState& state, std::uint32_t caller, std::uint64_t argument);
+    KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
+    std::span<const AuditToken> authenticated_senders = { });
+[[nodiscard]] std::uint32_t install_named_arm64(AddressSpace64& memory,
+    KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
+    const std::filesystem::path& rootfs);
+[[nodiscard]] std::shared_ptr<const SeatbeltProfile> load_ios7_mdns_profile(
+    const std::filesystem::path& rootfs, const PlatformTrustCache& trust);
 
 } // namespace bsd::sandbox
 } // namespace ilemu
