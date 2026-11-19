@@ -15,6 +15,7 @@
 #include "foundation/rootfs_path_resolver.hpp"
 #include "kernel/arm64_commpage.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "kernel/kernel_clock.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "runtime/boot_options.hpp"
@@ -58,6 +59,15 @@ namespace {
             (ticks % counter_frequency) * nanoseconds_per_second /
             counter_frequency;
         return whole + std::min(fraction, maximum - whole);
+    }
+
+    std::uint64_t clock_deadline_ticks(std::uint64_t nanoseconds)
+    {
+        const auto seconds = nanoseconds / nanoseconds_per_second;
+        const auto fraction =
+            (nanoseconds % nanoseconds_per_second) * counter_frequency;
+        return seconds * counter_frequency +
+               (fraction + nanoseconds_per_second - 1U) / nanoseconds_per_second;
     }
 
     struct SupervisorCall {
@@ -231,6 +241,10 @@ namespace {
 
     void Arm64Session::wake_threads()
     {
+        {
+            std::lock_guard lock { shared_->mach_mutex };
+            deliver_due_clock_alarms_locked(*shared_, shared_->clock.now());
+        }
         for (auto& [pid, process] : processes_) {
             for (const auto& wake :
                 process->kernel->collect_ready_threads(clock_)) {
@@ -255,19 +269,25 @@ namespace {
     bool Arm64Session::advance_to_next_thread_deadline()
     {
         std::optional<std::uint64_t> earliest;
+        {
+            std::lock_guard lock { shared_->mach_mutex };
+            if (const auto alarm = next_clock_alarm_deadline_locked(*shared_))
+                earliest = clock_deadline_ticks(*alarm);
+        }
         for (const auto& [pid, process] : processes_) {
             if (const auto deadline = process->kernel->next_thread_deadline();
                 deadline && (!earliest || *earliest > *deadline)) {
                 earliest = deadline;
             }
         }
-        if (earliest && *earliest > clock_) {
+        const auto time_advanced = earliest && *earliest > clock_;
+        if (time_advanced) {
             scheduler_.advance_time(*earliest - clock_);
             clock_ = *earliest;
             shared_->clock.advance_to(counter_nanoseconds(clock_));
         }
         wake_threads();
-        return scheduler_.runnable_count() != 0;
+        return time_advanced || scheduler_.runnable_count() != 0;
     }
 
     std::uint32_t Arm64Session::spawn(Arm64Process& parent,

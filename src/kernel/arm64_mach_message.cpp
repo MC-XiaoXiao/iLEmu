@@ -4,6 +4,7 @@
 
 #include "kernel/arm64_darwin_kernel.hpp"
 
+#include "clock/server.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
@@ -306,6 +307,9 @@ namespace {
             return host_mig::Information::dispatch_locked(memory, state,
                 device.processor.topology.logical_cpu_count,
                 device.memory.usable_ram_bytes, request.destination, request);
+        if (const auto clock =
+                kernel_clock::Server::identify(request.destination, id))
+            return kernel_clock::Server::dispatch_locked(state, *clock, request);
         if (kernel_iokit::dispatch_arm64_display_locked(
                 memory, state, process, request))
             return 0;

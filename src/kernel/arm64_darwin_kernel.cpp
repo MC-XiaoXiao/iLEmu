@@ -731,6 +731,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             for (std::size_t index = 0; index < oid->size; ++index)
                 encode(numeric, 4 * index, oid->components[index]);
             value = std::span { numeric }.first(4 * oid->size);
+        } else {
+            if (output_.enabled("[arm64]"))
+                output_.line("[arm64] Unknown sysctl name " + name);
+            return ReturnValue::failure(error::no_entry);
         }
     } else if (args[4] != 0) {
         return ReturnValue::failure(error::operation_not_permitted);
