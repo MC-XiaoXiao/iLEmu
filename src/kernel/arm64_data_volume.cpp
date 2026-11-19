@@ -54,6 +54,19 @@ namespace {
         return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
     }
 
+    std::filesystem::path linked_descriptor_path(int descriptor)
+    {
+        std::error_code ec;
+        const auto target = std::filesystem::read_symlink(
+            std::filesystem::path { "/proc/self/fd" } / std::to_string(descriptor), ec);
+        struct stat opened { }, linked { };
+        if (ec || ::fstat(descriptor, &opened) != 0 ||
+            ::lstat(target.c_str(), &linked) != 0 ||
+            opened.st_dev != linked.st_dev || opened.st_ino != linked.st_ino)
+            return { };
+        return target;
+    }
+
     std::uint32_t file_error(int code = errno)
     {
         switch (code) {
@@ -335,17 +348,13 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_fd_locked(const SeatbeltLabel& l
 
     // The saved pathname may name a different vnode after rename or unlink.
     // Derive the current path from the open description and verify identity.
-    std::error_code ec;
-    const auto target = std::filesystem::read_symlink(
-        std::filesystem::path { "/proc/self/fd" } / std::to_string(descriptor), ec);
-    struct stat opened { }, linked { };
-    if (ec || ::fstat(descriptor, &opened) != 0 ||
-        ::lstat(target.c_str(), &linked) != 0 ||
-        opened.st_dev != linked.st_dev || opened.st_ino != linked.st_ino)
+    const auto target = linked_descriptor_path(descriptor);
+    if (target.empty())
         return error::operation_not_permitted;
     const auto metadata = guest_vnode_metadata_locked(target, true, descriptor);
-    return check_seatbelt_vnode(
-        label, operation, target, metadata ? metadata->mode : opened.st_mode);
+    if (!metadata)
+        return error::operation_not_permitted;
+    return check_seatbelt_vnode(label, operation, target, metadata->mode);
 }
 
 std::uint32_t Arm64DarwinKernel::check_guest_search_locked(
@@ -389,18 +398,40 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
 {
     using namespace darwin::extended_attribute;
     const bool writing = number == darwin::syscall::set_extended_attribute;
-    const bool listing = number == darwin::syscall::list_extended_attributes;
+    const bool descriptor_form = number == darwin::syscall::list_extended_attributes_fd;
+    const bool listing = descriptor_form ||
+                         number == darwin::syscall::list_extended_attributes;
     const auto options = static_cast<std::uint32_t>(args[listing ? 3U : 5U]);
-    const auto permitted_options = writing ? no_follow | create | replace : no_follow;
-    if ((options & ~permitted_options) != 0 ||
-        (options & (create | replace)) == (create | replace))
+    const auto forbidden = descriptor_form ? no_follow | no_security | no_default
+                         : writing         ? ~(no_follow | create | replace)
+                                           : ~no_follow;
+    if ((options & forbidden) != 0 ||
+        (writing && (options & (create | replace)) == (create | replace)))
         return ReturnValue::failure(error::invalid_argument);
     const bool follow = (options & no_follow) == 0;
-    const auto path = memory_.read_c_string(args[0], pathname_size);
-    if (!path)
-        return ReturnValue::failure(error::bad_address);
-    if (path->empty())
-        return ReturnValue::failure(error::no_entry);
+    std::optional<std::string> path;
+    const OpenFile* opened = nullptr;
+    if (descriptor_form) {
+        const auto fd = signed_word(args[0]);
+        const auto file = files_.find(fd);
+        if (console_fds_.contains(fd))
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (file == files_.end() || file->second.descriptor() < 0)
+            return ReturnValue::failure(valid_descriptor(fd)
+                    ? error::invalid_argument : error::bad_file_descriptor);
+        opened = &file->second;
+        const auto relative = opened->path.lexically_relative(rootfs_);
+        // Device vnodes have no HFS extended attributes. In particular, the
+        // raw partition descriptor points to a host backing image.
+        if (relative.empty() || *relative.begin() == "..")
+            return ReturnValue::failure(error::operation_not_permitted);
+    } else {
+        path = memory_.read_c_string(args[0], pathname_size);
+        if (!path)
+            return ReturnValue::failure(error::bad_address);
+        if (path->empty())
+            return ReturnValue::failure(error::no_entry);
+    }
     const auto hidden = [](std::string_view attribute) {
         return attribute.starts_with("hfsfuse.") ||
                attribute.starts_with("com.apple.system.");
@@ -420,24 +451,35 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     }
     const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
-    const auto host = resolve_guest_path(*path, follow);
+    const auto host = opened ? opened->path : resolve_guest_path(*path, follow);
     if (host.empty())
         return ReturnValue::failure(error::permission_denied);
-    if (const auto status = check_guest_search_locked(host))
-        return ReturnValue::failure(status);
-    const auto metadata = guest_vnode_metadata_locked(host, follow);
+    if (!opened) {
+        if (const auto status = check_guest_search_locked(host))
+            return ReturnValue::failure(status);
+    }
+    const auto descriptor = opened ? opened->descriptor() : -1;
+    const auto metadata = guest_vnode_metadata_locked(host, follow, descriptor);
     if (!metadata)
-        return ReturnValue::failure(error::no_entry);
-    if (const auto status = check_seatbelt_vnode(label,
-            writing ? "file-write-xattr" : "file-read-xattr", host, metadata->mode))
-        return ReturnValue::failure(status);
+        return ReturnValue::failure(opened ? file_error() : error::no_entry);
+    const auto operation = writing ? "file-write-xattr" : "file-read-xattr";
+    const auto denied = opened ? check_seatbelt_fd_locked(label, operation, *opened)
+                               : check_seatbelt_vnode(label, operation, host, metadata->mode);
+    if (denied)
+        return ReturnValue::failure(denied);
     if (writing && !writable_guest_path(host))
         return ReturnValue::failure(readonly_filesystem);
     if (!guest_vnode_allows(*metadata, writing ? W_OK : R_OK))
         return ReturnValue::failure(error::permission_denied);
 
     if (listing) {
-        const auto stored = hfs_metadata_.named_attributes(host, follow);
+        // Read attributes from the pinned vnode even when its original path
+        // has been replaced. A resource sidecar is usable only at a live link.
+        const auto linked = opened ? linked_descriptor_path(descriptor) : host;
+        const auto relative = linked.lexically_relative(rootfs_);
+        const auto stored = hfs_metadata_.named_attributes(
+            relative.empty() || *relative.begin() == ".." ? std::filesystem::path { } : linked,
+            follow, descriptor);
         std::set<std::string> names(stored.begin(), stored.end());
         const auto& overrides = shared_state_->hfs_named_attribute_overrides;
         if (const auto inode = overrides.find(metadata->host_identity);
@@ -968,7 +1010,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         shared_state_->advisory_file_locks->open(vnode, descriptor.get());
     static_cast<void>(descriptor.release());
     OpenFile opened { description, std::move(where),
-        guest.generic_string(), OpenFileStatusFlags { guest_flags },
+        guest.generic_string(),
+        OpenFileStatusFlags { guest_flags & ~darwin::fcntl_command::single_writer_status },
         (guest_flags & flags::close_on_exec) != 0 };
     if (lock_kind) {
         if (vnode == 0)

@@ -130,6 +130,8 @@ namespace fcntl_command {
     inline constexpr std::uint32_t get_protection_class = 63;
     inline constexpr std::uint32_t set_protection_class = 64;
     inline constexpr std::uint32_t duplicate_descriptor_close_on_exec = 67;
+    inline constexpr std::uint32_t single_writer = 76;
+    inline constexpr std::uint32_t single_writer_status = 0x0400'0000;
 } // namespace fcntl_command
 
 namespace ptrace_request {
@@ -445,6 +447,8 @@ namespace extended_attribute {
     inline constexpr std::uint32_t no_follow = 0x0001;
     inline constexpr std::uint32_t create = 0x0002;
     inline constexpr std::uint32_t replace = 0x0004;
+    inline constexpr std::uint32_t no_security = 0x0008;
+    inline constexpr std::uint32_t no_default = 0x0010;
     inline constexpr std::size_t maximum_name_length = 127;
     inline constexpr std::string_view finder_info_name {
         "com.apple.FinderInfo"

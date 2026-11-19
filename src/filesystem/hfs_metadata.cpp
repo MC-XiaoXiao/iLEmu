@@ -936,7 +936,7 @@ std::optional<std::vector<std::byte>> MetadataProvider::named_attribute(
 {
     if (name.empty() || name.size() > 127U)
         return std::nullopt;
-    if (name == "com.apple.ResourceFork") {
+    if (name == "com.apple.ResourceFork" && !path.empty()) {
         const auto sidecar = resource_sidecar(path);
         std::error_code error;
         if (std::filesystem::is_regular_file(

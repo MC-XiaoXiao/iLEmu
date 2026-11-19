@@ -779,6 +779,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
     if (operation == fcntl_command::set_record_lock ||
         operation == fcntl_command::set_record_lock_wait)
         return record_lock(fd, operation, args[2]);
+    if (operation == fcntl_command::single_writer) {
+        const auto file = files_.find(fd);
+        if (file == files_.end() || file->second.descriptor() < 0)
+            return ReturnValue::failure(error::bad_file_descriptor);
+        // FSINGLE_WRITER is a fileglob hint, also visible through F_GETFL.
+        // The backing filesystem handles its own write scheduling.
+        constexpr auto hint = fcntl_command::single_writer_status;
+        file->second.status_flags.replace(hint, args[2] != 0 ? hint : 0U);
+        return { };
+    }
     if (sockets_.contains(fd))
         return socket_fcntl(args);
     if (duplicating && kqueues_.contains(fd)) {
@@ -807,11 +817,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
     switch (static_cast<std::uint32_t>(args[1])) {
     case fcntl_command::get_status_flags:
         return { file.status_flags };
-    case fcntl_command::set_status_flags:
-        file.status_flags =
-            (file.status_flags & open_flag::access_mode) |
-            (static_cast<std::uint32_t>(args[2]) & open_flag::non_block);
+    case fcntl_command::set_status_flags: {
+        constexpr auto preserved = open_flag::access_mode |
+                                   fcntl_command::single_writer_status;
+        file.status_flags.replace(~preserved,
+            static_cast<std::uint32_t>(args[2]) & open_flag::non_block);
         return { };
+    }
     case fcntl_command::set_read_ahead:
     case fcntl_command::set_no_cache:
         return { };
@@ -2229,6 +2241,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case darwin::syscall::get_extended_attribute:
     case darwin::syscall::set_extended_attribute:
     case darwin::syscall::list_extended_attributes:
+    case darwin::syscall::list_extended_attributes_fd:
         return extended_attribute(number, args);
     case 242: // fsctl
         return filesystem_control(args);
