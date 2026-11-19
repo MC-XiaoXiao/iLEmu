@@ -337,5 +337,18 @@ int main()
         assert(memory.write32(0x6000U, receive_name & ~3U));
         ulock(a, true, receive_name & ~3U); check(a, 0U, 105U);
     }
+    // An abort AST belongs to its target even before that thread publishes
+    // its entry's continuation. Another thread's SVC return cannot consume it.
+    assert(!kernel.abort_thread(a, false, true));
+    assert(kernel.thread_abort_pending(0U) && !kernel.thread_abort_pending(1U));
+    kernel.complete_svc_return(b);
+    assert(kernel.thread_abort_pending(0U));
+    poll_entry(0U, fd, darwin::poll::in); poll(a, 1U, -1);
+    assert(waiting(a));
+    kernel.complete_svc_return(a);
+    check(a, 0U, darwin::error::interrupted);
+    assert(!kernel.thread_abort_pending(0U) && !waiting(a));
+    kernel.retire_thread_continuations(0U);
+    assert(!kernel.thread_abort_pending(0U));
     kernel.retire_waits(); std::filesystem::remove_all(fixture);
 }

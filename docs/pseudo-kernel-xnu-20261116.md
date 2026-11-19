@@ -296,3 +296,11 @@ ulock owner 和 wake-thread 解析使用现有 `MachNamespaceTable::lookup` 的 
 XNU 对照为 `sys_ulock.c::ulock_resolve_owner` 的当前 task thread capability 与 `ipc_object.c::ipc_object_translate` 的 space → object 顺序。保留的 guard 用于 IOKit/client、graphics/HID/foreground、bootstrap routing observation、clock/timer、semaphore count/selection 和调度快照，不能用来隐含保护进程表或 waitq。全部 40 个删除/替换点和 142 个保留点见 [锁清单](pseudo-kernel-v2-lock-audit.md)。本次全 `src/` 词法作用域检查：Mach guard 内直接 DisplayState 调用为 0；间接 display handler 仍在 Mach 作用域之外调用。
 
 验证：Release/IPO product link, Mach namespace/routes/mqueue/ports unit suite, and multiplex regression (ulock owner/targeted wake, stale/Receive-only rejection, thread-switch lookup with device lock already held) passed. Fresh 120s iPhone5,1 10A405 boot exited 0: 175 distinct check-ins, fork/vfork=94/4, spawn-setexec=89; fsck/SpringBoard/151=2.789/13.914/48.554s. No performance conclusion from this one run. 日志 `build/runs/goal-stage31-*`、`../runs/v2-stage31-final.*` 均为本机未入库路径。
+
+## V2 收尾：3.3 目标线程 abort AST
+
+删除跨线程 `pending_thread_aborts_` set，改由目标 `WaitRecord::abort_pending` 表示待处理 abort。生产者只置目标位，event delivery 和 SVC return 只查询当前 processor 的位；成功中断、无待处理 continuation、线程退休或 exec 清理时消费它。对应 XNU `thread_act.c::thread_abort/thread_abort_safely` 在目标 thread 的 sched_flags 上设置 TH_SFLAG_ABORT，而非每次 SVC 检查全 task 集合。所有访问仍在串行内核边界，无新增锁。`pending_bsd_entries_` 保留 ERESTART 的入口寄存器快照；`refresh_pending_event_processor_locked` 的 event 只由 continuation/HLE/exception 决定，快照集合不参与事件就绪判断。
+
+逐点清单（旧锁 → 新锁均为无局部锁 → 无局部锁，沿用串行内核边界）：`kernel.hpp:1402,1432,1443` 删除集合、补用途注释与目标位查询；`kernel.cpp:1139,1551,1565,2499` 分别清 exec 位和限制三个消费入口；`mach/thread/abort.cpp:33,46` 目标位生产/消费；`mach/thread/continuations.cpp:53` 线程退休清位。回归 `tests/kernel/multiplex_waits.cpp` 检查 entry 尚未发布 continuation 的 abort 能跨另一线程 SVC 保留，随后只中断目标 poll 并清位。
+
+验证：Release/IPO 产品链接及 multiplex 回归通过。120 秒 fresh iPhone5,1 10A405 boot exit=0，175 check-ins，fork/vfork=94/4，spawn=89；fsck/SpringBoard/151=3.157/14.106/48.873s。与 3.1 的 94/4 一致；此单轮只验证功能。`build/runs/goal-stage33-*`、`../runs/v2-stage33-final.*` 为本机路径。

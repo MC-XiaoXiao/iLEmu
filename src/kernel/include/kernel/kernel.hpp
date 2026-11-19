@@ -1399,7 +1399,7 @@ private:
     TaskMemoryShareQuery task_memory_share_query_;
     std::map<std::size_t, SchedulerYieldRequest> scheduler_yields_;
     std::map<std::size_t, XnuThreadId> scheduler_handoffs_;
-    std::set<std::size_t> pending_thread_aborts_;
+    // Saved BSD entry registers restore ERESTART; these are not wait/event state.
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
     std::map<std::size_t, std::uint64_t> last_delivered_graphics_inputs_;
     struct PendingUnixAccept {
@@ -1429,6 +1429,7 @@ private:
     std::vector<std::shared_ptr<PendingFileRename>> file_rename_effects_;
     struct WaitRecord : WaitNode {
         CompatibilityKernel* owner {};
+        bool abort_pending {};
         std::variant<std::monostate, PendingSemaphoreWait, PendingPsynchWait,
             PendingUlockWait, PendingWait, PendingFlock, PendingRecordLock,
             PendingTimer, PendingSignalWait, PendingProcessImage, FilePageFault,
@@ -1439,6 +1440,11 @@ private:
             PendingSocketRead, PendingRecvmsg> continuation;
     };
     std::vector<std::unique_ptr<WaitRecord>> thread_waits_;
+    [[nodiscard]] bool thread_abort_pending(std::size_t processor) const
+    {
+        return processor < thread_waits_.size() && thread_waits_[processor] &&
+            thread_waits_[processor]->abort_pending;
+    }
     WaitCompletionQueue wait_completions_;
     std::shared_ptr<HostCompletionQueue> host_completions_ {
         std::make_shared<HostCompletionQueue>() };

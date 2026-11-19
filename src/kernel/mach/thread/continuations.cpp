@@ -50,7 +50,8 @@ void CompatibilityKernel::retire_thread_continuations(std::size_t processor)
     scheduler_yields_.erase(processor);
     scheduler_handoffs_.erase(processor);
     pending_bsd_entries_.erase(processor);
-    pending_thread_aborts_.erase(processor);
+    if (processor < thread_waits_.size() && thread_waits_[processor])
+        thread_waits_[processor]->abort_pending = false;
 
     // Keep accepted host effects and process-wide descriptors alive.
     // Only retire the syscall continuation, not file_rename_effects_.

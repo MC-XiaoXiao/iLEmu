@@ -1136,7 +1136,9 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
     thread_ports_.emplace(processor_id, current_thread_port);
     last_delivered_graphics_inputs_.clear();
     disabled_thread_signals_.clear();
-    pending_thread_aborts_.clear();
+    for (auto& record : thread_waits_)
+        if (record)
+            record->abort_pending = false;
     pending_bsd_entries_.clear();
     cancel_thread_waits();
     {
@@ -1546,7 +1548,7 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
         delivered = !process_.exited &&
                     userland_hle_.complete_pending_call(cpu, process_.pid);
         if (delivered) {
-            if (!pending_thread_aborts_.empty())
+            if (thread_abort_pending(cpu.processor_id()))
                 static_cast<void>(complete_thread_abort(cpu));
             if (signal_state_.ready(processor))
                 static_cast<void>(process_pending_signals(processor));
@@ -1560,7 +1562,7 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
     delivered = complete_thread_wait(cpu);
     assert(record.kind == WaitKind::None || record.result == WaitResult::Waiting ||
         record.generation != generation);
-    if (!pending_thread_aborts_.empty())
+    if (thread_abort_pending(cpu.processor_id()))
         delivered = complete_thread_abort(cpu) || delivered;
     if (delivered && signal_state_.ready(processor) &&
         process_pending_signals(processor))
@@ -2494,7 +2496,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
 
 void CompatibilityKernel::complete_svc_return(Cpu& cpu)
 {
-    if (!pending_thread_aborts_.empty())
+    if (thread_abort_pending(cpu.processor_id()))
         static_cast<void>(complete_thread_abort(cpu));
     if (signal_state_.ready(cpu.processor_id()) &&
         process_pending_signals(cpu.processor_id()))

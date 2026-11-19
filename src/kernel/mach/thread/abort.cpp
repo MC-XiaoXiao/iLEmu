@@ -29,7 +29,9 @@ bool CompatibilityKernel::abort_thread(
         return true;
     }
     if (kernel_entry_pending || has_pending_event_locked(processor)) {
-        pending_thread_aborts_.insert(processor);
+        auto& record = processor < thread_waits_.size() && thread_waits_[processor]
+            ? *thread_waits_[processor] : thread_wait_record(processor);
+        record.abort_pending = true;
         if (!kernel_entry_pending)
             return complete_thread_abort(cpu);
     }
@@ -41,11 +43,11 @@ bool CompatibilityKernel::abort_thread(
 bool CompatibilityKernel::complete_thread_abort(Cpu& cpu)
 {
     const auto processor = cpu.processor_id();
-    if (!pending_thread_aborts_.contains(processor))
+    if (!thread_abort_pending(processor))
         return false;
     const auto completed = interrupt_thread_wait(cpu, false);
     if (completed || !has_pending_event_locked(processor))
-        pending_thread_aborts_.erase(processor);
+        thread_waits_[processor]->abort_pending = false;
     return completed;
 }
 
