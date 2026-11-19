@@ -3,6 +3,8 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 add_library(ilemu_runtime STATIC
+    arm64_process_image.cpp
+    arm64_session.cpp
     boot_options.cpp
     emulator_session.cpp
     guest_host_continuation.cpp

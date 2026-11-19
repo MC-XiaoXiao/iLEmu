@@ -107,6 +107,16 @@ namespace {
 
 } // namespace
 
+ProcessImageAbi select_process_image_abi(
+    const std::filesystem::path& executable,
+    ArmArchitectureVersion device_architecture)
+{
+    return device_architecture == ArmArchitectureVersion::Armv8 &&
+            MachOImage64::supports(executable)
+        ? ProcessImageAbi::Arm64
+        : ProcessImageAbi::Arm32;
+}
+
 ProcessImageLoader::ProcessImageLoader(std::filesystem::path rootfs,
     ArmArchitectureVersion architecture, ExecutableCatalog* catalog)
     : rootfs_ { std::move(rootfs) }

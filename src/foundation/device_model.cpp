@@ -268,7 +268,9 @@ namespace {
                 .bus_hz = 100'000'000,
                 .topology = GuestCpuTopology::symmetric_cores(2U, 1'300'000'000U,
                     GuestCpuPerformanceClass::Performance,
-                    guest_cpu_isa::armv8, 11U),
+                    guest_cpu_isa::armv8 | guest_cpu_isa::armv7 |
+                        guest_cpu_isa::thumb | guest_cpu_isa::thumb2,
+                    11U),
             },
             .memory = {
                 .ram_bytes = 1024ULL * 1024ULL * 1024ULL,

@@ -21,6 +21,14 @@
 
 namespace ilemu {
 
+enum class ProcessImageAbi { Arm32, Arm64 };
+
+// Select the preferred ABI for one resolved executable. The chosen loader
+// validates the matching slice, including its file type and load commands.
+[[nodiscard]] ProcessImageAbi select_process_image_abi(
+    const std::filesystem::path& executable,
+    ArmArchitectureVersion device_architecture);
+
 class ExecutableCatalog;
 
 struct LoadedProcess {

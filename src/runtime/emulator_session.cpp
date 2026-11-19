@@ -7,6 +7,7 @@
 
 #include "foundation/host_file_pager.hpp"
 #include "runtime/emulator_session.hpp"
+#include "arm64_session.hpp"
 #include "crypto/key_store.hpp"
 #include "debug/control_channel.hpp"
 #include "foundation/host_file_mapping.hpp"
@@ -85,6 +86,7 @@
 #include "foundation/output.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/process_loader.hpp"
+#include "foundation/rootfs_path_resolver.hpp"
 #include "foundation/userland_hle.hpp"
 #include "graphics/display.hpp"
 #include "graphics/frame_file_presenter.hpp"
@@ -201,6 +203,17 @@ void EmulatorSession::run()
             "; provide a supported iOS build code"
         };
     }
+    const auto guest_architecture =
+        arm_architecture_for_model(options.device.processor.model);
+    if (guest_architecture == ArmArchitectureVersion::Armv8) {
+        const auto binary =
+            RootfsPathResolver { options.rootfs }.resolve(options.binary);
+        if (select_process_image_abi(binary, guest_architecture) ==
+            ProcessImageAbi::Arm64) {
+            run_arm64_session(options, host, output);
+            return;
+        }
+    }
     host.initialize_graphics();
     const auto& rootfs = options.rootfs;
     const auto host_cache = options.host_cache.empty()
@@ -213,9 +226,9 @@ void EmulatorSession::run()
         darwin_configuration.unlock_interaction;
     const auto& darwin_version = darwin_configuration.version;
     const auto native_thread_qos = resolve_pthread_contract(darwin_version).supports_bsdthread_ctl;
-    SessionCatalog session_catalog { rootfs,
-        arm_architecture_for_model(device.processor.model), catalog_manifest,
-        output };
+    SessionCatalog session_catalog {
+        rootfs, guest_architecture, catalog_manifest, output
+    };
     if (host.stop_requested())
         return;
     const auto gles_backend = options.gles_backend;
@@ -251,8 +264,8 @@ void EmulatorSession::run()
         activation == LockdownActivation::Activated     ? "activated"
         : activation == LockdownActivation::Unactivated ? "unactivated"
                                                         : "preserve";
-    const auto lockdown_capabilities = detect_lockdown_capabilities(
-        rootfs, arm_architecture_for_model(device.processor.model));
+    const auto lockdown_capabilities =
+        detect_lockdown_capabilities(rootfs, guest_architecture);
     const auto activation_result =
         apply_lockdown_state(rootfs, activation, lockdown_capabilities);
     output.line(
@@ -336,7 +349,6 @@ void EmulatorSession::run()
     }
     const auto cpu_model = make_arm_cpu_model(
         device.processor.model, device.processor.frequency_hz());
-    const auto guest_architecture = cpu_model->architecture_version();
     const auto guest_ticks_per_second = cpu_model->ticks_per_second();
     GuestTickClock guest_tick_clock { guest_ticks_per_second };
     const auto explicit_processor_count = options.cores;

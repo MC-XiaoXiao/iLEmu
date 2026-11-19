@@ -30,6 +30,20 @@ namespace ilemu {
 class MachOImage;
 class DyldSharedCache;
 
+[[nodiscard]] constexpr std::string_view aarch32_dyld_cache_architecture(
+    ArmArchitectureVersion device_architecture) noexcept
+{
+    switch (device_architecture) {
+    case ArmArchitectureVersion::Armv6K:
+        return "armv6k";
+    case ArmArchitectureVersion::Armv7:
+        return "armv7";
+    case ArmArchitectureVersion::Armv8:
+        return "armv7s";
+    }
+    return {};
+}
+
 using DyldCacheUuid = std::array<std::byte, 16>;
 
 struct DyldCacheRange {

@@ -1143,9 +1143,7 @@ ExecutableCatalogScanSummary ExecutableCatalog::scan_tree(
             ++summary.failed_files;
         } else if (has_dyld_cache_magic(*prefix)) {
             DyldSharedCacheOptions options;
-            options.architecture = architecture == ArmArchitectureVersion::Armv7
-                                       ? "armv7"
-                                       : "armv6k";
+            options.architecture = aarch32_dyld_cache_architecture(architecture);
             const auto cache = DyldSharedCache::parse(path, options);
             if (!cache) {
                 ++summary.failed_files;
