@@ -130,6 +130,9 @@ private:
         config.cntfrq_el0 = counter_frequency_;
         config.tpidr_el0 = &state.tpidr_el0;
         config.tpidrro_el0 = &state.tpidrro_el0;
+        // Cyclone executes STXR/STLXR with overlapping status and data
+        // registers by storing the original data before writing status.
+        config.define_unpredictable_behaviour = true;
         config.check_halt_on_memory_access = true;
         config.code_cache_size = 16 * 1024 * 1024;
         return config;
