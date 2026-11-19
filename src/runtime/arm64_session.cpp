@@ -9,7 +9,10 @@
 #include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
+#include "foundation/darwin_errno.hpp"
 #include "foundation/output.hpp"
+#include "foundation/process_loader.hpp"
+#include "foundation/rootfs_path_resolver.hpp"
 #include "kernel/arm64_commpage.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -19,22 +22,32 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <iomanip>
+#include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
 
 namespace ilemu::runtime_detail {
 namespace {
 
     constexpr std::uint64_t run_quantum = 16'384;
+    constexpr std::uint32_t counter_frequency = 24'000'000U;
+    constexpr std::uint32_t initial_pid = 1U;
+    constexpr std::uint32_t bad_executable = 85U;
+    constexpr std::uint32_t bad_architecture = 86U;
 
     struct SupervisorCall {
         std::int32_t number;
         std::uint32_t immediate;
         std::uint64_t pc;
+        std::uint32_t thread;
     };
 
     std::string_view access_name(MemoryPermission access)
@@ -67,11 +80,12 @@ namespace {
         return "unknown";
     }
 
-    [[noreturn]] void stop_on_cpu_error(Output& output, const Arm64State& state,
+    std::string describe_cpu_error(XnuThreadId thread, const Arm64State& state,
         const Cpu64RunResult& result, const std::optional<SupervisorCall>& svc)
     {
         std::ostringstream diagnostic;
-        diagnostic << "arm64 ";
+        diagnostic << "arm64 pid=" << thread.process
+                   << " thread=" << thread.thread << ' ';
         if (const auto& fault = result.fault) {
             diagnostic << "memory fault pc=0x" << std::hex << state.pc
                        << " address=0x" << fault->address << std::dec
@@ -85,12 +99,372 @@ namespace {
                        << " halt=" << static_cast<std::uint32_t>(result.reason);
         }
         if (svc) {
-            diagnostic << " last-syscall=" << svc->number << " svc=0x"
-                       << std::hex << svc->immediate << " svc-pc=0x" << svc->pc;
+            diagnostic << " last-syscall=" << svc->number
+                       << " svc-thread=" << svc->thread << " svc=0x" << std::hex
+                       << svc->immediate << " svc-pc=0x" << svc->pc;
         }
-        const auto message = diagnostic.str();
-        output.marker("[cpu] fatal " + message);
-        throw std::runtime_error { message };
+        return diagnostic.str();
+    }
+
+    Arm64State initial_state(const Arm64ProcessStart& start)
+    {
+        return { .sp = start.sp, .pc = start.pc };
+    }
+
+    struct Arm64Process {
+        Arm64Process(XnuScheduler& scheduler, std::uint32_t pid,
+            std::unique_ptr<AddressSpace64> address_space,
+            const Arm64ProcessStart& start)
+            : memory { std::move(address_space) }
+            , cpu { *memory, counter_frequency }
+            , threads { scheduler, pid, initial_state(start) }
+        {
+        }
+
+        std::unique_ptr<AddressSpace64> memory;
+        Cpu64 cpu;
+        Arm64ThreadContexts threads;
+        std::unique_ptr<Arm64DarwinKernel> kernel;
+        std::optional<SupervisorCall> last_svc;
+    };
+
+    class Arm64Session {
+    public:
+        Arm64Session(const BootOptions& options,
+            const DarwinConfiguration& configuration, SessionHost& host,
+            Output& output);
+        void run();
+
+    private:
+        std::uint32_t launch_image(Arm64Process& parent, XnuThreadId caller,
+            const Arm64ProcessRequest& request);
+        std::uint32_t spawn(Arm64Process& parent,
+            const Arm64ProcessRequest& request,
+            std::unique_ptr<AddressSpace64> memory,
+            const Arm64ProcessStart& mapped);
+        bool advance_to_next_thread_deadline();
+        void wake_threads();
+        void install_scheduler_query(Arm64DarwinKernel& kernel);
+
+        const BootOptions& options_;
+        SessionHost& host_;
+        Output& output_;
+        std::shared_ptr<KernelSharedState> shared_;
+        XnuScheduler scheduler_ { counter_frequency /
+                                      xnu::scheduler::default_preemption_rate,
+            counter_frequency / xnu::scheduler::scheduler_ticks_per_second, 1,
+            counter_frequency };
+        std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
+        std::uint32_t next_pid_ { initial_pid + 1U };
+        std::uint64_t clock_ { };
+    };
+
+    Arm64Session::Arm64Session(const BootOptions& options,
+        const DarwinConfiguration& configuration, SessionHost& host,
+        Output& output)
+        : options_ { options }
+        , host_ { host }
+        , output_ { output }
+        , shared_ { std::make_shared<KernelSharedState>(configuration.version,
+              configuration.identity.operating_system_release,
+              configuration.version_name) }
+    {
+        shared_->darwin_kernel_identity = configuration.identity;
+        shared_->task_runnable_handler = [this](
+                                             std::uint32_t pid, bool runnable) {
+            if (runnable)
+                scheduler_.resume_process(pid);
+            else
+                scheduler_.suspend_process(pid);
+        };
+        auto memory = std::make_unique<AddressSpace64>();
+        const auto mapped = load_arm64_process(*memory, options);
+        initialize_arm64_commpage(*memory, options.device);
+        auto process = std::make_unique<Arm64Process>(
+            scheduler_, initial_pid, std::move(memory), mapped);
+        process->kernel =
+            std::make_unique<Arm64DarwinKernel>(*process->memory, output,
+                options.rootfs, shared_, ProcessContext { }, options.device);
+        install_scheduler_query(*process->kernel);
+        auto& record = shared_->processes.at(initial_pid);
+        record.command =
+            std::filesystem::path(options.binary).filename().string();
+        record.executable_path = options.binary;
+        record.arguments = options.initial_arguments();
+        record.has_executed = true;
+        process->threads.activate(0, process->cpu);
+        processes_.emplace(initial_pid, std::move(process));
+
+        std::ostringstream startup;
+        startup << "[boot] architecture=arm64 product="
+                << options.device.identity.product_type
+                << " binary=" << options.binary << " pc=0x" << std::hex
+                << mapped.pc << " sp=0x" << mapped.sp << " mh=0x"
+                << mapped.main_header;
+        output_.marker(startup.str());
+    }
+
+    void Arm64Session::wake_threads()
+    {
+        for (auto& [pid, process] : processes_) {
+            for (const auto& wake :
+                process->kernel->collect_ready_threads(clock_)) {
+                const XnuThreadId thread { pid, wake.slot };
+                if (!scheduler_.contains(thread))
+                    continue;
+                process->threads.complete_wait(
+                    wake.slot, process->cpu, wake.x0, wake.carry);
+                static_cast<void>(scheduler_.wake_thread(thread));
+            }
+        }
+    }
+
+    void Arm64Session::install_scheduler_query(Arm64DarwinKernel& kernel)
+    {
+        kernel.set_scheduler_runnable_query([this] {
+            return scheduler_.peek_next_for_processor(0).has_value();
+        });
+    }
+
+    bool Arm64Session::advance_to_next_thread_deadline()
+    {
+        std::optional<std::uint64_t> earliest;
+        for (const auto& [pid, process] : processes_) {
+            if (const auto deadline = process->kernel->next_thread_deadline();
+                deadline && (!earliest || *earliest > *deadline)) {
+                earliest = deadline;
+            }
+        }
+        if (earliest && *earliest > clock_) {
+            scheduler_.advance_time(*earliest - clock_);
+            clock_ = *earliest;
+        }
+        wake_threads();
+        return scheduler_.runnable_count() != 0;
+    }
+
+    std::uint32_t Arm64Session::spawn(Arm64Process& parent,
+        const Arm64ProcessRequest& request,
+        std::unique_ptr<AddressSpace64> memory, const Arm64ProcessStart& mapped)
+    {
+        if (next_pid_ <= initial_pid)
+            return darwin::error::would_block;
+        const auto pid = next_pid_++;
+        const auto discard = [&](std::uint32_t error) {
+            scheduler_.remove_process(pid);
+            processes_.erase(pid);
+            return error;
+        };
+
+        try {
+            const auto entry = processes_.try_emplace(pid).first;
+            entry->second = std::make_unique<Arm64Process>(
+                scheduler_, pid, std::move(memory), mapped);
+            if (request.start_suspended)
+                scheduler_.suspend_process(pid);
+            auto& child = *entry->second;
+            auto inherited =
+                parent.kernel->spawn_process(*child.memory, pid, request);
+            if (inherited.error != 0)
+                return discard(inherited.error);
+            child.kernel = std::move(inherited.kernel);
+            install_scheduler_query(*child.kernel);
+        } catch (const std::bad_alloc&) {
+            return discard(darwin::error::no_memory);
+        }
+        if (request.pid_address != 0)
+            static_cast<void>(parent.memory->write32(request.pid_address, pid));
+        output_.marker("[process] arm64 spawn pid=" + std::to_string(pid) +
+                       " parent=" + std::to_string(parent.kernel->pid()) +
+                       " binary=" + request.image.path);
+        return 0;
+    }
+
+    std::uint32_t Arm64Session::launch_image(Arm64Process& parent,
+        XnuThreadId caller, const Arm64ProcessRequest& request)
+    {
+        std::unique_ptr<AddressSpace64> memory;
+        Arm64ProcessStart mapped;
+        try {
+            const auto host_path =
+                RootfsPathResolver { options_.rootfs }.resolve(
+                    request.image.path, request.image.working_directory);
+            std::error_code status_error;
+            const auto status =
+                std::filesystem::status(host_path, status_error);
+            if (status.type() == std::filesystem::file_type::not_found)
+                return darwin::error::no_entry;
+            if (status_error || !std::filesystem::is_regular_file(status))
+                return darwin::error::permission_denied;
+            const auto abi = select_process_image_abi(host_path,
+                arm_architecture_for_model(options_.device.processor.model),
+                request.attributes.binary_preferences);
+            if (abi != ProcessImageAbi::Arm64)
+                return bad_architecture;
+
+            memory = std::make_unique<AddressSpace64>();
+            mapped =
+                load_arm64_process(*memory, options_.rootfs, request.image);
+            initialize_arm64_commpage(*memory, options_.device);
+        } catch (const std::bad_alloc&) {
+            return darwin::error::no_memory;
+        } catch (const std::runtime_error& error) {
+            output_.line("[process] arm64 image load " + request.image.path +
+                         " failed: " + error.what());
+            return bad_executable;
+        }
+        if (!request.replace)
+            return spawn(parent, request, std::move(memory), mapped);
+
+        if (!scheduler_.contains(caller))
+            return darwin::error::no_such_process;
+        const auto error = parent.kernel->prepare_exec(request);
+        if (error != 0)
+            return error;
+        parent.memory->replace_contents(*memory);
+        parent.kernel->finish_exec(request);
+        scheduler_.replace_process_threads(
+            caller, xnu::scheduler::default_base_priority);
+        parent.threads.reset_after_exec(
+            caller.thread, parent.cpu, initial_state(mapped));
+        parent.last_svc.reset();
+        if (request.start_suspended)
+            scheduler_.suspend_process(caller.process);
+        output_.marker(
+            "[process] arm64 exec pid=" + std::to_string(caller.process) +
+            " binary=" + request.image.path);
+        return 0;
+    }
+
+    void Arm64Session::run()
+    {
+        auto& root = *processes_.at(initial_pid);
+        Arm64Process* active = &root;
+        bool threads_exhausted = false;
+        std::uint64_t ticks = 0;
+        std::optional<XnuThreadId> preferred;
+        while ((!options_.ticks || ticks < *options_.ticks) &&
+               !host_.stop_requested() && !root.kernel->exited()) {
+            const auto slice =
+                scheduler_.choose_next(std::exchange(preferred, std::nullopt));
+            if (!slice) {
+                if (advance_to_next_thread_deadline())
+                    continue;
+                threads_exhausted = true;
+                break;
+            }
+            const auto [pid, slot] = slice->thread;
+            auto& process = *processes_.at(pid);
+            if (active && active != &process)
+                active->threads.deactivate(active->cpu);
+            active = &process;
+            auto& cpu = process.cpu;
+            auto& kernel = *process.kernel;
+            auto& state = cpu.state();
+            process.threads.activate(slot, cpu);
+            kernel.select_thread(slot);
+            cpu.advance_counter_to(clock_);
+
+            const auto slice_limit = std::min(run_quantum, slice->tick_budget);
+            const auto quantum =
+                options_.ticks ? std::min(slice_limit, *options_.ticks - ticks)
+                               : slice_limit;
+            const auto result = cpu.run(quantum);
+            ticks += result.ticks_consumed;
+            if (result.fault || result.exception ||
+                (!result.svc && result.ticks_consumed == 0)) {
+                const auto error = describe_cpu_error(
+                    slice->thread, state, result, process.last_svc);
+                output_.marker("[cpu] fatal " + error);
+                if (pid == initial_pid)
+                    throw std::runtime_error { error };
+                constexpr std::uint32_t sigill = 4U;
+                constexpr std::uint32_t sigtrap = 5U;
+                constexpr std::uint32_t sigsegv = 11U;
+                const auto signal =
+                    result.fault ? sigsegv
+                    : result.exception && result.exception->kind ==
+                                              Cpu64Exception::Kind::Breakpoint
+                        ? sigtrap
+                        : sigill;
+                kernel.terminate_process(0, signal);
+            }
+
+            bool thread_exited = false;
+            bool thread_blocked = false;
+            std::optional<Arm64ProcessRequest> request;
+            std::optional<Arm64ThreadSchedule> schedule_request;
+            if (result.svc && !kernel.exited()) {
+                process.last_svc = SupervisorCall {
+                    .number = static_cast<std::int32_t>(state.x[16]),
+                    .immediate = *result.svc,
+                    .pc = state.pc - 4U,
+                    .thread = slot,
+                };
+                kernel.dispatch(cpu, *result.svc);
+                if (const auto started = kernel.take_started_thread())
+                    process.threads.add(*started);
+                thread_exited = kernel.take_thread_termination();
+                thread_blocked = kernel.take_thread_block();
+                request = kernel.take_process_request();
+                schedule_request = kernel.take_scheduler_request();
+            }
+            const auto terminate = thread_exited || kernel.exited();
+            if (schedule_request && !terminate && !thread_blocked) {
+                if (const auto duration = schedule_request->depression_ticks)
+                    scheduler_.depress(slice->thread, *duration);
+                preferred = schedule_request->handoff;
+            }
+            const auto completion = terminate ? XnuSliceCompletion::Terminate
+                                    : thread_blocked ? XnuSliceCompletion::Block
+                                    : schedule_request
+                                        ? XnuSliceCompletion::Yield
+                                        : XnuSliceCompletion::Continue;
+            scheduler_.complete_slice(
+                slice->thread, result.ticks_consumed, completion);
+            if (thread_exited)
+                process.threads.retire(slot, cpu);
+            const auto elapsed = cpu.counter_ticks() - clock_;
+            if (elapsed > result.ticks_consumed)
+                scheduler_.advance_time(elapsed - result.ticks_consumed);
+            clock_ = cpu.counter_ticks();
+
+            if (request) {
+                const auto error =
+                    launch_image(process, slice->thread, *request);
+                if (error != 0) {
+                    output_.line("[process] arm64 image request failed pid=" +
+                                 std::to_string(pid) +
+                                 " binary=" + request->image.path +
+                                 " errno=" + std::to_string(error));
+                }
+                if (!request->replace || error != 0)
+                    kernel.complete_process_request(cpu, error);
+            }
+            if (kernel.exited() && pid != initial_pid) {
+                output_.marker(
+                    "[process] arm64 exit pid=" + std::to_string(pid) +
+                    " status=" + std::to_string(kernel.exit_status()));
+                scheduler_.remove_process(pid);
+                processes_.erase(pid);
+                active = nullptr;
+            }
+            wake_threads();
+        }
+
+        std::string_view stop_reason = "host-request";
+        if (root.kernel->exited())
+            stop_reason = "exit";
+        else if (threads_exhausted)
+            stop_reason = "no-runnable-threads";
+        else if (options_.ticks && ticks >= *options_.ticks)
+            stop_reason = "tick-limit";
+        std::ostringstream stopped;
+        stopped << "[process] arm64 stop=" << stop_reason << " ticks=" << ticks
+                << " pc=0x" << std::hex << root.cpu.state().pc << std::dec;
+        if (root.kernel->exited())
+            stopped << " status=" << root.kernel->exit_status();
+        output_.marker(stopped.str());
     }
 
 } // namespace
@@ -98,113 +472,7 @@ namespace {
 void run_arm64_session(const BootOptions& options,
     const DarwinConfiguration& configuration, SessionHost& host, Output& output)
 {
-    AddressSpace64 memory;
-    const auto process = load_arm64_process(memory, options);
-    initialize_arm64_commpage(memory, options.device);
-    auto kernel_state = std::make_shared<KernelSharedState>(
-        configuration.version, configuration.identity.operating_system_release,
-        configuration.version_name);
-    kernel_state->darwin_kernel_identity = configuration.identity;
-    Arm64DarwinKernel kernel { memory, output, options.rootfs, kernel_state,
-        { }, options.device };
-    Cpu64 cpu { memory };
-    auto& state = cpu.state();
-    state.pc = process.pc;
-    state.sp = process.sp;
-
-    const auto clock_hz = cpu.counter_frequency();
-    XnuScheduler scheduler { clock_hz / xnu::scheduler::default_preemption_rate,
-        clock_hz / xnu::scheduler::scheduler_ticks_per_second, 1, clock_hz };
-    Arm64ThreadContexts threads { scheduler, 1U, state };
-    const auto wake_threads = [&] {
-        for (const auto& wake :
-            kernel.collect_ready_threads(cpu.counter_ticks())) {
-            threads.complete_wait(wake.slot, cpu, wake.x0, wake.carry);
-            static_cast<void>(scheduler.wake_thread({ 1U, wake.slot }));
-        }
-    };
-
-    std::ostringstream startup;
-    startup << "[boot] architecture=arm64 product="
-            << options.device.identity.product_type
-            << " binary=" << options.binary << " pc=0x" << std::hex << state.pc
-            << " sp=0x" << state.sp << " mh=0x" << process.main_header;
-    output.marker(startup.str());
-
-    std::uint64_t ticks = 0;
-    std::optional<SupervisorCall> last_svc;
-    bool threads_exhausted = false;
-    while ((!options.ticks || ticks < *options.ticks) &&
-           !host.stop_requested() && !kernel.exited()) {
-        const auto slice = scheduler.choose_next();
-        if (!slice) {
-            if (const auto deadline = kernel.next_thread_deadline()) {
-                const auto previous_time = cpu.counter_ticks();
-                cpu.advance_counter_to(*deadline);
-                scheduler.advance_time(cpu.counter_ticks() - previous_time);
-                wake_threads();
-                if (scheduler.runnable_count() != 0)
-                    continue;
-            }
-            threads_exhausted = true;
-            break;
-        }
-        const auto slot = slice->thread.thread;
-        threads.activate(slot, cpu);
-        kernel.select_thread(slot);
-        const auto slice_limit = std::min(run_quantum, slice->tick_budget);
-        const auto quantum = options.ticks
-                                 ? std::min(slice_limit, *options.ticks - ticks)
-                                 : slice_limit;
-        const auto counter_before_run = cpu.counter_ticks();
-        const auto result = cpu.run(quantum);
-        ticks += result.ticks_consumed;
-        if (result.fault || result.exception ||
-            (!result.svc && result.ticks_consumed == 0)) {
-            stop_on_cpu_error(output, state, result, last_svc);
-        }
-        bool thread_exited = false;
-        bool thread_blocked = false;
-        if (result.svc) {
-            last_svc = SupervisorCall {
-                .number = static_cast<std::int32_t>(state.x[16]),
-                .immediate = *result.svc,
-                .pc = state.pc - 4U,
-            };
-            kernel.dispatch(cpu, *result.svc);
-            if (const auto started = kernel.take_started_thread())
-                threads.add(*started);
-            thread_exited = kernel.take_thread_termination();
-            thread_blocked = kernel.take_thread_block();
-        }
-        const auto terminate = thread_exited || kernel.exited();
-        const auto completion = terminate        ? XnuSliceCompletion::Terminate
-                                : thread_blocked ? XnuSliceCompletion::Block
-                                                 : XnuSliceCompletion::Continue;
-        scheduler.complete_slice(
-            slice->thread, result.ticks_consumed, completion);
-        if (thread_exited)
-            threads.retire(slot, cpu);
-        const auto elapsed = cpu.counter_ticks() - counter_before_run;
-        if (elapsed > result.ticks_consumed)
-            scheduler.advance_time(elapsed - result.ticks_consumed);
-        wake_threads();
-    }
-
-    std::string_view stop_reason = "host-request";
-    if (kernel.exited())
-        stop_reason = "exit";
-    else if (threads_exhausted)
-        stop_reason = "no-runnable-threads";
-    else if (options.ticks && ticks >= *options.ticks)
-        stop_reason = "tick-limit";
-
-    std::ostringstream stopped;
-    stopped << "[process] arm64 stop=" << stop_reason << " ticks=" << ticks
-            << " pc=0x" << std::hex << state.pc << std::dec;
-    if (kernel.exited())
-        stopped << " status=" << kernel.exit_status();
-    output.marker(stopped.str());
+    Arm64Session { options, configuration, host, output }.run();
 }
 
 } // namespace ilemu::runtime_detail
