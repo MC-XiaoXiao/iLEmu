@@ -361,9 +361,19 @@ private:
         std::uint32_t receive_name, std::uint64_t address, std::uint64_t capacity,
         std::uint32_t options, std::uint64_t& message_size,
         SandboxAuditSenders* senders);
+    struct KqueueStat {
+        std::uint32_t count;
+        std::uint32_t event_size;
+    };
+    [[nodiscard]] std::optional<KqueueStat> kqueue_stat(
+        int fd, std::uint64_t now, std::uint32_t frequency);
+    struct KqueueScan;
     ReturnValue collect_kevents(Kqueue& queue, std::uint64_t address,
         std::uint32_t capacity, std::uint64_t now, std::uint32_t frequency,
         bool peek = false, std::uint32_t slot = 0);
+    ReturnValue scan_kevents(Kqueue& queue, std::uint64_t address,
+        std::uint32_t capacity, std::uint64_t now, std::uint32_t frequency,
+        bool peek, std::uint32_t slot, KqueueScan& scan);
     static constexpr int maximum_file_descriptors = 1024;
     enum class SelectInterest : std::size_t { Read, Write, Exception };
     struct SelectWait {

@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <map>
+#include <set>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -23,15 +25,53 @@
 namespace ilemu {
 
 struct Arm64DarwinKernel::Kqueue {
+    struct Activation {
+        std::uint64_t source_generation;
+        std::int64_t data;
+        std::uint32_t filter_flags;
+        std::uint16_t flags;
+        bool operator==(const Activation&) const = default;
+    };
+
     struct Registration : KeventRegistration {
         std::shared_ptr<KeventNotifications::Signal> signal;
         std::shared_ptr<KeventNotifications::Filesystem> filesystem;
         std::shared_ptr<KeventNotifications::VmPressure> vm_pressure;
         std::uint64_t process_fork_generation { };
         std::uint32_t mach_receive_object { };
+        std::shared_ptr<Kqueue> watched_queue;
+        std::optional<Activation> activation;
     };
     std::vector<Registration> registrations;
     std::optional<darwin::kqueue::WireFormat> wire_format;
+    std::uint32_t level { };
+    std::uint64_t activation_generation { };
+
+    bool can_watch(const Kqueue& child) const
+    {
+        // Darwin's ceiling is retained even after an edge is removed.
+        if (this == &child || (level != 0 && level < child.level))
+            return false;
+        std::vector<const Kqueue*> pending { &child };
+        std::set<const Kqueue*> visited;
+        while (!pending.empty()) {
+            const auto* queue = pending.back();
+            pending.pop_back();
+            if (queue == this)
+                return false;
+            if (!visited.insert(queue).second)
+                continue;
+            for (const auto& note : queue->registrations) {
+                if (note.watched_queue)
+                    pending.push_back(note.watched_queue.get());
+            }
+        }
+        return true;
+    }
+};
+
+struct Arm64DarwinKernel::KqueueScan {
+    std::map<const Kqueue*, std::uint32_t> readable;
 };
 
 namespace {
@@ -203,7 +243,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             case filter_vnode: {
                 if (event.ident > std::numeric_limits<int>::max())
                     return error::bad_file_descriptor;
-                const auto file = files_.find(static_cast<int>(ident));
+                const auto watched_fd = static_cast<int>(ident);
+                if (const auto watched = kqueues_.find(watched_fd); watched != kqueues_.end()) {
+                    auto& child = *watched->second;
+                    if (event.filter != filter_read ||
+                        (note == notes.end() && !kqueue.can_watch(child)))
+                        return error::operation_not_permitted;
+                    update.watched_queue = watched->second;
+                    if (note == notes.end()) {
+                        kqueue.level = std::max(kqueue.level == 0 ? 2U : kqueue.level,
+                            child.level + 1U);
+                        if (child.level == 0)
+                            child.level = 1;
+                    }
+                    break;
+                }
+                const auto file = files_.find(watched_fd);
                 if (file == files_.end() &&
                     !sockets_.contains(static_cast<int>(ident)) &&
                     !console_fds_.contains(static_cast<int>(ident)))
@@ -310,8 +365,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             note->filter_flags = event.filter_flags;
             note->extension = event.extension;
         } else if (event.filter == filter_user) {
-            if ((event.filter_flags & user_note_trigger) != 0)
+            if ((event.filter_flags & user_note_trigger) != 0) {
                 note->user_triggered = true;
+                note->activation.reset();
+            }
             const auto mask = event.filter_flags & user_note_flags_mask;
             switch (event.filter_flags & user_note_ff_control_mask) {
             case user_note_ff_and:
@@ -325,10 +382,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
                 break;
             }
         }
-        if ((flags & event_disable) != 0)
+        if ((flags & event_disable) != 0) {
             note->enabled = false;
-        else if ((flags & event_enable) != 0)
+            note->activation.reset();
+        } else if ((flags & event_enable) != 0) {
+            if (!note->enabled)
+                note->activation.reset();
             note->enabled = true;
+        }
         return 0;
     };
 
@@ -364,9 +425,32 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
     return { };
 }
 
+std::optional<Arm64DarwinKernel::KqueueStat> Arm64DarwinKernel::kqueue_stat(
+    int fd, std::uint64_t now, std::uint32_t frequency)
+{
+    const auto queue = kqueues_.find(fd);
+    if (queue == kqueues_.end())
+        return std::nullopt;
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    const KeventWireFormat wire {
+        queue->second->wire_format.value_or(WireFormat::Legacy64)
+    };
+    const auto pending = collect_kevents(*queue->second, 0, UINT32_MAX, now,
+        frequency, true);
+    return KqueueStat { static_cast<std::uint32_t>(pending.first), wire.size() };
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
     std::uint64_t address, std::uint32_t capacity, std::uint64_t now,
     std::uint32_t frequency, bool peek, std::uint32_t slot)
+{
+    KqueueScan scan;
+    return scan_kevents(queue, address, capacity, now, frequency, peek, slot, scan);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
+    std::uint64_t address, std::uint32_t capacity, std::uint64_t now,
+    std::uint32_t frequency, bool peek, std::uint32_t slot, KqueueScan& scan)
 {
     auto* senders = !peek && pid() == 1U ? &sandbox_audit_senders_[slot] : nullptr;
     if (senders)
@@ -413,13 +497,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
                 break;
             const auto& process = state->second;
             if (process.exec_generation != note->process_exec_generation &&
-                (note->filter_flags & process_note_exec) != 0)
+                (note->filter_flags & process_note_exec) != 0) {
                 event.filter_flags |= process_note_exec;
+                source_generation += process.exec_generation;
+            }
             if (process.fork_generation != note->process_fork_generation &&
-                (note->filter_flags & process_note_fork) != 0)
+                (note->filter_flags & process_note_fork) != 0) {
                 event.filter_flags |= process_note_fork;
+                source_generation += process.fork_generation;
+            }
             if (process.exit_generation != note->process_exit_generation &&
                 (note->filter_flags & process_note_exit) != 0) {
+                source_generation += process.exit_generation;
                 event.flags |= event_end_of_file | event_one_shot | event_clear;
                 event.filter_flags |= process_note_exit |
                     (note->filter_flags &
@@ -463,6 +552,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
             break;
         case filter_read:
         case filter_write: {
+            if (const auto& child = note->watched_queue) {
+                const auto [cached, inserted] = scan.readable.try_emplace(child.get());
+                if (inserted) {
+                    cached->second = static_cast<std::uint32_t>(scan_kevents(
+                        *child, 0, UINT32_MAX, now, frequency, true, slot, scan).first);
+                }
+                event.data = cached->second;
+                ready = event.data != 0;
+                source_generation = child->activation_generation;
+                break;
+            }
             const auto fd = static_cast<int>(ident);
             const auto file = files_.find(fd);
             if (file != files_.end()) {
@@ -495,6 +595,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
         }
         if (!ready) {
             note->clear_delivered = false;
+            note->activation.reset();
             ++note;
             continue;
         }
@@ -502,9 +603,24 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
         const bool level = note->filter == filter_mach_port ||
                            note->filter == filter_read ||
                            note->filter == filter_write;
+        // When a watched queue only drains, its count changes without
+        // posting an activation to its EV_CLEAR readers.
+        const auto available = note->watched_queue ? 0U :
+            static_cast<std::uint32_t>(event.data);
         if (clear && level && note->clear_delivered &&
             note->clear_source_generation == source_generation &&
-            note->clear_available == static_cast<std::uint32_t>(event.data)) {
+            note->clear_available == available) {
+            ++note;
+            continue;
+        }
+        const Kqueue::Activation activity { source_generation,
+            note->watched_queue ? 0 : event.data, event.filter_flags, event.flags };
+        if (note->activation != activity) {
+            note->activation = activity;
+            ++queue.activation_generation;
+        }
+        if (peek) {
+            ++count;
             ++note;
             continue;
         }
@@ -536,9 +652,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
             note = queue.registrations.erase(note);
             continue;
         }
-        if ((event.flags & event_dispatch) != 0)
+        if ((event.flags & event_dispatch) != 0) {
             note->enabled = false;
+            note->activation.reset();
+        }
         if (clear) {
+            note->activation.reset();
             if (note->timer)
                 note->timer->consume(now_ns);
             if (note->vnode_watch)
@@ -559,7 +678,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::collect_kevents(Kqueue& queue,
             if (level) {
                 note->clear_delivered = true;
                 note->clear_source_generation = source_generation;
-                note->clear_available = static_cast<std::uint32_t>(event.data);
+                note->clear_available = available;
             }
         }
         ++note;
@@ -729,20 +848,28 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
         if (!deadline || candidate < *deadline)
             deadline = candidate;
     };
-    const auto consider_timers = [&](const Kqueue& queue, std::uint32_t frequency) {
+    std::set<std::pair<const Kqueue*, std::uint32_t>> visited;
+    const auto consider_timers = [&](const auto& self, const Kqueue& queue,
+                                     std::uint32_t frequency) -> void {
+        if (!visited.emplace(&queue, frequency).second)
+            return;
         for (const auto& note : queue.registrations) {
-            if (note.enabled && note.timer) {
+            if (!note.enabled)
+                continue;
+            if (note.timer) {
                 if (const auto timer = note.timer->deadline())
                     consider(convert_time(*timer, nanoseconds_per_second,
                         frequency, true));
             }
+            if (note.watched_queue)
+                self(self, *note.watched_queue, frequency);
         }
     };
     for (const auto& [slot, wait] : kevent_waits_) {
         if (wait.deadline)
             consider(*wait.deadline);
         if (const auto queue = wait.queue.lock())
-            consider_timers(*queue, wait.frequency);
+            consider_timers(consider_timers, *queue, wait.frequency);
     }
     for (const auto& [slot, wait] : select_waits_) {
         if (wait.deadline)
@@ -752,7 +879,7 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
             const auto descriptor = static_cast<std::uint32_t>(fd);
             if (descriptor < wait.descriptors &&
                 (reads[descriptor / 32U] & (std::uint32_t { 1 } << (descriptor % 32U))) != 0)
-                consider_timers(*queue, wait.frequency);
+                consider_timers(consider_timers, *queue, wait.frequency);
         }
     }
     return deadline;
