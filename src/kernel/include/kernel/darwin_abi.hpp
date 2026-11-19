@@ -130,6 +130,7 @@ namespace fcntl_command {
     inline constexpr std::uint32_t get_protection_class = 63;
     inline constexpr std::uint32_t set_protection_class = 64;
     inline constexpr std::uint32_t duplicate_descriptor_close_on_exec = 67;
+    inline constexpr std::uint32_t static_content = 68;
     inline constexpr std::uint32_t single_writer = 76;
     inline constexpr std::uint32_t single_writer_status = 0x0400'0000;
 } // namespace fcntl_command

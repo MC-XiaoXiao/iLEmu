@@ -593,6 +593,36 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::extended_attribute(
     return { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::static_content_hint(int fd)
+{
+    const auto file = files_.find(fd);
+    if (file == files_.end() || file->second.descriptor() < 0)
+        return ReturnValue::failure(error::bad_file_descriptor);
+    const auto& opened = file->second;
+    const auto label = seatbelt_label();
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const auto relative = opened.path.lexically_relative(rootfs_);
+    if (relative.empty() || *relative.begin() == "..")
+        return ReturnValue::failure(error::inappropriate_ioctl);
+    const auto descriptor = opened.descriptor();
+    const auto linked = linked_descriptor_path(descriptor);
+    const auto& host = linked.empty() ? opened.path : linked;
+    const auto metadata = guest_vnode_metadata_locked(host, true, descriptor);
+    if (!metadata)
+        return ReturnValue::failure(error::no_entry);
+    if (!S_ISREG(metadata->mode) && !S_ISDIR(metadata->mode))
+        return ReturnValue::failure(error::inappropriate_ioctl);
+    // Darwin's fcntl turns a failed vnode WRITE_DATA check into EBADF.
+    if (!writable_guest_path(opened.path) || !writable_guest_path(host) ||
+        !guest_vnode_allows(*metadata, W_OK) || (metadata->flags & 0x0006'0006U) != 0 ||
+        check_seatbelt_fd_locked(label, "file-write-data", opened) != 0)
+        return ReturnValue::failure(error::bad_file_descriptor);
+
+    // Enabling or disabling the HFS SSD placement hint leaves the backing
+    // filesystem's ordinary allocation policy in effect.
+    return { };
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
     std::uint32_t operation, const Arguments& args)
 {

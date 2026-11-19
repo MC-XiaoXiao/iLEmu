@@ -788,6 +788,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::fcntl(const Arguments& args)
     if (operation == fcntl_command::set_record_lock ||
         operation == fcntl_command::set_record_lock_wait)
         return record_lock(fd, operation, args[2]);
+    if (operation == fcntl_command::static_content)
+        return static_content_hint(fd);
     if (operation == fcntl_command::single_writer) {
         const auto file = files_.find(fd);
         if (file == files_.end() || file->second.descriptor() < 0)

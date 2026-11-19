@@ -408,6 +408,7 @@ private:
     ReturnValue filesystem_control(const Arguments& args);
     ReturnValue setattrlist(const Arguments& args);
     ReturnValue file_protection(std::uint32_t operation, const Arguments& args);
+    ReturnValue static_content_hint(int fd);
     [[nodiscard]] bool guest_vnode_allows(
         const hfs::Metadata& metadata, std::uint32_t mode) const;
     [[nodiscard]] std::optional<hfs::Metadata> guest_vnode_metadata_locked(
