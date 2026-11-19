@@ -69,6 +69,28 @@ int main()
         assert(first_child->resident_page_count() == page_count + 1U);
         assert(address_space_write_stats().copy_on_write_detaches == before + 2U);
     }
+    {
+        AddressSpace original;
+        original.set_parallel_access(false);
+        constexpr std::uint32_t address = 0x3000U;
+        assert(original.map(address, AddressSpace::page_size, rw));
+        assert(original.write32(address, 17U));
+        auto** reads = original.jit_read_page_table();
+        const auto index = address / AddressSpace::page_size;
+        const auto published = reinterpret_cast<std::uintptr_t>(reads[index]);
+        auto child = original.clone();
+        assert(child && child->write32(address, 25U));
+        // The remaining private mapping keeps the published page immutable.
+        // Its host copy does not charge a guest COW fault for a second owner.
+        TaskVmEvents events;
+        const TaskVmEvents::Scope actor { &events };
+        assert(original.write32(address, 31U));
+        assert(reinterpret_cast<std::uintptr_t>(reads[index]) != published);
+        assert(events.snapshot().cow_faults == 0);
+        assert(original.read32(address) == 31U && child->read32(address) == 25U);
+        const auto detached = reads[index];
+        assert(original.write32(address, 33U) && reads[index] == detached);
+    }
     AddressSpace parent;
     parent.set_parallel_access(false);
     assert(parent.map(0x1000U, 0x4000U, rw));

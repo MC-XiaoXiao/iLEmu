@@ -1577,7 +1577,7 @@ bool GuestFileIoState::synchronize()
 }
 
 GuestPageBacking::GuestPageBacking()
-    : storage_ { std::make_shared<Storage>() }
+    : storage_ { new Storage }
     , reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {
@@ -1587,15 +1587,15 @@ GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
 {
     other.materialize();
     const std::scoped_lock lock { other.mutex_ };
-    storage_ = std::make_shared<Storage>(*other.storage_);
+    storage_.reset(new Storage(*other.storage_));
     backing_copy_on_write_detaches.fetch_add(1U, std::memory_order_relaxed);
     reservation_identity_.store(
         next_reservation_identity.fetch_add(1, std::memory_order_relaxed),
         std::memory_order_release);
 }
 
-GuestPageBacking::GuestPageBacking(std::shared_ptr<Storage> storage)
-    : storage_ { std::move(storage) }
+GuestPageBacking::GuestPageBacking(Storage& storage)
+    : storage_ { storage.retain() }
     , storage_needs_copy_ { true }
     , asymmetric_copy_ { true }
     , reservation_identity_ { next_reservation_identity.fetch_add(
@@ -1606,8 +1606,10 @@ GuestPageBacking::GuestPageBacking(std::shared_ptr<Storage> storage)
 GuestPageBytes& GuestPageBacking::writable_bytes(bool guest_write)
 {
     if (storage_needs_copy_) {
-        if (storage_.use_count() != 1U) {
-            storage_ = std::make_shared<Storage>(*storage_);
+        // Each departing snapshot releases after its last access. The last
+        // owner acquires those reads before writing the original bytes.
+        if (storage_->owners.load(std::memory_order_acquire) != 1U) {
+            storage_.reset(new Storage(*storage_));
             backing_copy_on_write_detaches.fetch_add(1U, std::memory_order_relaxed);
             if (guest_write)
                 if (auto* actor = TaskVmEvents::current())
@@ -1624,7 +1626,7 @@ std::shared_ptr<GuestPageBacking> GuestPageBacking::fork_snapshot()
     materialize();
     // vm_object.c: vm_object_copy_delayed keeps the shared object and its
     // private copy on the same physical storage until either object writes.
-    auto result = std::shared_ptr<GuestPageBacking>(new GuestPageBacking(storage_));
+    auto result = std::shared_ptr<GuestPageBacking>(new GuestPageBacking(*storage_));
     storage_needs_copy_ = true;
     asymmetric_copy_.store(true, std::memory_order_release);
     static_cast<void>(enable_shared_write_tracking());

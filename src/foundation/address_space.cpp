@@ -1232,23 +1232,11 @@ bool AddressSpace::share_pages_locked(std::uint32_t address, std::uint64_t end,
     bool tracked_backing_may_have_aliases = false;
     for (std::uint64_t base = address; base < end; base += page_size) {
         auto& page = *writable_page_locked(static_cast<std::uint32_t>(base));
-        if (!page.backing) {
-            page.backing = std::make_shared<GuestPageBacking>();
-            record_resident_page_locked();
-        } else if (page.file_cached ||
-                   (page.copy_on_write_possible && !page.shared_writable &&
-                       page.backing.use_count() != 1)) {
-            const auto previous = page.backing;
-            auto physical = previous->lock_instruction_read(
-                page.shared_writable || previous->storage_may_change());
-            page.backing = std::make_shared<GuestPageBacking>(*previous);
-        }
-        page.file_cached = false;
+        static_cast<void>(writable_backing_locked(page));
         page.shared_writable = true;
         shared_writable_pages_.insert(static_cast<std::uint32_t>(base));
         if (page.instructions)
             mark_written_locked(static_cast<std::uint32_t>(base), page_size);
-        page.copy_on_write_possible = false;
         if (tracks_write_locked(static_cast<std::uint32_t>(base), page_size)) {
             // A private page has no other virtual alias whose direct JIT write
             // entry can become stale. refresh_jit_page_locked below handles
@@ -1929,21 +1917,19 @@ GuestPageBacking& AddressSpace::writable_backing_locked(
     if (!page.backing) {
         page.backing = std::make_shared<GuestPageBacking>();
         record_resident_page_locked();
-    } else {
-        if (page.file_cached ||
-            (page.copy_on_write_possible && !page.shared_writable &&
-                page.backing.use_count() != 1)) {
-            const auto previous = page.backing;
-            auto physical = previous->lock_instruction_read(
-                !physical_locked &&
-                (page.shared_writable || previous->storage_may_change()));
-            page.backing = std::make_shared<GuestPageBacking>(*previous);
-            if (replaced_backing)
-                *replaced_backing = previous;
-            if (guest_write)
-                if (auto* actor = TaskVmEvents::current())
-                    actor->copy_on_write();
-        }
+    } else if (page.file_cached || (page.copy_on_write_possible && !page.shared_writable)) {
+        // A forked page stays immutable. The last shared_ptr owner may have
+        // outlived a read or copy on another CPU without synchronizing with it.
+        auto* actor = guest_write ? TaskVmEvents::current() : nullptr;
+        const bool count_fault = actor && (page.file_cached || page.backing.use_count() > 1);
+        const auto previous = page.backing;
+        auto physical = previous->lock_instruction_read(!physical_locked &&
+            (page.shared_writable || previous->storage_may_change()));
+        page.backing = std::make_shared<GuestPageBacking>(*previous);
+        if (replaced_backing)
+            *replaced_backing = previous;
+        if (count_fault)
+            actor->copy_on_write();
     }
     page.file_cached = false;
     page.copy_on_write_possible = false;
@@ -3013,6 +2999,8 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
             snapshot_epoch, std::memory_order_release);
     }
     result->page_permissions_ = page_permissions_;
+    source->shared_permission_chunks_.set();
+    result->shared_permission_chunks_.set();
     result->tracked_write_ranges_ = tracked_write_ranges_;
     result->write_tracked_pages_ = write_tracked_pages_;
     result->write_generation_ = write_generation_;
@@ -3063,25 +3051,12 @@ void AddressSpace::add_page_permissions_locked(
     const auto first_page = static_cast<std::size_t>(address / page_size);
     const auto after_page = static_cast<std::size_t>(end / page_size);
     for (auto page = first_page; page < after_page;) {
-        const auto chunk_index = page / page_permission_chunk_size;
         const auto chunk_begin = page % page_permission_chunk_size;
         const auto chunk_end = std::min(
             page_permission_chunk_size - chunk_begin, after_page - page);
-        auto& chunk = page_permissions_[chunk_index];
-        if (!chunk) {
-            chunk = std::make_shared<PagePermissionChunk>();
-            std::fill(chunk->begin() + static_cast<std::ptrdiff_t>(chunk_begin),
-                chunk->begin() +
-                    static_cast<std::ptrdiff_t>(chunk_begin + chunk_end),
-                static_cast<std::uint8_t>(mapped_page_flag | bits));
-        } else {
-            if (chunk.use_count() != 1)
-                chunk = std::make_shared<PagePermissionChunk>(*chunk);
-            for (auto index = chunk_begin; index < chunk_begin + chunk_end;
-                ++index)
-                (*chunk)[index] |=
-                    static_cast<std::uint8_t>(mapped_page_flag | bits);
-        }
+        auto& chunk = writable_page_permission_chunk_locked(page);
+        for (auto index = chunk_begin; index < chunk_begin + chunk_end; ++index)
+            chunk[index] |= static_cast<std::uint8_t>(mapped_page_flag | bits);
         page += chunk_end;
     }
 }
@@ -3095,20 +3070,11 @@ void AddressSpace::set_page_permissions_locked(
     const auto first_page = static_cast<std::size_t>(address / page_size);
     const auto after_page = static_cast<std::size_t>(end / page_size);
     for (auto page = first_page; page < after_page;) {
-        const auto chunk_index = page / page_permission_chunk_size;
         const auto chunk_begin = page % page_permission_chunk_size;
         const auto chunk_end = std::min(
             page_permission_chunk_size - chunk_begin, after_page - page);
-        auto& chunk = page_permissions_[chunk_index];
-        if (!chunk) {
-            chunk = std::make_shared<PagePermissionChunk>();
-        } else if (chunk.use_count() != 1) {
-            chunk = std::make_shared<PagePermissionChunk>(*chunk);
-        }
-        std::fill(chunk->begin() + static_cast<std::ptrdiff_t>(chunk_begin),
-            chunk->begin() +
-                static_cast<std::ptrdiff_t>(chunk_begin + chunk_end),
-            flags);
+        auto& chunk = writable_page_permission_chunk_locked(page);
+        std::fill_n(chunk.begin() + static_cast<std::ptrdiff_t>(chunk_begin), chunk_end, flags);
         page += chunk_end;
     }
 }
@@ -3124,14 +3090,10 @@ void AddressSpace::clear_page_permissions_locked(
         const auto chunk_begin = page % page_permission_chunk_size;
         const auto chunk_end = std::min(
             page_permission_chunk_size - chunk_begin, after_page - page);
-        auto& chunk = page_permissions_[chunk_index];
-        if (chunk) {
-            if (chunk.use_count() != 1)
-                chunk = std::make_shared<PagePermissionChunk>(*chunk);
-            std::fill(chunk->begin() + static_cast<std::ptrdiff_t>(chunk_begin),
-                chunk->begin() +
-                    static_cast<std::ptrdiff_t>(chunk_begin + chunk_end),
-                std::uint8_t { });
+        if (page_permissions_[chunk_index]) {
+            auto& chunk = writable_page_permission_chunk_locked(page);
+            std::fill_n(chunk.begin() + static_cast<std::ptrdiff_t>(chunk_begin), chunk_end,
+                std::uint8_t {});
         }
         page += chunk_end;
     }
@@ -3147,12 +3109,15 @@ std::uint8_t AddressSpace::page_permission_locked(std::size_t page_index) const
 AddressSpace::PagePermissionChunk&
 AddressSpace::writable_page_permission_chunk_locked(std::size_t page_index)
 {
-    auto& chunk = page_permissions_[page_index / page_permission_chunk_size];
-    if (!chunk) {
+    const auto index = page_index / page_permission_chunk_size;
+    auto& chunk = page_permissions_[index];
+    if (!chunk)
         chunk = std::make_shared<PagePermissionChunk>();
-    } else if (chunk.use_count() != 1) {
+    else if (!shared_permission_chunks_.test(index))
+        return *chunk;
+    else
         chunk = std::make_shared<PagePermissionChunk>(*chunk);
-    }
+    shared_permission_chunks_.reset(index);
     return *chunk;
 }
 

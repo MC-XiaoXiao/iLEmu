@@ -48,7 +48,7 @@ class RadixPageTable {
         std::array<std::optional<Entry>, leaf_size> entries;
         std::array<std::uint64_t, leaf_words> occupied { };
         std::array<std::atomic<std::uint64_t>, leaf_words> copy_ranges { };
-        std::atomic_bool has_copy_ranges { };
+        std::atomic_bool immutable { };
         std::size_t size { };
 
         Leaf() = default;
@@ -72,6 +72,26 @@ class RadixPageTable {
     };
 
 public:
+    RadixPageTable() = default;
+    RadixPageTable(const RadixPageTable& other) { *this = other; }
+    RadixPageTable& operator=(const RadixPageTable& other)
+    {
+        if (this == &other)
+            return *this;
+        // Published metadata stays readable by the other address space until
+        // its last access. Each table detaches before changing a shared leaf.
+        for (std::size_t i = 0; i < root_size; ++i) {
+            const auto& leaf = other.roots_[i];
+            if (leaf)
+                leaf->immutable.store(true, std::memory_order_release);
+            roots_[i] = leaf;
+        }
+        size_ = other.size_;
+        return *this;
+    }
+    RadixPageTable(RadixPageTable&&) = default;
+    RadixPageTable& operator=(RadixPageTable&&) = default;
+
     class const_iterator {
     public:
         using iterator_category = std::forward_iterator_tag;
@@ -216,7 +236,7 @@ public:
                     leaf->copy_ranges[word].fetch_or(mask, std::memory_order_release);
                     offset = word_begin + bit_end;
                 }
-                leaf->has_copy_ranges.store(true, std::memory_order_release);
+                leaf->immutable.store(true, std::memory_order_release);
             }
             index = range_end;
         }
@@ -301,8 +321,7 @@ private:
         auto& owner = roots_[root];
         if (!owner)
             owner = std::make_shared<Leaf>();
-        else if (owner.use_count() != 1U ||
-                 owner->has_copy_ranges.load(std::memory_order_acquire)) {
+        else if (owner->immutable.load(std::memory_order_acquire)) {
             const auto copied = owner->size;
             owner = std::make_shared<Leaf>(*owner);
             leaf_copies_.fetch_add(1U, std::memory_order_relaxed);

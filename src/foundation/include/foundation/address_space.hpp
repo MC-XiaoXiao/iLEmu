@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -544,9 +545,7 @@ private:
         // Writable file-backed MAP_SHARED mappings use coarse release-time
         // writeback so ordinary guest stores retain the direct JIT path.
         bool file_writeback { };
-        // Avoid an atomic shared_ptr use-count read on every guest store. This
-        // is set only when fork/file/private-object sharing can require a
-        // detach.
+        // A published private page must detach before its next write.
         bool copy_on_write_possible { };
         std::shared_ptr<const std::array<std::byte, page_size>> instructions;
         [[nodiscard]] std::shared_lock<std::shared_mutex> lock_backing_read() const
@@ -726,6 +725,7 @@ private:
     std::array<std::shared_ptr<PagePermissionChunk>,
         page_permission_chunk_count>
         page_permissions_ { };
+    std::bitset<page_permission_chunk_count> shared_permission_chunks_;
     std::unique_ptr<JitPageTableStorage> jit_instruction_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_read_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_write_page_table_;

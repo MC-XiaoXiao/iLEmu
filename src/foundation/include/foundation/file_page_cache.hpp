@@ -375,7 +375,7 @@ struct GuestPageBacking {
     [[nodiscard]] bool shares_storage() const
     {
         const auto physical = lock_instruction_read(storage_may_change());
-        return storage_.use_count() != 1;
+        return storage_->owners.load(std::memory_order_relaxed) != 1;
     }
     [[nodiscard]] static std::uint64_t copy_on_write_detaches() noexcept;
 
@@ -448,9 +448,25 @@ private:
 
     struct alignas(64) Storage {
         GuestPageBytes bytes { };
+        std::atomic<unsigned> owners { 1 };
+
+        Storage() = default;
+        Storage(const Storage& other) : bytes { other.bytes } { }
+        Storage* retain() noexcept
+        {
+            owners.fetch_add(1, std::memory_order_relaxed);
+            return this;
+        }
     };
-    explicit GuestPageBacking(std::shared_ptr<Storage> storage);
-    std::shared_ptr<Storage> storage_;
+    struct ReleaseStorage {
+        void operator()(Storage* storage) const noexcept
+        {
+            if (storage->owners.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                delete storage;
+        }
+    };
+    explicit GuestPageBacking(Storage& storage);
+    std::unique_ptr<Storage, ReleaseStorage> storage_;
     bool storage_needs_copy_ { };
     std::atomic<bool> asymmetric_copy_ { };
 
