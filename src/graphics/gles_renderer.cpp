@@ -26,28 +26,50 @@
 #include "graphics/display.hpp"
 
 namespace ilemu {
+
+std::optional<std::uint32_t> GlesDepth24Attachment::quantize(float depth)
+{
+    if (!std::isfinite(depth))
+        return std::nullopt;
+    return static_cast<std::uint32_t>(std::lround(
+        static_cast<double>(std::clamp(depth, 0.0F, 1.0F)) * maximum_sample));
+}
+
 namespace {
 
     class ReferenceDepth24 final : public GlesDepth24Attachment {
     public:
         ReferenceDepth24(std::uint32_t width, std::uint32_t height)
-            : samples_(static_cast<std::size_t>(width) * height)
+            : width_(width)
+            , height_(height)
+            , samples_(static_cast<std::size_t>(width) * height)
         {
         }
 
         bool clear(float depth) override
         {
-            if (!std::isfinite(depth))
+            const auto sample = quantize(depth);
+            if (!sample)
                 return false;
-            constexpr std::uint32_t maximum = 0xffffffU;
-            const auto sample = static_cast<std::uint32_t>(
-                std::lround(static_cast<double>(std::clamp(depth, 0.0F, 1.0F)) * maximum));
-            std::ranges::fill(samples_, sample);
+            const std::lock_guard lock { mutex_ };
+            std::ranges::fill(samples_, *sample);
+            initialized_ = true;
             return true;
         }
 
+        std::optional<float> read(std::uint32_t x, std::uint32_t y) override
+        {
+            const std::lock_guard lock { mutex_ };
+            if (!initialized_ || x >= width_ || y >= height_)
+                return std::nullopt;
+            return normalized(samples_[static_cast<std::size_t>(y) * width_ + x]);
+        }
+
     private:
+        std::uint32_t width_, height_;
         std::vector<std::uint32_t> samples_;
+        std::mutex mutex_;
+        bool initialized_ { };
     };
 
     // Standalone core tests do not install a host adapter. The application

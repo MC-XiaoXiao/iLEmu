@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -42,8 +43,17 @@ using GlesRenderTargetKey = HostSurfaceKey;
 
 class GlesDepth24Attachment {
 public:
+    static constexpr std::uint32_t maximum_sample = 0x00ffffff;
+
+    [[nodiscard]] static std::optional<std::uint32_t> quantize(float depth);
+    [[nodiscard]] static constexpr float normalized(std::uint32_t sample)
+    {
+        return static_cast<float>(static_cast<double>(sample) / maximum_sample);
+    }
+
     virtual ~GlesDepth24Attachment() = default;
     [[nodiscard]] virtual bool clear(float depth) = 0;
+    [[nodiscard]] virtual std::optional<float> read(std::uint32_t x, std::uint32_t y) = 0;
 };
 
 // Host-side renderer boundary for the guest GLES state model. Backends consume
