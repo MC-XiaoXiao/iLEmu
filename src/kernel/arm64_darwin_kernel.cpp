@@ -49,6 +49,12 @@ namespace {
     constexpr std::uint32_t platform_trap = 0x80000000U;
     constexpr std::uint32_t no_syscall = 78;
     constexpr std::size_t maximum_io_size = 16U * 1024U * 1024U;
+    constexpr std::uint32_t no_mac_policy = 103;
+    constexpr std::uint32_t kernel_user_stack64 = 59;
+    constexpr std::uint32_t kernel_thread_name = 71;
+    constexpr std::uint32_t proc_set_control = 5;
+    constexpr std::uint32_t proc_set_thread_name = 2;
+    constexpr std::size_t thread_name_size = 64;
     constexpr std::size_t pathname_size = 1024;
     constexpr int maximum_file_descriptors = 1024;
     constexpr std::uint32_t vm_protection_failure = 2;
@@ -315,6 +321,13 @@ void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
     auto& state = cpu.state();
     const auto number = word(state.x[16]);
     if (static_cast<std::uint32_t>(number) == platform_trap) {
+    if (user_stack_top_ == 0U && state.sp != 0U) {
+        const auto stack = memory_.region_at_or_after(state.sp - 1U);
+        if (stack && stack->address < state.sp &&
+            has_permission(stack->permissions, MemoryPermission::Write)) {
+            user_stack_top_ = stack->end;
+        }
+    }
         dispatch_platform(cpu);
         return;
     }
@@ -669,6 +682,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         return ReturnValue::failure(error::bad_address);
 
     std::array<std::byte, 8> numeric { };
+    if (*control == sysctl::control_kernel && *selector == kernel_thread_name &&
+        args[1] == 2)
+        return sysctl_thread_name(args);
     std::span<const std::byte> value;
     auto set_number = [&]<class Number>(Number number) {
         encode(numeric, 0, number);
@@ -696,6 +712,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
                 2 };
         if (oid) {
             for (std::size_t index = 0; index < oid->size; ++index)
+        else if (name == "kern.usrstack64")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_kernel, kernel_user_stack64 }, 2
+            };
+        else if (name == "kern.threadname")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_kernel, kernel_thread_name }, 2
+            };
                 encode(numeric, 4 * index, oid->components[index]);
             value = std::span { numeric }.first(4 * oid->size);
         }
@@ -755,6 +779,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             break;
         case sysctl::kernel_build_version:
             set_string(
+        case kernel_user_stack64:
+            set_number(user_stack_top_);
+            break;
                 shared_state_->darwin_kernel_identity.build_version.c_str());
             break;
         case sysctl::kernel_maximum_files_per_process:
@@ -792,6 +819,43 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     Cpu64& cpu, std::uint32_t number, const Arguments& args)
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_thread_name(
+    std::uint64_t address, std::uint64_t length)
+{
+    if (length >= thread_name_size)
+        return ReturnValue::failure(error::name_too_long);
+    std::array<char, thread_name_size> name { };
+    const auto bytes = std::as_writable_bytes(std::span { name })
+                           .first(static_cast<std::size_t>(length));
+    if (!bytes.empty() && !memory_.copy_out(address, bytes))
+        return ReturnValue::failure(error::bad_address);
+    thread_names_.insert_or_assign(current_thread_slot_, name.data());
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_thread_name(
+    const Arguments& args)
+{
+    const auto found = thread_names_.find(current_thread_slot_);
+    const auto length = found == thread_names_.end() ? thread_name_size - 1U
+                                                     : found->second.size();
+    if (args[2] != 0U) {
+        const auto capacity = memory_.read64(args[3]);
+        if (!capacity)
+            return ReturnValue::failure(error::bad_address);
+        if (*capacity < length)
+            return ReturnValue::failure(error::no_memory);
+        if (found != thread_names_.end() &&
+            !memory_.copy_to_user(
+                args[2], std::as_bytes(std::span { found->second }))) {
+            return ReturnValue::failure(error::bad_address);
+        }
+    }
+    if (args[3] != 0U && !memory_.write64(args[3], length))
+        return ReturnValue::failure(error::bad_address);
+    return args[4] != 0U ? set_thread_name(args[4], args[5]) : ReturnValue { };
+}
+
 {
     switch (number) {
     case 1:
@@ -1076,6 +1140,36 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return ReturnValue::failure(shared_region_.check(args[0]));
     case 338:
     case 339:
+    case 336: {
+        if (static_cast<std::uint32_t>(args[0]) != proc_set_control ||
+            static_cast<std::uint32_t>(args[2]) != proc_set_thread_name) {
+            output_.line("[arm64] Unsupported proc_info call=" +
+                         std::to_string(args[0]) +
+                         " flavor=" + std::to_string(args[2]));
+            return ReturnValue::failure(error::invalid_argument);
+        }
+        if (static_cast<std::uint32_t>(args[1]) != process_->pid)
+            return ReturnValue::failure(error::invalid_argument);
+        return set_thread_name(args[4], static_cast<std::uint32_t>(args[5]));
+    }
+    case darwin::syscall::mac_syscall: {
+        constexpr std::size_t max_policy_name = 32;
+        const auto policy = memory_.read_c_string(args[0], max_policy_name);
+        if (!policy) {
+            return ReturnValue::failure(
+                memory_.accessible(
+                    args[0], max_policy_name, MemoryPermission::Read)
+                    ? error::name_too_long
+                    : error::bad_address);
+        }
+        output_.line("[security] unsupported arm64 mac_syscall policy=" +
+                     *policy + " call=" + std::to_string(word(args[1])));
+        // The shared ARM32 compatibility provider does not enforce Sandbox
+        // profiles. Without an LP64 policy evaluator, return the kernel error
+        // for an unavailable policy instead of granting a check.
+        return ReturnValue::failure(
+            *policy == "Sandbox" ? no_syscall : no_mac_policy);
+    }
     case 340:
         return stat(number, args);
     case 344:

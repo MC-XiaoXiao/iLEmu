@@ -198,6 +198,9 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     pthread_registration_.reset();
     started_thread_.reset();
     thread_terminated_ = false;
+    user_stack_top_ = 0;
+    std::erase_if(thread_names_,
+        [&](const auto& entry) { return entry.first != current_thread_slot_; });
     inherit_signals_for_image(*this, true, request.attributes);
     reset_credentials(*process_, request.attributes);
     update_process_image(request);

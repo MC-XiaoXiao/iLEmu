@@ -164,6 +164,8 @@ private:
         Cpu64& cpu, std::uint32_t trap, const Arguments& args);
     std::uint32_t wait_semaphore_locked(std::uint32_t wait_name,
         std::uint32_t signal_name, std::optional<std::uint64_t> timeout,
+    ReturnValue sysctl_thread_name(const Arguments& args);
+    ReturnValue set_thread_name(std::uint64_t address, std::uint64_t length);
         std::uint64_t now, bool bsd_result, bool truncated = false);
     void clear_semaphore_waits();
     std::uint32_t mach_clock_wait(
@@ -204,6 +206,8 @@ private:
         std::uint64_t wakeup_address;
         std::uint32_t frequency;
     };
+    std::map<std::uint32_t, std::string> thread_names_;
+    std::uint64_t user_stack_top_ { };
     std::map<std::uint32_t, ClockWait> clock_waits_;
     bool thread_blocked_ { };
     std::function<bool()> scheduler_runnable_query_;
