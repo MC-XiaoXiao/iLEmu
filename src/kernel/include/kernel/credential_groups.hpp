@@ -17,6 +17,7 @@ public:
     static constexpr std::uint32_t maximum_count = 16U;
     static constexpr std::uint32_t get_syscall = 79U;
     [[nodiscard]] std::uint32_t count() const { return size_ + 1U; }
+    bool operator==(const CredentialGroups&) const = default;
     [[nodiscard]] std::uint32_t at(
         std::uint32_t index, std::uint32_t effective_gid) const
     {

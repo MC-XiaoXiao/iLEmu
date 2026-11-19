@@ -274,6 +274,10 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         throw std::runtime_error(
             "could not initialize the ARM64 task's Mach namespace");
     }
+    if (!process_->saved_uid)
+        process_->saved_uid = process_->effective_uid;
+    if (!process_->saved_gid)
+        process_->saved_gid = process_->effective_gid;
     const auto [entry, inserted] =
         shared_state_->processes.try_emplace(process_->pid);
     if (inserted) {
@@ -281,11 +285,7 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         record.parent_pid = process_->parent_pid;
         record.membership = process_->membership;
         record.execution_policy = process_->execution_policy;
-        record.uid = process_->uid;
-        record.effective_uid = process_->effective_uid;
-        record.gid = process_->gid;
-        record.effective_gid = process_->effective_gid;
-        record.groups = process_->groups;
+        publish_credentials_locked();
         record.incarnation = shared_state_->next_process_incarnation++;
         if (const auto parent =
                 shared_state_->processes.find(process_->parent_pid);
@@ -1390,7 +1390,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 322:
         return iopolicysys(args);
     case 327: // issetugid
-        return { };
+        return { process_->credentials_changed ? 1U : 0U };
+    case darwin::syscall::set_user_id:
+    case CredentialGroups::get_syscall:
+    case darwin::syscall::set_groups:
+    case darwin::syscall::set_group_id:
+    case darwin::syscall::set_effective_group_id:
+    case darwin::syscall::set_effective_user_id:
+    case darwin::syscall::init_groups:
+    case darwin::syscall::get_thread_identity:
+        return credential_call(number, args);
     case 334:
     case 423:
         return bsd_semwait_signal(cpu, args);

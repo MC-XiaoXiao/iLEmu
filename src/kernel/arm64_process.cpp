@@ -26,12 +26,18 @@ namespace {
     using FileAction = Arm64SpawnFileAction::Kind;
 
     void reset_credentials(
-        ProcessContext& process, const Arm64SpawnAttributes& attributes)
+        ProcessContext& process, const Arm64SpawnAttributes& attributes,
+        DarwinVersion version)
     {
         if ((attributes.flags & Arm64SpawnAttributes::reset_ids) != 0U) {
             process.effective_uid = process.uid;
+            process.groups.change_effective(
+                process.effective_gid, process.gid, version);
             process.effective_gid = process.gid;
         }
+        process.saved_uid = process.effective_uid;
+        process.saved_gid = process.effective_gid;
+        process.credentials_changed = false;
     }
 }
 
@@ -237,7 +243,7 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
         [&](const auto& entry) { return entry.first != current_thread_slot_; });
     thread_terminated_ = false;
     inherit_signals_for_image(*this, true, request.attributes);
-    reset_credentials(*process_, request.attributes);
+    reset_credentials(*process_, request.attributes, shared_state_->darwin_version);
     update_process_image(request);
 
     std::lock_guard lock { shared_state_->mach_mutex };
@@ -297,7 +303,7 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
     child.termination_signal = 0;
     child.thread_disk_io_policies.clear();
     if (attributes)
-        reset_credentials(child, *attributes);
+        reset_credentials(child, *attributes, shared_state_->darwin_version);
     const auto rollback = [&] {
         const auto parent_entries = namespace_.entries(process_->pid);
         for (const auto& entry : parent_entries) {
@@ -541,8 +547,7 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
     record.executable_path = request.image.path;
     record.arguments = request.image.arguments;
     record.environment = request.image.environment;
-    record.effective_uid = process_->effective_uid;
-    record.effective_gid = process_->effective_gid;
+    publish_credentials_locked();
     record.in_vfork = false;
     record.has_executed = true;
     record.suppress_child_exit_signal = signals_.suppress_child_exit_signal();

@@ -70,9 +70,8 @@ void kernel_bsd::process_information::encode_short_bsd_info(
     encode_integer(output, 40, record.effective_gid);
     encode_integer(output, 44, record.uid);
     encode_integer(output, 48, record.gid);
-    // The guest credential model uses the effective IDs as saved IDs.
-    encode_integer(output, 52, record.effective_uid);
-    encode_integer(output, 56, record.effective_gid);
+    encode_integer(output, 52, record.saved_uid.value_or(record.effective_uid));
+    encode_integer(output, 56, record.saved_gid.value_or(record.effective_gid));
 }
 
 void kernel_bsd::process_information::encode_bsd_info(
@@ -89,8 +88,8 @@ void kernel_bsd::process_information::encode_bsd_info(
     encode_integer(output, 24, record.effective_gid);
     encode_integer(output, 28, record.uid);
     encode_integer(output, 32, record.gid);
-    encode_integer(output, 36, record.effective_uid);
-    encode_integer(output, 40, record.effective_gid);
+    encode_integer(output, 36, record.saved_uid.value_or(record.effective_uid));
+    encode_integer(output, 40, record.saved_gid.value_or(record.effective_gid));
     encode_command(output.subspan<48, 16>(), record.command);
     encode_integer(output, 100, record.membership->group());
     encode_integer(output, 108, UINT32_MAX); // NODEV

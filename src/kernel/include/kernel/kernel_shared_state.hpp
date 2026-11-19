@@ -156,8 +156,11 @@ struct ProcessContext {
     std::uint32_t audit_session_id { 1U };
     std::uint32_t uid { };
     std::uint32_t effective_uid { };
+    std::optional<std::uint32_t> saved_uid;
     std::uint32_t gid { };
     std::uint32_t effective_gid { };
+    std::optional<std::uint32_t> saved_gid;
+    bool credentials_changed { };
     CredentialGroups groups;
     std::shared_ptr<const PersonaInfo> persona;
     std::uint32_t file_creation_mask { 0022 };
@@ -813,6 +816,8 @@ struct KernelSharedState {
         std::uint32_t effective_uid { };
         std::uint32_t gid { };
         std::uint32_t effective_gid { };
+        std::optional<std::uint32_t> saved_uid;
+        std::optional<std::uint32_t> saved_gid;
         CredentialGroups groups;
         std::shared_ptr<const PersonaInfo> persona;
         std::int32_t nice_value { };

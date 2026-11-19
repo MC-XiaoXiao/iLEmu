@@ -203,6 +203,8 @@ private:
     std::uint32_t apply_spawn_file_action(const Arm64SpawnFileAction& action);
     void update_process_image(const Arm64ProcessRequest& request);
     ReturnValue create_session();
+    ReturnValue credential_call(std::uint32_t number, const Arguments& args);
+    void publish_credentials_locked();
     ReturnValue set_login(std::uint64_t address);
 
     ReturnValue dispatch_bsd(
