@@ -297,6 +297,8 @@ private:
     ReturnValue change_file_flags(const Arguments& args);
     [[nodiscard]] std::uint32_t mounted_device_for_path(
         const std::filesystem::path& host) const;
+    [[nodiscard]] std::uint32_t check_socket_endpoint(const NetworkSocket& socket,
+        std::string_view operation, bool peer) const;
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
     ReturnValue socket_message(std::uint32_t number, const Arguments& args);
     struct SocketMessage;

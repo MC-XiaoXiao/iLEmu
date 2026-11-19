@@ -770,6 +770,7 @@ struct KernelSharedState {
         SocketPairEndpoint endpoint;
         std::shared_ptr<SocketOptions> options;
         std::vector<std::byte> peer_address { };
+        std::optional<std::string> peer_guest_path { };
     };
     struct UnixListener {
         std::uint32_t owner_pid { };

@@ -23,6 +23,8 @@ struct Arm64SocketDescription {
     std::shared_ptr<KernelSharedState::UnixListener> unix_listener;
     std::vector<std::byte> local_address;
     std::vector<std::byte> peer_address;
+    std::optional<std::string> local_guest_path;
+    std::optional<std::string> peer_guest_path;
 };
 
 } // namespace ilemu

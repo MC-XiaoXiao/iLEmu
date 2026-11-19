@@ -288,6 +288,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_socket_message(
 {
     if (message.name != 0)
         return ReturnValue::failure(already_connected);
+    if (const auto denied = check_socket_endpoint(socket, "network-outbound", true))
+        return ReturnValue::failure(denied);
     LocalSocketControl control;
     if (const auto failure = control.copy_from(memory_, message.control,
             message.control_length))
@@ -351,6 +353,8 @@ std::optional<Arm64DarwinKernel::ReturnValue>
 Arm64DarwinKernel::receive_socket_message(NetworkSocket& socket,
     const SocketMessage& message)
 {
+    if (const auto denied = check_socket_endpoint(socket, "network-inbound", false))
+        return ReturnValue::failure(denied);
     auto& endpoint = *socket.local_endpoint;
     const std::lock_guard lock { shared_state_->socket_mutex };
     auto& queue = endpoint.receive_queue();

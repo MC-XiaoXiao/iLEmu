@@ -921,6 +921,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     const auto selector = memory_.read32(args[0] + 4U);
     if (!control || !selector)
         return ReturnValue::failure(error::bad_address);
+    // CTL_UNSPEC/NAME2OID passes the queried name in newp without writing state.
+    const bool name_lookup = *control == sysctl::control_unspecified &&
+        *selector == sysctl::operation_name_to_oid;
+    const bool no_remote_hang = args[1] == vfs_no_remote_hang_oid.size() &&
+        *control == vfs_no_remote_hang_oid[0] &&
+        *selector == vfs_no_remote_hang_oid[1] &&
+        memory_.read32(args[0] + 8U) == vfs_no_remote_hang_oid[2];
+    // This VFS selector uses newp as the PID argument for both operations.
+    const bool writing = args[4] != 0 && !name_lookup &&
+        !(no_remote_hang && args[2] != 0);
+    const auto operation = writing ? "sysctl-write" : "sysctl-read";
+    if (const auto denied = bsd::sandbox::enforce(
+            *shared_state_, process_->pid, { .operation = operation }))
+        return ReturnValue::failure(denied);
     if (*control == sysctl::control_network &&
         *selector == darwin::route::protocol_family)
         return sysctl_route_interfaces(args);
@@ -941,10 +955,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (*control == sysctl::control_kernel && *selector == kernel_thread_name &&
         args[1] == 2)
         return sysctl_thread_name(args);
-    if (args[1] == vfs_no_remote_hang_oid.size() &&
-        *control == vfs_no_remote_hang_oid[0] &&
-        *selector == vfs_no_remote_hang_oid[1] &&
-        memory_.read32(args[0] + 8U) == vfs_no_remote_hang_oid[2])
+    if (no_remote_hang)
         return sysctl_vfs_no_remote_hang(args);
 
     std::array<std::byte, 40> numeric { };
@@ -956,8 +967,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     auto set_string = [&](const char* string) {
         value = std::as_bytes(std::span { string, std::strlen(string) + 1U });
     };
-    if (*control == sysctl::control_unspecified &&
-        *selector == sysctl::operation_name_to_oid) {
+    if (name_lookup) {
         if (args[4] == 0 || args[5] == 0 || args[5] > pathname_size)
             return ReturnValue::failure(error::invalid_argument);
         std::string name(static_cast<std::size_t>(args[5]), '\0');
