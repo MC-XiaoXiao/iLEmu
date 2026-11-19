@@ -321,6 +321,11 @@ std::optional<Arm64ProcessRequest> Arm64DarwinKernel::take_process_request()
     return std::exchange(pending_process_request_, std::nullopt);
 }
 
+std::optional<Arm64ShutdownRequest> Arm64DarwinKernel::take_shutdown_request()
+{
+    return std::exchange(pending_shutdown_, std::nullopt);
+}
+
 void Arm64DarwinKernel::complete_process_request(
     Cpu64& cpu, std::uint32_t error)
 {
@@ -1258,6 +1263,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             args[0], args[1], args[2]));
     case 50: // setlogin
         return set_login(args[0]);
+    case 55: // reboot
+        if (process_->effective_uid != 0U)
+            return ReturnValue::failure(error::operation_not_permitted);
+        pending_shutdown_ =
+            Arm64ShutdownRequest { process_->pid, static_cast<std::uint32_t>(args[0]) };
+        return { };
     case 147: // setsid
         return create_session();
     case 322:
@@ -1438,10 +1449,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 294:
         return ReturnValue::failure(shared_region_.check(args[0]));
     case darwin::proc_info::syscall_number: {
-        if (static_cast<std::uint32_t>(args[0]) ==
-            darwin::proc_info::call_pid_info)
+        const auto call = static_cast<std::uint32_t>(args[0]);
+        if (call == darwin::proc_info::call_pid_info ||
+            call == darwin::proc_info::call_dirty_control)
             return process_information(args);
-        if (static_cast<std::uint32_t>(args[0]) != proc_set_control ||
+        if (call != proc_set_control ||
             static_cast<std::uint32_t>(args[2]) != proc_set_thread_name) {
             output_.line("[arm64] Unsupported proc_info call=" +
                          std::to_string(args[0]) +

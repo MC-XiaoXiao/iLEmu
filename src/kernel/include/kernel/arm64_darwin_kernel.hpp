@@ -36,6 +36,12 @@ struct ProcessContext;
 struct XnuTaskStatistics;
 struct Arm64SpawnResult;
 
+struct Arm64ShutdownRequest {
+    static constexpr std::uint32_t halt = 0x08U; // RB_HALT
+    std::uint32_t requester;
+    std::uint32_t flags;
+};
+
 enum class Arm64ForkKind { Fork, Vfork };
 
 struct Arm64ThreadWake {
@@ -80,6 +86,7 @@ public:
     [[nodiscard]] int exit_status() const;
     [[nodiscard]] std::uint32_t pid() const;
     [[nodiscard]] std::optional<Arm64ProcessRequest> take_process_request();
+    [[nodiscard]] std::optional<Arm64ShutdownRequest> take_shutdown_request();
     void complete_process_request(Cpu64& cpu, std::uint32_t error);
     [[nodiscard]] std::uint32_t prepare_exec(
         const Arm64ProcessRequest& request);
@@ -318,6 +325,7 @@ private:
     std::uint64_t user_stack_top_ { };
     std::set<std::int32_t> unknown_calls_;
     std::optional<Arm64ProcessRequest> pending_process_request_;
+    std::optional<Arm64ShutdownRequest> pending_shutdown_;
     std::optional<Arm64ForkKind> pending_fork_request_;
     std::map<std::uint32_t, ChildWait> child_waits_;
     std::unique_ptr<PreparedFiles> prepared_exec_files_;

@@ -9,6 +9,7 @@
 #include "foundation/darwin_errno.hpp"
 
 #include <array>
+#include <bit>
 #include <limits>
 #include <span>
 
@@ -23,6 +24,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
 
     const auto pid = static_cast<std::uint32_t>(args[1]);
     const auto flavor = static_cast<std::uint32_t>(args[2]);
+    if (static_cast<std::uint32_t>(args[0]) == call_dirty_control) {
+        const auto result = info::dirty_control(*shared_state_, *process_,
+            std::bit_cast<std::int32_t>(pid), flavor,
+            static_cast<std::uint32_t>(args[3]));
+        return result.error ? ReturnValue::failure(result.error)
+                            : ReturnValue { result.result };
+    }
     const auto output_address = args[4];
     const auto output_size = static_cast<std::uint32_t>(args[5]);
     const auto short_bsd = flavor == flavor_pid_short_bsd_info;

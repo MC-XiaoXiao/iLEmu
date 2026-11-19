@@ -12,6 +12,15 @@
 
 namespace ilemu::kernel_bsd::process_information {
 
+struct DirtyControlResult {
+    std::uint32_t result;
+    std::uint32_t error;
+};
+
+[[nodiscard]] DirtyControlResult dirty_control(KernelSharedState& state,
+    const ProcessContext& caller, std::int32_t target_pid, std::uint32_t flavor,
+    std::uint32_t flags);
+
 void encode_short_bsd_info(
     std::span<std::byte, darwin::proc_info::short_bsd_info_size> output,
     std::uint32_t pid, const KernelSharedState::ProcessRecord& record,

@@ -704,6 +704,7 @@ namespace {
         bool threads_exhausted = false;
         std::uint64_t ticks = 0;
         std::optional<XnuThreadId> preferred;
+        std::optional<Arm64ShutdownRequest> shutdown;
         while ((!options_.ticks || ticks < *options_.ticks) &&
                !host_.stop_requested() && !root.kernel->exited()) {
             if (display_presenter_ && !display_presenter_->poll_events())
@@ -772,6 +773,7 @@ namespace {
                     .thread = slot,
                 };
                 kernel.dispatch(cpu, *result.svc);
+                shutdown = kernel.take_shutdown_request();
                 present_frame();
                 if (const auto started = kernel.take_started_thread())
                     process.threads.add(*started);
@@ -802,6 +804,8 @@ namespace {
                 scheduler_.advance_time(elapsed - result.ticks_consumed);
             clock_ = cpu.counter_ticks();
 
+            if (shutdown)
+                break;
             if (fork_request)
                 fork(process, slice->thread, *fork_request);
             if (request) {
@@ -837,7 +841,11 @@ namespace {
         if (display_presenter_)
             display_presenter_->flush_presentation();
         std::string_view stop_reason = "host-request";
-        if (root.kernel->exited())
+        if (shutdown)
+            stop_reason = (shutdown->flags & Arm64ShutdownRequest::halt) != 0
+                              ? "guest-halt"
+                              : "guest-reboot";
+        else if (root.kernel->exited())
             stop_reason = "exit";
         else if (threads_exhausted)
             stop_reason = "no-runnable-threads";
@@ -848,6 +856,9 @@ namespace {
                 << " pc=0x" << std::hex << root.cpu.state().pc << std::dec;
         if (root.kernel->exited())
             stopped << " status=" << root.kernel->exit_status();
+        if (shutdown)
+            stopped << " requester=" << shutdown->requester << " flags=0x"
+                    << std::hex << shutdown->flags;
         output_.marker(stopped.str());
     }
 
