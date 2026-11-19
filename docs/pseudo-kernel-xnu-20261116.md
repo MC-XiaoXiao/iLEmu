@@ -1,6 +1,8 @@
 # 伪 XNU 改造记录（2026-11-16 起）
 
-本记录对应分支 `perf/pseudo-kernel-xnu-20261116`。阶段 5 的 Mach IPC 锁细化、阶段 6 的 FileTable/kqueue、阶段 7 的 GuestCopyWindow/radix/fork COW 均已完成，Release/IPO 构建、定向回归和最终六轮 120 秒固件验收通过。最终中位数显示事件处理成本降低，第 151 个请求提前，但早期启动时间略增、RSS 增加；具体数字、工作量差异及语义边界均在下文保留。
+文档中的 `../runs/`、`build/runs/`、`build/validation/` 日志/临时产物路径均为本机未入库路径；关键 V2 数字另保留在入库 JSON/Markdown 摘要。
+
+本记录对应分支 `perf/pseudo-kernel-xnu-20261116`。历史阶段 5–7 的实现与六轮结果保留在下文；V2 按 3.2 → 3.1 → 3.3 → 3.4 → 3.5 → 3.6 收尾，修正锁域、target abort、fileport 所有权并测量/缩小 radix leaf。V2 最终性能结论只使用 fork/vfork 与服务集合完全匹配的交替验收 cohort。历史未匹配中位数不作为新的加速结论。
 
 代码与测试仅写入 `/home/xxiao/Projects/Project_iLEmu/.worktrees/pseudo-kernel-xnu-20261116/work_repository`，构建及日志保存在其上层工作树目录。本文仅保留在本分支 `docs/`；不写入主仓库，用户已有的键盘/输入文件和 dynarmic 子模块改动保持原样。XNU 源码及原始固件只读，未使用 stash、reset 或 push。
 
@@ -20,7 +22,18 @@
 | 3 补充 | `d0ff05e` | 将 timer wait 统一到串行内核边界。 |
 | 6 | `4b53db1` | FileTable/FileGlob 所有权、生产者驱动的 KNOTE 活动队列及 fd 调用点完整迁移。 |
 | 5 锁细化 | `d241b2b` | task namespace 与 port/mqueue 事务局部化，移除普通 IPC 路径的全局事务锁。 |
-| 7 | 本次 VM 提交 | GuestCopyWindow、共享 radix leaf、按 region 标记 fork COW 与 delayed Storage shadow；附最终重复验收。 |
+| 7 | `6a7b0a8` | GuestCopyWindow、共享 radix leaf、按 region 标记 fork COW 与 delayed Storage shadow；附最终重复验收。 |
+
+V2 独立提交按要求顺序完成：
+
+| 项目 | 提交 | 内容 |
+| --- | --- | --- |
+| 3.2 | `ac70c37` | 进程表边界、显示快照与锁序 |
+| 3.1 | `75a64f5` | namespace/waitq 移除 40 guards、保留 142 点清单 |
+| 3.3 | `dde12d0` | 目标 WaitRecord abort 位 |
+| 3.4 | `0d41623` | port-owned fileglob 与六类 KNOTE 来源 |
+| 3.5 | `53fc375` | 稀疏度诊断、固定 256-page leaf、已知代价 |
+| 3.6 | 本次验收文档提交 | 九组命令、五对交替验收及 cohort 摘要 |
 
 ### 阶段 0：启动回归根因
 
@@ -334,3 +347,22 @@ XNU 对照为 `sys_ulock.c::ulock_resolve_owner` 的当前 task thread capabilit
 最终 256-page 产品 Release/IPO 构建和全部九组 assertion 回归通过（七组共享一次 product-library link，另有 Mach unit suite 与独立 radix test）。fresh 120s boot exit=0，175 check-ins，fork/vfork=96/4、spawn=91；fsck/SpringBoard/151=2.788/13.888/50.941s。与 1024 诊断的 94/4 workload 不同，不能据两次 wall time 推断性能变化。停止时 42 个空间、6487 个 unique leaves、118729 entries；root/leaf=2752848/106801968 B，分桶 4878/1186/423/0。相近 resident entries 下实际 leaf metadata 接近诊断 projection，但仍非峰值 RSS 的因果分解。metadata copies 2157、entries copied 41946；byte COW detach 16562；JIT refresh/exclusive/shared/bulk=162794/9139488/0/3121，fork 子集 3098。细 leaf 的 copy 次数增多但处理 entries 减少，是目录与分离粒度的实际 tradeoff。更细 64-page 的 occupancy projection 仍有空间，本项选择 256 作为已验证固定粒度，未声称最优。
 
 入库 [VM 测量摘要](pseudo-kernel-v2-vm.json) 保留两轮全量 service/workload 和 diagnostics。`build/runs/goal-stage35-*`、`../runs/v2-stage35-{diagnostic,final}.*` 是本机未入库路径；benchmark 源与复跑命令见 `tests/vm/`。最终交替验收另见 3.6。
+
+## V2 收尾：3.6 九组回归与五对交替验收
+
+选定 `build/validation/product-build/ilemu`，Release、GCC、IPO=ON、link `-flto=2`。全部九组命令与预期 exit 0 汇总在 [kernel README](../tests/kernel/README.md)；实际 Mach suite、独立 radix 与七组 product-library assertions 均通过，记录保存在 [VM 摘要](pseudo-kernel-v2-vm.json) 的 regressions。文档提交不改产品源，未为它重建或更换测量产物。
+
+同机、同一 pristine iPhone5,1 10A405 rootfs，baseline `8ea9aa8` 与 `53fc375` 产品交替各五轮，每轮 120 秒，期间没有编译/测试或第二个模拟器。十轮全部 exit 0，无 memory-stop，171–175 个不同 check-in 请求；request milestone 仍不等于服务初始化成功。最终 [acceptance report](pseudo-kernel-v2-acceptance.md) 给出按完全相同 fork/vfork 与 service set 分组的中位数和 min/max；[完整 JSON](pseudo-kernel-v2-acceptance.json) 入库保留每轮服务集合、image counts、guest signal exits、CPU/JIT/RSS、VM diagnostics 和机器/二进制 manifest。
+
+只有 C1 可跨版本比较：baseline-5 一轮对 HEAD-1/3/5 三轮，均为 fork/vfork/spawn=92/4/87、174 个相同服务，image 启动次数也一致。fsck/SpringBoard/151 请求中位数 baseline=2.616/13.121/46.064s，HEAD=2.597/12.979/44.707s；其中第 151 请求 -2.95%。RSS median=4290.219 → 4286.617 MiB（-0.08%），HEAD range=4194.594–4381.734 MiB；这不是内存改善的稳健证据。CPU execution=55.427 → 57.339s（+3.45%），JIT translation=11.156 → 11.481s（+2.91%），仍作为未完整归因的已知代价。event poll/delivery 的总时间 -44.91%/-76.21%，clone p95=550 → 110us。仅一轮 matched baseline，不能把这些差值写成稳定加速；更多 baseline 样本才可收窄主机和调度噪声。
+
+未匹配 C2 是 HEAD-2/4（92/4、171 services），C3 是 baseline-2（93/4、174 services），C4 是 baseline-1/3/4（94/4、175 services），全部单独列出，未并入 C1 的比较。174-service cohort 不含 ReportCrash.SimulateCrash；171-service HEAD cohort 另少三个 APS check-in。C4 的 assistantd 重启和 ReportCrash、C3 的额外 assistantd 启动由每轮 image/exit evidence 保留，未将这些 restart 差异称为修复。
+
+固定二进制 SHA-256：
+
+```text
+baseline 021d6598551906d250d55af1940562c476c57aa5d47ab49fd0782235375be00f
+HEAD     f2bd7c2ea076af673b88994e80f42978a709dac26ffa2583604596f57a444001
+```
+
+测量源提交为 `53fc375`，最终 3.6 只改文档。`../runs/v2-accept-*` 和 `build/runs/goal-v2-*` raw logs/scripts 是本机路径；入库摘要无需这些文件也能检查工作量分组与数字。已知的 shared-vnode eager page-in、CPU/JIT 因果归因不足和既有 guest crash 边界均明确保留。
