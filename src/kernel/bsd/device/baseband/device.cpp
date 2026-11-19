@@ -7,6 +7,7 @@
 
 #include "kernel/baseband_device.hpp"
 
+#include "foundation/device_peripheral_profiles.hpp"
 #include "kernel/darwin_tty_abi.hpp"
 
 #include <algorithm>
@@ -20,6 +21,20 @@
 #include <vector>
 
 namespace ilemu::bsd::baseband_device {
+
+void State::configure(const BasebandProfile& profile)
+{
+    const bool virtual_transport = profile.transport == BasebandTransport::Virtual;
+    const bool offline_transport = profile.transport == BasebandTransport::Offline;
+    const bool available = virtual_transport || profile.device_available;
+    set_available(available);
+    set_transmit_queue_writable(available);
+    set_dynamic_channels_available(
+        virtual_transport || (offline_transport && available));
+    set_mux_channel_capacity(
+        offline_transport && available ? offline_mux_channel_capacity : 0U);
+    set_offline_control_enabled(offline_transport);
+}
 
 namespace {
 

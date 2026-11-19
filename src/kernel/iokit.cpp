@@ -456,6 +456,7 @@ namespace {
     {
         switch (profile) {
         case KernelSharedState::IOKitUserClientKind::Generic:
+        case KernelSharedState::IOKitUserClientKind::Baseband:
             return "generic";
         case KernelSharedState::IOKitUserClientKind::SerialMultiplexer:
             return "serial-multiplexer";
@@ -507,6 +508,7 @@ namespace {
             return kernel_iokit::audio::IOKitAudioAbi::io_audio2()
                 .service_type;
         if (profile == KernelSharedState::IOKitUserClientKind::Generic ||
+            profile == KernelSharedState::IOKitUserClientKind::Baseband ||
             profile ==
                 KernelSharedState::IOKitUserClientKind::SerialMultiplexer ||
             profile == KernelSharedState::IOKitUserClientKind::AppleKeyStore ||

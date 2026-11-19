@@ -445,30 +445,12 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             device_model_.keybag.virtual_effaceable_storage_blob;
         shared_state_->device_cpu_subtype =
             mach_cpu_subtype_for_model(device_model_.processor.model);
-        const auto virtual_baseband =
-            device_model_.baseband.transport == BasebandTransport::Virtual;
-        const auto offline_baseband =
-            device_model_.baseband.transport == BasebandTransport::Offline;
-        const auto baseband_device_available =
-            virtual_baseband || device_model_.baseband.device_available;
         // Keep the registry/CoreTelephony surface present in Offline mode so
         // stock clients can settle on the normal Offline state. Offline still
         // exposes a fixed mux control endpoint for the daemon's setup ABI, but
         // it only records logical channels; it has no modem input and no
         // host-bound output.
-        shared_state_->baseband_device_state.set_available(
-            baseband_device_available);
-        shared_state_->baseband_device_state.set_transmit_queue_writable(
-            baseband_device_available);
-        shared_state_->baseband_device_state.set_dynamic_channels_available(
-            virtual_baseband ||
-            (offline_baseband && baseband_device_available));
-        shared_state_->baseband_device_state.set_mux_channel_capacity(
-            offline_baseband && baseband_device_available
-                ? bsd::baseband_device::offline_mux_channel_capacity
-                : 0U);
-        shared_state_->baseband_device_state.set_offline_control_enabled(
-            offline_baseband);
+        shared_state_->baseband_device_state.configure(device_model_.baseband);
         shared_state_->mounts.clear();
         // fstab describes available volumes, not already mounted filesystems.
         // The kernel boots from root; userland checks and mounts data

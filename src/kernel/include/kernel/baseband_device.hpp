@@ -26,6 +26,10 @@
 #include "kernel/darwin_tty_abi.hpp"
 #include "kernel/offline_baseband_control.hpp"
 
+namespace ilemu {
+struct BasebandProfile;
+}
+
 namespace ilemu::bsd::baseband_device {
 
 inline constexpr std::string_view path { "/dev/h5.baseband" };
@@ -106,6 +110,8 @@ public:
 
     State();
     ~State();
+
+    void configure(const BasebandProfile& profile);
 
     [[nodiscard]] std::shared_ptr<OpenDescription> open_description(
         std::string_view candidate, std::uint32_t process_id);

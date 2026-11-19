@@ -968,6 +968,7 @@ struct KernelSharedState {
         AmbientLightHid,
         HidEventService,
         PowerRoot,
+        Baseband,
     };
     struct IOKitService {
         std::string class_name;
@@ -1001,6 +1002,7 @@ struct KernelSharedState {
         std::uint32_t service_port { };
         std::uint32_t owner_pid { };
         std::uint32_t type { };
+        std::string baseband_client_label { };
     };
     struct IOKitMbxConnectionState {
         struct Resource {

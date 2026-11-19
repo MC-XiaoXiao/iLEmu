@@ -22,6 +22,11 @@ struct ProcessContext;
 namespace kernel_iokit::baseband {
 
     inline constexpr std::string_view service_class { "AppleBaseband" };
+    inline constexpr std::string_view user_client_class {
+        "AppleBasebandUserClient"
+    };
+    inline constexpr std::uint32_t arm64_connection_type = 0;
+    inline constexpr std::size_t arm64_client_label_size = 64;
     inline constexpr std::string_view serial_multiplexer_class {
         "AppleSerialMultiplexer"
     };
@@ -72,6 +77,15 @@ namespace kernel_iokit::baseband {
         std::span<const std::byte> inband_input,
         std::uint32_t scalar_output_capacity,
         std::uint32_t inband_output_capacity = 0);
+
+    // The caller holds KernelSharedState::mach_mutex.
+    [[nodiscard]] MethodResult dispatch_arm64_connect_method_locked(
+        KernelSharedState& state, const ProcessContext& process,
+        std::uint32_t connection_object, std::uint32_t selector,
+        std::span<const std::uint64_t> scalar_input,
+        std::span<const std::byte> inband_input,
+        std::uint32_t scalar_output_capacity,
+        std::uint32_t inband_output_capacity);
 
 } // namespace kernel_iokit::baseband
 } // namespace ilemu

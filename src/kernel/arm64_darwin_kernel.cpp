@@ -276,6 +276,7 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
     std::lock_guard lock { shared_state_->mach_mutex };
     if (shared_state_->device_product_type.empty()) {
         configure_kernel_display(*shared_state_, rootfs_, device_);
+        shared_state_->baseband_device_state.configure(device_.baseband);
         bsd::sandbox::configure_arm64_enforcement_locked(*shared_state_);
         shared_state_->device_product_type = device_.identity.product_type;
         shared_state_->device_board_config = device_.identity.board_config;

@@ -4,6 +4,7 @@
 #include "../bsd/security/sandbox.hpp"
 
 #include "kernel/iokit_abi.hpp"
+#include "kernel/kernel_iokit_baseband.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/device_mig_ids.hpp"
 
@@ -40,6 +41,9 @@ namespace ilemu::kernel_iokit::seatbelt {
         break;
     case Client::HidEventService:
         client_class = "IOHIDEventServiceUserClient";
+        break;
+    case Client::Baseband:
+        client_class = baseband::user_client_class;
         break;
     default:
         break;

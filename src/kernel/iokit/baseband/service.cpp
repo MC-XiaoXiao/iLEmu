@@ -28,6 +28,26 @@ namespace {
                    }) != matching.end();
     }
 
+    MethodResult dispatch_power_method(std::uint32_t selector,
+        std::span<const std::uint64_t> scalar_input,
+        std::span<const std::byte> inband_input,
+        std::uint32_t scalar_output_capacity)
+    {
+        const auto operation = static_cast<BasebandSelector>(selector);
+        if (operation != BasebandSelector::SetPower &&
+            operation != BasebandSelector::PowerCycle)
+            return { iokit_abi::unsupported, { } };
+        if (!inband_input.empty() || scalar_output_capacity != 0U)
+            return { iokit_abi::bad_argument, { } };
+        if (operation == BasebandSelector::SetPower
+                ? scalar_input.size() != 1U || scalar_input.front() > 1U
+                : !scalar_input.empty())
+            return { iokit_abi::bad_argument, { } };
+        // These compatibility commands complete without changing the
+        // disconnected transport or manufacturing queued modem data.
+        return { iokit_abi::success, { } };
+    }
+
 } // namespace
 
 std::optional<ServiceKind> matching_service(
@@ -64,15 +84,16 @@ std::uint32_t ensure_service_locked(
         state.serial_multiplexer_service = object;
     static_cast<void>(state.mach_port_objects.create(object));
     state.mach_queues.try_emplace(object);
-    const auto serial_multiplexer =
-        profile == ServiceKind::SerialMultiplexer;
+    using Client = KernelSharedState::IOKitUserClientKind;
+    const auto client = profile == ServiceKind::Baseband
+                            ? Client::Baseband
+                        : profile == ServiceKind::SerialMultiplexer
+                            ? Client::SerialMultiplexer
+                            : Client::Generic;
     state.iokit_services.emplace(object,
         KernelSharedState::IOKitService {
             std::string { class_name },
-            { "IOService" }, { }, { }, 0,
-            serial_multiplexer
-                ? KernelSharedState::IOKitUserClientKind::SerialMultiplexer
-                : KernelSharedState::IOKitUserClientKind::Generic });
+            { "IOService" }, { }, { }, 0, client });
     return object;
 }
 
@@ -103,33 +124,9 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             inband_input, scalar_output_capacity, inband_output_capacity);
     }
 
-    if (service->second.class_name == service_class) {
-        if (selector ==
-            static_cast<std::uint32_t>(BasebandSelector::SetPower)) {
-            if (scalar_input.size() != 1U || scalar_input[0] > 1U ||
-                !inband_input.empty() || scalar_output_capacity != 0U) {
-                return MethodResult { iokit_abi::bad_argument, { } };
-            }
-            // This user-client call controls a physical modem power rail. An
-            // offline endpoint has no rail to switch, so acknowledge either
-            // boolean state without changing transport availability or
-            // fabricating modem input.
-            return MethodResult { iokit_abi::success, { } };
-        }
-        if (selector ==
-            static_cast<std::uint32_t>(BasebandSelector::PowerCycle)) {
-            if (!scalar_input.empty() || !inband_input.empty() ||
-                scalar_output_capacity != 0U) {
-                return MethodResult { iokit_abi::bad_argument, { } };
-            }
-            // The offline transport has no physical power rail or modem state
-            // to reset. Completing the firmware's recovery command is
-            // state-neutral; subsequent reads still observe the same empty
-            // offline channel.
-            return MethodResult { iokit_abi::success, { } };
-        }
-        return MethodResult { iokit_abi::unsupported, { } };
-    }
+    if (service->second.class_name == service_class)
+        return dispatch_power_method(
+            selector, scalar_input, inband_input, scalar_output_capacity);
 
     if (service->second.user_client_kind !=
         KernelSharedState::IOKitUserClientKind::SerialMultiplexer) {
@@ -201,6 +198,55 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     if (seconds > std::numeric_limits<std::uint32_t>::max())
         return MethodResult { iokit_abi::unsupported, { } };
     return MethodResult { iokit_abi::success, { seconds, microseconds } };
+}
+
+MethodResult dispatch_arm64_connect_method_locked(KernelSharedState& state,
+    const ProcessContext& process, std::uint32_t connection_object,
+    std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
+    std::span<const std::byte> inband_input,
+    std::uint32_t scalar_output_capacity,
+    std::uint32_t inband_output_capacity)
+{
+    constexpr std::uint32_t get_reset = 4;
+    constexpr std::uint32_t identify_client = 20;
+    const auto connection = state.iokit_connections.find(connection_object);
+    if (connection == state.iokit_connections.end() ||
+        connection->second.owner_pid != process.pid ||
+        connection->second.service_port != state.baseband_service ||
+        connection->second.type != arm64_connection_type) {
+        return { iokit_abi::bad_argument, { } };
+    }
+    if (!state.baseband_device_state.available())
+        return { iokit_abi::no_device, { } };
+    if (inband_output_capacity != 0)
+        return { iokit_abi::bad_argument, { } };
+
+    if (selector == identify_client) {
+        // AppleBasebandN51 copies a 64-byte label into this user client and
+        // forces the last byte to NUL. The label carries no authority.
+        if (!scalar_input.empty() ||
+            inband_input.size() != arm64_client_label_size ||
+            scalar_output_capacity != 0) {
+            return { iokit_abi::bad_argument, { } };
+        }
+        const auto label =
+            inband_input.first(arm64_client_label_size - 1);
+        const auto end = std::ranges::find(label, std::byte { });
+        connection->second.baseband_client_label.assign(
+            reinterpret_cast<const char*>(label.data()),
+            static_cast<std::size_t>(end - label.begin()));
+        return { iokit_abi::success, { } };
+    }
+    if (selector == get_reset) {
+        if (!scalar_input.empty() || !inband_input.empty() ||
+            scalar_output_capacity != 1) {
+            return { iokit_abi::bad_argument, { } };
+        }
+        // The transport has no physical reset line from which to read GPIO.
+        return { iokit_abi::offline, { } };
+    }
+    return dispatch_power_method(
+        selector, scalar_input, inband_input, scalar_output_capacity);
 }
 
 } // namespace ilemu::kernel_iokit::baseband

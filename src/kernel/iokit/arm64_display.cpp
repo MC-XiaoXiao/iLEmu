@@ -16,6 +16,7 @@
 
 #include "foundation/address_space64.hpp"
 #include "kernel/arm64_display_resources.hpp"
+#include "kernel/kernel_iokit_baseband.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
 #include "mach/device_mig_ids.hpp"
@@ -333,6 +334,7 @@ namespace {
     bool handles_client(const KernelSharedState& state, UserClient kind)
     {
         return kind == UserClient::Display ||
+               kind == UserClient::Baseband ||
                kind == UserClient::HidEventService ||
                kind == UserClient::PowerRoot ||
                (kind == UserClient::CoreSurface && state.arm64_display) ||
@@ -564,6 +566,11 @@ namespace {
             port_reply(state, request, id, 0, iokit_abi::not_permitted);
             return;
         }
+        if (kind == UserClient::Baseband &&
+            !state.baseband_device_state.available()) {
+            port_reply(state, request, id, 0, iokit_abi::no_device);
+            return;
+        }
         // N51 IOSurfaceCreateMachPort opens IOCoreSurfaceRoot with the
         // surface ID as the connection type and transfers the resulting right.
         if (kind == UserClient::CoreSurface && type != 0) {
@@ -595,6 +602,8 @@ namespace {
                            ? iokit_abi::mobile_framebuffer_service_type
                        : kind == UserClient::PowerRoot
                            ? iokit_abi::power_root_service_type
+                       : kind == UserClient::Baseband
+                           ? baseband::arm64_connection_type
                            : iokit_abi::core_surface_root_service_type)) {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
             return;
@@ -685,6 +694,11 @@ namespace {
         }
         const auto& input = request->out_of_line_input;
         const auto& output = request->out_of_line_output;
+        if (kind == UserClient::Baseband &&
+            (input.address != 0 || output.address != 0)) {
+            status_reply(state, message, id, iokit_abi::ipc_error);
+            return;
+        }
         const auto maximum = iokit_abi::connect_method::maximum_inband_size;
         if (input.address != 0) {
             if (!request->inband_input.empty() || input.size > maximum) {
@@ -739,6 +753,14 @@ namespace {
             result = display::MethodResult { hid_result.return_code,
                 std::move(hid_result.scalar_output),
                 std::move(hid_result.inband_output) };
+        } else if (kind == UserClient::Baseband) {
+            auto control = baseband::dispatch_arm64_connect_method_locked(
+                state, process, message.destination, request->selector,
+                scalars, request->inband_input, request->scalar_output_capacity,
+                output_capacity);
+            result = display::MethodResult { control.return_code,
+                std::move(control.scalar_output),
+                std::move(control.inband_output) };
         } else if (kind == UserClient::GraphicsAccelerator) {
             auto device_result = graphics::dispatch_arm64_device_method_locked(
                 memory, state, message.destination, request->selector, scalars,
@@ -956,6 +978,16 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         return true;
     }
     if (id == static_cast<std::uint32_t>(Routine::ServiceClose)) {
+        if (kind == UserClient::Baseband) {
+            if (request.bytes.size() != message_header_size ||
+                is_complex(request)) {
+                status_reply(state, request, id, darwin::mig::bad_arguments);
+            } else {
+                status_reply(state, request, id, iokit_abi::success);
+                mach_support::terminate_receive_object_locked(state, object);
+            }
+            return true;
+        }
         if (kind == UserClient::Display)
             display::close_connection_locked(state, object);
         else if (kind == UserClient::HidEventService)
