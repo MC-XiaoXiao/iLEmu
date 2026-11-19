@@ -54,8 +54,6 @@ namespace {
     constexpr std::uint32_t readonly_filesystem = 30;
     constexpr std::uint32_t symlink_loop = 62;
     constexpr std::uint32_t error_bad_executable = 85;
-    constexpr std::uint32_t open_no_follow = 0x0100;
-    constexpr std::uint32_t open_directory = 0x100000;
     constexpr std::uint32_t map_shared = 0x0001;
     constexpr std::uint32_t map_private = 0x0002;
     constexpr std::uint32_t map_fixed = 0x0010;
@@ -410,44 +408,6 @@ int Arm64DarwinKernel::available_descriptor(int minimum) const
     return -1;
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open(const Arguments& args)
-{
-    const auto path = memory_.read_c_string(args[0], pathname_size);
-    if (!path)
-        return ReturnValue::failure(error::bad_address);
-    if (path->empty())
-        return ReturnValue::failure(error::no_entry);
-    const auto flags = static_cast<std::uint32_t>(args[1]);
-    if ((flags & open_flag::access_mode) == open_flag::access_mode)
-        return ReturnValue::failure(error::invalid_argument);
-    if ((flags & (open_flag::access_mode | open_flag::create |
-                     open_flag::truncate)) != 0)
-        return ReturnValue::failure(readonly_filesystem);
-
-    auto resolved = resolve_guest_path(*path, (flags & open_no_follow) == 0);
-    if (resolved.empty())
-        return ReturnValue::failure(error::permission_denied);
-    auto guest_path =
-        ("/" / resolved.lexically_relative(rootfs_)).lexically_normal();
-    if (guest_path == "/dev/random" || guest_path == "/dev/urandom")
-        resolved = "/dev/urandom";
-    if (guest_path == "/dev/null")
-        resolved = "/dev/null";
-    const auto fd = available_descriptor();
-    if (fd < 0)
-        return ReturnValue::failure(error::too_many_open_files);
-    auto host_flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
-    if ((flags & open_directory) != 0)
-        host_flags |= O_DIRECTORY;
-    const auto host_fd = ::open(resolved.c_str(), host_flags);
-    if (host_fd < 0)
-        return ReturnValue::failure(guest_error(errno));
-    files_.emplace(fd,
-        OpenFile { host_fd, std::move(resolved), guest_path.generic_string(),
-            flags, (flags & open_flag::close_on_exec) != 0 });
-    return { static_cast<std::uint64_t>(fd) };
-}
-
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::close(int fd)
 {
     if (const auto found = files_.find(fd); found != files_.end()) {
@@ -483,20 +443,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
             address, std::span { data }.first(static_cast<std::size_t>(count))))
         return ReturnValue::failure(error::bad_address);
     return { static_cast<std::uint64_t>(count) };
-}
-
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::write(
-    int fd, std::uint64_t address, std::uint64_t length)
-{
-    if (fd != 1 && fd != 2)
-        return ReturnValue::failure(error::bad_file_descriptor);
-    if (length > maximum_io_size)
-        return ReturnValue::failure(error::invalid_argument);
-    std::string data(static_cast<std::size_t>(length), '\0');
-    if (!memory_.copy_out(address, std::as_writable_bytes(std::span { data })))
-        return ReturnValue::failure(error::bad_address);
-    output_.write(data);
-    return { length };
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::stat(

@@ -109,14 +109,23 @@ private:
         std::string_view path, bool follow_final_symlink = true) const;
     [[nodiscard]] int available_descriptor(int minimum = 0) const;
     ReturnValue open(const Arguments& args);
+    ReturnValue open_path(std::string_view path, std::uint32_t flags,
+        std::uint32_t mode, int target_fd = -1);
     ReturnValue close(int fd);
     ReturnValue read(int fd, std::uint64_t address, std::uint64_t length,
         std::uint64_t offset, bool positioned);
-    ReturnValue write(int fd, std::uint64_t address, std::uint64_t length);
+    ReturnValue write(int fd, std::uint64_t address, std::uint64_t length,
+        std::optional<std::uint64_t> offset = std::nullopt);
     ReturnValue stat(std::uint32_t number, const Arguments& args);
     ReturnValue getattrlist(const Arguments& args);
     ReturnValue getdirentries64(const Arguments& args);
     ReturnValue statfs(std::uint32_t number, const Arguments& args);
+    ReturnValue mutate_file(std::uint32_t number, const Arguments& args);
+    // The caller holds the shared filesystem mutex.
+    [[nodiscard]] bool writable_guest_path(
+        const std::filesystem::path& host) const;
+    void create_file_metadata(const std::filesystem::path& host, int descriptor,
+        std::uint32_t type, std::uint32_t mode);
     ReturnValue fcntl(const Arguments& args);
     ReturnValue mmap(const Arguments& args);
     ReturnValue sysctl(const Arguments& args);
@@ -151,6 +160,7 @@ private:
     xnu::ipc::MachNamespaceTable& namespace_;
     Arm64SignalState signals_;
     std::map<int, OpenFile> files_;
+    std::map<int, int> console_fds_ { { 0, 0 }, { 1, 1 }, { 2, 2 } };
     std::set<std::int32_t> unknown_calls_;
     std::optional<Arm64ProcessRequest> pending_process_request_;
     struct SemaphoreWait {
