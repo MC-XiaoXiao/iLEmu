@@ -64,8 +64,8 @@ namespace {
     // Stable local OID for XNU's dynamically registered VFS policy leaf.
     constexpr std::array vfs_no_remote_hang_oid { darwin::sysctl::control_vfs,
         darwin::sysctl::vfs_generic, 1000U };
-    // The third OID_AUTO child registered under CTL_NET in the N51 kernel.
-    constexpr std::uint32_t network_statistics_oid = 102;
+    // N51 starts OID_AUTO at 101. The third CTL_NET entry is statistics.
+    constexpr std::uint32_t network_statistics_oid = 103;
     constexpr std::uint32_t proc_set_control = 5;
     constexpr std::uint32_t proc_set_thread_name = 2;
     constexpr std::size_t thread_name_size = 64;
@@ -307,6 +307,7 @@ Arm64DarwinKernel::~Arm64DarwinKernel()
 {
     clear_semaphore_waits();
     clear_mach_waits();
+    clear_psynch_waits();
 }
 
 bool Arm64DarwinKernel::exited() const { return process_->exited; }
