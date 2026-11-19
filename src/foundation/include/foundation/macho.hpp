@@ -215,6 +215,8 @@ public:
         std::shared_ptr<const ImmutableFileView> immutable_file_view = { });
     [[nodiscard]] static MachOImage64 parse_arm64(
         const std::filesystem::path& path);
+    [[nodiscard]] static bool supports_arm32(
+        const std::filesystem::path& path, ArmArchitectureVersion architecture);
 
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
     [[nodiscard]] std::uint32_t cpu_type() const { return cpu_type_; }
