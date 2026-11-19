@@ -9,6 +9,7 @@
 #include "foundation/darwin_errno.hpp"
 
 #include <array>
+#include <limits>
 #include <span>
 
 namespace ilemu {
@@ -79,6 +80,91 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
                output_address, std::span { output }.first(size))
                ? ReturnValue { size }
                : ReturnValue::failure(error::bad_address);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_process_table(
+    const Arguments& args)
+{
+    using namespace darwin::sysctl;
+    namespace error = darwin::error;
+    if (args[1] != 3U && args[1] != 4U)
+        return ReturnValue::failure(error::invalid_argument);
+    if (args[4] != 0U)
+        return ReturnValue::failure(error::operation_not_permitted);
+    const auto selector = memory_.read32(args[0] + 8U);
+    const auto filter = args[1] == 4U ? memory_.read32(args[0] + 12U)
+                                     : std::optional<std::uint32_t> { 0U };
+    if (!selector || !filter)
+        return ReturnValue::failure(error::bad_address);
+    if (*selector != kernel_process_all && args[1] != 4U)
+        return ReturnValue::failure(error::invalid_argument);
+    switch (*selector) {
+    case kernel_process_all:
+    case kernel_process_id:
+    case kernel_process_pgrp:
+    case kernel_process_tty:
+    case kernel_process_uid:
+    case kernel_process_ruid:
+        break;
+    default:
+        return ReturnValue::failure(error::not_supported);
+    }
+    if (args[3] == 0U)
+        return args[2] == 0U ? ReturnValue { }
+                             : ReturnValue::failure(error::bad_address);
+    const auto capacity = args[2] != 0U
+        ? memory_.read64(args[3])
+        : std::optional<std::uint64_t> { 0U };
+    if (!capacity)
+        return ReturnValue::failure(error::bad_address);
+
+    const auto matches = [&](std::uint32_t pid,
+                             const KernelSharedState::ProcessRecord& record) {
+        switch (*selector) {
+        case kernel_process_all:
+            return true;
+        case kernel_process_id:
+            return pid == *filter;
+        case kernel_process_pgrp:
+            return record.membership->group() == *filter;
+        case kernel_process_uid:
+            return record.effective_uid == *filter;
+        case kernel_process_ruid:
+            return record.uid == *filter;
+        default:
+            // The guest has no controlling-terminal device assignments.
+            return false;
+        }
+    };
+    constexpr auto record_size = arm64_kernel_process_info_size;
+    std::uint64_t required = 0;
+    std::uint64_t copied = 0;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        for (const auto& [pid, record] : shared_state_->processes) {
+            if (!matches(pid, record))
+                continue;
+            required += record_size;
+            if (*capacity - copied < record_size)
+                continue;
+            if (copied > std::numeric_limits<std::uint64_t>::max() - args[2])
+                return ReturnValue::failure(error::bad_address);
+            std::array<std::byte, record_size> bytes { };
+            kernel_bsd::process_information::encode_kinfo_proc64(bytes, pid,
+                record, pid == process_->pid ? user_stack_top_ : 0U);
+            if (!memory_.copy_to_user(args[2] + copied, bytes))
+                return ReturnValue::failure(error::bad_address);
+            copied += record_size;
+        }
+    }
+
+    // XNU's process table size probe adds space for five new entries.
+    const auto length = args[2] == 0U ? required + 5U * record_size : copied;
+    if (!memory_.write64(args[3], length))
+        return ReturnValue::failure(error::bad_address);
+    return args[2] != 0U && copied < required
+        ? ReturnValue::failure(error::no_memory)
+        : ReturnValue { };
 }
 
 } // namespace ilemu

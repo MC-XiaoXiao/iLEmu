@@ -725,6 +725,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (*control == sysctl::control_network &&
         *selector == darwin::route::protocol_family)
         return sysctl_route_interfaces(args);
+    if (*control == sysctl::control_kernel) {
+        if (*selector == sysctl::kernel_process)
+            return sysctl_process_table(args);
+        if (*selector == sysctl::kernel_hostname && args[1] == 2U)
+            return sysctl_hostname(args);
+    }
     if (*control == sysctl::control_kernel && *selector == kernel_thread_name &&
         args[1] == 2)
         return sysctl_thread_name(args);
@@ -845,6 +851,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
             // The userspace boot session has no platform boot arguments.
             set_string("");
             break;
+        case sysctl::kernel_netboot:
+        case sysctl::kernel_safeboot:
+            set_number(std::uint32_t { 0 });
+            break;
         case sysctl::kernel_boot_session_uuid:
             set_string(shared_state_->boot_session_uuid.c_str());
             break;
@@ -937,6 +947,44 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_vfs_no_remote_hang(
     }
     if (args[3] != 0U &&
         !memory_.write64(args[3], reading ? sizeof(std::uint32_t) : 0U))
+        return ReturnValue::failure(error::bad_address);
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_hostname(
+    const Arguments& args)
+{
+    constexpr std::size_t hostname_capacity = 256;
+    const auto writing = args[4] != 0U && args[5] != 0U;
+    if (writing && process_->effective_uid != 0U)
+        return ReturnValue::failure(error::operation_not_permitted);
+
+    const std::lock_guard lock { shared_state_->mach_mutex };
+    auto& hostname = shared_state_->hostname;
+    auto length = hostname.size() + 1U;
+    if (args[2] != 0U) {
+        const auto capacity = memory_.read64(args[3]);
+        if (!capacity)
+            return ReturnValue::failure(error::bad_address);
+        length = std::min<std::uint64_t>(length, *capacity);
+        if (length == 0U)
+            return ReturnValue::failure(error::no_memory);
+        std::array<char, hostname_capacity> bytes { };
+        std::copy_n(hostname.begin(), length - 1U, bytes.begin());
+        if (!memory_.copy_to_user(
+                args[2], std::as_bytes(std::span { bytes }).first(length)))
+            return ReturnValue::failure(error::bad_address);
+    }
+    if (writing) {
+        if (args[5] >= hostname_capacity)
+            return ReturnValue::failure(error::invalid_argument);
+        std::array<char, hostname_capacity> bytes { };
+        if (!memory_.copy_out(args[4], std::as_writable_bytes(std::span { bytes })
+                                          .first(static_cast<std::size_t>(args[5]))))
+            return ReturnValue::failure(error::bad_address);
+        hostname.assign(bytes.data());
+    }
+    if (args[3] != 0U && !memory_.write64(args[3], length))
         return ReturnValue::failure(error::bad_address);
     return { };
 }

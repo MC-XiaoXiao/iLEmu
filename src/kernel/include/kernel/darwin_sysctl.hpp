@@ -44,12 +44,15 @@ inline constexpr std::uint32_t kernel_operating_system_revision = 3;
 inline constexpr std::uint32_t kernel_version = 4;
 inline constexpr std::uint32_t kernel_clock_rate = 12;
 inline constexpr std::uint32_t kernel_security_level = 9;
+inline constexpr std::uint32_t kernel_hostname = 10;
 inline constexpr std::uint32_t kernel_process = 14;
 inline constexpr std::uint32_t kernel_boot_time = 21;
 inline constexpr std::uint32_t kernel_maximum_files_per_process = 29;
 inline constexpr std::uint32_t kernel_process_arguments = 38;
+inline constexpr std::uint32_t kernel_netboot = 40;
 inline constexpr std::uint32_t kernel_process_arguments2 = 49;
 inline constexpr std::uint32_t kernel_build_version = 65;
+inline constexpr std::uint32_t kernel_safeboot = 66;
 inline constexpr std::uint32_t kernel_boot_arguments = 1000;
 // Stable local OID for the named node registered as OID_AUTO by XNU.
 inline constexpr std::uint32_t kernel_boot_session_uuid = 1002;
@@ -64,6 +67,7 @@ inline constexpr std::uint32_t kernel_process_uid = 5;
 inline constexpr std::uint32_t kernel_process_ruid = 6;
 inline constexpr std::uint32_t kernel_process_lcid = 7;
 inline constexpr std::uint32_t arm32_kernel_process_info_size = 492;
+inline constexpr std::uint32_t arm64_kernel_process_info_size = 648;
 inline constexpr std::uint32_t process_flag_exec = 0x00004000;
 
 inline constexpr std::uint32_t hardware_machine = 1;

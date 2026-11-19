@@ -109,6 +109,58 @@ void kernel_bsd::process_information::encode_unique_identifier(
     encode_integer(output, 24, record.parent_incarnation);
 }
 
+void kernel_bsd::process_information::encode_kinfo_proc64(
+    std::span<std::byte, darwin::sysctl::arm64_kernel_process_info_size> output,
+    std::uint32_t pid, const KernelSharedState::ProcessRecord& record,
+    std::uint64_t user_stack)
+{
+    // XNU user64_kinfo_proc is a 296-byte extern_proc followed by a
+    // 352-byte eproc. The kernel zeroes unused fields and pointer slots.
+    constexpr std::uint32_t process_lp64 = 0x0000'0004U;
+    constexpr std::uint32_t process_exiting = 0x0000'2000U;
+    constexpr std::uint32_t process_no_remote_hang = 0x8000'0000U;
+    constexpr std::uint32_t eproc_session_leader = 2U;
+    auto flags = process_lp64;
+    if (record.has_executed)
+        flags |= darwin::sysctl::process_flag_exec;
+    if (record.exited)
+        flags |= process_exiting;
+    if (record.vfs_no_remote_hang)
+        flags |= process_no_remote_hang;
+    const auto state = record.exited ? 5U : record.signal_stopped ? 4U : 2U;
+    const auto exit = record.termination_signal != 0U
+                          ? record.termination_signal & 0x7fU
+                          : (record.exit_status & 0xffU) << 8U;
+    const auto start = record.start_wall_nanoseconds;
+    encode_integer(output, 0, start / 1'000'000'000U);
+    encode_integer(output, 8,
+        static_cast<std::uint32_t>(start / 1000U % 1'000'000U));
+    encode_integer(output, 32, flags);
+    output[36] = static_cast<std::byte>(state);
+    encode_integer(output, 40, pid);
+    encode_integer(output, 56, user_stack);
+    output[242] = static_cast<std::byte>(record.nice_value);
+    encode_command(output.subspan<243, 17>(), record.command);
+    encode_integer(output, 280, static_cast<std::uint16_t>(exit));
+
+    encode_integer(output, 392, record.uid); // e_pcred.p_ruid
+    encode_integer(output, 396, record.effective_uid);
+    encode_integer(output, 400, record.gid); // e_pcred.p_rgid
+    encode_integer(output, 404, record.effective_gid);
+    encode_integer(output, 420, record.effective_uid); // e_ucred.cr_uid
+    const auto group_count = record.groups.count();
+    encode_integer(output, 424, static_cast<std::uint16_t>(group_count));
+    for (std::uint32_t index = 0; index < group_count; ++index) {
+        encode_integer(output, 428U + 4U * index,
+            record.groups.at(index, record.effective_gid));
+    }
+    encode_integer(output, 560, record.parent_pid);
+    encode_integer(output, 564, record.membership->group());
+    encode_integer(output, 572, UINT32_MAX); // e_tdev, NODEV
+    if (record.membership->session == pid)
+        encode_integer(output, 612, eproc_session_leader);
+}
+
 bool CompatibilityKernel::dispatch_bsd_process_information(
     Cpu& cpu, std::uint32_t number)
 {

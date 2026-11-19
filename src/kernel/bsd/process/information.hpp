@@ -5,6 +5,7 @@
 #pragma once
 
 #include "kernel/darwin_proc_info_abi.hpp"
+#include "kernel/darwin_sysctl.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
 #include <span>
@@ -22,5 +23,9 @@ void encode_bsd_info(
 void encode_unique_identifier(
     std::span<std::byte, darwin::proc_info::unique_identifier_info_size> output,
     const KernelSharedState::ProcessRecord& record);
+void encode_kinfo_proc64(
+    std::span<std::byte, darwin::sysctl::arm64_kernel_process_info_size> output,
+    std::uint32_t pid, const KernelSharedState::ProcessRecord& record,
+    std::uint64_t user_stack);
 
 } // namespace ilemu::kernel_bsd::process_information
