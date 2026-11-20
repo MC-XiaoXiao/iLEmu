@@ -127,6 +127,8 @@ struct Arm64SocketDescription;
 class KeventNotifications;
 class KeyStore;
 class SurfaceTransportLease;
+class WifiState;
+struct Arm64WifiScanResults;
 class TaskSyscallCounters;
 class TaskVmEvents;
 namespace bsd::sandbox { class Extensions; class SeatbeltProfile; }
@@ -2068,6 +2070,8 @@ struct KernelSharedState {
     // IOAudio2 publishes independent Codec/Baseband-style endpoints. Key by
     // firmware-facing UID so a released service can be recreated independently.
     std::map<std::string, std::uint32_t> ioaudio2_services;
+    // One radio for the entire ARM64 session, including forked processes.
+    std::shared_ptr<WifiState> arm64_wifi_state;
     bool wifi_service_available { };
     std::uint32_t wifi_service { };
     std::uint32_t wifi_interface_service { };

@@ -20,6 +20,7 @@
 #include "network/darwin_network_abi.hpp"
 #include "network/darwin_route_socket.hpp"
 #include "network/darwin_socket_abi.hpp"
+#include "network/wifi_state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -178,6 +179,66 @@ void kernel_network::deliver_due_arm64_wifi_scan(
             darwin::network::apple80211_driver::event_scan_completed);
         pending.reset();
     }
+}
+
+void kernel_network::sync_arm64_wifi_link_locked(
+    KernelSharedState& shared, HostNetworkPolicy policy)
+{
+    namespace net = darwin::network;
+    if (policy == HostNetworkPolicy::Isolated || !shared.arm64_wifi_state)
+        return;
+
+    const auto radio = shared.arm64_wifi_state->snapshot();
+    const auto linked = radio.associated_access_point.has_value() && radio.ipv4.has_value();
+    net::InterfaceSnapshot event_interface;
+    {
+        const std::lock_guard lock { shared.network_mutex };
+        const auto entry = shared.network_interfaces.find("en0");
+        if (entry == shared.network_interfaces.end())
+            return;
+        auto& interface = entry->second;
+        if (linked == interface.has_ipv4)
+            return;
+
+        constexpr auto link_flags = net::interface_flag_up | net::interface_flag_running |
+                                    net::interface_flag_output_active;
+        if (linked) {
+            const auto sockaddr = [](const virtual_network::Ipv4Address& bytes) {
+                std::array<std::byte, 16> result {
+                    std::byte { 16 }, static_cast<std::byte>(net::address_family_inet)
+                };
+                std::ranges::copy(bytes, result.begin() + 4);
+                return result;
+            };
+            interface.flags |= link_flags;
+            interface.has_ipv4 = true;
+            interface.ipv4_address = sockaddr(radio.ipv4->address);
+            interface.ipv4_netmask = sockaddr(radio.ipv4->netmask);
+            interface.ipv4_broadcast = sockaddr(radio.ipv4->broadcast);
+            if (policy == HostNetworkPolicy::Host)
+                interface.ipv4_gateway = sockaddr(radio.ipv4->gateway);
+            event_interface = make_interface_snapshot(entry->first, interface);
+        } else {
+            event_interface = make_interface_snapshot(entry->first, interface);
+            interface.flags &= static_cast<std::uint16_t>(~link_flags);
+            interface.has_ipv4 = false;
+            interface.ipv4_address = { };
+            interface.ipv4_netmask = { };
+            interface.ipv4_broadcast = { };
+            interface.ipv4_gateway = { };
+        }
+    }
+    const auto link_data = net::make_network_event_data(event_interface);
+    post_kernel_event_locked(shared, net::kernel_event_network_class,
+        net::kernel_event_data_link_subclass,
+        linked ? net::kernel_event_link_on : net::kernel_event_link_off, link_data);
+    post_kernel_event_locked(shared, net::kernel_event_network_class,
+        net::kernel_event_data_link_subclass, net::kernel_event_interface_flags_changed,
+        link_data);
+    post_kernel_event_locked(shared, net::kernel_event_network_class,
+        net::kernel_event_inet_subclass,
+        linked ? net::kernel_event_inet_new_address : net::kernel_event_inet_address_deleted,
+        net::make_ipv4_network_event_data(event_interface));
 }
 
 std::uint32_t Arm64DarwinKernel::check_socket_endpoint(const NetworkSocket& socket,
@@ -1271,10 +1332,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         const auto operation = binding ? "network-bind" : "network-outbound";
         if (const auto denied = check_socket_endpoint(socket, operation, false))
             return ReturnValue::failure(denied);
-        if (socket.host)
+        if (socket.host) {
+            if (!binding)
+                return ReturnValue::failure(host_error(socket.host->connect(address)));
+            bool virtual_loopback_address = false;
+            if (socket.family == darwin::network::address_family_inet &&
+                socket.host->policy() == HostNetworkPolicy::Loopback) {
+                const std::lock_guard lock { shared_state_->network_mutex };
+                const auto interface = shared_state_->network_interfaces.find("en0");
+                virtual_loopback_address = interface != shared_state_->network_interfaces.end() &&
+                    interface->second.has_ipv4;
+            }
             return ReturnValue::failure(
-                host_error(binding ? socket.host->bind(address)
-                                   : socket.host->connect(address)));
+                host_error(socket.host->bind(address, virtual_loopback_address)));
+        }
         if (socket.udp)
             return ReturnValue::failure(
                 virtual_udp_error(binding ? socket.udp->bind(address)

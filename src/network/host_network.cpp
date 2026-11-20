@@ -301,7 +301,7 @@ namespace {
     std::optional<HostAddress> to_host_address(std::span<const std::byte> bytes,
         HostNetworkPolicy policy, bool binding, std::uint32_t& error,
         bool* dns_redirected = nullptr,
-        bool* local_address_redirected = nullptr)
+        bool* local_address_redirected = nullptr, bool virtual_loopback_address = false)
     {
         if (dns_redirected)
             *dns_redirected = false;
@@ -332,9 +332,10 @@ namespace {
                 &address.sin_addr, bytes.data() + 4, sizeof(address.sin_addr));
             const auto guest_client_address = std::equal(bytes.begin() + 4,
                 bytes.begin() + 8, virtual_network::client_address.begin());
-            if (binding && policy == HostNetworkPolicy::Host &&
-                guest_client_address) {
-                address.sin_addr.s_addr = htonl(INADDR_ANY);
+            if (binding && guest_client_address &&
+                (policy == HostNetworkPolicy::Host || virtual_loopback_address)) {
+                address.sin_addr.s_addr = htonl(policy == HostNetworkPolicy::Loopback
+                    ? INADDR_LOOPBACK : INADDR_ANY);
                 if (local_address_redirected)
                     *local_address_redirected = true;
             } else if (!binding && policy == HostNetworkPolicy::Host &&
@@ -620,13 +621,15 @@ HostSocketResult HostSocket::finish_connect()
     return result;
 }
 
-HostSocketResult HostSocket::bind(std::span<const std::byte> darwin_address)
+HostSocketResult HostSocket::bind(std::span<const std::byte> darwin_address,
+    bool virtual_loopback_address)
 {
     const ReadinessMutation mutation { event_resource_ };
     std::uint32_t address_error = 0;
     bool local_address_redirected = false;
     const auto address = to_host_address(darwin_address, policy_, true,
-        address_error, nullptr, &local_address_redirected);
+        address_error, nullptr, &local_address_redirected,
+        policy_ == HostNetworkPolicy::Loopback && virtual_loopback_address);
     if (!address)
         return darwin_error_result(address_error);
     if (::bind(descriptor_,

@@ -33,6 +33,7 @@
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/kevent_notifications.hpp"
 #include "mach/xnu_scheduler.hpp"
+#include "network/wifi_state.hpp"
 #include "process.hpp"
 #include "runtime/boot_options.hpp"
 #include "runtime/live_button_scheduler.hpp"
@@ -316,6 +317,9 @@ namespace {
     {
         scheduler_.synchronize_time(execution_clock_);
         shared_->darwin_kernel_identity = configuration.identity;
+        if (device_.identity.board_config == "N51AP" &&
+            options.network != HostNetworkPolicy::Isolated)
+            shared_->arm64_wifi_state = std::make_shared<WifiState>();
         shared_->sensors = host.sensors();
         if (!shared_->sensors)
             shared_->sensors = std::make_shared<SensorInput>();

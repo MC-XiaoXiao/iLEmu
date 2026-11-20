@@ -85,7 +85,7 @@ public:
         std::span<const std::byte> darwin_address);
     [[nodiscard]] HostSocketResult finish_connect();
     [[nodiscard]] HostSocketResult bind(
-        std::span<const std::byte> darwin_address);
+        std::span<const std::byte> darwin_address, bool virtual_loopback_address = false);
     [[nodiscard]] HostSocketResult listen(std::uint32_t backlog);
     [[nodiscard]] HostSocketResult accept();
     void restore_accept(HostSocketResult accepted);
