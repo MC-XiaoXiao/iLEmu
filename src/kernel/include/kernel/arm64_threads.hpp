@@ -19,6 +19,7 @@ struct Arm64ThreadStart {
 
 struct Arm64ThreadSchedule {
     std::optional<XnuThreadId> handoff;
+    // The scheduler measures priority depression in execution ticks.
     std::optional<std::uint64_t> depression_ticks;
 };
 

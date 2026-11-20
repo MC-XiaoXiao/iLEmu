@@ -149,7 +149,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_resource_information(
                 process_task_statistics(cpu, pid));
         }
         bytes = record.arm64_pid_rusage.encode(record.executable_uuid,
-            task, cpu.counter_frequency());
+            task, cpu.counter_frequency(), cpu.execution_frequency());
     }
     // proc_pid_rusage uses a fixed buffer width selected by flavor. The
     // generic proc_info argument and size do not participate in this call.

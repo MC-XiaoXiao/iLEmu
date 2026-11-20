@@ -65,7 +65,7 @@ std::uint32_t Arm64DarwinKernel::mach_scheduler_trap(
         Arm64ThreadSchedule request;
         if (trap == swtch_pri_trap)
             request.depression_ticks =
-                cpu.counter_frequency() / sched::default_preemption_rate;
+                cpu.execution_frequency() / sched::default_preemption_rate;
         scheduler_request_ = request;
         return 1;
     }
@@ -114,7 +114,7 @@ std::uint32_t Arm64DarwinKernel::mach_scheduler_trap(
     if (option == switch_option_depress ||
         option == switch_option_oslock_depress) {
         request.depression_ticks = duration_ticks(
-            time, sched::milliseconds_per_second, cpu.counter_frequency());
+            time, sched::milliseconds_per_second, cpu.execution_frequency());
     }
     scheduler_request_ = request;
     return mach::success;

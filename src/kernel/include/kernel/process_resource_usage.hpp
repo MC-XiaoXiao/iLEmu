@@ -47,7 +47,7 @@ struct Arm64PidRusage {
     void reap(const Arm64PidRusage& child);
     [[nodiscard]] std::array<std::byte, darwin::proc_info::rusage_info_v1_size>
     encode(const std::array<std::byte, 16>& uuid, const Task& task,
-        std::uint32_t counter_frequency) const;
+        std::uint32_t counter_frequency, std::uint32_t execution_frequency) const;
 
     std::uint64_t start_nanoseconds { };
     std::uint64_t exit_nanoseconds { };

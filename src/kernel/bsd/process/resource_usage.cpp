@@ -4,6 +4,7 @@
 #include "kernel/kernel.hpp"
 #include "kernel/process_resource_usage.hpp"
 #include "foundation/address_space64.hpp"
+#include "foundation/virtual_clock.hpp"
 #include "../../mach/task/cpu_time.hpp"
 
 #include <algorithm>
@@ -111,20 +112,22 @@ void Arm64PidRusage::reap(const Arm64PidRusage& child)
 
 std::array<std::byte, darwin::proc_info::rusage_info_v1_size> Arm64PidRusage::encode(
     const std::array<std::byte, 16>& uuid, const Task& task,
-    std::uint32_t counter_frequency) const
+    std::uint32_t counter_frequency, std::uint32_t execution_frequency) const
 {
     constexpr auto second = VirtualClock::nanoseconds_per_second;
     const auto ticks = [counter_frequency](std::uint64_t ns) {
-        const auto fraction = (ns % second) * counter_frequency;
-        return (ns / second) * counter_frequency +
-            (fraction + second - 1U) / second;
+        return VirtualClock::scale_ticks(ns, second, counter_frequency, true);
     };
-    // Keep guest CPU usage in Mach absolute ticks. User code runs without
-    // a guest kernel CPU, package-idle, hardware-interrupt or wired-page charge.
+    const auto cpu_ticks = [execution_frequency, counter_frequency](std::uint64_t raw) {
+        return VirtualClock::scale_ticks(raw, execution_frequency, counter_frequency);
+    };
+    // Export accumulated execution work in Mach absolute ticks. Convert only
+    // after aggregating so short slices and reaped children retain their time.
     const std::array<std::uint64_t, 16> fields {
-        task.user_ticks, 0, 0, 0, task.pageins, 0, task.resident_bytes,
+        cpu_ticks(task.user_ticks), 0, 0, 0, task.pageins, 0, task.resident_bytes,
         task.footprint_bytes, ticks(start_nanoseconds), ticks(exit_nanoseconds),
-        child_user_ticks, 0, 0, 0, child_pageins, ticks(child_elapsed_nanoseconds),
+        cpu_ticks(child_user_ticks), 0, 0, 0, child_pageins,
+        ticks(child_elapsed_nanoseconds),
     };
     std::array<std::byte, darwin::proc_info::rusage_info_v1_size> bytes;
     std::ranges::copy(uuid, bytes.begin());

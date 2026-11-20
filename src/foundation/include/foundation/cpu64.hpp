@@ -14,6 +14,7 @@
 namespace ilemu {
 
 class AddressSpace64;
+// The N51 A7 architecture counter has a fixed 24 MHz clock.
 inline constexpr std::uint32_t arm64_counter_frequency = 24'000'000;
 
 struct Arm64State {
@@ -60,6 +61,8 @@ class Cpu64 {
 public:
     explicit Cpu64(AddressSpace64& memory,
         std::uint32_t counter_frequency = arm64_counter_frequency);
+    Cpu64(AddressSpace64& memory, std::uint32_t counter_frequency,
+        std::uint32_t execution_frequency);
     ~Cpu64();
     Cpu64(const Cpu64&) = delete;
     Cpu64& operator=(const Cpu64&) = delete;
@@ -69,6 +72,9 @@ public:
     [[nodiscard]] std::uint64_t counter_ticks() const noexcept;
     [[nodiscard]] std::uint64_t last_run_guest_ticks() const noexcept;
     [[nodiscard]] std::uint32_t counter_frequency() const noexcept;
+    [[nodiscard]] std::uint32_t execution_frequency() const noexcept;
+    [[nodiscard]] std::uint64_t execution_clock_ticks() const noexcept;
+    void advance_execution_clock_to(std::uint64_t ticks) noexcept;
     void advance_counter_to(std::uint64_t ticks) noexcept;
     [[nodiscard]] Cpu64RunResult run(std::uint64_t ticks);
     [[nodiscard]] Cpu64RunResult step();

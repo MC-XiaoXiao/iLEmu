@@ -93,15 +93,6 @@ namespace {
         return VirtualClock::counter_nanoseconds(ticks, counter_frequency);
     }
 
-    std::uint64_t clock_deadline_ticks(std::uint64_t nanoseconds)
-    {
-        const auto seconds = nanoseconds / nanoseconds_per_second;
-        const auto fraction =
-            (nanoseconds % nanoseconds_per_second) * counter_frequency;
-        return seconds * counter_frequency +
-               (fraction + nanoseconds_per_second - 1U) / nanoseconds_per_second;
-    }
-
     struct ThreadCpuLedger {
         std::uint64_t installed_at;
         std::uint64_t refill_at;
@@ -191,9 +182,9 @@ namespace {
     struct Arm64Process {
         Arm64Process(XnuScheduler& scheduler, std::uint32_t pid,
             std::unique_ptr<AddressSpace64> address_space,
-            const Arm64State& state)
+            const Arm64State& state, std::uint32_t execution_frequency)
             : memory { std::move(address_space) }
-            , cpu { *memory, counter_frequency }
+            , cpu { *memory, counter_frequency, execution_frequency }
             , threads { scheduler, pid, state }
         {
         }
@@ -225,6 +216,8 @@ namespace {
             const Arm64ProcessRequest& request,
             std::unique_ptr<AddressSpace64> memory,
             Arm64ProcessStart& mapped);
+        [[nodiscard]] std::uint64_t counter_ticks() const;
+        void advance_idle_time(std::uint64_t execution_deadline);
         bool advance_to_next_thread_deadline();
         void wake_threads();
         void clear_cpu_limits(std::uint32_t pid);
@@ -252,16 +245,21 @@ namespace {
         LiveTouchScheduler touch_scheduler_;
         LiveButtonScheduler button_scheduler_;
         bool control_quit_ { };
-        XnuScheduler scheduler_ { counter_frequency /
-                                      xnu::scheduler::default_preemption_rate,
-            counter_frequency / xnu::scheduler::scheduler_ticks_per_second, 1,
-            counter_frequency };
+        const std::uint32_t execution_frequency_;
+        XnuScheduler scheduler_ { execution_frequency_ /
+                                       xnu::scheduler::default_preemption_rate,
+            execution_frequency_ / xnu::scheduler::scheduler_ticks_per_second,
+            1, execution_frequency_ };
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
         std::map<XnuThreadId, ThreadCpuLedger> cpu_limits_;
         std::uint64_t vm_pressure_sample_at_ { };
         std::uint32_t next_pid_ { initial_pid + 1U };
-        std::uint64_t clock_ { VirtualClock::default_initial_time *
-            counter_frequency / nanoseconds_per_second };
+        // Absolute CPU-rate time, including idle time. Transferring this
+        // clock between CPU contexts preserves sub-counter-tick time.
+        std::uint64_t execution_clock_ { VirtualClock::scale_ticks(
+            VirtualClock::default_initial_time, nanoseconds_per_second,
+            execution_frequency_, true) };
+        std::uint64_t host_idle_fraction_ { };
     };
 
     Arm64Session::Arm64Session(const BootOptions& options,
@@ -273,7 +271,9 @@ namespace {
         , shared_ { std::make_shared<KernelSharedState>(configuration.version,
               configuration.identity.operating_system_release,
               configuration.version_name) }
+        , execution_frequency_ { options.device.processor.frequency_hz() }
     {
+        scheduler_.synchronize_time(execution_clock_);
         shared_->darwin_kernel_identity = configuration.identity;
         auto device = options.device;
         shared_->sensors = host.sensors();
@@ -314,7 +314,8 @@ namespace {
         auto mapped = load_arm64_process(*memory, options, &*shared_->platform_trust_cache);
         initialize_arm64_commpage(*memory, options.device);
         auto process = std::make_unique<Arm64Process>(
-            scheduler_, initial_pid, std::move(memory), initial_state(mapped));
+            scheduler_, initial_pid, std::move(memory), initial_state(mapped),
+            execution_frequency_);
         process->kernel = std::make_unique<Arm64DarwinKernel>(*process->memory,
             output, options.rootfs, shared_, ProcessContext { }, device);
         configure_kernel(*process);
@@ -371,7 +372,7 @@ namespace {
     void Arm64Session::wake_threads()
     {
         for (auto& [thread, ledger] : cpu_limits_) {
-            ledger.refill(clock_);
+            ledger.refill(execution_clock_);
             const bool exhausted = ledger.charged >= ledger.allowance;
             if (exhausted && !ledger.held)
                 ledger.held = scheduler_.suspend_thread(thread, XnuThreadSuspension::CpuLimit);
@@ -380,6 +381,7 @@ namespace {
                 ledger.held = false;
             }
         }
+        const auto timestamp = counter_ticks();
         {
             std::lock_guard lock { shared_->mach_mutex };
             mach_timer::deliver_due_locked(
@@ -390,7 +392,7 @@ namespace {
             kernel_iokit::display::deliver_due_arm64_swap_waits_locked(
                 *shared_, shared_->clock.now());
             kernel_iokit::hid::deliver_arm64_ambient_light_locked(
-                *shared_, clock_,
+                *shared_, timestamp,
                 [&](std::uint32_t pid) -> AddressSpace64* {
                     const auto process = processes_.find(pid);
                     return process == processes_.end()
@@ -401,7 +403,7 @@ namespace {
         }
         for (auto& [pid, process] : processes_) {
             for (const auto& wake :
-                process->kernel->collect_ready_threads(clock_)) {
+                process->kernel->collect_ready_threads(timestamp)) {
                 const XnuThreadId thread { pid, wake.slot };
                 if (!scheduler_.contains(thread))
                     continue;
@@ -436,9 +438,9 @@ namespace {
 
     void Arm64Session::update_vm_pressure_locked()
     {
-        if (clock_ < vm_pressure_sample_at_)
+        if (execution_clock_ < vm_pressure_sample_at_)
             return;
-        vm_pressure_sample_at_ = clock_ + counter_frequency;
+        vm_pressure_sample_at_ = execution_clock_ + execution_frequency_;
         const auto& notes = shared_->kevent_notifications;
         if (!notes || !notes->has_vm_pressure_watches())
             return;
@@ -479,13 +481,13 @@ namespace {
                 const XnuThreadId thread { process.kernel->pid(), slot };
                 if (!scheduler_.contains(thread))
                     return false;
-                const auto now = process.cpu.counter_ticks();
-                const auto period = static_cast<std::uint64_t>(interval_ns) *
-                    counter_frequency / nanoseconds_per_second;
+                const auto now = execution_clock_;
+                const auto period = VirtualClock::scale_ticks(interval_ns,
+                    nanoseconds_per_second, execution_frequency_, true);
                 const auto allowance_ns = static_cast<std::uint64_t>(interval_ns) *
                     percent / 100U;
-                const auto allowance = allowance_ns *
-                    counter_frequency / nanoseconds_per_second;
+                const auto allowance = VirtualClock::scale_ticks(
+                    allowance_ns, nanoseconds_per_second, execution_frequency_);
                 try {
                     cpu_limits_.insert_or_assign(thread, ThreadCpuLedger {
                         now, now + period, period, allowance });
@@ -543,9 +545,10 @@ namespace {
     void Arm64Session::deliver_input(const kernel_iokit::hid::Arm64Input& input)
     {
         bool queued = false;
+        const auto timestamp = counter_ticks();
         for (auto& [pid, process] : processes_) {
             queued = kernel_iokit::hid::enqueue_arm64_input(
-                         *process->memory, *shared_, pid, input, clock_) ||
+                         *process->memory, *shared_, pid, input, timestamp) ||
                      queued;
         }
         output_.marker(queued
@@ -693,26 +696,43 @@ namespace {
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - now)
                 .count();
-        const auto ticks =
-            clock_deadline_ticks(static_cast<std::uint64_t>(elapsed));
-        clock_ += ticks;
-        scheduler_.advance_time(ticks);
-        shared_->clock.advance_to(counter_nanoseconds(clock_));
+        const auto numerator = static_cast<__uint128_t>(elapsed) *
+            execution_frequency_ + host_idle_fraction_;
+        host_idle_fraction_ = static_cast<std::uint64_t>(
+            numerator % nanoseconds_per_second);
+        const auto ticks = numerator / nanoseconds_per_second;
+        advance_idle_time(execution_clock_ + static_cast<std::uint64_t>(
+            std::min<__uint128_t>(ticks, UINT64_MAX - execution_clock_)));
         wake_threads();
         return true;
     }
 
+    std::uint64_t Arm64Session::counter_ticks() const
+    {
+        return VirtualClock::scale_ticks(
+            execution_clock_, execution_frequency_, counter_frequency);
+    }
+
+    void Arm64Session::advance_idle_time(std::uint64_t execution_deadline)
+    {
+        execution_clock_ = execution_deadline;
+        scheduler_.synchronize_time(execution_clock_);
+        shared_->clock.advance_to(counter_nanoseconds(counter_ticks()));
+    }
+
     bool Arm64Session::advance_to_next_thread_deadline()
     {
-        std::optional<std::uint64_t> earliest;
+        std::optional<std::uint64_t> earliest_counter;
+        const auto consider_counter = [&](std::uint64_t deadline) {
+            if (!earliest_counter || deadline < *earliest_counter)
+                earliest_counter = deadline;
+        };
         {
             std::lock_guard lock { shared_->mach_mutex };
             const auto consider = [&](std::optional<std::uint64_t> time) {
-                if (!time)
-                    return;
-                const auto deadline = clock_deadline_ticks(*time);
-                if (!earliest || *earliest > deadline)
-                    earliest = deadline;
+                if (time)
+                    consider_counter(VirtualClock::scale_ticks(*time,
+                        nanoseconds_per_second, counter_frequency, true));
             };
             consider(shared_->mach_timer_deadlines.next_deadline());
             consider(next_clock_alarm_deadline_locked(*shared_));
@@ -723,21 +743,23 @@ namespace {
             consider(shared_->ambient_light_input.next_deadline());
         }
         for (const auto& [pid, process] : processes_) {
-            if (const auto deadline = process->kernel->next_thread_deadline();
-                deadline && (!earliest || *earliest > *deadline)) {
-                earliest = deadline;
-            }
+            if (const auto deadline = process->kernel->next_thread_deadline())
+                consider_counter(*deadline);
         }
+        std::optional<std::uint64_t> earliest;
+        if (earliest_counter)
+            earliest = VirtualClock::scale_ticks(*earliest_counter,
+                counter_frequency, execution_frequency_, true);
         for (const auto& [thread, ledger] : cpu_limits_) {
             if (ledger.held && ledger.allowance != 0 &&
                 (!earliest || ledger.refill_at < *earliest))
                 earliest = ledger.refill_at;
         }
-        const auto time_advanced = earliest && *earliest > clock_;
+        const auto time_advanced = earliest && *earliest > execution_clock_;
         if (time_advanced) {
-            scheduler_.advance_time(*earliest - clock_);
-            clock_ = *earliest;
-            shared_->clock.advance_to(counter_nanoseconds(clock_));
+            // The deadline sets a new absolute epoch for host idle fractions.
+            host_idle_fraction_ = 0;
+            advance_idle_time(*earliest);
         }
         wake_threads();
         return time_advanced || scheduler_.runnable_count() != 0;
@@ -759,7 +781,8 @@ namespace {
         try {
             const auto entry = processes_.try_emplace(pid).first;
             entry->second = std::make_unique<Arm64Process>(
-                scheduler_, pid, std::move(memory), initial_state(mapped));
+                scheduler_, pid, std::move(memory), initial_state(mapped),
+                execution_frequency_);
             if (request.start_suspended)
                 scheduler_.suspend_process(pid);
             auto& child = *entry->second;
@@ -816,7 +839,7 @@ namespace {
                                 : parent.memory->clone();
             const auto entry = processes_.try_emplace(pid).first;
             entry->second = std::make_unique<Arm64Process>(
-                scheduler_, pid, std::move(memory), state);
+                scheduler_, pid, std::move(memory), state, execution_frequency_);
             auto& child = *entry->second;
             auto inherited = parent.kernel->fork_process(*child.memory, pid, kind);
             if (inherited.error != 0) {
@@ -968,7 +991,8 @@ namespace {
             auto& state = cpu.state();
             process.threads.activate(slot, cpu);
             kernel.select_thread(slot);
-            cpu.advance_counter_to(clock_);
+            const auto slice_started_at = execution_clock_;
+            cpu.advance_execution_clock_to(slice_started_at);
 
             auto slice_limit = std::min(run_quantum, slice->tick_budget);
             if (const auto ledger = cpu_limits_.find(slice->thread);
@@ -976,7 +1000,7 @@ namespace {
                 const auto& limit = ledger->second;
                 // Credit execution completed before the next refill to this period.
                 slice_limit = std::min({ slice_limit, limit.allowance - limit.charged,
-                    limit.refill_at - clock_ });
+                    limit.refill_at - execution_clock_ });
             }
             const auto quantum =
                 options_.ticks ? std::min(slice_limit, *options_.ticks - ticks)
@@ -984,6 +1008,7 @@ namespace {
             kernel.prepare_signal_delivery(cpu);
             const auto result = kernel.exited() ? Cpu64RunResult { } : cpu.run(quantum);
             ticks += result.ticks_consumed;
+            execution_clock_ = cpu.execution_clock_ticks();
             shared_->clock.advance_to(counter_nanoseconds(cpu.counter_ticks()));
             if (!kernel.exited() && (result.fault || result.exception ||
                     (!result.svc && result.ticks_consumed == 0))) {
@@ -1042,8 +1067,11 @@ namespace {
             }
             const auto terminate = thread_exited || kernel.exited();
             if (schedule_request && !terminate && !thread_blocked) {
-                if (const auto duration = schedule_request->depression_ticks)
-                    scheduler_.depress(slice->thread, *duration);
+                if (const auto duration = schedule_request->depression_ticks) {
+                    // The scheduler charges the in-flight slice at completion.
+                    const auto pending = *duration == 0 ? 0 : result.ticks_consumed;
+                    scheduler_.depress(slice->thread, *duration + pending);
+                }
                 preferred = schedule_request->handoff;
             }
             const auto completion = terminate ? XnuSliceCompletion::Terminate
@@ -1059,15 +1087,11 @@ namespace {
                 process.threads.retire(slot, cpu);
             }
             if (const auto ledger = cpu_limits_.find(slice->thread);
-                ledger != cpu_limits_.end() && clock_ >= ledger->second.installed_at) {
+                ledger != cpu_limits_.end() &&
+                    slice_started_at >= ledger->second.installed_at) {
                 // A sysctl that installed the ledger ended this slice, after its work.
                 ledger->second.charged += result.ticks_consumed;
             }
-            const auto elapsed = cpu.counter_ticks() - clock_;
-            if (elapsed > result.ticks_consumed)
-                scheduler_.advance_time(elapsed - result.ticks_consumed);
-            clock_ = cpu.counter_ticks();
-
             if (shutdown)
                 break;
             if (const auto signal = kernel.take_process_signal()) {

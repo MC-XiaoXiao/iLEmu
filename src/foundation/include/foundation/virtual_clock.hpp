@@ -23,6 +23,18 @@ public:
     static constexpr std::uint64_t default_wall_time_epoch_seconds =
         1'180'000'000;
     static constexpr std::uint64_t nanoseconds_per_second = 1'000'000'000;
+    // Rescale absolute counters in one step so repeated advances retain the
+    // fractional tick. Deadline conversion rounds toward the next tick.
+    static constexpr std::uint64_t scale_ticks(std::uint64_t ticks,
+        std::uint32_t source_hz, std::uint32_t target_hz, bool round_up = false)
+    {
+        const auto numerator = static_cast<__uint128_t>(ticks) * target_hz;
+        const auto result = (numerator + (round_up ? source_hz - 1U : 0U)) /
+            source_hz;
+        constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+        return result > maximum ? maximum : static_cast<std::uint64_t>(result);
+    }
+
     static constexpr std::uint64_t counter_nanoseconds(
         std::uint64_t ticks, std::uint32_t frequency)
     {

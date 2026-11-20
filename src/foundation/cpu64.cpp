@@ -2,6 +2,7 @@
 #include "foundation/cpu64.hpp"
 
 #include "foundation/address_space64.hpp"
+#include "foundation/virtual_clock.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -23,9 +24,11 @@ namespace {
 
 class Cpu64::Impl final : public Dynarmic::A64::UserCallbacks {
 public:
-    Impl(AddressSpace64& memory, std::uint32_t counter_frequency)
+    Impl(AddressSpace64& memory, std::uint32_t counter_frequency,
+        std::uint32_t execution_frequency)
         : memory_ { memory }
         , counter_frequency_ { counter_frequency }
+        , execution_frequency_ { execution_frequency }
         , executable_generation_ { memory.executable_generation() }
         , jit_ { config() }
     {
@@ -35,7 +38,8 @@ public:
 
     [[nodiscard]] std::uint64_t counter_ticks() const noexcept
     {
-        return counter_ticks_;
+        return VirtualClock::scale_ticks(
+            execution_clock_ticks_, execution_frequency_, counter_frequency_);
     }
     [[nodiscard]] std::uint64_t last_run_guest_ticks() const noexcept
     {
@@ -47,7 +51,20 @@ public:
     }
     void advance_counter_to(std::uint64_t ticks) noexcept
     {
-        counter_ticks_ = std::max(counter_ticks_, ticks);
+        advance_execution_clock_to(VirtualClock::scale_ticks(
+            ticks, counter_frequency_, execution_frequency_, true));
+    }
+    [[nodiscard]] std::uint32_t execution_frequency() const noexcept
+    {
+        return execution_frequency_;
+    }
+    [[nodiscard]] std::uint64_t execution_clock_ticks() const noexcept
+    {
+        return execution_clock_ticks_;
+    }
+    void advance_execution_clock_to(std::uint64_t ticks) noexcept
+    {
+        execution_clock_ticks_ = std::max(execution_clock_ticks_, ticks);
     }
 
     Cpu64RunResult execute(std::uint64_t ticks, bool single_step)
@@ -124,9 +141,9 @@ private:
 
     Dynarmic::A64::UserConfig config()
     {
-        if (counter_frequency_ == 0)
+        if (counter_frequency_ == 0 || execution_frequency_ == 0)
             throw std::invalid_argument {
-                "ARM64 counter frequency must be non-zero"
+                "ARM64 clock frequencies must be non-zero"
             };
 
         Dynarmic::A64::UserConfig config;
@@ -338,24 +355,33 @@ private:
     {
         result_.ticks_consumed += ticks;
         ticks_remaining_ -= std::min(ticks_remaining_, ticks);
-        counter_ticks_ += ticks;
+        execution_clock_ticks_ += std::min(
+            ticks, std::numeric_limits<std::uint64_t>::max() - execution_clock_ticks_);
     }
 
     std::uint64_t GetTicksRemaining() override { return ticks_remaining_; }
-    std::uint64_t GetCNTPCT() override { return counter_ticks_; }
+    std::uint64_t GetCNTPCT() override { return counter_ticks(); }
 
     AddressSpace64& memory_;
     const std::uint32_t counter_frequency_;
+    const std::uint32_t execution_frequency_;
     std::uint64_t executable_generation_;
     Dynarmic::ExclusiveMonitor monitor_ { 1 };
     Cpu64RunResult result_;
     std::uint64_t ticks_remaining_ { };
-    std::uint64_t counter_ticks_ { };
+    std::uint64_t execution_clock_ticks_ { };
     Dynarmic::A64::Jit jit_;
 };
 
 Cpu64::Cpu64(AddressSpace64& memory, std::uint32_t counter_frequency)
-    : impl_ { std::make_unique<Impl>(memory, counter_frequency) }
+    : Cpu64(memory, counter_frequency, counter_frequency)
+{
+}
+
+Cpu64::Cpu64(AddressSpace64& memory, std::uint32_t counter_frequency,
+    std::uint32_t execution_frequency)
+    : impl_ { std::make_unique<Impl>(
+          memory, counter_frequency, execution_frequency) }
 {
 }
 
@@ -374,6 +400,18 @@ std::uint64_t Cpu64::last_run_guest_ticks() const noexcept
 std::uint32_t Cpu64::counter_frequency() const noexcept
 {
     return impl_->counter_frequency();
+}
+std::uint32_t Cpu64::execution_frequency() const noexcept
+{
+    return impl_->execution_frequency();
+}
+std::uint64_t Cpu64::execution_clock_ticks() const noexcept
+{
+    return impl_->execution_clock_ticks();
+}
+void Cpu64::advance_execution_clock_to(std::uint64_t ticks) noexcept
+{
+    impl_->advance_execution_clock_to(ticks);
 }
 void Cpu64::advance_counter_to(std::uint64_t ticks) noexcept
 {
