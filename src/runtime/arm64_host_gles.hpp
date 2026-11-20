@@ -150,6 +150,7 @@ private:
         std::array<VertexArray, gles_abi::maximum_vertex_attributes> vertices;
         std::uint32_t program { };
         GlesPixelUnpack unpack;
+        bool unpack_layout_explicit { };
         std::uint32_t pack_alignment { gles_abi::default_pixel_alignment };
         [[nodiscard]] auto& bindings() { return texture_units[active_unit]; }
         std::uint32_t next_framebuffer { 1 };

@@ -8,6 +8,7 @@
 #include "graphics/gles_resources.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -138,21 +139,35 @@ namespace {
         return (alpha_value << 24U) | (red << 16U) | (green << 8U) | blue;
     }
 
+    template <typename Memory, typename Address>
     std::optional<std::uint32_t> bitmap_backing_row_bytes(
-        const AddressSpace& memory, std::uint32_t pixels,
-        std::uint32_t width, std::uint32_t height,
-        std::uint32_t visible_row_bytes)
+        const Memory& memory, Address pixels, std::uint32_t width,
+        std::uint32_t height, std::uint32_t visible_row_bytes)
     {
         // Some guest bitmap providers pass the pixel pointer following an
-        // SBPC descriptor. Its row pitch is part of the source allocation,
-        // even when no GLES pixel-store override was submitted.
-        if (pixels < 28U || memory.read32(pixels - 28U) != 0x43504253U ||
-            memory.read32(pixels - 24U) != 1U ||
-            memory.read32(pixels - 16U) != width ||
-            memory.read32(pixels - 12U) != height)
+        // SBPC descriptor. Only a complete, matching descriptor can supply
+        // the source pitch. Raw texture pointers do not require a header.
+        const auto read_word = [&](Address address) -> std::optional<std::uint32_t> {
+            if constexpr (std::is_same_v<Memory, AddressSpace>) {
+                return memory.read32(address);
+            } else {
+                // Optional metadata must not fault a page preceding an
+                // ordinary client allocation.
+                std::array<std::byte, 4> bytes;
+                if (!memory.copy_resident(address, bytes))
+                    return std::nullopt;
+                std::uint32_t value = 0;
+                for (std::size_t n = 0; n < bytes.size(); ++n)
+                    value |= std::to_integer<std::uint32_t>(bytes[n]) << (n * 8U);
+                return value;
+            }
+        };
+        if (pixels < 28U || read_word(pixels - 28U) != 0x43504253U ||
+            read_word(pixels - 24U) != 1U || read_word(pixels - 16U) != width ||
+            read_word(pixels - 12U) != height)
             return std::nullopt;
-        const auto allocation_size = memory.read32(pixels - 20U);
-        const auto row_bytes = memory.read32(pixels - 8U);
+        const auto allocation_size = read_word(pixels - 20U);
+        const auto row_bytes = read_word(pixels - 8U);
         if (!allocation_size || !row_bytes ||
             *row_bytes < visible_row_bytes ||
             *row_bytes > gles_abi::maximum_resource_bytes ||
@@ -166,7 +181,8 @@ namespace {
     std::optional<std::vector<std::uint32_t>> decode_image(Memory& memory,
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::uint32_t type, Address pixels, const GlesPixelUnpack& unpack,
-        GlesClientBitmapProfile client_bitmap_profile)
+        GlesClientBitmapProfile client_bitmap_profile,
+        bool allow_bitmap_backing = true)
     {
         constexpr bool legacy = std::is_same_v<Memory, AddressSpace>;
         const auto layout = pixel_layout(format, type);
@@ -183,13 +199,11 @@ namespace {
         const auto source_row_bytes =
             static_cast<std::uint64_t>(row_length) * layout->bytes_per_pixel;
         std::optional<std::uint32_t> backing_row_bytes;
-        if constexpr (legacy) {
-            if (unpack.row_bytes == 0U && unpack.row_length == 0U &&
-                unpack.skip_rows == 0U && unpack.skip_pixels == 0U &&
-                row_bytes <= std::numeric_limits<std::uint32_t>::max())
-                backing_row_bytes = bitmap_backing_row_bytes(memory, pixels,
-                    width, height, static_cast<std::uint32_t>(row_bytes));
-        }
+        if (allow_bitmap_backing && unpack.row_bytes == 0U && unpack.row_length == 0U &&
+            unpack.skip_rows == 0U && unpack.skip_pixels == 0U &&
+            row_bytes <= std::numeric_limits<std::uint32_t>::max())
+            backing_row_bytes = bitmap_backing_row_bytes(memory, pixels,
+                width, height, static_cast<std::uint32_t>(row_bytes));
         // The SGX543 client bitmap path aligns alpha and luminance/alpha
         // rows to 32 bytes. The alignment is in bytes, independent of the
         // number of components in each pixel.
@@ -698,7 +712,8 @@ namespace {
 std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
     std::uint32_t width, std::uint32_t height, std::uint32_t internal_format,
     std::uint32_t format, std::uint32_t type, std::uint64_t pixels,
-    const GlesPixelUnpack& unpack, std::vector<std::uint32_t>& result)
+    const GlesPixelUnpack& unpack, bool unpack_layout_explicit,
+    std::vector<std::uint32_t>& result)
 {
     using namespace gles_abi;
     const auto base_format = [](std::uint32_t value) {
@@ -719,7 +734,7 @@ std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
         !pixel_layout(format, type))
         return invalid_operation;
     auto decoded = decode_image(memory, width, height, format, type, pixels,
-        unpack, GlesClientBitmapProfile::Standard);
+        unpack, GlesClientBitmapProfile::Standard, !unpack_layout_explicit);
     if (!decoded)
         return invalid_value;
     result = std::move(*decoded);

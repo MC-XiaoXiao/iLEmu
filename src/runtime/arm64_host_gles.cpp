@@ -1077,6 +1077,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                                   !valid_gles_pixel_alignment(value)))
             return set_error(context, invalid_value);
         *destination = value;
+        if (name != pack_alignment)
+            context.unpack_layout_explicit = true;
         return;
     }
     case Gl::TexParameter: {

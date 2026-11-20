@@ -42,6 +42,7 @@ enum class GlesClientBitmapProfile {
 [[nodiscard]] std::uint32_t unpack_gles_texture_2d(AddressSpace64&,
     std::uint32_t width, std::uint32_t height, std::uint32_t internal_format,
     std::uint32_t format, std::uint32_t type, std::uint64_t pixels,
-    const GlesPixelUnpack&, std::vector<std::uint32_t>& result);
+    const GlesPixelUnpack&, bool unpack_layout_explicit,
+    std::vector<std::uint32_t>& result);
 
 } // namespace ilemu

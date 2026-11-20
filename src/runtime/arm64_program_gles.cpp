@@ -272,7 +272,7 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             return error(invalid_operation);
         std::vector<std::uint32_t> pixels;
         const auto result = unpack_gles_texture_2d(memory, u(4), u(5), u(3), u(7),
-            *type, *input, context.unpack, pixels);
+            *type, *input, context.unpack, context.unpack_layout_explicit, pixels);
         if (result != no_error)
             return error(result);
         if (pixels.empty()) {
