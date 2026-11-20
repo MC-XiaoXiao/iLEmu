@@ -81,6 +81,23 @@ namespace {
         return std::isnan(f) ? 0U : static_cast<std::uint32_t>(
             std::lround(std::clamp(f, 0.0F, 1.0F) * 255.0F));
     }
+
+    HostRectangle clip_scissor(const std::array<std::int32_t, 4>& box,
+        std::uint32_t width, std::uint32_t height, bool inverted_vertical)
+    {
+        const auto [x, y, w, h] = box;
+        const auto left = std::clamp<std::int64_t>(x, 0, width);
+        const auto right =
+            std::clamp<std::int64_t>(std::int64_t { x } + w, 0, width);
+        const auto bottom = std::clamp<std::int64_t>(y, 0, height);
+        const auto top =
+            std::clamp<std::int64_t>(std::int64_t { y } + h, 0, height);
+        return { static_cast<std::int32_t>(left),
+            static_cast<std::int32_t>(
+                inverted_vertical ? bottom : height - top),
+            static_cast<std::uint32_t>(right - left),
+            static_cast<std::uint32_t>(top - bottom) };
+    }
 }
 
 Arm64HostGles::Storage::~Storage()
@@ -717,11 +734,15 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
         values[0] = 1;
         break;
     case viewport_query:
-        count = context.viewport.size();
-        std::ranges::transform(context.viewport, values.begin(), [](auto component) {
+    case scissor_box: {
+        const auto& box =
+            name == scissor_box ? context.scissor_rectangle : context.viewport;
+        count = box.size();
+        std::ranges::transform(box, values.begin(), [](auto component) {
             return std::bit_cast<std::uint32_t>(component);
         });
         break;
+    }
     case color_write_mask:
         count = context.color_mask.size();
         std::ranges::copy(context.color_mask, values.begin());
@@ -1114,6 +1135,12 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     }
     case Gl::GetIntegerv:
         return get_integerv(memory, context, arg(1), cpu.x[2]);
+    case Gl::Scissor:
+        if (integer(3) < 0 || integer(4) < 0)
+            return set_error(context, invalid_value);
+        context.scissor_rectangle = { integer(1), integer(2), integer(3),
+            integer(4) };
+        return;
     case Gl::Viewport:
         if (integer(3) < 0 || integer(4) < 0)
             return set_error(context, invalid_value);
@@ -1174,17 +1201,42 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         return set_error(context, invalid_framebuffer_operation);
     try {
         DisplayFrame frame;
+        const auto read_color_frame = [&] {
+            if (!target->iosurface)
+                return renderer_->read_surface(*target->target, frame);
+            auto shared = SurfaceStore::read_shared_argb(*target->iosurface);
+            if (!shared)
+                return false;
+            frame.width = target->width;
+            frame.height = target->height;
+            frame.pixels = std::move(*shared);
+            return true;
+        };
         if (operation == Gl::Clear) {
             const auto mask = arg(1);
-            const bool clear_color = target && (mask & color_buffer_bit) != 0;
+            const bool clear_color = target && (mask & color_buffer_bit) != 0 &&
+                                     std::ranges::any_of(context.color_mask,
+                                         [](bool bit) { return bit; });
             const bool clear_depth = depth && context.depth_mask && (mask & depth_buffer_bit) != 0;
             const auto stencil_mask = static_cast<std::uint8_t>(context.stencil_front_mask);
             const bool clear_stencil = stencil && stencil_mask &&
                 (mask & stencil_buffer_bit) != 0;
             if ((mask & ~(color_buffer_bit | depth_buffer_bit | stencil_buffer_bit)) != 0)
                 return set_error(context, invalid_value);
-            if ((context.scissor && (clear_color || clear_depth || clear_stencil)) ||
-                (clear_color && !std::ranges::all_of(context.color_mask, [](bool bit) { return bit; })))
+            if (!clear_color && !clear_depth && !clear_stencil)
+                return;
+            const auto& extent = target ? target : depth ? depth : stencil;
+            const HostRectangle full { 0, 0, extent->width, extent->height };
+            const auto area =
+                context.scissor
+                    ? clip_scissor(context.scissor_rectangle, full.width,
+                          full.height, extent->inverted_vertical)
+                    : full;
+            if (!area.width || !area.height)
+                return;
+            // The depth/stencil renderer currently exposes whole-attachment
+            // clears.
+            if ((clear_depth || clear_stencil) && area != full)
                 return set_error(context, invalid_operation);
             if (clear_depth && !depth->depth->clear(context.clear_depth))
                 return set_error(context, invalid_operation);
@@ -1193,12 +1245,30 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 return set_error(context, invalid_operation);
             if (!clear_color)
                 return;
-            auto encoder = renderer_->create_command_encoder();
-            if (!encoder || !encoder->fill(target->target,
-                    { 0, 0, target->width, target->height }, context.color) || !encoder->finish())
-                return set_error(context, invalid_operation);
-            if (target->iosurface && (!renderer_->read_surface(*target->target, frame) ||
-                    !display.write_retained_surface_argb(*target->iosurface, frame.pixels)))
+            if (std::ranges::all_of(
+                    context.color_mask, [](bool bit) { return bit; })) {
+                auto encoder = renderer_->create_command_encoder();
+                if (!encoder ||
+                    !encoder->fill(target->target, area, context.color) ||
+                    !encoder->finish())
+                    return set_error(context, invalid_operation);
+                if (target->iosurface &&
+                    !renderer_->read_surface(*target->target, frame))
+                    return set_error(context, invalid_operation);
+            } else {
+                if (!read_color_frame())
+                    return set_error(context, invalid_operation);
+                // The box has already been transformed to host row coordinates.
+                const std::array box { area.x, area.y,
+                    static_cast<std::int32_t>(area.width),
+                    static_cast<std::int32_t>(area.height) };
+                clear_gles_frame(
+                    frame, context.color, context.color_mask, box, true);
+                target->target->replace_cpu(frame.pixels);
+            }
+            if (target->iosurface &&
+                !display.write_retained_surface_argb(
+                    *target->iosurface, frame.pixels, area))
                 return set_error(context, invalid_operation);
             return;
         }
@@ -1212,16 +1282,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             return set_error(context, invalid_value);
         if (!arg(3) || !arg(4))
             return;
-        if (target->iosurface) {
-            auto shared = SurfaceStore::read_shared_argb(*target->iosurface);
-            if (!shared)
-                return set_error(context, invalid_operation);
-            frame.width = target->width;
-            frame.height = target->height;
-            frame.pixels = std::move(*shared);
-        } else if (!renderer_->read_surface(*target->target, frame)) {
+        if (!read_color_frame())
             return set_error(context, invalid_operation);
-        }
         std::vector<std::byte> pixels(std::size_t { arg(3) } * arg(4) * 4U);
         for (std::uint32_t y = 0; y < arg(4); ++y) {
             const auto gl_y = arg(2) + y;

@@ -30,12 +30,13 @@ namespace runtime_detail {
 class Arm64HostGles {
 public:
     using Functions = EaglContextFirstArm64Profile::Functions;
-    static constexpr std::array<std::string_view, 19> additional_gl_symbols {
+    static constexpr std::array<std::string_view, 20> additional_gl_symbols {
         "_glGenFramebuffers", "_glGenRenderbuffers", "_glGetError", "_glFlush",
         "_glFinish", "_glReadPixels", "_glViewport", "_glClearDepthf", "_glDepthMask",
         "_glGetRenderbufferParameteriv", "_glClearStencil", "_glStencilMask",
         "_glStencilMaskSeparate", "_glGetString", "_glGenTextures",
-        "_glBindTexture", "_glTexParameteri", "_glDeleteTextures", "_glGetIntegerv"
+        "_glBindTexture", "_glTexParameteri", "_glDeleteTextures", "_glGetIntegerv",
+        "_glScissor"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -54,7 +55,7 @@ private:
         Disable, ColorMask, GenFramebuffers, GenRenderbuffers, GetError, Flush,
         Finish, ReadPixels, Viewport, ClearDepth, DepthMask, RenderbufferParameter,
         ClearStencil, StencilMask, StencilMaskSeparate, GetString, GenTextures,
-        BindTexture, TexParameter, DeleteTextures, GetIntegerv, Count };
+        BindTexture, TexParameter, DeleteTextures, GetIntegerv, Scissor, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto table_length =
@@ -98,7 +99,7 @@ private:
         float clear_depth { 1.0F };
         std::uint8_t clear_stencil { };
         std::uint32_t stencil_front_mask { ~0U }, stencil_back_mask { ~0U };
-        std::array<std::int32_t, 4> viewport { };
+        std::array<std::int32_t, 4> viewport { }, scissor_rectangle { };
         std::map<std::uint32_t, std::uint32_t> parameters {
             { eagl_gli::context_priority, 1 },
         };
