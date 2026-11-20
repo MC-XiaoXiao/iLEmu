@@ -2690,6 +2690,27 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         }
         return { };
     }
+    case darwin::syscall::pid_hibernate: {
+        if (device_.identity.product_type != "iPhone6,1" ||
+            shared_state_->darwin_kernel_identity.build_version != "11A470a")
+            return ReturnValue::failure(no_syscall);
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        if (bsd::sandbox::enforce_locked(*shared_state_, pid(),
+                { .operation = "system-suspend-resume" }) != 0)
+            return ReturnValue::failure(error::operation_not_permitted);
+        const auto target = word(args[0]);
+        if (target == -1) {
+            // The native call wakes a freezer waiter without waiting for its
+            // decision. There is no freezer waiter in the guest VM model.
+            return { };
+        }
+        if (target > 0) {
+            const auto process = shared_state_->processes.find(static_cast<std::uint32_t>(target));
+            if (process == shared_state_->processes.end() || process->second.exited)
+                return ReturnValue::failure(error::no_such_process);
+        }
+        return ReturnValue::failure(error::operation_not_permitted);
+    }
     case 438: {
         const auto found = files_.find(word(args[0]));
         if (found == files_.end())
