@@ -1648,8 +1648,8 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                 shared_state.iokit_iterators.try_emplace(iterator_object);
             static_cast<void>(inserted);
             populate_matching_services_locked(
-                shared_state, *matching, iterator->second, process.pid);
-            matching_service_count = iterator->second.size();
+                shared_state, *matching, iterator->second.pending, process.pid);
+            matching_service_count = iterator->second.pending.size();
             iterator_name =
                 copyout_send_locked(shared_state, process.pid, iterator_object);
         }
@@ -1794,9 +1794,11 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             auto [iterator, inserted] =
                 shared_state.iokit_iterators.try_emplace(iterator_object);
             static_cast<void>(inserted);
+            iterator->second.kind =
+                KernelSharedState::IOKitIterator::Kind::MatchingNotification;
             populate_matching_services_locked(
-                shared_state, *matching_bytes, iterator->second, process.pid);
-            matching_service_count = iterator->second.size();
+                shared_state, *matching_bytes, iterator->second.pending, process.pid);
+            matching_service_count = iterator->second.pending.size();
             std::string type;
             type.reserve(type_bytes->size());
             for (const auto byte : *type_bytes) {
@@ -1832,9 +1834,9 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             if (auto iterator =
                     shared_state.iokit_iterators.find(remote_object);
                 iterator != shared_state.iokit_iterators.end() &&
-                !iterator->second.empty()) {
-                object_port = iterator->second.front();
-                iterator->second.pop_front();
+                !iterator->second.pending.empty()) {
+                object_port = iterator->second.pending.front();
+                iterator->second.pending.pop_front();
                 object_name =
                     copyout_send_locked(shared_state, process.pid, object_port);
             }
@@ -2090,13 +2092,13 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
                         shared_state.iokit_services.find(remote_object);
                     service != shared_state.iokit_services.end() &&
                     service->second.parent_object != 0) {
-                    iterator->second.push_back(service->second.parent_object);
+                    iterator->second.pending.push_back(service->second.parent_object);
                 }
             } else {
                 for (const auto& [object, service] :
                     shared_state.iokit_services) {
                     if (service.parent_object == remote_object)
-                        iterator->second.push_back(object);
+                        iterator->second.pending.push_back(object);
                 }
             }
             iterator_name =

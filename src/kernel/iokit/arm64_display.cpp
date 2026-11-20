@@ -33,6 +33,7 @@ namespace {
     using Message = KernelSharedState::MachMessage;
     using Routine = iokit_abi::Message;
     using UserClient = KernelSharedState::IOKitUserClientKind;
+    using Iterator = KernelSharedState::IOKitIterator;
     using mach_support::read_little_word;
     using namespace darwin::mig_wire;
 
@@ -104,7 +105,7 @@ namespace {
 
     bool reply_matching_iterator(KernelSharedState& state, Message& request,
         std::uint32_t id, std::deque<std::uint32_t> matches,
-        std::optional<std::uint32_t> result)
+        std::optional<std::uint32_t> result, Iterator::Kind kind)
     {
         const auto object = state.allocate_mach_object();
         if (!state.mach_port_objects.create(object)) {
@@ -112,7 +113,7 @@ namespace {
             return false;
         }
         state.mach_queues.try_emplace(object);
-        state.iokit_iterators.emplace(object, std::move(matches));
+        state.iokit_iterators.emplace(object, Iterator { std::move(matches), kind });
         if (port_reply(state, request, id, object, result))
             return true;
         mach_support::terminate_receive_object_locked(state, object);
@@ -138,7 +139,8 @@ namespace {
             return;
         }
         static_cast<void>(reply_matching_iterator(
-            state, request, id, std::move(matching), result));
+            state, request, id, std::move(matching), result,
+            Iterator::Kind::Collection));
     }
 
     std::span<const std::byte> notification_argument(
@@ -162,6 +164,51 @@ namespace {
     {
         return { reinterpret_cast<const char*>(bytes.data()),
             bytes.size() - 1 };
+    }
+
+    template<std::uint32_t reply_offset, std::uint32_t capacity>
+    void string_reply(KernelSharedState& state, Message& request,
+        std::uint32_t id, std::string_view value)
+    {
+        constexpr auto prefix_words =
+            (reply_offset - message_header_size) / word_size;
+        const auto count = static_cast<std::uint32_t>(value.size() + 1U);
+        std::array<std::uint32_t, prefix_words + capacity / word_size> payload {
+            0U, 1U, iokit_abi::success, 0U, count
+        };
+        std::memcpy(payload.data() + prefix_words, value.data(), value.size());
+        const auto used_words = prefix_words + ((count + word_size - 1U) / word_size);
+        static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
+            state, request, id, std::span { payload }.first(used_words)));
+    }
+
+    void object_get_class(KernelSharedState& state, Message& request,
+        std::uint32_t id)
+    {
+        if (request.bytes.size() != message_header_size || is_complex(request))
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+
+        const auto object = request.destination;
+        std::string_view name;
+        if (const auto service = state.iokit_services.find(object);
+            service != state.iokit_services.end()) {
+            name = service->second.class_name;
+        } else if (object == state.iokit_registry_root_object) {
+            name = "IORegistryEntry";
+        } else if (state.iokit_interest_notifications.contains(object)) {
+            name = "IOServiceMessageUserNotification";
+        } else if (const auto iterator = state.iokit_iterators.find(object);
+            iterator != state.iokit_iterators.end()) {
+            name = iterator->second.class_name();
+        } else {
+            return status_reply(state, request, id, iokit_abi::bad_argument);
+        }
+        if (name.empty())
+            return status_reply(state, request, id, iokit_abi::not_found);
+        constexpr auto argument =
+            xnu::mig::device::io_object_get_class_arguments[1];
+        string_reply<argument.reply_offset, argument.wire_size>(
+            state, request, id, name.substr(0, argument.wire_size - 1U));
     }
 
     void registry_parent_iterator(
@@ -189,8 +236,9 @@ namespace {
             service->registry_path.starts_with(
                 name == "IOService" ? "IOService:" : "IODeviceTree:"))
             parents.push_back(service->parent_object);
+        // XNU's IOLinkIterator is an alias for OSCollectionIterator.
         reply_matching_iterator(state, request, id, std::move(parents),
-            std::nullopt);
+            std::nullopt, Iterator::Kind::Collection);
     }
 
     void registry_entry_path(KernelSharedState& state, Message& request,
@@ -221,15 +269,8 @@ namespace {
             return;
         }
 
-        constexpr auto prefix_words =
-            (path_argument.reply_offset - message_header_size) / word_size;
-        const auto count = static_cast<std::uint32_t>(path.size() + 1U);
-        std::array<std::uint32_t, prefix_words + path_argument.wire_size / word_size>
-            payload { 0U, 1U, iokit_abi::success, 0U, count };
-        std::memcpy(payload.data() + prefix_words, path.data(), path.size());
-        const auto used_words = prefix_words + ((count + word_size - 1U) / word_size);
-        static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
-            state, request, id, std::span { payload }.first(used_words)));
+        string_reply<path_argument.reply_offset, path_argument.wire_size>(
+            state, request, id, path);
     }
 
     void register_interest(KernelSharedState& state,
@@ -353,7 +394,8 @@ namespace {
             out_of_line ? std::optional<std::uint32_t> { iokit_abi::success }
                         : std::nullopt;
         if (reply_matching_iterator(
-                state, request, id, std::move(matching), result)) {
+                state, request, id, std::move(matching), result,
+                Iterator::Kind::MatchingNotification)) {
             state.iokit_notifications.push_back({ process.pid, wake_object,
                 std::move(notification), std::move(serialized) });
         }
@@ -1022,6 +1064,10 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     constexpr std::uint32_t matching_notification_ool_lp64 = 2870;
     const auto id = read_little_word(request.bytes, header_identifier_offset);
     const auto object = request.destination;
+    if (id == device_mig::id(device_mig::Routine::io_object_get_class)) {
+        object_get_class(state, request, id);
+        return true;
+    }
     constexpr auto all_properties =
         device_mig::id(device_mig::Routine::io_registry_entry_get_properties);
     constexpr auto property_bytes =
@@ -1122,10 +1168,10 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         id == static_cast<std::uint32_t>(Routine::IteratorNext)) {
         if (request.bytes.size() != message_header_size) {
             status_reply(state, request, id, darwin::mig::bad_arguments);
-        } else if (iterator->second.empty()) {
+        } else if (iterator->second.pending.empty()) {
             port_reply(state, request, id, 0);
-        } else if (port_reply(state, request, id, iterator->second.front())) {
-            iterator->second.pop_front();
+        } else if (port_reply(state, request, id, iterator->second.pending.front())) {
+            iterator->second.pending.pop_front();
         }
         return true;
     }

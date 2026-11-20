@@ -1048,7 +1048,8 @@ namespace mach_support {
     bool tracks_iokit_last_sender_locked(const KernelSharedState& state,
         std::uint32_t object)
     {
-        if (state.iokit_interest_notifications.contains(object) ||
+        if (state.iokit_iterators.contains(object) ||
+            state.iokit_interest_notifications.contains(object) ||
             kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, object) ||
             kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object) != nullptr)
             return true;

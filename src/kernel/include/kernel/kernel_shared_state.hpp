@@ -928,6 +928,18 @@ struct KernelSharedState {
         std::string type;
         std::vector<std::byte> matching;
     };
+    struct IOKitIterator {
+        enum class Kind { Collection, MatchingNotification };
+        std::deque<std::uint32_t> pending;
+        Kind kind { Kind::Collection };
+
+        [[nodiscard]] std::string_view class_name() const
+        {
+            return kind == Kind::MatchingNotification
+                       ? "IOServiceUserNotification"
+                       : "OSCollectionIterator";
+        }
+    };
     struct IOKitRegistryProperty {
         enum class Kind {
             String,
@@ -1984,7 +1996,7 @@ struct KernelSharedState {
     // successful signal. Keep that result distinct from ordinary wakeups while
     // the owning CompatibilityKernel instances finish their blocked traps.
     std::set<std::pair<std::uint32_t, std::uint32_t>> semaphore_terminations;
-    std::map<std::uint32_t, std::deque<std::uint32_t>> iokit_iterators;
+    std::map<std::uint32_t, IOKitIterator> iokit_iterators;
     std::map<std::uint32_t, IOKitService> iokit_services;
     std::uint32_t iokit_registry_root_object {
         mach_task_identity::initial_io_registry_options_name
