@@ -302,11 +302,14 @@ std::uint32_t container_path_arm64(AddressSpace64& memory,
 
     const auto target = state.processes.find(static_cast<std::uint32_t>(pid));
     const auto source = state.processes.find(caller);
-    if (target == state.processes.end() || target->second.exited ||
+    if ((pid != 0 && (target == state.processes.end() || target->second.exited)) ||
         source == state.processes.end() || source->second.exited)
         return error::no_such_process;
+    // A direct syscall for PID 0 targets Darwin's kernel process, whose
+    // credential has effective UID 0 and carries no container.
+    const auto target_uid = pid == 0 ? 0U : target->second.effective_uid;
     if (source->second.effective_uid != 0 &&
-        source->second.effective_uid != target->second.effective_uid)
+        source->second.effective_uid != target_uid)
         return error::operation_not_permitted;
 
     // Darwin obtains this path from the target's credential label. The
