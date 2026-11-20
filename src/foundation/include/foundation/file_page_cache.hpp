@@ -386,7 +386,8 @@ struct GuestPageBacking {
 
     // File-backed mappings are materialized on first guest access. Anonymous
     // and IPC-backed pages have no source and remain ordinary byte arrays.
-    void materialize() const;
+    // True when this access populated a previously unmaterialized file page.
+    bool materialize() const;
     [[nodiscard]] bool needs_file_read() const;
     // A consumer of a shared mapping can opt its physical page into a common
     // write generation. Later aliases then retain cross-address-space dirty

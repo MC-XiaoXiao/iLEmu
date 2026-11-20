@@ -401,6 +401,7 @@ void Arm64DarwinKernel::terminate_process(
 
 void Arm64DarwinKernel::dispatch(Cpu64& cpu, std::uint32_t)
 {
+    const TaskVmEvents::Scope user_access { &memory_.task_vm_events() };
     // Darwin uses x16 for ARM64 SVC dispatch. The exception handler does not
     // inspect the SVC immediate, although system libraries encode 0x80.
     auto& state = cpu.state();

@@ -1627,13 +1627,13 @@ bool GuestPageBacking::needs_file_read() const
            !file_backing_->immutable_file_view;
 }
 
-void GuestPageBacking::materialize() const
+bool GuestPageBacking::materialize() const
 {
     if (!has_file_source_)
-        return;
+        return false;
     const std::scoped_lock page_lock { mutex_ };
     if (!file_backing_)
-        return;
+        return false;
 
     const auto file = file_backing_;
     std::fill(bytes.begin(), bytes.end(), std::byte { });
@@ -1642,7 +1642,7 @@ void GuestPageBacking::materialize() const
             file->immutable_file_view->range(file_offset_, file_byte_count_);
         std::copy(snapshot.begin(), snapshot.end(), bytes.begin());
         file_backing_.reset();
-        return;
+        return true;
     }
     if (file->immutable_snapshot) {
         const auto& snapshot = *file->immutable_snapshot;
@@ -1656,7 +1656,7 @@ void GuestPageBacking::materialize() const
                 copied, bytes.begin());
         }
         file_backing_.reset();
-        return;
+        return true;
     }
     const auto io_state = file->io_state;
     const auto& vnode = file->object_identity;
@@ -1678,6 +1678,7 @@ void GuestPageBacking::materialize() const
         pending != vnode->pending_writeback_pages.end())
         std::copy_n(pending->second->begin(), file_byte_count_, bytes.begin());
     file_backing_.reset();
+    return received != 0;
 }
 
 bool GuestPageBacking::enable_shared_write_tracking()

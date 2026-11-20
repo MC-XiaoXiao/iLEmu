@@ -39,6 +39,7 @@ namespace {
         auto usage = ProcessResourceUsage::from_task(
             statistics, static_cast<std::uint32_t>(resident));
         usage.set_context_switches(voluntary_switches, statistics.context_switches);
+        usage.set_vm_events(memory.task_vm_events().snapshot());
         return usage;
     }
 

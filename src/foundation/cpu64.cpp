@@ -53,6 +53,7 @@ public:
     Cpu64RunResult execute(std::uint64_t ticks, bool single_step)
     {
         result_ = { };
+        const TaskVmEvents::Scope execution { &memory_.task_vm_events() };
         if (ticks == 0)
             return result_;
 

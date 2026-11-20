@@ -5,6 +5,7 @@
 #pragma once
 
 #include "foundation/file_page_cache.hpp"
+#include "foundation/task_vm_events.hpp"
 #include "foundation/vm_map.hpp"
 
 namespace ilemu {
@@ -113,6 +114,15 @@ public:
     [[nodiscard]] std::size_t peak_resident_page_count() const;
     [[nodiscard]] static std::size_t resident_page_count(
         std::span<const AddressSpace64* const> spaces);
+    struct ResidentPages {
+        std::size_t total { };
+        std::size_t file_backed { };
+        std::size_t purgeable { };
+    };
+    [[nodiscard]] static ResidentPages resident_page_categories(
+        std::span<const AddressSpace64* const> spaces);
+    [[nodiscard]] TaskVmEvents& task_vm_events() noexcept { return vm_events_; }
+    [[nodiscard]] const TaskVmEvents& task_vm_events() const noexcept { return vm_events_; }
     [[nodiscard]] bool accessible(
         std::uint64_t address, std::size_t size, MemoryPermission access) const;
     void require_verified_execution(bool required);
@@ -215,7 +225,8 @@ private:
         std::uint64_t address, std::size_t size) const;
     [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
     [[nodiscard]] Page* find_or_fault_page_locked(
-        std::uint64_t base, PageMap& resident_pages) const;
+        std::uint64_t base, PageMap& resident_pages, bool* faulted = nullptr) const;
+    static void detach_page(Page& page, bool faulted);
     [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
@@ -237,6 +248,7 @@ private:
     std::uint64_t image_generation_ { 1 };
     bool verified_execution_required_ { };
     mutable std::size_t peak_resident_pages_ { };
+    TaskVmEvents vm_events_;
     static std::atomic<std::uint64_t> executable_generation_source_;
     static std::atomic<std::uint64_t> shared_executable_generation_;
 };

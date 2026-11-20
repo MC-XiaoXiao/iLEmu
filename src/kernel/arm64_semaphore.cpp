@@ -371,6 +371,7 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
 std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
     std::uint64_t now)
 {
+    const TaskVmEvents::Scope user_access { &memory_.task_vm_events() };
     std::vector<Arm64ThreadWake> ready;
     std::lock_guard lock { shared_state_->mach_mutex };
     for (auto entry = clock_waits_.begin(); entry != clock_waits_.end();) {

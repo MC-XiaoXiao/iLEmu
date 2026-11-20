@@ -509,6 +509,7 @@ void Arm64DarwinKernel::prepare_signal_delivery(Cpu64& cpu)
     const auto caught = signals_.take_caught_signal(current_thread_slot_);
     if (!caught)
         return;
+    const TaskVmEvents::Scope user_access { &memory_.task_vm_events() };
     auto& state = cpu.state();
     if (state.sp < sizeof(Frame) + red_zone) {
         terminate_process(0, 4); // SIGILL on invalid sendsig stack
