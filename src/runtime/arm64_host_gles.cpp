@@ -1201,9 +1201,22 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         return set_error(context, invalid_framebuffer_operation);
     try {
         DisplayFrame frame;
+        const bool tiled = target && target->iosurface &&
+                           display.uses_tiled_gpu_view(*target->iosurface);
+        const auto refresh_tiled_target = [&] {
+            const auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
+            if (!pixels)
+                return false;
+            target->target->replace_cpu(*pixels);
+            return true;
+        };
         const auto read_color_frame = [&] {
             if (!target->iosurface)
                 return renderer_->read_surface(*target->target, frame);
+            if (tiled) {
+                return refresh_tiled_target() &&
+                       renderer_->read_surface(*target->target, frame);
+            }
             auto shared = SurfaceStore::read_shared_argb(*target->iosurface);
             if (!shared)
                 return false;
@@ -1247,6 +1260,11 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 return;
             if (std::ranges::all_of(
                     context.color_mask, [](bool bit) { return bit; })) {
+                // The guest rows are the shared CPU view. Before preserving
+                // any pixels in a tiled render target, stage the latest rows
+                // so writes through other client mappings are visible too.
+                if (tiled && area != full && !refresh_tiled_target())
+                    return set_error(context, invalid_operation);
                 auto encoder = renderer_->create_command_encoder();
                 if (!encoder ||
                     !encoder->fill(target->target, area, context.color) ||

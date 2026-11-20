@@ -54,6 +54,8 @@ public:
         std::uint32_t pid, std::uint32_t id) const;
     [[nodiscard]] std::optional<SurfaceStore::SharedPages> retain_surface_pages(
         std::uint32_t pid, std::uint32_t id) const;
+    [[nodiscard]] bool uses_tiled_gpu_view(
+        const SurfaceStore::SharedPages& pages) const;
     [[nodiscard]] bool write_surface_argb(AddressSpace64& memory,
         std::uint32_t pid, std::uint32_t id,
         std::span<const std::uint32_t> pixels);
@@ -84,6 +86,7 @@ private:
         std::uint32_t seed;
         bool globally_visible;
         SurfaceStorage storage { SurfaceStorage::Allocated };
+        bool tiled { };
     };
 
     struct Mapping {

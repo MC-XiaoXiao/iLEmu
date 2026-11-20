@@ -32,7 +32,6 @@ namespace {
     constexpr std::uint32_t native_pitch_alignment = 64;
     constexpr std::uint32_t native_offset_alignment = 64;
     constexpr std::uint32_t native_read_only = 1;
-    constexpr std::uint32_t linear_tile_mode = 0;
     constexpr std::uint32_t no_ycbcr_matrix = 0;
 
     std::uint32_t read_word(
@@ -88,6 +87,7 @@ namespace {
         SurfaceStore::Backing backing;
         std::uint32_t data_offset;
         bool globally_visible;
+        bool tiled;
     };
 
     std::optional<SurfaceSpecification> surface_specification(
@@ -167,18 +167,28 @@ namespace {
             spec.globally_visible = value != 0;
         }
 
-        const auto tile_mode = number("IOSurfaceBufferTileMode");
+        const auto tile = plist_dict_get_item(parsed, "IOSurfaceBufferTileMode");
+        const auto tile_mode = [&] {
+            if (tile && plist_get_node_type(tile) == PLIST_BOOLEAN) {
+                std::uint8_t value = 0;
+                plist_get_bool_val(tile, &value);
+                return std::uint64_t { value };
+            }
+            return number("IOSurfaceBufferTileMode");
+        }();
         const auto tile_format = number("IOSurfaceBufferTileFormat");
         if (tile_mode > std::numeric_limits<std::uint32_t>::max() ||
             tile_format > std::numeric_limits<std::uint32_t>::max())
             return std::nullopt;
         const auto matrix = plist_dict_get_item(parsed, "IOSurfaceYCbCrMatrix");
-        // This path publishes only linear packed RGB pages. An explicit
-        // tile configuration or matrix attachment cannot be represented.
-        if (tile_mode != linear_tile_mode || tile_format != 0 || matrix) {
+        // Mode 1 lets the renderer choose the GPU layout. The CPU pitch and
+        // allocation still describe the shared linear view. An explicit tile
+        // format would make the hardware-specific byte layout observable.
+        if (tile_mode > 1 || tile_format != 0 || matrix) {
             error = abi::unsupported;
             return std::nullopt;
         }
+        spec.tiled = tile_mode != 0;
         return spec;
 #else
         static_cast<void>(input);
@@ -271,6 +281,16 @@ Arm64DisplayResources::retain_surface_pages(
     if (pages)
         pages->lease = std::move(retained);
     return pages;
+}
+
+bool Arm64DisplayResources::uses_tiled_gpu_view(
+    const SurfaceStore::SharedPages& pages) const
+{
+    const auto found = surface_states_.find(pages.mapping.metadata.id);
+    if (!pages.lease || found == surface_states_.end())
+        return false;
+    const auto state = found->second.lock();
+    return state && state->tiled;
 }
 
 bool Arm64DisplayResources::write_surface_argb(AddressSpace64& memory,
@@ -366,7 +386,8 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
         return status(abi::no_memory);
     }
     auto state = std::make_shared<SurfaceState>(
-        SurfaceState { 0, spec->globally_visible });
+        SurfaceState { .seed = 0, .globally_visible = spec->globally_visible,
+            .tiled = spec->tiled });
     surface_states_[surface.id] = state;
     clients_[client].emplace(
         surface.id, Mapping { *address, mapped_size, 1, std::move(lease),
@@ -671,13 +692,18 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
             break;
         const auto owner = clients_.find(client);
         const auto id = static_cast<std::uint32_t>(scalars.front());
-        if (owner == clients_.end() || !owner->second.contains(id))
+        if (owner == clients_.end())
             return status(abi::not_found);
-        // Every backing published by this user client uses row-strided pages.
-        if (setting)
-            return status(scalars[1] == linear_tile_mode ? abi::success
-                                                        : abi::unsupported);
-        return { abi::success, { linear_tile_mode }, { } };
+        const auto mapping = owner->second.find(id);
+        if (mapping == owner->second.end())
+            return status(abi::not_found);
+        auto& state = *mapping->second.state;
+        if (!setting)
+            return { abi::success, { state.tiled ? 1U : 0U }, { } };
+        if (scalars[1] > 1)
+            return status(abi::unsupported);
+        state.tiled = scalars[1] != 0;
+        return status(abi::success);
     }
     default:
         return status(abi::unsupported);
