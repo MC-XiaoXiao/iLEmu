@@ -1264,7 +1264,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (ipc_io_policy_throttled) {
         if (args[1] != ipc_io_policy_throttled_oid.size())
             return ReturnValue::failure(error::is_directory);
-        if (writing && current_posix_identity().effective_uid != 0)
+        // sysctl_root uses proc_suser, which checks the process credential.
+        if (writing && process_->effective_uid != 0)
             return ReturnValue::failure(error::operation_not_permitted);
 
         // The guest network backends have no Darwin TCP background
