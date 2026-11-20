@@ -422,13 +422,14 @@ namespace {
     template <typename Value, typename Execute>
     std::shared_ptr<GlesValueResult<Value>> submit_value(
         const std::shared_ptr<ProgramExecutor>& executor, std::size_t bytes,
-        Execute execute, ProgramExecutor::Scheduling scheduling = { })
+        Execute execute, ProgramExecutor::Scheduling scheduling = { },
+        std::size_t command_bytes = 0)
     {
         auto result = std::make_shared<GlesValueResult<Value>>();
         result->completion = executor->submit_host(
             bytes, [result, execute = std::move(execute)](
                        DisplayFrame&) { return execute(result->value); },
-            0U, { }, std::move(scheduling));
+            command_bytes, { }, std::move(scheduling));
         return result->completion ? result : nullptr;
     }
 
@@ -784,6 +785,29 @@ GlesProgramWorker::enqueue_limits(std::uint32_t priority)
             result = backend->renderer->limits();
             return result.has_value();
         }, { state_->backend, priority });
+}
+
+std::shared_ptr<GlesValueResult<GlesProgramWorker::CompileResult>>
+GlesProgramWorker::enqueue_compile(std::uint32_t shader_type, std::string_view source,
+    std::uint32_t priority)
+{
+    if (!initialized())
+        return { };
+    if (source.size() > gles_abi::maximum_shader_source_bytes)
+        throw std::length_error { "GLES shader source exceeds its storage limit" };
+    constexpr auto result_bytes = sizeof(CompileResult) +
+        GlesProgramRenderer::maximum_compile_log_bytes;
+    return submit_value<CompileResult>(state_->executor, result_bytes,
+        [backend = state_->backend, shader_type, source = std::string { source }](
+            CompileResult& value) {
+            if (!backend->renderer)
+                return false;
+            auto compiled = backend->renderer->compile(shader_type, source);
+            if (!compiled || compiled->log.size() > GlesProgramRenderer::maximum_compile_log_bytes)
+                return false;
+            value = std::move(*compiled);
+            return true;
+        }, { state_->backend, priority }, source.size());
 }
 
 std::shared_ptr<GlesValueResult<GlesProgramWorker::LinkedProgram>>

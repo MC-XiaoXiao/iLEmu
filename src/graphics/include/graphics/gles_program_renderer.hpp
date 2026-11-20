@@ -14,8 +14,10 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ilemu {
@@ -58,7 +60,14 @@ public:
         std::uint32_t varying_vectors { };
         std::uint32_t vertex_texture_units { };
         std::uint32_t combined_texture_units { };
+        std::uint32_t fragment_texture_units { };
+        bool shader_compiler { };
     };
+    struct CompileResult {
+        bool compiled { };
+        std::string log;
+    };
+    static constexpr std::size_t maximum_compile_log_bytes = 256U * 1024U;
     struct LinkResult {
         bool linked { };
         std::map<std::string, std::uint32_t, std::less<>> attributes;
@@ -83,6 +92,13 @@ public:
         return false;
     }
     [[nodiscard]] virtual std::optional<Limits> limits() = 0;
+    // A source rejected by the driver still returns its compilation result.
+    // An unavailable compiler or failed host operation returns no result.
+    [[nodiscard]] virtual std::optional<CompileResult> compile(
+        std::uint32_t, std::string_view)
+    {
+        return std::nullopt;
+    }
     [[nodiscard]] virtual LinkResult link(std::uint32_t program,
         std::string_view vertex, std::string_view fragment,
         const std::map<std::string, std::uint32_t, std::less<>>& bindings) = 0;
@@ -187,6 +203,7 @@ void shutdown_gles_program_worker();
 class GlesProgramWorker {
 public:
     using Limits = GlesProgramRenderer::Limits;
+    using CompileResult = GlesProgramRenderer::CompileResult;
     using LinkResult = GlesProgramRenderer::LinkResult;
     struct Initialization {
         std::string name, error;
@@ -208,6 +225,9 @@ public:
     [[nodiscard]] bool shares_target_with(const GlesRenderer& renderer) const;
     [[nodiscard]] std::shared_ptr<GlesValueResult<std::optional<Limits>>>
     enqueue_limits(std::uint32_t priority = 1U);
+    [[nodiscard]] std::shared_ptr<GlesValueResult<CompileResult>> enqueue_compile(
+        std::uint32_t shader_type, std::string_view source,
+        std::uint32_t priority = 1U);
     [[nodiscard]] std::shared_ptr<GlesValueResult<LinkedProgram>> enqueue_link(
         std::uint32_t program, std::string_view vertex,
         std::string_view fragment,

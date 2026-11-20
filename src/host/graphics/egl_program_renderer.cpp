@@ -29,6 +29,45 @@ namespace ilemu {
 namespace {
     constexpr std::uint32_t maximum_draws_per_submission = 16;
 
+    bool compile_bound_shader(GLuint shader, std::string_view source)
+    {
+        if (!shader || source.size() > static_cast<std::size_t>(std::numeric_limits<GLint>::max()))
+            return false;
+        const auto* bytes = source.empty() ? "" : source.data();
+        const auto size = static_cast<GLint>(source.size());
+        glShaderSource(shader, 1, &bytes, &size);
+        glCompileShader(shader);
+        GLint success { };
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
+        return success == GL_TRUE;
+    }
+
+    struct ScopedShader {
+        explicit ScopedShader(GLenum type) : name { glCreateShader(type) } { }
+        ~ScopedShader()
+        {
+            if (name)
+                glDeleteShader(name);
+        }
+        ScopedShader(const ScopedShader&) = delete;
+        ScopedShader& operator=(const ScopedShader&) = delete;
+        GLuint name;
+    };
+
+    std::string compile_log(GLuint shader)
+    {
+        GLint size { };
+        glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &size);
+        if (size <= 1)
+            return { };
+        size = std::min(size, static_cast<GLint>(GlesProgramRenderer::maximum_compile_log_bytes));
+        std::string log(static_cast<std::size_t>(size), '\0');
+        GLsizei written { };
+        glGetShaderInfoLog(shader, size, &written, log.data());
+        log.resize(static_cast<std::size_t>(std::clamp(written, 0, size - 1)));
+        return log;
+    }
+
     struct EglDisplayOwner {
         EGLDisplay display { EGL_NO_DISPLAY };
         EGLConfig config { };
@@ -241,6 +280,39 @@ namespace {
             if (context_ != EGL_NO_CONTEXT)
                 eglDestroyContext(display_, context_);
         }
+        std::optional<CompileResult> compile(
+            std::uint32_t type, std::string_view source) override
+        {
+            if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER)
+                return std::nullopt;
+            std::lock_guard lock { mutex_ };
+            Binding binding { *this };
+            if (!binding)
+                return std::nullopt;
+            while (glGetError() != GL_NO_ERROR) { }
+            GLboolean compiler { };
+            glGetBooleanv(GL_SHADER_COMPILER, &compiler);
+            if (compiler != GL_TRUE || glGetError() != GL_NO_ERROR)
+                return std::nullopt;
+
+            // The linker uses the same translation for framebuffer fetch.
+            EglFramebufferFetchSource fetch;
+            if (type == GL_FRAGMENT_SHADER) {
+                fetch = EglFramebufferFetchSource::prepare(source, native_framebuffer_fetch_);
+                if (!fetch.error.empty())
+                    return CompileResult { false, std::move(fetch.error) };
+                if (!fetch.sampler.empty() && fetch_texture_unit_ < 0)
+                    return CompileResult { false, "host has no spare framebuffer-fetch texture unit" };
+                source = fetch.fragment;
+            }
+            const ScopedShader shader { type };
+            if (!shader.name)
+                return std::nullopt;
+            const auto compiled = compile_bound_shader(shader.name, source);
+            if (glGetError() != GL_NO_ERROR)
+                return std::nullopt;
+            return CompileResult { compiled, compile_log(shader.name) };
+        }
         LinkResult link(std::uint32_t name, std::string_view vertex,
             std::string_view fragment,
             const std::map<std::string, std::uint32_t, std::less<>>& bindings)
@@ -264,15 +336,11 @@ namespace {
                 result.log = "host has no spare framebuffer-fetch texture unit";
                 return result;
             }
-            const auto compile = [&](GLenum type, std::string_view source) {
+            const auto compile_stage = [&](GLenum type, std::string_view source) {
                 const auto shader = glCreateShader(type);
-                const auto* bytes = source.data();
-                const auto size = static_cast<GLint>(source.size());
-                glShaderSource(shader, 1, &bytes, &size);
-                glCompileShader(shader);
-                GLint success { };
-                glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
-                if (!success) {
+                if (!shader)
+                    return GLuint { 0 };
+                if (!compile_bound_shader(shader, source)) {
                     GLint length { };
                     glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &length);
                     std::string log(
@@ -284,8 +352,8 @@ namespace {
                 }
                 return shader;
             };
-            const auto vs = compile(GL_VERTEX_SHADER, vertex);
-            const auto fs = compile(GL_FRAGMENT_SHADER, fetch.fragment);
+            const auto vs = compile_stage(GL_VERTEX_SHADER, vertex);
+            const auto fs = compile_stage(GL_FRAGMENT_SHADER, fetch.fragment);
             if (!vs || !fs) {
                 if (vs)
                     glDeleteShader(vs);
@@ -406,11 +474,11 @@ namespace {
             Binding binding { *this };
             if (!binding)
                 return std::nullopt;
-            constexpr std::array<GLenum, 6> parameters {
+            constexpr std::array<GLenum, 7> parameters {
                 GL_MAX_VERTEX_ATTRIBS, GL_MAX_VERTEX_UNIFORM_VECTORS,
                 GL_MAX_FRAGMENT_UNIFORM_VECTORS, GL_MAX_VARYING_VECTORS,
                 GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS,
-                GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS
+                GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, GL_MAX_TEXTURE_IMAGE_UNITS
             };
             std::array<std::uint32_t, parameters.size()> values { };
             while (glGetError() != GL_NO_ERROR) { }
@@ -421,8 +489,12 @@ namespace {
                     return std::nullopt;
                 values[index] = static_cast<std::uint32_t>(value);
             }
+            GLboolean compiler { };
+            glGetBooleanv(GL_SHADER_COMPILER, &compiler);
+            if (glGetError() != GL_NO_ERROR)
+                return std::nullopt;
             return Limits { values[0], values[1], values[2], values[3],
-                values[4], values[5] };
+                values[4], values[5], values[6], compiler == GL_TRUE };
         }
         bool draw(const DisplayFrame& frame, GlesRenderTargetKey key,
             const GlesProgramDraw& draw, std::uint32_t mode,
