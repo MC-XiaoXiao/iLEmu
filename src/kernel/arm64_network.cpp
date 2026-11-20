@@ -1140,18 +1140,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_ioctl(
         return { };
     }
 
+    const std::lock_guard lock { shared_state_->socket_mutex };
+    const auto& radio = shared_state_->arm64_wifi_state;
+    if (!radio)
+        return ReturnValue::failure(error::no_such_device_or_address);
+
     if (*selector == wifi::command_power && setting) {
         std::array<std::uint32_t, wifi::power_state_size / sizeof(std::uint32_t)> power;
         if (!memory_.copy_out(*data, std::as_writable_bytes(std::span { power })))
             return ReturnValue::failure(error::bad_address);
         if (power[0] != apple80211_data_version || power[1] != 1 || power[2] > 1)
             return ReturnValue::failure(error::invalid_argument);
-        const std::lock_guard lock { shared_state_->socket_mutex };
         const bool enabled = power[2] != 0;
-        if (shared_state_->arm64_wifi_powered == enabled)
+        if (!radio->set_power(enabled))
             return { };
         post_apple80211_event_locked(*shared_state_, apple80211_power_changed);
-        shared_state_->arm64_wifi_powered = enabled;
+        kernel_network::sync_arm64_wifi_link_locked(*shared_state_, network_policy_);
         if (!enabled && shared_state_->arm64_wifi_scan_deadline) {
             post_apple80211_event_locked(
                 *shared_state_, wifi::event_scan_completed, error::operation_canceled);
@@ -1160,11 +1164,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_ioctl(
         return { };
     }
 
-    const std::lock_guard lock { shared_state_->socket_mutex };
+    const bool powered = radio->snapshot().powered;
     if (*selector == wifi::command_power) {
         // N51 Apple80211GetPower interprets -1 in a radio slot as off.
         const std::array<std::uint32_t, wifi::power_state_size / sizeof(std::uint32_t)> power {
-            apple80211_data_version, 1, shared_state_->arm64_wifi_powered ? 1U : UINT32_MAX
+            apple80211_data_version, 1, powered ? 1U : UINT32_MAX
         };
         if (!memory_.copy_to_user(*data, std::as_bytes(std::span { power })) ||
             !memory_.write32(address + wifi::data_length_offset, size))
@@ -1172,7 +1176,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_ioctl(
         return { };
     }
 
-    if (!shared_state_->arm64_wifi_powered)
+    if (!powered)
         return ReturnValue::failure(network_down);
     auto& pending = shared_state_->arm64_wifi_scan_deadline;
     if (pending)
