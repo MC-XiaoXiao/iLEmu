@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ilemu::darwin::proc_info {
@@ -26,6 +27,11 @@ inline constexpr std::uint32_t list_real_uid = 5U;
 inline constexpr std::uint32_t list_parent = 6U;
 inline constexpr std::uint32_t call_terminate = 7U;
 inline constexpr std::uint32_t call_dirty_control = 8U;
+inline constexpr std::uint32_t call_pid_rusage = 9U;
+inline constexpr std::uint32_t rusage_info_v0 = 0U;
+inline constexpr std::uint32_t rusage_info_v1 = 1U;
+inline constexpr std::size_t rusage_info_v0_size = 96U;
+inline constexpr std::size_t rusage_info_v1_size = 144U;
 inline constexpr std::uint32_t dirty_control_track = 1U;
 inline constexpr std::uint32_t dirty_control_set = 2U;
 inline constexpr std::uint32_t dirty_control_get = 3U;

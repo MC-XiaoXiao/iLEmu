@@ -92,6 +92,49 @@ bool ProcessResourceUsage::copyout(AddressSpace64& memory, std::uint64_t address
     return memory.copy_to_user(address, bytes);
 }
 
+Arm64PidRusage::Task Arm64PidRusage::collect(const AddressSpace64& memory,
+    const XnuTaskStatistics& statistics)
+{
+    const auto usage = memory.task_memory_usage();
+    return { statistics.terminated_user_ticks + statistics.live_user_ticks,
+        memory.task_vm_events().snapshot().pageins, usage.resident_bytes,
+        usage.footprint_bytes };
+}
+
+void Arm64PidRusage::reap(const Arm64PidRusage& child)
+{
+    child_user_ticks += child.exit_task.user_ticks + child.child_user_ticks;
+    child_pageins += child.exit_task.pageins + child.child_pageins;
+    child_elapsed_nanoseconds += child.exit_nanoseconds - child.start_nanoseconds +
+        child.child_elapsed_nanoseconds;
+}
+
+std::array<std::byte, darwin::proc_info::rusage_info_v1_size> Arm64PidRusage::encode(
+    const std::array<std::byte, 16>& uuid, const Task& task,
+    std::uint32_t counter_frequency) const
+{
+    constexpr auto second = VirtualClock::nanoseconds_per_second;
+    const auto ticks = [counter_frequency](std::uint64_t ns) {
+        const auto fraction = (ns % second) * counter_frequency;
+        return (ns / second) * counter_frequency +
+            (fraction + second - 1U) / second;
+    };
+    // Keep guest CPU usage in Mach absolute ticks. User code runs without
+    // a guest kernel CPU, package-idle, hardware-interrupt or wired-page charge.
+    const std::array<std::uint64_t, 16> fields {
+        task.user_ticks, 0, 0, 0, task.pageins, 0, task.resident_bytes,
+        task.footprint_bytes, ticks(start_nanoseconds), ticks(exit_nanoseconds),
+        child_user_ticks, 0, 0, 0, child_pageins, ticks(child_elapsed_nanoseconds),
+    };
+    std::array<std::byte, darwin::proc_info::rusage_info_v1_size> bytes;
+    std::ranges::copy(uuid, bytes.begin());
+    for (std::size_t word = 0; word < fields.size(); ++word)
+        for (std::size_t byte = 0; byte < sizeof(std::uint64_t); ++byte)
+            bytes[uuid.size() + word * sizeof(std::uint64_t) + byte] =
+                static_cast<std::byte>(fields[word] >> (byte * 8U));
+    return bytes;
+}
+
 void CompatibilityKernel::record_bsd_sleep()
 {
     // XNU _sleep charges entry, even if a signal or wake races the block.

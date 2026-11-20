@@ -913,6 +913,7 @@ struct KernelSharedState {
         std::shared_ptr<ProcessExecutionPolicy> execution_policy {
             std::make_shared<ProcessExecutionPolicy>()
         };
+        Arm64PidRusage arm64_pid_rusage;
     };
     struct ProcessKeventState {
         std::uint64_t exec_generation { };

@@ -903,6 +903,38 @@ AddressSpace64::MemoryUsage AddressSpace64::memory_usage() const
         resident_page_count_locked() * page_size };
 }
 
+bool AddressSpace64::volatile_mapping_at_locked(std::uint64_t address) const
+{
+    const auto region = mappings_->map.region_at_or_after(address);
+    return region && region->address <= address && region->purgable &&
+        region->purgable->control(vm_purgable::get_state, 0) == vm_purgable::volatile_memory;
+}
+
+AddressSpace64::TaskMemoryUsage AddressSpace64::task_memory_usage() const
+{
+    const auto lock = lock_mappings();
+    const auto shared_lock = lock_shared_pages();
+    TaskMemoryUsage usage;
+    const auto account = [&](const auto& entry) {
+        const auto& [address, page] = entry;
+        usage.resident_bytes += page_size;
+        // The guest has no compressor or wired user-page ledger. Charge
+        // resident pages that cannot be reclaimed from a file or purgeable object.
+        if (!page.file_cached && !page.backing->file_backed() &&
+            !volatile_mapping_at_locked(address))
+            usage.footprint_bytes += page_size;
+    };
+    for (const auto& entry : mappings_->pages)
+        account(entry);
+    for (const auto& [start, mapping] : mappings_->shared_mappings) {
+        const auto& resident = mapping.backing->resident;
+        const auto end = resident.lower_bound(mapping.end);
+        for (auto page = resident.lower_bound(start); page != end; ++page)
+            account(*page);
+    }
+    return usage;
+}
+
 std::size_t AddressSpace64::resident_page_count_locked() const
 {
     const auto shared_lock = lock_shared_pages();
@@ -946,14 +978,8 @@ AddressSpace64::ResidentPages AddressSpace64::resident_page_categories(
             auto& flags = pages[page.backing.get()];
             if (page.file_cached || page.backing->file_backed())
                 flags |= file_backed;
-            if ((flags & purgeable) == 0) {
-                const auto region = space->mappings_->map.region_at_or_after(address);
-                if (region && region->address <= address && region->purgable &&
-                    region->purgable->control(vm_purgable::get_state, 0) ==
-                        vm_purgable::volatile_memory) {
-                    flags |= purgeable;
-                }
-            }
+            if ((flags & purgeable) == 0 && space->volatile_mapping_at_locked(address))
+                flags |= purgeable;
         };
         for (const auto& [address, page] : space->mappings_->pages)
             collect(address, page);

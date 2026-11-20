@@ -110,6 +110,11 @@ public:
         std::uint64_t resident_bytes;
     };
     [[nodiscard]] MemoryUsage memory_usage() const;
+    struct TaskMemoryUsage {
+        std::uint64_t resident_bytes { };
+        std::uint64_t footprint_bytes { };
+    };
+    [[nodiscard]] TaskMemoryUsage task_memory_usage() const;
     [[nodiscard]] std::size_t resident_page_count() const;
     [[nodiscard]] std::size_t peak_resident_page_count() const;
     [[nodiscard]] static std::size_t resident_page_count(
@@ -234,6 +239,7 @@ private:
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
     [[nodiscard]] std::size_t resident_page_count_locked() const;
+    [[nodiscard]] bool volatile_mapping_at_locked(std::uint64_t address) const;
     void preserve_resident_peak_locked() const;
     template <bool ResidentOnly = false>
     [[nodiscard]] bool read_locked(std::uint64_t address,

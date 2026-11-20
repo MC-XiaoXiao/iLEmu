@@ -530,21 +530,27 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     return result;
 }
 
+XnuTaskStatistics Arm64DarwinKernel::process_task_statistics(
+    const Cpu64& cpu, std::uint32_t target) const
+{
+    if (!scheduler_)
+        return { };
+    const XnuThreadId caller { pid(), current_thread_slot_ };
+    // The runtime charges the current slice after this syscall returns.
+    return scheduler_->task_statistics(target, true, [&](XnuThreadId thread) {
+        return thread == caller ? cpu.last_run_guest_ticks() : 0U;
+    }).value_or(XnuTaskStatistics { });
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getrusage(
     const Cpu64& cpu, const Arguments& args)
 {
     const auto selector = static_cast<std::uint32_t>(args[0]);
     ProcessResourceUsage usage;
     if (selector == darwin::resource::rusage_self) {
-        const XnuThreadId caller { pid(), current_thread_slot_ };
-        // The runtime charges the current slice after this syscall returns.
-        const auto statistics = scheduler_
-            ? scheduler_->task_statistics(pid(), true, [&](XnuThreadId thread) {
-                return thread == caller ? cpu.last_run_guest_ticks() : 0U;
-            })
-            : std::nullopt;
+        const auto statistics = process_task_statistics(cpu, pid());
         const std::scoped_lock lock { shared_state_->mach_mutex };
-        usage = task_resource_usage(memory_, statistics.value_or(XnuTaskStatistics { }),
+        usage = task_resource_usage(memory_, statistics,
             shared_state_->processes.at(pid()).voluntary_context_switches);
     } else if (selector == darwin::resource::rusage_children) {
         const std::scoped_lock lock { shared_state_->mach_mutex };
@@ -605,6 +611,7 @@ Arm64DarwinKernel::try_wait4_locked(ChildWait& wait)
                     memory_, wait.resource_usage))
                 return ReturnValue::failure(error::bad_address);
             parent.children_resource_usage.add(record.exit_resource_usage);
+            parent.arm64_pid_rusage.reap(record.arm64_pid_rusage);
             processes.erase(child);
             ++parent.child_wait_generation;
         }
@@ -647,6 +654,8 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
     auto usage = task_resource_usage(memory_, statistics, record.voluntary_context_switches);
     usage.add(record.children_resource_usage);
     record.exit_resource_usage = usage;
+    record.arm64_pid_rusage.exit_task = Arm64PidRusage::collect(memory_, statistics);
+    record.arm64_pid_rusage.exit_nanoseconds = shared_state_->clock.now();
     record.in_vfork = false;
     record.exited = true;
     record.exit_status = process_->exit_status;

@@ -3,9 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <optional>
 #include <foundation/task_vm_events.hpp>
 
+#include "kernel/darwin_proc_info_abi.hpp"
 #include "kernel/darwin_resource_abi.hpp"
 #include "mach/xnu_task_statistics.hpp"
 
@@ -28,5 +31,29 @@ public:
 
 private:
     std::array<std::uint32_t, darwin::resource::rusage_arm32_word_count> words_ { };
+};
+
+// proc_pid_rusage retains a task's own counters on exit and accumulates
+// its children's counters independently as wait4 reaps them.
+struct Arm64PidRusage {
+    struct Task {
+        std::uint64_t user_ticks { };
+        std::uint64_t pageins { };
+        std::uint64_t resident_bytes { };
+        std::uint64_t footprint_bytes { };
+    };
+    [[nodiscard]] static Task collect(const AddressSpace64& memory,
+        const XnuTaskStatistics& statistics);
+    void reap(const Arm64PidRusage& child);
+    [[nodiscard]] std::array<std::byte, darwin::proc_info::rusage_info_v1_size>
+    encode(const std::array<std::byte, 16>& uuid, const Task& task,
+        std::uint32_t counter_frequency) const;
+
+    std::uint64_t start_nanoseconds { };
+    std::uint64_t exit_nanoseconds { };
+    Task exit_task;
+    std::uint64_t child_user_ticks { };
+    std::uint64_t child_pageins { };
+    std::uint64_t child_elapsed_nanoseconds { };
 };
 } // namespace ilemu

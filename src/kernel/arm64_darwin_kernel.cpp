@@ -334,6 +334,7 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         record.audit_identity_version =
             shared_state_->next_audit_identity_version++;
         record.start_wall_nanoseconds = shared_state_->clock.wall_time();
+        record.arm64_pid_rusage.start_nanoseconds = shared_state_->clock.now();
         if (process_->pid == 1U) {
             process_->resource_limits[darwin::resource::process_count] = {
                 default_processes_per_user, maximum_process_count
@@ -2513,6 +2514,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return psynch_call(cpu, number, args);
     case darwin::proc_info::syscall_number: {
         const auto call = static_cast<std::uint32_t>(args[0]);
+        if (call == darwin::proc_info::call_pid_rusage)
+            return process_resource_information(cpu, args);
         if (call == darwin::proc_info::call_list_pids ||
             call == darwin::proc_info::call_pid_info ||
             call == darwin::proc_info::call_terminate ||

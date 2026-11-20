@@ -5,7 +5,9 @@
 #include "kernel/arm64_darwin_kernel.hpp"
 
 #include "bsd/process/information.hpp"
+#include "bsd/security/sandbox.hpp"
 #include "foundation/address_space64.hpp"
+#include "foundation/cpu64.hpp"
 #include "foundation/darwin_errno.hpp"
 
 #include <algorithm>
@@ -113,6 +115,47 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
                output_address, std::span { output }.first(size))
                ? ReturnValue { size }
                : ReturnValue::failure(error::bad_address);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_resource_information(
+    const Cpu64& cpu, const Arguments& args)
+{
+    using namespace darwin::proc_info;
+    namespace error = darwin::error;
+    const auto pid = static_cast<std::uint32_t>(args[1]);
+    const auto flavor = static_cast<std::uint32_t>(args[2]);
+    std::array<std::byte, rusage_info_v1_size> bytes;
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto target = shared_state_->processes.find(pid);
+        if (target == shared_state_->processes.end())
+            return ReturnValue::failure(error::no_such_process);
+        const auto& record = target->second;
+        if (const auto denied = bsd::sandbox::enforce_locked(*shared_state_, this->pid(),
+                { .operation = "process-info-rusage", .signal_self = pid == this->pid() }))
+            return ReturnValue::failure(denied);
+        const auto uid = current_posix_identity().effective_uid;
+        if (uid != 0 && uid != record.effective_uid)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (flavor != rusage_info_v0 && flavor != rusage_info_v1)
+            return ReturnValue::failure(error::invalid_argument);
+
+        auto task = record.arm64_pid_rusage.exit_task;
+        if (!record.exited) {
+            const auto memory = shared_state_->arm64_task_address_spaces.find(pid);
+            if (memory == shared_state_->arm64_task_address_spaces.end())
+                return ReturnValue::failure(error::no_such_process);
+            task = Arm64PidRusage::collect(*memory->second,
+                process_task_statistics(cpu, pid));
+        }
+        bytes = record.arm64_pid_rusage.encode(record.executable_uuid,
+            task, cpu.counter_frequency());
+    }
+    // proc_pid_rusage uses a fixed buffer width selected by flavor. The
+    // generic proc_info argument and size do not participate in this call.
+    return memory_.copy_to_user(args[4], std::span { bytes }.first(
+               flavor == rusage_info_v0 ? rusage_info_v0_size : rusage_info_v1_size))
+        ? ReturnValue { } : ReturnValue::failure(error::bad_address);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl_process_table(
