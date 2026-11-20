@@ -279,13 +279,19 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                 operation == Gl::RenderbufferStorage || operation == Gl::Flush ||
                 operation == Gl::Finish || operation == Gl::ReadPixels ||
                 operation == Gl::DrawArrays || operation == Gl::DrawElements ||
-                operation == Gl::TexImage2D;
+                operation == Gl::TexImage2D || operation == Gl::FenceSync ||
+                operation == Gl::FinishObjectApple;
             if (operation == Gl::Count || (gpu_denied && needs_gpu)) {
                 set_error(context->second, gles_abi::invalid_operation);
                 cpu.x[0] = 0;
                 cpu.v[0] = { };
             } else {
                 try {
+                    if (operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv) {
+                        const bool parked = sync_gles(memory, cpu, context->second, operation, thread);
+                        cpu.pc = parked ? pc : cpu.x[30];
+                        return true;
+                    }
                     const auto query = static_cast<std::uint32_t>(cpu.x[1]);
                     const bool queries_program_support =
                         (operation == Gl::GetString && query == shading_language_version) ||
@@ -320,6 +326,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
 void Arm64HostGles::forget_thread(std::uint32_t thread)
 {
     host_waiters_.erase(thread);
+    sync_waits_.erase(thread);
     if (host_call_ && host_call_->thread == thread)
         host_call_->thread.reset();
 }

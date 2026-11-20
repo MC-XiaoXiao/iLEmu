@@ -52,9 +52,11 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
-    static constexpr std::array<std::string_view, 6> extension_gl_symbols {
+    static constexpr std::array<std::string_view, 12> extension_gl_symbols {
         "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc",
-        "_glUniform4fv", "_glUniformMatrix4fv", "_glBindAttribLocation"
+        "_glUniform4fv", "_glUniformMatrix4fv", "_glBindAttribLocation",
+        "_glFinishObjectAPPLE", "_glFenceSync", "_glIsSync", "_glDeleteSync",
+        "_glClientWaitSync", "_glGetSynciv"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -83,7 +85,8 @@ private:
         GetAttribLocation, GetUniformLocation, Uniform1i, VertexAttribPointer,
         EnableVertexAttribArray, DrawArrays,
         DisableVertexAttribArray, DrawElements, BlendFunc,
-        Uniform4fv, UniformMatrix4fv, BindAttribLocation, Count };
+        Uniform4fv, UniformMatrix4fv, BindAttribLocation,
+        FinishObjectApple, FenceSync, IsSync, DeleteSync, ClientWaitSync, GetSyncIv, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
@@ -116,6 +119,7 @@ private:
     struct Sharegroup {
         std::map<std::uint32_t, std::shared_ptr<Renderbuffer>> renderbuffers;
         std::map<std::uint32_t, std::shared_ptr<Texture>> textures;
+        std::map<std::uint64_t, std::shared_ptr<const GlesWorkCompletion>> syncs;
         std::uint32_t context_references { }, external_references { };
         std::uint32_t next_renderbuffer { 1 }, next_texture { 1 };
         GlesProgramState programs;
@@ -158,6 +162,7 @@ private:
         std::uint32_t blend_source { gles_abi::one }, blend_destination { gles_abi::zero };
         bool blend_enabled { }, scissor { }, depth_mask { true };
     };
+    struct SyncWaitResult { std::optional<std::uint32_t> result; };
     struct PendingHostCall {
         std::optional<std::uint32_t> thread;
         std::function<bool()> complete;
@@ -186,6 +191,8 @@ private:
     [[nodiscard]] bool initialize_programs(Context&, std::uint32_t thread);
     void wait_for_program(std::uint32_t thread, Context&, std::function<bool()> complete);
     void program_gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
+    [[nodiscard]] bool sync_gles(
+        AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
     void draw_program(AddressSpace64&, Arm64State&, Context&, std::uint32_t thread,
         Arm64DisplayResources&, const std::shared_ptr<Storage>& target, bool indexed);
     void delete_unused_program(Sharegroup&, std::uint32_t name,
@@ -210,6 +217,8 @@ private:
     bool programmable_slots_ { };
     std::optional<PendingHostCall> host_call_;
     std::set<std::uint32_t> host_waiters_;
+    std::map<std::uint32_t, std::shared_ptr<SyncWaitResult>> sync_waits_;
+    std::uint64_t next_sync_name_ { 1 };
     std::map<std::uint64_t, Context> contexts_;
     std::map<std::uint64_t, Sharegroup> sharegroups_;
 };
