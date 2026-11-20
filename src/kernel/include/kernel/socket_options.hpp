@@ -168,8 +168,11 @@ public:
             return value;
         }
         const auto found = values_.find({ level, name });
-        if (found == values_.end())
+        if (found == values_.end()) {
+            if (level == socket_level && name == no_wake_from_sleep_option)
+                return Value(4);
             return std::nullopt;
+        }
         return found->second;
     }
 
@@ -193,6 +196,7 @@ private:
     static constexpr std::uint32_t linger_seconds = 0x1080;
     static constexpr std::uint32_t defunct_option = 0x1100;
     static constexpr std::uint32_t no_sigpipe_option = 0x1022;
+    static constexpr std::uint32_t no_wake_from_sleep_option = 0x10000;
     // Native BSD hz, also exposed by kern.clockrate.
     static constexpr auto ticks_per_second = darwin::sysctl::bsd_clock_hz;
 
@@ -217,6 +221,10 @@ private:
         case 0x0001: case 0x0004: case 0x0008: case 0x0010:
         case 0x0020: case 0x0040: case 0x0100: case 0x0200:
         case 0x0400: case 0x0800: case 0x2000: case 0x4000: case 0x8000:
+        // SO_NOWAKEFROMSLEEP belongs to this socket's so_options. Retain its
+        // normal scalar value and accept inheritance even when the virtual
+        // system has no sleep transition for socket activity to wake.
+        case no_wake_from_sleep_option:
             return true;
         default:
             return false;
