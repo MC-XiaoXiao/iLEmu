@@ -1965,8 +1965,27 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
         return { };
     }
 
-    if (!writable)
+    if (!writable) {
+        if (number == 136) { // mkdir
+            // Darwin resolves the existing leaf before authorizing creation.
+            // A symlink on the system volume can already name a data directory.
+            if (const auto status = check_guest_search_locked(host))
+                return ReturnValue::failure(status);
+            const auto anchor = anchor_path(rootfs_, host);
+            if (!anchor)
+                return ReturnValue::failure(file_error());
+            struct stat existing { };
+            if (::fstatat(anchor->parent.get(), anchor->name.c_str(), &existing,
+                    AT_SYMLINK_NOFOLLOW) == 0) {
+                if (const auto status = check_path("file-read-metadata", host))
+                    return ReturnValue::failure(status);
+                return ReturnValue::failure(error::file_exists);
+            }
+            if (errno != ENOENT)
+                return ReturnValue::failure(file_error());
+        }
         return ReturnValue::failure(readonly_filesystem);
+    }
     if (number == 10 || number == 15 || number == 16 || owner_no_follow) {
         const std::scoped_lock socket_lock { shared_state_->socket_mutex };
         const auto key = host.generic_string();
