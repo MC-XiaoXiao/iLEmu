@@ -11,8 +11,78 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstring>
+#include <limits>
 
 namespace ilemu {
+namespace {
+
+    std::optional<EaglContextFirstArm64Profile::QuartzCoreBitmap>
+    quartzcore_bitmap_profile(const DyldSharedCache& cache, std::uint32_t texture_slot)
+    {
+        // This QuartzCore image uses a context-first GLI table and a
+        // bitmap image containing a variable-length array of row pitches.
+        constexpr std::array uuid {
+            std::byte { 0x8e }, std::byte { 0xfb }, std::byte { 0x09 }, std::byte { 0xef },
+            std::byte { 0xcb }, std::byte { 0xbd }, std::byte { 0x33 }, std::byte { 0x0c },
+            std::byte { 0xbc }, std::byte { 0x93 }, std::byte { 0x92 }, std::byte { 0xdc },
+            std::byte { 0x26 }, std::byte { 0xfe }, std::byte { 0x56 }, std::byte { 0x6f },
+        };
+        const auto info = cache.find_image(
+            "/System/Library/Frameworks/QuartzCore.framework/QuartzCore");
+        if (!info)
+            return std::nullopt;
+        const auto image = cache.parse_arm64_image(info->index);
+        if (!image || image->uuid() != uuid)
+            return std::nullopt;
+        const auto text = std::ranges::find(image->segments(), "__TEXT", &MachSegment64::name);
+        const auto data = std::ranges::find(image->segments(), "__DATA", &MachSegment64::name);
+        constexpr auto bitmap_vtable_offset = 0x31e0U;
+        if (text == image->segments().end() || !(text->initial_protection & 4) ||
+            data == image->segments().end() || data->file_size < bitmap_vtable_offset + 8U ||
+            data->vm_address > std::numeric_limits<std::uint64_t>::max() - bitmap_vtable_offset)
+            return std::nullopt;
+
+        const auto bytes = image->bytes();
+        if (text->file_offset > bytes.size() ||
+            text->file_size > bytes.size() - text->file_offset)
+            return std::nullopt;
+        const auto code = bytes.subspan(text->file_offset, text->file_size);
+        const auto matches = [&](std::size_t offset, std::uint32_t expected) {
+            static_assert(std::endian::native == std::endian::little);
+            if (offset > code.size() || code.size() - offset < sizeof(expected))
+                return false;
+            std::uint32_t value;
+            std::memcpy(&value, code.data() + offset, sizeof(value));
+            return value == expected;
+        };
+
+        using Profile = EaglContextFirstArm64Profile;
+        // A leading context pointer precedes the indexed GLI functions.
+        const auto load_x8 = 0xf9400368U | ((texture_slot + 1U) << 10U);
+        const auto load_x9 = load_x8 | 1U;
+        constexpr auto loop_branch = 0xd63f0100U;   // BLR X8
+        constexpr auto single_branch = 0xd63f0120U; // BLR X9
+        constexpr auto loop_load = 0x261f4U, loop_call = 0x26254U;
+        constexpr auto single_load = 0x262e4U, single_call = 0x26310U;
+        if (text->vm_address > std::numeric_limits<std::uint64_t>::max() - single_call - 4U ||
+            !matches(loop_load, load_x8) || !matches(loop_call, loop_branch) ||
+            !matches(single_load, load_x9) || !matches(single_call, single_branch) ||
+            !matches(0x24dc4U, 0xa903e6baU) || // Store the pixel base at image + 0x38.
+            !matches(0x24e4cU, 0xf8008509U))   // Store the producer's row bytes.
+            return std::nullopt;
+        const auto address = text->vm_address;
+        return Profile::QuartzCoreBitmap {
+            .uploads = { {
+                { address + loop_load, address + loop_call + 4U, load_x8, loop_branch, true },
+                { address + single_load, address + single_call + 4U, load_x9, single_branch, false },
+            } },
+            .vtable = data->vm_address + bitmap_vtable_offset,
+        };
+    }
+
+} // namespace
 
 std::optional<EaglContextFirstArm32Profile>
 EaglContextFirstArm32Profile::from_dispatch_bytes(std::uint32_t bytes)
@@ -310,6 +380,10 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
         }
         host.programmable_slots.push_back(*slot);
     }
+    if (const auto texture = std::ranges::find(programmable_symbols, "_glTexImage2D");
+        !host.programmable_slots.empty() && texture != programmable_symbols.end())
+        host.quartzcore_bitmap = quartzcore_bitmap_profile(cache,
+            host.programmable_slots[texture - programmable_symbols.begin()]);
     // Optional operations are independent of each other and of the core
     // tables. Preserve request order even if a wrapper is absent or aliased.
     for (const auto name : extension_symbols) {

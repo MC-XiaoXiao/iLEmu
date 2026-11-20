@@ -196,6 +196,9 @@ private:
     [[nodiscard]] bool initialize_programs(Context&, std::uint32_t thread);
     void wait_for_program(std::uint32_t thread, Context&, std::function<bool()> complete);
     void program_gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
+    [[nodiscard]] std::optional<std::uint32_t> bitmap_row_bytes(
+        const AddressSpace64&, const Arm64State&, std::uint64_t pixels, std::uint32_t level,
+        std::uint32_t width, std::uint32_t height) const;
     [[nodiscard]] bool sync_gles(
         AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
     void draw_program(AddressSpace64&, Arm64State&, Context&, std::uint32_t thread,
@@ -212,6 +215,7 @@ private:
 
     std::array<std::uint64_t, entry_count> entries_ { };
     std::array<Gl, table_length> operations_ { };
+    std::optional<EaglContextFirstArm64Profile::QuartzCoreBitmap> quartzcore_bitmap_;
     std::array<std::array<std::uint64_t, 5>, 2> string_addresses_ { };
     std::uint64_t gateway_ { }, pixel_format_ { };
     Output* output_ { };

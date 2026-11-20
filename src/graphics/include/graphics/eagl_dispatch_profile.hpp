@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -52,6 +53,15 @@ private:
 // The stock ARM64 macros can call the private context table directly.
 class EaglContextFirstArm64Profile {
 public:
+    struct QuartzCoreBitmap {
+        struct Upload {
+            std::uint64_t dispatch_load, return_address;
+            std::uint32_t load_instruction, branch_instruction;
+            bool mip_loop;
+        };
+        std::array<Upload, 2> uploads;
+        std::uint64_t vtable;
+    };
     struct Functions {
         struct HostEntries {
             std::uint64_t choose_pixel_format, destroy_pixel_format, create_context;
@@ -59,6 +69,7 @@ public:
             std::vector<std::uint32_t> slots;
             std::vector<std::uint32_t> programmable_slots { };
             std::vector<std::optional<std::uint32_t>> extension_slots { };
+            std::optional<QuartzCoreBitmap> quartzcore_bitmap { };
         };
         std::uint64_t create_context_with_shared;
         std::uint64_t destroy_context;

@@ -9,6 +9,7 @@
 #include "graphics/gles_abi.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace ilemu {
@@ -38,11 +39,13 @@ enum class GlesClientBitmapProfile {
     Sgx543AlignedClientBitmap,
 };
 
-// Decode an ES2 client image into the renderer's ARGB texels.
+// Decode an ES2 client image into the renderer's ARGB texels. A validated
+// producer pitch is used only without explicit pixel-store or SBPC layout.
 [[nodiscard]] std::uint32_t unpack_gles_texture_2d(AddressSpace64&,
     std::uint32_t width, std::uint32_t height, std::uint32_t internal_format,
     std::uint32_t format, std::uint32_t type, std::uint64_t pixels,
     const GlesPixelUnpack&, bool unpack_layout_explicit,
-    std::vector<std::uint32_t>& result);
+    std::vector<std::uint32_t>& result,
+    std::optional<std::uint32_t> producer_row_bytes = std::nullopt);
 
 } // namespace ilemu

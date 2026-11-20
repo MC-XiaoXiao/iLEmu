@@ -225,6 +225,19 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
     }
     gateway_ = *page;
     output_ = output;
+    if (host.quartzcore_bitmap &&
+        host.quartzcore_bitmap->vtable < AddressSpace64::user_address_end - slide &&
+        std::ranges::all_of(host.quartzcore_bitmap->uploads, [slide](const auto& entry) {
+            return entry.dispatch_load < AddressSpace64::user_address_end - slide &&
+                entry.return_address < AddressSpace64::user_address_end - slide;
+        })) {
+        quartzcore_bitmap_ = host.quartzcore_bitmap;
+        quartzcore_bitmap_->vtable += slide;
+        for (auto& call : quartzcore_bitmap_->uploads) {
+            call.dispatch_load += slide;
+            call.return_address += slide;
+        }
+    }
     return true;
 }
 
@@ -233,6 +246,7 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
     auto child = std::make_shared<Arm64HostGles>();
     child->entries_ = entries_;
     child->operations_ = operations_;
+    child->quartzcore_bitmap_ = quartzcore_bitmap_;
     child->programmable_slots_ = programmable_slots_;
     child->gateway_ = gateway_;
     child->string_addresses_ = string_addresses_;

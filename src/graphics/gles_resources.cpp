@@ -182,7 +182,8 @@ namespace {
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::uint32_t type, Address pixels, const GlesPixelUnpack& unpack,
         GlesClientBitmapProfile client_bitmap_profile,
-        bool allow_bitmap_backing = true)
+        bool allow_bitmap_backing = true,
+        std::optional<std::uint32_t> producer_row_bytes = std::nullopt)
     {
         constexpr bool legacy = std::is_same_v<Memory, AddressSpace>;
         const auto layout = pixel_layout(format, type);
@@ -201,9 +202,13 @@ namespace {
         std::optional<std::uint32_t> backing_row_bytes;
         if (allow_bitmap_backing && unpack.row_bytes == 0U && unpack.row_length == 0U &&
             unpack.skip_rows == 0U && unpack.skip_pixels == 0U &&
-            row_bytes <= std::numeric_limits<std::uint32_t>::max())
+            row_bytes <= std::numeric_limits<std::uint32_t>::max()) {
             backing_row_bytes = bitmap_backing_row_bytes(memory, pixels,
                 width, height, static_cast<std::uint32_t>(row_bytes));
+            if (!backing_row_bytes && producer_row_bytes &&
+                *producer_row_bytes >= row_bytes)
+                backing_row_bytes = producer_row_bytes;
+        }
         // The SGX543 client bitmap path aligns alpha and luminance/alpha
         // rows to 32 bytes. The alignment is in bytes, independent of the
         // number of components in each pixel.
@@ -713,7 +718,8 @@ std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
     std::uint32_t width, std::uint32_t height, std::uint32_t internal_format,
     std::uint32_t format, std::uint32_t type, std::uint64_t pixels,
     const GlesPixelUnpack& unpack, bool unpack_layout_explicit,
-    std::vector<std::uint32_t>& result)
+    std::vector<std::uint32_t>& result,
+    std::optional<std::uint32_t> producer_row_bytes)
 {
     using namespace gles_abi;
     const auto base_format = [](std::uint32_t value) {
@@ -734,7 +740,8 @@ std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
         !pixel_layout(format, type))
         return invalid_operation;
     auto decoded = decode_image(memory, width, height, format, type, pixels,
-        unpack, GlesClientBitmapProfile::Standard, !unpack_layout_explicit);
+        unpack, GlesClientBitmapProfile::Standard, !unpack_layout_explicit,
+        producer_row_bytes);
     if (!decoded)
         return invalid_value;
     result = std::move(*decoded);
