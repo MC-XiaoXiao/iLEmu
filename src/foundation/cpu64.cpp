@@ -37,6 +37,10 @@ public:
     {
         return counter_ticks_;
     }
+    [[nodiscard]] std::uint64_t last_run_guest_ticks() const noexcept
+    {
+        return result_.ticks_consumed;
+    }
     [[nodiscard]] std::uint32_t counter_frequency() const noexcept
     {
         return counter_frequency_;
@@ -361,6 +365,10 @@ const Arm64State& Cpu64::state() const noexcept { return impl_->state; }
 std::uint64_t Cpu64::counter_ticks() const noexcept
 {
     return impl_->counter_ticks();
+}
+std::uint64_t Cpu64::last_run_guest_ticks() const noexcept
+{
+    return impl_->last_run_guest_ticks();
 }
 std::uint32_t Cpu64::counter_frequency() const noexcept
 {

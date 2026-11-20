@@ -6,6 +6,7 @@
 
 #include "bsd/security/extensions.hpp"
 #include "foundation/address_space64.hpp"
+#include "foundation/cpu64.hpp"
 #include "foundation/darwin_errno.hpp"
 #include "iokit/graphics/device_client.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
@@ -15,6 +16,7 @@
 #include "mach/support.hpp"
 #include "mach/task/spawn_watchports.hpp"
 #include "mach/transport/port_copyin.hpp"
+#include "mach/xnu_scheduler.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -27,6 +29,18 @@ namespace ilemu {
 namespace {
     namespace error = darwin::error;
     using FileAction = Arm64SpawnFileAction::Kind;
+
+    ProcessResourceUsage task_resource_usage(const AddressSpace64& memory,
+        const XnuTaskStatistics& statistics, std::uint32_t voluntary_switches)
+    {
+        const auto resident = std::min<std::uint64_t>(
+            memory.peak_resident_page_count() * AddressSpace64::page_size,
+            std::numeric_limits<std::int32_t>::max());
+        auto usage = ProcessResourceUsage::from_task(
+            statistics, static_cast<std::uint32_t>(resident));
+        usage.set_context_switches(voluntary_switches, statistics.context_switches);
+        return usage;
+    }
 
     void reset_credentials(
         ProcessContext& process, const Arm64SpawnAttributes& attributes,
@@ -515,6 +529,32 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     return result;
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::getrusage(
+    const Cpu64& cpu, const Arguments& args)
+{
+    const auto selector = static_cast<std::uint32_t>(args[0]);
+    ProcessResourceUsage usage;
+    if (selector == darwin::resource::rusage_self) {
+        const XnuThreadId caller { pid(), current_thread_slot_ };
+        // The runtime charges the current slice after this syscall returns.
+        const auto statistics = scheduler_
+            ? scheduler_->task_statistics(pid(), true, [&](XnuThreadId thread) {
+                return thread == caller ? cpu.last_run_guest_ticks() : 0U;
+            })
+            : std::nullopt;
+        const std::scoped_lock lock { shared_state_->mach_mutex };
+        usage = task_resource_usage(memory_, statistics.value_or(XnuTaskStatistics { }),
+            shared_state_->processes.at(pid()).voluntary_context_switches);
+    } else if (selector == darwin::resource::rusage_children) {
+        const std::scoped_lock lock { shared_state_->mach_mutex };
+        usage = shared_state_->processes.at(pid()).children_resource_usage;
+    } else {
+        return ReturnValue::failure(error::invalid_argument);
+    }
+    return usage.copyout(memory_, args[1])
+        ? ReturnValue { } : ReturnValue::failure(error::bad_address);
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::wait4(const Arguments& args)
 {
     auto target = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(args[0]));
@@ -601,15 +641,9 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
     clear_mach_waits();
     clear_psynch_waits();
     child_waits_.clear();
-    const auto resident = std::min<std::uint64_t>(
-        memory_.resident_page_count() * AddressSpace64::page_size,
-        std::numeric_limits<std::uint32_t>::max());
-    auto usage = ProcessResourceUsage::from_task(
-        statistics, static_cast<std::uint32_t>(resident));
     const std::lock_guard lock { shared_state_->mach_mutex };
     auto& record = shared_state_->processes.at(process_->pid);
-    usage.set_context_switches(
-        record.voluntary_context_switches, statistics.context_switches);
+    auto usage = task_resource_usage(memory_, statistics, record.voluntary_context_switches);
     usage.add(record.children_resource_usage);
     record.exit_resource_usage = usage;
     record.in_vfork = false;

@@ -231,6 +231,7 @@ private:
         std::optional<std::uint64_t> generation;
     };
     ReturnValue wait4(const Arguments& args);
+    ReturnValue getrusage(const Cpu64& cpu, const Arguments& args);
     ReturnValue signal_processes(const Arguments& args);
     ReturnValue signal_thread(const Arguments& args);
     ReturnValue suspend_for_signal(const Arguments& args);

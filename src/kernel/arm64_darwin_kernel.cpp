@@ -2371,6 +2371,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return { now / nanoseconds_per_second,
             now % nanoseconds_per_second / 1000U };
     }
+    case darwin::syscall::get_resource_usage:
+        return getrusage(cpu, args);
     case darwin::syscall::get_host_uuid: {
         std::array<std::byte, 16> timeout { };
         if (args[1] == 0 || !memory_.copy_out(args[1], timeout))

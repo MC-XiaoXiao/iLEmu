@@ -110,6 +110,7 @@ public:
     };
     [[nodiscard]] MemoryUsage memory_usage() const;
     [[nodiscard]] std::size_t resident_page_count() const;
+    [[nodiscard]] std::size_t peak_resident_page_count() const;
     [[nodiscard]] static std::size_t resident_page_count(
         std::span<const AddressSpace64* const> spaces);
     [[nodiscard]] bool accessible(
@@ -219,6 +220,7 @@ private:
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
     [[nodiscard]] std::size_t resident_page_count_locked() const;
+    void preserve_resident_peak_locked() const;
     [[nodiscard]] bool read_locked(std::uint64_t address,
         std::span<std::byte> data, bool verified = false) const;
     void write_locked(std::uint64_t address, std::span<const std::byte> data,
@@ -234,6 +236,7 @@ private:
     };
     std::uint64_t image_generation_ { 1 };
     bool verified_execution_required_ { };
+    mutable std::size_t peak_resident_pages_ { };
     static std::atomic<std::uint64_t> executable_generation_source_;
     static std::atomic<std::uint64_t> shared_executable_generation_;
 };

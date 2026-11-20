@@ -67,6 +67,7 @@ public:
     [[nodiscard]] Arm64State& state() noexcept;
     [[nodiscard]] const Arm64State& state() const noexcept;
     [[nodiscard]] std::uint64_t counter_ticks() const noexcept;
+    [[nodiscard]] std::uint64_t last_run_guest_ticks() const noexcept;
     [[nodiscard]] std::uint32_t counter_frequency() const noexcept;
     void advance_counter_to(std::uint64_t ticks) noexcept;
     [[nodiscard]] Cpu64RunResult run(std::uint64_t ticks);

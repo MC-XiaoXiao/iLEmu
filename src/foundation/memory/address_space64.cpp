@@ -420,6 +420,7 @@ bool AddressSpace64::unmap(std::uint64_t address, std::uint64_t size)
 
 void AddressSpace64::unmap_locked(std::uint64_t start, std::uint64_t end)
 {
+    preserve_resident_peak_locked();
     static_cast<void>(mappings_->sync_shared_files(start, end, false));
     const bool was_executable =
         mappings_->map.overlaps(start, end, MemoryPermission::Execute);
@@ -632,6 +633,8 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
         }
         mappings_->shared_mappings.swap(parent_shared);
     }
+    // Pruning noninherited ranges built no resident history for the child.
+    child->peak_resident_pages_ = 0;
     return child;
 }
 
@@ -799,6 +802,7 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
 void AddressSpace64::clear()
 {
     const auto lock = lock_mappings();
+    preserve_resident_peak_locked();
     mappings_->map.clear();
     mappings_->files.clear();
     mappings_->pages.clear();
@@ -813,6 +817,10 @@ void AddressSpace64::replace_contents(AddressSpace64& prepared)
         return;
 
     const std::scoped_lock lock { mutex_, prepared.mutex_ };
+    std::unique_lock<std::mutex> vfork;
+    if (mappings_->vfork_mutex)
+        vfork = std::unique_lock { *mappings_->vfork_mutex };
+    preserve_resident_peak_locked();
     mappings_.swap(prepared.mappings_);
     image_generation_ = next_executable_generation();
     prepared.image_generation_ = image_generation_;
@@ -867,6 +875,18 @@ std::size_t AddressSpace64::resident_page_count() const
 {
     const auto lock = lock_mappings();
     return resident_page_count_locked();
+}
+
+void AddressSpace64::preserve_resident_peak_locked() const
+{
+    peak_resident_pages_ = std::max(peak_resident_pages_, resident_page_count_locked());
+}
+
+std::size_t AddressSpace64::peak_resident_page_count() const
+{
+    const auto lock = lock_mappings();
+    preserve_resident_peak_locked();
+    return peak_resident_pages_;
 }
 
 AddressSpace64::MemoryUsage AddressSpace64::memory_usage() const
