@@ -68,6 +68,7 @@ private:
         std::shared_ptr<GlesStencil8Attachment> stencil;
         std::optional<SurfaceStore::SharedPages> iosurface;
         std::uint32_t width { }, height { }, internal_format { };
+        bool inverted_vertical { };
         ~Storage();
     };
     struct Renderbuffer { std::shared_ptr<Storage> storage; };
@@ -112,6 +113,8 @@ private:
     [[nodiscard]] std::uint32_t set_integer(AddressSpace64&, Context&,
         std::uint32_t parameter, std::uint64_t values,
         std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);
+    [[nodiscard]] std::shared_ptr<Storage>* bound_image(
+        Context&, std::uint32_t target);
     [[nodiscard]] std::shared_ptr<Storage> make_storage(
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::span<const std::uint32_t> pixels = {}) const;

@@ -135,7 +135,7 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                 return;
             }
             case 0x38eU:
-            case 0x399U:
+            case eagl_gli::iosurface_orientation:
                 call.set_return(set_surface_parameter(call,
                     found->second.host_context, parameter, call.argument(2)));
                 return;

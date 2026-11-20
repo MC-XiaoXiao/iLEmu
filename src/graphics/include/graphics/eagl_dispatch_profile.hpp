@@ -19,6 +19,7 @@ class DyldSharedCache;
 
 namespace eagl_gli {
     inline constexpr std::uint32_t context_priority = 608;
+    inline constexpr std::uint32_t iosurface_orientation = 921;
     inline constexpr std::uint32_t shared_es3_objects = 927;
     inline constexpr char explicit_priority_entitlement[] =
         "com.apple.private.allow-explicit-graphics-priority";

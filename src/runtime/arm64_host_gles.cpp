@@ -489,6 +489,20 @@ std::shared_ptr<Arm64HostGles::Storage> Arm64HostGles::make_storage(
     }
 }
 
+std::shared_ptr<Arm64HostGles::Storage>* Arm64HostGles::bound_image(
+    Context& context, std::uint32_t target)
+{
+    if (target == gles_abi::renderbuffer) {
+        auto& buffers = sharegroups_.at(context.sharegroup).renderbuffers;
+        const auto found = buffers.find(context.renderbuffer);
+        return found != buffers.end() ? &found->second->storage : nullptr;
+    }
+    const auto slot = texture_binding(target);
+    if (!slot || !context.textures[*slot])
+        return nullptr;
+    return &context.textures[*slot]->storage;
+}
+
 std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& context,
     std::uint32_t parameter, std::uint64_t values, std::uint32_t pid,
     Arm64DisplayResources& display, KernelSharedState* kernel)
@@ -520,6 +534,24 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
             context.parameters.insert_or_assign(parameter, *priority);
         return 0;
     }
+    if (parameter == eagl_gli::iosurface_orientation) {
+        const auto target = memory.read32(values);
+        if (!target)
+            return bad_address;
+        // The native selector resolves the bound image before reading the
+        // flag. This context implements the 2D texture and renderbuffer images.
+        if (*target != gles_abi::texture_2d && *target != gles_abi::renderbuffer)
+            return 0;
+        auto* image = bound_image(context, *target);
+        if (!image || !*image)
+            return 0;
+        const auto invert = memory.read32(values + sizeof(std::uint32_t));
+        if (!invert)
+            return bad_address;
+        // A zero invert flag puts the GL lower edge on the first surface row.
+        (*image)->inverted_vertical = *invert == 0;
+        return 0;
+    }
     if (parameter != iosurface_attachment)
         return bad_attribute;
     std::array<std::uint32_t, 9> words;
@@ -527,19 +559,9 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
         return bad_address;
     if (words[7] != 0 || words[8] != 0)
         return bad_value;
-    auto& group = sharegroups_.at(context.sharegroup);
-    std::shared_ptr<Storage>* image;
-    if (words[1] == gles_abi::renderbuffer) {
-        const auto buffer = group.renderbuffers.find(context.renderbuffer);
-        if (buffer == group.renderbuffers.end())
-            return bad_value;
-        image = &buffer->second->storage;
-    } else {
-        const auto slot = texture_binding(words[1]);
-        if (!slot || !context.textures[*slot])
-            return bad_value;
-        image = &context.textures[*slot]->storage;
-    }
+    auto* image = bound_image(context, words[1]);
+    if (!image)
+        return bad_value;
     auto pages = display.retain_surface_pages(pid, words[0]);
     if (!pages)
         return bad_value;
@@ -1113,7 +1135,9 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         }
         std::vector<std::byte> pixels(std::size_t { arg(3) } * arg(4) * 4U);
         for (std::uint32_t y = 0; y < arg(4); ++y) {
-            const auto source = std::size_t { target->height - 1U - arg(2) - y } * target->width + arg(1);
+            const auto gl_y = arg(2) + y;
+            const auto host_y = target->inverted_vertical ? gl_y : target->height - 1U - gl_y;
+            const auto source = std::size_t { host_y } * target->width + arg(1);
             for (std::uint32_t x = 0; x < arg(3); ++x) {
                 const auto value = frame.pixels[source + x];
                 const auto destination = (std::size_t { y } * arg(3) + x) * 4U;
