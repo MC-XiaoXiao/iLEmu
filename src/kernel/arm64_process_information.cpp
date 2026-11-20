@@ -27,6 +27,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
     const auto target_pid = std::bit_cast<std::int32_t>(pid);
     const auto call = static_cast<std::uint32_t>(args[0]);
     const auto flavor = static_cast<std::uint32_t>(args[2]);
+    const auto output_address = args[4];
+    const auto output_size = static_cast<std::uint32_t>(args[5]);
+    if (call == call_list_pids) {
+        const auto list = info::list_pids(*shared_state_, process_->pid, pid,
+            flavor, output_address == 0U ? std::nullopt : std::optional { output_size });
+        if (list.error)
+            return ReturnValue::failure(list.error);
+        if (!list.bytes.empty() && !memory_.copy_to_user(output_address, list.bytes))
+            return ReturnValue::failure(error::bad_address);
+        return { list.result };
+    }
     if (call == call_terminate) {
         Arm64ProcessSignal request { 0, { pid }, std::nullopt };
         const auto result =
@@ -47,8 +58,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
         return result.error ? ReturnValue::failure(result.error)
                             : ReturnValue { result.result };
     }
-    const auto output_address = args[4];
-    const auto output_size = static_cast<std::uint32_t>(args[5]);
     const auto short_bsd = flavor == flavor_pid_short_bsd_info;
     const auto full_bsd = flavor == flavor_pid_bsd_info ||
                           flavor == flavor_pid_bsd_info_with_identity;

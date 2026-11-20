@@ -2489,7 +2489,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return psynch_call(cpu, number, args);
     case darwin::proc_info::syscall_number: {
         const auto call = static_cast<std::uint32_t>(args[0]);
-        if (call == darwin::proc_info::call_pid_info ||
+        if (call == darwin::proc_info::call_list_pids ||
+            call == darwin::proc_info::call_pid_info ||
             call == darwin::proc_info::call_terminate ||
             call == darwin::proc_info::call_dirty_control)
             return process_information(args);

@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,71 @@ namespace {
         std::ranges::copy(std::as_bytes(std::span { command }).first(count),
             output.begin());
     }
+}
+
+kernel_bsd::process_information::PidList kernel_bsd::process_information::list_pids(
+    KernelSharedState& state, std::uint32_t caller, std::uint32_t type,
+    std::uint32_t type_info, std::optional<std::uint32_t> capacity)
+{
+    using namespace darwin::proc_info;
+    constexpr auto pid_size = sizeof(std::uint32_t);
+    constexpr auto extra_entries = 20U;
+    PidList list;
+    const std::lock_guard lock { state.mach_mutex };
+    list.error = bsd::sandbox::enforce_locked(state, caller,
+        { .operation = "process-info-listpids" });
+    if (list.error)
+        return list;
+    if (!capacity) {
+        list.result = static_cast<std::uint32_t>(
+            (state.processes.size() + extra_entries) * pid_size);
+        return list;
+    }
+    if (*capacity < pid_size) {
+        list.error = darwin::error::no_memory;
+        return list;
+    }
+
+    const auto matches = [&](const KernelSharedState::ProcessRecord& record) {
+        switch (type) {
+        case list_all:
+            return true;
+        case list_group:
+            return record.membership->group() == type_info;
+        case list_effective_uid:
+            return record.effective_uid == type_info;
+        case list_real_uid:
+            return record.uid == type_info;
+        case list_parent:
+            return record.parent_pid == type_info;
+        case list_terminal:
+            // The guest process table has no controlling terminal assignments.
+        default:
+            return false;
+        }
+    };
+    const auto limit = std::min(*capacity / pid_size, state.processes.size()) * pid_size;
+    try {
+        list.bytes.reserve(limit);
+    } catch (const std::bad_alloc&) {
+        list.error = darwin::error::no_memory;
+        return list;
+    }
+    // Retained exits remain visible to libproc after the live process list.
+    for (const auto exited : { false, true }) {
+        for (auto entry = state.processes.rbegin(); entry != state.processes.rend(); ++entry) {
+            if (list.bytes.size() == limit)
+                break;
+            const auto& [pid, record] = *entry;
+            if (record.exited == exited && matches(record)) {
+                const auto offset = list.bytes.size();
+                list.bytes.resize(offset + pid_size);
+                encode_integer(list.bytes, offset, pid);
+            }
+        }
+    }
+    list.result = static_cast<std::uint32_t>(list.bytes.size());
+    return list;
 }
 
 void kernel_bsd::process_information::encode_short_bsd_info(

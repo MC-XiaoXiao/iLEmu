@@ -16,7 +16,14 @@ namespace ilemu::darwin::proc_info {
 // Darwin 9 introduced the private __proc_info syscall used by libproc.
 inline constexpr std::uint32_t syscall_number = 336U;
 
+inline constexpr std::uint32_t call_list_pids = 1U;
 inline constexpr std::uint32_t call_pid_info = 2U;
+inline constexpr std::uint32_t list_all = 1U;
+inline constexpr std::uint32_t list_group = 2U;
+inline constexpr std::uint32_t list_terminal = 3U;
+inline constexpr std::uint32_t list_effective_uid = 4U;
+inline constexpr std::uint32_t list_real_uid = 5U;
+inline constexpr std::uint32_t list_parent = 6U;
 inline constexpr std::uint32_t call_terminate = 7U;
 inline constexpr std::uint32_t call_dirty_control = 8U;
 inline constexpr std::uint32_t dirty_control_track = 1U;

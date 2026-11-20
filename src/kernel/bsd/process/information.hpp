@@ -8,9 +8,21 @@
 #include "kernel/darwin_sysctl.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
+#include <optional>
 #include <span>
+#include <vector>
 
 namespace ilemu::kernel_bsd::process_information {
+
+struct PidList {
+    std::uint32_t result { };
+    std::uint32_t error { };
+    std::vector<std::byte> bytes;
+};
+
+// A missing capacity represents a sizing query with a null user pointer.
+[[nodiscard]] PidList list_pids(KernelSharedState& state, std::uint32_t caller,
+    std::uint32_t type, std::uint32_t type_info, std::optional<std::uint32_t> capacity);
 
 struct DirtyControlResult {
     std::uint32_t result;
