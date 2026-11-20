@@ -49,6 +49,17 @@ namespace {
     constexpr int maximum_listen_backlog = 128;  // Darwin SOMAXCONN.
     constexpr std::uint32_t readonly_filesystem = 30;
     constexpr std::uint32_t mount_read_only = 1;
+    constexpr std::uint32_t interface_name_capacity = 16;
+    // Darwin 13 user64_ifmediareq is packed to four bytes.
+    constexpr std::uint32_t media_request_size = 44;
+    constexpr std::uint32_t get_media64 = darwin::network::ioctl_get_interface_media |
+        (media_request_size << 16U);
+    // Stock N51 Apple80211BindToInterface uses user64_apple80211req.
+    constexpr std::uint32_t get_apple80211_64 = 0xc02869c9U;
+    constexpr std::uint32_t apple80211_request_size = 40;
+    constexpr std::uint32_t apple80211_data_address_offset = 32;
+    constexpr std::uint32_t apple80211_card_capabilities = 12;
+    constexpr std::size_t n51_card_capability_size = 7;
     constexpr std::array<std::byte, 16> unnamed_unix_peer {
         std::byte { 16 }, static_cast<std::byte>(socket_abi::local)
     };
@@ -855,6 +866,83 @@ void Arm64DarwinKernel::collect_ready_socket_accepts(
             result->error != 0 });
         entry = socket_accept_waits_.erase(entry);
     }
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::descriptor_ioctl(
+    const Arguments& args)
+{
+    namespace net = darwin::network;
+    const auto socket = sockets_.find(descriptor(args[0]));
+    if (socket == sockets_.end())
+        return disk_ioctl(args);
+
+    const auto& description = *socket->second.socket;
+    const auto command = static_cast<std::uint32_t>(args[1]);
+    if (description.pipe || (description.family != net::address_family_inet &&
+            description.family != net::address_family_inet6) ||
+        (command != get_media64 && command != get_apple80211_64))
+        return ReturnValue::failure(error::inappropriate_ioctl);
+
+    const auto address = args[2];
+    const auto size = command == get_media64 ? media_request_size : apple80211_request_size;
+    if (!memory_.accessible(address, size, MemoryPermission::Read | MemoryPermission::Write))
+        return ReturnValue::failure(error::bad_address);
+    const auto name = memory_.read_c_string(address, interface_name_capacity);
+    if (!name || name->empty())
+        return ReturnValue::failure(error::no_such_device_or_address);
+
+    std::uint32_t media;
+    std::uint16_t flags;
+    {
+        const std::lock_guard lock { shared_state_->network_mutex };
+        const auto interface = shared_state_->network_interfaces.find(*name);
+        if (interface == shared_state_->network_interfaces.end())
+            return ReturnValue::failure(error::no_such_device_or_address);
+        media = interface->second.media_type;
+        flags = interface->second.flags;
+    }
+    if (device_.identity.board_config != "N51AP" || media != net::media_type_ieee80211)
+        return ReturnValue::failure(error::not_supported);
+
+    if (command == get_apple80211_64) {
+        const auto selector = memory_.read32(address + net::apple80211_driver::command_offset);
+        const auto length = memory_.read32(address + net::apple80211_driver::data_length_offset);
+        const auto data = memory_.read64(address + apple80211_data_address_offset);
+        if (!selector || !length || !data)
+            return ReturnValue::failure(error::bad_address);
+        if (*selector != apple80211_card_capabilities)
+            return ReturnValue::failure(error::not_supported);
+        if (*length < n51_card_capability_size)
+            return ReturnValue::failure(error::invalid_argument);
+        // The isolated virtual radio supplies no optional hardware features.
+        // N51 libApple80211 accepts a seven-byte capability vector at bind.
+        constexpr std::array<std::byte, n51_card_capability_size> capabilities {};
+        if (!*data || !memory_.copy_to_user(*data, capabilities) ||
+            !memory_.write32(address + net::apple80211_driver::data_length_offset,
+                capabilities.size()))
+            return ReturnValue::failure(error::bad_address);
+        return { };
+    }
+
+    const auto count = memory_.read32(address + net::interface_media_count_offset);
+    const auto list = memory_.read64(address + net::interface_media_list_offset);
+    if (!count || !list)
+        return ReturnValue::failure(error::bad_address);
+    if (std::bit_cast<std::int32_t>(*count) < 0)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto selected = media | net::media_subtype_auto;
+    if (*list && *count && !memory_.write32(*list, selected))
+        return ReturnValue::failure(error::bad_address);
+    constexpr auto active = net::interface_flag_up | net::interface_flag_running;
+    const auto status = net::media_status_valid |
+        ((flags & active) == active ? net::media_status_active : 0U);
+    if (!memory_.write32(address + net::interface_media_current_offset, selected) ||
+        !memory_.write32(address + net::interface_media_mask_offset, 0) ||
+        !memory_.write32(address + net::interface_media_status_offset, status) ||
+        !memory_.write32(address + net::interface_media_active_offset, selected) ||
+        !memory_.write32(address + net::interface_media_count_offset, 1))
+        return ReturnValue::failure(error::bad_address);
+    return { };
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(

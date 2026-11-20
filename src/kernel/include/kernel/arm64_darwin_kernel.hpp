@@ -344,6 +344,7 @@ private:
     [[nodiscard]] std::uint32_t check_socket_endpoint_locked(const NetworkSocket& socket,
         std::string_view operation, bool peer) const;
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
+    ReturnValue descriptor_ioctl(const Arguments& args);
     ReturnValue socket_message(std::uint32_t number, const Arguments& args);
     struct SocketMessage;
     ReturnValue send_socket_message(NetworkSocket& socket, const SocketMessage& message);

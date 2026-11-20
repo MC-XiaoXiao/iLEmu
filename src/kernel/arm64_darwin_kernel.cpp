@@ -2345,8 +2345,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 334:
     case 423:
         return bsd_semwait_signal(cpu, args);
-    case 54:
-        return disk_ioctl(args);
+    case darwin::syscall::ioctl:
+        return descriptor_ioctl(args);
     case 58: {
         const auto path = memory_.read_c_string(args[0], pathname_size);
         if (!path)
