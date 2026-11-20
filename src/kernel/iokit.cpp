@@ -941,7 +941,23 @@ namespace {
             services.push_back(kernel_iokit::graphics::ensure_service_locked(
                 shared_state, platform_expert, native_agx));
         }
-        if (kernel_iokit::hid::matches_service(matching)) {
+        using kernel_iokit::environment::BuiltinHidMatch;
+        const auto builtin_hid =
+            native_64 &&
+            kernel_iokit::environment::supports_builtin_hid_service(
+                shared_state);
+        const auto hid_match =
+            builtin_hid && (contains_text(matching, "IOPropertyMatch") ||
+                               contains_text(matching, "IOHIDEventService") ||
+                               contains_text(matching, "HIDServiceSupport"))
+                ? kernel_iokit::environment::match_builtin_hid_service(matching)
+                : BuiltinHidMatch::None;
+        if (hid_match == BuiltinHidMatch::Sensor) {
+            services.push_back(
+                kernel_iokit::environment::ensure_hid_service_locked(
+                    shared_state));
+        } else if (hid_match == BuiltinHidMatch::Generic ||
+                   kernel_iokit::hid::matches_service(matching)) {
             const auto platform_expert =
                 ensure_platform_expert_service_locked(shared_state);
             if (native_64) {
@@ -952,6 +968,10 @@ namespace {
                     if (service != 0)
                         services.push_back(service);
                 }
+                if (hid_match == BuiltinHidMatch::Generic)
+                    services.push_back(
+                        kernel_iokit::environment::ensure_hid_service_locked(
+                            shared_state));
             } else {
                 services.push_back(kernel_iokit::hid::ensure_service_locked(
                     shared_state, platform_expert));
@@ -959,7 +979,8 @@ namespace {
                     kernel_iokit::environment::ensure_hid_service_locked(
                         shared_state));
             }
-        } else if (kernel_iokit::environment::matches_hid_service(matching)) {
+        } else if (!builtin_hid &&
+                   kernel_iokit::environment::matches_hid_service(matching)) {
             services.push_back(
                 kernel_iokit::environment::ensure_hid_service_locked(
                     shared_state));
