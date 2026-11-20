@@ -16,6 +16,7 @@ add_library(ilemu_runtime STATIC
     realtime_pacer.cpp
     resource_policy.cpp
     session_catalog.cpp
+    session_device_state.cpp
     session_diagnostics.cpp
     session_snapshots.cpp
     sensor_control.cpp

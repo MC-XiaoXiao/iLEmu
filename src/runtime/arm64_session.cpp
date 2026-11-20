@@ -40,6 +40,7 @@
 #include "runtime/live_touch_scheduler.hpp"
 #include "runtime/session_host.hpp"
 #include "sensor_control.hpp"
+#include "session_device_state.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1315,6 +1316,9 @@ void run_arm64_session(const BootOptions& options,
     const DarwinConfiguration& configuration, SessionHost& host, Output& output)
 {
     auto device = arm64_session_device(options.device, options.cores);
+    const auto device_state = configure_session_device_state(options.rootfs,
+        options.activation, arm_architecture_for_model(device.processor.model),
+        configuration.activation, device.identity, output);
     const bool use_host_contexts = options.gles_backend != GlesBackend::Auto;
     if (use_host_contexts) {
         host.initialize_graphics();
@@ -1331,6 +1335,7 @@ void run_arm64_session(const BootOptions& options,
         }
     } renderer_lifetime { use_host_contexts };
     Arm64Session { options, configuration, std::move(device), host, output }.run();
+    persist_session_device_state(options.rootfs, device_state, output);
 }
 
 } // namespace ilemu::runtime_detail

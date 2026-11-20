@@ -30,6 +30,7 @@
 #include "sensor_control.hpp"
 #include "session_catalog.hpp"
 #include "session_debugger.hpp"
+#include "session_device_state.hpp"
 #include "session_diagnostics.hpp"
 #include "session_snapshots.hpp"
 
@@ -259,28 +260,12 @@ void EmulatorSession::run()
         std::string {
             darwin_version_source_name(darwin_configuration.version_source) } +
         " detail=" + darwin_configuration.version_source_detail);
-    const auto activation = options.activation;
-    const std::string activation_value =
-        activation == LockdownActivation::Activated     ? "activated"
-        : activation == LockdownActivation::Unactivated ? "unactivated"
-                                                        : "preserve";
-    const auto lockdown_capabilities =
-        detect_lockdown_capabilities(rootfs, guest_architecture);
-    const auto activation_result =
-        apply_lockdown_state(rootfs, activation, lockdown_capabilities);
-    output.line(
-        "[device-state] activation=" + activation_value +
-        " path=" + activation_result.path.string() + " changed=" +
-        std::to_string(activation_result.changed) + " registration-profile=" +
-        std::to_string(lockdown_capabilities.registration_state) +
-        " brick-profile=" + std::to_string(lockdown_capabilities.brick_state));
-    const auto activation_override =
-        activation == LockdownActivation::Preserve
-            ? std::optional<bool> { }
-            : std::optional<bool> { activation ==
-                                    LockdownActivation::Activated };
-    darwin_configuration.activation.apply(
-        device.identity, activation_override.value_or(false));
+    const auto configured_device_state = configure_session_device_state(rootfs,
+        options.activation, guest_architecture, darwin_configuration.activation,
+        device.identity, output);
+    const auto& lockdown_capabilities =
+        configured_device_state.lockdown_capabilities;
+    const auto activation_override = configured_device_state.activation_override;
     const auto ticks_option = options.ticks;
     const auto bounded_execution = ticks_option.has_value();
     const auto device_time_policy =
@@ -5763,18 +5748,7 @@ void EmulatorSession::run()
             std::to_string(reclamation.peak_runtimes) + " drain-ns=" +
             std::to_string(reclamation.drain_nanoseconds));
     }
-    if (activation != LockdownActivation::Preserve) {
-        // Native lockdownd may publish its runtime decision back into data_ark
-        // during boot. Reapply the explicit simulator profile only after every
-        // Guest runtime has been retired, so the requested state persists for
-        // the next launch without racing a live daemon.
-        const auto shutdown_activation_result =
-            apply_lockdown_state(rootfs, activation, lockdown_capabilities);
-        output.line(
-            "[device-state] shutdown-reapply=" + activation_value +
-            " path=" + shutdown_activation_result.path.string() +
-            " changed=" + std::to_string(shutdown_activation_result.changed));
-    }
+    persist_session_device_state(rootfs, configured_device_state, output);
     if (report_performance) {
         // Make the reported disk footprint include artifacts generated during
         // the run. The store still performs the same atomic save again at
