@@ -221,7 +221,14 @@ std::uint32_t ensure_arm64_service_locked(
         keyboard ? std::string_view { "AppleEmbeddedKeyboard" } : service_class
     };
     const std::uint32_t usage_page = keyboard ? 0x0c : 0x0d;
-    const std::uint32_t usage = keyboard ? 1 : 4;
+    constexpr std::uint32_t touchscreen_usage = 0x04;
+    constexpr std::uint32_t multiple_point_digitizer_usage = 0x0c;
+    // The N51 MultitouchHID plug-in publishes the digitizer collection as
+    // primary and includes both it and the touchscreen in DeviceUsagePairs.
+    const bool n51_digitizer = !keyboard && state.device_board_config == "N51AP";
+    const auto digitizer_usage = n51_digitizer ? multiple_point_digitizer_usage
+                                              : touchscreen_usage;
+    const std::uint32_t usage = keyboard ? 1 : digitizer_usage;
     std::map<std::string, Property> properties {
         { "HIDServiceSupport",
             { Property::Kind::Boolean, { std::byte { 1 } } } },
@@ -242,6 +249,12 @@ std::uint32_t ensure_arm64_service_locked(
         { "DeviceUsagePage", number(usage_page) },
         { "DeviceUsage", number(usage) },
     }));
+    if (n51_digitizer) {
+        pairs.array_value.push_back(dictionary({
+            { "DeviceUsagePage", number(usage_page) },
+            { "DeviceUsage", number(touchscreen_usage) },
+        }));
+    }
     properties.emplace("DeviceUsagePairs", std::move(pairs));
     state.mach_queues.try_emplace(object);
     state.iokit_services.emplace(
