@@ -5,9 +5,22 @@
 #include "kernel/kernel_network.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
+#include <array>
+#include <deque>
+#include <optional>
+
 namespace ilemu {
 
 struct Arm64SocketDescription {
+    struct EventFilter {
+        std::uint32_t first_identifier { };
+        std::array<std::uint32_t, 3> codes { };
+    };
+    struct SystemEvents {
+        std::uint32_t next_identifier { };
+        std::deque<EventFilter> filters;
+    };
+
     std::uint32_t family { };
     std::uint32_t type { };
     OpenFileStatusFlags status { darwin::open_flag::read_write };
@@ -25,6 +38,7 @@ struct Arm64SocketDescription {
     std::vector<std::byte> peer_address;
     std::optional<std::string> local_guest_path;
     std::optional<std::string> peer_guest_path;
+    std::optional<SystemEvents> system_events;
 };
 
 } // namespace ilemu

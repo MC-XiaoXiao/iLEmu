@@ -12,6 +12,7 @@
 #include "foundation/darwin_errno.hpp"
 #include "foundation/output.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_kernel_control_abi.hpp"
 #include "kernel/kernel_network.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/local_socket_receive.hpp"
@@ -25,6 +26,7 @@
 #include <bit>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <span>
 #include <vector>
 
@@ -60,6 +62,9 @@ namespace {
     constexpr std::uint32_t apple80211_data_address_offset = 32;
     constexpr std::uint32_t apple80211_card_capabilities = 12;
     constexpr std::size_t n51_card_capability_size = 7;
+    constexpr std::uint32_t get_event_id = 0x40046501U; // SIOCGKEVID
+    constexpr std::uint32_t set_event_filter = 0x800c6502U; // SIOCSKEVFILT
+    constexpr std::uint32_t get_event_filter = 0x400c6503U; // SIOCGKEVFILT
     constexpr std::array<std::byte, 16> unnamed_unix_peer {
         std::byte { 16 }, static_cast<std::byte>(socket_abi::local)
     };
@@ -67,6 +72,27 @@ namespace {
     int descriptor(std::uint64_t value)
     {
         return std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(value));
+    }
+
+    // Called under socket_mutex. Keep filtering at the event's publication
+    // boundary, so changing the filter leaves already queued events readable.
+    const KernelSharedState::KernelEvent* next_kernel_event(const KernelSharedState& shared,
+        const Arm64SocketDescription::SystemEvents& subscription)
+    {
+        const auto matching = std::ranges::find_if(shared.kernel_events, [&](const auto& event) {
+            if (event.identifier < subscription.next_identifier)
+                return false;
+            const auto limit = std::ranges::upper_bound(subscription.filters, event.identifier,
+                {}, &Arm64SocketDescription::EventFilter::first_identifier);
+            if (limit == subscription.filters.begin())
+                return false;
+            const auto [vendor, event_class, subclass] = std::prev(limit)->codes;
+            constexpr auto any = darwin::network::kernel_event_any;
+            return vendor == any || (vendor == event.vendor &&
+                (event_class == any || (event_class == event.event_class &&
+                    (subclass == any || subclass == event.event_subclass))));
+        });
+        return matching == shared.kernel_events.end() ? nullptr : &*matching;
     }
 
     std::uint32_t host_error(const HostSocketResult& result)
@@ -140,6 +166,14 @@ Arm64DarwinKernel::socket_kevent_ready(int fd, bool read) const
     if (found == sockets_.end())
         return std::nullopt;
     const auto& socket = *found->second.socket;
+    if (socket.system_events) {
+        const std::lock_guard lock { shared_state_->socket_mutex };
+        const auto* event = read ? next_kernel_event(*shared_state_, *socket.system_events) : nullptr;
+        if (!event)
+            return std::nullopt;
+        return SocketReady { static_cast<std::int64_t>(event->bytes.size()), false,
+            event->identifier };
+    }
     if (const auto& listener = socket.unix_listener) {
         std::lock_guard lock { shared_state_->socket_mutex };
         if (listener->queue_limit != 0) {
@@ -310,6 +344,20 @@ std::optional<Arm64DarwinKernel::ReturnValue> Arm64DarwinKernel::receive_socket_
         }
         return ReturnValue { .first = transferred };
     };
+    if (socket.system_events) {
+        const std::lock_guard lock { shared_state_->socket_mutex };
+        auto& subscription = *socket.system_events;
+        const auto* event = next_kernel_event(*shared_state_, subscription);
+        if (!event)
+            return std::nullopt;
+        const auto count = std::min(wait.length, event->bytes.size());
+        if (!memory_.copy_to_user(wait.address, std::span(event->bytes).first(count)))
+            return ReturnValue::failure(error::bad_address);
+        const auto result = copy_source(count, { });
+        if (!result.error && !wait.peek)
+            subscription.next_identifier = event->identifier + 1U;
+        return result;
+    }
     if (socket.host) {
         SocketPayload64 target { memory_, wait.address };
         const auto result = socket.host->receive(wait.length, &target, wait.peek);
@@ -392,7 +440,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read_socket(
     if (socket->pipe && (socket->status & darwin::open_flag::access_mode) ==
                             darwin::open_flag::write_only)
         return ReturnValue::failure(error::bad_file_descriptor);
-    if (!socket->local_endpoint && !socket->udp && !socket->host)
+    if (!socket->local_endpoint && !socket->udp && !socket->host && !socket->system_events)
         return ReturnValue::failure(error::not_connected);
     const auto flags = static_cast<std::uint32_t>(args[3]);
     if ((flags & ~(socket_abi::message_peek | socket_abi::message_dont_wait)) != 0)
@@ -875,6 +923,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::descriptor_ioctl(
     const auto socket = sockets_.find(descriptor(args[0]));
     if (socket == sockets_.end())
         return disk_ioctl(args);
+    if (socket->second.socket->system_events)
+        return system_event_ioctl(*socket->second.socket, args);
 
     const auto& description = *socket->second.socket;
     const auto command = static_cast<std::uint32_t>(args[1]);
@@ -945,6 +995,52 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::descriptor_ioctl(
     return { };
 }
 
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::system_event_ioctl(
+    NetworkSocket& socket, const Arguments& args)
+{
+    const auto address = args[2];
+    const std::lock_guard lock { shared_state_->socket_mutex };
+    auto& subscription = *socket.system_events;
+    switch (static_cast<std::uint32_t>(args[1])) {
+    case set_event_filter: {
+        std::array<std::uint32_t, 3> codes {};
+        if (!memory_.copy_out(address, std::as_writable_bytes(std::span { codes })))
+            return ReturnValue::failure(error::bad_address);
+        const auto next = shared_state_->next_kernel_event_identifier;
+        const auto& events = shared_state_->kernel_events;
+        const auto first_retained = events.empty() ? next : events.front().identifier;
+        auto& filters = subscription.filters;
+        while (filters.size() > 1 &&
+            filters[1].first_identifier <= std::max(subscription.next_identifier, first_retained))
+            filters.pop_front();
+        if (filters.back().first_identifier == next)
+            filters.back().codes = codes;
+        else
+            filters.push_back({ next, codes });
+        return { };
+    }
+    case get_event_filter:
+        if (memory_.copy_to_user(address, std::as_bytes(
+                std::span { subscription.filters.back().codes })))
+            return { };
+        break;
+    case get_event_id:
+        if (memory_.write32(address, shared_state_->next_kernel_event_identifier - 1U))
+            return { };
+        break;
+    case socket_abi::ioctl_non_block:
+        if (const auto enabled = memory_.read32(address)) {
+            socket.status = (socket.status & ~darwin::open_flag::non_block) |
+                (*enabled ? darwin::open_flag::non_block : 0U);
+            return { };
+        }
+        break;
+    default:
+        return ReturnValue::failure(error::inappropriate_ioctl);
+    }
+    return ReturnValue::failure(error::bad_address);
+}
+
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
     std::uint32_t number, const Arguments& args)
 {
@@ -960,15 +1056,24 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         const auto family = static_cast<std::uint32_t>(args[0]);
         const auto type = static_cast<std::uint32_t>(args[1]);
         const auto protocol = static_cast<std::uint32_t>(args[2]);
+        const bool system_events = family == darwin::kernel_control::protocol_family_system &&
+            device_.identity.board_config == "N51AP";
         const bool ip = family == darwin::network::address_family_inet ||
                         family == darwin::network::address_family_inet6;
-        if (!ip && family != local)
-            return ReturnValue::failure(unsupported_address_family);
-        if (type != stream && type != datagram &&
-            !(family == local && type == sequenced_packet))
-            return ReturnValue::failure(unsupported_socket_type);
-        if (protocol != 0 && (!ip || protocol != (type == stream ? 6U : 17U)))
-            return ReturnValue::failure(error::protocol_not_supported);
+        if (system_events) {
+            if (type != raw)
+                return ReturnValue::failure(unsupported_socket_type);
+            if (protocol != darwin::kernel_control::protocol_event)
+                return ReturnValue::failure(error::protocol_not_supported);
+        } else {
+            if (!ip && family != local)
+                return ReturnValue::failure(unsupported_address_family);
+            if (type != stream && type != datagram &&
+                !(family == local && type == sequenced_packet))
+                return ReturnValue::failure(unsupported_socket_type);
+            if (protocol != 0 && (!ip || protocol != (type == stream ? 6U : 17U)))
+                return ReturnValue::failure(error::protocol_not_supported);
+        }
         const auto fd = available_descriptor();
         if (fd < 0)
             return ReturnValue::failure(error::too_many_open_files);
@@ -976,7 +1081,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         auto socket = std::make_shared<NetworkSocket>();
         socket->family = family;
         socket->type = type;
-        if (ip && network_policy_ != HostNetworkPolicy::Isolated) {
+        if (system_events) {
+            const std::lock_guard lock { shared_state_->socket_mutex };
+            const auto next = shared_state_->next_kernel_event_identifier;
+            socket->system_events.emplace();
+            socket->system_events->next_identifier = next;
+            socket->system_events->filters.push_back({ next, { } });
+        } else if (ip && network_policy_ != HostNetworkPolicy::Isolated) {
             const auto created =
                 HostSocket::create(network_policy_, family, type, protocol);
             if (!created.socket)
