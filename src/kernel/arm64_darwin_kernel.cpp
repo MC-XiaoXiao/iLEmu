@@ -80,6 +80,8 @@ namespace {
     constexpr std::uint32_t kernel_wake_time = 1007;
     // Stable local number for XNU's named OID_AUTO quad-sized L2 cache leaf.
     constexpr std::uint32_t hardware_l2_cache_size64 = 1007;
+    // The quad-sized L3 leaf is the sixteenth automatic hw OID on N51.
+    constexpr std::uint32_t n51_hardware_l3_cache_size64 = 116;
     // Stable local OID for XNU's dynamically registered VFS policy leaf.
     constexpr std::array vfs_no_remote_hang_oid { darwin::sysctl::control_vfs,
         darwin::sysctl::vfs_generic, 1000U };
@@ -1220,6 +1222,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         return ReturnValue::failure(error::bad_address);
     const bool n51_kernel = device_.identity.product_type == "iPhone6,1" &&
         shared_state_->darwin_kernel_identity.build_version == "11A470a";
+    const bool n51_l3_cache =
+        n51_kernel && *control == sysctl::control_hardware &&
+        (*selector == sysctl::hardware_l3_cache_size ||
+            *selector == n51_hardware_l3_cache_size64);
     const bool wake_time = n51_kernel && *control == sysctl::control_kernel &&
         *selector == kernel_wake_time;
     const bool send_cga_parameters = n51_kernel && args[1] >= send_cga_parameters_oid.size() &&
@@ -1246,8 +1252,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     // This VFS selector uses newp as the PID argument for both operations.
     const bool writing = args[4] != 0 && !name_lookup &&
         !(no_remote_hang && args[2] != 0) &&
-        (!(kernel_limit || process_arguments || wake_time || send_cga_parameters ||
-              ipc_io_policy_throttled) || args[5] != 0);
+        (!(kernel_limit || process_arguments || wake_time || n51_l3_cache ||
+              send_cga_parameters || ipc_io_policy_throttled) || args[5] != 0);
     const auto operation = writing ? "sysctl-write" : "sysctl-read";
     if (const auto denied = bsd::sandbox::enforce(
             *shared_state_, process_->pid, { .operation = operation }))
@@ -1372,6 +1378,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (no_remote_hang)
         return sysctl_vfs_no_remote_hang(args);
 
+    if (n51_l3_cache) {
+        if (args[1] != 2)
+            return ReturnValue::failure(error::is_directory);
+        if (writing)
+            return ReturnValue::failure(error::operation_not_permitted);
+        // N51 registers both the legacy int and the named quad. Its
+        // hardware handler returns EINVAL before either value can be copied.
+        return ReturnValue::failure(error::invalid_argument);
+    }
+
     if (*control == sysctl::control_hardware && args[1] == 2 &&
         (*selector == sysctl::hardware_l2_cache_size ||
             *selector == hardware_l2_cache_size64)) {
@@ -1413,6 +1429,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         if (n51_kernel &&
             (name == "kern.progressmeter" || name == "kern.progressmeterenable"))
             return ReturnValue::failure(error::no_entry);
+        // These frequency and CPU brand leaves are absent on N51.
+        if (n51_kernel &&
+            (name == "hw.cpufrequency_max" || name == "hw.busfrequency_max" ||
+                name == "machdep.cpu.brand_string"))
+            return ReturnValue::failure(error::no_entry);
         if (n51_kernel && name == "kern.monotonicclock")
             oid = sysctl::ObjectIdentifier {
                 { sysctl::control_kernel, sysctl::kernel_monotonic_clock }, 2 };
@@ -1445,6 +1466,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         else if (name == "hw.l2cachesize_compat")
             oid = sysctl::ObjectIdentifier {
                 { sysctl::control_hardware, sysctl::hardware_l2_cache_size }, 2
+            };
+        else if (n51_kernel && name == "hw.l3cachesize")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_hardware, n51_hardware_l3_cache_size64 }, 2
+            };
+        else if (n51_kernel && name == "hw.l3cachesize_compat")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_hardware, sysctl::hardware_l3_cache_size }, 2
             };
         else if (name == "kern.usrstack64")
             oid = sysctl::ObjectIdentifier {
