@@ -32,6 +32,8 @@ namespace {
     constexpr std::uint32_t native_pitch_alignment = 64;
     constexpr std::uint32_t native_offset_alignment = 64;
     constexpr std::uint32_t native_read_only = 1;
+    constexpr std::uint32_t linear_tile_mode = 0;
+    constexpr std::uint32_t no_ycbcr_matrix = 0;
 
     std::uint32_t read_word(
         std::span<const std::byte> bytes, std::size_t offset)
@@ -84,8 +86,9 @@ namespace {
     };
 
     std::optional<SurfaceSpecification> surface_specification(
-        std::span<const std::byte> input)
+        std::span<const std::byte> input, std::uint32_t& error)
     {
+        error = abi::bad_argument;
 #ifdef ILEMU_HAS_LIBPLIST
         std::string_view xml { reinterpret_cast<const char*>(input.data()),
             input.size() };
@@ -157,6 +160,19 @@ namespace {
             std::uint8_t value = 0;
             plist_get_bool_val(global, &value);
             spec.globally_visible = value != 0;
+        }
+
+        const auto tile_mode = number("IOSurfaceBufferTileMode");
+        const auto tile_format = number("IOSurfaceBufferTileFormat");
+        if (tile_mode > std::numeric_limits<std::uint32_t>::max() ||
+            tile_format > std::numeric_limits<std::uint32_t>::max())
+            return std::nullopt;
+        const auto matrix = plist_dict_get_item(parsed, "IOSurfaceYCbCrMatrix");
+        // This path publishes only linear packed RGB pages. An explicit
+        // tile configuration or matrix attachment cannot be represented.
+        if (tile_mode != linear_tile_mode || tile_format != 0 || matrix) {
+            error = abi::unsupported;
+            return std::nullopt;
         }
         return spec;
 #else
@@ -321,9 +337,10 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::import_surface(
 kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
     AddressSpace64& memory, Client client, std::span<const std::byte> input)
 {
-    auto spec = surface_specification(input);
+    std::uint32_t error;
+    auto spec = surface_specification(input, error);
     if (!spec)
-        return status(abi::bad_argument);
+        return status(error);
     auto& surface = spec->backing;
     constexpr auto page_mask = AddressSpace64::user_page_size - 1U;
     const auto mapped_size = static_cast<std::uint32_t>(
@@ -514,6 +531,22 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
                          mapping->second.address, surface->data_offset, seed)
                    : status(abi::not_found);
     }
+    case 10: { // IOSurfaceClientGetYCbCrMatrix
+        if (!input.empty() || scalars.size() != 1 ||
+            scalars.front() > std::numeric_limits<std::uint32_t>::max() ||
+            scalar_output_capacity < 1 || output_capacity != 0)
+            break;
+        const auto owner = clients_.find(client);
+        const auto id = static_cast<std::uint32_t>(scalars.front());
+        if (owner == clients_.end() || !owner->second.contains(id))
+            return status(abi::not_found);
+        const auto surface = surfaces_.shared_mapping(id);
+        if (!surface)
+            return status(abi::not_found);
+        if (!surface_is_32bit(surface->metadata.pixel_format))
+            return status(abi::unsupported);
+        return { abi::success, { no_ycbcr_matrix }, { } };
+    }
     case 16: { // IOSurfaceClient initialization reads five size limits.
         if (!scalars.empty() || !input.empty() || output_capacity < 20)
             break;
@@ -533,17 +566,23 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
             break;
         return status(change_surface_use(client,
             static_cast<std::uint32_t>(scalars.front()), selector == 17));
+    case 24: // IOSurfaceClientSetTiled
     case 25: { // IOSurfaceClientIsTiled
-        if (!input.empty() || scalars.size() != 1 ||
+        const bool setting = selector == 24;
+        if (!input.empty() || scalars.size() != (setting ? 2U : 1U) ||
             scalars.front() > std::numeric_limits<std::uint32_t>::max() ||
-            scalar_output_capacity < 1)
+            (setting ? scalar_output_capacity != 0 : scalar_output_capacity < 1) ||
+            output_capacity != 0)
             break;
         const auto owner = clients_.find(client);
         const auto id = static_cast<std::uint32_t>(scalars.front());
         if (owner == clients_.end() || !owner->second.contains(id))
             return status(abi::not_found);
-        // Both created and imported surfaces use linear, row-strided pages.
-        return { abi::success, { 0 }, { } };
+        // Every backing published by this user client uses row-strided pages.
+        if (setting)
+            return status(scalars[1] == linear_tile_mode ? abi::success
+                                                        : abi::unsupported);
+        return { abi::success, { linear_tile_mode }, { } };
     }
     default:
         return status(abi::unsupported);
