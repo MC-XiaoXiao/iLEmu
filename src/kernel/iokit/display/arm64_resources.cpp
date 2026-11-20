@@ -295,6 +295,19 @@ bool Arm64DisplayResources::write_surface_argb(AddressSpace64& memory,
     return false;
 }
 
+bool Arm64DisplayResources::write_retained_surface_argb(const SurfaceStore::SharedPages& pages,
+    std::span<const std::uint32_t> pixels)
+{
+    const auto state_it = surface_states_.find(pages.mapping.metadata.id);
+    if (!pages.lease || state_it == surface_states_.end())
+        return false;
+    const auto state = state_it->second.lock();
+    if (!state || !SurfaceStore::write_shared_argb(pages, pixels))
+        return false;
+    ++state->seed;
+    return true;
+}
+
 kernel_iokit::display::MethodResult Arm64DisplayResources::import_surface(
     AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
     std::uint32_t id, std::uint32_t output_capacity)

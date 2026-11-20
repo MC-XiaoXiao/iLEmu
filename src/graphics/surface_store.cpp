@@ -385,26 +385,31 @@ std::optional<SurfaceStore::SharedPages> SurfaceStore::shared_pages(
         object.page_offset, object.pages, std::move(lease) };
 }
 
-std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
-    const SharedPages& surface)
+namespace {
+bool valid_shared_argb(const SurfaceStore::SharedPages& surface)
 {
     const auto& metadata = surface.mapping.metadata;
     const auto row_bytes = std::uint64_t { metadata.width } * 4U;
-    if (!surface_is_32bit(metadata.pixel_format) || metadata.width == 0 ||
-        metadata.height == 0 || row_bytes > metadata.bytes_per_row ||
-        std::uint64_t { metadata.height - 1U } * metadata.bytes_per_row +
-                row_bytes >
-            metadata.allocation_size ||
-        surface.data_offset > surface.mapping.mapping_size ||
-        metadata.allocation_size >
-            surface.mapping.mapping_size - surface.data_offset ||
-        surface.pages.size() !=
-            surface.mapping.mapping_size / guest_memory_page_size)
+    return surface_is_32bit(metadata.pixel_format) && metadata.width != 0 &&
+        metadata.height != 0 && row_bytes <= metadata.bytes_per_row &&
+        std::uint64_t { metadata.height - 1U } * metadata.bytes_per_row + row_bytes <=
+            metadata.allocation_size &&
+        surface.data_offset <= surface.mapping.mapping_size &&
+        metadata.allocation_size <= surface.mapping.mapping_size - surface.data_offset &&
+        surface.pages.size() == surface.mapping.mapping_size / guest_memory_page_size;
+}
+} // namespace
+
+std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
+    const SharedPages& surface)
+{
+    if (!valid_shared_argb(surface))
         return std::nullopt;
 
+    const auto& metadata = surface.mapping.metadata;
     std::vector<std::uint32_t> pixels(
         std::size_t { metadata.width } * metadata.height);
-    std::vector<std::byte> buffer(static_cast<std::size_t>(row_bytes));
+    std::vector<std::byte> buffer(std::size_t { metadata.width } * 4U);
     for (std::uint32_t row = 0; row < metadata.height; ++row) {
         auto offset = std::uint64_t { surface.data_offset } +
                       std::uint64_t { row } * metadata.bytes_per_row;
@@ -430,6 +435,40 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
         }
     }
     return pixels;
+}
+
+bool SurfaceStore::write_shared_argb(const SharedPages& surface,
+    std::span<const std::uint32_t> pixels)
+{
+    const auto& metadata = surface.mapping.metadata;
+    if (!valid_shared_argb(surface) ||
+        pixels.size() != std::size_t { metadata.width } * metadata.height ||
+        std::ranges::any_of(surface.pages, [](const auto& page) { return !page; }))
+        return false;
+
+    std::vector<std::byte> row(std::size_t { metadata.width } * 4U);
+    for (std::uint32_t y = 0; y < metadata.height; ++y) {
+        for (std::uint32_t x = 0; x < metadata.width; ++x)
+            encode_32bit_pixel(metadata.pixel_format,
+                pixels[std::size_t { y } * metadata.width + x], row.data() + x * 4U);
+        auto offset = std::uint64_t { surface.data_offset } +
+                      std::uint64_t { y } * metadata.bytes_per_row;
+        std::span<const std::byte> source { row };
+        while (!source.empty()) {
+            const auto& page = surface.pages[offset / guest_memory_page_size];
+            const auto in_page = static_cast<std::uint32_t>(offset % guest_memory_page_size);
+            const auto bytes = std::min<std::size_t>(source.size(), guest_memory_page_size - in_page);
+            const auto lock = page->lock_instruction_write();
+            page->materialize();
+            std::copy_n(source.begin(), bytes, page->bytes.begin() + in_page);
+            page->invalidate_verified_code();
+            page->invalidate_reservation_identity(in_page, bytes);
+            page->mark_shared_write();
+            source = source.subspan(bytes);
+            offset += bytes;
+        }
+    }
+    return true;
 }
 
 std::optional<SurfaceStore::SharedMapping> SurfaceStore::shared_mapping(

@@ -5,7 +5,9 @@
 #pragma once
 
 #include "graphics/eagl_dispatch_profile.hpp"
+#include "graphics/gles_sampler_state.hpp"
 #include "graphics/host_graphics.hpp"
+#include "graphics/surface_store.hpp"
 
 #include <array>
 #include <bitset>
@@ -20,7 +22,6 @@ class GlesDepth24Attachment;
 class GlesRenderer;
 class GlesStencil8Attachment;
 class Output;
-class SurfaceTransportLease;
 struct Arm64State;
 
 namespace runtime_detail {
@@ -28,11 +29,12 @@ namespace runtime_detail {
 class Arm64HostGles {
 public:
     using Functions = EaglContextFirstArm64Profile::Functions;
-    static constexpr std::array<std::string_view, 14> additional_gl_symbols {
+    static constexpr std::array<std::string_view, 18> additional_gl_symbols {
         "_glGenFramebuffers", "_glGenRenderbuffers", "_glGetError", "_glFlush",
         "_glFinish", "_glReadPixels", "_glViewport", "_glClearDepthf", "_glDepthMask",
         "_glGetRenderbufferParameteriv", "_glClearStencil", "_glStencilMask",
-        "_glStencilMaskSeparate", "_glGetString"
+        "_glStencilMaskSeparate", "_glGetString", "_glGenTextures",
+        "_glBindTexture", "_glTexParameteri", "_glDeleteTextures"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -49,7 +51,8 @@ private:
         RenderbufferStorageMultisample, DeleteFramebuffers, DeleteRenderbuffers, Enable,
         Disable, ColorMask, GenFramebuffers, GenRenderbuffers, GetError, Flush,
         Finish, ReadPixels, Viewport, ClearDepth, DepthMask, RenderbufferParameter,
-        ClearStencil, StencilMask, StencilMaskSeparate, GetString, Count };
+        ClearStencil, StencilMask, StencilMaskSeparate, GetString, GenTextures,
+        BindTexture, TexParameter, DeleteTextures, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto table_length =
@@ -61,21 +64,30 @@ private:
         std::shared_ptr<HostSurface> target;
         std::shared_ptr<GlesDepth24Attachment> depth;
         std::shared_ptr<GlesStencil8Attachment> stencil;
-        std::shared_ptr<SurfaceTransportLease> iosurface_lease;
-        std::uint32_t iosurface { };
+        std::optional<SurfaceStore::SharedPages> iosurface;
         std::uint32_t width { }, height { }, internal_format { };
         ~Storage();
     };
     struct Renderbuffer { std::shared_ptr<Storage> storage; };
-    struct Framebuffer { std::shared_ptr<Renderbuffer> color, depth, stencil; };
+    struct Texture {
+        std::uint32_t target;
+        GlesSamplerState sampler;
+        std::shared_ptr<Storage> storage;
+    };
+    struct Framebuffer {
+        std::shared_ptr<Renderbuffer> color, depth, stencil;
+        std::shared_ptr<Texture> color_texture;
+    };
     struct Sharegroup {
         std::map<std::uint32_t, std::shared_ptr<Renderbuffer>> renderbuffers;
+        std::map<std::uint32_t, std::shared_ptr<Texture>> textures;
         std::uint32_t context_references { }, external_references { };
-        std::uint32_t next_renderbuffer { 1 };
+        std::uint32_t next_renderbuffer { 1 }, next_texture { 1 };
     };
     struct Context {
         std::uint64_t sharegroup { };
         std::map<std::uint32_t, Framebuffer> framebuffers;
+        std::array<std::shared_ptr<Texture>, 2> textures;
         std::uint32_t next_framebuffer { 1 };
         std::uint32_t framebuffer { }, renderbuffer { };
         std::uint32_t color { }, error { };
@@ -99,8 +111,10 @@ private:
     [[nodiscard]] std::shared_ptr<Storage> make_storage(
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::span<const std::uint32_t> pixels = {}) const;
-    void gl(AddressSpace64&, Arm64State&, Context&, Gl,
-        std::uint32_t pid, Arm64DisplayResources&);
+    [[nodiscard]] static std::optional<std::size_t> texture_binding(std::uint32_t target);
+    static void set_texture_parameter(Context&, Texture&, std::uint32_t parameter,
+        std::uint32_t value);
+    void gl(AddressSpace64&, Arm64State&, Context&, Gl, Arm64DisplayResources&);
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
     static void set_error(Context&, std::uint32_t);
     void report_slot(std::uint32_t pid, std::size_t slot);

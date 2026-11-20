@@ -57,6 +57,8 @@ public:
     [[nodiscard]] bool write_surface_argb(AddressSpace64& memory,
         std::uint32_t pid, std::uint32_t id,
         std::span<const std::uint32_t> pixels);
+    [[nodiscard]] bool write_retained_surface_argb(const SurfaceStore::SharedPages& pages,
+        std::span<const std::uint32_t> pixels);
     [[nodiscard]] kernel_iokit::display::MethodResult import_surface(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
         std::uint32_t id, std::uint32_t output_capacity);

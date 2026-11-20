@@ -192,6 +192,8 @@ public:
         std::uint32_t id) const;
     [[nodiscard]] static std::optional<std::vector<std::uint32_t>>
     read_shared_argb(const SharedPages& surface);
+    [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels);
     [[nodiscard]] std::optional<SharedMapping> shared_mapping(
         std::uint32_t id) const;
     // A kernel transport port retains its shared backing independently of
