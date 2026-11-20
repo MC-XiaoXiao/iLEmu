@@ -75,6 +75,8 @@ namespace {
     constexpr std::uint32_t no_mac_policy = 103;
     constexpr std::uint32_t kernel_user_stack64 = 59;
     constexpr std::uint32_t kernel_thread_name = 71;
+    // Stable local number for the native IOPMrootDomain OID_AUTO leaf.
+    constexpr std::uint32_t kernel_wake_time = 1007;
     // Stable local number for XNU's named OID_AUTO quad-sized L2 cache leaf.
     constexpr std::uint32_t hardware_l2_cache_size64 = 1007;
     // Stable local OID for XNU's dynamically registered VFS policy leaf.
@@ -1196,6 +1198,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     const auto selector = memory_.read32(args[0] + 4U);
     if (!control || !selector)
         return ReturnValue::failure(error::bad_address);
+    const bool n51_kernel = device_.identity.product_type == "iPhone6,1" &&
+        shared_state_->darwin_kernel_identity.build_version == "11A470a";
+    const bool wake_time = n51_kernel && *control == sysctl::control_kernel &&
+        *selector == kernel_wake_time;
     // CTL_UNSPEC/NAME2OID passes the queried name in newp without writing state.
     const bool name_lookup = *control == sysctl::control_unspecified &&
         *selector == sysctl::operation_name_to_oid;
@@ -1210,7 +1216,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     // This VFS selector uses newp as the PID argument for both operations.
     const bool writing = args[4] != 0 && !name_lookup &&
         !(no_remote_hang && args[2] != 0) &&
-        (!(kernel_limit || process_arguments) || args[5] != 0);
+        (!(kernel_limit || process_arguments || wake_time) || args[5] != 0);
     const auto operation = writing ? "sysctl-write" : "sysctl-read";
     if (const auto denied = bsd::sandbox::enforce(
             *shared_state_, process_->pid, { .operation = operation }))
@@ -1250,8 +1256,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     if (*control == sysctl::control_network &&
         *selector == darwin::network::address_family_link)
         return sysctl_link_interface(args);
-    const bool n51_kernel = device_.identity.product_type == "iPhone6,1" &&
-        shared_state_->darwin_kernel_identity.build_version == "11A470a";
+    if (wake_time) {
+        if (args[1] != 2)
+            return ReturnValue::failure(error::is_directory);
+        if (writing)
+            return ReturnValue::failure(error::operation_not_permitted);
+        // The emulated system has not undergone a platform sleep and wake.
+        // Display power transitions and timer wakeups do not change this value.
+        constexpr std::array<std::byte, 16> initial_wake_time { };
+        return copy_fixed_value(initial_wake_time);
+    }
     if (n51_kernel && *control == sysctl::control_network &&
         *selector == network_statistics_oid && args[1] == 2)
         return sysctl_network_statistics(args);
@@ -1319,6 +1333,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         else if (n51_kernel && name == "kern.setthread_cpupercent")
             oid = sysctl::ObjectIdentifier {
                 { sysctl::control_kernel, sysctl::kernel_thread_cpu_percentage }, 2 };
+        else if (n51_kernel && name == "kern.waketime")
+            oid = sysctl::ObjectIdentifier {
+                { sysctl::control_kernel, kernel_wake_time }, 2 };
         else if (name == "vm.loadavg")
             oid = sysctl::ObjectIdentifier {
                 { sysctl::control_vm, sysctl::vm_load_average }, 2 };
