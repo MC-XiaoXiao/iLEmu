@@ -503,8 +503,15 @@ std::filesystem::path Arm64DarwinKernel::resolve_guest_path(
 std::uint32_t Arm64DarwinKernel::check_assumed_guest_search_locked(
     std::string_view path, bool follow) const
 {
-    if (!assumed_thread_ids_.contains(current_thread_slot_) ||
-        current_posix_identity().effective_uid == 0)
+    if (!assumed_thread_ids_.contains(current_thread_slot_))
+        return 0;
+    return check_guest_path_search_locked(path, follow);
+}
+
+std::uint32_t Arm64DarwinKernel::check_guest_path_search_locked(
+    std::string_view path, bool follow) const
+{
+    if (current_posix_identity().effective_uid == 0)
         return 0;
 
     // Include paths inspected before each symbolic link redirects lookup.
@@ -2569,8 +2576,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                     : std::span<const bsd::sandbox::AuditToken> { sender->second };
                 return ReturnValue::failure(bsd::sandbox::check_arm64(
                     memory_, *shared_state_, pid(), args[2], authenticated_senders,
-                    [this](const SeatbeltLabel& label, std::string_view path) {
-                        return allows_seatbelt_file_read_query(label, path);
+                    [this](const SeatbeltLabel& label, std::string_view file_operation,
+                        std::string_view path) {
+                        return check_seatbelt_file_path_query(label, file_operation, path);
                     }));
             }
         }

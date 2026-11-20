@@ -388,33 +388,46 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_fd_locked(const SeatbeltLabel& l
     return check_seatbelt_vnode(label, operation, target, metadata->mode);
 }
 
-bool Arm64DarwinKernel::allows_seatbelt_file_read_query(
-    const SeatbeltLabel& label, std::string_view path) const
+std::uint32_t Arm64DarwinKernel::check_seatbelt_file_path_query(
+    const SeatbeltLabel& label, std::string_view operation, std::string_view path) const
 {
-    if (path.empty() || path.front() != '/')
-        return false;
+    if (path.empty())
+        return error::no_entry;
+    const bool reads = operation == "file-read-data";
+    if (reads && path.front() != '/')
+        return error::operation_not_permitted;
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const auto search = reads ? check_assumed_guest_search_locked(path)
+                              : check_guest_path_search_locked(path, true);
+    if (search)
+        return search;
     const auto host = resolve_guest_path(path);
+    if (host.empty())
+        return error::permission_denied;
+    if (const auto status = check_guest_search_locked(host))
+        return status;
     const auto anchor = anchor_path(rootfs_, host);
-    if (!anchor || check_assumed_guest_search_locked(path) != 0 ||
-        check_guest_search_locked(host) != 0)
-        return false;
+    if (!anchor)
+        return file_error();
 
     // Pin the vnode without reading its contents. The path lookup supplies
     // the HFS metadata because Linux does not support fgetxattr on O_PATH.
     const Descriptor descriptor(::openat(anchor->parent.get(),
         anchor->name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+    if (!descriptor)
+        return file_error();
     struct stat pinned { };
-    if (!descriptor || ::fstat(descriptor.get(), &pinned) != 0 ||
-        (!S_ISREG(pinned.st_mode) && !S_ISDIR(pinned.st_mode)))
-        return false;
+    if (::fstat(descriptor.get(), &pinned) != 0)
+        return file_error();
+    if (!S_ISREG(pinned.st_mode) && !S_ISDIR(pinned.st_mode))
+        return error::operation_not_permitted;
     const auto metadata = guest_vnode_metadata_locked(host, true);
     if (!metadata || metadata->host_identity != hfs::HostIdentity {
             static_cast<std::uint64_t>(pinned.st_dev),
             static_cast<std::uint64_t>(pinned.st_ino) } ||
         linked_descriptor_path(descriptor.get()) != host)
-        return false;
-    return check_seatbelt_vnode(label, "file-read-data", host, metadata->mode) == 0;
+        return error::operation_not_permitted;
+    return check_seatbelt_vnode(label, operation, host, metadata->mode);
 }
 
 std::uint32_t Arm64DarwinKernel::check_guest_search_locked(

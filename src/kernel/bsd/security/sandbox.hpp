@@ -64,12 +64,13 @@ void configure_arm64_enforcement_locked(KernelSharedState& state);
 [[nodiscard]] std::uint32_t evaluate(
     const std::shared_ptr<const SeatbeltProfile>& profile, const Request& request);
 
-using FileReadQuery = std::function<bool(
-    const std::shared_ptr<const SeatbeltProfile>&, std::string_view)>;
+using FilePathQuery = std::function<std::uint32_t(
+    const std::shared_ptr<const SeatbeltProfile>&, std::string_view,
+    std::string_view)>;
 [[nodiscard]] std::uint32_t check_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
     std::span<const AuditToken> authenticated_senders = { },
-    const FileReadQuery& check_file_read = { });
+    const FilePathQuery& check_file_path = { });
 [[nodiscard]] std::uint32_t container_path_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument);
 [[nodiscard]] std::uint32_t install_named_arm64(AddressSpace64& memory,

@@ -321,7 +321,7 @@ std::uint32_t container_path_arm64(AddressSpace64& memory,
 std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t caller, std::uint64_t argument,
     std::span<const AuditToken> authenticated_senders,
-    const FileReadQuery& check_file_read)
+    const FilePathQuery& check_file_path)
 {
     namespace error = darwin::error;
     constexpr std::size_t darwin_path_max = 1024;
@@ -350,6 +350,40 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     if (operation->empty())
         return error::invalid_argument;
 
+    const auto pid = static_cast<std::uint32_t>(raw_pid);
+    if (filter == path_filter && *operation == "file-write-data") {
+        if (pid != caller)
+            return error::operation_not_permitted;
+        std::shared_ptr<const SeatbeltProfile> profile;
+        bool verified_subject = false;
+        {
+            const std::lock_guard lock { state.mach_mutex };
+            const auto subject = state.processes.find(pid);
+            if (subject == state.processes.end() || subject->second.exited)
+                return error::no_such_process;
+            profile = subject->second.seatbelt_profile;
+            if (profile) {
+                const auto identity = profile->firmware_signing_identifier();
+                verified_subject = !identity.empty() && code_identity(subject->second, identity);
+            }
+        }
+        std::uint32_t verdict = 0;
+        if (profile) {
+            verdict = error::operation_not_permitted;
+            if (verified_subject && check_file_path) {
+                const auto path = memory.read_c_string(filter_argument_address, darwin_path_max);
+                if (!path)
+                    return memory.accessible(filter_argument_address, darwin_path_max,
+                               MemoryPermission::Read)
+                               ? error::name_too_long : error::bad_address;
+                verdict = check_file_path(profile, *operation, *path);
+            }
+        }
+        // Darwin copies out zero for a credential without a label before
+        // looking up the path. This verdict does not authorize VFS writes.
+        return memory.write64(verdict_address, verdict) ? 0U : error::bad_address;
+    }
+
     const bool named_operation = *operation == "mach-lookup" ||
                                  *operation == "mach-register";
     const bool launchd_operation = named_operation || *operation == "job-creation";
@@ -369,7 +403,6 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
             return error::invalid_argument;
     }
 
-    const auto pid = static_cast<std::uint32_t>(raw_pid);
     std::shared_ptr<const SeatbeltProfile> profile;
     bool verified_file_subject = false;
     bool source_proved = pid == caller;
@@ -406,8 +439,8 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
 
     auto verdict = Decision::Deny;
     if (file_query) {
-        if (verified_file_subject && check_file_read &&
-            check_file_read(profile, *argument_text))
+        if (verified_file_subject && check_file_path &&
+            check_file_path(profile, *operation, *argument_text) == 0)
             verdict = Decision::Allow;
     } else if (profile && source_proved) {
         Request request { .operation = *operation };
