@@ -27,6 +27,17 @@ struct Arm64WifiScanResults {
     std::size_t next { };
 };
 
+std::shared_ptr<WifiState> kernel_network::create_arm64_wifi_radio(HostNetworkPolicy policy)
+{
+    auto radio = policy == HostNetworkPolicy::Isolated
+        ? std::make_shared<WifiState>(std::vector<VirtualAccessPoint> { })
+        : std::make_shared<WifiState>();
+    // New Wi-Fi hardware starts ready to discover networks. The guest owns
+    // subsequent power changes for the lifetime of this shared radio.
+    static_cast<void>(radio->set_power(true));
+    return radio;
+}
+
 namespace {
     namespace error = darwin::error;
     namespace wifi = darwin::network::apple80211_driver;

@@ -42,6 +42,8 @@ inline constexpr std::string_view isolated_ipv6_stream_descriptor {
 [[nodiscard]] std::vector<darwin::network::InterfaceSnapshot>
 snapshot_interfaces(const KernelSharedState& state);
 
+[[nodiscard]] std::shared_ptr<WifiState> create_arm64_wifi_radio(HostNetworkPolicy);
+
 // The caller holds socket_mutex when appending to the kernel event queue.
 void post_kernel_event_locked(KernelSharedState&, std::uint32_t event_class,
     std::uint32_t event_subclass, std::uint32_t event_code,

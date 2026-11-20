@@ -33,6 +33,7 @@
 #include "kernel/darwin_sysctl.hpp"
 #include "kernel/kernel_display_configuration.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
+#include "kernel/kernel_network.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_clock_abi.hpp"
 #include "kernel/mach_scheduler_abi.hpp"
@@ -41,9 +42,8 @@
 #include "mach/port/guarded.hpp"
 #include "mach/port/lifecycle.hpp"
 #include "mach/support.hpp"
-#include "network/darwin_route_socket.hpp"
-#include "network/wifi_state.hpp"
 #include "mach/xnu_scheduler.hpp"
+#include "network/darwin_route_socket.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -306,10 +306,9 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         kernel_iokit::publish_firmware_device_tree_locked(*shared_state_, rootfs_);
         // The N51 exposes the shared virtual en0 even with host sockets isolated.
         shared_state_->wifi_service_available = device_.identity.board_config == "N51AP";
-        if (shared_state_->wifi_service_available && !shared_state_->arm64_wifi_state) {
-            shared_state_->arm64_wifi_state = std::make_shared<WifiState>(
-                std::vector<VirtualAccessPoint> { });
-        }
+        if (shared_state_->wifi_service_available && !shared_state_->arm64_wifi_state)
+            shared_state_->arm64_wifi_state =
+                kernel_network::create_arm64_wifi_radio(HostNetworkPolicy::Isolated);
     }
     // XNU initializes the parentless task's itk_bootstrap with IP_NULL.
     // launchd publishes the bootstrap send right its children inherit.

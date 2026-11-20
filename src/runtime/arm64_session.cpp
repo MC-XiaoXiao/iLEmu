@@ -34,7 +34,6 @@
 #include "kernel/kevent_notifications.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "network/host_socket_events.hpp"
-#include "network/wifi_state.hpp"
 #include "process.hpp"
 #include "runtime/boot_options.hpp"
 #include "runtime/live_button_scheduler.hpp"
@@ -319,9 +318,11 @@ namespace {
     {
         scheduler_.synchronize_time(execution_clock_);
         shared_->darwin_kernel_identity = configuration.identity;
-        if (device_.identity.board_config == "N51AP" &&
-            options.network != HostNetworkPolicy::Isolated)
-            shared_->arm64_wifi_state = std::make_shared<WifiState>();
+        // Install the radio with this session's network policy before the
+        // first process is allowed to discover its hardware.
+        if (device_.identity.board_config == "N51AP")
+            shared_->arm64_wifi_state =
+                kernel_network::create_arm64_wifi_radio(options_.network);
         shared_->sensors = host.sensors();
         if (!shared_->sensors)
             shared_->sensors = std::make_shared<SensorInput>();
