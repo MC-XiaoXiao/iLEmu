@@ -35,6 +35,7 @@ enum class CallResult {
 
 inline constexpr std::uint32_t check_operation = 2U;
 inline constexpr std::uint32_t named_profile_operation = 1U;
+inline constexpr std::uint32_t issue_extension_operation = 5U;
 inline constexpr std::uint32_t consume_extension_operation = 6U;
 inline constexpr std::uint32_t release_extension_operation = 7U;
 inline constexpr std::uint32_t register_container_operation = 13U;

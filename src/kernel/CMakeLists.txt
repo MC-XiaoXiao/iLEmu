@@ -279,6 +279,7 @@ target_link_libraries(ilemu_kernel_bsd_process PRIVATE
 
 add_library(ilemu_kernel_bsd_security STATIC
     bsd/security/arm64_extensions.cpp
+    bsd/security/arm64_file_extension_issuer.cpp
     bsd/security/code_signing.cpp
     bsd/security/container_registry.cpp
     bsd/security/csr.cpp
@@ -291,8 +292,11 @@ add_library(ilemu_kernel_bsd_security STATIC
 add_library(iLEmu::kernel_bsd_security ALIAS
     ilemu_kernel_bsd_security)
 ilemu_configure_module(ilemu_kernel_bsd_security)
+if(NOT TARGET OpenSSL::Crypto)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+endif()
 target_link_libraries(ilemu_kernel_bsd_security PRIVATE
-    iLEmu::foundation)
+    iLEmu::foundation iLEmu::crypto OpenSSL::Crypto)
 if(TARGET iLEmu::plist)
     target_link_libraries(ilemu_kernel_bsd_security PRIVATE iLEmu::plist)
     target_compile_definitions(ilemu_kernel_bsd_security PRIVATE ILEMU_HAS_LIBPLIST=1)
