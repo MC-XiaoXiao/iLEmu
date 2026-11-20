@@ -255,19 +255,21 @@ namespace {
             Arm64ProcessStart& mapped);
         [[nodiscard]] std::uint64_t counter_ticks() const;
         void advance_idle_time(std::uint64_t execution_deadline);
-        bool advance_to_next_thread_deadline();
+        bool service_next_idle_deadline(bool pace_idle);
         void wake_threads();
         void clear_cpu_limits(std::uint32_t pid);
         std::size_t resident_guest_pages() const;
         void update_vm_pressure_locked();
         void configure_kernel(Arm64Process& process);
         void install_gles(Arm64Process& process, std::uint32_t slide);
+        void register_graphics_wake();
         void present_frame();
         void deliver_input(const kernel_iokit::hid::Arm64Input& input);
         void press(SystemButton button);
         void poll_input();
         void control_command(const LiveControlCommand& command);
-        bool wait_for_host_input();
+        bool wait_for_host_input(bool pace_idle,
+            std::optional<std::uint64_t> guest_deadline = std::nullopt);
 
         const BootOptions& options_;
         DeviceModel device_;
@@ -569,6 +571,17 @@ namespace {
         scheduler_.set_task_background(kernel.pid(), kernel.task_backgrounded());
     }
 
+    void Arm64Session::register_graphics_wake()
+    {
+        set_gles_completion_wake(
+            [display = display_presenter_.get(), control = control_.get()] {
+                if (display)
+                    display->wake_event_wait();
+                if (control)
+                    control->wake_event_wait();
+            });
+    }
+
     void Arm64Session::present_frame()
     {
         if (!pending_frame_)
@@ -590,6 +603,7 @@ namespace {
                     throw std::runtime_error {
                         "host did not provide a display presenter"
                     };
+                register_graphics_wake();
             }
             display_presenter_->present(std::move(*pending_frame_));
         }
@@ -719,7 +733,8 @@ namespace {
         }
     }
 
-    bool Arm64Session::wait_for_host_input()
+    bool Arm64Session::wait_for_host_input(bool pace_idle,
+        std::optional<std::uint64_t> guest_deadline)
     {
         const bool control_open = control_ && !control_->closed();
         const auto graphics_epoch = gles_completion_generation();
@@ -733,8 +748,9 @@ namespace {
             [](const auto& entry) {
                 return entry.second->kernel->has_pending_host_socket_reads();
             });
-        if (!control_open && !display_presenter_ && touch_scheduler_.empty() &&
-            button_scheduler_.empty() && !host_socket_wait && !graphics_wait)
+        if (!guest_deadline && !control_open && !display_presenter_ &&
+            touch_scheduler_.empty() && button_scheduler_.empty() &&
+            !host_socket_wait && !graphics_wait)
             return false;
         const auto now = std::chrono::steady_clock::now();
         auto deadline = now + std::chrono::milliseconds { 16 };
@@ -742,9 +758,22 @@ namespace {
             deadline = std::min(deadline, *touch);
         if (const auto button = button_scheduler_.next_deadline())
             deadline = std::min(deadline, *button);
-        const auto duration =
+        auto duration =
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::max(
                 deadline - now, std::chrono::steady_clock::duration::zero()));
+        // Only idle host time uses the interactive scale. Instruction and
+        // scheduler CPU accounting keep the configured virtual CPU rate.
+        const auto rate = nanoseconds_per_second *
+            (pace_idle ? std::max(options_.time_dilation, 1U) : 1U);
+        if (guest_deadline) {
+            const auto remaining = static_cast<__uint128_t>(
+                *guest_deadline - execution_clock_) * rate - host_idle_fraction_;
+            const auto host_delay =
+                (remaining + execution_frequency_ - 1U) / execution_frequency_;
+            duration = std::chrono::nanoseconds {
+                static_cast<std::chrono::nanoseconds::rep>(
+                    std::min<__uint128_t>(duration.count(), host_delay)) };
+        }
         if (control_open)
             control_->wait_for(duration);
         else if (display_presenter_) {
@@ -761,9 +790,8 @@ namespace {
                 .count();
         const auto numerator = static_cast<__uint128_t>(elapsed) *
             execution_frequency_ + host_idle_fraction_;
-        host_idle_fraction_ = static_cast<std::uint64_t>(
-            numerator % nanoseconds_per_second);
-        const auto ticks = numerator / nanoseconds_per_second;
+        host_idle_fraction_ = static_cast<std::uint64_t>(numerator % rate);
+        const auto ticks = numerator / rate;
         advance_idle_time(execution_clock_ + static_cast<std::uint64_t>(
             std::min<__uint128_t>(ticks, UINT64_MAX - execution_clock_)));
         wake_threads();
@@ -783,7 +811,7 @@ namespace {
         shared_->clock.advance_to(counter_nanoseconds(counter_ticks()));
     }
 
-    bool Arm64Session::advance_to_next_thread_deadline()
+    bool Arm64Session::service_next_idle_deadline(bool pace_idle)
     {
         // Input and other producers can make a waiter ready between slices.
         // Deliver that work at the current time before considering a jump.
@@ -829,6 +857,8 @@ namespace {
         }
         if (!earliest || *earliest <= execution_clock_)
             return false;
+        if (pace_idle)
+            return wait_for_host_input(true, earliest);
         // The deadline sets a new absolute epoch for host idle fractions.
         host_idle_fraction_ = 0;
         advance_idle_time(*earliest);
@@ -1192,19 +1222,15 @@ namespace {
 
     void Arm64Session::run()
     {
-        set_gles_completion_wake([display = display_presenter_.get(), control = control_.get()] {
-            if (display)
-                display->wake_event_wait();
-            if (control)
-                control->wake_event_wait();
-        });
         struct CompletionWake {
             ~CompletionWake() { set_gles_completion_wake({ }); }
         } completion_wake;
+        register_graphics_wake();
         auto& root = *processes_.at(initial_pid);
         Arm64RunProgress progress { .active = &root };
         Arm64ExecutionRound round { scheduler_ };
         const bool multicore = scheduler_.processor_count() > 1;
+        const bool pace_idle = !options_.ticks && (options_.windowed || control_);
         bool threads_exhausted = false;
         const auto should_run = [&] {
             return (!options_.ticks || progress.ticks < *options_.ticks) &&
@@ -1223,11 +1249,12 @@ namespace {
             const auto slices = round.select(
                 std::exchange(progress.preferred, std::nullopt), remaining, run_quantum);
             if (slices.empty()) {
-                if (scheduler_.host_await_count() && wait_for_host_input())
+                if (!pace_idle && scheduler_.host_await_count() &&
+                    wait_for_host_input(false))
                     continue;
-                if (advance_to_next_thread_deadline())
+                if (service_next_idle_deadline(pace_idle))
                     continue;
-                if (wait_for_host_input())
+                if (wait_for_host_input(pace_idle))
                     continue;
                 threads_exhausted = true;
                 break;
