@@ -346,6 +346,8 @@ private:
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
     ReturnValue descriptor_ioctl(const Arguments& args);
     ReturnValue apple80211_ioctl(std::uint32_t command, std::uint64_t address);
+    ReturnValue apple80211_link_ioctl(std::uint32_t selector, bool setting,
+        std::uint64_t request, std::uint32_t length, std::uint64_t data);
     ReturnValue system_event_ioctl(NetworkSocket& socket, const Arguments& args);
     ReturnValue socket_message(std::uint32_t number, const Arguments& args);
     struct SocketMessage;

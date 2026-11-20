@@ -65,15 +65,10 @@ namespace {
     constexpr std::uint32_t apple80211_data_address_offset = 32;
     constexpr std::uint32_t apple80211_card_capabilities = 12;
     constexpr std::size_t n51_card_capability_size = 7;
-    // Sizes passed by the N51 Apple80211ScanAsync and result iterator.
-    constexpr std::uint32_t apple80211_scan_request_size = 2452;
-    constexpr std::uint32_t apple80211_scan_result_size = 152;
     constexpr std::uint32_t apple80211_data_version = 1;
     constexpr std::uint32_t apple80211_power_changed = 1;
     constexpr std::uint32_t kernel_event_ieee80211_class = 6;
     constexpr std::uint32_t kernel_event_apple80211_subclass = 1;
-    constexpr std::uint32_t network_down = 50; // Darwin ENETDOWN.
-    constexpr std::uint64_t wifi_scan_delay_ns = 10'000'000;
     constexpr std::uint32_t get_event_id = 0x40046501U; // SIOCGKEVID
     constexpr std::uint32_t set_event_filter = 0x800c6502U; // SIOCSKEVFILT
     constexpr std::uint32_t get_event_filter = 0x400c6503U; // SIOCGKEVFILT
@@ -161,25 +156,6 @@ namespace {
     };
 
 } // namespace
-
-std::optional<std::uint64_t> kernel_network::next_arm64_wifi_scan_deadline(
-    const KernelSharedState& shared)
-{
-    const std::lock_guard lock { shared.socket_mutex };
-    return shared.arm64_wifi_scan_deadline;
-}
-
-void kernel_network::deliver_due_arm64_wifi_scan(
-    KernelSharedState& shared, std::uint64_t now)
-{
-    const std::lock_guard lock { shared.socket_mutex };
-    auto& pending = shared.arm64_wifi_scan_deadline;
-    if (pending && *pending <= now) {
-        post_apple80211_event_locked(shared,
-            darwin::network::apple80211_driver::event_scan_completed);
-        pending.reset();
-    }
-}
 
 void kernel_network::sync_arm64_wifi_link_locked(
     KernelSharedState& shared, HostNetworkPolicy policy)
@@ -1109,18 +1085,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_ioctl(
     case wifi::command_power:
         size = wifi::power_state_size;
         break;
-    case wifi::command_scan:
-        if (!setting)
-            return ReturnValue::failure(error::not_supported);
-        size = apple80211_scan_request_size;
-        break;
-    case wifi::command_scan_result:
-        if (setting)
-            return ReturnValue::failure(error::not_supported);
-        size = apple80211_scan_result_size;
-        break;
     default:
-        return ReturnValue::failure(error::not_supported);
+        return apple80211_link_ioctl(*selector, setting, address, *length, *data);
     }
 
     if (setting && current_posix_identity().effective_uid != 0)
@@ -1145,7 +1111,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_ioctl(
     if (!radio)
         return ReturnValue::failure(error::no_such_device_or_address);
 
-    if (*selector == wifi::command_power && setting) {
+    if (setting) {
         std::array<std::uint32_t, wifi::power_state_size / sizeof(std::uint32_t)> power;
         if (!memory_.copy_out(*data, std::as_writable_bytes(std::span { power })))
             return ReturnValue::failure(error::bad_address);
@@ -1156,41 +1122,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_ioctl(
             return { };
         post_apple80211_event_locked(*shared_state_, apple80211_power_changed);
         kernel_network::sync_arm64_wifi_link_locked(*shared_state_, network_policy_);
-        if (!enabled && shared_state_->arm64_wifi_scan_deadline) {
-            post_apple80211_event_locked(
-                *shared_state_, wifi::event_scan_completed, error::operation_canceled);
-            shared_state_->arm64_wifi_scan_deadline.reset();
-        }
+        if (!enabled)
+            kernel_network::cancel_arm64_wifi_requests_locked(*shared_state_);
         return { };
     }
 
     const bool powered = radio->snapshot().powered;
-    if (*selector == wifi::command_power) {
-        // N51 Apple80211GetPower interprets -1 in a radio slot as off.
-        const std::array<std::uint32_t, wifi::power_state_size / sizeof(std::uint32_t)> power {
-            apple80211_data_version, 1, powered ? 1U : UINT32_MAX
-        };
-        if (!memory_.copy_to_user(*data, std::as_bytes(std::span { power })) ||
-            !memory_.write32(address + wifi::data_length_offset, size))
-            return ReturnValue::failure(error::bad_address);
-        return { };
-    }
-
-    if (!powered)
-        return ReturnValue::failure(network_down);
-    auto& pending = shared_state_->arm64_wifi_scan_deadline;
-    if (pending)
-        return ReturnValue::failure(error::device_busy);
-    if (*selector == wifi::command_scan_result)
-        return ReturnValue::failure(error::io); // End of the empty scan iterator.
-    if (memory_.read32(*data) != apple80211_data_version)
-        return ReturnValue::failure(error::invalid_argument);
-
-    // Let userspace arm the completion source before publishing the event.
-    // Only the virtual environment is scanned and it has no access points.
-    const auto now = shared_state_->clock.now();
-    pending = now + std::min(wifi_scan_delay_ns,
-        std::numeric_limits<std::uint64_t>::max() - now);
+    // N51 Apple80211GetPower interprets -1 in a radio slot as off.
+    const std::array<std::uint32_t, wifi::power_state_size / sizeof(std::uint32_t)> power {
+        apple80211_data_version, 1, powered ? 1U : UINT32_MAX
+    };
+    if (!memory_.copy_to_user(*data, std::as_bytes(std::span { power })) ||
+        !memory_.write32(address + wifi::data_length_offset, size))
+        return ReturnValue::failure(error::bad_address);
     return { };
 }
 

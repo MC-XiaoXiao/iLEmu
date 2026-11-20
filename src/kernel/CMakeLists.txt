@@ -63,6 +63,7 @@ target_sources(ilemu_kernel PRIVATE
     arm64_kevent.cpp
     arm64_mach_message.cpp
     arm64_network.cpp
+    arm64_wifi.cpp
     arm64_socket_message.cpp
     arm64_process.cpp
     arm64_stack_snapshot.cpp

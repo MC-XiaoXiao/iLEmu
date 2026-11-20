@@ -128,6 +128,7 @@ class KeventNotifications;
 class KeyStore;
 class SurfaceTransportLease;
 class WifiState;
+struct Arm64WifiScanResults;
 class TaskSyscallCounters;
 class TaskVmEvents;
 namespace bsd::sandbox { class Extensions; class SeatbeltProfile; }
@@ -1416,8 +1417,10 @@ struct KernelSharedState {
                      darwin::network::media_type_ieee80211,
                      virtual_network::interface_mac_address, 6 } },
     };
-    // The ARM64 scan deadline shares the socket lock with its published events.
+    // ARM64 wireless requests and their published events share socket_mutex.
     std::optional<std::uint64_t> arm64_wifi_scan_deadline;
+    std::shared_ptr<Arm64WifiScanResults> arm64_wifi_scan_results;
+    std::optional<std::uint64_t> arm64_wifi_association_deadline;
     std::uint32_t next_kernel_event_identifier { 1 };
     std::deque<KernelEvent> kernel_events;
     darwin::route::Table route_table;

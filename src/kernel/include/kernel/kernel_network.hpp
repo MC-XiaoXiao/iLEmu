@@ -49,6 +49,7 @@ void post_kernel_event_locked(KernelSharedState&, std::uint32_t event_class,
 [[nodiscard]] std::optional<std::uint64_t> next_arm64_wifi_scan_deadline(
     const KernelSharedState&);
 void deliver_due_arm64_wifi_scan(KernelSharedState&, std::uint64_t now);
+void cancel_arm64_wifi_requests_locked(KernelSharedState&);
 // The caller holds socket_mutex while applying a radio state transition.
 void sync_arm64_wifi_link_locked(KernelSharedState&, HostNetworkPolicy);
 
