@@ -44,7 +44,8 @@ namespace {
     constexpr std::uint32_t connection_refused = 61;
     constexpr std::size_t local_datagram_maximum = 2048;
     constexpr std::size_t local_datagram_receive_space = 4096;
-    constexpr std::size_t unix_address_size = 106; // Darwin sockaddr_un.
+    constexpr std::size_t socket_address_header_size = 2;
+    constexpr std::uint32_t maximum_socket_address_size = 255; // Darwin SOCK_MAXADDRLEN.
     constexpr int maximum_listen_backlog = 128;  // Darwin SOMAXCONN.
     constexpr std::uint32_t readonly_filesystem = 30;
     constexpr std::uint32_t mount_read_only = 1;
@@ -608,10 +609,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
     using namespace socket_abi;
     if (address[1] != static_cast<std::byte>(local))
         return ReturnValue::failure(unsupported_address_family);
-    if (address.size() > unix_address_size)
+    if (address.size() == socket_address_header_size)
         return ReturnValue::failure(error::invalid_argument);
-    const auto* data = reinterpret_cast<const char*>(address.data() + 2);
-    const auto* end = std::find(data, data + address.size() - 2, '\0');
+    // XNU takes the pathname extent from the supplied sockaddr length.
+    // A caller may pass a buffer larger than sizeof(sockaddr_un).
+    const auto* data = reinterpret_cast<const char*>(
+        address.data() + socket_address_header_size);
+    const auto* end = std::find(data,
+        data + address.size() - socket_address_header_size, '\0');
     const std::string_view path(data, static_cast<std::size_t>(end - data));
     if (path.empty())
         return ReturnValue::failure(binding ? error::invalid_argument : error::no_entry);
@@ -920,9 +925,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         if (socket.local_endpoint)
             return ReturnValue::failure(
                 binding ? error::invalid_argument : already_connected);
-        if (args[2] < 2 || args[2] > 255)
+        const auto length = static_cast<std::uint32_t>(args[2]);
+        if (length < socket_address_header_size)
             return ReturnValue::failure(error::invalid_argument);
-        std::vector<std::byte> address(static_cast<std::size_t>(args[2]));
+        if (length > maximum_socket_address_size)
+            return ReturnValue::failure(error::name_too_long);
+        std::vector<std::byte> address(length);
         if (!memory_.copy_out(args[1], address))
             return ReturnValue::failure(error::bad_address);
         if (socket.family == local)
