@@ -122,9 +122,12 @@ public:
         execution_clock_ticks_ = std::max(execution_clock_ticks_, ticks);
     }
 
-    Cpu64RunResult execute(std::uint64_t ticks, bool single_step)
+    Cpu64RunResult execute(std::uint64_t ticks, bool single_step,
+        std::uint64_t execution_origin)
     {
         result_ = { };
+        execution_origin_ = execution_origin;
+        advance_execution_clock_to(execution_origin);
         const TaskVmEvents::Scope execution { &memory_.task_vm_events() };
         if (ticks == 0)
             return result_;
@@ -475,8 +478,9 @@ private:
     {
         result_.ticks_consumed += ticks;
         ticks_remaining_ -= std::min(ticks_remaining_, ticks);
-        execution_clock_ticks_ += std::min(
-            ticks, std::numeric_limits<std::uint64_t>::max() - execution_clock_ticks_);
+        const auto elapsed = std::min(result_.ticks_consumed,
+            std::numeric_limits<std::uint64_t>::max() - execution_origin_);
+        advance_execution_clock_to(execution_origin_ + elapsed);
     }
 
     std::uint64_t GetTicksRemaining() override { return ticks_remaining_; }
@@ -490,6 +494,7 @@ private:
     Cpu64RunResult result_;
     std::uint32_t sqrshl_instruction_ { };
     std::uint64_t ticks_remaining_ { };
+    std::uint64_t execution_origin_ { };
     std::uint64_t execution_clock_ticks_ { };
     Dynarmic::A64::Jit jit_;
 };
@@ -540,9 +545,17 @@ void Cpu64::advance_counter_to(std::uint64_t ticks) noexcept
 }
 Cpu64RunResult Cpu64::run(std::uint64_t ticks)
 {
-    return impl_->execute(ticks, false);
+    return run_at(ticks, execution_clock_ticks());
 }
-Cpu64RunResult Cpu64::step() { return impl_->execute(1, true); }
+Cpu64RunResult Cpu64::run_at(
+    std::uint64_t ticks, std::uint64_t execution_origin)
+{
+    return impl_->execute(ticks, false, execution_origin);
+}
+Cpu64RunResult Cpu64::step()
+{
+    return impl_->execute(1, true, execution_clock_ticks());
+}
 void Cpu64::clear_cache() { impl_->clear_cache(); }
 void Cpu64::clear_exclusive_state() { impl_->clear_exclusive_state(); }
 

@@ -77,6 +77,10 @@ public:
     void advance_execution_clock_to(std::uint64_t ticks) noexcept;
     void advance_counter_to(std::uint64_t ticks) noexcept;
     [[nodiscard]] Cpu64RunResult run(std::uint64_t ticks);
+    // Logical CPUs in a serial host round share its start time. Execution
+    // adds ticks to that origin, while the exposed clock stays monotonic.
+    [[nodiscard]] Cpu64RunResult run_at(
+        std::uint64_t ticks, std::uint64_t execution_origin);
     [[nodiscard]] Cpu64RunResult step();
     void clear_cache();
     void invalidate_cache_range(std::uint64_t address, std::size_t length);

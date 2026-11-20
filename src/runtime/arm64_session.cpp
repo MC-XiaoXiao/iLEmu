@@ -4,6 +4,7 @@
 
 #include "arm64_session.hpp"
 
+#include "arm64_execution_round.hpp"
 #include "arm64_gles_bridge.hpp"
 #include "arm64_process_image.hpp"
 #include "arm64_thread_contexts.hpp"
@@ -30,6 +31,7 @@
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/kevent_notifications.hpp"
 #include "mach/xnu_scheduler.hpp"
+#include "process.hpp"
 #include "runtime/boot_options.hpp"
 #include "runtime/live_button_scheduler.hpp"
 #include "runtime/live_touch_scheduler.hpp"
@@ -55,6 +57,29 @@
 
 namespace ilemu::runtime_detail {
 namespace {
+
+    DeviceModel arm64_session_device(
+        DeviceModel device, std::optional<std::size_t> processors)
+    {
+        auto& topology = device.processor.topology;
+        if (!topology.valid()) {
+            throw std::runtime_error {
+                "device profile has invalid guest CPU topology"
+            };
+        }
+        if (!processors)
+            return device;
+        if (*processors == 0 || *processors > maximum_virtual_processors) {
+            throw std::runtime_error { "--cores must be in the range 1.." +
+                                       std::to_string(maximum_virtual_processors) };
+        }
+        const auto& cluster = topology.clusters.front();
+        topology = GuestCpuTopology::symmetric_cores(
+            static_cast<std::uint32_t>(*processors), cluster.frequency_hz,
+            cluster.performance_class, topology.isa_feature_mask,
+            topology.cache_topology_id, topology.l2_cache_bytes);
+        return device;
+    }
 
     constexpr std::uint64_t run_quantum = 16'384;
     constexpr auto counter_frequency = arm64_counter_frequency;
@@ -199,14 +224,24 @@ namespace {
         std::uint64_t dyld_image_info { };
     };
 
+    struct Arm64RunProgress {
+        Arm64Process* active { };
+        std::size_t processor { };
+        std::uint64_t ticks { };
+        std::optional<XnuThreadId> preferred { };
+        std::optional<Arm64ShutdownRequest> shutdown { };
+    };
+
     class Arm64Session {
     public:
         Arm64Session(const BootOptions& options,
-            const DarwinConfiguration& configuration, SessionHost& host,
-            Output& output);
+            const DarwinConfiguration& configuration, DeviceModel device,
+            SessionHost& host, Output& output);
         void run();
 
     private:
+        void execute_slice(const XnuScheduledSlice& slice,
+            std::uint64_t origin, Arm64RunProgress& progress);
         void fork(Arm64Process& parent, XnuThreadId caller, Arm64ForkKind kind);
         void release_vfork_caller(Arm64Process& child);
         void retire_exited_process(std::uint32_t pid, Arm64Process& process);
@@ -233,6 +268,7 @@ namespace {
         bool wait_for_host_input();
 
         const BootOptions& options_;
+        DeviceModel device_;
         SessionHost& host_;
         Output& output_;
         std::shared_ptr<KernelSharedState> shared_;
@@ -249,7 +285,7 @@ namespace {
         XnuScheduler scheduler_ { execution_frequency_ /
                                        xnu::scheduler::default_preemption_rate,
             execution_frequency_ / xnu::scheduler::scheduler_ticks_per_second,
-            1, execution_frequency_ };
+            device_.processor.topology.logical_cpu_count, execution_frequency_ };
         std::map<std::uint32_t, std::unique_ptr<Arm64Process>> processes_;
         std::map<XnuThreadId, ThreadCpuLedger> cpu_limits_;
         std::uint64_t vm_pressure_sample_at_ { };
@@ -263,31 +299,31 @@ namespace {
     };
 
     Arm64Session::Arm64Session(const BootOptions& options,
-        const DarwinConfiguration& configuration, SessionHost& host,
-        Output& output)
+        const DarwinConfiguration& configuration, DeviceModel device,
+        SessionHost& host, Output& output)
         : options_ { options }
+        , device_ { std::move(device) }
         , host_ { host }
         , output_ { output }
         , shared_ { std::make_shared<KernelSharedState>(configuration.version,
               configuration.identity.operating_system_release,
               configuration.version_name) }
-        , execution_frequency_ { options.device.processor.frequency_hz() }
+        , execution_frequency_ { device_.processor.frequency_hz() }
     {
         scheduler_.synchronize_time(execution_clock_);
         shared_->darwin_kernel_identity = configuration.identity;
-        auto device = options.device;
         shared_->sensors = host.sensors();
         if (!shared_->sensors)
             shared_->sensors = std::make_shared<SensorInput>();
         if (options.display_geometry) {
-            const auto previous = device.screen.panel;
-            device.screen.panel = *options.display_geometry;
-            if (device.screen.user_interface.width == previous.width &&
-                device.screen.user_interface.height == previous.height)
-                device.screen.user_interface = device.screen.panel;
+            const auto previous = device_.screen.panel;
+            device_.screen.panel = *options.display_geometry;
+            if (device_.screen.user_interface.width == previous.width &&
+                device_.screen.user_interface.height == previous.height)
+                device_.screen.user_interface = device_.screen.panel;
         }
         shared_->arm64_display =
-            std::make_shared<Arm64DisplayResources>(device.screen.panel);
+            std::make_shared<Arm64DisplayResources>(device_.screen.panel);
         if (options.windowed || options.frame_output) {
             shared_->arm64_display->display().set_presenter(
                 [this](
@@ -312,12 +348,12 @@ namespace {
             PlatformTrustCache::from_kernel_file(options.rootfs.parent_path() /
                                                  "firmware" / "kernelcache.macho"));
         auto mapped = load_arm64_process(*memory, options, &*shared_->platform_trust_cache);
-        initialize_arm64_commpage(*memory, options.device);
+        initialize_arm64_commpage(*memory, device_);
         auto process = std::make_unique<Arm64Process>(
             scheduler_, initial_pid, std::move(memory), initial_state(mapped),
             execution_frequency_);
         process->kernel = std::make_unique<Arm64DarwinKernel>(*process->memory,
-            output, options.rootfs, shared_, ProcessContext { }, device);
+            output, options.rootfs, shared_, ProcessContext { }, device_);
         configure_kernel(*process);
         auto& record = shared_->processes.at(initial_pid);
         record.command =
@@ -330,7 +366,7 @@ namespace {
         process->threads.activate(0, process->cpu);
         processes_.emplace(initial_pid, std::move(process));
         if (options.control_enabled) {
-            control_ = host_.create_control(device);
+            control_ = host_.create_control(device_);
             if (!control_)
                 throw std::runtime_error {
                     "host did not provide a control channel"
@@ -338,6 +374,18 @@ namespace {
             output_.marker("[control] ready; use help for commands");
         }
 
+        const auto cores = std::to_string(scheduler_.processor_count());
+        if (options.cores) {
+            output_.line("[cpu] mode=stress/dev cores=" + cores +
+                " profile-cores=" +
+                std::to_string(options.device.processor.topology.logical_cpu_count) +
+                " execution=serial warning=\"--cores overrides the device topology\"");
+        } else {
+            output_.line("[cpu] mode=faithful guest-cores=" + cores +
+                " physical-cores=" +
+                std::to_string(device_.processor.topology.physical_core_count) +
+                " execution=serial");
+        }
         std::ostringstream startup;
         startup << "[boot] architecture=arm64 product="
                 << options.device.identity.product_type
@@ -497,8 +545,9 @@ namespace {
                 return true;
             });
         kernel.set_resident_guest_pages_query([this] { return resident_guest_pages(); });
-        kernel.set_scheduler_runnable_query([this] {
-            return scheduler_.peek_next_for_processor(0).has_value();
+        kernel.set_scheduler_runnable_query([this, &process] {
+            const auto slot = process.threads.active_slot();
+            return slot && scheduler_.should_yield({ process.kernel->pid(), *slot });
         });
         kernel.set_thread_signal_query([this](XnuThreadId thread) {
             const auto target = processes_.find(thread.process);
@@ -527,7 +576,7 @@ namespace {
         }
         if (options_.windowed) {
             if (!display_presenter_) {
-                auto device = options_.device;
+                auto device = device_;
                 device.screen.panel =
                     shared_->arm64_display->display().geometry();
                 device.screen.user_interface = shared_->user_interface_geometry;
@@ -915,7 +964,7 @@ namespace {
             if (status_error || !std::filesystem::is_regular_file(status))
                 return darwin::error::permission_denied;
             const auto abi = select_process_image_abi(host_path,
-                arm_architecture_for_model(options_.device.processor.model),
+                arm_architecture_for_model(device_.processor.model),
                 request.attributes.binary_preferences);
             if (abi != ProcessImageAbi::Arm64)
                 return bad_architecture;
@@ -923,7 +972,7 @@ namespace {
             memory = std::make_unique<AddressSpace64>();
             mapped = load_arm64_process(*memory, options_.rootfs, request.image,
                 std::addressof(*shared_->platform_trust_cache));
-            initialize_arm64_commpage(*memory, options_.device);
+            initialize_arm64_commpage(*memory, device_);
         } catch (const std::bad_alloc&) {
             return darwin::error::no_memory;
         } catch (const std::runtime_error& error) {
@@ -961,24 +1010,192 @@ namespace {
         return 0;
     }
 
+    void Arm64Session::execute_slice(const XnuScheduledSlice& slice,
+        std::uint64_t origin, Arm64RunProgress& progress)
+    {
+        const auto [pid, slot] = slice.thread;
+        auto& process = *processes_.at(pid);
+        if (progress.active && progress.active != &process)
+            progress.active->threads.deactivate(progress.active->cpu);
+        else if (progress.processor != slice.processor)
+            process.cpu.clear_exclusive_state();
+        progress.active = &process;
+        progress.processor = slice.processor;
+        auto& cpu = process.cpu;
+        auto& kernel = *process.kernel;
+        auto& state = cpu.state();
+        process.threads.activate(slot, cpu);
+        kernel.select_thread(slot);
+        const auto slice_started_at = execution_clock_;
+        // Each logical processor begins at the round origin. The serialized
+        // host publishes each lane's progress monotonically, so the wall
+        // clock reaches the longest lane and CPU usage still charges them all.
+        cpu.advance_execution_clock_to(slice_started_at);
+
+        auto slice_limit = std::min(run_quantum, slice.tick_budget);
+        if (const auto ledger = cpu_limits_.find(slice.thread);
+            ledger != cpu_limits_.end()) {
+            const auto& limit = ledger->second;
+            // Credit execution completed before the next refill to this period.
+            slice_limit = std::min({ slice_limit, limit.allowance - limit.charged,
+                limit.refill_at - execution_clock_ });
+        }
+        const auto quantum =
+            options_.ticks ? std::min(slice_limit, *options_.ticks - progress.ticks)
+                           : slice_limit;
+        kernel.prepare_signal_delivery(cpu);
+        const auto result = kernel.exited() ? Cpu64RunResult { }
+                                             : cpu.run_at(quantum, origin);
+        progress.ticks += result.ticks_consumed;
+        execution_clock_ = cpu.execution_clock_ticks();
+        shared_->clock.advance_to(counter_nanoseconds(cpu.counter_ticks()));
+        if (!kernel.exited() && (result.fault || result.exception ||
+                (!result.svc && result.ticks_consumed == 0))) {
+            const auto error = describe_cpu_error(
+                slice.thread, state, result, process.last_svc);
+            output_.marker("[cpu] fatal " + error);
+            if (pid == initial_pid)
+                throw std::runtime_error { error };
+            constexpr std::uint32_t sigill = 4U;
+            constexpr std::uint32_t sigtrap = 5U;
+            constexpr std::uint32_t sigsegv = 11U;
+            const auto signal =
+                result.fault ? sigsegv
+                : result.exception && result.exception->kind ==
+                                          Cpu64Exception::Kind::Breakpoint
+                    ? sigtrap
+                    : sigill;
+            kernel.terminate_process(0, signal);
+        }
+
+        bool thread_exited = false;
+        bool thread_blocked = false;
+        std::optional<Arm64ForkKind> fork_request;
+        std::optional<Arm64ProcessRequest> request;
+        std::optional<Arm64ThreadSchedule> schedule_request;
+        if (result.svc && !kernel.exited() &&
+            !process.gles.dispatch(*process.memory, state, *result.svc, pid,
+                slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get())) {
+            // Stock dyld invokes these calls through BSD __syscall.
+            const auto number = static_cast<std::int32_t>(state.x[16]);
+            const auto bsd_selector = number == 0
+                ? static_cast<std::int32_t>(state.x[0]) : number;
+            process.last_svc = SupervisorCall {
+                .number = number,
+                .immediate = *result.svc,
+                .pc = state.pc - 4U,
+                .thread = slot,
+            };
+            kernel.dispatch(cpu, *result.svc);
+            if ((bsd_selector == shared_region_map_and_slide ||
+                    bsd_selector == shared_region_check) &&
+                (state.pstate & carry_flag) == 0) {
+                if (const auto slide = kernel.shared_cache_slide())
+                    install_gles(process, *slide);
+            }
+            progress.shutdown = kernel.take_shutdown_request();
+            present_frame();
+            if (const auto started = kernel.take_started_thread())
+                process.threads.add(*started);
+            thread_exited = kernel.take_thread_termination();
+            thread_blocked = kernel.take_thread_block();
+            fork_request = kernel.take_fork_request();
+            thread_blocked |= fork_request == Arm64ForkKind::Vfork;
+            request = kernel.take_process_request();
+            schedule_request = kernel.take_scheduler_request();
+        }
+        const auto terminate = thread_exited || kernel.exited();
+        if (schedule_request && !terminate && !thread_blocked) {
+            if (const auto duration = schedule_request->depression_ticks) {
+                // The scheduler charges the in-flight slice at completion.
+                const auto pending =
+                    *duration == 0 ? 0 : execution_clock_ - slice_started_at;
+                scheduler_.depress(slice.thread, *duration + pending);
+            }
+            if (!progress.preferred && schedule_request->handoff)
+                progress.preferred = schedule_request->handoff;
+        }
+        const auto completion = terminate ? XnuSliceCompletion::Terminate
+                                : thread_blocked ? XnuSliceCompletion::Block
+                                : schedule_request
+                                    ? XnuSliceCompletion::Yield
+                                    : XnuSliceCompletion::Continue;
+        const bool multicore = scheduler_.processor_count() > 1;
+        scheduler_.complete_slice(slice.thread, result.ticks_consumed, completion,
+            multicore ? XnuTimeAccounting::Deferred : XnuTimeAccounting::Advance);
+        if (multicore)
+            scheduler_.synchronize_time(execution_clock_);
+        if (thread_exited) {
+            cpu_limits_.erase(slice.thread);
+            process.gles.forget_thread(slot);
+            process.threads.retire(slot, cpu);
+        }
+        if (const auto ledger = cpu_limits_.find(slice.thread);
+            ledger != cpu_limits_.end() &&
+                slice_started_at >= ledger->second.installed_at) {
+            // A sysctl that installed the ledger ended this slice, after its work.
+            ledger->second.charged += result.ticks_consumed;
+        }
+        if (progress.shutdown)
+            return;
+        if (const auto signal = kernel.take_process_signal()) {
+            for (const auto target : signal->targets) {
+                const auto recipient = processes_.find(target);
+                if (recipient == processes_.end())
+                    continue;
+                auto& task = *recipient->second;
+                task.kernel->post_process_signal(
+                    signal->number, pid, signal->target_thread);
+                if (target != pid && task.kernel->exited())
+                    retire_exited_process(target, task);
+            }
+        }
+        if (fork_request)
+            fork(process, slice.thread, *fork_request);
+        if (request) {
+            const auto error =
+                launch_image(process, slice.thread, *request);
+            if (error != 0) {
+                output_.line("[process] arm64 image request failed pid=" +
+                             std::to_string(pid) +
+                             " binary=" + request->image.path +
+                             " errno=" + std::to_string(error));
+            }
+            if (!request->replace || error != 0)
+                kernel.complete_process_request(cpu, error);
+        }
+        if (kernel.exited()) {
+            retire_exited_process(pid, process);
+            if (pid != initial_pid)
+                progress.active = nullptr;
+        }
+        wake_threads();
+    }
+
     void Arm64Session::run()
     {
         auto& root = *processes_.at(initial_pid);
-        Arm64Process* active = &root;
+        Arm64RunProgress progress { .active = &root };
+        Arm64ExecutionRound round { scheduler_ };
+        const bool multicore = scheduler_.processor_count() > 1;
         bool threads_exhausted = false;
-        std::uint64_t ticks = 0;
-        std::optional<XnuThreadId> preferred;
-        std::optional<Arm64ShutdownRequest> shutdown;
-        while ((!options_.ticks || ticks < *options_.ticks) &&
-               !host_.stop_requested() && !root.kernel->exited()) {
+        const auto should_run = [&] {
+            return (!options_.ticks || progress.ticks < *options_.ticks) &&
+                   !progress.shutdown && !host_.stop_requested() &&
+                   !root.kernel->exited();
+        };
+        while (should_run()) {
             if (display_presenter_ && !display_presenter_->poll_events())
                 break;
             poll_input();
             if (control_quit_)
                 break;
-            const auto slice =
-                scheduler_.choose_next(std::exchange(preferred, std::nullopt));
-            if (!slice) {
+            const auto remaining = options_.ticks
+                                       ? *options_.ticks - progress.ticks
+                                       : std::numeric_limits<std::uint64_t>::max();
+            const auto slices = round.select(
+                std::exchange(progress.preferred, std::nullopt), remaining, run_quantum);
+            if (slices.empty()) {
                 if (advance_to_next_thread_deadline())
                     continue;
                 if (wait_for_host_input())
@@ -986,168 +1203,39 @@ namespace {
                 threads_exhausted = true;
                 break;
             }
-            const auto [pid, slot] = slice->thread;
-            auto& process = *processes_.at(pid);
-            if (active && active != &process)
-                active->threads.deactivate(active->cpu);
-            active = &process;
-            auto& cpu = process.cpu;
-            auto& kernel = *process.kernel;
-            auto& state = cpu.state();
-            process.threads.activate(slot, cpu);
-            kernel.select_thread(slot);
-            const auto slice_started_at = execution_clock_;
-            cpu.advance_execution_clock_to(slice_started_at);
 
-            auto slice_limit = std::min(run_quantum, slice->tick_budget);
-            if (const auto ledger = cpu_limits_.find(slice->thread);
-                ledger != cpu_limits_.end()) {
-                const auto& limit = ledger->second;
-                // Credit execution completed before the next refill to this period.
-                slice_limit = std::min({ slice_limit, limit.allowance - limit.charged,
-                    limit.refill_at - execution_clock_ });
-            }
-            const auto quantum =
-                options_.ticks ? std::min(slice_limit, *options_.ticks - ticks)
-                               : slice_limit;
-            kernel.prepare_signal_delivery(cpu);
-            const auto result = kernel.exited() ? Cpu64RunResult { } : cpu.run(quantum);
-            ticks += result.ticks_consumed;
-            execution_clock_ = cpu.execution_clock_ticks();
-            shared_->clock.advance_to(counter_nanoseconds(cpu.counter_ticks()));
-            if (!kernel.exited() && (result.fault || result.exception ||
-                    (!result.svc && result.ticks_consumed == 0))) {
-                const auto error = describe_cpu_error(
-                    slice->thread, state, result, process.last_svc);
-                output_.marker("[cpu] fatal " + error);
-                if (pid == initial_pid)
-                    throw std::runtime_error { error };
-                constexpr std::uint32_t sigill = 4U;
-                constexpr std::uint32_t sigtrap = 5U;
-                constexpr std::uint32_t sigsegv = 11U;
-                const auto signal =
-                    result.fault ? sigsegv
-                    : result.exception && result.exception->kind ==
-                                              Cpu64Exception::Kind::Breakpoint
-                        ? sigtrap
-                        : sigill;
-                kernel.terminate_process(0, signal);
-            }
-
-            bool thread_exited = false;
-            bool thread_blocked = false;
-            std::optional<Arm64ForkKind> fork_request;
-            std::optional<Arm64ProcessRequest> request;
-            std::optional<Arm64ThreadSchedule> schedule_request;
-            if (result.svc && !kernel.exited() &&
-                !process.gles.dispatch(*process.memory, state, *result.svc, pid,
-                    slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get())) {
-                // Stock dyld invokes these calls through BSD __syscall.
-                const auto number = static_cast<std::int32_t>(state.x[16]);
-                const auto bsd_selector = number == 0
-                    ? static_cast<std::int32_t>(state.x[0]) : number;
-                process.last_svc = SupervisorCall {
-                    .number = number,
-                    .immediate = *result.svc,
-                    .pc = state.pc - 4U,
-                    .thread = slot,
-                };
-                kernel.dispatch(cpu, *result.svc);
-                if ((bsd_selector == shared_region_map_and_slide ||
-                        bsd_selector == shared_region_check) &&
-                    (state.pstate & carry_flag) == 0) {
-                    if (const auto slide = kernel.shared_cache_slide())
-                        install_gles(process, *slide);
-                }
-                shutdown = kernel.take_shutdown_request();
-                present_frame();
-                if (const auto started = kernel.take_started_thread())
-                    process.threads.add(*started);
-                thread_exited = kernel.take_thread_termination();
-                thread_blocked = kernel.take_thread_block();
-                fork_request = kernel.take_fork_request();
-                thread_blocked |= fork_request == Arm64ForkKind::Vfork;
-                request = kernel.take_process_request();
-                schedule_request = kernel.take_scheduler_request();
-            }
-            const auto terminate = thread_exited || kernel.exited();
-            if (schedule_request && !terminate && !thread_blocked) {
-                if (const auto duration = schedule_request->depression_ticks) {
-                    // The scheduler charges the in-flight slice at completion.
-                    const auto pending = *duration == 0 ? 0 : result.ticks_consumed;
-                    scheduler_.depress(slice->thread, *duration + pending);
-                }
-                preferred = schedule_request->handoff;
-            }
-            const auto completion = terminate ? XnuSliceCompletion::Terminate
-                                    : thread_blocked ? XnuSliceCompletion::Block
-                                    : schedule_request
-                                        ? XnuSliceCompletion::Yield
-                                        : XnuSliceCompletion::Continue;
-            scheduler_.complete_slice(
-                slice->thread, result.ticks_consumed, completion);
-            if (thread_exited) {
-                cpu_limits_.erase(slice->thread);
-                process.gles.forget_thread(slot);
-                process.threads.retire(slot, cpu);
-            }
-            if (const auto ledger = cpu_limits_.find(slice->thread);
-                ledger != cpu_limits_.end() &&
-                    slice_started_at >= ledger->second.installed_at) {
-                // A sysctl that installed the ledger ended this slice, after its work.
-                ledger->second.charged += result.ticks_consumed;
-            }
-            if (shutdown)
-                break;
-            if (const auto signal = kernel.take_process_signal()) {
-                for (const auto target : signal->targets) {
-                    const auto recipient = processes_.find(target);
-                    if (recipient == processes_.end())
+            const auto origin = execution_clock_;
+            for (const auto& slice : slices) {
+                // An earlier slice can suspend, replace or exit a task.
+                // Discard its unused reservation without charging any ticks.
+                if (multicore) {
+                    const auto info = scheduler_.info(slice.thread);
+                    if (!should_run() || !info || info->state != XnuThreadState::Running ||
+                        (info->bound_processor && *info->bound_processor != slice.processor)) {
+                        scheduler_.complete_slice(slice.thread, 0,
+                            XnuSliceCompletion::Continue, XnuTimeAccounting::Deferred);
                         continue;
-                    auto& task = *recipient->second;
-                    task.kernel->post_process_signal(
-                        signal->number, pid, signal->target_thread);
-                    if (target != pid && task.kernel->exited())
-                        retire_exited_process(target, task);
+                    }
                 }
+                execute_slice(slice, origin, progress);
             }
-            if (fork_request)
-                fork(process, slice->thread, *fork_request);
-            if (request) {
-                const auto error =
-                    launch_image(process, slice->thread, *request);
-                if (error != 0) {
-                    output_.line("[process] arm64 image request failed pid=" +
-                                 std::to_string(pid) +
-                                 " binary=" + request->image.path +
-                                 " errno=" + std::to_string(error));
-                }
-                if (!request->replace || error != 0)
-                    kernel.complete_process_request(cpu, error);
-            }
-            if (kernel.exited()) {
-                retire_exited_process(pid, process);
-                if (pid != initial_pid)
-                    active = nullptr;
-            }
-            wake_threads();
         }
 
         if (display_presenter_)
             display_presenter_->flush_presentation();
         std::string_view stop_reason = "host-request";
-        if (shutdown)
-            stop_reason = (shutdown->flags & Arm64ShutdownRequest::halt) != 0
+        if (progress.shutdown)
+            stop_reason = (progress.shutdown->flags & Arm64ShutdownRequest::halt) != 0
                               ? "guest-halt"
                               : "guest-reboot";
         else if (root.kernel->exited())
             stop_reason = "exit";
         else if (threads_exhausted)
             stop_reason = "no-runnable-threads";
-        else if (options_.ticks && ticks >= *options_.ticks)
+        else if (options_.ticks && progress.ticks >= *options_.ticks)
             stop_reason = "tick-limit";
         std::ostringstream stopped;
-        stopped << "[process] arm64 stop=" << stop_reason << " ticks=" << ticks
+        stopped << "[process] arm64 stop=" << stop_reason << " ticks=" << progress.ticks
                 << " pc=0x" << std::hex << root.cpu.state().pc << std::dec;
         if (root.kernel->exited()) {
             if (const auto signal = root.kernel->termination_signal())
@@ -1155,9 +1243,9 @@ namespace {
             else
                 stopped << " status=" << root.kernel->exit_status();
         }
-        if (shutdown)
-            stopped << " requester=" << shutdown->requester << " flags=0x"
-                    << std::hex << shutdown->flags;
+        if (progress.shutdown)
+            stopped << " requester=" << progress.shutdown->requester << " flags=0x"
+                    << std::hex << progress.shutdown->flags;
         output_.marker(stopped.str());
     }
 
@@ -1166,11 +1254,12 @@ namespace {
 void run_arm64_session(const BootOptions& options,
     const DarwinConfiguration& configuration, SessionHost& host, Output& output)
 {
+    auto device = arm64_session_device(options.device, options.cores);
     if (options.gles_backend != GlesBackend::Auto) {
         host.initialize_graphics();
         configure_gles_backend(options.gles_backend);
     }
-    Arm64Session { options, configuration, host, output }.run();
+    Arm64Session { options, configuration, std::move(device), host, output }.run();
 }
 
 } // namespace ilemu::runtime_detail
