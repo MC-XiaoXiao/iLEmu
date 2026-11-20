@@ -128,7 +128,6 @@ class KeventNotifications;
 class KeyStore;
 class SurfaceTransportLease;
 class WifiState;
-struct Arm64WifiScanResults;
 class TaskSyscallCounters;
 class TaskVmEvents;
 namespace bsd::sandbox { class Extensions; class SeatbeltProfile; }
