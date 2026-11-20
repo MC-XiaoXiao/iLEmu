@@ -47,6 +47,42 @@ namespace {
     constexpr auto maximum_target_dimension = gles_abi::maximum_texture_dimension;
     constexpr std::size_t maximum_format_words = 50;
 
+    bool valid_blend_factor(std::uint32_t factor, bool source)
+    {
+        using namespace gles_abi;
+        constexpr std::uint32_t destination_alpha = 0x0304;
+        constexpr std::uint32_t one_minus_destination_alpha = 0x0305;
+        constexpr std::uint32_t destination_color = 0x0306;
+        constexpr std::uint32_t one_minus_destination_color = 0x0307;
+        constexpr std::uint32_t source_alpha_saturate = 0x0308;
+        constexpr std::uint32_t constant_color = 0x8001;
+        constexpr std::uint32_t one_minus_constant_color = 0x8002;
+        constexpr std::uint32_t constant_alpha = 0x8003;
+        constexpr std::uint32_t one_minus_constant_alpha = 0x8004;
+
+        switch (factor) {
+        case zero:
+        case one:
+        case source_color:
+        case one_minus_source_color:
+        case source_alpha:
+        case one_minus_source_alpha:
+        case destination_alpha:
+        case one_minus_destination_alpha:
+        case destination_color:
+        case one_minus_destination_color:
+        case constant_color:
+        case one_minus_constant_color:
+        case constant_alpha:
+        case one_minus_constant_alpha:
+            return true;
+        case source_alpha_saturate:
+            return source;
+        default:
+            return false;
+        }
+    }
+
     bool allows_high_priority(KernelSharedState* kernel, std::uint32_t pid)
     {
         if (!kernel)
@@ -257,7 +293,8 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                             (query == shader_compiler ||
                                 query == gles_abi::maximum_texture_image_units ||
                                 query == gles_abi::maximum_combined_texture_image_units));
-                    if ((operation >= Gl::ActiveTexture || queries_program_support) &&
+                    if (((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc) ||
+                            queries_program_support) &&
                         initialize_programs(context->second, thread)) {
                         cpu.pc = pc;
                         return true;
@@ -784,6 +821,10 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
     std::uint32_t name, std::uint64_t output)
 {
     using namespace gles_abi;
+    constexpr std::uint32_t blend_destination_rgb = 0x80c8;
+    constexpr std::uint32_t blend_source_rgb = 0x80c9;
+    constexpr std::uint32_t blend_destination_alpha = 0x80ca;
+    constexpr std::uint32_t blend_source_alpha = 0x80cb;
     constexpr std::uint32_t stencil_back_write_mask = 0x8ca5;
     constexpr std::uint32_t implementation_color_read_type = 0x8b9a;
     constexpr std::uint32_t implementation_color_read_format = 0x8b9b;
@@ -834,6 +875,17 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
         break;
     case scissor_test:
         values[0] = context.scissor;
+        break;
+    case blend:
+        values[0] = context.blend_enabled;
+        break;
+    case blend_source_rgb:
+    case blend_source_alpha:
+        values[0] = context.blend_source;
+        break;
+    case blend_destination_rgb:
+    case blend_destination_alpha:
+        values[0] = context.blend_destination;
         break;
     case depth_write_mask:
         values[0] = context.depth_mask;
@@ -918,7 +970,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     const auto integer = [&](std::size_t index) { return std::bit_cast<std::int32_t>(arg(index)); };
     auto& group = sharegroups_.at(context.sharegroup);
     if (operation >= Gl::ActiveTexture && operation < Gl::Count &&
-        operation != Gl::DrawArrays && operation != Gl::DrawElements)
+        operation != Gl::DrawArrays && operation != Gl::DrawElements &&
+        operation != Gl::BlendFunc)
         return program_gl(memory, cpu, context, operation, thread);
     switch (operation) {
     case Gl::GenTextures:
@@ -1209,10 +1262,25 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     }
     case Gl::Enable:
     case Gl::Disable:
-        if (arg(1) != scissor_test)
+        switch (arg(1)) {
+        case blend:
+            context.blend_enabled = operation == Gl::Enable;
+            return;
+        case scissor_test:
+            context.scissor = operation == Gl::Enable;
+            return;
+        default:
             return set_error(context, invalid_enum);
-        context.scissor = operation == Gl::Enable;
+        }
+    case Gl::BlendFunc: {
+        const auto source = arg(1);
+        const auto destination = arg(2);
+        if (!valid_blend_factor(source, true) || !valid_blend_factor(destination, false))
+            return set_error(context, invalid_enum);
+        context.blend_source = source;
+        context.blend_destination = destination;
         return;
+    }
     case Gl::ColorMask:
         std::ranges::transform(std::span { cpu.x }.subspan(1, context.color_mask.size()),
             context.color_mask.begin(),

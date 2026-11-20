@@ -649,6 +649,9 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     raster.viewport_height = static_cast<std::uint32_t>(context.viewport[3]);
     raster.scissor_enabled = context.scissor;
     raster.scissor_box = context.scissor_rectangle;
+    raster.blend_enabled = context.blend_enabled;
+    raster.blend_source = context.blend_source;
+    raster.blend_destination = context.blend_destination;
     raster.color_mask = context.color_mask;
     raster.render_target_inverted_vertical = target->inverted_vertical;
     wait_for_program(thread, context, [&group, &context, &display, target, thread, mode,

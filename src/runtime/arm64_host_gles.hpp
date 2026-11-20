@@ -52,8 +52,8 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
-    static constexpr std::array<std::string_view, 2> extension_gl_symbols {
-        "_glDisableVertexAttribArray", "_glDrawElements"
+    static constexpr std::array<std::string_view, 3> extension_gl_symbols {
+        "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -81,7 +81,7 @@ private:
         LinkProgram, GetProgramIv, GetProgramInfoLog, UseProgram, DeleteProgram,
         GetAttribLocation, GetUniformLocation, Uniform1i, VertexAttribPointer,
         EnableVertexAttribArray, DrawArrays,
-        DisableVertexAttribArray, DrawElements, Count };
+        DisableVertexAttribArray, DrawElements, BlendFunc, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
@@ -151,7 +151,8 @@ private:
             { eagl_gli::context_priority, 1 },
         };
         std::array<bool, 4> color_mask { true, true, true, true };
-        bool scissor { }, depth_mask { true };
+        std::uint32_t blend_source { gles_abi::one }, blend_destination { gles_abi::zero };
+        bool blend_enabled { }, scissor { }, depth_mask { true };
     };
     struct PendingHostCall {
         std::optional<std::uint32_t> thread;
