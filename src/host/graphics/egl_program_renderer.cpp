@@ -971,10 +971,12 @@ namespace {
                     active.location, static_cast<GLsizei>(count), data);
                 break;
             case GL_FLOAT_VEC2:
+            case GL_BOOL_VEC2:
                 glUniform2fv(
                     active.location, static_cast<GLsizei>(count / 2U), data);
                 break;
             case GL_FLOAT_VEC3:
+            case GL_BOOL_VEC3:
                 glUniform3fv(
                     active.location, static_cast<GLsizei>(count / 3U), data);
                 break;

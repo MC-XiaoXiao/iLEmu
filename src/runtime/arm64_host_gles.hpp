@@ -53,11 +53,12 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
-    static constexpr std::array<std::string_view, 13> extension_gl_symbols {
+    static constexpr std::array<std::string_view, 15> extension_gl_symbols {
         "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc",
         "_glUniform4fv", "_glUniformMatrix4fv", "_glBindAttribLocation",
         "_glFinishObjectAPPLE", "_glFenceSync", "_glIsSync", "_glDeleteSync",
-        "_glClientWaitSync", "_glGetSynciv", "_glPixelStorei"
+        "_glClientWaitSync", "_glGetSynciv", "_glPixelStorei", "_glUniform2fv",
+        "_glUniform3fv"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -88,7 +89,7 @@ private:
         DisableVertexAttribArray, DrawElements, BlendFunc,
         Uniform4fv, UniformMatrix4fv, BindAttribLocation,
         FinishObjectApple, FenceSync, IsSync, DeleteSync, ClientWaitSync, GetSyncIv,
-        PixelStore, Count };
+        PixelStore, Uniform2fv, Uniform3fv, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);

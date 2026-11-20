@@ -23,7 +23,11 @@ namespace {
     using namespace gles_abi;
     constexpr std::uint32_t int_type = 0x1404;
     constexpr std::uint32_t bool_type = 0x8b56;
+    constexpr std::uint32_t float_vec2 = 0x8b50;
+    constexpr std::uint32_t float_vec3 = 0x8b51;
     constexpr std::uint32_t float_vec4 = 0x8b52;
+    constexpr std::uint32_t bool_vec2 = 0x8b57;
+    constexpr std::uint32_t bool_vec3 = 0x8b58;
     constexpr std::uint32_t bool_vec4 = 0x8b59;
     constexpr std::uint32_t float_mat4 = 0x8b5c;
     constexpr std::uint32_t sampler_2d = 0x8b5e;
@@ -614,6 +618,8 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         static_cast<void>(objects.set_uniform(context.program, i(1), i(2)));
         return;
     }
+    case Gl::Uniform2fv:
+    case Gl::Uniform3fv:
     case Gl::Uniform4fv:
     case Gl::UniformMatrix4fv: {
         const bool matrix = operation == Gl::UniformMatrix4fv;
@@ -628,14 +634,23 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         if (location == current->uniforms.end())
             return error(invalid_operation);
         const auto uniform = reflected_uniform(*current, location->second.name);
+        const std::size_t vectors = operation == Gl::Uniform2fv ? 2U :
+            operation == Gl::Uniform3fv ? 3U : 4U;
+        const auto matches_type = [matrix, vectors](std::uint32_t reflected) {
+            if (matrix)
+                return reflected == float_mat4;
+            constexpr std::array float_types { float_vec2, float_vec3, float_vec4 };
+            constexpr std::array bool_types { bool_vec2, bool_vec3, bool_vec4 };
+            return reflected == float_types[vectors - 2U] ||
+                reflected == bool_types[vectors - 2U];
+        };
         if (!uniform || (!uniform->array && u(2) > 1) ||
-            (matrix ? uniform->variable.type != float_mat4
-                    : uniform->variable.type != float_vec4 && uniform->variable.type != bool_vec4))
+            !matches_type(uniform->variable.type))
             return error(invalid_operation);
         const auto count = std::min(u(2), uniform->variable.size - uniform->element);
         if (!count)
             return;
-        const std::size_t components = matrix ? 16U : 4U;
+        const std::size_t components = matrix ? 16U : vectors;
         std::vector<float> values(std::size_t { count } * components);
         const auto address = cpu.x[matrix ? 4 : 3];
         if (!address || !memory.copy_out(address, std::as_writable_bytes(std::span { values })))
