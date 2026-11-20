@@ -5,6 +5,7 @@
 #include "device_tree.hpp"
 
 #include "../mach/support.hpp"
+#include "foundation/display_geometry.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
 #include <algorithm>
@@ -200,12 +201,20 @@ void publish_firmware_device_tree_locked(
     std::vector<std::uint32_t> objects;
     objects.reserve(nodes.size());
     for (auto& node : nodes) {
-        // A restore payload contains placeholders for the loader's security
-        // and identity state. Only the runtime could publish those values.
         if (node.path == "IODeviceTree:/chosen" ||
             node.path.starts_with("IODeviceTree:/chosen/")) {
+            auto scale = node.properties.extract("display-scale");
+            // Publish the running panel's scale in the property the restore
+            // tree reserves. The remaining loader state stays private.
             std::erase_if(node.properties,
                 [](const auto& property) { return property.first != "name"; });
+            if (node.path == "IODeviceTree:/chosen" && !scale.empty() &&
+                scale.mapped().value.size() == sizeof(std::uint32_t)) {
+                mach_support::write_little_word(scale.mapped().value, 0,
+                    display_scale_factor(
+                        state.display_geometry, state.user_interface_geometry));
+                node.properties.insert(std::move(scale));
+            }
         }
         const auto parent = objects.empty() ? state.iokit_registry_root_object
                                             : objects[node.parent];
