@@ -142,6 +142,7 @@ inline constexpr std::uint32_t mobile_framebuffer_service_type = 0;
 inline constexpr std::uint32_t core_surface_root_service_type = 0;
 inline constexpr std::uint32_t power_root_service_type = 0;
 inline constexpr std::uint32_t generic_user_client_type = 0xffffffffU;
+inline constexpr std::uint32_t network_stack_service_type = 0U;
 
 // CoreSurface IDs are transport handles, not guest pointers. Keep the display
 // driver's reserved surface outside the IDs normally allocated at process

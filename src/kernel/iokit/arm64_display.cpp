@@ -345,6 +345,7 @@ namespace {
                kind == UserClient::Baseband ||
                kind == UserClient::HidEventService ||
                kind == UserClient::PowerRoot ||
+               kind == UserClient::NetworkStack ||
                (kind == UserClient::CoreSurface && state.arm64_display) ||
                (kind == UserClient::GraphicsAccelerator &&
                    state.graphics_accelerator ==
@@ -570,6 +571,13 @@ namespace {
             port_reply(state, request, id, 0, iokit_abi::unsupported);
             return;
         }
+        // The N51 IONetworkStackUserClient initializer requires the owning
+        // task's effective UID to be zero. IOService reports failed
+        // initialization as kIOReturnBadArgument.
+        if (kind == UserClient::NetworkStack && request.sender_uid != 0) {
+            port_reply(state, request, id, 0, iokit_abi::bad_argument);
+            return;
+        }
         if (!seatbelt::can_open_locked(state, process.pid, kind)) {
             port_reply(state, request, id, 0, iokit_abi::not_permitted);
             return;
@@ -612,6 +620,8 @@ namespace {
                            ? iokit_abi::power_root_service_type
                        : kind == UserClient::Baseband
                            ? baseband::arm64_connection_type
+                       : kind == UserClient::NetworkStack
+                           ? iokit_abi::network_stack_service_type
                            : iokit_abi::core_surface_root_service_type)) {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
             return;
@@ -1091,7 +1101,7 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         return true;
     }
     if (id == static_cast<std::uint32_t>(Routine::ServiceClose)) {
-        if (kind == UserClient::Baseband) {
+        if (kind == UserClient::Baseband || kind == UserClient::NetworkStack) {
             if (request.bytes.size() != message_header_size ||
                 is_complex(request)) {
                 status_reply(state, request, id, darwin::mig::bad_arguments);

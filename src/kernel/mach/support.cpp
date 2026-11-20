@@ -1038,9 +1038,17 @@ namespace mach_support {
     bool tracks_iokit_last_sender_locked(const KernelSharedState& state,
         std::uint32_t object)
     {
-        return state.iokit_interest_notifications.contains(object) ||
-               kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, object) ||
-               kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object) != nullptr;
+        if (state.iokit_interest_notifications.contains(object) ||
+            kernel_iokit::display::has_arm64_swap_waits_for_connection_locked(state, object) ||
+            kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object) != nullptr)
+            return true;
+        const auto connection = state.iokit_connections.find(object);
+        if (connection == state.iokit_connections.end() ||
+            connection->second.type != iokit_abi::network_stack_service_type)
+            return false;
+        const auto service = state.iokit_services.find(connection->second.service_port);
+        return service != state.iokit_services.end() &&
+            service->second.user_client_kind == KernelSharedState::IOKitUserClientKind::NetworkStack;
     }
 
     void release_unreferenced_iokit_object_locked(

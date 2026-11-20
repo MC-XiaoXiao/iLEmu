@@ -969,6 +969,7 @@ struct KernelSharedState {
         HidEventService,
         PowerRoot,
         Baseband,
+        NetworkStack,
     };
     struct IOKitService {
         std::string class_name;

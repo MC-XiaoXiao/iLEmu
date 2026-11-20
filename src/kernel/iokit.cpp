@@ -490,6 +490,8 @@ namespace {
             return "hid-event-service";
         case KernelSharedState::IOKitUserClientKind::PowerRoot:
             return "power-root";
+        case KernelSharedState::IOKitUserClientKind::NetworkStack:
+            return "network-stack";
         case KernelSharedState::IOKitUserClientKind::None:
             break;
         }
@@ -509,6 +511,7 @@ namespace {
                 .service_type;
         if (profile == KernelSharedState::IOKitUserClientKind::Generic ||
             profile == KernelSharedState::IOKitUserClientKind::Baseband ||
+            profile == KernelSharedState::IOKitUserClientKind::NetworkStack ||
             profile ==
                 KernelSharedState::IOKitUserClientKind::SerialMultiplexer ||
             profile == KernelSharedState::IOKitUserClientKind::AppleKeyStore ||
@@ -783,7 +786,7 @@ namespace {
             object, KernelSharedState::IOKitService {
                         std::string { io_network_stack_class }, { "IOService" },
                         { }, "IOService:/IONetworkStack", 0,
-                        KernelSharedState::IOKitUserClientKind::Generic });
+                        KernelSharedState::IOKitUserClientKind::NetworkStack });
         return object;
     }
 
