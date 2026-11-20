@@ -19,6 +19,12 @@ namespace kernel_iokit {
         const KernelSharedState& state, std::uint32_t object,
         std::string_view name, std::string_view plane = { },
         std::uint32_t options = 0);
+    struct RegistryPropertyBytes {
+        std::uint32_t status;
+        std::vector<std::byte> bytes;
+    };
+    RegistryPropertyBytes registry_property_bytes_locked(const KernelSharedState& state,
+        std::uint32_t object, std::string_view name, std::size_t capacity);
     struct SerializedRegistryProperties {
         std::vector<std::byte> bytes;
         std::size_t count;

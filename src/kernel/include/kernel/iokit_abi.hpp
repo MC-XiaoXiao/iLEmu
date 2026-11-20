@@ -119,6 +119,7 @@ constexpr bool is_mobile_framebuffer_power_selector(std::uint32_t selector)
 inline constexpr std::uint32_t success = 0;
 inline constexpr std::uint32_t error = 0xe00002bcU;
 inline constexpr std::uint32_t no_memory = 0xe00002bdU;
+inline constexpr std::uint32_t no_resources = 0xe00002beU;
 inline constexpr std::uint32_t ipc_error = 0xe00002bfU;
 inline constexpr std::uint32_t no_device = 0xe00002c0U;
 inline constexpr std::uint32_t not_found = 0xe00002f0U;

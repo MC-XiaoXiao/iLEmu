@@ -526,6 +526,42 @@ namespace {
         property_reply(state, request, id, std::move(contents));
     }
 
+    void read_property_bytes(KernelSharedState& state, Message& request,
+        std::uint32_t id, bool valid_entry)
+    {
+        constexpr auto arguments =
+            xnu::mig::device::io_registry_entry_get_property_bytes_arguments;
+        constexpr auto name_argument = arguments[1];
+        constexpr auto data_argument = arguments[2];
+        const auto name = notification_argument(request.bytes,
+            name_argument.request_count_offset, name_argument.wire_size);
+        const auto count_offset = name_argument.request_offset +
+                                  ((name.size() + 3U) & ~std::size_t { 3 });
+        if (is_complex(request) || name.empty() ||
+            request.bytes.size() != count_offset + word_size)
+            return status_reply(state, request, id, darwin::mig::bad_arguments);
+        if (!valid_entry)
+            return status_reply(state, request, id, iokit_abi::bad_argument);
+
+        const auto capacity = std::min(
+            read_little_word(request.bytes, count_offset), data_argument.wire_size);
+        const auto value = registry_property_bytes_locked(state,
+            request.destination, argument_string(name), capacity);
+        if (value.status != iokit_abi::success)
+            return status_reply(state, request, id, value.status);
+
+        constexpr auto prefix_words =
+            (data_argument.reply_offset - message_header_size) / word_size;
+        const auto count = static_cast<std::uint32_t>(value.bytes.size());
+        std::vector<std::uint32_t> payload(prefix_words + ((count + word_size - 1U) / word_size));
+        payload[1] = 1U;
+        payload[prefix_words - 1U] = count;
+        if (count != 0)
+            std::memcpy(payload.data() + prefix_words, value.bytes.data(), count);
+        static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
+            state, request, id, payload));
+    }
+
     void property_set_result(KernelSharedState& state, Message& request,
         std::uint32_t id, std::uint32_t result)
     {
@@ -988,13 +1024,15 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     const auto object = request.destination;
     constexpr auto all_properties =
         device_mig::id(device_mig::Routine::io_registry_entry_get_properties);
+    constexpr auto property_bytes =
+        device_mig::id(device_mig::Routine::io_registry_entry_get_property_bytes);
     constexpr auto options_object = mach_task_identity::initial_io_registry_options_name;
-    const bool connection = state.iokit_connections.contains(object);
-    if (seatbelt::reads_properties(id) &&
+    const bool registry_entry = seatbelt::reads_properties(id) &&
         (state.iokit_services.contains(object) ||
             object == state.iokit_registry_root_object ||
-            (id == all_properties && object == options_object)) &&
-        !seatbelt::can_read_locked(state, process.pid)) {
+            ((id == all_properties || id == property_bytes) && object == options_object));
+    const bool connection = state.iokit_connections.contains(object);
+    if (registry_entry && !seatbelt::can_read_locked(state, process.pid)) {
         status_reply(state, request, id, iokit_abi::not_permitted);
         return true;
     }
@@ -1007,6 +1045,10 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         } else {
             status_reply(state, request, id, iokit_abi::bad_argument);
         }
+        return true;
+    }
+    if (id == property_bytes) {
+        read_property_bytes(state, request, id, registry_entry);
         return true;
     }
     if (id == device_mig::id(device_mig::Routine::io_registry_entry_get_path)) {

@@ -23,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -442,6 +443,31 @@ namespace {
         auto serialized = serialize_dictionary_xml(properties, identifier);
         serialized.push_back('\0');
         return bytes_from_string(serialized);
+    }
+
+    template<class Transform>
+    auto read_registry_property_locked(const KernelSharedState& state,
+        std::uint32_t object, const std::string& name, Transform transform)
+    {
+        using Property = KernelSharedState::IOKitRegistryProperty;
+        using Result = std::optional<std::invoke_result_t<Transform, const Property&>>;
+        const auto read = [&](const auto& properties) -> Result {
+            const auto property = properties.find(name);
+            if (property == properties.end())
+                return std::nullopt;
+            return transform(property->second);
+        };
+        if (object == state.iokit_registry_root_object) {
+            if (auto value = read(registry_root_properties(state)))
+                return value;
+        }
+        if (object == mach_task_identity::initial_io_registry_options_name) {
+            if (auto value = read(registry_options_properties(state)))
+                return value;
+        }
+        const auto service = state.iokit_services.find(object);
+        return service == state.iokit_services.end()
+            ? Result { } : read(service->second.properties);
     }
 
     bool trace_repeated_call(std::uint64_t count)
@@ -1196,11 +1222,6 @@ std::vector<std::byte> kernel_iokit::serialize_registry_property_locked(
     constexpr std::uint32_t iterate_recursively = 1U;
     constexpr std::uint32_t iterate_parents = 2U;
     const std::string key { name };
-    const auto property = [&key](const auto& properties) {
-        const auto found = properties.find(key);
-        return found == properties.end() ? std::vector<std::byte> { }
-                                         : serialize_property(found->second);
-    };
     const auto belongs_to_plane = [&](std::uint32_t entry,
                                       const auto& service) {
         if (entry == state.iokit_registry_root_object)
@@ -1218,22 +1239,9 @@ std::vector<std::byte> kernel_iokit::serialize_registry_property_locked(
         pending.pop_back();
         if (!visited.insert(current).second)
             continue;
-        if (current == state.iokit_registry_root_object) {
-            auto value = property(registry_root_properties(state));
-            if (!value.empty())
-                return value;
-        }
-        if (current == mach_task_identity::initial_io_registry_options_name) {
-            auto value = property(registry_options_properties(state));
-            if (!value.empty())
-                return value;
-        }
+        if (auto value = read_registry_property_locked(state, current, key, serialize_property))
+            return std::move(*value);
         const auto service = state.iokit_services.find(current);
-        if (service != state.iokit_services.end()) {
-            auto value = property(service->second.properties);
-            if (!value.empty())
-                return value;
-        }
         if ((options & iterate_recursively) == 0 || plane.empty() ||
             (service != state.iokit_services.end() &&
                 !belongs_to_plane(current, service->second)))
@@ -1259,6 +1267,47 @@ std::vector<std::byte> kernel_iokit::serialize_registry_property_locked(
         }
     }
     return { };
+}
+
+kernel_iokit::RegistryPropertyBytes kernel_iokit::registry_property_bytes_locked(
+    const KernelSharedState& state, std::uint32_t object,
+    std::string_view name, std::size_t capacity)
+{
+    const auto convert = [capacity](const auto& property) -> RegistryPropertyBytes {
+        using Kind = KernelSharedState::IOKitRegistryProperty::Kind;
+        auto value = std::span<const std::byte> { property.value };
+        const bool string = property.kind == Kind::String;
+        switch (property.kind) {
+        case Kind::Boolean: {
+            static constexpr char yes[] = "Yes";
+            static constexpr char no[] = "No";
+            value = !value.empty() && value.front() != std::byte { }
+                ? std::as_bytes(std::span<const char> { yes })
+                : std::as_bytes(std::span<const char> { no });
+            break;
+        }
+        case Kind::String:
+            value = value.first(static_cast<std::size_t>(
+                std::ranges::find(value, std::byte { }) - value.begin()));
+            break;
+        case Kind::Data:
+        case Kind::Number:
+            break;
+        case Kind::Array:
+        case Kind::Dictionary:
+            return { iokit_abi::bad_argument, { } };
+        }
+        if (value.size() > capacity || (string && value.size() == capacity))
+            return { iokit_abi::ipc_error, { } };
+        RegistryPropertyBytes result { iokit_abi::success, { value.begin(), value.end() } };
+        if (string)
+            result.bytes.push_back(std::byte { });
+        return result;
+    };
+    auto result = read_registry_property_locked(state, object, std::string { name }, convert);
+    if (!result)
+        return { iokit_abi::no_resources, { } };
+    return std::move(*result);
 }
 
 std::optional<kernel_iokit::SerializedRegistryProperties>
