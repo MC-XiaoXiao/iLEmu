@@ -134,6 +134,9 @@ inline constexpr std::uint32_t aborted = 0xe00002ebU;
 // A zero busy count means the modeled I/O service tree has completed all
 // outstanding start/stop transitions.
 inline constexpr std::uint32_t service_busy_state_quiet = 0;
+// Registry publication completes the register, match, first-publish and
+// first-match stages before a modeled IOService becomes visible.
+inline constexpr std::uint32_t published_service_state = 0x1e;
 
 inline constexpr std::uint32_t mobile_framebuffer_service_type = 0;
 inline constexpr std::uint32_t core_surface_root_service_type = 0;

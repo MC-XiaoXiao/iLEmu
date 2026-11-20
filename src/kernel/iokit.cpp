@@ -2331,12 +2331,8 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         // registry entry. All services exposed by the modeled registry have
         // completed registration, matching, publication, and first-match
         // notification before they can be returned to a client.
-        constexpr std::uint64_t registered = 1ULL << 1U;
-        constexpr std::uint64_t matched = 1ULL << 2U;
-        constexpr std::uint64_t first_publish = 1ULL << 3U;
-        constexpr std::uint64_t first_match = 1ULL << 4U;
         constexpr std::uint64_t active_state =
-            registered | matched | first_publish | first_match;
+            iokit_abi::published_service_state;
         const bool busy_accounting =
             (shared_state.darwin_version >= DarwinGeneration::IphoneOs3);
         const std::uint32_t reply_size = busy_accounting ? 56U : 44U;

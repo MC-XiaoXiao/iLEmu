@@ -165,7 +165,7 @@ namespace {
 
     void register_interest(KernelSharedState& state,
         const ProcessContext& process, Message& request, std::uint32_t id,
-        const KernelSharedState::IOKitService& service)
+        bool service_plane)
     {
         // Stock 11A470a's io_service_add_interest_notification_64 has one
         // wake port, an inline interest string and packed 64-bit references.
@@ -199,7 +199,7 @@ namespace {
             "IOGeneralInterest", "IOBusyInterest", "IOAppPowerStateInterest",
             "IOConsoleSecurityInterest", "IOPriorityPowerStateInterest"
         };
-        if (service.registry_path.starts_with("IODeviceTree:") ||
+        if (!service_plane ||
             std::ranges::find(supported_interests, interest) ==
                 supported_interests.end())
             return status_reply(state, request, id, iokit_abi::unsupported);
@@ -309,6 +309,11 @@ namespace {
             return status_reply(state, request, id, iokit_abi::not_privileged);
 
         const auto name = argument_string(path);
+        if (name == "IOService:/") {
+            static_cast<void>(
+                port_reply(state, request, id, state.iokit_registry_root_object));
+            return;
+        }
         auto object = find_registry_path_locked(state, name);
         if (object == 0 && name == power_root_path)
             object = ensure_power_root_service_locked(state);
@@ -983,6 +988,40 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     constexpr auto recursive_property = device_mig::id(
         device_mig::Routine::io_registry_entry_get_property_recursively);
     const auto service = state.iokit_services.find(object);
+    const bool service_plane = object == state.iokit_registry_root_object ||
+        (service != state.iokit_services.end() &&
+            !service->second.registry_path.starts_with("IODeviceTree:"));
+    const bool includes_state =
+        id == device_mig::id(device_mig::Routine::io_service_get_state);
+    if (id == static_cast<std::uint32_t>(Routine::ServiceGetBusyState) ||
+        includes_state) {
+        if (request.bytes.size() != message_header_size || is_complex(request))
+            status_reply(state, request, id, darwin::mig::bad_arguments);
+        else if (!service_plane)
+            status_reply(state, request, id, iokit_abi::bad_argument);
+        else {
+            // Registry publication here completes synchronously, so there is
+            // no outstanding match work or initial busy-state transition.
+            const std::array busy { 0U, 1U, iokit_abi::success,
+                iokit_abi::service_busy_state_quiet };
+            // N51's two BusyState wrappers call io_service_get_state, with
+            // the 64-bit state and time words packed at four-byte alignment.
+            const std::array state_and_time { 0U, 1U, iokit_abi::success,
+                iokit_abi::published_service_state, 0U,
+                iokit_abi::service_busy_state_quiet, 0U, 0U };
+            static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
+                state, request, id,
+                includes_state ? std::span<const std::uint32_t> { state_and_time }
+                               : std::span<const std::uint32_t> { busy }));
+        }
+        return true;
+    }
+    if (id == interest_notification_lp64 &&
+        (object == state.iokit_registry_root_object ||
+            service != state.iokit_services.end())) {
+        register_interest(state, process, request, id, service_plane);
+        return true;
+    }
     if ((id == property || id == recursive_property) &&
         (service != state.iokit_services.end() ||
             object == state.iokit_registry_root_object)) {
@@ -998,10 +1037,6 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             static_cast<std::uint32_t>(Routine::RegistryEntrySetProperties)) {
             set_registry_properties(
                 state, process, request, id, service->second);
-            return true;
-        }
-        if (id == interest_notification_lp64) {
-            register_interest(state, process, request, id, service->second);
             return true;
         }
         if (id == device_mig::id(
