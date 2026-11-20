@@ -674,6 +674,18 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
             context.parameters.insert_or_assign(parameter, *priority);
         return 0;
     }
+    if (parameter == eagl_gli::framebuffer_swap_signal) {
+        std::array<std::uint32_t, 3> words;
+        if (!memory.copy_out(values, std::as_writable_bytes(std::span { words })))
+            return bad_address;
+        if (!kernel)
+            return bad_value;
+        // The host-call gate lets GLI resume only after earlier draw work
+        // has completed and its IOSurface writeback is visible.
+        std::lock_guard lock(kernel->mach_mutex);
+        return kernel_iokit::display::signal_arm64_swap_locked(
+            *kernel, words[0], words[1], words[2]) == 0 ? 0 : bad_value;
+    }
     if (parameter == eagl_gli::iosurface_orientation) {
         const auto target = memory.read32(values);
         if (!target)

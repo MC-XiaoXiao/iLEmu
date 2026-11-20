@@ -687,10 +687,12 @@ void close_connection_locked(
             registration->second.registration_generation);
     }
     state.iokit_display_vsync.erase(connection_object);
-    const auto closed = state.iokit_display_connections.extract(connection_object);
+    state.iokit_display_connections.erase(connection_object);
     cancel_arm64_swap_waits_locked(state, connection_object);
-    if (!closed.empty() && closed.mapped().pending_swap_token != 0)
+    if (state.arm64_display) {
+        state.arm64_display->cancel_queued_swaps(connection_object);
         complete_arm64_swap_waits_locked(state);
+    }
 }
 
 } // namespace ilemu::kernel_iokit::display

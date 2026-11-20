@@ -807,15 +807,14 @@ namespace {
         const auto mode = flags & ~nonblocking;
         switch (mode) {
         case 0: // Wait until the specified swap has left scanout.
-            if (!display::arm64_swap_is_live_locked(state, token))
-                return iokit_abi::success;
-            if (poll)
-                return iokit_abi::busy;
-            return std::nullopt;
         case 1: // Wait for the specified submitted swap.
-        case 2: // Drain all submitted swaps.
-            // SwapEnd completes composition and scanout before replying.
-            return iokit_abi::success;
+        case 2: { // Drain all submitted swaps.
+            using Kind = Arm64DisplayResources::SwapWaitKind;
+            if (!display::arm64_swap_wait_pending_locked(
+                    state, static_cast<Kind>(mode), token))
+                return iokit_abi::success;
+            return poll ? std::optional { iokit_abi::busy } : std::nullopt;
+        }
         case 3:
         case 4: {
             // The N51 driver checks the panel power state after any active
@@ -862,8 +861,9 @@ namespace {
             if (!no_inputs || request.scalar_output_capacity < 1)
                 return error(iokit_abi::bad_argument);
             const auto token = state.arm64_display->next_swap_token();
-            auto& pending = state.iokit_display_connections[connection].pending_swap_token;
-            if (std::exchange(pending, token) != 0)
+            auto& swap = state.iokit_display_connections[connection];
+            swap.signaled_swap_layers = 0;
+            if (std::exchange(swap.pending_swap_token, token) != 0)
                 display::complete_arm64_swap_waits_locked(state);
             return display::MethodResult { iokit_abi::success, { token }, { } };
         }
@@ -880,13 +880,26 @@ namespace {
                     current->second.pending_swap_token)
                 return error(iokit_abi::bad_argument);
             const auto result = state.arm64_display->submit_swap(
-                process.pid, request.inband_input);
+                process.pid, connection, request.inband_input,
+                current->second.signaled_swap_layers);
             if (result == iokit_abi::success) {
                 current->second.pending_swap_token = 0;
+                current->second.signaled_swap_layers = 0;
                 display::complete_arm64_swap_waits_locked(state);
             }
             return error(result);
         }
+        case Selector::SwapSignal:
+            if (request.scalar_input_count != 2 || !request.inband_input.empty() ||
+                request.scalar_output_capacity != 0 || request.inband_output_capacity != 0 ||
+                request.scalar_input[0] > std::numeric_limits<std::uint32_t>::max() ||
+                request.scalar_input[1] > std::numeric_limits<std::uint32_t>::max()) {
+                return error(iokit_abi::bad_argument);
+            }
+            return error(display::signal_arm64_swap_locked(state,
+                state.iokit_connections.at(connection).service_port,
+                static_cast<std::uint32_t>(request.scalar_input[0]),
+                static_cast<std::uint32_t>(request.scalar_input[1])));
         case Selector::GetDotPitch: {
             if (!no_inputs || request.scalar_output_capacity < 1)
                 return error(iokit_abi::bad_argument);
@@ -1012,8 +1025,11 @@ namespace {
             if (main && state.arm64_display && request->selector == swap_wait) {
                 const auto status = wait_framebuffer_swap(state, *request);
                 if (!status) {
+                    const auto mode = static_cast<Arm64DisplayResources::SwapWaitKind>(
+                        static_cast<std::uint32_t>(request->scalar_input[1]));
                     display::defer_arm64_swap_wait_locked(state, message,
                         static_cast<std::uint32_t>(request->scalar_input[0]),
+                        mode,
                         static_cast<std::uint32_t>(request->scalar_input[2]));
                     return;
                 }

@@ -63,10 +63,20 @@ namespace {
 
 } // namespace
 
-bool arm64_swap_is_live_locked(const KernelSharedState& state, std::uint32_t token)
+bool arm64_swap_wait_pending_locked(const KernelSharedState& state,
+    Arm64DisplayResources::SwapWaitKind kind, std::uint32_t token)
 {
-    if (token == 0 || !state.arm64_display ||
+    using Kind = Arm64DisplayResources::SwapWaitKind;
+    if (!state.arm64_display ||
         !state.arm64_display->display().powered_on())
+        return false;
+    if (kind == Kind::Drain)
+        return state.arm64_display->has_queued_swap(std::nullopt);
+    if (token == 0)
+        return false;
+    if (state.arm64_display->has_queued_swap(token))
+        return true;
+    if (kind == Kind::Submission)
         return false;
     if (state.arm64_display->current_swap_token() == token)
         return true;
@@ -77,7 +87,8 @@ bool arm64_swap_is_live_locked(const KernelSharedState& state, std::uint32_t tok
 }
 
 void defer_arm64_swap_wait_locked(KernelSharedState& state, Message& request,
-    std::uint32_t token, std::uint32_t timeout_ms)
+    std::uint32_t token, Arm64DisplayResources::SwapWaitKind kind,
+    std::uint32_t timeout_ms)
 {
     if (!request.reply_object || !request.reply_right ||
         !state.mach_port_objects.contains(*request.reply_object) ||
@@ -97,7 +108,7 @@ void defer_arm64_swap_wait_locked(KernelSharedState& state, Message& request,
     }
     auto& waits = state.arm64_display->swap_waits();
     try {
-        waits.pending.push_back({ request.destination, token, deadline,
+        waits.pending.push_back({ request.destination, token, kind, deadline,
             *request.reply_object, *request.reply_right });
     } catch (const std::bad_alloc&) {
         reply_locked(state, request, iokit_abi::no_memory);
@@ -116,8 +127,29 @@ void defer_arm64_swap_wait_locked(KernelSharedState& state, Message& request,
 void complete_arm64_swap_waits_locked(KernelSharedState& state)
 {
     finish_matching_locked(state, [&](const SwapWait& wait) {
-        return !arm64_swap_is_live_locked(state, wait.token);
+        return !arm64_swap_wait_pending_locked(state, wait.kind, wait.token);
     }, iokit_abi::success);
+}
+
+std::uint32_t signal_arm64_swap_locked(KernelSharedState& state,
+    std::uint32_t display_service, std::uint32_t token, std::uint32_t layer)
+{
+    if (!state.arm64_display || display_service == 0 ||
+        display_service != state.mobile_framebuffer_service || layer >= 4)
+        return iokit_abi::bad_argument;
+    if (const auto status = state.arm64_display->signal_queued_swap(token, layer)) {
+        complete_arm64_swap_waits_locked(state);
+        return *status;
+    }
+    if (token != 0) {
+        for (auto& [connection, swap] : state.iokit_display_connections) {
+            if (swap.pending_swap_token == token) {
+                swap.signaled_swap_layers |= 1U << layer;
+                return iokit_abi::success;
+            }
+        }
+    }
+    return iokit_abi::error;
 }
 
 std::optional<std::uint64_t> next_arm64_swap_wait_deadline_locked(

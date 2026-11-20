@@ -13,7 +13,7 @@
 #include <map>
 #include <optional>
 
-namespace xnu::ipc {
+namespace ilemu::xnu::ipc {
 enum class Right : std::uint32_t;
 }
 
@@ -25,9 +25,11 @@ class AddressSpace64;
 // maps the same backing pages at an address in its own task.
 class Arm64DisplayResources {
 public:
+    enum class SwapWaitKind : std::uint32_t { Retirement = 0, Submission = 1, Drain = 2 };
     struct SwapWait {
         std::uint32_t connection;
         std::uint32_t token;
+        SwapWaitKind kind;
         std::optional<std::uint64_t> deadline;
         std::uint32_t reply_object;
         xnu::ipc::Right reply_right;
@@ -72,7 +74,12 @@ public:
         std::span<const std::byte> input, std::uint32_t scalar_output_capacity,
         std::uint32_t output_capacity);
     [[nodiscard]] std::uint32_t submit_swap(
-        std::uint32_t pid, std::span<const std::byte> packet);
+        std::uint32_t pid, std::uint32_t connection, std::span<const std::byte> packet,
+        std::uint32_t signaled_layers);
+    [[nodiscard]] std::optional<std::uint32_t> signal_queued_swap(
+        std::uint32_t token, std::uint32_t layer);
+    [[nodiscard]] bool has_queued_swap(std::optional<std::uint32_t> token) const;
+    void cancel_queued_swaps(std::uint32_t connection);
     [[nodiscard]] bool has_surface_client(std::uint32_t pid,
         std::uint32_t connection) const;
     void close_surface_client(
@@ -110,6 +117,15 @@ private:
         FramebufferRectangle source;
         FramebufferRectangle destination;
     };
+    struct Swap {
+        std::uint32_t pid;
+        std::uint32_t connection;
+        std::uint32_t token;
+        std::uint32_t enabled;
+        std::uint32_t completed;
+        std::uint32_t background;
+        std::array<Layer, 4> layers;
+    };
     using Client = std::pair<std::uint32_t, std::uint32_t>;
 
     kernel_iokit::display::MethodResult create_surface(AddressSpace64& memory,
@@ -121,6 +137,8 @@ private:
     std::uint32_t change_surface_use(Client client, std::uint32_t id, bool increment);
     [[nodiscard]] bool may_access_surface(
         std::uint32_t pid, std::uint32_t id) const;
+    std::uint32_t present_swap(const Swap& swap);
+    std::uint32_t present_ready_swaps();
 
     DisplayState display_;
     SurfaceStore surfaces_;
@@ -134,6 +152,7 @@ private:
     std::uint32_t background_argb_ { 0xff000000 };
     SwapWaits swap_waits_;
     std::map<Client, std::map<std::uint32_t, SurfaceUse>> uses_;
+    std::list<Swap> queued_swaps_;
 };
 
 } // namespace ilemu

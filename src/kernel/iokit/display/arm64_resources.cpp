@@ -7,9 +7,11 @@
 #include "foundation/address_space64.hpp"
 #include "graphics/surface_transport_abi.hpp"
 #include "kernel/iokit_abi.hpp"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <limits>
+#include <new>
 #include <string>
 #ifdef ILEMU_HAS_LIBPLIST
 #include <plist/plist.h>
@@ -33,6 +35,8 @@ namespace {
     constexpr std::uint32_t native_offset_alignment = 64;
     constexpr std::uint32_t native_read_only = 1;
     constexpr std::uint32_t no_ycbcr_matrix = 0;
+    constexpr std::uint32_t swap_layer_mask = 0x0f;
+    constexpr std::uint32_t swap_background_bit = 0x80000000;
 
     std::uint32_t read_word(
         std::span<const std::byte> bytes, std::size_t offset)
@@ -249,8 +253,10 @@ std::uint32_t Arm64DisplayResources::next_swap_token() noexcept
 
 void Arm64DisplayResources::set_powered_on(bool powered_on)
 {
-    if (!powered_on)
+    if (!powered_on) {
         current_swap_token_.reset();
+        queued_swaps_.clear();
+    }
     display_.set_powered_on(powered_on);
 }
 
@@ -712,7 +718,9 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
 }
 
 std::uint32_t Arm64DisplayResources::submit_swap(
-    std::uint32_t pid, std::span<const std::byte> packet)
+    std::uint32_t pid, std::uint32_t connection, std::span<const std::byte> packet,
+    std::uint32_t signaled_layers)
+try
 {
     // N51 SwapBegin clears the working packet. SwapSetLayer marks only the
     // planes supplied by this transaction, so keep previously submitted planes
@@ -722,14 +730,18 @@ std::uint32_t Arm64DisplayResources::submit_swap(
     constexpr std::size_t surface_ids = 0x1c;
     constexpr std::size_t source_rectangles = 0x2c;
     constexpr std::size_t destination_rectangles = 0xcc;
-    constexpr std::size_t changed_planes = 0x10c;
+    constexpr std::size_t enabled_planes = 0x10c;
+    constexpr std::size_t completed_planes = 0x110;
     constexpr std::size_t background_color = 0x114;
     constexpr std::size_t transforms = 0x11c;
-    constexpr std::uint32_t plane_mask = 0x0f;
-    constexpr std::uint32_t background_bit = 0x80000000;
-    const auto changed = read_word(packet, changed_planes);
-    if ((changed & (plane_mask | background_bit)) == 0)
+    const auto enabled = read_word(packet, enabled_planes) &
+        (swap_layer_mask | swap_background_bit);
+    if (enabled == 0)
         return abi::success;
+    Swap swap { pid, connection, read_word(packet, 0x18), enabled,
+        (read_word(packet, completed_planes) | signaled_layers | swap_background_bit) &
+            enabled,
+        read_word(packet, background_color), { } };
 
     const auto read_rect = [&](std::size_t offset) {
         const auto value = [&](std::size_t position) {
@@ -740,16 +752,16 @@ std::uint32_t Arm64DisplayResources::submit_swap(
             value(offset), value(offset + 4), value(offset + 8), value(offset + 12)
         };
     };
-    auto layers = layers_;
-    for (std::size_t index = 0; index < layers.size(); ++index) {
-        if ((changed & (1U << index)) == 0)
+    for (std::size_t index = 0; index < swap.layers.size(); ++index) {
+        const auto bit = 1U << index;
+        if ((enabled & bit) == 0)
             continue;
         const auto id = read_word(packet, surface_ids + index * 4U);
         const auto source = read_rect(source_rectangles + index * 16U);
         const auto destination = read_rect(destination_rectangles + index * 16U);
         if (id == 0 || source.width == 0 || source.height == 0 ||
             destination.width == 0 || destination.height == 0) {
-            layers[index] = { };
+            swap.completed |= bit;
             continue;
         }
         if (source.width < 0 || source.height < 0 ||
@@ -762,14 +774,76 @@ std::uint32_t Arm64DisplayResources::submit_swap(
             return abi::not_found;
         if (!surface_is_32bit(pages->mapping.metadata.pixel_format))
             return abi::unsupported;
-        layers[index] = {
+        swap.layers[index] = {
             std::make_shared<SurfaceStore::SharedPages>(std::move(*pages)),
             source, destination
         };
     }
+    if (queued_swaps_.empty() && swap.completed == swap.enabled)
+        return present_swap(swap);
+
+    queued_swaps_.push_back(std::move(swap));
+    return abi::success;
+} catch (const std::bad_alloc&) {
+    return abi::no_memory;
+}
+
+std::optional<std::uint32_t> Arm64DisplayResources::signal_queued_swap(
+    std::uint32_t token, std::uint32_t layer)
+{
+    if (layer >= layers_.size())
+        return abi::bad_argument;
+    const auto swap = std::ranges::find(queued_swaps_, token, &Swap::token);
+    if (swap == queued_swaps_.end())
+        return std::nullopt;
+    const auto bit = 1U << layer;
+    if ((swap->enabled & bit) == 0)
+        return abi::bad_argument;
+    swap->completed |= bit;
+    return present_ready_swaps();
+}
+
+bool Arm64DisplayResources::has_queued_swap(std::optional<std::uint32_t> token) const
+{
+    return token ? std::ranges::find(queued_swaps_, *token, &Swap::token) !=
+                       queued_swaps_.end()
+                 : !queued_swaps_.empty();
+}
+
+void Arm64DisplayResources::cancel_queued_swaps(std::uint32_t connection)
+{
+    if (std::erase_if(queued_swaps_, [connection](const Swap& swap) {
+            return swap.connection == connection;
+        }) != 0) {
+        static_cast<void>(present_ready_swaps());
+    }
+}
+
+std::uint32_t Arm64DisplayResources::present_ready_swaps()
+{
+    auto status = abi::success;
+    while (!queued_swaps_.empty() &&
+           queued_swaps_.front().completed == queued_swaps_.front().enabled) {
+        auto swap = std::move(queued_swaps_.front());
+        queued_swaps_.pop_front();
+        const auto result = present_swap(swap);
+        if (status == abi::success)
+            status = result;
+    }
+    return status;
+}
+
+std::uint32_t Arm64DisplayResources::present_swap(const Swap& swap)
+try
+{
+    auto layers = layers_;
+    for (std::size_t index = 0; index < layers.size(); ++index) {
+        if ((swap.enabled & (1U << index)) != 0)
+            layers[index] = swap.layers[index];
+    }
     auto background = background_argb_;
-    if ((changed & background_bit) != 0) {
-        const auto abgr = read_word(packet, background_color);
+    if ((swap.enabled & swap_background_bit) != 0) {
+        const auto abgr = swap.background;
         background = (abgr & 0xff00ff00U) | ((abgr & 0xffU) << 16U) |
                      ((abgr >> 16U) & 0xffU);
     }
@@ -787,11 +861,13 @@ std::uint32_t Arm64DisplayResources::submit_swap(
     }
     layers_ = std::move(layers);
     background_argb_ = background;
-    display_.replace_pixels(std::move(pixels), pid);
-    display_.present(pid);
+    display_.replace_pixels(std::move(pixels), swap.pid);
+    display_.present(swap.pid);
     if (display_.powered_on())
-        current_swap_token_ = read_word(packet, 0x18);
+        current_swap_token_ = swap.token;
     return abi::success;
+} catch (const std::bad_alloc&) {
+    return abi::no_memory;
 }
 
 bool Arm64DisplayResources::has_surface_client(
