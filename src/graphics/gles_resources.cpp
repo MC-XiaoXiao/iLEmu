@@ -13,10 +13,12 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "foundation/address_space.hpp"
+#include "foundation/address_space64.hpp"
 #include "graphics/gles_abi.hpp"
 #include "graphics/gles_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
@@ -136,12 +138,6 @@ namespace {
         return (alpha_value << 24U) | (red << 16U) | (green << 8U) | blue;
     }
 
-    bool valid_alignment(std::uint32_t alignment)
-    {
-        return alignment == 1 || alignment == 2 || alignment == 4 ||
-               alignment == 8;
-    }
-
     std::optional<std::uint32_t> bitmap_backing_row_bytes(
         const AddressSpace& memory, std::uint32_t pixels,
         std::uint32_t width, std::uint32_t height,
@@ -166,13 +162,15 @@ namespace {
         return row_bytes;
     }
 
-    std::optional<std::vector<std::uint32_t>> decode_image(AddressSpace& memory,
+    template <typename Memory, typename Address>
+    std::optional<std::vector<std::uint32_t>> decode_image(Memory& memory,
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
-        std::uint32_t type, std::uint32_t pixels, const GlesPixelUnpack& unpack,
+        std::uint32_t type, Address pixels, const GlesPixelUnpack& unpack,
         GlesClientBitmapProfile client_bitmap_profile)
     {
+        constexpr bool legacy = std::is_same_v<Memory, AddressSpace>;
         const auto layout = pixel_layout(format, type);
-        if (!layout || !valid_alignment(unpack.alignment))
+        if (!layout || !valid_gles_pixel_alignment(unpack.alignment))
             return std::nullopt;
         std::vector<std::uint32_t> result(
             static_cast<std::size_t>(width) * height, 0);
@@ -184,13 +182,14 @@ namespace {
             unpack.row_length != 0U ? unpack.row_length : width;
         const auto source_row_bytes =
             static_cast<std::uint64_t>(row_length) * layout->bytes_per_pixel;
-        const auto backing_row_bytes =
-            unpack.row_bytes == 0U && unpack.row_length == 0U &&
-                    unpack.skip_rows == 0U && unpack.skip_pixels == 0U &&
-                    row_bytes <= std::numeric_limits<std::uint32_t>::max()
-                ? bitmap_backing_row_bytes(memory, pixels, width, height,
-                      static_cast<std::uint32_t>(row_bytes))
-                : std::nullopt;
+        std::optional<std::uint32_t> backing_row_bytes;
+        if constexpr (legacy) {
+            if (unpack.row_bytes == 0U && unpack.row_length == 0U &&
+                unpack.skip_rows == 0U && unpack.skip_pixels == 0U &&
+                row_bytes <= std::numeric_limits<std::uint32_t>::max())
+                backing_row_bytes = bitmap_backing_row_bytes(memory, pixels,
+                    width, height, static_cast<std::uint32_t>(row_bytes));
+        }
         // The SGX543 client bitmap path aligns alpha and luminance/alpha
         // rows to 32 bytes. The alignment is in bytes, independent of the
         // number of components in each pixel.
@@ -216,31 +215,43 @@ namespace {
                           ~static_cast<std::uint64_t>(source_alignment - 1U);
         if (stride > gles_abi::maximum_resource_bytes)
             return std::nullopt;
-        const auto start = static_cast<std::uint64_t>(pixels) +
-                           stride * unpack.skip_rows +
-                           static_cast<std::uint64_t>(unpack.skip_pixels) *
-                               layout->bytes_per_pixel;
+        const auto skipped = stride * unpack.skip_rows +
+            std::uint64_t { unpack.skip_pixels } * layout->bytes_per_pixel;
         const auto total = stride * (height - 1U) + row_bytes;
-        if (total > gles_abi::maximum_resource_bytes ||
-            start > std::numeric_limits<std::uint32_t>::max() ||
-            start + total > static_cast<std::uint64_t>(
-                                std::numeric_limits<std::uint32_t>::max()) +
-                                1U) {
+        constexpr auto last_address = std::numeric_limits<Address>::max();
+        if (total > gles_abi::maximum_resource_bytes || skipped > last_address - pixels)
             return std::nullopt;
+        const auto start = std::uint64_t { pixels } + skipped;
+        if (total - 1U > last_address - start)
+            return std::nullopt;
+
+        std::vector<std::byte> source;
+        if constexpr (legacy) {
+            auto contents = memory.read_bytes(static_cast<Address>(start),
+                static_cast<std::size_t>(total));
+            if (!contents)
+                return std::nullopt;
+            source = std::move(*contents);
+        } else {
+            // A client's padding or skipped columns need not be resident.
+            source.resize(static_cast<std::size_t>(row_bytes));
         }
-        const auto source = memory.read_bytes(
-            static_cast<std::uint32_t>(start), static_cast<std::size_t>(total));
-        if (!source)
-            return std::nullopt;
         for (std::uint32_t y = 0; y < height; ++y) {
+            const auto offset = static_cast<std::size_t>(y * stride);
+            std::span<const std::byte> row { source };
+            if constexpr (legacy) {
+                row = row.subspan(offset, static_cast<std::size_t>(row_bytes));
+            } else if (!memory.copy_out(start + offset, source)) {
+                return std::nullopt;
+            }
             for (std::uint32_t x = 0; x < width; ++x) {
-                const auto offset = static_cast<std::size_t>(
-                    static_cast<std::uint64_t>(y) * stride +
-                    static_cast<std::uint64_t>(x) * layout->bytes_per_pixel);
-                result[static_cast<std::size_t>(y) * width + x] =
-                    decode_pixel(std::span<const std::byte> { *source }.subspan(
-                                     offset, layout->bytes_per_pixel),
-                        format, type);
+                const auto pixel = decode_pixel(row.subspan(
+                    std::size_t { x } * layout->bytes_per_pixel, layout->bytes_per_pixel),
+                    format, type);
+                // The ES2 shader samples zero RGB from alpha-only storage.
+                // Keep the legacy fixed-function mask's white RGB expansion.
+                result[std::size_t { y } * width + x] =
+                    !legacy && format == gles_abi::alpha ? pixel & 0xff000000U : pixel;
             }
         }
         return result;
@@ -683,6 +694,38 @@ namespace {
     }
 
 } // namespace
+
+std::uint32_t unpack_gles_texture_2d(AddressSpace64& memory,
+    std::uint32_t width, std::uint32_t height, std::uint32_t internal_format,
+    std::uint32_t format, std::uint32_t type, std::uint64_t pixels,
+    const GlesPixelUnpack& unpack, std::vector<std::uint32_t>& result)
+{
+    using namespace gles_abi;
+    const auto base_format = [](std::uint32_t value) {
+        return value == alpha || value == luminance || value == luminance_alpha ||
+            value == rgb || value == rgba;
+    };
+    if ((format != bgra_apple && !base_format(format)) ||
+        (type != unsigned_byte && type != unsigned_short_5_6_5 &&
+            type != unsigned_short_4_4_4_4 && type != unsigned_short_5_5_5_1) ||
+        internal_format == bgra_apple)
+        return invalid_enum;
+    if (!base_format(internal_format) || width > maximum_texture_dimension ||
+        height > maximum_texture_dimension ||
+        std::uint64_t { width } * height * sizeof(std::uint32_t) > maximum_resource_bytes)
+        return invalid_value;
+    // APPLE_texture_format_BGRA8888 accepts BGRA bytes for RGBA storage.
+    if (internal_format != (format == bgra_apple ? rgba : format) ||
+        !pixel_layout(format, type))
+        return invalid_operation;
+    auto decoded = decode_image(memory, width, height, format, type, pixels,
+        unpack, GlesClientBitmapProfile::Standard);
+    if (!decoded)
+        return invalid_value;
+    result = std::move(*decoded);
+    return no_error;
+}
+
 
 std::uint64_t GlesResourceStore::allocate_texture_revision()
 {

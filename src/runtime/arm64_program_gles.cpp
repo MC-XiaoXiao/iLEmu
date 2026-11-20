@@ -254,38 +254,37 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
     auto* program = objects.program(name);
     switch (operation) {
     case Gl::TexImage2D: {
-        if (u(1) != texture_2d || u(3) != rgba || u(7) != rgba)
+        if (u(1) != texture_2d)
             return error(invalid_enum);
         if (i(2) != 0 || i(6) != 0 || i(4) < 0 || i(5) < 0 ||
             u(4) > maximum_texture_dimension || u(5) > maximum_texture_dimension)
             return error(invalid_value);
+        // Context-first AAPCS64 places GLenum type and the LP64 client
+        // pointer in separately aligned stack slots after X0-X7.
         if (cpu.sp > AddressSpace64::user_address_end - 16U)
             return error(invalid_value);
         const auto type = memory.read32(cpu.sp);
         const auto input = memory.read64(cpu.sp + 8U);
         if (!type || !input)
             return error(invalid_value);
-        if (*type != unsigned_byte)
-            return error(invalid_enum);
         const auto& texture = context.bindings()[0];
         if (!texture)
             return error(invalid_operation);
-        if (!u(4) || !u(5)) {
+        std::vector<std::uint32_t> pixels;
+        const auto result = unpack_gles_texture_2d(memory, u(4), u(5), u(3), u(7),
+            *type, *input, context.unpack, pixels);
+        if (result != no_error)
+            return error(result);
+        if (pixels.empty()) {
             texture->storage.reset();
             return;
-        }
-        std::vector<std::uint32_t> pixels(std::size_t { u(4) } * u(5));
-        if (*input) {
-            if (!memory.copy_out(*input, std::as_writable_bytes(std::span { pixels })))
-                return error(invalid_value);
-            for (auto& pixel : pixels)
-                pixel = (pixel & 0xff00ff00U) | (pixel >> 16U & 255U) | (pixel & 255U) << 16U;
         }
         auto storage = make_storage(u(4), u(5), surface_pixel_format_rgba, pixels);
         if (!storage)
             return error(out_of_memory);
         // GL client uploads begin with the texture's bottom row.
         storage->inverted_vertical = true;
+        storage->internal_format = u(3);
         texture->storage = std::move(storage);
         return;
     }

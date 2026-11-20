@@ -299,8 +299,8 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                             (query == shader_compiler ||
                                 query == gles_abi::maximum_texture_image_units ||
                                 query == gles_abi::maximum_combined_texture_image_units));
-                    if (((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc) ||
-                            queries_program_support) &&
+                    if (((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc &&
+                            operation != Gl::PixelStore) || queries_program_support) &&
                         initialize_programs(context->second, thread)) {
                         cpu.pc = pc;
                         return true;
@@ -850,10 +850,12 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
     std::array<std::uint32_t, 4> values { };
     std::size_t count = 1;
     switch (name) {
-    case pack_alignment:
-    case unpack_alignment:
-        values[0] = default_pixel_alignment;
-        break;
+    case pack_alignment: values[0] = context.pack_alignment; break;
+    case unpack_alignment: values[0] = context.unpack.alignment; break;
+    case unpack_row_length: values[0] = context.unpack.row_length; break;
+    case unpack_skip_rows: values[0] = context.unpack.skip_rows; break;
+    case unpack_skip_pixels: values[0] = context.unpack.skip_pixels; break;
+    case unpack_row_bytes_apple: values[0] = context.unpack.row_bytes; break;
     case framebuffer_binding:
         values[0] = context.framebuffer;
         break;
@@ -990,7 +992,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     auto& group = sharegroups_.at(context.sharegroup);
     if (operation >= Gl::ActiveTexture && operation < Gl::Count &&
         operation != Gl::DrawArrays && operation != Gl::DrawElements &&
-        operation != Gl::BlendFunc)
+        operation != Gl::BlendFunc && operation != Gl::PixelStore)
         return program_gl(memory, cpu, context, operation, thread);
     switch (operation) {
     case Gl::GenTextures:
@@ -1056,6 +1058,25 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             group.textures.insert_or_assign(arg(2), texture);
             context.bindings()[*binding] = std::move(texture);
         }
+        return;
+    }
+    case Gl::PixelStore: {
+        const auto name = arg(1);
+        const auto value = arg(2);
+        std::uint32_t* destination;
+        switch (name) {
+        case pack_alignment: destination = &context.pack_alignment; break;
+        case unpack_alignment: destination = &context.unpack.alignment; break;
+        case unpack_row_length: destination = &context.unpack.row_length; break;
+        case unpack_skip_rows: destination = &context.unpack.skip_rows; break;
+        case unpack_skip_pixels: destination = &context.unpack.skip_pixels; break;
+        case unpack_row_bytes_apple: destination = &context.unpack.row_bytes; break;
+        default: return set_error(context, invalid_enum);
+        }
+        if (integer(2) < 0 || ((name == pack_alignment || name == unpack_alignment) &&
+                                  !valid_gles_pixel_alignment(value)))
+            return set_error(context, invalid_value);
+        *destination = value;
         return;
     }
     case Gl::TexParameter: {
@@ -1343,12 +1364,15 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         : attachments->color_texture ? attachments->color_texture->storage : attachments->color->storage;
     const auto depth = attachments && attachments->depth ? attachments->depth->storage : nullptr;
     const auto stencil = attachments && attachments->stencil ? attachments->stencil->storage : nullptr;
+    const bool non_color_texture = target && attachments->color_texture &&
+        (target->internal_format == alpha || target->internal_format == luminance ||
+            target->internal_format == luminance_alpha);
     constexpr std::uint32_t missing_attachment = 0x8cd7;
     constexpr std::uint32_t incomplete_dimensions = 0x8cd9;
     auto status = framebuffer_complete;
     if (!attachments || (!has_color && !attachments->depth && !attachments->stencil)) {
         status = missing_attachment;
-    } else if ((has_color && (!target || !target->target)) ||
+    } else if ((has_color && (!target || !target->target)) || non_color_texture ||
                (attachments->depth && (!depth || !depth->depth)) ||
                (attachments->stencil && (!stencil || !stencil->stencil))) {
         status = framebuffer_incomplete_attachment;
@@ -1489,7 +1513,14 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             return;
         if (!read_color_frame())
             return set_error(context, invalid_operation);
-        std::vector<std::byte> pixels(std::size_t { arg(3) } * arg(4) * 4U);
+        const auto row_bytes = std::size_t { arg(3) } * 4U;
+        const auto alignment = std::size_t { context.pack_alignment };
+        const auto stride = (row_bytes + alignment - 1U) & ~(alignment - 1U);
+        const auto output = cpu.x[7];
+        if (!memory.accessible(output, stride * (arg(4) - 1U) + row_bytes,
+                MemoryPermission::Write))
+            return set_error(context, invalid_operation);
+        std::vector<std::byte> pixels(row_bytes * arg(4));
         for (std::uint32_t y = 0; y < arg(4); ++y) {
             const auto gl_y = arg(2) + y;
             const auto host_y = target->inverted_vertical ? gl_y : target->height - 1U - gl_y;
@@ -1503,8 +1534,16 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 pixels[destination + 3U] = static_cast<std::byte>(value >> 24U);
             }
         }
-        if (!memory.write(cpu.x[7], pixels))
-            set_error(context, invalid_operation);
+        if (stride == row_bytes) {
+            if (!memory.write(output, pixels))
+                set_error(context, invalid_operation);
+        } else {
+            for (std::uint32_t y = 0; y < arg(4); ++y) {
+                if (!memory.write(output + y * stride,
+                        std::span { pixels }.subspan(y * row_bytes, row_bytes)))
+                    return set_error(context, invalid_operation);
+            }
+        }
     } catch (const std::exception&) {
         set_error(context, out_of_memory);
     }

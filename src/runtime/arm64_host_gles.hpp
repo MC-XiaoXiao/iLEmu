@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "graphics/gles_pixel_unpack.hpp"
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_resources.hpp"
 #include "graphics/eagl_dispatch_profile.hpp"
@@ -52,11 +53,11 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
-    static constexpr std::array<std::string_view, 12> extension_gl_symbols {
+    static constexpr std::array<std::string_view, 13> extension_gl_symbols {
         "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc",
         "_glUniform4fv", "_glUniformMatrix4fv", "_glBindAttribLocation",
         "_glFinishObjectAPPLE", "_glFenceSync", "_glIsSync", "_glDeleteSync",
-        "_glClientWaitSync", "_glGetSynciv"
+        "_glClientWaitSync", "_glGetSynciv", "_glPixelStorei"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -86,7 +87,8 @@ private:
         EnableVertexAttribArray, DrawArrays,
         DisableVertexAttribArray, DrawElements, BlendFunc,
         Uniform4fv, UniformMatrix4fv, BindAttribLocation,
-        FinishObjectApple, FenceSync, IsSync, DeleteSync, ClientWaitSync, GetSyncIv, Count };
+        FinishObjectApple, FenceSync, IsSync, DeleteSync, ClientWaitSync, GetSyncIv,
+        PixelStore, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
@@ -147,6 +149,8 @@ private:
         std::size_t active_unit { };
         std::array<VertexArray, gles_abi::maximum_vertex_attributes> vertices;
         std::uint32_t program { };
+        GlesPixelUnpack unpack;
+        std::uint32_t pack_alignment { gles_abi::default_pixel_alignment };
         [[nodiscard]] auto& bindings() { return texture_units[active_unit]; }
         std::uint32_t next_framebuffer { 1 };
         std::uint32_t framebuffer { }, renderbuffer { };
