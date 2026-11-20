@@ -722,6 +722,12 @@ namespace {
 
     bool Arm64Session::advance_to_next_thread_deadline()
     {
+        // Input and other producers can make a waiter ready between slices.
+        // Deliver that work at the current time before considering a jump.
+        wake_threads();
+        if (scheduler_.runnable_count() != 0)
+            return true;
+
         std::optional<std::uint64_t> earliest_counter;
         const auto consider_counter = [&](std::uint64_t deadline) {
             if (!earliest_counter || deadline < *earliest_counter)
@@ -755,14 +761,13 @@ namespace {
                 (!earliest || ledger.refill_at < *earliest))
                 earliest = ledger.refill_at;
         }
-        const auto time_advanced = earliest && *earliest > execution_clock_;
-        if (time_advanced) {
-            // The deadline sets a new absolute epoch for host idle fractions.
-            host_idle_fraction_ = 0;
-            advance_idle_time(*earliest);
-        }
+        if (!earliest || *earliest <= execution_clock_)
+            return false;
+        // The deadline sets a new absolute epoch for host idle fractions.
+        host_idle_fraction_ = 0;
+        advance_idle_time(*earliest);
         wake_threads();
-        return time_advanced || scheduler_.runnable_count() != 0;
+        return true;
     }
 
     std::uint32_t Arm64Session::spawn(Arm64Process& parent,
