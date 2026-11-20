@@ -65,8 +65,12 @@ namespace {
     void queue_header(std::span<std::byte> bytes, std::uint32_t service,
         std::uint64_t timestamp, std::uint32_t count)
     {
+        // The IOHIDSystemQueueElement begins with event time, creation
+        // time and the sender's IORegistry entry ID. These reports are
+        // captured and created together in the guest absolute-time domain.
         write_wide(bytes, 0, timestamp);
-        write_wide(bytes, 8, service);
+        write_wide(bytes, 8, timestamp);
+        write_wide(bytes, 16, service);
         write_little_word(bytes, 32, count);
     }
 
