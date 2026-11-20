@@ -2649,6 +2649,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         return workqueue_return(args);
     case 372:
         return { current_thread_id() };
+    case kernel_bsd::resource_monitor::ledger_route.identifier:
+        if (shared_state_->darwin_version != DarwinGeneration::Ios7)
+            return ReturnValue::failure(no_syscall);
+        return ReturnValue::failure(kernel_bsd::resource_monitor::query_ledger(
+            memory_, *shared_state_, process_->pid, static_cast<std::uint32_t>(args[0]),
+            args[1], args[2], args[3]));
     case darwin::syscall::audit_session_self: {
         if (process_->audit_session_id == 0U)
             return ReturnValue::failure(error::invalid_argument);

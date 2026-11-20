@@ -23,6 +23,9 @@ inline constexpr DarwinAbiRoute ledger_route { DarwinAbiDomain::BsdSyscall,
 std::uint32_t query_ledger(AddressSpace& memory, KernelSharedState& state,
     std::uint32_t command, std::uint32_t argument1,
     std::uint32_t argument2, std::uint32_t argument3);
+std::uint32_t query_ledger(AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t caller, std::uint32_t command, std::uint64_t argument1,
+    std::uint64_t argument2, std::uint64_t argument3);
 
 // Returns a Darwin errno (zero on success). Resource accounting is guest
 // state; host process limits must never be consulted or modified here.
