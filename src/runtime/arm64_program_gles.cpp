@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -21,8 +22,41 @@ namespace {
     using namespace gles_abi;
     constexpr std::uint32_t int_type = 0x1404;
     constexpr std::uint32_t bool_type = 0x8b56;
+    constexpr std::uint32_t float_vec4 = 0x8b52;
+    constexpr std::uint32_t bool_vec4 = 0x8b59;
+    constexpr std::uint32_t float_mat4 = 0x8b5c;
     constexpr std::uint32_t sampler_2d = 0x8b5e;
     constexpr std::uint32_t sampler_cube = 0x8b60;
+
+    struct ReflectedUniform {
+        const GlesProgramState::ActiveVariable& variable;
+        std::string_view base;
+        std::uint32_t element;
+        bool array;
+    };
+
+    std::optional<ReflectedUniform> reflected_uniform(
+        const GlesProgramState::Program& program, std::string_view name)
+    {
+        for (const auto& variable : program.active_uniforms) {
+            auto base = std::string_view { variable.name };
+            const bool array = base.ends_with("[0]");
+            if (array)
+                base.remove_suffix(3);
+            if (name == base || name == variable.name)
+                return ReflectedUniform { variable, base, 0, array };
+            if (!array || !name.starts_with(base) || name.size() < base.size() + 3 ||
+                name[base.size()] != '[' || !name.ends_with(']'))
+                continue;
+            const auto first = name.data() + base.size() + 1;
+            const auto last = name.data() + name.size() - 1;
+            std::uint32_t element { };
+            const auto [end, status] = std::from_chars(first, last, element);
+            if (status == std::errc { } && end == last && element < variable.size)
+                return ReflectedUniform { variable, base, element, array };
+        }
+        return std::nullopt;
+    }
 
     std::uint32_t vertex_component_size(std::uint32_t type)
     {
@@ -168,6 +202,7 @@ void Arm64HostGles::delete_unused_program(Sharegroup& group, std::uint32_t name,
         }))
         return;
     group.programs.delete_program(name);
+    group.attribute_bindings.erase(name);
     const auto retired_shader = [&](const auto& entry) {
         return !group.programs.shader(entry.first);
     };
@@ -353,6 +388,19 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         program->linked = was_linked;
         return;
     }
+    case Gl::BindAttribLocation: {
+        if (!program)
+            return error(shader ? invalid_operation : invalid_value);
+        if (u(2) >= context.vertices.size())
+            return error(invalid_value);
+        const auto attribute = memory.read_c_string(cpu.x[3], maximum_shader_source_bytes);
+        if (!attribute)
+            return error(invalid_value);
+        if (attribute->starts_with("gl_"))
+            return error(invalid_operation);
+        group.attribute_bindings[name].insert_or_assign(*attribute, u(2));
+        return;
+    }
     case Gl::LinkProgram:
         if (!program)
             return error(invalid_value);
@@ -373,7 +421,8 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
                     const auto& sources = group.compiled_shader_sources;
                     ticket = group.worker->enqueue_link(name,
                         sources.at(vertex_first ? first : second),
-                        sources.at(vertex_first ? second : first), { }, priority);
+                        sources.at(vertex_first ? second : first),
+                        group.attribute_bindings[name], priority);
                 }
                 if (!ticket || !ticket->completion->ready())
                     return false;
@@ -431,10 +480,11 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             cpu.x[0] = objects.attribute(name, *symbol).value_or(UINT32_MAX);
             return;
         }
-        if (std::ranges::any_of(program->active_uniforms, [&](const auto& uniform) {
-                return uniform.size == 1 && uniform.name == *symbol;
-            }))
-            cpu.x[0] = static_cast<std::uint32_t>(objects.uniform_location(name, *symbol));
+        if (const auto uniform = reflected_uniform(*program, *symbol)) {
+            const auto location_name = uniform->element == 0 ? std::string { uniform->base }
+                : std::string { uniform->base } + '[' + std::to_string(uniform->element) + ']';
+            cpu.x[0] = static_cast<std::uint32_t>(program->remember_uniform_location(location_name));
+        }
         return;
     }
     case Gl::Uniform1i: {
@@ -454,6 +504,38 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             (i(2) < 0 || u(2) >= programmable_texture_unit_count))
             return error(invalid_value);
         static_cast<void>(objects.set_uniform(context.program, i(1), i(2)));
+        return;
+    }
+    case Gl::Uniform4fv:
+    case Gl::UniformMatrix4fv: {
+        const bool matrix = operation == Gl::UniformMatrix4fv;
+        if (i(2) < 0 || (matrix && static_cast<std::uint8_t>(u(3)) != 0))
+            return error(invalid_value);
+        auto* current = objects.program(context.program);
+        if (!current || !current->linked)
+            return error(invalid_operation);
+        if (i(1) == -1)
+            return;
+        const auto location = current->uniforms.find(i(1));
+        if (location == current->uniforms.end())
+            return error(invalid_operation);
+        const auto uniform = reflected_uniform(*current, location->second.name);
+        if (!uniform || (!uniform->array && u(2) > 1) ||
+            (matrix ? uniform->variable.type != float_mat4
+                    : uniform->variable.type != float_vec4 && uniform->variable.type != bool_vec4))
+            return error(invalid_operation);
+        const auto count = std::min(u(2), uniform->variable.size - uniform->element);
+        if (!count)
+            return;
+        const std::size_t components = matrix ? 16U : 4U;
+        std::vector<float> values(std::size_t { count } * components);
+        const auto address = cpu.x[matrix ? 4 : 3];
+        if (!address || !memory.copy_out(address, std::as_writable_bytes(std::span { values })))
+            return error(invalid_operation);
+        const auto base = current->remember_uniform_location(uniform->base);
+        if (base < 0)
+            return error(out_of_memory);
+        current->uniforms.at(base).write_floats(values, uniform->element * components);
         return;
     }
     case Gl::VertexAttribPointer: {

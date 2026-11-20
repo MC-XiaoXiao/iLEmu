@@ -52,8 +52,9 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
-    static constexpr std::array<std::string_view, 3> extension_gl_symbols {
-        "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc"
+    static constexpr std::array<std::string_view, 6> extension_gl_symbols {
+        "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc",
+        "_glUniform4fv", "_glUniformMatrix4fv", "_glBindAttribLocation"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -81,7 +82,8 @@ private:
         LinkProgram, GetProgramIv, GetProgramInfoLog, UseProgram, DeleteProgram,
         GetAttribLocation, GetUniformLocation, Uniform1i, VertexAttribPointer,
         EnableVertexAttribArray, DrawArrays,
-        DisableVertexAttribArray, DrawElements, BlendFunc, Count };
+        DisableVertexAttribArray, DrawElements, BlendFunc,
+        Uniform4fv, UniformMatrix4fv, BindAttribLocation, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
@@ -120,6 +122,8 @@ private:
         GlesResourceStore sampled_textures;
         std::map<std::uint32_t, std::string> shader_logs;
         std::map<std::uint32_t, std::string> compiled_shader_sources;
+        std::map<std::uint32_t, std::map<std::string, std::uint32_t, std::less<>>>
+            attribute_bindings;
         std::uint32_t next_shader_or_program { 1 };
         std::unique_ptr<GlesProgramWorker> worker;
         std::optional<GlesProgramWorker::Limits> limits;

@@ -979,6 +979,7 @@ namespace {
                     active.location, static_cast<GLsizei>(count / 3U), data);
                 break;
             case GL_FLOAT_VEC4:
+            case GL_BOOL_VEC4:
                 glUniform4fv(
                     active.location, static_cast<GLsizei>(count / 4U), data);
                 break;

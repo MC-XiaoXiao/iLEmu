@@ -192,22 +192,39 @@ std::int32_t GlesProgramState::uniform_location(
         });
     if (!declared)
         return -1;
-    if (const auto found = program_value->uniform_locations.find(name);
-        found != program_value->uniform_locations.end()) {
+    return program_value->remember_uniform_location(name);
+}
+
+std::int32_t GlesProgramState::Program::remember_uniform_location(std::string_view name)
+{
+    if (const auto found = uniform_locations.find(name); found != uniform_locations.end())
         return found->second;
-    }
-    if (program_value->uniform_locations.size() >=
+    if (uniform_locations.size() >=
         static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         return -1;
     }
-    const auto location =
-        static_cast<std::int32_t>(program_value->uniform_locations.size());
-    auto owned_name = std::string { name };
-    program_value->uniform_locations.emplace(owned_name, location);
+    const auto location = static_cast<std::int32_t>(uniform_locations.size());
     Uniform uniform;
-    uniform.name = std::move(owned_name);
-    program_value->uniforms.emplace(location, std::move(uniform));
+    uniform.name = name;
+    auto entry = uniform_locations.emplace(uniform.name, location).first;
+    try {
+        uniforms.emplace(location, std::move(uniform));
+    } catch (...) {
+        uniform_locations.erase(entry);
+        throw;
+    }
     return location;
+}
+
+void GlesProgramState::Uniform::write_floats(
+    std::span<const float> update, std::size_t first)
+{
+    // Zero-initialize any unassigned elements and preserve prior uploads.
+    if (values.size() < first + update.size())
+        values.resize(first + update.size());
+    std::ranges::copy(update, std::span { values }.subspan(first).begin());
+    value_count = values.size();
+    integer.reset();
 }
 
 bool GlesProgramState::set_uniform(std::uint32_t program_name,
@@ -221,12 +238,7 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
         values.size() > maximum_uniform_components) {
         return false;
     }
-    // A partial upload preserves the remaining array elements.
-    if (found->second.values.size() < values.size())
-        found->second.values.resize(values.size());
-    std::copy(values.begin(), values.end(), found->second.values.begin());
-    found->second.value_count = found->second.values.size();
-    found->second.integer.reset();
+    found->second.write_floats(values);
     return true;
 }
 

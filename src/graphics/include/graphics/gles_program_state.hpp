@@ -38,6 +38,8 @@ public:
         std::vector<float> values;
         std::size_t value_count { };
         std::optional<std::int32_t> integer;
+
+        void write_floats(std::span<const float>, std::size_t first = 0);
     };
 
     struct ActiveVariable {
@@ -74,6 +76,8 @@ public:
         bool native_execution { };
         std::string info_log;
         bool delete_pending { };
+
+        [[nodiscard]] std::int32_t remember_uniform_location(std::string_view name);
     };
 
     void reset();
