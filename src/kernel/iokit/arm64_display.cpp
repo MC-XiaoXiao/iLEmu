@@ -23,6 +23,7 @@
 #include "mach/device_mig_ids.hpp"
 
 #include <array>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -190,6 +191,45 @@ namespace {
             parents.push_back(service->parent_object);
         reply_matching_iterator(state, request, id, std::move(parents),
             std::nullopt);
+    }
+
+    void registry_entry_path(KernelSharedState& state, Message& request,
+        std::uint32_t id)
+    {
+        constexpr auto arguments = xnu::mig::device::io_registry_entry_get_path_arguments;
+        constexpr auto plane_argument = arguments[1];
+        constexpr auto path_argument = arguments[2];
+        const auto plane = inline_argument(request, plane_argument.wire_size);
+        if (is_complex(request) || plane.empty() || plane.back() != std::byte { }) {
+            status_reply(state, request, id, darwin::mig::bad_arguments);
+            return;
+        }
+
+        std::string_view path;
+        if (request.destination == state.iokit_registry_root_object) {
+            path = "IOService:/";
+        } else if (const auto service = state.iokit_services.find(request.destination);
+            service != state.iokit_services.end()) {
+            path = service->second.registry_path;
+        }
+        const auto separator = path.find(':');
+        // IORegistryEntry::getPath reserves two bytes from io_string_t.
+        if (separator == std::string_view::npos ||
+            path.substr(0, separator) != argument_string(plane) ||
+            path.size() >= path_argument.wire_size - 2U) {
+            status_reply(state, request, id, iokit_abi::bad_argument);
+            return;
+        }
+
+        constexpr auto prefix_words =
+            (path_argument.reply_offset - message_header_size) / word_size;
+        const auto count = static_cast<std::uint32_t>(path.size() + 1U);
+        std::array<std::uint32_t, prefix_words + path_argument.wire_size / word_size>
+            payload { 0U, 1U, iokit_abi::success, 0U, count };
+        std::memcpy(payload.data() + prefix_words, path.data(), path.size());
+        const auto used_words = prefix_words + ((count + word_size - 1U) / word_size);
+        static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
+            state, request, id, std::span { payload }.first(used_words)));
     }
 
     void register_interest(KernelSharedState& state,
@@ -967,6 +1007,10 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         } else {
             status_reply(state, request, id, iokit_abi::bad_argument);
         }
+        return true;
+    }
+    if (id == device_mig::id(device_mig::Routine::io_registry_entry_get_path)) {
+        registry_entry_path(state, request, id);
         return true;
     }
     if (id == device_mig::id(device_mig::Routine::io_connect_set_properties) &&
