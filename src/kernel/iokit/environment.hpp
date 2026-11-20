@@ -23,7 +23,7 @@ namespace kernel_iokit::environment {
 
     [[nodiscard]] bool matches_hid_service(std::span<const std::byte> matching);
 
-    enum class BuiltinHidMatch { None, Generic, Sensor };
+    enum class BuiltinHidMatch { None, Generic, Digitizer, Sensor };
     [[nodiscard]] bool supports_builtin_hid_service(
         const KernelSharedState& state);
     [[nodiscard]] BuiltinHidMatch match_builtin_hid_service(

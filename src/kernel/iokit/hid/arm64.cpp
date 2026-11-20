@@ -213,8 +213,9 @@ std::uint32_t ensure_arm64_service_locked(
     const auto object = state.allocate_mach_object();
     if (!state.mach_port_objects.create(object))
         return 0;
-    const std::string name =
-        keyboard ? "AppleEmbeddedKeyboard" : "AppleMultitouchSPI";
+    const std::string name {
+        keyboard ? std::string_view { "AppleEmbeddedKeyboard" } : service_class
+    };
     const std::uint32_t usage_page = keyboard ? 0x0c : 0x0d;
     const std::uint32_t usage = keyboard ? 1 : 4;
     std::map<std::string, Property> properties {

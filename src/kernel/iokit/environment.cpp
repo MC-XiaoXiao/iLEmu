@@ -7,6 +7,7 @@
 #include "environment.hpp"
 
 #include "kernel/iokit_abi.hpp"
+#include "kernel/kernel_iokit_hid.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
 #ifdef ILEMU_HAS_LIBPLIST
@@ -177,12 +178,24 @@ BuiltinHidMatch match_builtin_hid_service(
     const auto properties = plist_dict_get_item(root.get(), "IOPropertyMatch");
     const auto provider_item =
         plist_dict_get_item(root.get(), "IOProviderClass");
+    const auto name_item = plist_dict_get_item(root.get(), "IONameMatch");
+    const auto size = plist_dict_get_size(root.get());
+    if (size == 1U) {
+        // IOServiceMatching and IOServiceNameMatching produce single-key
+        // dictionaries. On N51 the digitizer has the same class and entry name.
+        const auto item = provider_item ? provider_item : name_item;
+        if (item && plist_get_node_type(item) == PLIST_STRING) {
+            if (const auto value = plist_get_string_ptr(item, nullptr);
+                value && value == hid::service_class)
+                return BuiltinHidMatch::Digitizer;
+        }
+    }
     const auto hid_support =
         plist_dict_get_item(root.get(), "HIDServiceSupport");
     const auto matching_keys = (properties ? 1U : 0U) +
                                (provider_item ? 1U : 0U) +
                                (hid_support ? 1U : 0U);
-    if (plist_dict_get_size(root.get()) != matching_keys)
+    if (size != matching_keys)
         return BuiltinHidMatch::None;
 
     std::string_view provider;

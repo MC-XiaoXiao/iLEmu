@@ -984,19 +984,24 @@ namespace {
         const auto hid_match =
             builtin_hid && (contains_text(matching, "IOPropertyMatch") ||
                                contains_text(matching, "IOHIDEventService") ||
-                               contains_text(matching, "HIDServiceSupport"))
+                               contains_text(matching, "HIDServiceSupport") ||
+                               contains_text(
+                                   matching, kernel_iokit::hid::service_class))
                 ? kernel_iokit::environment::match_builtin_hid_service(matching)
                 : BuiltinHidMatch::None;
         if (hid_match == BuiltinHidMatch::Sensor) {
             services.push_back(
                 kernel_iokit::environment::ensure_hid_service_locked(
                     shared_state));
-        } else if (hid_match == BuiltinHidMatch::Generic ||
+        } else if (hid_match == BuiltinHidMatch::Digitizer ||
+                   hid_match == BuiltinHidMatch::Generic ||
                    kernel_iokit::hid::matches_service(matching)) {
             const auto platform_expert =
                 ensure_platform_expert_service_locked(shared_state);
             if (native_64) {
                 for (const auto keyboard : { false, true }) {
+                    if (keyboard && hid_match == BuiltinHidMatch::Digitizer)
+                        break;
                     const auto service =
                         kernel_iokit::hid::ensure_arm64_service_locked(
                             shared_state, platform_expert, keyboard);
