@@ -24,6 +24,19 @@ namespace {
     constexpr std::uint32_t sampler_2d = 0x8b5e;
     constexpr std::uint32_t sampler_cube = 0x8b60;
 
+    std::uint32_t vertex_component_size(std::uint32_t type)
+    {
+        switch (type) {
+        case byte:
+        case unsigned_byte: return 1;
+        case short_type:
+        case unsigned_short: return 2;
+        case float_type:
+        case fixed: return 4;
+        default: return 0;
+        }
+    }
+
     std::optional<std::string> shader_text(AddressSpace64& memory,
         std::uint32_t count, std::uint64_t pointers, std::uint64_t lengths)
     {
@@ -443,19 +456,26 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         static_cast<void>(objects.set_uniform(context.program, i(1), i(2)));
         return;
     }
-    case Gl::VertexAttribPointer:
+    case Gl::VertexAttribPointer: {
+        const auto type = u(3);
+        const auto component_size = vertex_component_size(type);
+        if (!component_size)
+            return error(invalid_enum);
         if (name >= context.vertices.size() || u(2) < 1 || u(2) > 4 || i(5) < 0)
             return error(invalid_value);
-        if (u(3) != float_type)
-            return error(invalid_enum);
-        context.vertices[name].address = cpu.x[6];
-        context.vertices[name].size = u(2);
-        context.vertices[name].stride = u(5) ? u(5) : u(2) * 4U;
+        auto& vertex = context.vertices[name];
+        vertex.address = cpu.x[6];
+        vertex.size = u(2);
+        vertex.type = type;
+        vertex.normalized = static_cast<std::uint8_t>(u(4)) != 0;
+        vertex.stride = u(5) ? u(5) : u(2) * component_size;
         return;
+    }
     case Gl::EnableVertexAttribArray:
+    case Gl::DisableVertexAttribArray:
         if (name >= context.vertices.size())
             return error(invalid_value);
-        context.vertices[name].enabled = true;
+        context.vertices[name].enabled = operation == Gl::EnableVertexAttribArray;
         return;
     default:
         return error(invalid_operation);
@@ -504,19 +524,23 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
 
 void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     Context& context, std::uint32_t thread, Arm64DisplayResources& display,
-    const std::shared_ptr<Storage>& target)
+    const std::shared_ptr<Storage>& target, bool indexed)
 {
     auto& group = sharegroups_.at(context.sharegroup);
     const auto* program = group.programs.program(context.program);
     const auto mode = static_cast<std::uint32_t>(cpu.x[1]);
-    const auto first = static_cast<std::uint32_t>(cpu.x[2]);
-    const auto count = static_cast<std::uint32_t>(cpu.x[3]);
-    if (mode > triangle_fan)
+    const auto first = indexed ? 0U : static_cast<std::uint32_t>(cpu.x[2]);
+    const auto count = static_cast<std::uint32_t>(cpu.x[indexed ? 2 : 3]);
+    const auto index_type = static_cast<std::uint32_t>(cpu.x[3]);
+    if (mode > triangle_fan ||
+        (indexed && index_type != unsigned_byte && index_type != unsigned_short))
         return set_error(context, invalid_enum);
     if (std::bit_cast<std::int32_t>(first) < 0 || std::bit_cast<std::int32_t>(count) < 0)
         return set_error(context, invalid_value);
     if (!count)
         return;
+    if (count > maximum_draw_vertices)
+        return set_error(context, out_of_memory);
     if (!group.programmable() || !program || !program->linked ||
         !group.worker->contains(context.program))
         return set_error(context, invalid_operation);
@@ -525,6 +549,30 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     draw.program = context.program;
     draw.vertex_count = count;
     draw.state = program;
+    std::vector<std::uint16_t> source_vertices;
+    if (indexed) {
+        const auto index_size = index_type == unsigned_short ? 2U : 1U;
+        std::vector<std::uint8_t> elements(std::size_t { count } * index_size);
+        if (!cpu.x[4] || !memory.copy_out(cpu.x[4], std::as_writable_bytes(std::span { elements })))
+            return set_error(context, invalid_operation);
+        const auto namespace_size = 1U << (8U * index_size);
+        std::vector<std::uint32_t> packed_indices(namespace_size, UINT32_MAX);
+        source_vertices.reserve(std::min(count, namespace_size));
+        draw.indices.reserve(count);
+        // Keep the submitted order and repeated vertices. Pack just the
+        // referenced attributes, including arrays with unreadable stride gaps.
+        for (std::size_t offset = 0; offset < elements.size(); offset += index_size) {
+            auto index = static_cast<std::uint32_t>(elements[offset]);
+            if (index_size == 2)
+                index |= static_cast<std::uint32_t>(elements[offset + 1U]) << 8U;
+            auto& packed = packed_indices[index];
+            if (packed == UINT32_MAX) {
+                packed = static_cast<std::uint32_t>(source_vertices.size());
+                source_vertices.push_back(static_cast<std::uint16_t>(index));
+            }
+            draw.indices.push_back(static_cast<std::uint16_t>(packed));
+        }
+    }
     for (const auto& uniform : program->active_uniforms) {
         if (uniform.type == sampler_cube)
             return set_error(context, invalid_operation);
@@ -543,6 +591,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             return set_error(context, invalid_operation);
         draw.textures[index] = texture->name;
     }
+    const auto vertex_count = indexed ? static_cast<std::uint32_t>(source_vertices.size()) : count;
     std::uint64_t remaining = 64U * 1024U * 1024U;
     for (const auto& [name, location] : program->attributes) {
         static_cast<void>(name);
@@ -553,18 +602,33 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         attribute.location = location;
         attribute.value[3] = 1.0F;
         if (vertex.enabled) {
-            const auto start = std::uint64_t { first } * vertex.stride;
-            const auto size = std::uint64_t { count - 1U } * vertex.stride + vertex.size * 4U;
-            if (!vertex.address || !vertex.size || start > UINT64_MAX - vertex.address ||
-                size > remaining)
+            const auto stride = vertex.size * vertex_component_size(vertex.type);
+            const auto size = std::uint64_t { vertex_count } * stride;
+            if (!vertex.address || !stride || size > remaining)
                 return set_error(context, invalid_operation);
             remaining -= size;
             attribute.size = vertex.size;
-            attribute.type = float_type;
-            attribute.stride = vertex.stride;
+            attribute.type = vertex.type;
+            attribute.normalized = vertex.normalized;
+            attribute.stride = stride;
             attribute.client.resize(static_cast<std::size_t>(size));
-            if (!memory.copy_out(vertex.address + start, attribute.client))
-                return set_error(context, invalid_operation);
+            const auto fetch = [&](std::uint64_t index, std::span<std::byte> output) {
+                const auto offset = index * vertex.stride;
+                return offset <= UINT64_MAX - vertex.address &&
+                    memory.copy_out(vertex.address + offset, output);
+            };
+            if (!indexed && vertex.stride == stride) {
+                if (!fetch(first, attribute.client))
+                    return set_error(context, invalid_operation);
+            } else {
+                const auto bytes = std::span { attribute.client };
+                for (std::uint32_t i = 0; i < vertex_count; ++i) {
+                    const auto index = indexed ? std::uint64_t { source_vertices[i] }
+                                               : std::uint64_t { first } + i;
+                    if (!fetch(index, bytes.subspan(std::size_t { i } * stride, stride)))
+                        return set_error(context, invalid_operation);
+                }
+            }
         }
         draw.attributes.push_back(std::move(attribute));
     }

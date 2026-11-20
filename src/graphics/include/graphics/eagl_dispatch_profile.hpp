@@ -57,6 +57,7 @@ public:
             std::uint64_t create_shared, retain_shared, release_shared;
             std::vector<std::uint32_t> slots;
             std::vector<std::uint32_t> programmable_slots { };
+            std::vector<std::optional<std::uint32_t>> extension_slots { };
         };
         std::uint64_t create_context_with_shared;
         std::uint64_t destroy_context;
@@ -83,7 +84,8 @@ public:
         const DyldSharedCache& cache,
         std::span<const std::string_view> gl_symbols,
         std::span<const std::string_view> host_gl_symbols = {},
-        std::span<const std::string_view> programmable_symbols = {}) const;
+        std::span<const std::string_view> programmable_symbols = {},
+        std::span<const std::string_view> extension_symbols = {}) const;
 };
 
 } // namespace ilemu

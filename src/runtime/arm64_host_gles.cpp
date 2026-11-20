@@ -137,7 +137,8 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
             return false;
         operations_[slot] = static_cast<Gl>(i);
     }
-    static_assert(gl_count - fixed_gl_count == programmable_gl_symbols.size());
+    static_assert(extension_gl_start - fixed_gl_count == programmable_gl_symbols.size());
+    static_assert(gl_count - extension_gl_start == extension_gl_symbols.size());
     if (host.programmable_slots.size() == programmable_gl_symbols.size()) {
         std::bitset<table_length> occupied;
         constexpr auto shader = static_cast<std::size_t>(Gl::DeleteShader) - fixed_gl_count;
@@ -155,6 +156,13 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
         if (programmable_slots_) {
             for (std::size_t i = 0; i < host.programmable_slots.size(); ++i)
                 operations_[host.programmable_slots[i]] = static_cast<Gl>(fixed_gl_count + i);
+        }
+    }
+    if (host.extension_slots.size() == extension_gl_symbols.size()) {
+        for (std::size_t i = 0; i < host.extension_slots.size(); ++i) {
+            const auto slot = host.extension_slots[i];
+            if (slot && *slot < operations_.size() && operations_[*slot] == Gl::Count)
+                operations_[*slot] = static_cast<Gl>(extension_gl_start + i);
         }
     }
     const auto page = memory.allocate(AddressSpace64::user_page_size,
@@ -234,7 +242,8 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
             const bool needs_gpu = operation == Gl::Clear ||
                 operation == Gl::RenderbufferStorage || operation == Gl::Flush ||
                 operation == Gl::Finish || operation == Gl::ReadPixels ||
-                operation == Gl::DrawArrays || operation == Gl::TexImage2D;
+                operation == Gl::DrawArrays || operation == Gl::DrawElements ||
+                operation == Gl::TexImage2D;
             if (operation == Gl::Count || (gpu_denied && needs_gpu)) {
                 set_error(context->second, gles_abi::invalid_operation);
                 cpu.x[0] = 0;
@@ -908,7 +917,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     const auto arg = [&](std::size_t index) { return static_cast<std::uint32_t>(cpu.x[index]); };
     const auto integer = [&](std::size_t index) { return std::bit_cast<std::int32_t>(arg(index)); };
     auto& group = sharegroups_.at(context.sharegroup);
-    if (operation >= Gl::ActiveTexture && operation < Gl::DrawArrays)
+    if (operation >= Gl::ActiveTexture && operation < Gl::Count &&
+        operation != Gl::DrawArrays && operation != Gl::DrawElements)
         return program_gl(memory, cpu, context, operation, thread);
     switch (operation) {
     case Gl::GenTextures:
@@ -1283,10 +1293,11 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     constexpr std::uint32_t invalid_framebuffer_operation = 0x0506;
     if (status != framebuffer_complete)
         return set_error(context, invalid_framebuffer_operation);
-    if (operation == Gl::DrawArrays) {
+    if (operation == Gl::DrawArrays || operation == Gl::DrawElements) {
         if (!target)
             return set_error(context, invalid_operation);
-        return draw_program(memory, cpu, context, thread, display, target);
+        return draw_program(memory, cpu, context, thread, display, target,
+            operation == Gl::DrawElements);
     }
     try {
         DisplayFrame frame;

@@ -52,6 +52,9 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
+    static constexpr std::array<std::string_view, 2> extension_gl_symbols {
+        "_glDisableVertexAttribArray", "_glDrawElements"
+    };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
         Output*);
@@ -77,10 +80,12 @@ private:
         GetShaderIv, GetShaderInfoLog, DeleteShader, CreateProgram, AttachShader,
         LinkProgram, GetProgramIv, GetProgramInfoLog, UseProgram, DeleteProgram,
         GetAttribLocation, GetUniformLocation, Uniform1i, VertexAttribPointer,
-        EnableVertexAttribArray, DrawArrays, Count };
+        EnableVertexAttribArray, DrawArrays,
+        DisableVertexAttribArray, DrawElements, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
+    static constexpr auto extension_gl_start = static_cast<std::size_t>(Gl::DisableVertexAttribArray);
     static constexpr auto table_length =
         EaglContextFirstArm64Profile::dispatch_bytes / sizeof(std::uint64_t);
 
@@ -124,8 +129,8 @@ private:
     struct Context {
         struct VertexArray {
             std::uint64_t address { };
-            std::uint32_t size { }, stride { };
-            bool enabled { };
+            std::uint32_t size { }, stride { }, type { };
+            bool enabled { }, normalized { };
         };
         std::uint64_t sharegroup { };
         std::map<std::uint32_t, Framebuffer> framebuffers;
@@ -177,7 +182,7 @@ private:
     void wait_for_program(std::uint32_t thread, Context&, std::function<bool()> complete);
     void program_gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
     void draw_program(AddressSpace64&, Arm64State&, Context&, std::uint32_t thread,
-        Arm64DisplayResources&, const std::shared_ptr<Storage>& target);
+        Arm64DisplayResources&, const std::shared_ptr<Storage>& target, bool indexed);
     void delete_unused_program(Sharegroup&, std::uint32_t name,
         std::uint32_t thread, Context&);
     [[nodiscard]] bool refresh_sampled_texture(Sharegroup&, const Texture&);

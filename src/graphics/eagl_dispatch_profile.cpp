@@ -219,7 +219,8 @@ std::optional<EaglContextFirstArm64Profile::Functions>
 EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
     std::span<const std::string_view> gl_symbols,
     std::span<const std::string_view> host_gl_symbols,
-    std::span<const std::string_view> programmable_symbols) const
+    std::span<const std::string_view> programmable_symbols,
+    std::span<const std::string_view> extension_symbols) const
 {
     const auto library = cache.find_image(
         "/System/Library/Frameworks/OpenGLES.framework/OpenGLES");
@@ -308,6 +309,17 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
             }
         }
         host.programmable_slots.push_back(*slot);
+    }
+    // Optional operations are independent of each other and of the core
+    // tables. Preserve request order even if a wrapper is absent or aliased.
+    for (const auto name : extension_symbols) {
+        const auto slot = slot_for(name);
+        if (!slot || std::ranges::find(host.slots, *slot) != host.slots.end() ||
+            std::ranges::find(host.programmable_slots, *slot) != host.programmable_slots.end() ||
+            std::ranges::find(host.extension_slots, slot) != host.extension_slots.end())
+            host.extension_slots.push_back(std::nullopt);
+        else
+            host.extension_slots.push_back(slot);
     }
     functions.host = std::move(host);
     return functions;

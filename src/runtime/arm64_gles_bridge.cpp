@@ -86,7 +86,10 @@ std::optional<Arm64GlesBridge::Functions> Arm64GlesBridge::resolve(
     const auto programmable_symbols = use_host_contexts
         ? std::span<const std::string_view> { Arm64HostGles::programmable_gl_symbols }
         : std::span<const std::string_view> { };
-    return profile->resolve_functions(cache, names, host_symbols, programmable_symbols);
+    const auto extension_symbols = use_host_contexts
+        ? std::span<const std::string_view> { Arm64HostGles::extension_gl_symbols }
+        : std::span<const std::string_view> { };
+    return profile->resolve_functions(cache, names, host_symbols, programmable_symbols, extension_symbols);
 }
 
 void Arm64GlesBridge::install(
