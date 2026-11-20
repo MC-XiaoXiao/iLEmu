@@ -45,6 +45,7 @@ namespace {
     constexpr std::uint32_t scan_request_size = 2452;
     constexpr std::uint32_t scan_result_size = 152;
     constexpr std::uint32_t association_request_size = 464;
+    constexpr std::uint32_t command_current_bss_info = 103;
     constexpr std::uint32_t command_rssi_bounds = 106;
     // N51 AppleBCMWLAN provides these radio limits and scan threshold in dBm.
     constexpr std::array<std::int32_t, 4> n51_rssi_bounds {
@@ -286,6 +287,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
         size = scan_request_size;
         break;
     case wifi::command_scan_result:
+    case command_current_bss_info:
         size = scan_result_size;
         break;
     case wifi::command_associate:
@@ -320,7 +322,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
     if (length < size || (size == 0 && (length != 0 || data != 0)))
         return ReturnValue::failure(error::invalid_argument);
     auto required = setting ? MemoryPermission::Read : MemoryPermission::Write;
-    if (selector == wifi::command_scan_result)
+    if (selector == wifi::command_scan_result || selector == command_current_bss_info)
         required |= MemoryPermission::Read;
     if (size && (!data || !memory_.accessible(data, size, required)))
         return ReturnValue::failure(error::bad_address);
@@ -331,6 +333,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
                 static_cast<std::uint32_t>(bytes.size())))
             return ReturnValue::failure(error::bad_address);
         return { };
+    };
+    const auto write_bss_record = [&](const VirtualAccessPoint& ap) -> ReturnValue {
+        const auto capacity = memory_.read16(data + scan_result_ie_length);
+        const auto ie_address = memory_.read64(data + scan_result_ie_address);
+        if (!capacity || !ie_address)
+            return ReturnValue::failure(error::bad_address);
+        const auto ies = scan_ies(ap);
+        const bool write_ies = *capacity >= ies.size();
+        if (write_ies &&
+            (!*ie_address || !memory_.copy_to_user(*ie_address, ies)))
+            return ReturnValue::failure(error::bad_address);
+        return write_data(scan_record(ap, *ie_address,
+            write_ies ? static_cast<std::uint16_t>(ies.size()) : 0));
     };
     const std::lock_guard lock { shared_state_->socket_mutex };
     auto& state = *shared_state_;
@@ -346,6 +361,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
     }
     auto& radio = *state.arm64_wifi_state;
     const auto before = radio.snapshot();
+    // N51 maps Driver Not Associated to EOPNOTSUPP for this query.
+    if (selector == command_current_bss_info) {
+        if (!before.associated_access_point)
+            return ReturnValue::failure(error::operation_not_supported);
+        return write_bss_record(*before.associated_access_point);
+    }
     if (!before.powered)
         return ReturnValue::failure(network_down);
     switch (selector) {
@@ -379,17 +400,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
             network_policy_ == HostNetworkPolicy::Isolated)
             return ReturnValue::failure(error::io);
         const auto& ap = results->access_points[results->next];
-        const auto capacity = memory_.read16(data + scan_result_ie_length);
-        const auto ie_address = memory_.read64(data + scan_result_ie_address);
-        if (!capacity || !ie_address)
-            return ReturnValue::failure(error::bad_address);
-        const auto ies = scan_ies(ap);
-        const bool write_ies = *capacity >= ies.size();
-        if (write_ies &&
-            (!*ie_address || !memory_.copy_to_user(*ie_address, ies)))
-            return ReturnValue::failure(error::bad_address);
-        const auto result = write_data(scan_record(ap, *ie_address,
-            write_ies ? static_cast<std::uint16_t>(ies.size()) : 0));
+        const auto result = write_bss_record(ap);
         if (result.error == 0)
             ++results->next;
         return result;
