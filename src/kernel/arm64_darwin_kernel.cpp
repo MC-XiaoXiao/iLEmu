@@ -87,6 +87,7 @@ namespace {
     constexpr std::uint32_t network_statistics_oid = 103;
     // Registration order in the 11A470a kernelcache OID set.
     constexpr std::array send_cga_parameters_oid { 4U, 30U, 102U, 103U };
+    constexpr std::array ipc_io_policy_throttled_oid { 1U, 32U, 116U, 101U };
     constexpr std::uint64_t maximum_cga_parameters_size = 4132U;
     struct NetworkProtocolSysctl {
         std::string_view name;
@@ -1219,6 +1220,12 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         *control == send_cga_parameters_oid[0] && *selector == send_cga_parameters_oid[1] &&
         memory_.read32(args[0] + 8U) == send_cga_parameters_oid[2] &&
         memory_.read32(args[0] + 12U) == send_cga_parameters_oid[3];
+    const bool ipc_io_policy_throttled =
+        n51_kernel && args[1] >= ipc_io_policy_throttled_oid.size() &&
+        *control == ipc_io_policy_throttled_oid[0] &&
+        *selector == ipc_io_policy_throttled_oid[1] &&
+        memory_.read32(args[0] + 8U) == ipc_io_policy_throttled_oid[2] &&
+        memory_.read32(args[0] + 12U) == ipc_io_policy_throttled_oid[3];
     // CTL_UNSPEC/NAME2OID passes the queried name in newp without writing state.
     const bool name_lookup = *control == sysctl::control_unspecified &&
         *selector == sysctl::operation_name_to_oid;
@@ -1233,7 +1240,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     // This VFS selector uses newp as the PID argument for both operations.
     const bool writing = args[4] != 0 && !name_lookup &&
         !(no_remote_hang && args[2] != 0) &&
-        (!(kernel_limit || process_arguments || wake_time || send_cga_parameters) || args[5] != 0);
+        (!(kernel_limit || process_arguments || wake_time || send_cga_parameters ||
+              ipc_io_policy_throttled) || args[5] != 0);
     const auto operation = writing ? "sysctl-write" : "sysctl-read";
     if (const auto denied = bsd::sandbox::enforce(
             *shared_state_, process_->pid, { .operation = operation }))
@@ -1253,6 +1261,48 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
                 ? ReturnValue { } : ReturnValue::failure(error::bad_address);
         return short_buffer ? ReturnValue::failure(error::no_memory) : ReturnValue { };
     };
+    if (ipc_io_policy_throttled) {
+        if (args[1] != ipc_io_policy_throttled_oid.size())
+            return ReturnValue::failure(error::is_directory);
+        if (writing && current_posix_identity().effective_uid != 0)
+            return ReturnValue::failure(error::operation_not_permitted);
+
+        // The guest network backends have no Darwin TCP background
+        // congestion controller. Report disabled and reject enabling it.
+        constexpr std::array<std::byte, sizeof(std::int32_t)> disabled { };
+        if (!writing)
+            return copy_fixed_value(disabled);
+        const auto capacity = args[3] != 0 ? memory_.read64(args[3])
+                                          : std::optional<std::uint64_t> { 0 };
+        if (!capacity)
+            return ReturnValue::failure(error::bad_address);
+        if (args[2] != 0) {
+            if (*capacity < disabled.size())
+                return copy_fixed_value(disabled);
+            if (!memory_.copy_to_user(args[2], disabled))
+                return ReturnValue::failure(error::bad_address);
+        }
+        if (args[5] < disabled.size())
+            return ReturnValue::failure(error::invalid_argument);
+        std::uint32_t mode;
+        if (args[5] == sizeof(std::int64_t)) {
+            const auto input = memory_.read64(args[4]);
+            if (!input)
+                return ReturnValue::failure(error::bad_address);
+            mode = static_cast<std::uint32_t>(*input);
+            if (std::bit_cast<std::int64_t>(*input) != std::bit_cast<std::int32_t>(mode))
+                return ReturnValue::failure(error::result_too_large);
+        } else {
+            const auto input = memory_.read32(args[4]);
+            if (!input)
+                return ReturnValue::failure(error::bad_address);
+            mode = *input;
+        }
+        if (mode != 0)
+            return ReturnValue::failure(error::not_supported);
+        return args[3] == 0 || memory_.write64(args[3], disabled.size())
+            ? ReturnValue { } : ReturnValue::failure(error::bad_address);
+    }
     if (kernel_limit) {
         if (writing)
             return ReturnValue::failure(error::operation_not_permitted);
@@ -1400,6 +1450,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         std::span<const std::uint32_t> components;
         if (name == "vfs.generic.noremotehang")
             components = vfs_no_remote_hang_oid;
+        else if (n51_kernel && name == "kern.ipc.io_policy.throttled")
+            components = ipc_io_policy_throttled_oid;
         else if (oid)
             components = std::span { oid->components }.first(oid->size);
         else if (n51_kernel) {
