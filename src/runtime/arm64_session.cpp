@@ -33,6 +33,7 @@
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/kevent_notifications.hpp"
 #include "mach/xnu_scheduler.hpp"
+#include "network/host_socket_events.hpp"
 #include "network/wifi_state.hpp"
 #include "process.hpp"
 #include "runtime/boot_options.hpp"
@@ -264,7 +265,7 @@ namespace {
         void update_vm_pressure_locked();
         void configure_kernel(Arm64Process& process);
         void install_gles(Arm64Process& process, std::uint32_t slide);
-        void register_graphics_wake();
+        void register_host_io_wake();
         void present_frame();
         void deliver_input(const kernel_iokit::hid::Arm64Input& input);
         void press(SystemButton button);
@@ -576,15 +577,18 @@ namespace {
         scheduler_.set_task_background(kernel.pid(), kernel.task_backgrounded());
     }
 
-    void Arm64Session::register_graphics_wake()
+    void Arm64Session::register_host_io_wake()
     {
-        set_gles_completion_wake(
+        const auto notify =
             [display = display_presenter_.get(), control = control_.get()] {
                 if (display)
                     display->wake_event_wait();
                 if (control)
                     control->wake_event_wait();
-            });
+            };
+        set_gles_completion_wake(notify);
+        if (options_.network != HostNetworkPolicy::Isolated)
+            HostSocketEvents::instance().set_wake(notify);
     }
 
     void Arm64Session::present_frame()
@@ -608,7 +612,7 @@ namespace {
                     throw std::runtime_error {
                         "host did not provide a display presenter"
                     };
-                register_graphics_wake();
+                register_host_io_wake();
             }
             display_presenter_->present(std::move(*pending_frame_));
         }
@@ -751,7 +755,7 @@ namespace {
         }
         const bool host_socket_wait = std::ranges::any_of(processes_,
             [](const auto& entry) {
-                return entry.second->kernel->has_pending_host_socket_reads();
+                return entry.second->kernel->has_pending_host_socket_io();
             });
         if (!guest_deadline && !control_open && !display_presenter_ &&
             touch_scheduler_.empty() && button_scheduler_.empty() &&
@@ -1228,9 +1232,15 @@ namespace {
     void Arm64Session::run()
     {
         struct CompletionWake {
-            ~CompletionWake() { set_gles_completion_wake({ }); }
-        } completion_wake;
-        register_graphics_wake();
+            bool host_sockets;
+            ~CompletionWake()
+            {
+                if (host_sockets)
+                    HostSocketEvents::instance().set_wake({ });
+                set_gles_completion_wake({ });
+            }
+        } completion_wake { options_.network != HostNetworkPolicy::Isolated };
+        register_host_io_wake();
         auto& root = *processes_.at(initial_pid);
         Arm64RunProgress progress { .active = &root };
         Arm64ExecutionRound round { scheduler_ };

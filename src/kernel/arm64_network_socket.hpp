@@ -26,6 +26,7 @@ struct Arm64SocketDescription {
     OpenFileStatusFlags status { darwin::open_flag::read_write };
     bool pipe { };
     std::shared_ptr<HostSocket> host;
+    std::shared_ptr<HostSocketEvents::Subscription> host_stream_events;
     std::shared_ptr<bsd::VirtualUdpSocket> udp;
     std::shared_ptr<bsd::IsolatedStreamSocket> isolated_stream;
     std::optional<SocketPairEndpoint> local_endpoint;

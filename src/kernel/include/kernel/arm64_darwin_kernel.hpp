@@ -122,7 +122,7 @@ public:
     [[nodiscard]] std::optional<std::uint64_t> next_thread_deadline() const;
     [[nodiscard]] std::vector<Arm64ThreadWake> collect_ready_threads(
         std::uint64_t now);
-    [[nodiscard]] bool has_pending_host_socket_reads() const;
+    [[nodiscard]] bool has_pending_host_socket_io() const;
     void inherit_signals_for_image(const Arm64DarwinKernel& caller,
         bool replace, const Arm64SpawnAttributes& attributes);
     [[nodiscard]] bool exited() const;
@@ -389,6 +389,7 @@ private:
     [[nodiscard]] std::optional<ReturnValue> receive_socket_locked(const SocketReadWait& wait);
     ReturnValue send_local_socket(NetworkSocket& socket, std::vector<std::byte> bytes);
     void collect_ready_socket_reads(std::vector<Arm64ThreadWake>& ready);
+    void collect_ready_socket_connects(std::vector<Arm64ThreadWake>& ready);
     ReturnValue kqueue();
     ReturnValue kevent(Cpu64& cpu, const Arguments& args, bool extended);
     using SandboxAuditSenders = std::vector<std::array<std::uint32_t, 8>>;
@@ -569,6 +570,11 @@ private:
         bool peek;
     };
     std::map<std::uint32_t, SocketReadWait> socket_read_waits_;
+    struct SocketConnectWait {
+        int descriptor;
+        std::shared_ptr<NetworkSocket> socket;
+    };
+    std::map<std::uint32_t, SocketConnectWait> socket_connect_waits_;
     struct SocketMessageWait {
         std::shared_ptr<NetworkSocket> socket;
         std::shared_ptr<const SocketMessage> message;

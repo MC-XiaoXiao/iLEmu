@@ -299,6 +299,8 @@ Arm64DarwinKernel::socket_kevent_ready(int fd, bool read) const
             return SocketReady { static_cast<std::int64_t>(count), eof, generation };
         }
     } else if (socket.host) {
+        if (socket.host_stream_events)
+            HostSocketEvents::instance().commit();
         if (read && socket.host->readable())
             return SocketReady { static_cast<std::int64_t>(
                 socket.host->pending_bytes().transferred) };
@@ -564,10 +566,43 @@ void Arm64DarwinKernel::collect_ready_socket_reads(
     }
 }
 
-bool Arm64DarwinKernel::has_pending_host_socket_reads() const
+void Arm64DarwinKernel::collect_ready_socket_connects(
+    std::vector<Arm64ThreadWake>& ready)
 {
-    return std::ranges::any_of(socket_read_waits_,
-        [](const auto& entry) { return entry.second.socket->host != nullptr; });
+    if (socket_connect_waits_.empty())
+        return;
+    HostSocketEvents::instance().commit();
+    for (auto entry = socket_connect_waits_.begin(); entry != socket_connect_waits_.end();) {
+        const auto& [slot, wait] = *entry;
+        const auto fd = sockets_.find(wait.descriptor);
+        auto result = error::bad_file_descriptor;
+        if (fd != sockets_.end() && fd->second.socket == wait.socket) {
+            const auto& host = wait.socket->host;
+            if (!host->writable()) {
+                ++entry;
+                continue;
+            }
+            const auto connected = host->finish_connect();
+            if (connected.status == HostSocketStatus::WouldBlock) {
+                ++entry;
+                continue;
+            }
+            result = connected.darwin_error;
+        }
+        ready.push_back({ slot, result, result != 0 });
+        entry = socket_connect_waits_.erase(entry);
+    }
+}
+
+bool Arm64DarwinKernel::has_pending_host_socket_io() const
+{
+    if (!socket_connect_waits_.empty() || std::ranges::any_of(socket_read_waits_,
+            [](const auto& entry) { return entry.second.socket->host != nullptr; }))
+        return true;
+    return (!select_waits_.empty() || !kevent_waits_.empty()) &&
+        std::ranges::any_of(sockets_, [](const auto& entry) {
+            return entry.second.socket->host_stream_events != nullptr;
+        });
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_local_socket(
@@ -1236,6 +1271,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
             if (!created.socket)
                 return ReturnValue::failure(created.darwin_error);
             socket->host = created.socket;
+            if (type == stream)
+                socket->host_stream_events = socket->host->observe(SocketReadable | SocketWritable);
         } else if (ip && type == datagram) {
             socket->udp = shared_state_->virtual_udp_network->create(
                 family, process_->effective_uid);
@@ -1281,8 +1318,19 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_call(
         if (const auto denied = check_socket_endpoint(socket, operation, false))
             return ReturnValue::failure(denied);
         if (socket.host) {
-            if (!binding)
-                return ReturnValue::failure(host_error(socket.host->connect(address)));
+            if (!binding) {
+                const auto connected = socket.host->connect(address);
+                if (socket.type == stream && connected.status == HostSocketStatus::WouldBlock &&
+                    connected.darwin_error == error::operation_in_progress &&
+                    (socket.status & darwin::open_flag::non_block) == 0) {
+                    socket_connect_waits_.emplace(current_thread_slot_,
+                        SocketConnectWait { fd, found->second.socket });
+                    thread_blocked_ = true;
+                    return { };
+                }
+                return ReturnValue::failure(socket.type == stream
+                    ? connected.darwin_error : host_error(connected));
+            }
             bool virtual_loopback_address = false;
             if (socket.family == darwin::network::address_family_inet &&
                 socket.host->policy() == HostNetworkPolicy::Loopback) {
