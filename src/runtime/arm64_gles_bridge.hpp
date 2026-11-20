@@ -32,6 +32,8 @@ namespace runtime_detail {
             bool use_host_contexts = false, Output* output = nullptr);
         void forget_thread(std::uint32_t slot);
         void inherit_call(std::uint32_t caller);
+        [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
+        [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();
         [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&,
             std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
             Arm64DisplayResources&, bool gpu_denied = false,

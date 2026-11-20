@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "graphics/gles_program_renderer.hpp"
+#include "graphics/gles_resources.hpp"
 #include "graphics/eagl_dispatch_profile.hpp"
 #include "graphics/gles_sampler_state.hpp"
 #include "graphics/host_graphics.hpp"
@@ -11,9 +13,11 @@
 
 #include <array>
 #include <bitset>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
+#include <string>
 
 namespace ilemu {
 class AddressSpace64;
@@ -38,12 +42,25 @@ public:
         "_glBindTexture", "_glTexParameteri", "_glDeleteTextures", "_glGetIntegerv",
         "_glScissor"
     };
+    static constexpr std::array<std::string_view, 21> programmable_gl_symbols {
+        "_glActiveTexture", "_glTexImage2D",
+        "_glCreateShader", "_glShaderSource", "_glCompileShader",
+        "_glGetShaderiv", "_glGetShaderInfoLog", "_glDeleteShader",
+        "_glCreateProgram", "_glAttachShader", "_glLinkProgram",
+        "_glGetProgramiv", "_glGetProgramInfoLog", "_glUseProgram",
+        "_glDeleteProgram", "_glGetAttribLocation", "_glGetUniformLocation",
+        "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
+        "_glDrawArrays"
+    };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
         Output*);
     [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&, std::uint32_t svc,
-        std::uint32_t pid, Arm64DisplayResources&, bool gpu_denied = false,
-        KernelSharedState* = nullptr);
+        std::uint32_t pid, std::uint32_t thread, Arm64DisplayResources&,
+        bool gpu_denied = false, KernelSharedState* = nullptr);
+    void forget_thread(std::uint32_t thread);
+    [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
+    [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();
     [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts() const;
 
 private:
@@ -55,9 +72,15 @@ private:
         Disable, ColorMask, GenFramebuffers, GenRenderbuffers, GetError, Flush,
         Finish, ReadPixels, Viewport, ClearDepth, DepthMask, RenderbufferParameter,
         ClearStencil, StencilMask, StencilMaskSeparate, GetString, GenTextures,
-        BindTexture, TexParameter, DeleteTextures, GetIntegerv, Scissor, Count };
+        BindTexture, TexParameter, DeleteTextures, GetIntegerv, Scissor,
+        ActiveTexture, TexImage2D, CreateShader, ShaderSource, CompileShader,
+        GetShaderIv, GetShaderInfoLog, DeleteShader, CreateProgram, AttachShader,
+        LinkProgram, GetProgramIv, GetProgramInfoLog, UseProgram, DeleteProgram,
+        GetAttribLocation, GetUniformLocation, Uniform1i, VertexAttribPointer,
+        EnableVertexAttribArray, DrawArrays, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
+    static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
     static constexpr auto table_length =
         EaglContextFirstArm64Profile::dispatch_bytes / sizeof(std::uint64_t);
 
@@ -88,11 +111,30 @@ private:
         std::map<std::uint32_t, std::shared_ptr<Texture>> textures;
         std::uint32_t context_references { }, external_references { };
         std::uint32_t next_renderbuffer { 1 }, next_texture { 1 };
+        GlesProgramState programs;
+        GlesResourceStore sampled_textures;
+        std::map<std::uint32_t, std::string> shader_logs;
+        std::map<std::uint32_t, std::string> compiled_shader_sources;
+        std::uint32_t next_shader_or_program { 1 };
+        std::unique_ptr<GlesProgramWorker> worker;
+        std::optional<GlesProgramWorker::Limits> limits;
+        bool probed_programs { };
+        [[nodiscard]] bool programmable() const { return limits.has_value(); }
     };
     struct Context {
+        struct VertexArray {
+            std::uint64_t address { };
+            std::uint32_t size { }, stride { };
+            bool enabled { };
+        };
         std::uint64_t sharegroup { };
         std::map<std::uint32_t, Framebuffer> framebuffers;
-        std::array<std::shared_ptr<Texture>, 2> textures;
+        std::array<std::array<std::shared_ptr<Texture>, 2>,
+            gles_abi::programmable_texture_unit_count> texture_units;
+        std::size_t active_unit { };
+        std::array<VertexArray, gles_abi::maximum_vertex_attributes> vertices;
+        std::uint32_t program { };
+        [[nodiscard]] auto& bindings() { return texture_units[active_unit]; }
         std::uint32_t next_framebuffer { 1 };
         std::uint32_t framebuffer { }, renderbuffer { };
         std::uint32_t color { }, error { };
@@ -105,6 +147,10 @@ private:
         };
         std::array<bool, 4> color_mask { true, true, true, true };
         bool scissor { }, depth_mask { true };
+    };
+    struct PendingHostCall {
+        std::optional<std::uint32_t> thread;
+        std::function<bool()> complete;
     };
     [[nodiscard]] std::uint64_t native(AddressSpace64&, const Arm64State&, Entry,
         std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);
@@ -125,7 +171,16 @@ private:
     [[nodiscard]] static std::optional<std::size_t> texture_binding(std::uint32_t target);
     static void set_texture_parameter(Context&, Texture&, std::uint32_t parameter,
         std::uint32_t value);
-    void gl(AddressSpace64&, Arm64State&, Context&, Gl, Arm64DisplayResources&);
+    void gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread,
+        Arm64DisplayResources&);
+    [[nodiscard]] bool initialize_programs(Context&, std::uint32_t thread);
+    void wait_for_program(std::uint32_t thread, Context&, std::function<bool()> complete);
+    void program_gl(AddressSpace64&, Arm64State&, Context&, Gl, std::uint32_t thread);
+    void draw_program(AddressSpace64&, Arm64State&, Context&, std::uint32_t thread,
+        Arm64DisplayResources&, const std::shared_ptr<Storage>& target);
+    void delete_unused_program(Sharegroup&, std::uint32_t name,
+        std::uint32_t thread, Context&);
+    [[nodiscard]] bool refresh_sampled_texture(Sharegroup&, const Texture&);
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
     void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output);
     static void set_error(Context&, std::uint32_t);
@@ -135,13 +190,16 @@ private:
 
     std::array<std::uint64_t, entry_count> entries_ { };
     std::array<Gl, table_length> operations_ { };
-    std::array<std::uint64_t, 5> string_addresses_ { };
+    std::array<std::array<std::uint64_t, 5>, 2> string_addresses_ { };
     std::uint64_t gateway_ { }, pixel_format_ { };
     Output* output_ { };
     std::bitset<table_length> reported_slots_;
     std::set<std::pair<Entry, std::uint32_t>> reported_parameters_;
     std::bitset<4> reported_context_results_;
     std::shared_ptr<GlesRenderer> renderer_;
+    bool programmable_slots_ { };
+    std::optional<PendingHostCall> host_call_;
+    std::set<std::uint32_t> host_waiters_;
     std::map<std::uint64_t, Context> contexts_;
     std::map<std::uint64_t, Sharegroup> sharegroups_;
 };

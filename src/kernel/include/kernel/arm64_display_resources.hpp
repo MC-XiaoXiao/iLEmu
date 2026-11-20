@@ -42,6 +42,7 @@ public:
     explicit Arm64DisplayResources(DisplayGeometry geometry);
 
     [[nodiscard]] DisplayState& display() noexcept { return display_; }
+    [[nodiscard]] const SurfaceStore& surface_store() const noexcept { return surfaces_; }
     [[nodiscard]] bool allocate_default_surface();
     [[nodiscard]] std::uint32_t next_swap_token() noexcept;
     [[nodiscard]] std::optional<std::uint32_t> current_swap_token() const noexcept

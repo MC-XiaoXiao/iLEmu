@@ -181,24 +181,31 @@ std::optional<std::uint32_t> EaglContextFirstArm64Profile::dispatch_slot(
         return std::nullopt;
 
     std::array<std::optional<std::uint32_t>, 32> slots;
-    bool passes_context = false;
+    std::array<bool, 32> context_registers { };
     for (; position < words; ++position) {
         const auto word = instruction(position);
         if ((word & 0xffdffc1fU) == 0xd61f0000U) { // BR / BLR Xn.
-            if (passes_context)
+            if (context_registers[0])
                 return slots[(word >> 5U) & register_mask];
             return std::nullopt;
         }
         if (word == 0xd65f03c0 || (word & 0xfc000000) == 0x14000000)
             return std::nullopt;
+        const auto destination = word & register_mask;
+        // A wrapper may load context into a scratch register while reshuffling
+        // integer arguments, then move that register into X0.
+        if ((word & 0xffe0ffe0U) == 0xaa0003e0U) { // MOV Xd, Xm (ORR with XZR).
+            const auto source = (word >> 16U) & register_mask;
+            context_registers[destination] = context_registers[source];
+            slots[destination] = slots[source];
+            continue;
+        }
         if ((word & load_mask) != load_x_register)
             continue;
-        const auto destination = word & register_mask;
         slots[destination].reset();
         const auto displacement = load_offset(word);
         const auto from_private = is_load_from(word, *private_register);
-        if (destination == 0)
-            passes_context = from_private && displacement == context_offset;
+        context_registers[destination] = from_private && displacement == context_offset;
         if (from_private && displacement >= front_dispatch_offset &&
             displacement < back_dispatch_offset) {
             slots[destination] =
@@ -211,7 +218,8 @@ std::optional<std::uint32_t> EaglContextFirstArm64Profile::dispatch_slot(
 std::optional<EaglContextFirstArm64Profile::Functions>
 EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
     std::span<const std::string_view> gl_symbols,
-    std::span<const std::string_view> host_gl_symbols) const
+    std::span<const std::string_view> host_gl_symbols,
+    std::span<const std::string_view> programmable_symbols) const
 {
     const auto library = cache.find_image(
         "/System/Library/Frameworks/OpenGLES.framework/OpenGLES");
@@ -283,6 +291,23 @@ EaglContextFirstArm64Profile::resolve_functions(const DyldSharedCache& cache,
         if (!slot)
             return functions;
         host.slots.push_back(*slot);
+    }
+    for (const auto name : programmable_symbols) {
+        const auto slot = slot_for(name);
+        if (!slot || std::ranges::find(host.slots, *slot) != host.slots.end()) {
+            host.programmable_slots.clear();
+            break;
+        }
+        const auto previous = std::ranges::find(host.programmable_slots, *slot);
+        if (previous != host.programmable_slots.end()) {
+            const auto earlier = programmable_symbols[previous - host.programmable_slots.begin()];
+            if (!(earlier == "_glDeleteShader" && name == "_glDeleteProgram") &&
+                !(earlier == "_glDeleteProgram" && name == "_glDeleteShader")) {
+                host.programmable_slots.clear();
+                break;
+            }
+        }
+        host.programmable_slots.push_back(*slot);
     }
     functions.host = std::move(host);
     return functions;

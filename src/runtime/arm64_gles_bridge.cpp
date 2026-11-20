@@ -83,7 +83,10 @@ std::optional<Arm64GlesBridge::Functions> Arm64GlesBridge::resolve(
     const auto host_symbols = use_host_contexts
         ? std::span<const std::string_view> { Arm64HostGles::additional_gl_symbols }
         : std::span<const std::string_view> { };
-    return profile->resolve_functions(cache, names, host_symbols);
+    const auto programmable_symbols = use_host_contexts
+        ? std::span<const std::string_view> { Arm64HostGles::programmable_gl_symbols }
+        : std::span<const std::string_view> { };
+    return profile->resolve_functions(cache, names, host_symbols, programmable_symbols);
 }
 
 void Arm64GlesBridge::install(
@@ -152,7 +155,7 @@ bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,
     Arm64DisplayResources& display, bool gpu_denied, KernelSharedState* kernel)
 {
     if (host_)
-        return host_->dispatch(memory, state, svc, pid, display, gpu_denied, kernel);
+        return host_->dispatch(memory, state, svc, pid, thread, display, gpu_denied, kernel);
     if (gateway_ == 0 || svc != graphics_svc)
         return false;
     const auto pc = state.pc - instruction_size;
@@ -358,7 +361,22 @@ void Arm64GlesBridge::issue(AddressSpace64& memory, Arm64State& state,
     }
 }
 
-void Arm64GlesBridge::forget_thread(std::uint32_t slot) { calls_.erase(slot); }
+void Arm64GlesBridge::forget_thread(std::uint32_t slot)
+{
+    calls_.erase(slot);
+    if (host_)
+        host_->forget_thread(slot);
+}
+
+bool Arm64GlesBridge::waiting_for_host(std::uint32_t thread) const
+{
+    return host_ && host_->waiting_for_host(thread);
+}
+
+std::vector<std::uint32_t> Arm64GlesBridge::complete_host_calls()
+{
+    return host_ ? host_->complete_host_calls() : std::vector<std::uint32_t> { };
+}
 
 void Arm64GlesBridge::inherit_call(std::uint32_t caller)
 {

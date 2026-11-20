@@ -79,11 +79,13 @@ public:
     void reset();
 
     [[nodiscard]] std::uint32_t create_shader(std::uint32_t type);
+    [[nodiscard]] std::uint32_t create_shader(std::uint32_t type, std::uint32_t name);
     [[nodiscard]] Shader* shader(std::uint32_t name);
     [[nodiscard]] const Shader* shader(std::uint32_t name) const;
     void delete_shader(std::uint32_t name);
 
     [[nodiscard]] std::uint32_t create_program();
+    [[nodiscard]] std::uint32_t create_program(std::uint32_t name);
     [[nodiscard]] Program* program(std::uint32_t name);
     [[nodiscard]] const Program* program(std::uint32_t name) const;
     void delete_program(std::uint32_t name);

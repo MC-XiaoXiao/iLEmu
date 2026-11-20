@@ -1,0 +1,652 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "arm64_host_gles.hpp"
+
+#include "foundation/address_space64.hpp"
+#include "foundation/cpu64.hpp"
+#include "graphics/gles_rasterizer.hpp"
+#include "graphics/gles_renderer.hpp"
+#include "kernel/arm64_display_resources.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace ilemu::runtime_detail {
+namespace {
+    using namespace gles_abi;
+    constexpr std::uint32_t int_type = 0x1404;
+    constexpr std::uint32_t bool_type = 0x8b56;
+    constexpr std::uint32_t sampler_2d = 0x8b5e;
+    constexpr std::uint32_t sampler_cube = 0x8b60;
+
+    std::optional<std::string> shader_text(AddressSpace64& memory,
+        std::uint32_t count, std::uint64_t pointers, std::uint64_t lengths)
+    {
+        if (count == 0)
+            return std::string { };
+        if (!pointers || count > maximum_shader_source_bytes / sizeof(std::uint64_t) ||
+            !memory.accessible(pointers, std::uint64_t { count } * 8U, MemoryPermission::Read) ||
+            (lengths && !memory.accessible(lengths, std::uint64_t { count } * 4U,
+                MemoryPermission::Read)))
+            return std::nullopt;
+        std::string text;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto source = memory.read64(pointers + std::uint64_t { i } * 8U);
+            const auto length = lengths
+                ? memory.read32(lengths + std::uint64_t { i } * 4U)
+                : std::optional<std::uint32_t> { UINT32_MAX };
+            if (!source || !*source || !length)
+                return std::nullopt;
+            const auto remaining = maximum_shader_source_bytes - text.size();
+            if (std::bit_cast<std::int32_t>(*length) < 0) {
+                auto piece = memory.read_c_string(*source, remaining + 1);
+                if (!piece || piece->size() > remaining)
+                    return std::nullopt;
+                text.append(*piece);
+            } else {
+                if (*length > remaining)
+                    return std::nullopt;
+                const auto start = text.size();
+                text.resize(start + *length);
+                if (!memory.copy_out(*source,
+                        std::as_writable_bytes(std::span { text }).subspan(start)))
+                    return std::nullopt;
+            }
+        }
+        return text;
+    }
+
+    bool copy_log(AddressSpace64& memory, std::string_view log,
+        std::int32_t capacity, std::uint64_t length, std::uint64_t text)
+    {
+        if (capacity < 0)
+            return false;
+        const auto count = capacity ? std::min<std::size_t>(
+            log.size(), static_cast<std::uint32_t>(capacity) - 1U) : 0;
+        if ((length && !memory.accessible(length, 4, MemoryPermission::Write)) ||
+            (capacity && (!text ||
+                !memory.accessible(text, count + 1, MemoryPermission::Write))))
+            return false;
+        if (capacity) {
+            if (!memory.write(text, std::as_bytes(std::span { log }).first(count)) ||
+                !memory.write8(text + count, 0))
+                return false;
+        }
+        return !length || memory.write32(length, static_cast<std::uint32_t>(count));
+    }
+
+    std::uint32_t log_length(std::string_view log)
+    {
+        return log.empty() ? 0 : static_cast<std::uint32_t>(log.size() + 1);
+    }
+}
+
+void Arm64HostGles::wait_for_program(std::uint32_t thread, Context& context,
+    std::function<bool()> complete)
+{
+    host_call_ = PendingHostCall { thread, [&context, complete = std::move(complete)] {
+        try {
+            return complete();
+        } catch (const std::bad_alloc&) {
+            set_error(context, out_of_memory);
+        } catch (const std::exception&) {
+            set_error(context, invalid_operation);
+        }
+        return true;
+    } };
+}
+
+bool Arm64HostGles::initialize_programs(Context& context, std::uint32_t thread)
+{
+    auto& group = sharegroups_.at(context.sharegroup);
+    if (!programmable_slots_ || !renderer_ || !renderer_->accelerated() ||
+        group.probed_programs)
+        return false;
+    wait_for_program(thread, context, [&group,
+        init = std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> { },
+        limits = std::shared_ptr<GlesValueResult<std::optional<GlesProgramWorker::Limits>>> { }]
+        () mutable {
+            if (!group.worker) {
+                group.worker = GlesProgramWorker::begin_create(init);
+                if (!group.worker)
+                    return false;
+            }
+            if (init) {
+                if (!init->completion->ready())
+                    return false;
+                if (!init->completion->succeeded()) {
+                    group.worker.reset();
+                    group.probed_programs = true;
+                    return true;
+                }
+                group.worker->complete_initialization(std::move(init->value));
+                init.reset();
+            }
+            if (!limits)
+                limits = group.worker->enqueue_limits();
+            if (!limits || !limits->completion->ready())
+                return false;
+            if (limits->completion->succeeded() && limits->value &&
+                limits->value->shader_compiler &&
+                limits->value->fragment_texture_units >= programmable_texture_unit_count &&
+                limits->value->combined_texture_units >= programmable_texture_unit_count) {
+                group.limits = limits->value;
+            } else {
+                group.worker.reset();
+            }
+            group.probed_programs = true;
+            return true;
+        });
+    return true;
+}
+
+void Arm64HostGles::delete_unused_program(Sharegroup& group, std::uint32_t name,
+    std::uint32_t thread, Context& context)
+{
+    auto* program = group.programs.program(name);
+    if (!program || !program->delete_pending ||
+        std::ranges::any_of(contexts_, [&](const auto& item) {
+            return item.second.sharegroup == context.sharegroup && item.second.program == name;
+        }))
+        return;
+    group.programs.delete_program(name);
+    const auto retired_shader = [&](const auto& entry) {
+        return !group.programs.shader(entry.first);
+    };
+    std::erase_if(group.shader_logs, retired_shader);
+    std::erase_if(group.compiled_shader_sources, retired_shader);
+    if (!group.worker->contains(name))
+        return;
+    wait_for_program(thread, context, [&group, name,
+        ticket = std::shared_ptr<GlesValueResult<GlesProgramWorker::ErasedProgram>> { }]
+        () mutable {
+            if (!ticket)
+                ticket = group.worker->enqueue_erase(name);
+            if (!ticket || !ticket->completion->ready())
+                return false;
+            group.worker->record_program(name, ticket->value.present);
+            return true;
+        });
+}
+
+void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
+    Context& context, Gl operation, std::uint32_t thread)
+{
+    using namespace gles_abi;
+    auto& group = sharegroups_.at(context.sharegroup);
+    auto& objects = group.programs;
+    const auto u = [&](std::size_t index) { return static_cast<std::uint32_t>(cpu.x[index]); };
+    const auto i = [&](std::size_t index) { return std::bit_cast<std::int32_t>(u(index)); };
+    const auto error = [&](std::uint32_t value) { set_error(context, value); };
+
+    if (operation == Gl::ActiveTexture) {
+        const auto index = u(1) - texture0;
+        if (u(1) < texture0 || index >= (group.programmable()
+                ? programmable_texture_unit_count : 1U))
+            return error(invalid_enum);
+        context.active_unit = index;
+        return;
+    }
+    if (!group.programmable()) {
+        if (operation == Gl::CreateShader || operation == Gl::CreateProgram)
+            cpu.x[0] = 0;
+        if (operation == Gl::GetAttribLocation || operation == Gl::GetUniformLocation)
+            cpu.x[0] = UINT32_MAX;
+        return error(invalid_operation);
+    }
+
+    const auto name = u(1);
+    const auto priority = context.parameters.at(eagl_gli::context_priority);
+    auto* shader = objects.shader(name);
+    auto* program = objects.program(name);
+    switch (operation) {
+    case Gl::TexImage2D: {
+        if (u(1) != texture_2d || u(3) != rgba || u(7) != rgba)
+            return error(invalid_enum);
+        if (i(2) != 0 || i(6) != 0 || i(4) < 0 || i(5) < 0 ||
+            u(4) > maximum_texture_dimension || u(5) > maximum_texture_dimension)
+            return error(invalid_value);
+        if (cpu.sp > AddressSpace64::user_address_end - 16U)
+            return error(invalid_value);
+        const auto type = memory.read32(cpu.sp);
+        const auto input = memory.read64(cpu.sp + 8U);
+        if (!type || !input)
+            return error(invalid_value);
+        if (*type != unsigned_byte)
+            return error(invalid_enum);
+        const auto& texture = context.bindings()[0];
+        if (!texture)
+            return error(invalid_operation);
+        if (!u(4) || !u(5)) {
+            texture->storage.reset();
+            return;
+        }
+        std::vector<std::uint32_t> pixels(std::size_t { u(4) } * u(5));
+        if (*input) {
+            if (!memory.copy_out(*input, std::as_writable_bytes(std::span { pixels })))
+                return error(invalid_value);
+            for (auto& pixel : pixels)
+                pixel = (pixel & 0xff00ff00U) | (pixel >> 16U & 255U) | (pixel & 255U) << 16U;
+        }
+        auto storage = make_storage(u(4), u(5), surface_pixel_format_rgba, pixels);
+        if (!storage)
+            return error(out_of_memory);
+        // GL client uploads begin with the texture's bottom row.
+        storage->inverted_vertical = true;
+        texture->storage = std::move(storage);
+        return;
+    }
+    case Gl::CreateShader:
+    case Gl::CreateProgram:
+        cpu.x[0] = 0;
+        if (operation == Gl::CreateShader && name != vertex_shader && name != fragment_shader)
+            return error(invalid_enum);
+        if (!group.next_shader_or_program)
+            return error(out_of_memory);
+        cpu.x[0] = operation == Gl::CreateShader
+            ? objects.create_shader(name, group.next_shader_or_program++)
+            : objects.create_program(group.next_shader_or_program++);
+        return;
+    case Gl::ShaderSource: {
+        if (!shader || i(2) < 0)
+            return error(invalid_value);
+        auto source = shader_text(memory, u(2), cpu.x[3], cpu.x[4]);
+        if (!source)
+            return error(invalid_value);
+        shader->source = std::move(*source);
+        return;
+    }
+    case Gl::CompileShader:
+        if (!shader)
+            return error(invalid_value);
+        wait_for_program(thread, context, [&group, name, priority, &context,
+            ticket = std::shared_ptr<GlesValueResult<GlesProgramWorker::CompileResult>> { }]
+            () mutable {
+                auto& entry = *group.programs.shader(name);
+                if (!ticket)
+                    ticket = group.worker->enqueue_compile(entry.type, entry.source, priority);
+                if (!ticket || !ticket->completion->ready())
+                    return false;
+                entry.compiled = ticket->completion->succeeded() && ticket->value.compiled;
+                if (!ticket->completion->succeeded())
+                    set_error(context, invalid_operation);
+                if (entry.compiled)
+                    group.compiled_shader_sources.insert_or_assign(name, entry.source);
+                else
+                    group.compiled_shader_sources.erase(name);
+                group.shader_logs.insert_or_assign(name, std::move(ticket->value.log));
+                return true;
+            });
+        return;
+    case Gl::GetShaderIv: {
+        if (!shader)
+            return error(invalid_value);
+        std::uint32_t value { };
+        switch (u(2)) {
+        case shader_type: value = shader->type; break;
+        case compile_status: value = shader->compiled; break;
+        case delete_status: value = shader->delete_pending; break;
+        case shader_source_length: value = log_length(shader->source); break;
+        case info_log_length:
+            if (const auto log = group.shader_logs.find(name); log != group.shader_logs.end())
+                value = log_length(log->second);
+            break;
+        default: return error(invalid_enum);
+        }
+        if (!memory.write32(cpu.x[3], value))
+            error(invalid_value);
+        return;
+    }
+    case Gl::GetShaderInfoLog: {
+        if (!shader)
+            return error(invalid_value);
+        const auto log = group.shader_logs.find(name);
+        if (!copy_log(memory, log == group.shader_logs.end() ?
+                std::string_view { } : std::string_view { log->second }, i(2), cpu.x[3], cpu.x[4]))
+            error(invalid_value);
+        return;
+    }
+    case Gl::DeleteShader:
+    case Gl::DeleteProgram:
+        // The context-first driver ABI uses one deletion slot for both types.
+        if (shader) {
+            objects.delete_shader(name);
+            if (!objects.shader(name)) {
+                group.shader_logs.erase(name);
+                group.compiled_shader_sources.erase(name);
+            }
+        } else if (program) {
+            program->delete_pending = true;
+            delete_unused_program(group, name, thread, context);
+        } else if (name) {
+            error(invalid_value);
+        }
+        return;
+    case Gl::AttachShader: {
+        const auto* attached = objects.shader(u(2));
+        if (!program || !attached)
+            return error(invalid_value);
+        if (std::ranges::any_of(program->shaders, [&](std::uint32_t id) {
+                return objects.shader(id)->type == attached->type;
+            }))
+            return error(invalid_operation);
+        const bool was_linked = program->linked;
+        static_cast<void>(objects.attach_shader(name, u(2)));
+        program->linked = was_linked;
+        return;
+    }
+    case Gl::LinkProgram:
+        if (!program)
+            return error(invalid_value);
+        if (program->shaders.size() != 2 ||
+            std::ranges::any_of(program->shaders, [&](auto id) { return !objects.shader(id)->compiled; })) {
+            program->linked = false;
+            program->info_log = "A compiled vertex and fragment shader are required";
+            return;
+        }
+        wait_for_program(thread, context, [&group, name, priority, &context,
+            ticket = std::shared_ptr<GlesValueResult<GlesProgramWorker::LinkedProgram>> { }]
+            () mutable {
+                auto& destination = *group.programs.program(name);
+                if (!ticket) {
+                    const auto first = destination.shaders[0];
+                    const auto second = destination.shaders[1];
+                    const bool vertex_first = group.programs.shader(first)->type == vertex_shader;
+                    const auto& sources = group.compiled_shader_sources;
+                    ticket = group.worker->enqueue_link(name,
+                        sources.at(vertex_first ? first : second),
+                        sources.at(vertex_first ? second : first), { }, priority);
+                }
+                if (!ticket || !ticket->completion->ready())
+                    return false;
+                auto& result = ticket->value.result;
+                group.worker->record_program(name, ticket->value.present);
+                destination.linked = ticket->completion->succeeded() && result.linked;
+                destination.native_execution = destination.linked;
+                destination.attributes = std::move(result.attributes);
+                destination.active_attributes = std::move(result.active_attributes);
+                destination.active_uniforms = std::move(result.active_uniforms);
+                destination.info_log = std::move(result.log);
+                destination.uniform_locations.clear();
+                destination.uniforms.clear();
+                if (!ticket->completion->succeeded())
+                    set_error(context, invalid_operation);
+                return true;
+            });
+        return;
+    case Gl::GetProgramIv: {
+        if (!program)
+            return error(invalid_value);
+        std::uint32_t value { };
+        switch (u(2)) {
+        case link_status: value = program->linked; break;
+        case delete_status: value = program->delete_pending; break;
+        case info_log_length: value = log_length(program->info_log); break;
+        case attached_shaders: value = static_cast<std::uint32_t>(program->shaders.size()); break;
+        case active_attributes: value = static_cast<std::uint32_t>(program->active_attributes.size()); break;
+        case active_uniforms: value = static_cast<std::uint32_t>(program->active_uniforms.size()); break;
+        default: return error(invalid_enum);
+        }
+        if (!memory.write32(cpu.x[3], value))
+            error(invalid_value);
+        return;
+    }
+    case Gl::GetProgramInfoLog:
+        if (!program || !copy_log(memory, program->info_log, i(2), cpu.x[3], cpu.x[4]))
+            return error(invalid_value);
+        return;
+    case Gl::UseProgram: {
+        if (name && (!program || !program->linked || !group.worker->contains(name)))
+            return error(program ? invalid_operation : invalid_value);
+        const auto previous = std::exchange(context.program, name);
+        return delete_unused_program(group, previous, thread, context);
+    }
+    case Gl::GetAttribLocation:
+    case Gl::GetUniformLocation: {
+        cpu.x[0] = UINT32_MAX;
+        if (!program || !program->linked)
+            return error(program ? invalid_operation : invalid_value);
+        const auto symbol = memory.read_c_string(cpu.x[2]);
+        if (!symbol)
+            return error(invalid_value);
+        if (operation == Gl::GetAttribLocation) {
+            cpu.x[0] = objects.attribute(name, *symbol).value_or(UINT32_MAX);
+            return;
+        }
+        if (std::ranges::any_of(program->active_uniforms, [&](const auto& uniform) {
+                return uniform.size == 1 && uniform.name == *symbol;
+            }))
+            cpu.x[0] = static_cast<std::uint32_t>(objects.uniform_location(name, *symbol));
+        return;
+    }
+    case Gl::Uniform1i: {
+        if (i(1) == -1)
+            return;
+        const auto* current = objects.program(context.program);
+        if (!current || !current->linked || !current->uniforms.contains(i(1)))
+            return error(invalid_operation);
+        const auto& uniform = current->uniforms.at(i(1));
+        const auto type = std::ranges::find(current->active_uniforms, uniform.name,
+            &GlesProgramState::ActiveVariable::name);
+        if (type == current->active_uniforms.end() ||
+            (type->type != sampler_2d && type->type != sampler_cube &&
+                type->type != int_type && type->type != bool_type))
+            return error(invalid_operation);
+        if ((type->type == sampler_2d || type->type == sampler_cube) &&
+            (i(2) < 0 || u(2) >= programmable_texture_unit_count))
+            return error(invalid_value);
+        static_cast<void>(objects.set_uniform(context.program, i(1), i(2)));
+        return;
+    }
+    case Gl::VertexAttribPointer:
+        if (name >= context.vertices.size() || u(2) < 1 || u(2) > 4 || i(5) < 0)
+            return error(invalid_value);
+        if (u(3) != float_type)
+            return error(invalid_enum);
+        context.vertices[name].address = cpu.x[6];
+        context.vertices[name].size = u(2);
+        context.vertices[name].stride = u(5) ? u(5) : u(2) * 4U;
+        return;
+    case Gl::EnableVertexAttribArray:
+        if (name >= context.vertices.size())
+            return error(invalid_value);
+        context.vertices[name].enabled = true;
+        return;
+    default:
+        return error(invalid_operation);
+    }
+}
+
+bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& texture)
+{
+    if (!texture.storage || !texture.storage->target)
+        return false;
+    const auto& image = *texture.storage;
+    DisplayFrame frame;
+    if (image.iosurface) {
+        auto data = SurfaceStore::read_shared_argb(*image.iosurface);
+        if (!data)
+            return false;
+        frame.pixels = std::move(*data);
+    } else if (!renderer_->read_surface(*image.target, frame)) {
+        return false;
+    }
+    if (frame.pixels.size() != std::size_t { image.width } * image.height)
+        return false;
+    if (!image.inverted_vertical) {
+        const auto pixels = std::span { frame.pixels };
+        for (std::uint32_t row = 0; row < image.height / 2U; ++row) {
+            const auto first = pixels.subspan(std::size_t { row } * image.width, image.width);
+            auto opposite = pixels.subspan(
+                std::size_t { image.height - row - 1U } * image.width, image.width);
+            std::ranges::swap_ranges(first, opposite);
+        }
+    }
+    auto& resources = group.sampled_textures;
+    resources.ensure_texture(texture.name);
+    if (resources.allocate_texture_2d(texture.name, 0, rgba, image.width, image.height) != no_error)
+        return false;
+    auto& destination = *resources.texture(texture.name);
+    destination.levels.at(0).set_pixels(std::move(frame.pixels));
+    destination.parameters = {
+        { texture_min_filter, texture.sampler.min_filter },
+        { texture_mag_filter, texture.sampler.mag_filter },
+        { texture_wrap_s, texture.sampler.wrap_s },
+        { texture_wrap_t, texture.sampler.wrap_t },
+    };
+    return true;
+}
+
+void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
+    Context& context, std::uint32_t thread, Arm64DisplayResources& display,
+    const std::shared_ptr<Storage>& target)
+{
+    auto& group = sharegroups_.at(context.sharegroup);
+    const auto* program = group.programs.program(context.program);
+    const auto mode = static_cast<std::uint32_t>(cpu.x[1]);
+    const auto first = static_cast<std::uint32_t>(cpu.x[2]);
+    const auto count = static_cast<std::uint32_t>(cpu.x[3]);
+    if (mode > triangle_fan)
+        return set_error(context, invalid_enum);
+    if (std::bit_cast<std::int32_t>(first) < 0 || std::bit_cast<std::int32_t>(count) < 0)
+        return set_error(context, invalid_value);
+    if (!count)
+        return;
+    if (!group.programmable() || !program || !program->linked ||
+        !group.worker->contains(context.program))
+        return set_error(context, invalid_operation);
+
+    GlesProgramDraw draw;
+    draw.program = context.program;
+    draw.vertex_count = count;
+    draw.state = program;
+    for (const auto& uniform : program->active_uniforms) {
+        if (uniform.type == sampler_cube)
+            return set_error(context, invalid_operation);
+        if (uniform.type != sampler_2d)
+            continue;
+        const auto* assigned = group.programs.uniform(context.program, uniform.name);
+        const auto unit = assigned ? assigned->integer.value_or(0) : 0;
+        if (uniform.size != 1 || unit < 0 ||
+            static_cast<std::size_t>(unit) >= draw.textures.size())
+            return set_error(context, invalid_operation);
+        const auto index = static_cast<std::size_t>(unit);
+        if (draw.textures[index])
+            continue;
+        const auto& texture = context.texture_units[index][0];
+        if (!texture || texture->storage == target || !refresh_sampled_texture(group, *texture))
+            return set_error(context, invalid_operation);
+        draw.textures[index] = texture->name;
+    }
+    std::uint64_t remaining = 64U * 1024U * 1024U;
+    for (const auto& [name, location] : program->attributes) {
+        static_cast<void>(name);
+        if (location >= context.vertices.size())
+            return set_error(context, invalid_operation);
+        const auto& vertex = context.vertices[location];
+        GlesProgramDraw::Attribute attribute;
+        attribute.location = location;
+        attribute.value[3] = 1.0F;
+        if (vertex.enabled) {
+            const auto start = std::uint64_t { first } * vertex.stride;
+            const auto size = std::uint64_t { count - 1U } * vertex.stride + vertex.size * 4U;
+            if (!vertex.address || !vertex.size || start > UINT64_MAX - vertex.address ||
+                size > remaining)
+                return set_error(context, invalid_operation);
+            remaining -= size;
+            attribute.size = vertex.size;
+            attribute.type = float_type;
+            attribute.stride = vertex.stride;
+            attribute.client.resize(static_cast<std::size_t>(size));
+            if (!memory.copy_out(vertex.address + start, attribute.client))
+                return set_error(context, invalid_operation);
+        }
+        draw.attributes.push_back(std::move(attribute));
+    }
+    DisplayFrame frame;
+    if (target->iosurface) {
+        auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
+        if (!pixels)
+            return set_error(context, invalid_operation);
+        frame = DisplayFrame { target->width, target->height, 0U, std::move(*pixels) };
+    } else if (!renderer_->read_surface(*target->target, frame)) {
+        return set_error(context, invalid_operation);
+    }
+    GlesRasterState raster;
+    raster.resources = &group.sampled_textures;
+    raster.viewport_x = context.viewport[0];
+    raster.viewport_y = context.viewport[1];
+    raster.viewport_width = static_cast<std::uint32_t>(context.viewport[2]);
+    raster.viewport_height = static_cast<std::uint32_t>(context.viewport[3]);
+    raster.scissor_enabled = context.scissor;
+    raster.scissor_box = context.scissor_rectangle;
+    raster.color_mask = context.color_mask;
+    raster.render_target_inverted_vertical = target->inverted_vertical;
+    wait_for_program(thread, context, [&group, &context, &display, target, thread, mode,
+        draw = std::move(draw), frame = std::move(frame), raster,
+        prepared = std::shared_ptr<GlesProgramWorker::PreparedDraw> { },
+        gpu = std::shared_ptr<GlesWorkResult> { }, read = std::shared_ptr<GlesWorkResult> { }]
+        () mutable {
+            if (!prepared) {
+                std::size_t payload { };
+                prepared = group.worker->prepare_draw(frame, target->key, draw, mode, raster,
+                    thread, payload, false, false, display.surface_store());
+                if (!prepared)
+                    return false;
+                if (!group.worker->inputs_ready(prepared)) {
+                    set_error(context, invalid_operation);
+                    return true;
+                }
+            }
+            if (!gpu)
+                gpu = group.worker->enqueue_draw(prepared);
+            if (!gpu || !gpu->ready())
+                return false;
+            if (!gpu->succeeded()) {
+                set_error(context, invalid_operation);
+                return true;
+            }
+            const auto pixel_count = std::size_t { target->width } * target->height;
+            if (!read)
+                read = group.worker->enqueue_readback(target->key, pixel_count * 4U);
+            if (!read || !read->ready())
+                return false;
+            auto& result = read->frame;
+            if (!read->succeeded() || result.width != target->width ||
+                result.height != target->height || result.pixels.size() != pixel_count) {
+                set_error(context, invalid_operation);
+                return true;
+            }
+            if (target->iosurface) {
+                // Another client can legitimately use the same shared pages
+                // between asynchronous submission and readback. Preserve
+                // channels that this draw left unchanged in its input frame.
+                const auto current = SurfaceStore::read_shared_argb(*target->iosurface);
+                if (!current || current->size() != pixel_count) {
+                    set_error(context, invalid_operation);
+                    return true;
+                }
+                for (std::size_t x = 0; x < pixel_count; ++x) {
+                    auto& output = result.pixels[x];
+                    for (const auto channel : { 0xffU, 0xff00U, 0xff0000U, 0xff000000U }) {
+                        if ((frame.pixels[x] & channel) == (output & channel))
+                            output = (output & ~channel) | ((*current)[x] & channel);
+                    }
+                }
+                if (!display.write_retained_surface_argb(*target->iosurface,
+                        result.pixels, { 0, 0, target->width, target->height })) {
+                    set_error(context, invalid_operation);
+                    return true;
+                }
+            }
+            target->target->replace_cpu(result.pixels);
+            return true;
+        });
+}
+
+} // namespace ilemu::runtime_detail

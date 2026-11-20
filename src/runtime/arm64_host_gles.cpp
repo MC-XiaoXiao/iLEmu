@@ -41,6 +41,9 @@ namespace {
     constexpr std::uint32_t bad_renderer = 10015;
     constexpr std::uint32_t renderer_id = 0x01020000U;
     constexpr std::uint32_t rgba8 = 0x8058;
+    constexpr std::uint32_t shading_language_version = 0x8b8c;
+    constexpr std::uint32_t shader_compiler = 0x8dfa;
+    constexpr std::uint32_t current_program = 0x8b8d;
     constexpr auto maximum_target_dimension = gles_abi::maximum_texture_dimension;
     constexpr std::size_t maximum_format_words = 50;
 
@@ -109,7 +112,7 @@ Arm64HostGles::Storage::~Storage()
 bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
     std::uint32_t slide, Output* output)
 {
-    if (!functions.host || functions.host->slots.size() != gl_count)
+    if (!functions.host || functions.host->slots.size() != fixed_gl_count)
         return false;
     const auto& host = *functions.host;
     const std::array addresses { host.choose_pixel_format, host.destroy_pixel_format,
@@ -133,6 +136,26 @@ bool Arm64HostGles::install(AddressSpace64& memory, const Functions& functions,
         if (slot >= operations_.size() || operations_[slot] != Gl::Count)
             return false;
         operations_[slot] = static_cast<Gl>(i);
+    }
+    static_assert(gl_count - fixed_gl_count == programmable_gl_symbols.size());
+    if (host.programmable_slots.size() == programmable_gl_symbols.size()) {
+        std::bitset<table_length> occupied;
+        constexpr auto shader = static_cast<std::size_t>(Gl::DeleteShader) - fixed_gl_count;
+        constexpr auto program = static_cast<std::size_t>(Gl::DeleteProgram) - fixed_gl_count;
+        programmable_slots_ = true;
+        for (std::size_t i = 0; i < host.programmable_slots.size(); ++i) {
+            const auto slot = host.programmable_slots[i];
+            if (slot >= operations_.size() || operations_[slot] != Gl::Count ||
+                (occupied.test(slot) && !(i == program && slot == host.programmable_slots[shader]))) {
+                programmable_slots_ = false;
+                break;
+            }
+            occupied.set(slot);
+        }
+        if (programmable_slots_) {
+            for (std::size_t i = 0; i < host.programmable_slots.size(); ++i)
+                operations_[host.programmable_slots[i]] = static_cast<Gl>(fixed_gl_count + i);
+        }
     }
     const auto page = memory.allocate(AddressSpace64::user_page_size,
         read_execute, 0, AddressSpace64::user_page_size);
@@ -166,6 +189,7 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
     auto child = std::make_shared<Arm64HostGles>();
     child->entries_ = entries_;
     child->operations_ = operations_;
+    child->programmable_slots_ = programmable_slots_;
     child->gateway_ = gateway_;
     child->string_addresses_ = string_addresses_;
     child->output_ = output_;
@@ -173,13 +197,20 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
 }
 
 bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
-    std::uint32_t svc, std::uint32_t pid, Arm64DisplayResources& display,
-    bool gpu_denied, KernelSharedState* kernel)
+    std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
+    Arm64DisplayResources& display, bool gpu_denied, KernelSharedState* kernel)
 {
     if (svc != host_svc)
         return false;
     const auto pc = cpu.pc - 4U;
     const auto entry = std::ranges::find(entries_, pc);
+    const auto in_table = pc >= gateway_ && pc < gateway_ + table_length * 4U &&
+                          (pc - gateway_) % 4U == 0;
+    if (host_call_ && (entry != entries_.end() || in_table)) {
+        host_waiters_.insert(thread);
+        cpu.pc = pc;
+        return true;
+    }
     if (entry != entries_.end()) {
         const auto operation = static_cast<Entry>(entry - entries_.begin());
         const bool needs_gpu = operation == Entry::Create ||
@@ -193,8 +224,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
             cpu.x[0] = operation == Entry::CreateShared ? 0 : bad_renderer;
         }
         report_entry(pid, operation, cpu.x[0], static_cast<std::uint32_t>(cpu.x[1]));
-    } else if (pc >= gateway_ && pc < gateway_ + table_length * 4U &&
-               (pc - gateway_) % 4U == 0) {
+    } else if (in_table) {
         const auto slot = (pc - gateway_) / 4U;
         const auto operation = operations_[slot];
         if (operation == Gl::Count || operation == Gl::RenderbufferStorageMultisample)
@@ -203,15 +233,30 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
         if (context != contexts_.end()) {
             const bool needs_gpu = operation == Gl::Clear ||
                 operation == Gl::RenderbufferStorage || operation == Gl::Flush ||
-                operation == Gl::Finish || operation == Gl::ReadPixels;
+                operation == Gl::Finish || operation == Gl::ReadPixels ||
+                operation == Gl::DrawArrays || operation == Gl::TexImage2D;
             if (operation == Gl::Count || (gpu_denied && needs_gpu)) {
                 set_error(context->second, gles_abi::invalid_operation);
                 cpu.x[0] = 0;
                 cpu.v[0] = { };
             } else {
                 try {
-                    gl(memory, cpu, context->second, operation, display);
+                    const auto query = static_cast<std::uint32_t>(cpu.x[1]);
+                    const bool queries_program_support =
+                        (operation == Gl::GetString && query == shading_language_version) ||
+                        (operation == Gl::GetIntegerv &&
+                            (query == shader_compiler ||
+                                query == gles_abi::maximum_texture_image_units ||
+                                query == gles_abi::maximum_combined_texture_image_units));
+                    if ((operation >= Gl::ActiveTexture || queries_program_support) &&
+                        initialize_programs(context->second, thread)) {
+                        cpu.pc = pc;
+                        return true;
+                    }
+                    gl(memory, cpu, context->second, operation, thread, display);
                 } catch (const std::bad_alloc&) {
+                    set_error(context->second, gles_abi::out_of_memory);
+                } catch (const std::length_error&) {
                     set_error(context->second, gles_abi::out_of_memory);
                 }
             }
@@ -224,6 +269,31 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
     }
     cpu.pc = cpu.x[30];
     return true;
+}
+
+void Arm64HostGles::forget_thread(std::uint32_t thread)
+{
+    host_waiters_.erase(thread);
+    if (host_call_ && host_call_->thread == thread)
+        host_call_->thread.reset();
+}
+
+bool Arm64HostGles::waiting_for_host(std::uint32_t thread) const
+{
+    return (host_call_ && host_call_->thread == thread) || host_waiters_.contains(thread);
+}
+
+std::vector<std::uint32_t> Arm64HostGles::complete_host_calls()
+{
+    if (!host_call_ || !host_call_->complete())
+        return { };
+    std::vector<std::uint32_t> ready;
+    if (host_call_->thread)
+        ready.push_back(*host_call_->thread);
+    host_call_.reset();
+    ready.insert(ready.end(), host_waiters_.begin(), host_waiters_.end());
+    host_waiters_.clear();
+    return ready;
 }
 
 std::uint32_t Arm64HostGles::choose_pixel_format(AddressSpace64& memory,
@@ -515,9 +585,9 @@ std::shared_ptr<Arm64HostGles::Storage>* Arm64HostGles::bound_image(
         return found != buffers.end() ? &found->second->storage : nullptr;
     }
     const auto slot = texture_binding(target);
-    if (!slot || !context.textures[*slot])
+    if (!slot || !context.bindings()[*slot])
         return nullptr;
-    return &context.textures[*slot]->storage;
+    return &context.bindings()[*slot]->storage;
 }
 
 std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& context,
@@ -600,15 +670,19 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
 std::uint64_t Arm64HostGles::get_string(
     AddressSpace64& memory, Context& context, std::uint32_t name)
 {
-    constexpr std::array names { 0x1f00U, 0x1f01U, 0x1f02U, 0x1f03U, 0x8b8cU };
+    constexpr std::array names { 0x1f00U, 0x1f01U, 0x1f02U, 0x1f03U,
+        shading_language_version };
     const auto found = std::ranges::find(names, name);
     if (found == names.end()) {
         set_error(context, gles_abi::invalid_enum);
         return 0;
     }
     const auto index = static_cast<std::size_t>(found - names.begin());
-    if (string_addresses_[index] != 0)
-        return string_addresses_[index];
+    const bool shader_language = name == shading_language_version &&
+        sharegroups_.at(context.sharegroup).programmable();
+    auto& addresses = string_addresses_[shader_language];
+    if (addresses[index] != 0)
+        return addresses[index];
 
     const auto& guest = open_gles_guest_capabilities(OpenGlesGuestCapabilitySet::PowerVrG6430);
     std::string extensions;
@@ -619,10 +693,9 @@ std::uint64_t Arm64HostGles::get_string(
             extensions += ' ';
         extensions += "GL_OES_packed_depth_stencil";
     }
-    // This context accepts the ES 2.0 ABI. Its shader entry points are not
-    // implemented, so it exposes no GLSL version.
     const std::array<std::string_view, names.size()> values {
-        guest.vendor, guest.renderer, "OpenGL ES 2.0 iLEmu", extensions, ""
+        guest.vendor, guest.renderer, "OpenGL ES 2.0 iLEmu", extensions,
+        shader_language ? "OpenGL ES GLSL ES 1.00 iLEmu" : ""
     };
     std::array<std::uint64_t, values.size()> offsets;
     std::string contents;
@@ -643,8 +716,8 @@ std::uint64_t Arm64HostGles::get_string(
     try {
         if (memory.copy_in(*address, std::as_bytes(std::span { contents }))) {
             for (std::size_t i = 0; i < offsets.size(); ++i)
-                string_addresses_[i] = *address + offsets[i];
-            return string_addresses_[index];
+                addresses[i] = *address + offsets[i];
+            return addresses[index];
         }
     } catch (const std::bad_alloc&) {
         // Release the unpublished mapping on failure to populate it.
@@ -705,7 +778,6 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
     constexpr std::uint32_t stencil_back_write_mask = 0x8ca5;
     constexpr std::uint32_t implementation_color_read_type = 0x8b9a;
     constexpr std::uint32_t implementation_color_read_format = 0x8b9b;
-    constexpr std::uint32_t shader_compiler = 0x8dfa;
     std::array<std::uint32_t, 4> values { };
     std::size_t count = 1;
     switch (name) {
@@ -721,17 +793,21 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
         break;
     case texture_binding_2d:
     case texture_binding_rectangle_apple: {
-        const auto& bound = context.textures[name == texture_binding_2d ? 0 : 1];
+        const auto& bound = context.bindings()[name == texture_binding_2d ? 0 : 1];
         values[0] = bound ? bound->name : 0U;
         break;
     }
     case active_texture:
-        values[0] = texture0;
+        values[0] = texture0 + static_cast<std::uint32_t>(context.active_unit);
         break;
     case maximum_texture_image_units:
     case maximum_combined_texture_image_units:
-        // The current bridge has the default unit and its per-target bindings.
-        values[0] = 1;
+        values[0] = sharegroups_.at(context.sharegroup).programmable()
+            ? static_cast<std::uint32_t>(programmable_texture_unit_count) : 1U;
+        break;
+    case maximum_vertex_texture_image_units:
+        // The programmable bridge stages two-dimensional fragment samplers.
+        values[0] = 0;
         break;
     case viewport_query:
     case scissor_box: {
@@ -774,8 +850,11 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
     case implementation_color_read_format:
         values[0] = rgba;
         break;
+    case current_program:
+        values[0] = context.program;
+        break;
     case shader_compiler:
-        // This bridge does not expose GLSL compilation.
+        values[0] = sharegroups_.at(context.sharegroup).programmable();
         break;
     default:
         return set_error(context, invalid_enum);
@@ -823,12 +902,14 @@ void Arm64HostGles::report_entry(std::uint32_t pid, Entry entry,
 }
 
 void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
-    Context& context, Gl operation, Arm64DisplayResources& display)
+    Context& context, Gl operation, std::uint32_t thread, Arm64DisplayResources& display)
 {
     using namespace gles_abi;
     const auto arg = [&](std::size_t index) { return static_cast<std::uint32_t>(cpu.x[index]); };
     const auto integer = [&](std::size_t index) { return std::bit_cast<std::int32_t>(arg(index)); };
     auto& group = sharegroups_.at(context.sharegroup);
+    if (operation >= Gl::ActiveTexture && operation < Gl::DrawArrays)
+        return program_gl(memory, cpu, context, operation, thread);
     switch (operation) {
     case Gl::GenTextures:
     case Gl::DeleteTextures: {
@@ -861,10 +942,13 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             const auto texture = group.textures.extract(*name);
             if (texture.empty() || !texture.mapped())
                 continue;
-            for (auto& bound : context.textures) {
-                if (bound == texture.mapped())
-                    bound.reset();
+            for (auto& unit : context.texture_units) {
+                for (auto& bound : unit) {
+                    if (bound == texture.mapped())
+                        bound.reset();
+                }
             }
+            group.sampled_textures.erase_texture(*name);
             if (auto fb = context.framebuffers.find(context.framebuffer);
                 fb != context.framebuffers.end() && fb->second.color_texture == texture.mapped())
                 fb->second.color_texture.reset();
@@ -876,19 +960,19 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         if (!binding)
             return set_error(context, invalid_enum);
         if (arg(2) == 0) {
-            context.textures[*binding].reset();
+            context.bindings()[*binding].reset();
             return;
         }
         if (const auto found = group.textures.find(arg(2));
             found != group.textures.end() && found->second) {
             if (found->second->target != arg(1))
                 return set_error(context, invalid_operation);
-            context.textures[*binding] = found->second;
+            context.bindings()[*binding] = found->second;
         } else {
             auto texture = std::make_shared<Texture>(Texture { arg(2), arg(1),
                 GlesSamplerState::from_parameters({}, *binding == 1), {} });
             group.textures.insert_or_assign(arg(2), texture);
-            context.textures[*binding] = std::move(texture);
+            context.bindings()[*binding] = std::move(texture);
         }
         return;
     }
@@ -896,7 +980,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         const auto binding = texture_binding(arg(1));
         if (!binding)
             return set_error(context, invalid_enum);
-        const auto& texture = context.textures[*binding];
+        const auto& texture = context.bindings()[*binding];
         if (!texture)
             return set_error(context, invalid_operation);
         return set_texture_parameter(context, *texture, arg(2), arg(3));
@@ -1187,8 +1271,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         return;
     }
     if (operation == Gl::Flush || operation == Gl::Finish) {
-        // Draws in this subset finish synchronously. Renderers still flush or
-        // finish the currently attached target at the corresponding boundary.
+        // Issuing threads resume only after the draw has published its
+        // pixels. Flush or finish the fixed renderer's attached target too.
         if (target && target->target && !(operation == Gl::Flush ? renderer_->flush(target->key)
                                                : renderer_->finish(target->key)))
             set_error(context, invalid_operation);
@@ -1199,6 +1283,11 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     constexpr std::uint32_t invalid_framebuffer_operation = 0x0506;
     if (status != framebuffer_complete)
         return set_error(context, invalid_framebuffer_operation);
+    if (operation == Gl::DrawArrays) {
+        if (!target)
+            return set_error(context, invalid_operation);
+        return draw_program(memory, cpu, context, thread, display, target);
+    }
     try {
         DisplayFrame frame;
         const bool tiled = target && target->iosurface &&

@@ -24,7 +24,11 @@ void GlesProgramState::reset()
 
 std::uint32_t GlesProgramState::create_shader(std::uint32_t type)
 {
-    const auto name = next_shader_++;
+    return create_shader(type, next_shader_++);
+}
+
+std::uint32_t GlesProgramState::create_shader(std::uint32_t type, std::uint32_t name)
+{
     Shader value;
     value.type = type;
     shaders_.emplace(name, std::move(value));
@@ -55,7 +59,11 @@ void GlesProgramState::delete_shader(std::uint32_t name)
 
 std::uint32_t GlesProgramState::create_program()
 {
-    const auto name = next_program_++;
+    return create_program(next_program_++);
+}
+
+std::uint32_t GlesProgramState::create_program(std::uint32_t name)
+{
     programs_.try_emplace(name);
     return name;
 }

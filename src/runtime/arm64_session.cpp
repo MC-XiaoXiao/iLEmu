@@ -21,6 +21,7 @@
 #include "graphics/display_presenter.hpp"
 #include "graphics/frame_file_presenter.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "graphics/gles_program_renderer.hpp"
 #include "kernel/arm64_commpage.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
 #include "kernel/arm64_display_resources.hpp"
@@ -450,6 +451,8 @@ namespace {
             update_vm_pressure_locked();
         }
         for (auto& [pid, process] : processes_) {
+            for (const auto slot : process->gles.complete_host_calls())
+                static_cast<void>(scheduler_.make_runnable({ pid, slot }));
             for (const auto& wake :
                 process->kernel->collect_ready_threads(timestamp)) {
                 const XnuThreadId thread { pid, wake.slot };
@@ -717,12 +720,19 @@ namespace {
     bool Arm64Session::wait_for_host_input()
     {
         const bool control_open = control_ && !control_->closed();
+        const auto graphics_epoch = gles_completion_generation();
+        const bool graphics_wait = scheduler_.host_await_count() != 0;
+        if (graphics_wait) {
+            wake_threads();
+            if (scheduler_.runnable_count())
+                return true;
+        }
         const bool host_socket_wait = std::ranges::any_of(processes_,
             [](const auto& entry) {
                 return entry.second->kernel->has_pending_host_socket_reads();
             });
         if (!control_open && !display_presenter_ && touch_scheduler_.empty() &&
-            button_scheduler_.empty() && !host_socket_wait)
+            button_scheduler_.empty() && !host_socket_wait && !graphics_wait)
             return false;
         const auto now = std::chrono::steady_clock::now();
         auto deadline = now + std::chrono::milliseconds { 16 };
@@ -738,6 +748,8 @@ namespace {
         else if (display_presenter_) {
             if (!display_presenter_->wait_for_event(duration))
                 control_quit_ = true;
+        } else if (graphics_wait) {
+            wait_gles_host_activity(graphics_epoch, duration);
         } else {
             std::this_thread::sleep_for(duration);
         }
@@ -1116,6 +1128,7 @@ namespace {
                 progress.preferred = schedule_request->handoff;
         }
         const auto completion = terminate ? XnuSliceCompletion::Terminate
+                                : process.gles.waiting_for_host(slot) ? XnuSliceCompletion::HostAwait
                                 : thread_blocked ? XnuSliceCompletion::Block
                                 : schedule_request
                                     ? XnuSliceCompletion::Yield
@@ -1174,6 +1187,15 @@ namespace {
 
     void Arm64Session::run()
     {
+        set_gles_completion_wake([display = display_presenter_.get(), control = control_.get()] {
+            if (display)
+                display->wake_event_wait();
+            if (control)
+                control->wake_event_wait();
+        });
+        struct CompletionWake {
+            ~CompletionWake() { set_gles_completion_wake({ }); }
+        } completion_wake;
         auto& root = *processes_.at(initial_pid);
         Arm64RunProgress progress { .active = &root };
         Arm64ExecutionRound round { scheduler_ };
@@ -1196,6 +1218,8 @@ namespace {
             const auto slices = round.select(
                 std::exchange(progress.preferred, std::nullopt), remaining, run_quantum);
             if (slices.empty()) {
+                if (scheduler_.host_await_count() && wait_for_host_input())
+                    continue;
                 if (advance_to_next_thread_deadline())
                     continue;
                 if (wait_for_host_input())
@@ -1255,10 +1279,21 @@ void run_arm64_session(const BootOptions& options,
     const DarwinConfiguration& configuration, SessionHost& host, Output& output)
 {
     auto device = arm64_session_device(options.device, options.cores);
-    if (options.gles_backend != GlesBackend::Auto) {
+    const bool use_host_contexts = options.gles_backend != GlesBackend::Auto;
+    if (use_host_contexts) {
         host.initialize_graphics();
         configure_gles_backend(options.gles_backend);
     }
+    struct RendererLifetime {
+        bool active;
+        ~RendererLifetime()
+        {
+            // Session-owned contexts and their asynchronous work release the
+            // renderer before the host graphics adapters are torn down.
+            if (active)
+                shutdown_gles_renderer();
+        }
+    } renderer_lifetime { use_host_contexts };
     Arm64Session { options, configuration, std::move(device), host, output }.run();
 }
 
