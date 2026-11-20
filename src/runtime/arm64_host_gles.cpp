@@ -10,6 +10,7 @@
 #include "graphics/display.hpp"
 #include "graphics/gles_abi.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "graphics/opengles_guest_capabilities.hpp"
 #include "kernel/arm64_display_resources.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <limits>
 #include <new>
 #include <sstream>
+#include <string>
 #include <utility>
 
 namespace ilemu::runtime_detail {
@@ -133,6 +135,7 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
     child->entries_ = entries_;
     child->operations_ = operations_;
     child->gateway_ = gateway_;
+    child->string_addresses_ = string_addresses_;
     child->output_ = output_;
     return child;
 }
@@ -510,6 +513,63 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
     return 0;
 }
 
+std::uint64_t Arm64HostGles::get_string(
+    AddressSpace64& memory, Context& context, std::uint32_t name)
+{
+    constexpr std::array names { 0x1f00U, 0x1f01U, 0x1f02U, 0x1f03U, 0x8b8cU };
+    const auto found = std::ranges::find(names, name);
+    if (found == names.end()) {
+        set_error(context, gles_abi::invalid_enum);
+        return 0;
+    }
+    const auto index = static_cast<std::size_t>(found - names.begin());
+    if (string_addresses_[index] != 0)
+        return string_addresses_[index];
+
+    const auto& guest = open_gles_guest_capabilities(OpenGlesGuestCapabilitySet::PowerVrG6430);
+    std::string extensions;
+    if (renderer_->supports_depth24())
+        extensions = "GL_OES_depth24";
+    if (renderer_->supports_depth24_stencil8()) {
+        if (!extensions.empty())
+            extensions += ' ';
+        extensions += "GL_OES_packed_depth_stencil";
+    }
+    // This context accepts the ES 2.0 ABI. Its shader entry points are not
+    // implemented, so it exposes no GLSL version.
+    const std::array<std::string_view, names.size()> values {
+        guest.vendor, guest.renderer, "OpenGL ES 2.0 iLEmu", extensions, ""
+    };
+    std::array<std::uint64_t, values.size()> offsets;
+    std::string contents;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        offsets[i] = contents.size();
+        contents.append(values[i]);
+        contents += '\0';
+    }
+
+    constexpr auto page_size = AddressSpace64::user_page_size;
+    constexpr auto read = MemoryPermission::Read;
+    const auto address = memory.allocate(page_size, read, 0, page_size,
+        { .maximum_permissions = read, .inheritance = VmInheritance::Copy });
+    if (!address) {
+        set_error(context, gles_abi::out_of_memory);
+        return 0;
+    }
+    try {
+        if (memory.copy_in(*address, std::as_bytes(std::span { contents }))) {
+            for (std::size_t i = 0; i < offsets.size(); ++i)
+                string_addresses_[i] = *address + offsets[i];
+            return string_addresses_[index];
+        }
+    } catch (const std::bad_alloc&) {
+        // Release the unpublished mapping on failure to populate it.
+    }
+    static_cast<void>(memory.unmap(*address, page_size));
+    set_error(context, gles_abi::out_of_memory);
+    return 0;
+}
+
 void Arm64HostGles::set_error(Context& context, std::uint32_t error)
 {
     if (context.error == 0)
@@ -757,6 +817,12 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     case Gl::GetError:
         cpu.x[0] = std::exchange(context.error, 0);
         return;
+    case Gl::GetString: {
+        const auto name = arg(1);
+        cpu.x[0] = 0;
+        cpu.x[0] = get_string(memory, context, name);
+        return;
+    }
     case Gl::Viewport:
         if (integer(3) < 0 || integer(4) < 0)
             return set_error(context, invalid_value);

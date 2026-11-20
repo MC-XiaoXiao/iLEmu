@@ -28,11 +28,11 @@ namespace runtime_detail {
 class Arm64HostGles {
 public:
     using Functions = EaglContextFirstArm64Profile::Functions;
-    static constexpr std::array<std::string_view, 13> additional_gl_symbols {
+    static constexpr std::array<std::string_view, 14> additional_gl_symbols {
         "_glGenFramebuffers", "_glGenRenderbuffers", "_glGetError", "_glFlush",
         "_glFinish", "_glReadPixels", "_glViewport", "_glClearDepthf", "_glDepthMask",
         "_glGetRenderbufferParameteriv", "_glClearStencil", "_glStencilMask",
-        "_glStencilMaskSeparate"
+        "_glStencilMaskSeparate", "_glGetString"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -49,7 +49,7 @@ private:
         RenderbufferStorageMultisample, DeleteFramebuffers, DeleteRenderbuffers, Enable,
         Disable, ColorMask, GenFramebuffers, GenRenderbuffers, GetError, Flush,
         Finish, ReadPixels, Viewport, ClearDepth, DepthMask, RenderbufferParameter,
-        ClearStencil, StencilMask, StencilMaskSeparate, Count };
+        ClearStencil, StencilMask, StencilMaskSeparate, GetString, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto table_length =
@@ -101,6 +101,7 @@ private:
         std::span<const std::uint32_t> pixels = {}) const;
     void gl(AddressSpace64&, Arm64State&, Context&, Gl,
         std::uint32_t pid, Arm64DisplayResources&);
+    [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
     static void set_error(Context&, std::uint32_t);
     void report_slot(std::uint32_t pid, std::size_t slot);
     void report_entry(std::uint32_t pid, Entry, std::uint64_t result,
@@ -108,6 +109,7 @@ private:
 
     std::array<std::uint64_t, entry_count> entries_ { };
     std::array<Gl, table_length> operations_ { };
+    std::array<std::uint64_t, 5> string_addresses_ { };
     std::uint64_t gateway_ { }, pixel_format_ { };
     Output* output_ { };
     std::bitset<table_length> reported_slots_;
