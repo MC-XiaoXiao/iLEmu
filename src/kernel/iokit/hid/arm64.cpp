@@ -6,9 +6,12 @@
 #include "../../mach/transport/kernel_reply.hpp"
 #include "../arm64_memory_map.hpp"
 #include "foundation/address_space64.hpp"
+#include "foundation/sensor_input.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_mach_task_identity.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace ilemu::kernel_iokit::hid {
@@ -57,6 +60,7 @@ namespace {
     constexpr std::size_t system_queue_header_size = 36;
     constexpr std::size_t digitizer_size = 88;
     constexpr std::size_t keyboard_size = 24;
+    constexpr std::size_t ambient_light_size = 40;
 
     void queue_header(std::span<std::byte> bytes, std::uint32_t service,
         std::uint64_t timestamp, std::uint32_t count)
@@ -78,6 +82,23 @@ namespace {
         write_little_word(body, 8, 1);
         write_little_word(body, 16, key.usage_page | (key.usage << 16U));
         write_little_word(body, 20, key.down ? 1U : 0U);
+        return bytes;
+    }
+
+    std::array<std::byte, system_queue_header_size + ambient_light_size>
+    ambient_light_event(std::uint32_t lux, std::uint32_t service,
+        std::uint64_t timestamp)
+    {
+        std::array<std::byte, system_queue_header_size + ambient_light_size>
+            bytes { };
+        queue_header(bytes, service, timestamp, 1);
+        auto body = std::span { bytes }.subspan(system_queue_header_size);
+        // The native iOS 7 factory stores calibrated lux in the first
+        // payload word. This sensor input has no raw photodiode channels.
+        write_little_word(body, 0, ambient_light_size);
+        write_little_word(body, 4, 12); // kIOHIDEventTypeAmbientLightSensor
+        write_little_word(body, 8, 1); // kIOHIDEventOptionIsAbsolute
+        write_little_word(body, 16, lux);
         return bytes;
     }
 
@@ -150,6 +171,36 @@ namespace {
                    ? &*found
                    : nullptr;
     }
+
+    bool is_ambient_light_connection(
+        const KernelSharedState& state, std::uint32_t connection)
+    {
+        const auto owner = state.iokit_connections.find(connection);
+        return state.ambient_light_hid_service != 0 &&
+               owner != state.iokit_connections.end() &&
+               owner->second.service_port == state.ambient_light_hid_service;
+    }
+
+    bool is_ready_ambient_light_connection(const KernelSharedState& state,
+        std::uint32_t connection,
+        const KernelSharedState::Arm64HidConnection& client)
+    {
+        return client.started && client.queue != 0 &&
+               client.notification_port != 0 &&
+               state.mach_port_objects.contains(client.notification_port) &&
+               is_ambient_light_connection(state, connection);
+    }
+
+    void update_ambient_light_schedule_locked(KernelSharedState& state)
+    {
+        const bool subscribed = state.sensors &&
+            std::ranges::any_of(state.arm64_hid_connections,
+                [&](const auto& entry) {
+                    return is_ready_ambient_light_connection(
+                        state, entry.first, entry.second);
+                });
+        state.ambient_light_input.set_open(subscribed, state.clock.now());
+    }
 }
 
 std::uint32_t ensure_arm64_service_locked(
@@ -205,6 +256,10 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
         identifier != set_notification_port)
         return false;
     auto& client = state.arm64_hid_connections[request.destination];
+    const auto update_ambient_light = [&] {
+        if (is_ambient_light_connection(state, request.destination))
+            update_ambient_light_schedule_locked(state);
+    };
     const auto reply = [&](std::uint32_t result) {
         const std::array payload { 0U, 1U, result };
         static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
@@ -220,6 +275,7 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
             !state.mach_port_objects.contains(port->object))
             return reply(iokit_abi::bad_argument);
         client.notification_port = port->object;
+        update_ambient_light();
         return reply(iokit_abi::success);
     }
     const auto mapping = decode_arm64_memory_map(request, identifier);
@@ -234,6 +290,7 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
             !memory.unmap(client.queue, queue_size))
             return reply(iokit_abi::bad_argument);
         client.queue = 0;
+        update_ambient_light();
         return reply(iokit_abi::success);
     }
     if (mapping->options != 1)
@@ -248,6 +305,7 @@ bool dispatch_arm64_request_locked(AddressSpace64& memory,
             return reply(iokit_abi::ipc_error);
         }
         client.queue = *region;
+        update_ambient_light();
     }
     const auto payload = arm64_memory_map_reply(client.queue, queue_size);
     static_cast<void>(mach_ipc::enqueue_kernel_reply_locked(
@@ -279,6 +337,8 @@ MethodResult arm64_method_locked(KernelSharedState& state,
     if (scalars.size() != 1 || !input.empty())
         return { iokit_abi::bad_argument, { }, { } };
     state.arm64_hid_connections[connection].started = selector == 0;
+    if (is_ambient_light_connection(state, connection))
+        update_ambient_light_schedule_locked(state);
     return { iokit_abi::success, { }, { } };
 }
 
@@ -318,6 +378,35 @@ bool enqueue_arm64_input(AddressSpace64& memory, KernelSharedState& state,
     return queued;
 }
 
+void deliver_arm64_ambient_light_locked(KernelSharedState& state,
+    std::uint64_t timestamp,
+    const std::function<AddressSpace64*(std::uint32_t)>& resolve_memory)
+{
+    const auto deadline = state.ambient_light_input.next_deadline();
+    const auto now = state.clock.now();
+    if (!deadline || *deadline > now)
+        return;
+    update_ambient_light_schedule_locked(state);
+    if (!state.sensors)
+        return;
+    const auto event = state.ambient_light_input.sample(
+        now, state.sensors->ambient_light());
+    if (!event)
+        return;
+    const auto bytes = ambient_light_event(
+        std::get<HidEventQueue::AmbientLight>(event->input).lux,
+        state.ambient_light_hid_service, timestamp);
+    for (const auto& [object, client] : state.arm64_hid_connections) {
+        if (!is_ready_ambient_light_connection(state, object, client))
+            continue;
+        const auto owner = state.iokit_connections.at(object).owner_pid;
+        if (auto* memory = resolve_memory(owner)) {
+            static_cast<void>(enqueue_native_report_locked(*memory, state,
+                client.queue, queue_size, client.notification_port, bytes));
+        }
+    }
+}
+
 void close_arm64_connection_locked(
     AddressSpace64& memory, KernelSharedState& state, std::uint32_t connection)
 {
@@ -327,6 +416,8 @@ void close_arm64_connection_locked(
     if (found->second.queue != 0)
         static_cast<void>(memory.unmap(found->second.queue, queue_size));
     state.arm64_hid_connections.erase(found);
+    if (is_ambient_light_connection(state, connection))
+        update_ambient_light_schedule_locked(state);
 }
 
 void retire_arm64_input(KernelSharedState& state, std::uint32_t pid)
@@ -337,6 +428,8 @@ void retire_arm64_input(KernelSharedState& state, std::uint32_t pid)
         return connection == state.iokit_connections.end() ||
                connection->second.owner_pid == pid;
     });
+    if (state.ambient_light_hid_service != 0)
+        update_ambient_light_schedule_locked(state);
 }
 
 } // namespace ilemu::kernel_iokit::hid

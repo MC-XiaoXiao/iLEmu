@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -67,6 +68,11 @@ namespace kernel_iokit::hid {
     [[nodiscard]] bool enqueue_arm64_input(AddressSpace64& memory,
         KernelSharedState& state, std::uint32_t pid, const Arm64Input& input,
         std::uint64_t timestamp);
+    // The caller holds KernelSharedState::mach_mutex. The resolver supplies
+    // the live address space of each subscribed task.
+    void deliver_arm64_ambient_light_locked(KernelSharedState& state,
+        std::uint64_t timestamp,
+        const std::function<AddressSpace64*(std::uint32_t)>& resolve_memory);
     void retire_arm64_input(KernelSharedState& state, std::uint32_t pid);
 
     void close_connection(AddressSpace& memory, KernelSharedState& state,

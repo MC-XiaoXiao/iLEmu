@@ -16,6 +16,7 @@
 #include "foundation/output.hpp"
 #include "foundation/process_loader.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
+#include "foundation/sensor_input.hpp"
 #include "graphics/display_presenter.hpp"
 #include "graphics/frame_file_presenter.hpp"
 #include "graphics/gles_renderer.hpp"
@@ -33,6 +34,7 @@
 #include "runtime/live_button_scheduler.hpp"
 #include "runtime/live_touch_scheduler.hpp"
 #include "runtime/session_host.hpp"
+#include "sensor_control.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -274,6 +276,9 @@ namespace {
     {
         shared_->darwin_kernel_identity = configuration.identity;
         auto device = options.device;
+        shared_->sensors = host.sensors();
+        if (!shared_->sensors)
+            shared_->sensors = std::make_shared<SensorInput>();
         if (options.display_geometry) {
             const auto previous = device.screen.panel;
             device.screen.panel = *options.display_geometry;
@@ -384,6 +389,14 @@ namespace {
                 *shared_, shared_->clock.now());
             kernel_iokit::display::deliver_due_arm64_swap_waits_locked(
                 *shared_, shared_->clock.now());
+            kernel_iokit::hid::deliver_arm64_ambient_light_locked(
+                *shared_, clock_,
+                [&](std::uint32_t pid) -> AddressSpace64* {
+                    const auto process = processes_.find(pid);
+                    return process == processes_.end()
+                               ? nullptr
+                               : process->second->memory.get();
+                });
             update_vm_pressure_locked();
         }
         for (auto& [pid, process] : processes_) {
@@ -607,10 +620,14 @@ namespace {
                 std::to_string(
                     shared_->arm64_display->display().presented_frames()));
             break;
+        case LiveControlCommandKind::Sensor:
+            sensor_control(*shared_->sensors, command.message, output_);
+            break;
         case LiveControlCommandKind::Help:
             output_.marker(
                 "[control] touch, tap, swipe, button, home, lock, "
-                "volume-up, volume-down, unlock, snapshot, status, quit");
+                "volume-up, volume-down, unlock, sensor ambient LUX, "
+                "snapshot, status, quit");
             break;
         case LiveControlCommandKind::Quit:
             control_quit_ = true;
@@ -703,6 +720,7 @@ namespace {
                 *shared_));
             consider(kernel_iokit::display::next_arm64_swap_wait_deadline_locked(
                 *shared_));
+            consider(shared_->ambient_light_input.next_deadline());
         }
         for (const auto& [pid, process] : processes_) {
             if (const auto deadline = process->kernel->next_thread_deadline();

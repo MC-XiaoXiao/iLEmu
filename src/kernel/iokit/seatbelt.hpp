@@ -40,6 +40,7 @@ namespace ilemu::kernel_iokit::seatbelt {
         client_class = "IOSurfaceRootUserClient";
         break;
     case Client::HidEventService:
+    case Client::AmbientLightHid:
         client_class = "IOHIDEventServiceUserClient";
         break;
     case Client::Baseband:

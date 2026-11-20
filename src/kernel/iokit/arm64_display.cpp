@@ -339,11 +339,17 @@ namespace {
                    : service->second.user_client_kind;
     }
 
+    bool is_hid_event_client(UserClient kind)
+    {
+        return kind == UserClient::HidEventService ||
+               kind == UserClient::AmbientLightHid;
+    }
+
     bool handles_client(const KernelSharedState& state, UserClient kind)
     {
         return kind == UserClient::Display ||
                kind == UserClient::Baseband ||
-               kind == UserClient::HidEventService ||
+               is_hid_event_client(kind) ||
                kind == UserClient::PowerRoot ||
                kind == UserClient::NetworkStack ||
                (kind == UserClient::CoreSurface && state.arm64_display) ||
@@ -818,7 +824,7 @@ namespace {
                 message.destination, request->selector, scalars,
                 request->inband_input, request->scalar_output_capacity,
                 output_capacity);
-        } else if (kind == UserClient::HidEventService) {
+        } else if (is_hid_event_client(kind)) {
             auto hid_result =
                 hid::arm64_method_locked(state, message.destination,
                     request->selector, scalars, request->inband_input,
@@ -1087,7 +1093,7 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     const auto kind = connection_kind(state, process, object);
     if (!handles_client(state, kind))
         return false;
-    if (kind == UserClient::HidEventService &&
+    if (is_hid_event_client(kind) &&
         hid::dispatch_arm64_request_locked(memory, state, process, request, id))
         return true;
     if (kind == UserClient::Display && id == set_notification_port_lp64) {
@@ -1122,7 +1128,7 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         }
         if (kind == UserClient::Display)
             display::close_connection_locked(state, object);
-        else if (kind == UserClient::HidEventService)
+        else if (is_hid_event_client(kind))
             hid::close_arm64_connection_locked(memory, state, object);
         else if (kind == UserClient::GraphicsAccelerator)
             graphics::close_arm64_device_locked(memory, state, object);
