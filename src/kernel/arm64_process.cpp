@@ -399,7 +399,6 @@ Arm64SpawnResult Arm64DarwinKernel::create_child(AddressSpace64& child_memory,
     ProcessContext child = *process_;
     child.pid = child_pid;
     child.parent_pid = process_->pid;
-    child.credentials_changed = false;
     child.membership =
         std::make_shared<ProcessMembership>(*process_->membership);
     child.execution_policy = std::make_shared<ProcessExecutionPolicy>();

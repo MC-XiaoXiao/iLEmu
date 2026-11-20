@@ -2190,6 +2190,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         signals_.disable_thread_signals(current_thread_slot_);
         return { };
     case darwin::syscall::set_user_id:
+    case darwin::syscall::set_real_effective_user_id:
+    case darwin::syscall::set_real_effective_group_id:
     case CredentialGroups::get_syscall:
     case darwin::syscall::set_groups:
     case darwin::syscall::set_group_id:

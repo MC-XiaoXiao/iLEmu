@@ -24,6 +24,7 @@ namespace ilemu {
 namespace {
     namespace error = darwin::error;
     constexpr std::size_t maximum_login_name = 255U;
+    constexpr auto kauth_id_none = std::uint32_t { 0xffff'ff9bU }; // (uid_t)-101
     // Selectors present in the N51 Darwin setpriority implementation.
     constexpr std::uint32_t prio_darwin_process = 4U;
     constexpr std::uint32_t prio_darwin_gpu = 5U;
@@ -47,6 +48,39 @@ namespace {
         if (privileged && replace_ids) {
             changed |= real != requested || saved != requested;
             real = saved = requested;
+        }
+        return 0;
+    }
+
+    std::uint32_t change_real_effective_id(std::uint32_t requested_real,
+        std::uint32_t requested_effective, bool privileged, std::uint32_t& real,
+        std::uint32_t& effective, std::uint32_t& saved, bool& changed)
+    {
+        constexpr auto unchanged = std::numeric_limits<std::uint32_t>::max();
+        const auto leave_id = [](std::uint32_t id) {
+            return id == unchanged || id == kauth_id_none;
+        };
+        const auto permitted = [&](std::uint32_t id) {
+            return leave_id(id) || id == real || id == effective || id == saved;
+        };
+        if (!privileged && (!permitted(requested_real) || !permitted(requested_effective)))
+            return error::operation_not_permitted;
+
+        if (!leave_id(requested_real)) {
+            changed |= real != requested_real;
+            real = requested_real;
+        }
+        // Darwin 13 compares the raw inputs with the saved ID. If neither
+        // matches, an explicit effective ID preserves the previous effective
+        // ID in the saved slot. An omitted effective ID leaves the slot alone.
+        if (saved != requested_real && saved != requested_effective) {
+            if (!leave_id(requested_effective))
+                saved = effective;
+            changed = true;
+        }
+        if (!leave_id(requested_effective)) {
+            changed |= effective != requested_effective;
+            effective = requested_effective;
         }
         return 0;
     }
@@ -147,12 +181,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::credential_call(
     const auto assumed = assumed_thread_ids_.find(current_thread_slot_);
     const bool privileged = process_->effective_uid == 0U;
     if (number == syscall::set_thread_identity) {
-        // KAUTH_UID_NONE is (uid_t)-101 on Darwin 13.
-        constexpr auto restore = std::uint32_t { 0xffff'ff9bU };
         if (!privileged ||
-            ((value == restore) != (assumed != assumed_thread_ids_.end())))
+            ((value == kauth_id_none) != (assumed != assumed_thread_ids_.end())))
             return ReturnValue::failure(error::operation_not_permitted);
-        if (value == restore) {
+        if (value == kauth_id_none) {
             assumed_thread_ids_.erase(assumed);
         } else {
             const auto group = static_cast<std::uint32_t>(args[1]);
@@ -201,16 +233,22 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::credential_call(
         return { };
     }
 
+    const bool real_effective = number == syscall::set_real_effective_user_id ||
+                                number == syscall::set_real_effective_group_id;
     const bool user = number == syscall::set_user_id ||
-                      number == syscall::set_effective_user_id;
+                      number == syscall::set_effective_user_id ||
+                      number == syscall::set_real_effective_user_id;
     const auto old_egid = process_->effective_gid;
     auto& real = user ? process_->uid : process_->gid;
     auto& effective = user ? process_->effective_uid : process_->effective_gid;
     auto& saved = user ? *process_->saved_uid : *process_->saved_gid;
     const auto replace_ids =
         number == syscall::set_user_id || number == syscall::set_group_id;
-    const auto result = change_process_id(value, privileged, replace_ids, real,
-        effective, saved, process_->credentials_changed);
+    const auto result = real_effective
+        ? change_real_effective_id(value, static_cast<std::uint32_t>(args[1]),
+              privileged, real, effective, saved, process_->credentials_changed)
+        : change_process_id(value, privileged, replace_ids, real, effective,
+              saved, process_->credentials_changed);
     if (result != 0)
         return ReturnValue::failure(result);
     if (old_egid != process_->effective_gid)
