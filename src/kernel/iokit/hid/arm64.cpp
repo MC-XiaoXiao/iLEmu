@@ -217,15 +217,20 @@ std::uint32_t ensure_arm64_service_locked(
     const auto object = state.allocate_mach_object();
     if (!state.mach_port_objects.create(object))
         return 0;
-    const std::string name {
-        keyboard ? std::string_view { "AppleEmbeddedKeyboard" } : service_class
-    };
-    const std::uint32_t usage_page = keyboard ? 0x0c : 0x0d;
+    const bool n51 = state.device_board_config == "N51AP";
+    const bool n51_buttons = n51 && keyboard;
+    const auto button_class = n51_buttons ? n51_button_service_class
+                                          : std::string_view { "AppleEmbeddedKeyboard" };
+    const std::string name { keyboard ? button_class : service_class };
+    // AppleM68Buttons publishes Telephony / Phone as the service usage.
+    // Its individual Home and Sleep/Wake reports use the Consumer page.
+    const std::uint32_t button_usage_page = n51_buttons ? 0x0b : 0x0c;
+    const std::uint32_t usage_page = keyboard ? button_usage_page : 0x0d;
     constexpr std::uint32_t touchscreen_usage = 0x04;
     constexpr std::uint32_t multiple_point_digitizer_usage = 0x0c;
     // The N51 MultitouchHID plug-in publishes the digitizer collection as
     // primary and includes both it and the touchscreen in DeviceUsagePairs.
-    const bool n51_digitizer = !keyboard && state.device_board_config == "N51AP";
+    const bool n51_digitizer = n51 && !keyboard;
     const auto digitizer_usage = n51_digitizer ? multiple_point_digitizer_usage
                                               : touchscreen_usage;
     const std::uint32_t usage = keyboard ? 1 : digitizer_usage;
@@ -342,8 +347,8 @@ MethodResult arm64_method_locked(KernelSharedState& state,
         const auto client = state.iokit_connections.find(connection);
         if (client == state.iokit_connections.end())
             return { iokit_abi::bad_argument, { }, { } };
-        // N51 AppleEmbeddedKeyboard inherits the provider's null copyEvent.
-        // The touchscreen's digitizer reports cannot match keyboard queries.
+        // The virtual buttons deliver transitions through the queue. There is
+        // no modeled headset switch for BackBoard's startup keyboard query.
         // Both devices still deliver their physical input on the queue.
         constexpr std::uint32_t keyboard = 3;
         if (client->second.service_port == state.native_button_hid_service ||

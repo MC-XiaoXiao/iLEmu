@@ -6,6 +6,7 @@
 
 #include "environment.hpp"
 
+#include "hid/arm64.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_iokit_hid.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -182,12 +183,14 @@ BuiltinHidMatch match_builtin_hid_service(
     const auto size = plist_dict_get_size(root.get());
     if (size == 1U) {
         // IOServiceMatching and IOServiceNameMatching produce single-key
-        // dictionaries. On N51 the digitizer has the same class and entry name.
+        // dictionaries. The named virtual entries use their service classes.
         const auto item = provider_item ? provider_item : name_item;
         if (item && plist_get_node_type(item) == PLIST_STRING) {
-            if (const auto value = plist_get_string_ptr(item, nullptr);
-                value && value == hid::service_class)
+            const auto value = plist_get_string_ptr(item, nullptr);
+            if (value && value == hid::service_class)
                 return BuiltinHidMatch::Digitizer;
+            if (value && value == hid::n51_button_service_class)
+                return BuiltinHidMatch::Buttons;
         }
     }
     const auto hid_support =

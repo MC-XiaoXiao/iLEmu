@@ -4,10 +4,14 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "kernel/kernel_iokit_hid.hpp"
 #include "kernel/kernel_shared_state.hpp"
 
 namespace ilemu::kernel_iokit::hid {
+
+inline constexpr std::string_view n51_button_service_class = "AppleM68Buttons";
 
 std::uint32_t ensure_arm64_service_locked(
     KernelSharedState& state, std::uint32_t parent, bool keyboard);
