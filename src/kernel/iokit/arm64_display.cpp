@@ -946,12 +946,30 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     constexpr std::uint32_t matching_notification_ool_lp64 = 2870;
     const auto id = read_little_word(request.bytes, header_identifier_offset);
     const auto object = request.destination;
+    constexpr auto all_properties =
+        device_mig::id(device_mig::Routine::io_registry_entry_get_properties);
+    const auto options_object = id == all_properties
+        ? state.mach_namespaces.resolve(process.pid,
+              process.io_registry_options_port).value_or(0)
+        : 0U;
     const bool connection = state.iokit_connections.contains(object);
     if (seatbelt::reads_properties(id) &&
         (state.iokit_services.contains(object) ||
-            object == state.iokit_registry_root_object) &&
+            object == state.iokit_registry_root_object ||
+            (options_object != 0 && object == options_object)) &&
         !seatbelt::can_read_locked(state, process.pid)) {
         status_reply(state, request, id, iokit_abi::not_permitted);
+        return true;
+    }
+    if (id == all_properties) {
+        if (request.bytes.size() != message_header_size || is_complex(request)) {
+            status_reply(state, request, id, darwin::mig::bad_arguments);
+        } else if (auto properties =
+                       serialize_registry_properties_locked(state, object, options_object)) {
+            property_reply(state, request, id, std::move(properties->bytes));
+        } else {
+            status_reply(state, request, id, iokit_abi::bad_argument);
+        }
         return true;
     }
     if (id == device_mig::id(device_mig::Routine::io_connect_set_properties) &&
@@ -1099,15 +1117,6 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             static_cast<std::uint32_t>(Routine::RegistryEntrySetProperties)) {
             set_registry_properties(
                 state, process, request, id, service->second);
-            return true;
-        }
-        if (id == device_mig::id(
-                      device_mig::Routine::io_registry_entry_get_properties)) {
-            if (request.bytes.size() == message_header_size)
-                property_reply(state, request, id,
-                    serialize_service_properties_locked(service->second));
-            else
-                status_reply(state, request, id, darwin::mig::bad_arguments);
             return true;
         }
         if (id == static_cast<std::uint32_t>(Routine::RegistryEntryGetId)) {

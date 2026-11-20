@@ -1261,10 +1261,29 @@ std::vector<std::byte> kernel_iokit::serialize_registry_property_locked(
     return { };
 }
 
-std::vector<std::byte> kernel_iokit::serialize_service_properties_locked(
-    const KernelSharedState::IOKitService& service)
+std::optional<kernel_iokit::SerializedRegistryProperties>
+kernel_iokit::serialize_registry_properties_locked(const KernelSharedState& state,
+    std::uint32_t object, std::uint32_t options_object)
 {
-    return serialize_properties(service.properties);
+    const auto service = state.iokit_services.find(object);
+    if (object == state.iokit_registry_root_object) {
+        auto properties = registry_root_properties(state);
+        if (service != state.iokit_services.end())
+            properties.insert(service->second.properties.begin(),
+                service->second.properties.end());
+        return SerializedRegistryProperties {
+            serialize_properties(properties), properties.size() };
+    }
+    if (options_object != 0 && object == options_object) {
+        const auto properties = registry_options_properties(state);
+        return SerializedRegistryProperties {
+            serialize_properties(properties), properties.size() };
+    }
+    if (service == state.iokit_services.end())
+        return std::nullopt;
+    const auto& properties = service->second.properties;
+    return SerializedRegistryProperties {
+        serialize_properties(properties), properties.size() };
 }
 
 std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
@@ -2039,37 +2058,19 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         if (receive_size < property_reply_size)
             return mach_rcv_invalid_data;
 
-        std::optional<std::vector<std::byte>> serialized;
-        std::size_t property_count = 0;
+        std::optional<kernel_iokit::SerializedRegistryProperties> serialized;
         {
             std::lock_guard mach_lock { shared_state.mach_mutex };
-            if (shared_state.iokit_registry_root_object == remote_object) {
-                auto properties = registry_root_properties(shared_state);
-                if (const auto service =
-                        shared_state.iokit_services.find(remote_object);
-                    service != shared_state.iokit_services.end()) {
-                    properties.insert(service->second.properties.begin(),
-                        service->second.properties.end());
-                }
-                serialized = serialize_properties(properties);
-                property_count = properties.size();
-            } else if (resolve_task_name_locked(shared_state, process.pid,
-                           process.io_registry_options_port) == remote_object) {
-                auto properties = registry_options_properties(shared_state);
-                serialized = serialize_properties(properties);
-                property_count = properties.size();
-            } else if (const auto service =
-                           shared_state.iokit_services.find(remote_object);
-                service != shared_state.iokit_services.end()) {
-                serialized = serialize_properties(service->second.properties);
-                property_count = service->second.properties.size();
-            }
+            const auto options = resolve_task_name_locked(
+                shared_state, process.pid, process.io_registry_options_port);
+            serialized = kernel_iokit::serialize_registry_properties_locked(
+                shared_state, remote_object, options);
         }
         if (!serialized)
             return mach_rcv_invalid_data;
 
         const auto serialized_size =
-            static_cast<std::uint32_t>(serialized->size());
+            static_cast<std::uint32_t>(serialized->bytes.size());
         const auto mapped_size =
             (serialized_size + AddressSpace::page_size - 1U) &
             ~(AddressSpace::page_size - 1U);
@@ -2078,7 +2079,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         if (!region ||
             !memory.map(*region, mapped_size,
                 MemoryPermission::Read | MemoryPermission::Write) ||
-            !memory.copy_in(*region, *serialized)) {
+            !memory.copy_in(*region, serialized->bytes)) {
             if (region)
                 static_cast<void>(memory.unmap(*region, mapped_size));
             return mach_rcv_invalid_data;
@@ -2097,7 +2098,7 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             static_cast<void>(memory.unmap(*region, mapped_size));
         output.write("[iokit] properties pid=" + std::to_string(process.pid) +
                      " service-object=" + std::to_string(remote_object) +
-                     " count=" + std::to_string(property_count) + "\n");
+                     " count=" + std::to_string(serialized->count) + "\n");
         return result;
     }
 
