@@ -35,6 +35,7 @@ enum class CallResult {
 
 inline constexpr std::uint32_t check_operation = 2U;
 inline constexpr std::uint32_t named_profile_operation = 1U;
+inline constexpr std::uint32_t container_path_operation = 4U;
 inline constexpr std::uint32_t issue_extension_operation = 5U;
 inline constexpr std::uint32_t consume_extension_operation = 6U;
 inline constexpr std::uint32_t release_extension_operation = 7U;
@@ -69,6 +70,8 @@ using FileReadQuery = std::function<bool(
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
     std::span<const AuditToken> authenticated_senders = { },
     const FileReadQuery& check_file_read = { });
+[[nodiscard]] std::uint32_t container_path_arm64(AddressSpace64& memory,
+    KernelSharedState& state, std::uint32_t caller, std::uint64_t argument);
 [[nodiscard]] std::uint32_t install_named_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
     const std::filesystem::path& rootfs, std::string_view* installed_name = nullptr);

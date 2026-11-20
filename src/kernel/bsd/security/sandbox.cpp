@@ -283,6 +283,38 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
     }
 }
 
+std::uint32_t container_path_arm64(AddressSpace64& memory,
+    KernelSharedState& state, std::uint32_t caller, std::uint64_t argument)
+{
+    namespace error = darwin::error;
+    const std::lock_guard lock { state.mach_mutex };
+    if (state.darwin_kernel_identity.build_version != "11A470a")
+        return error::no_syscall;
+
+    // sandbox_container_path_for_pid supplies the PID, output address and
+    // capacity as three LP64 slots. The user wrapper resolves PID 0 to self.
+    std::array<std::byte, 3 * sizeof(std::uint64_t)> raw;
+    if (argument == 0 || !memory.copy_out(argument, raw))
+        return error::bad_address;
+    const auto pid = read_slot(raw, 0);
+    if (pid > std::numeric_limits<std::int32_t>::max())
+        return error::no_such_process;
+
+    const auto target = state.processes.find(static_cast<std::uint32_t>(pid));
+    const auto source = state.processes.find(caller);
+    if (target == state.processes.end() || target->second.exited ||
+        source == state.processes.end() || source->second.exited)
+        return error::no_such_process;
+    if (source->second.effective_uid != 0 &&
+        source->second.effective_uid != target->second.effective_uid)
+        return error::operation_not_permitted;
+
+    // Darwin obtains this path from the target's credential label. The
+    // supported stock profiles carry no active container parameter. An
+    // installd signing-ID entry alone never supplies this process property.
+    return error::not_supported;
+}
+
 std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t caller, std::uint64_t argument,
     std::span<const AuditToken> authenticated_senders,
