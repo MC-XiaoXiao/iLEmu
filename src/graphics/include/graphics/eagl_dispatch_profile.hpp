@@ -17,6 +17,13 @@ namespace ilemu {
 
 class DyldSharedCache;
 
+namespace eagl_gli {
+    inline constexpr std::uint32_t context_priority = 608;
+    inline constexpr std::uint32_t shared_es3_objects = 927;
+    inline constexpr char explicit_priority_entitlement[] =
+        "com.apple.private.allow-explicit-graphics-priority";
+}
+
 // The ARM32 GLI ABI keeps an opaque context followed by a function table.
 // Resolve slots from the firmware's public wrappers instead of assuming that
 // an entry has the same index across driver revisions.

@@ -5,6 +5,7 @@
 #include "arm64_host_gles.hpp"
 
 #include "foundation/address_space64.hpp"
+#include "foundation/code_signature.hpp"
 #include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
 #include "graphics/display.hpp"
@@ -12,12 +13,14 @@
 #include "graphics/gles_renderer.hpp"
 #include "graphics/opengles_guest_capabilities.hpp"
 #include "kernel/arm64_display_resources.hpp"
+#include "kernel/kernel_shared_state.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <sstream>
 #include <string>
@@ -40,6 +43,18 @@ namespace {
     constexpr std::uint32_t rgba8 = 0x8058;
     constexpr std::uint32_t maximum_target_dimension = 4096;
     constexpr std::size_t maximum_format_words = 50;
+
+    bool allows_high_priority(KernelSharedState* kernel, std::uint32_t pid)
+    {
+        if (!kernel)
+            return false;
+        const std::lock_guard lock { kernel->mach_mutex };
+        const auto process = kernel->processes.find(pid);
+        return process != kernel->processes.end() && !process->second.exited &&
+               CodeSignature::has_boolean_entitlement(
+                   process->second.code_signature_entitlements,
+                   eagl_gli::explicit_priority_entitlement);
+    }
 
     bool format_attribute_has_value(std::uint32_t attribute)
     {
@@ -142,7 +157,7 @@ std::shared_ptr<Arm64HostGles> Arm64HostGles::fork_without_contexts() const
 
 bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
     std::uint32_t svc, std::uint32_t pid, Arm64DisplayResources& display,
-    bool gpu_denied)
+    bool gpu_denied, KernelSharedState* kernel)
 {
     if (svc != host_svc)
         return false;
@@ -156,7 +171,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                 static_cast<std::uint32_t>(cpu.x[1]) == iosurface_attachment);
         try {
             cpu.x[0] = gpu_denied && needs_gpu ? bad_renderer
-                : native(memory, cpu, operation, pid, display);
+                : native(memory, cpu, operation, pid, display, kernel);
         } catch (const std::bad_alloc&) {
             cpu.x[0] = operation == Entry::CreateShared ? 0 : bad_renderer;
         }
@@ -381,7 +396,8 @@ std::uint32_t Arm64HostGles::create_context(AddressSpace64& memory,
 }
 
 std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cpu,
-    Entry entry, std::uint32_t pid, Arm64DisplayResources& display)
+    Entry entry, std::uint32_t pid, Arm64DisplayResources& display,
+    KernelSharedState* kernel)
 {
     const auto& x = cpu.x;
     switch (entry) {
@@ -431,7 +447,8 @@ std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cp
         return bad_context;
     case Entry::SetInteger:
         if (const auto context = contexts_.find(x[0]); context != contexts_.end())
-            return set_integer(memory, context->second, static_cast<std::uint32_t>(x[1]), x[2], pid, display);
+            return set_integer(memory, context->second,
+                static_cast<std::uint32_t>(x[1]), x[2], pid, display, kernel);
         return bad_context;
     case Entry::Destroy:
         if (const auto context = contexts_.extract(x[0]); !context.empty()) {
@@ -474,13 +491,33 @@ std::shared_ptr<Arm64HostGles::Storage> Arm64HostGles::make_storage(
 
 std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& context,
     std::uint32_t parameter, std::uint64_t values, std::uint32_t pid,
-    Arm64DisplayResources& display)
+    Arm64DisplayResources& display, KernelSharedState* kernel)
 {
     if (parameter == 701) {
         const auto value = memory.read32(values);
         if (!value)
             return bad_address;
         context.parameters.insert_or_assign(parameter, *value);
+        return 0;
+    }
+    if (parameter == eagl_gli::shared_es3_objects) {
+        if (!memory.read32(values))
+            return bad_address;
+        // GLEngine enables this flag only when the context has ES3 support.
+        // Host contexts currently implement ES2, so the flag stays clear.
+        context.parameters.insert_or_assign(parameter, 0);
+        return 0;
+    }
+    if (parameter == eagl_gli::context_priority) {
+        const auto priority = memory.read32(values);
+        if (!priority)
+            return bad_address;
+        if (*priority > 2)
+            return bad_value;
+        // High priority without the entitlement succeeds without changing the
+        // context. The host executes this context's render work in FIFO order.
+        if (*priority != 0 || allows_high_priority(kernel, pid))
+            context.parameters.insert_or_assign(parameter, *priority);
         return 0;
     }
     if (parameter != iosurface_attachment)

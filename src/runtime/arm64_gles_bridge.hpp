@@ -15,6 +15,7 @@ class AddressSpace64;
 class Arm64DisplayResources;
 class Output;
 struct Arm64State;
+struct KernelSharedState;
 
 namespace runtime_detail {
     class Arm64HostGles;
@@ -33,7 +34,8 @@ namespace runtime_detail {
         void inherit_call(std::uint32_t caller);
         [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&,
             std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
-            Arm64DisplayResources&, bool gpu_denied = false);
+            Arm64DisplayResources&, bool gpu_denied = false,
+            KernelSharedState* = nullptr);
 
     private:
         enum class Gl : std::size_t {

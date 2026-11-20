@@ -105,7 +105,7 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                     *value != 0U || has_priority_entitlement(call);
                 call.set_return(0U);
                 return;
-            case 608U: {
+            case eagl_gli::context_priority: {
                 // GLI accepts 0/1/2/4; the accelerator's explicit priority
                 // contract supports high/default/low (0/1/2). Other driver
                 // policies retain their unsupported attribute result.
@@ -140,7 +140,7 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                     found->second.host_context, parameter, call.argument(2)));
                 return;
             case 701U: // client linked-OS compatibility hint
-            case 927U: // shared ES3 object semantics
+            case eagl_gli::shared_es3_objects:
             case 0x3a0U:
             case 0x3a1U:
             case 0x3e3U:
@@ -516,7 +516,7 @@ bool OpenGlesDispatchHle::has_priority_entitlement(UserlandHleCall& call) const
     const std::lock_guard lock { owner_.shared_state_->mach_mutex };
     return CodeSignature::has_boolean_entitlement(
         owner_.shared_state_->processes.at(call.process_id()).code_signature_entitlements,
-        "com.apple.private.allow-explicit-graphics-priority");
+        eagl_gli::explicit_priority_entitlement);
 }
 
 std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,

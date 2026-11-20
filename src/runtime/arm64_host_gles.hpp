@@ -18,6 +18,7 @@
 namespace ilemu {
 class AddressSpace64;
 class Arm64DisplayResources;
+struct KernelSharedState;
 class GlesDepth24Attachment;
 class GlesRenderer;
 class GlesStencil8Attachment;
@@ -40,7 +41,8 @@ public:
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
         Output*);
     [[nodiscard]] bool dispatch(AddressSpace64&, Arm64State&, std::uint32_t svc,
-        std::uint32_t pid, Arm64DisplayResources&, bool gpu_denied = false);
+        std::uint32_t pid, Arm64DisplayResources&, bool gpu_denied = false,
+        KernelSharedState* = nullptr);
     [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts() const;
 
 private:
@@ -94,11 +96,13 @@ private:
         float clear_depth { 1.0F };
         std::uint8_t clear_stencil { }, stencil_front_mask { 0xff }, stencil_back_mask { 0xff };
         std::array<std::int32_t, 4> viewport { };
-        std::map<std::uint32_t, std::uint32_t> parameters;
+        std::map<std::uint32_t, std::uint32_t> parameters {
+            { eagl_gli::context_priority, 1 },
+        };
         bool scissor { }, full_color_mask { true }, depth_mask { true };
     };
     [[nodiscard]] std::uint64_t native(AddressSpace64&, const Arm64State&, Entry,
-        std::uint32_t pid, Arm64DisplayResources&);
+        std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);
     [[nodiscard]] std::uint32_t choose_pixel_format(AddressSpace64&,
         std::uint64_t output, std::uint64_t attributes, std::uint32_t pid);
     [[nodiscard]] std::uint32_t create_context(AddressSpace64&,
@@ -107,7 +111,7 @@ private:
     void retire_sharegroup(AddressSpace64&, std::uint64_t handle);
     [[nodiscard]] std::uint32_t set_integer(AddressSpace64&, Context&,
         std::uint32_t parameter, std::uint64_t values,
-        std::uint32_t pid, Arm64DisplayResources&);
+        std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);
     [[nodiscard]] std::shared_ptr<Storage> make_storage(
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::span<const std::uint32_t> pixels = {}) const;

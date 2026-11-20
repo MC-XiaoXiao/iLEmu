@@ -149,10 +149,10 @@ void Arm64GlesBridge::install(
 
 bool Arm64GlesBridge::dispatch(AddressSpace64& memory, Arm64State& state,
     std::uint32_t svc, std::uint32_t pid, std::uint32_t thread,
-    Arm64DisplayResources& display, bool gpu_denied)
+    Arm64DisplayResources& display, bool gpu_denied, KernelSharedState* kernel)
 {
     if (host_)
-        return host_->dispatch(memory, state, svc, pid, display, gpu_denied);
+        return host_->dispatch(memory, state, svc, pid, display, gpu_denied, kernel);
     if (gateway_ == 0 || svc != graphics_svc)
         return false;
     const auto pc = state.pc - instruction_size;

@@ -978,7 +978,7 @@ namespace {
             std::optional<Arm64ThreadSchedule> schedule_request;
             if (result.svc && !kernel.exited() &&
                 !process.gles.dispatch(*process.memory, state, *result.svc, pid,
-                    slot, *shared_->arm64_display, kernel.gpu_denied())) {
+                    slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get())) {
                 // Stock dyld invokes these calls through BSD __syscall.
                 const auto number = static_cast<std::int32_t>(state.x[16]);
                 const auto bsd_selector = number == 0
