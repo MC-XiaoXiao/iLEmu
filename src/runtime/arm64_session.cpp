@@ -203,6 +203,7 @@ namespace {
         std::unique_ptr<Arm64DarwinKernel> kernel;
         std::optional<SupervisorCall> last_svc;
         std::optional<XnuThreadId> vfork_caller;
+        std::uint64_t dyld_image_info { };
     };
 
     class Arm64Session {
@@ -316,6 +317,7 @@ namespace {
         record.command =
             std::filesystem::path(options.binary).filename().string();
         record.executable_path = options.binary;
+        process->dyld_image_info = mapped.dyld_image_info;
         publish_executable_metadata(*shared_, initial_pid, mapped);
         record.arguments = options.initial_arguments();
         record.has_executed = true;
@@ -447,6 +449,16 @@ namespace {
         kernel.attach_scheduler(scheduler_);
         kernel.set_thread_state_query([&process](std::uint32_t slot) {
             return process.threads.saved_state(slot);
+        });
+        kernel.set_diagnostic_task_query([this](std::uint32_t pid,
+                                             std::uint32_t slot)
+            -> std::optional<Arm64DarwinKernel::DiagnosticTask> {
+            const auto entry = processes_.find(pid);
+            if (entry == processes_.end())
+                return std::nullopt;
+            const auto& task = *entry->second;
+            return Arm64DarwinKernel::DiagnosticTask {
+                task.threads.saved_state(slot), task.dyld_image_info };
         });
         kernel.set_thread_cpu_limit_handler(
             [this, &process](std::uint32_t slot, std::uint32_t percent,
@@ -738,6 +750,7 @@ namespace {
             if (inherited.error != 0)
                 return discard(inherited.error);
             child.kernel = std::move(inherited.kernel);
+            child.dyld_image_info = mapped.dyld_image_info;
             publish_executable_metadata(*shared_, pid, mapped);
             configure_kernel(child);
         } catch (const std::bad_alloc&) {
@@ -793,6 +806,7 @@ namespace {
                 return;
             }
             child.kernel = std::move(inherited.kernel);
+            child.dyld_image_info = parent.dyld_image_info;
             child.gles = parent.gles;
             child.gles.inherit_call(caller.thread);
             configure_kernel(child);
@@ -884,6 +898,7 @@ namespace {
         shared_->arm64_display->retire_process(caller.process);
         kernel_iokit::hid::retire_arm64_input(*shared_, caller.process);
         parent.kernel->finish_exec(request);
+        parent.dyld_image_info = mapped.dyld_image_info;
         publish_executable_metadata(*shared_, caller.process, mapped);
         scheduler_.replace_process_threads(
             caller, parent.kernel->task_base_priority());

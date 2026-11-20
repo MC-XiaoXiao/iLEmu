@@ -308,12 +308,21 @@ Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
     mappings.map(stack, stack_permissions, stack_permissions, "initial stack");
 
     auto entry = *executable.entry_point();
+    std::uint64_t dyld_image_info = 0;
     if (dyld) {
         const auto slide = find_dyld_slide(
             memory, image_range(*dyld), image_range(executable).end);
         static_cast<void>(map_image(memory, mappings, *dyld, slide, false,
             verified_size(trust ? dyld->code_signature() : std::nullopt)));
         entry = checked_add(*dyld->entry_point(), slide);
+        for (const auto& segment : dyld->segments()) {
+            const auto info = std::ranges::find(segment.sections, "__all_image_info",
+                &MachSection64::name);
+            if (info != segment.sections.end()) {
+                dyld_image_info = checked_add(info->address, slide);
+                break;
+            }
+        }
     }
     if ((entry & 3U) != 0U ||
         !memory.accessible(entry, 4U, MemoryPermission::Execute))
@@ -326,7 +335,7 @@ Arm64ProcessStart load_arm64_process(AddressSpace64& memory,
     mappings.commit();
     return { entry, stack_pointer, main_header,
         executable.uuid().value_or(std::array<std::byte, 16> { }),
-        std::move(signed_code) };
+        std::move(signed_code), dyld_image_info };
 }
 
 } // namespace ilemu

@@ -136,6 +136,9 @@ public:
     [[nodiscard]] bool copy_out(std::uint64_t address,
         std::span<std::byte> data,
         MemoryPermission access = MemoryPermission::Read) const;
+    // Diagnostic reads never map a missing page or consult a file backing.
+    [[nodiscard]] bool copy_resident(
+        std::uint64_t address, std::span<std::byte> data) const;
     // Kernel copyout retains any prefix transferred before a protection fault.
     [[nodiscard]] bool copy_to_user(std::uint64_t address,
         std::span<const std::byte> data, std::size_t* transferred = nullptr);
@@ -232,6 +235,7 @@ private:
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
     [[nodiscard]] std::size_t resident_page_count_locked() const;
     void preserve_resident_peak_locked() const;
+    template <bool ResidentOnly = false>
     [[nodiscard]] bool read_locked(std::uint64_t address,
         std::span<std::byte> data, bool verified = false) const;
     void write_locked(std::uint64_t address, std::span<const std::byte> data,

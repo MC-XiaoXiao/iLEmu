@@ -24,6 +24,7 @@ struct Arm64ProcessStart {
     std::uint64_t main_header { };
     std::array<std::byte, 16> executable_uuid { };
     std::optional<CodeSignature> code_signature;
+    std::uint64_t dyld_image_info { };
 };
 
 [[nodiscard]] Arm64ProcessStart load_arm64_process(

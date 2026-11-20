@@ -1207,12 +1207,24 @@ std::optional<SharedMemoryIdentity> AddressSpace64::shared_memory_identity(
     return SharedMemoryIdentity { page->backing, offset };
 }
 
+template <bool ResidentOnly>
 bool AddressSpace64::read_locked(
     std::uint64_t address, std::span<std::byte> data, bool verified) const
 {
     while (!data.empty()) {
         const auto count = page_chunk(address, data.size());
-        const auto* page = find_or_fault_page_locked(page_base(address));
+        const auto base = page_base(address);
+        const Page* page;
+        if constexpr (ResidentOnly) {
+            const auto* shared = shared_pages_locked(base);
+            const auto& pages = shared ? shared->resident : mappings_->pages;
+            const auto entry = pages.find(base);
+            if (entry == pages.end())
+                return false;
+            page = &entry->second;
+        } else {
+            page = find_or_fault_page_locked(base);
+        }
         if (page) {
             const auto lock = page->shared_writable
                                   ? page->backing->lock_instruction_read()
@@ -1303,6 +1315,16 @@ bool AddressSpace64::copy_out(std::uint64_t address, std::span<std::byte> data,
     const auto shared_lock = lock_shared_pages();
     return read_locked(address, data, verified_execution_required_ &&
         has_permission(access, MemoryPermission::Execute));
+}
+
+bool AddressSpace64::copy_resident(
+    std::uint64_t address, std::span<std::byte> data) const
+{
+    const auto lock = lock_mappings();
+    if (!accessible_locked(address, data.size(), MemoryPermission::Read))
+        return false;
+    const auto shared_lock = lock_shared_pages();
+    return read_locked<true>(address, data);
 }
 
 bool AddressSpace64::copy_to_user(std::uint64_t address,

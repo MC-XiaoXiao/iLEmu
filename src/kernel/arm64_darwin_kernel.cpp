@@ -2586,17 +2586,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 363:
     case 369:
         return kevent(cpu, args, number == 369U);
-    case darwin::syscall::stack_snapshot: {
-        // Darwin 13 checks effective UID before validating the buffer length.
-        if (process_->effective_uid != 0U)
-            return ReturnValue::failure(error::operation_not_permitted);
-        constexpr std::uint32_t maximum_size = 8U * 1024U * 1024U;
-        const auto size = static_cast<std::uint32_t>(args[2]);
-        if (size == 0U || size > maximum_size)
-            return ReturnValue::failure(error::invalid_argument);
-        // Even for a single PID, this legacy format captures thread stacks.
-        return ReturnValue::failure(error::not_supported);
-    }
+    case darwin::syscall::stack_snapshot:
+        return stack_snapshot(cpu, args);
     case 366:
         return bsdthread_register(args);
     case 367:

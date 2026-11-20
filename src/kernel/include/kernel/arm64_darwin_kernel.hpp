@@ -97,6 +97,17 @@ public:
     {
         thread_state_query_ = std::move(query);
     }
+    struct DiagnosticTask {
+        // Borrowed from the serial guest scheduler for the syscall only.
+        const Arm64State* thread_state;
+        std::uint64_t dyld_image_info;
+    };
+    using DiagnosticTaskQuery = std::function<std::optional<DiagnosticTask>(
+        std::uint32_t, std::uint32_t)>;
+    void set_diagnostic_task_query(DiagnosticTaskQuery query)
+    {
+        diagnostic_task_query_ = std::move(query);
+    }
     void set_thread_cpu_limit_handler(
         std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t)> handler);
     void set_resident_guest_pages_query(std::function<std::size_t()> query);
@@ -232,6 +243,7 @@ private:
     };
     ReturnValue wait4(const Arguments& args);
     ReturnValue getrusage(const Cpu64& cpu, const Arguments& args);
+    ReturnValue stack_snapshot(const Cpu64& cpu, const Arguments& args);
     ReturnValue signal_processes(const Arguments& args);
     ReturnValue signal_thread(const Arguments& args);
     ReturnValue suspend_for_signal(const Arguments& args);
@@ -630,6 +642,7 @@ private:
     ThreadStateQuery thread_state_query_;
     std::map<std::uint32_t, FseventReadWait> fsevent_read_waits_;
     std::map<std::uint32_t, AssumedIdentity> assumed_thread_ids_;
+    DiagnosticTaskQuery diagnostic_task_query_;
 };
 
 struct Arm64SpawnResult {
