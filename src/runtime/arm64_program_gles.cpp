@@ -28,6 +28,25 @@ namespace {
     constexpr std::uint32_t sampler_2d = 0x8b5e;
     constexpr std::uint32_t sampler_cube = 0x8b60;
 
+    bool mipmap_complete(const GlesResourceStore::Texture& texture)
+    {
+        const auto& base = texture.levels.at(0);
+        if (!std::has_single_bit(base.width) || !std::has_single_bit(base.height))
+            return false;
+        auto width = base.width;
+        auto height = base.height;
+        for (std::uint32_t level = 1; width > 1 || height > 1; ++level) {
+            width = std::max(1U, width / 2U);
+            height = std::max(1U, height / 2U);
+            const auto image = texture.levels.find(level);
+            if (image == texture.levels.end() || image->second.width != width ||
+                image->second.height != height ||
+                image->second.internal_format != base.internal_format)
+                return false;
+        }
+        return true;
+    }
+
     struct ReflectedUniform {
         const GlesProgramState::ActiveVariable& variable;
         std::string_view base;
@@ -256,8 +275,18 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
     case Gl::TexImage2D: {
         if (u(1) != texture_2d)
             return error(invalid_enum);
-        if (i(2) != 0 || i(6) != 0 || i(4) < 0 || i(5) < 0 ||
-            u(4) > maximum_texture_dimension || u(5) > maximum_texture_dimension)
+        constexpr auto level_count =
+            static_cast<std::uint32_t>(std::bit_width(maximum_texture_dimension));
+        const auto level = u(2);
+        if (level >= level_count || i(6) != 0 ||
+            i(4) < 0 || i(5) < 0)
+            return error(invalid_value);
+        const auto limit = maximum_texture_dimension >> level;
+        const auto width = u(4);
+        const auto height = u(5);
+        if (width > limit || height > limit ||
+            (level != 0 && ((width && !std::has_single_bit(width)) ||
+                (height && !std::has_single_bit(height)))))
             return error(invalid_value);
         // Context-first AAPCS64 places GLenum type and the LP64 client
         // pointer in separately aligned stack slots after X0-X7.
@@ -275,6 +304,15 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             *type, *input, context.unpack, context.unpack_layout_explicit, pixels);
         if (result != no_error)
             return error(result);
+        if (level != 0) {
+            auto& resources = group.sampled_textures;
+            resources.ensure_texture(texture->name);
+            const auto status = resources.define_texture_2d(texture->name,
+                level, u(3), width, height, std::move(pixels));
+            if (status != no_error)
+                return error(status);
+            return;
+        }
         if (pixels.empty()) {
             texture->storage.reset();
             return;
@@ -591,10 +629,11 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
     }
     auto& resources = group.sampled_textures;
     resources.ensure_texture(texture.name);
-    if (resources.allocate_texture_2d(texture.name, 0, rgba, image.width, image.height) != no_error)
+    const auto internal_format = image.iosurface ? rgba : image.internal_format;
+    if (resources.define_texture_2d(texture.name, 0, internal_format,
+            image.width, image.height, std::move(frame.pixels)) != no_error)
         return false;
     auto& destination = *resources.texture(texture.name);
-    destination.levels.at(0).set_pixels(std::move(frame.pixels));
     destination.parameters = {
         { texture_min_filter, texture.sampler.min_filter },
         { texture_mag_filter, texture.sampler.mag_filter },
@@ -671,7 +710,12 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         const auto& texture = context.texture_units[index][0];
         if (!texture || texture->storage == target || !refresh_sampled_texture(group, *texture))
             return set_error(context, invalid_operation);
-        draw.textures[index] = texture->name;
+        const auto min_filter = texture->sampler.min_filter;
+        if (min_filter == nearest || min_filter == linear ||
+            mipmap_complete(*group.sampled_textures.texture(texture->name)))
+            draw.textures[index] = texture->name;
+        // An incomplete mipmap samples as (0,0,0,1), like the renderer's
+        // default unbound texture. Do not bind an older native incarnation.
     }
     const auto vertex_count = indexed ? static_cast<std::uint32_t>(source_vertices.size()) : count;
     std::uint64_t remaining = 64U * 1024U * 1024U;
