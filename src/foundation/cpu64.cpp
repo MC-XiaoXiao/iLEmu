@@ -18,7 +18,62 @@ namespace {
 
     constexpr std::size_t instruction_size = sizeof(std::uint32_t);
     constexpr std::size_t instruction_cache_line_size = 64;
+    constexpr std::uint32_t sqrshl_vector_mask = 0xbf20fc00U;
+    constexpr std::uint32_t sqrshl_vector_encoding = 0x0e205c00U;
+    constexpr std::uint32_t simd_q = 1U << 30U;
+    constexpr std::uint32_t fpsr_qc = 1U << 27U;
+    constexpr auto vector_fallback_halt = Dynarmic::HaltReason::UserDefined3;
     static_assert(std::endian::native == std::endian::little);
+
+    struct SaturatingVector {
+        Dynarmic::A64::Vector value;
+        bool saturated;
+    };
+
+    template <typename Lane>
+    SaturatingVector signed_rounding_saturating_shift(
+        const Dynarmic::A64::Vector& input,
+        const Dynarmic::A64::Vector& shifts, bool quad)
+    {
+        using Lanes = std::array<Lane, 16 / sizeof(Lane)>;
+        constexpr auto lane_bits = static_cast<int>(sizeof(Lane) * 8U);
+        constexpr std::int64_t min = std::numeric_limits<Lane>::min();
+        constexpr std::int64_t max = std::numeric_limits<Lane>::max();
+        const auto values = std::bit_cast<Lanes>(input);
+        const auto amounts = std::bit_cast<Lanes>(shifts);
+        const auto lane_count = (quad ? 16U : 8U) / sizeof(Lane);
+        Lanes result { };
+        bool saturated = false;
+        for (std::size_t index = 0; index < lane_count; ++index) {
+            const std::int64_t value = values[index];
+            const auto shift = std::bit_cast<std::int8_t>(
+                static_cast<std::uint8_t>(amounts[index]));
+            if (shift < 0) {
+                const auto right = -shift;
+                if (right < lane_bits) {
+                    // Add the discarded rounding bit after the arithmetic
+                    // shift to avoid overflowing even a signed 64-bit lane.
+                    const auto round = (value >> (right - 1)) & 1;
+                    result[index] = static_cast<Lane>((value >> right) + round);
+                }
+                continue;
+            }
+            if (shift == 0 || value == 0) {
+                result[index] = values[index];
+                continue;
+            }
+            if (shift >= lane_bits || value < (min >> shift)
+                || value > (max >> shift)) {
+                result[index] = static_cast<Lane>(value < 0 ? min : max);
+                saturated = true;
+                continue;
+            }
+            const auto shifted = static_cast<std::uint64_t>(value) << shift;
+            result[index] =
+                static_cast<Lane>(std::bit_cast<std::int64_t>(shifted));
+        }
+        return { std::bit_cast<Dynarmic::A64::Vector>(result), saturated };
+    }
 
 } // namespace
 
@@ -100,7 +155,19 @@ public:
         jit_.SetFpcr(state.fpcr);
         jit_.SetFpsr(state.fpsr);
 
-        result_.reason = single_step ? jit_.Step() : jit_.Run();
+        for (;;) {
+            result_.reason = single_step ? jit_.Step() : jit_.Run();
+            if (!Dynarmic::Has(result_.reason, vector_fallback_halt))
+                break;
+
+            // Dynarmic already charged the interpreted instruction. Complete
+            // it with the saved JIT state before resuming the same CPU slice.
+            complete_sqrshl();
+            result_.reason &= ~vector_fallback_halt;
+            if (single_step || ticks_remaining_ == 0
+                || result_.reason != Dynarmic::HaltReason { })
+                break;
+        }
 
         state.x = jit_.GetRegisters();
         state.v = jit_.GetVectors();
@@ -156,6 +223,9 @@ private:
         // registers by storing the original data before writing status.
         config.define_unpredictable_behaviour = true;
         config.check_halt_on_memory_access = true;
+        // The fallback executes one instruction at a time. Keep Dynarmic
+        // from merging and charging adjacent instructions before they run.
+        config.optimizations &= ~Dynarmic::OptimizationFlag::MiscIROpt;
         config.code_cache_size = 16 * 1024 * 1024;
         return config;
     }
@@ -302,9 +372,59 @@ private:
         jit_.HaltExecution(Dynarmic::HaltReason::UserDefined2);
     }
 
-    void InterpreterFallback(VAddr pc, std::size_t) override
+    void InterpreterFallback(VAddr pc, std::size_t instruction_count) override
     {
+        if (instruction_count == 1) {
+            const auto instruction = MemoryReadCode(pc);
+            if (!instruction) {
+                memory_fault(pc, instruction_size, MemoryPermission::Execute);
+                return;
+            }
+            if ((*instruction & sqrshl_vector_mask) == sqrshl_vector_encoding) {
+                if ((*instruction & simd_q) == 0
+                    && ((*instruction >> 22U) & 3U) == 3U) {
+                    stop_at_instruction(
+                        pc, Cpu64Exception::Kind::UndefinedInstruction);
+                    return;
+                }
+                sqrshl_instruction_ = *instruction;
+                jit_.HaltExecution(vector_fallback_halt);
+                return;
+            }
+        }
         stop_at_instruction(pc, Cpu64Exception::Kind::UnsupportedInstruction);
+    }
+
+    void complete_sqrshl()
+    {
+        const auto instruction = sqrshl_instruction_;
+        const bool quad = (instruction & simd_q) != 0;
+        const auto size = (instruction >> 22U) & 3U;
+        const auto input = jit_.GetVector((instruction >> 5U) & 31U);
+        const auto shifts = jit_.GetVector((instruction >> 16U) & 31U);
+        SaturatingVector result;
+        switch (size) {
+        case 0:
+            result = signed_rounding_saturating_shift<std::int8_t>(
+                input, shifts, quad);
+            break;
+        case 1:
+            result = signed_rounding_saturating_shift<std::int16_t>(
+                input, shifts, quad);
+            break;
+        case 2:
+            result = signed_rounding_saturating_shift<std::int32_t>(
+                input, shifts, quad);
+            break;
+        default:
+            result = signed_rounding_saturating_shift<std::int64_t>(
+                input, shifts, quad);
+            break;
+        }
+        jit_.SetVector(instruction & 31U, result.value);
+        if (result.saturated)
+            jit_.SetFpsr(jit_.GetFpsr() | fpsr_qc);
+        jit_.SetPC(jit_.GetPC() + instruction_size);
     }
 
     void CallSVC(std::uint32_t immediate) override
@@ -368,6 +488,7 @@ private:
     std::uint64_t executable_generation_;
     Dynarmic::ExclusiveMonitor monitor_ { 1 };
     Cpu64RunResult result_;
+    std::uint32_t sqrshl_instruction_ { };
     std::uint64_t ticks_remaining_ { };
     std::uint64_t execution_clock_ticks_ { };
     Dynarmic::A64::Jit jit_;
