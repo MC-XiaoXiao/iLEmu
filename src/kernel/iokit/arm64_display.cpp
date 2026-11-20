@@ -948,15 +948,12 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     const auto object = request.destination;
     constexpr auto all_properties =
         device_mig::id(device_mig::Routine::io_registry_entry_get_properties);
-    const auto options_object = id == all_properties
-        ? state.mach_namespaces.resolve(process.pid,
-              process.io_registry_options_port).value_or(0)
-        : 0U;
+    constexpr auto options_object = mach_task_identity::initial_io_registry_options_name;
     const bool connection = state.iokit_connections.contains(object);
     if (seatbelt::reads_properties(id) &&
         (state.iokit_services.contains(object) ||
             object == state.iokit_registry_root_object ||
-            (options_object != 0 && object == options_object)) &&
+            (id == all_properties && object == options_object)) &&
         !seatbelt::can_read_locked(state, process.pid)) {
         status_reply(state, request, id, iokit_abi::not_permitted);
         return true;
