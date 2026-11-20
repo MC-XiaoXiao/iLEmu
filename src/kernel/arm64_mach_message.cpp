@@ -16,6 +16,7 @@
 #include "mach/host_priv_mig_ids.hpp"
 #include "mach/mach_host_mig_ids.hpp"
 #include "mach/mig_wire_abi.hpp"
+#include "mach/thread_act_mig_ids.hpp"
 #include "iokit/arm64_display.hpp"
 
 #include "mach/host/information.hpp"
@@ -386,6 +387,26 @@ namespace {
             task_mig::Semaphore::handles(id))
             return task_mig::Semaphore::dispatch_locked(
                 state, request.destination, request);
+        using ThreadRoutine = xnu::mig::thread_act::Routine;
+        const bool suspends = id == xnu::mig::thread_act::id(ThreadRoutine::thread_suspend);
+        if (suspends || id == xnu::mig::thread_act::id(ThreadRoutine::thread_resume)) {
+            const auto reply = [&](std::uint32_t result) {
+                return mach_ipc::enqueue_kernel_reply_locked(
+                    state, request, id, std::array { 0U, 1U, result });
+            };
+            if (request.bytes.size() != message_header_size ||
+                (read_little_word(request.bytes, header_bits_offset) & message_complex_bit) != 0)
+                return reply(darwin::mig::bad_arguments);
+            const auto owner = find_thread_owner(state, request.destination);
+            if (!scheduler || !owner || request.destination_send_object != request.destination)
+                return reply(darwin::mach::invalid_argument);
+            const XnuThreadId thread { owner->first, owner->second };
+            if (!scheduler->contains(thread))
+                return reply(darwin::mach::terminated);
+            const bool changed = suspends ? scheduler->suspend_thread(thread)
+                                          : scheduler->resume_thread(thread);
+            return reply(changed ? darwin::mach::success : darwin::mach::failure);
+        }
         if (thread_mig::State::handles_arm64_get(id)) {
             return thread_mig::State::dispatch_arm64_get_locked(
                 state, process, request, [&](std::uint32_t slot) {
