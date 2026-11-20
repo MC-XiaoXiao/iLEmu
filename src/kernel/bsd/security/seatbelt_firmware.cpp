@@ -172,7 +172,10 @@ std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(
     const auto profile = named_policy(daemon, *expected);
     if (profile.empty() || sha256(profile).hex() != expected->digest)
         return { };
-    return SeatbeltProfile::decode_ios7(profile, operations);
+    const auto decoded = SeatbeltProfile::decode_ios7(profile, operations);
+    return decoded ? std::shared_ptr<const SeatbeltProfile>(new SeatbeltProfile(
+                         decoded->policy_, expected->identity.signing_identifier))
+                   : nullptr;
 }
 
 } // namespace ilemu::bsd::sandbox

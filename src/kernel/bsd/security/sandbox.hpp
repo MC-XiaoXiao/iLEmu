@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 
 namespace ilemu {
 
@@ -59,9 +60,12 @@ void configure_arm64_enforcement_locked(KernelSharedState& state);
 [[nodiscard]] std::uint32_t evaluate(
     const std::shared_ptr<const SeatbeltProfile>& profile, const Request& request);
 
+using FileReadQuery = std::function<bool(
+    const std::shared_ptr<const SeatbeltProfile>&, std::string_view)>;
 [[nodiscard]] std::uint32_t check_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
-    std::span<const AuditToken> authenticated_senders = { });
+    std::span<const AuditToken> authenticated_senders = { },
+    const FileReadQuery& check_file_read = { });
 [[nodiscard]] std::uint32_t install_named_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
     const std::filesystem::path& rootfs, std::string_view* installed_name = nullptr);

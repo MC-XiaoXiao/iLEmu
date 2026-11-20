@@ -285,7 +285,8 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
 
 std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t caller, std::uint64_t argument,
-    std::span<const AuditToken> authenticated_senders)
+    std::span<const AuditToken> authenticated_senders,
+    const FileReadQuery& check_file_read)
 {
     namespace error = darwin::error;
     constexpr std::size_t darwin_path_max = 1024;
@@ -335,6 +336,7 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
 
     const auto pid = static_cast<std::uint32_t>(raw_pid);
     std::shared_ptr<const SeatbeltProfile> profile;
+    bool verified_file_subject = false;
     bool source_proved = pid == caller;
     {
         const std::lock_guard lock { state.mach_mutex };
@@ -342,6 +344,11 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
         if (subject == state.processes.end() || subject->second.exited)
             return error::no_such_process;
         profile = subject->second.seatbelt_profile;
+        if (file_query && source_proved && profile) {
+            const auto identity = profile->firmware_signing_identifier();
+            verified_file_subject = !identity.empty() &&
+                code_identity(subject->second, identity);
+        }
         if (!source_proved) {
             const auto manager = state.processes.find(caller);
             if (!launchd_operation || caller != 1U ||
@@ -363,7 +370,11 @@ std::uint32_t check_arm64(AddressSpace64& memory, KernelSharedState& state,
         return error::not_supported;
 
     auto verdict = Decision::Deny;
-    if (profile && source_proved && !file_query) {
+    if (file_query) {
+        if (verified_file_subject && check_file_read &&
+            check_file_read(profile, *argument_text))
+            verdict = Decision::Allow;
+    } else if (profile && source_proved) {
         Request request { .operation = *operation };
         if (named_operation && filter == global_name_filter)
             request.global_name = *argument_text;

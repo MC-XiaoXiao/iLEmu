@@ -3,10 +3,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
+
+namespace ilemu {
+class PlatformTrustCache;
+}
 
 namespace ilemu::bsd::sandbox {
 
@@ -33,11 +38,19 @@ public:
         std::span<const std::byte> bytes, std::span<const std::string_view> operations);
 
     [[nodiscard]] Decision decide(const Request& request) const;
+    [[nodiscard]] std::string_view firmware_signing_identifier() const
+    {
+        return firmware_signing_identifier_;
+    }
 
 private:
+    friend std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(
+        const std::filesystem::path&, const PlatformTrustCache&, std::string_view);
     struct Policy;
-    explicit SeatbeltProfile(std::shared_ptr<const Policy> policy);
+    explicit SeatbeltProfile(std::shared_ptr<const Policy> policy,
+        std::string_view firmware_signing_identifier = { });
     std::shared_ptr<const Policy> policy_;
+    std::string_view firmware_signing_identifier_;
 };
 
 } // namespace ilemu::bsd::sandbox

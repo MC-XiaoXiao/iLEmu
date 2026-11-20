@@ -388,6 +388,35 @@ std::uint32_t Arm64DarwinKernel::check_seatbelt_fd_locked(const SeatbeltLabel& l
     return check_seatbelt_vnode(label, operation, target, metadata->mode);
 }
 
+bool Arm64DarwinKernel::allows_seatbelt_file_read_query(
+    const SeatbeltLabel& label, std::string_view path) const
+{
+    if (path.empty() || path.front() != '/')
+        return false;
+    const std::scoped_lock lock { shared_state_->filesystem_mutex };
+    const auto host = resolve_guest_path(path);
+    const auto anchor = anchor_path(rootfs_, host);
+    if (!anchor || check_assumed_guest_search_locked(path) != 0 ||
+        check_guest_search_locked(host) != 0)
+        return false;
+
+    // Pin the vnode without reading its contents. The path lookup supplies
+    // the HFS metadata because Linux does not support fgetxattr on O_PATH.
+    const Descriptor descriptor(::openat(anchor->parent.get(),
+        anchor->name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+    struct stat pinned { };
+    if (!descriptor || ::fstat(descriptor.get(), &pinned) != 0 ||
+        (!S_ISREG(pinned.st_mode) && !S_ISDIR(pinned.st_mode)))
+        return false;
+    const auto metadata = guest_vnode_metadata_locked(host, true);
+    if (!metadata || metadata->host_identity != hfs::HostIdentity {
+            static_cast<std::uint64_t>(pinned.st_dev),
+            static_cast<std::uint64_t>(pinned.st_ino) } ||
+        linked_descriptor_path(descriptor.get()) != host)
+        return false;
+    return check_seatbelt_vnode(label, "file-read-data", host, metadata->mode) == 0;
+}
+
 std::uint32_t Arm64DarwinKernel::check_guest_search_locked(
     const std::filesystem::path& host) const
 {

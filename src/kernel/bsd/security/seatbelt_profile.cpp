@@ -240,8 +240,10 @@ struct SeatbeltProfile::Policy {
     std::vector<Regex> regexes;
 };
 
-SeatbeltProfile::SeatbeltProfile(std::shared_ptr<const Policy> policy)
+SeatbeltProfile::SeatbeltProfile(std::shared_ptr<const Policy> policy,
+    std::string_view firmware_signing_identifier)
     : policy_ { std::move(policy) }
+    , firmware_signing_identifier_ { firmware_signing_identifier }
 {
 }
 

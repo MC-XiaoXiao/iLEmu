@@ -2511,7 +2511,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                     ? std::span<const bsd::sandbox::AuditToken> { }
                     : std::span<const bsd::sandbox::AuditToken> { sender->second };
                 return ReturnValue::failure(bsd::sandbox::check_arm64(
-                    memory_, *shared_state_, pid(), args[2], authenticated_senders));
+                    memory_, *shared_state_, pid(), args[2], authenticated_senders,
+                    [this](const SeatbeltLabel& label, std::string_view path) {
+                        return allows_seatbelt_file_read_query(label, path);
+                    }));
             }
         }
         output_.line("[security] unsupported arm64 mac_syscall policy=" +

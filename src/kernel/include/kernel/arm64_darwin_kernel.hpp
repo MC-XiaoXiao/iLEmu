@@ -445,6 +445,8 @@ private:
     [[nodiscard]] std::uint32_t check_seatbelt_vnode(const SeatbeltLabel& label,
         std::string_view operation, const std::filesystem::path& host,
         std::optional<std::uint32_t> mode, bool known_missing = false) const;
+    [[nodiscard]] bool allows_seatbelt_file_read_query(
+        const SeatbeltLabel& label, std::string_view path) const;
     [[nodiscard]] static std::filesystem::path linked_descriptor_path(int descriptor);
     [[nodiscard]] std::uint32_t check_seatbelt_fd_locked(const SeatbeltLabel& label,
         std::string_view operation, const OpenFile& file) const;
