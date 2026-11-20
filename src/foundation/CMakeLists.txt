@@ -77,6 +77,7 @@ add_library(ilemu_foundation STATIC
     sensor_input.cpp
     userland_hle_pending.cpp
     userland_hle.cpp
+    userland_hle64.cpp
     userland_hle_guard.cpp
     virtual_clock.cpp)
 add_library(iLEmu::foundation ALIAS ilemu_foundation)

@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <map>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/exclusive_monitor.h>
@@ -158,7 +160,27 @@ public:
         jit_.SetFpcr(state.fpcr);
         jit_.SetFpsr(state.fpsr);
 
+        if (const auto bypass = std::exchange(next_fetch_bypass_, std::nullopt);
+            bypass && *bypass == state.pc &&
+            fetch_overrides_.contains(*bypass)) {
+            active_fetch_bypass_ = bypass;
+            jit_.InvalidateCacheRange(*bypass, instruction_size);
+            result_.reason = jit_.Step();
+            if (Dynarmic::Has(result_.reason, vector_fallback_halt)) {
+                complete_sqrshl();
+                result_.reason &= ~vector_fallback_halt;
+            }
+            if (!single_step)
+                result_.reason &= ~Dynarmic::HaltReason::Step;
+            active_fetch_bypass_.reset();
+            jit_.InvalidateCacheRange(*bypass, instruction_size);
+        }
         for (;;) {
+            if (single_step && result_.ticks_consumed != 0)
+                break;
+            if (ticks_remaining_ == 0 ||
+                result_.reason != Dynarmic::HaltReason { })
+                break;
             result_.reason = single_step ? jit_.Step() : jit_.Run();
             if (!Dynarmic::Has(result_.reason, vector_fallback_halt))
                 break;
@@ -203,6 +225,32 @@ public:
         monitor_.ClearProcessor(0);
     }
 
+    bool set_instruction_fetch_override(
+        std::uint64_t address, std::uint32_t instruction)
+    {
+        if (address % instruction_size != 0)
+            return false;
+        const auto original =
+            memory_.read32(address, MemoryPermission::Execute);
+        if (!original)
+            return false;
+        fetch_overrides_.insert_or_assign(
+            address, FetchOverride { *original, instruction });
+        jit_.InvalidateCacheRange(address, instruction_size);
+        return true;
+    }
+
+    void remove_instruction_fetch_override(std::uint64_t address)
+    {
+        if (fetch_overrides_.erase(address) != 0)
+            jit_.InvalidateCacheRange(address, instruction_size);
+    }
+
+    void set_instruction_fetch_bypass(std::optional<std::uint64_t> address)
+    {
+        next_fetch_bypass_ = address;
+    }
+
 private:
     using Vector = Dynarmic::A64::Vector;
     using VAddr = Dynarmic::A64::VAddr;
@@ -238,7 +286,16 @@ private:
         if (address % instruction_size != 0)
             return std::nullopt;
 
-        return memory_.read32(address, MemoryPermission::Execute);
+        const auto original =
+            memory_.read32(address, MemoryPermission::Execute);
+        if (original && !fetch_overrides_.empty() &&
+            active_fetch_bypass_ != address) {
+            const auto found = fetch_overrides_.find(address);
+            if (found != fetch_overrides_.end() &&
+                found->second.original == *original)
+                return found->second.instruction;
+        }
+        return original;
     }
 
     template <typename T> T read(VAddr address)
@@ -487,6 +544,13 @@ private:
     std::uint64_t GetCNTPCT() override { return counter_ticks(); }
 
     AddressSpace64& memory_;
+    struct FetchOverride {
+        std::uint32_t original;
+        std::uint32_t instruction;
+    };
+    std::map<std::uint64_t, FetchOverride> fetch_overrides_;
+    std::optional<std::uint64_t> next_fetch_bypass_;
+    std::optional<std::uint64_t> active_fetch_bypass_;
     const std::uint32_t counter_frequency_;
     const std::uint32_t execution_frequency_;
     std::uint64_t executable_generation_;
@@ -558,6 +622,19 @@ Cpu64RunResult Cpu64::step()
 }
 void Cpu64::clear_cache() { impl_->clear_cache(); }
 void Cpu64::clear_exclusive_state() { impl_->clear_exclusive_state(); }
+bool Cpu64::set_instruction_fetch_override(
+    std::uint64_t address, std::uint32_t instruction)
+{
+    return impl_->set_instruction_fetch_override(address, instruction);
+}
+void Cpu64::remove_instruction_fetch_override(std::uint64_t address)
+{
+    impl_->remove_instruction_fetch_override(address);
+}
+void Cpu64::set_instruction_fetch_bypass(std::optional<std::uint64_t> address)
+{
+    impl_->set_instruction_fetch_bypass(address);
+}
 
 void Cpu64::invalidate_cache_range(std::uint64_t address, std::size_t length)
 {

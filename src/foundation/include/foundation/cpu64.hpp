@@ -85,6 +85,14 @@ public:
     void clear_cache();
     void invalidate_cache_range(std::uint64_t address, std::size_t length);
     void clear_exclusive_state();
+    // Process-local high-level call gates affect instruction fetch only.
+    // Data reads and the original executable bytes remain unchanged.
+    [[nodiscard]] bool set_instruction_fetch_override(
+        std::uint64_t address, std::uint32_t instruction);
+    void remove_instruction_fetch_override(std::uint64_t address);
+    // Run the original first instruction once before restoring its gate. The
+    // runtime selects this with the owning thread, before its next run.
+    void set_instruction_fetch_bypass(std::optional<std::uint64_t> address);
 
 private:
     class Impl;

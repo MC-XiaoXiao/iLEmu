@@ -18,6 +18,7 @@
 #include "foundation/process_loader.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 #include "foundation/sensor_input.hpp"
+#include "foundation/userland_hle64.hpp"
 #include "graphics/display_presenter.hpp"
 #include "graphics/frame_file_presenter.hpp"
 #include "graphics/gles_renderer.hpp"
@@ -41,6 +42,7 @@
 #include "runtime/session_host.hpp"
 #include "sensor_control.hpp"
 #include "session_device_state.hpp"
+#include "storage/lockdown_hle64.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -52,6 +54,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -222,6 +225,9 @@ namespace {
         Cpu64 cpu;
         Arm64ThreadContexts threads;
         Arm64GlesBridge gles;
+        std::unique_ptr<UserlandHleRegistry64> public_api;
+        std::set<std::pair<PublicStateReadSource, std::string_view>>
+            public_read_sources;
         std::unique_ptr<Arm64DarwinKernel> kernel;
         std::optional<SupervisorCall> last_svc;
         std::optional<XnuThreadId> vfork_caller;
@@ -240,6 +246,7 @@ namespace {
     public:
         Arm64Session(const BootOptions& options,
             const DarwinConfiguration& configuration, DeviceModel device,
+            std::shared_ptr<const LockdownPublicModel> public_model,
             SessionHost& host, Output& output);
         void run();
 
@@ -264,6 +271,7 @@ namespace {
         void update_vm_pressure_locked();
         void configure_kernel(Arm64Process& process);
         void install_gles(Arm64Process& process, std::uint32_t slide);
+        void install_public_api(Arm64Process& process, std::uint32_t slide);
         void register_host_io_wake();
         void present_frame();
         void deliver_input(const kernel_iokit::hid::Arm64Input& input);
@@ -278,6 +286,9 @@ namespace {
         SessionHost& host_;
         Output& output_;
         std::shared_ptr<KernelSharedState> shared_;
+        std::shared_ptr<const LockdownPublicModel> public_model_;
+        std::optional<LockdownPublicFunctions64> public_functions_;
+        bool public_functions_probed_ { };
         std::optional<Arm64GlesBridge::Functions> gles_functions_;
         bool gles_profile_probed_ { };
         std::optional<DisplayFrame> pending_frame_;
@@ -306,6 +317,7 @@ namespace {
 
     Arm64Session::Arm64Session(const BootOptions& options,
         const DarwinConfiguration& configuration, DeviceModel device,
+        std::shared_ptr<const LockdownPublicModel> public_model,
         SessionHost& host, Output& output)
         : options_ { options }
         , device_ { std::move(device) }
@@ -314,6 +326,7 @@ namespace {
         , shared_ { std::make_shared<KernelSharedState>(configuration.version,
               configuration.identity.operating_system_release,
               configuration.version_name) }
+        , public_model_ { std::move(public_model) }
         , execution_frequency_ { device_.processor.frequency_hz() }
     {
         scheduler_.synchronize_time(execution_clock_);
@@ -426,6 +439,48 @@ namespace {
         if (gles_functions_)
             process.gles.install(*process.memory, *gles_functions_, slide,
                 use_host_contexts, &output_);
+    }
+
+    void Arm64Session::install_public_api(
+        Arm64Process& process, std::uint32_t slide)
+    {
+        // Preserve does not resolve exports, allocate a registry or install
+        // fetch gates. Every public query continues through the firmware.
+        if (!public_model_ || process.public_api)
+            return;
+        if (!public_functions_probed_) {
+            public_functions_probed_ = true;
+            const auto cache = DyldSharedCache::parse(
+                options_.rootfs /
+                "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64");
+            if (cache)
+                public_functions_ = resolve_lockdown_public_functions64(*cache);
+        }
+        if (!public_functions_)
+            return;
+        auto registry = std::make_unique<UserlandHleRegistry64>(
+            *process.memory, process.cpu, process.kernel->pid());
+        register_lockdown_hle64(*registry, public_model_, *public_functions_,
+            slide,
+            [this](const UserlandHleCall64& call, PublicStateReadSource source,
+                std::string_view property) {
+                const auto current = processes_.find(call.process_id());
+                if (current == processes_.end() ||
+                    !current->second->public_read_sources
+                        .emplace(source, property)
+                        .second)
+                    return;
+                output_.line(
+                    "[device-state] public-read-source=" +
+                    std::string {
+                        source == PublicStateReadSource::ConfiguredModel
+                            ? "simulated"
+                            : "stock-path" } +
+                    " abi=arm64 pid=" + std::to_string(call.process_id()) +
+                    " property=" + std::string { property });
+            });
+        if (registry->size() != 0)
+            process.public_api = std::move(registry);
     }
 
     void Arm64Session::wake_threads()
@@ -961,6 +1016,11 @@ namespace {
             child.dyld_image_info = parent.dyld_image_info;
             child.gles = parent.gles;
             child.gles.inherit_call(caller.thread);
+            if (parent.public_api) {
+                child.public_api = std::make_unique<UserlandHleRegistry64>(
+                    *child.memory, child.cpu, pid);
+                child.public_api->inherit_mappings(*parent.public_api, caller.thread);
+            }
             configure_kernel(child);
             if (vfork)
                 child.vfork_caller = caller;
@@ -1045,6 +1105,8 @@ namespace {
         const auto error = parent.kernel->prepare_exec(request);
         if (error != 0)
             return error;
+        parent.public_api.reset();
+        parent.public_read_sources.clear();
         parent.memory->replace_contents(*memory);
         parent.gles = { };
         shared_->arm64_display->retire_process(caller.process);
@@ -1101,6 +1163,8 @@ namespace {
             options_.ticks ? std::min(slice_limit, *options_.ticks - progress.ticks)
                            : slice_limit;
         kernel.prepare_signal_delivery(cpu);
+        if (process.public_api)
+            process.public_api->prepare_thread(slot);
         const auto result = kernel.exited() ? Cpu64RunResult { }
                                              : cpu.run_at(quantum, origin);
         progress.ticks += result.ticks_consumed;
@@ -1131,6 +1195,7 @@ namespace {
         std::optional<Arm64ProcessRequest> request;
         std::optional<Arm64ThreadSchedule> schedule_request;
         if (result.svc && !kernel.exited() &&
+            !(process.public_api && process.public_api->dispatch(*result.svc, slot)) &&
             !process.gles.dispatch(*process.memory, state, *result.svc, pid,
                 slot, *shared_->arm64_display, kernel.gpu_denied(), shared_.get())) {
             // Stock dyld invokes these calls through BSD __syscall.
@@ -1147,8 +1212,10 @@ namespace {
             if ((bsd_selector == shared_region_map_and_slide ||
                     bsd_selector == shared_region_check) &&
                 (state.pstate & carry_flag) == 0) {
-                if (const auto slide = kernel.shared_cache_slide())
+                if (const auto slide = kernel.shared_cache_slide()) {
+                    install_public_api(process, *slide);
                     install_gles(process, *slide);
+                }
             }
             progress.shutdown = kernel.take_shutdown_request();
             present_frame();
@@ -1186,6 +1253,8 @@ namespace {
         if (thread_exited) {
             cpu_limits_.erase(slice.thread);
             process.gles.forget_thread(slot);
+            if (process.public_api)
+                process.public_api->forget_thread(slot);
             process.threads.retire(slot, cpu);
         }
         if (const auto ledger = cpu_limits_.find(slice.thread);
@@ -1345,7 +1414,15 @@ void run_arm64_session(const BootOptions& options,
                 shutdown_gles_renderer();
         }
     } renderer_lifetime { use_host_contexts };
-    Arm64Session { options, configuration, std::move(device), host, output }.run();
+    const auto public_model =
+        device_state.activation_override
+            ? std::make_shared<const LockdownPublicModel>(
+                  LockdownPublicModel { device_state.activation_override,
+                      device_state.lockdown_capabilities })
+            : nullptr;
+    Arm64Session { options, configuration, std::move(device), public_model,
+        host, output }
+        .run();
     persist_session_device_state(options.rootfs, device_state, output);
 }
 
