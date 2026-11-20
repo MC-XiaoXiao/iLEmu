@@ -278,6 +278,7 @@ target_link_libraries(ilemu_kernel_bsd_process PRIVATE
     iLEmu::foundation)
 
 add_library(ilemu_kernel_bsd_security STATIC
+    bsd/security/arm64_extensions.cpp
     bsd/security/code_signing.cpp
     bsd/security/container_registry.cpp
     bsd/security/csr.cpp

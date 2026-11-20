@@ -2494,6 +2494,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
         }
         const auto operation = static_cast<std::uint32_t>(args[1]);
         if (*policy == "Sandbox") {
+            if (operation == bsd::sandbox::consume_extension_operation ||
+                operation == bsd::sandbox::release_extension_operation)
+                return sandbox_extension(operation, args[2]);
             if (operation == bsd::sandbox::register_container_operation)
                 return set_container_path(args[2]);
             if (operation == bsd::sandbox::named_profile_operation) {

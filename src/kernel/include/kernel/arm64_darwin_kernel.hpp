@@ -259,6 +259,7 @@ private:
     ReturnValue get_login(std::uint64_t address, std::uint32_t length);
     ReturnValue set_login(std::uint64_t address);
     ReturnValue set_container_path(std::uint64_t argument);
+    ReturnValue sandbox_extension(std::uint32_t operation, std::uint64_t argument);
 
     ReturnValue dispatch_bsd(
         Cpu64& cpu, std::uint32_t number, const Arguments& args);
