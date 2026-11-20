@@ -1003,13 +1003,22 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
             !service->second.registry_path.starts_with("IODeviceTree:"));
     const bool includes_state =
         id == device_mig::id(device_mig::Routine::io_service_get_state);
+    const bool wait_for_quiet =
+        id == device_mig::id(device_mig::Routine::io_service_wait_quiet);
     if (id == static_cast<std::uint32_t>(Routine::ServiceGetBusyState) ||
-        includes_state) {
-        if (request.bytes.size() != message_header_size || is_complex(request))
+        includes_state || wait_for_quiet) {
+        constexpr auto timeout = device_mig::io_service_wait_quiet_arguments[1];
+        const auto request_size = wait_for_quiet
+            ? timeout.request_offset + timeout.wire_size
+            : message_header_size;
+        if (request.bytes.size() != request_size || is_complex(request))
             status_reply(state, request, id, darwin::mig::bad_arguments);
         else if (!service_plane)
             status_reply(state, request, id, iokit_abi::bad_argument);
-        else {
+        else if (wait_for_quiet) {
+            // IOService publication and matching complete synchronously.
+            status_reply(state, request, id, iokit_abi::success);
+        } else {
             // Registry publication here completes synchronously, so there is
             // no outstanding match work or initial busy-state transition.
             const std::array busy { 0U, 1U, iokit_abi::success,
