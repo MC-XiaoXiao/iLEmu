@@ -45,6 +45,11 @@ namespace {
     constexpr std::uint32_t scan_request_size = 2452;
     constexpr std::uint32_t scan_result_size = 152;
     constexpr std::uint32_t association_request_size = 464;
+    constexpr std::uint32_t command_rssi_bounds = 106;
+    // N51 AppleBCMWLAN provides these radio limits and scan threshold in dBm.
+    constexpr std::array<std::int32_t, 4> n51_rssi_bounds {
+        interface_version, -99, -1, -80
+    };
     constexpr std::uint32_t scan_result_ie_length = 138;
     constexpr std::uint32_t scan_result_ie_address = 144;
     constexpr std::uint32_t ssid_capacity = 32;
@@ -295,6 +300,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
     case wifi::command_channel:
         size = wifi::channel_state_size;
         break;
+    case command_rssi_bounds:
+        size = sizeof(n51_rssi_bounds);
+        break;
     case wifi::command_disassociate:
     case wifi::command_association_result:
         size = 0;
@@ -328,6 +336,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_link_ioctl(
     auto& state = *shared_state_;
     if (!state.arm64_wifi_state)
         return ReturnValue::failure(error::no_such_device_or_address);
+    if (selector == command_rssi_bounds) {
+        std::array<std::byte, sizeof(n51_rssi_bounds)> bounds;
+        for (std::size_t i = 0; i < n51_rssi_bounds.size(); ++i)
+            store_word(bounds, i * sizeof(n51_rssi_bounds[i]),
+                std::bit_cast<std::uint32_t>(n51_rssi_bounds[i]),
+                sizeof(n51_rssi_bounds[i]));
+        return write_data(bounds);
+    }
     auto& radio = *state.arm64_wifi_state;
     const auto before = radio.snapshot();
     if (!before.powered)
