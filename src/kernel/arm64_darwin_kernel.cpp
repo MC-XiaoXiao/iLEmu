@@ -85,6 +85,9 @@ namespace {
         darwin::sysctl::vfs_generic, 1000U };
     // N51 starts OID_AUTO at 101. The third CTL_NET entry is statistics.
     constexpr std::uint32_t network_statistics_oid = 103;
+    // Registration order in the 11A470a kernelcache OID set.
+    constexpr std::array send_cga_parameters_oid { 4U, 30U, 102U, 103U };
+    constexpr std::uint64_t maximum_cga_parameters_size = 4132U;
     struct NetworkProtocolSysctl {
         std::string_view name;
         std::array<std::uint32_t, 4> oid;
@@ -95,6 +98,7 @@ namespace {
         NetworkProtocolSysctl { "net.inet.ip.scopedroute", { 4, 2, 0, 1000 } },
         NetworkProtocolSysctl { "net.inet6.ip6.scopedroute", { 4, 30, 41, 1000 } },
         NetworkProtocolSysctl { "net.inet6.send.opmode", { 4, 30, 1000, 1000 }, true },
+        NetworkProtocolSysctl { "net.inet6.send.cga_parameters", send_cga_parameters_oid },
     };
     constexpr std::uint32_t proc_set_control = 5;
     constexpr std::uint32_t proc_set_thread_name = 2;
@@ -1203,6 +1207,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         shared_state_->darwin_kernel_identity.build_version == "11A470a";
     const bool wake_time = n51_kernel && *control == sysctl::control_kernel &&
         *selector == kernel_wake_time;
+    const bool send_cga_parameters = n51_kernel && args[1] >= send_cga_parameters_oid.size() &&
+        *control == send_cga_parameters_oid[0] && *selector == send_cga_parameters_oid[1] &&
+        memory_.read32(args[0] + 8U) == send_cga_parameters_oid[2] &&
+        memory_.read32(args[0] + 12U) == send_cga_parameters_oid[3];
     // CTL_UNSPEC/NAME2OID passes the queried name in newp without writing state.
     const bool name_lookup = *control == sysctl::control_unspecified &&
         *selector == sysctl::operation_name_to_oid;
@@ -1217,7 +1225,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
     // This VFS selector uses newp as the PID argument for both operations.
     const bool writing = args[4] != 0 && !name_lookup &&
         !(no_remote_hang && args[2] != 0) &&
-        (!(kernel_limit || process_arguments || wake_time) || args[5] != 0);
+        (!(kernel_limit || process_arguments || wake_time || send_cga_parameters) || args[5] != 0);
     const auto operation = writing ? "sysctl-write" : "sysctl-read";
     if (const auto denied = bsd::sandbox::enforce(
             *shared_state_, process_->pid, { .operation = operation }))
@@ -1266,6 +1274,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::sysctl(const Arguments& args)
         // Display power transitions and timer wakeups do not change this value.
         constexpr std::array<std::byte, 16> initial_wake_time { };
         return copy_fixed_value(initial_wake_time);
+    }
+    if (send_cga_parameters) {
+        if (args[1] != send_cga_parameters_oid.size())
+            return ReturnValue::failure(error::is_directory);
+        if (writing && process_->effective_uid != 0)
+            return ReturnValue::failure(error::operation_not_permitted);
+        if (args[5] > maximum_cga_parameters_size)
+            return ReturnValue::failure(error::invalid_argument);
+        if (writing) {
+            if (!memory_.accessible(args[4], args[5], MemoryPermission::Read))
+                return ReturnValue::failure(error::bad_address);
+            return ReturnValue::failure(error::not_supported);
+        }
+        // The isolated guest network has no CGA configuration to copy out.
+        return copy_fixed_value({ });
     }
     if (n51_kernel && *control == sysctl::control_network &&
         *selector == network_statistics_oid && args[1] == 2)
