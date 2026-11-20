@@ -14,6 +14,7 @@
 #include "task/suspension.hpp"
 #include "../iokit/graphics/device_client.hpp"
 #include "mach/bootstrap_mig_ids.hpp"
+#include "kernel/arm64_display_resources.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_kqueue_abi.hpp"
 #include "network/darwin_network_abi.hpp"
@@ -705,6 +706,15 @@ namespace mach_support {
         kernel_iokit::display::close_connection_locked(state, object);
         if (auto* owner = kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object))
             kernel_iokit::graphics::close_arm64_device_locked(*owner, state, object);
+        if (const auto client = state.iokit_connections.find(object);
+            client != state.iokit_connections.end() && state.arm64_display &&
+            state.arm64_display->has_surface_client(client->second.owner_pid, object)) {
+            const auto pid = client->second.owner_pid;
+            const auto memory = state.arm64_task_address_spaces.find(pid);
+            state.arm64_display->close_surface_client(
+                memory == state.arm64_task_address_spaces.end() ? nullptr : memory->second,
+                pid, object);
+        }
         state.iokit_connections.erase(object);
         state.iokit_audio_connections.erase(object);
         state.iokit_mbx_connections.erase(object);
@@ -1043,8 +1053,12 @@ namespace mach_support {
             kernel_iokit::graphics::arm64_data_resource_owner_locked(state, object) != nullptr)
             return true;
         const auto connection = state.iokit_connections.find(object);
-        if (connection == state.iokit_connections.end() ||
-            connection->second.type != iokit_abi::network_stack_service_type)
+        if (connection == state.iokit_connections.end())
+            return false;
+        if (state.arm64_display &&
+            state.arm64_display->has_surface_client(connection->second.owner_pid, object))
+            return true;
+        if (connection->second.type != iokit_abi::network_stack_service_type)
             return false;
         const auto service = state.iokit_services.find(connection->second.service_port);
         return service != state.iokit_services.end() &&

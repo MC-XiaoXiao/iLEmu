@@ -411,6 +411,44 @@ bool Arm64DisplayResources::may_access_surface(
     return false;
 }
 
+std::uint32_t Arm64DisplayResources::change_surface_use(
+    Client client, std::uint32_t id, bool increment)
+{
+    if (!increment) {
+        const auto use_client = uses_.find(client);
+        if (use_client == uses_.end())
+            return abi::not_found;
+        const auto use = use_client->second.find(id);
+        if (use == use_client->second.end())
+            return abi::not_found;
+        if (--use->second.count == 0) {
+            use_client->second.erase(use);
+            if (use_client->second.empty())
+                uses_.erase(use_client);
+            if (const auto cached = surface_states_.find(id);
+                cached != surface_states_.end() && cached->second.expired())
+                surface_states_.erase(cached);
+        }
+        return abi::success;
+    }
+
+    const auto owner = clients_.find(client);
+    if (owner == clients_.end())
+        return abi::not_found;
+    const auto mapping = owner->second.find(id);
+    if (mapping == owner->second.end())
+        return abi::not_found;
+
+    // Preserve the backing and its seed independently of the mapped lookup
+    // reference. Holding it in use does not grant new lookup or export access.
+    auto use = uses_[client].try_emplace(id,
+        SurfaceUse { { mapping->second.lease, mapping->second.state }, 0 }).first;
+    if (use->second.count == std::numeric_limits<std::uint32_t>::max())
+        return abi::no_memory;
+    ++use->second.count;
+    return abi::success;
+}
+
 kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
     AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
     std::uint32_t selector, std::span<const std::uint64_t> scalars,
@@ -487,6 +525,14 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         write_integer(limits, 16, maximum_surface_dimension);
         return { abi::success, { }, std::move(limits) };
     }
+    case 17: // IOSurfaceIncrementUseCount
+    case 18: // IOSurfaceDecrementUseCount
+        if (!input.empty() || scalars.size() != 1 ||
+            scalars.front() > std::numeric_limits<std::uint32_t>::max() ||
+            scalar_output_capacity != 0 || output_capacity != 0)
+            break;
+        return status(change_surface_use(client,
+            static_cast<std::uint32_t>(scalars.front()), selector == 17));
     case 25: { // IOSurfaceClientIsTiled
         if (!input.empty() || scalars.size() != 1 ||
             scalars.front() > std::numeric_limits<std::uint32_t>::max() ||
@@ -588,17 +634,33 @@ std::uint32_t Arm64DisplayResources::submit_swap(
     return abi::success;
 }
 
+bool Arm64DisplayResources::has_surface_client(
+    std::uint32_t pid, std::uint32_t connection) const
+{
+    const Client client { pid, connection };
+    return clients_.contains(client) || uses_.contains(client);
+}
+
 void Arm64DisplayResources::close_surface_client(
     AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection)
 {
-    const auto owner = clients_.find({ pid, connection });
-    if (owner == clients_.end())
-        return;
-    for (const auto& [id, mapping] : owner->second) {
-        static_cast<void>(id);
-        static_cast<void>(memory.unmap(mapping.address, mapping.size));
+    close_surface_client(&memory, pid, connection);
+}
+
+void Arm64DisplayResources::close_surface_client(
+    AddressSpace64* memory, std::uint32_t pid, std::uint32_t connection)
+{
+    const Client client { pid, connection };
+    if (const auto mappings = clients_.find(client); mappings != clients_.end()) {
+        if (memory) {
+            for (const auto& [id, mapping] : mappings->second) {
+                static_cast<void>(id);
+                static_cast<void>(memory->unmap(mapping.address, mapping.size));
+            }
+        }
+        clients_.erase(mappings);
     }
-    clients_.erase(owner);
+    uses_.erase(client);
     std::erase_if(surface_states_,
         [](const auto& item) { return item.second.expired(); });
 }
@@ -607,6 +669,8 @@ void Arm64DisplayResources::retire_process(std::uint32_t pid)
 {
     std::erase_if(
         clients_, [pid](const auto& item) { return item.first.first == pid; });
+    std::erase_if(
+        uses_, [pid](const auto& item) { return item.first.first == pid; });
     std::erase_if(surface_states_,
         [](const auto& item) { return item.second.expired(); });
 }

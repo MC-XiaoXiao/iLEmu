@@ -70,8 +70,12 @@ public:
         std::uint32_t output_capacity);
     [[nodiscard]] std::uint32_t submit_swap(
         std::uint32_t pid, std::span<const std::byte> packet);
+    [[nodiscard]] bool has_surface_client(std::uint32_t pid,
+        std::uint32_t connection) const;
     void close_surface_client(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection);
+    void close_surface_client(
+        AddressSpace64* memory, std::uint32_t pid, std::uint32_t connection);
     void retire_process(std::uint32_t pid);
 
 private:
@@ -91,6 +95,10 @@ private:
         std::shared_ptr<SurfaceTransportLease> pages;
         std::shared_ptr<SurfaceState> state;
     };
+    struct SurfaceUse {
+        Transport retained;
+        std::uint32_t count;
+    };
     struct Layer {
         std::shared_ptr<const SurfaceStore::SharedPages> surface;
         FramebufferRectangle source;
@@ -102,6 +110,7 @@ private:
         Client client, std::span<const std::byte> input);
     kernel_iokit::display::MethodResult lookup_surface(AddressSpace64& memory,
         Client client, std::uint32_t id, bool transferred = false);
+    std::uint32_t change_surface_use(Client client, std::uint32_t id, bool increment);
     [[nodiscard]] bool may_access_surface(
         std::uint32_t pid, std::uint32_t id) const;
 
@@ -116,6 +125,7 @@ private:
     std::array<Layer, 4> layers_;
     std::uint32_t background_argb_ { 0xff000000 };
     SwapWaits swap_waits_;
+    std::map<Client, std::map<std::uint32_t, SurfaceUse>> uses_;
 };
 
 } // namespace ilemu
