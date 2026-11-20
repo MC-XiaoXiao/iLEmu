@@ -1675,14 +1675,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_vnode_times_locked(
     return { };
 }
 
-Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_extended_file_attributes(
     std::uint32_t number, const Arguments& args)
 {
     const auto credentials = current_posix_identity();
     const bool timestamps = number == darwin::syscall::update_file_times_fd;
+    const bool path_form = number == darwin::syscall::change_mode_extended;
     std::array<timespec, 2> times { };
     std::optional<std::vector<std::byte>> acl;
-    const bool change_acl = !timestamps && args[4] != UINT64_MAX;
+    // chmod_extended uses NULL to preserve the ACL and 1 to remove it.
+    const bool change_acl = !timestamps && args[4] != (path_form ? 0U : UINT64_MAX);
     if (timestamps) {
         if (const auto status = read_vnode_times(memory_, args[1], times))
             return ReturnValue::failure(status);
@@ -1693,18 +1695,68 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
         acl = std::move(supplied.bytes);
     }
 
-    const auto fd = signed_word(args[0]);
-    const auto file = files_.find(fd);
-    if (file == files_.end() || file->second.descriptor() < 0)
-        return ReturnValue::failure(valid_descriptor(fd)
-                ? error::invalid_argument : error::bad_file_descriptor);
-    const auto& opened = file->second;
-    const auto descriptor = opened.descriptor();
     const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
-    const auto linked = linked_descriptor_path(descriptor);
-    const auto& host = linked.empty() ? opened.path : linked;
-    if (!writable_guest_path(opened.path) || !writable_guest_path(host))
+    Descriptor pinned;
+    const OpenFile* opened = nullptr;
+    int descriptor;
+    std::filesystem::path host;
+    std::filesystem::path linked;
+    if (path_form) {
+        const auto path = memory_.read_c_string(args[0], pathname_size);
+        if (!path)
+            return ReturnValue::failure(memory_.accessible(
+                    args[0], pathname_size, MemoryPermission::Read)
+                    ? error::name_too_long : error::bad_address);
+        if (path->empty())
+            return ReturnValue::failure(error::no_entry);
+        if (const auto status = check_guest_path_search_locked(*path, true))
+            return ReturnValue::failure(status);
+        host = resolve_guest_path(*path);
+        if (host.empty())
+            return ReturnValue::failure(error::permission_denied);
+        {
+            const std::scoped_lock socket_lock { shared_state_->socket_mutex };
+            if (shared_state_->unix_socket_nodes.contains(host.generic_string()))
+                return ReturnValue::failure(error::not_supported);
+        }
+        const auto anchor = anchor_path(rootfs_, host);
+        if (!anchor)
+            return ReturnValue::failure(file_error());
+        const Descriptor identity(::openat(anchor->parent.get(), anchor->name.c_str(),
+            O_PATH | O_NOFOLLOW | O_CLOEXEC));
+        if (!identity)
+            return ReturnValue::failure(file_error());
+        struct stat status { };
+        if (::fstat(identity.get(), &status) != 0)
+            return ReturnValue::failure(file_error());
+        if (!writable_guest_path(host))
+            return ReturnValue::failure(readonly_filesystem);
+        if (!S_ISREG(status.st_mode) && !S_ISDIR(status.st_mode))
+            return ReturnValue::failure(error::not_supported);
+        // Open the pinned inode for the HFS xattr backend. The path lookup
+        // above does not open guest device nodes or follow host symlinks.
+        const auto pinned_path = std::filesystem::path { "/proc/self/fd" } /
+            std::to_string(identity.get());
+        pinned.reset(::open(pinned_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+        if (!pinned)
+            return ReturnValue::failure(file_error());
+        descriptor = pinned.get();
+        linked = linked_descriptor_path(descriptor);
+        if (linked != host)
+            return ReturnValue::failure(error::no_entry);
+    } else {
+        const auto fd = signed_word(args[0]);
+        const auto file = files_.find(fd);
+        if (file == files_.end() || file->second.descriptor() < 0)
+            return ReturnValue::failure(valid_descriptor(fd)
+                    ? error::invalid_argument : error::bad_file_descriptor);
+        opened = &file->second;
+        descriptor = opened->descriptor();
+        linked = linked_descriptor_path(descriptor);
+        host = linked.empty() ? opened->path : linked;
+    }
+    if (opened && (!writable_guest_path(opened->path) || !writable_guest_path(host)))
         return ReturnValue::failure(readonly_filesystem);
     const auto metadata = guest_vnode_metadata_locked(host, true, descriptor);
     if (!metadata)
@@ -1713,7 +1765,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
     const auto uid = credentials.effective_uid;
     const bool owner = uid == 0 || uid == metadata->owner;
     const auto check = [&](std::string_view operation) {
-        return check_seatbelt_fd_locked(label, operation, opened);
+        return opened ? check_seatbelt_fd_locked(label, operation, *opened)
+                      : check_seatbelt_vnode(label, operation, host, metadata->mode);
     };
     auto& overrides = shared_state_->hfs_metadata_overrides;
     const auto now = bsd_support::guest_filesystem_timestamp(shared_state_->clock);
@@ -1725,8 +1778,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
         const auto requested_uid = static_cast<std::uint32_t>(args[1]);
         const auto requested_gid = static_cast<std::uint32_t>(args[2]);
         const auto requested_mode = static_cast<std::uint32_t>(args[3]);
-        const bool set_uid = requested_uid != UINT32_MAX && requested_uid != metadata->owner;
-        const bool set_gid = requested_gid != UINT32_MAX && requested_gid != metadata->group;
+        const bool has_uid = requested_uid != UINT32_MAX;
+        const bool has_gid = requested_gid != UINT32_MAX;
+        const bool set_uid = has_uid && requested_uid != metadata->owner;
+        const bool set_gid = has_gid && requested_gid != metadata->group;
         const bool set_mode = requested_mode != UINT32_MAX;
         auto mode = set_mode ? (metadata->mode & ~07777U) | (requested_mode & 07777U)
                              : metadata->mode;
@@ -1734,7 +1789,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
             if (const auto denied = check("file-write-mode"))
                 return ReturnValue::failure(denied);
         }
-        if (set_uid || set_gid) {
+        if (set_uid || set_gid || (path_form && (has_uid || has_gid))) {
             if (const auto denied = check("file-write-owner"))
                 return ReturnValue::failure(denied);
         }
@@ -1744,14 +1799,20 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
         }
         constexpr auto security_name = bsd::file_security::attribute_name;
         bool set_acl = false;
+        // POSIX mode checks cannot authorize against active Darwin ACEs.
+        // Leave enforcement of that format to a backend that evaluates them.
+        std::optional<std::vector<std::byte>> current;
+        if (change_acl || (path_form && uid != 0 && (set_mode || has_uid || has_gid)))
+            current = named_attribute_locked(*metadata, security_name, true);
         if (change_acl) {
             if (const auto denied = check("file-write-xattr"))
                 return ReturnValue::failure(denied);
-            const auto current = named_attribute_locked(*metadata, security_name, true);
             acl = bsd::file_security::GuestFileSecurity::replace_acl(current, std::move(acl));
             set_acl = acl != current;
         }
-        if (!set_uid && !set_gid && !set_acl && mode == metadata->mode)
+        const bool clears_set_id = path_form && uid != 0 && (has_uid || has_gid);
+        if (!set_uid && !set_gid && !set_acl && mode == metadata->mode &&
+            !(clears_set_id && (mode & 06000U) != 0))
             return { };
         if (!owner || (uid != 0 && set_uid) ||
             (metadata->flags & immutable_or_append) != 0)
@@ -1765,10 +1826,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
                 if (!member)
                     return ReturnValue::failure(error::operation_not_permitted);
             }
-            if (set_gid)
+            if (set_gid || clears_set_id)
                 mode &= ~06000U;
         }
+        if (path_form &&
+            ((set_acl && acl && bsd::file_security::GuestFileSecurity::contains_aces(*acl)) ||
+                (uid != 0 && current &&
+                    bsd::file_security::GuestFileSecurity::contains_aces(*current))))
+            return ReturnValue::failure(error::not_supported);
 
+        // Publish mode/owner/group and the ACL as one VFS operation.
         auto& update = overrides[metadata->host_identity];
         update.observe(*metadata);
         if (mode != metadata->mode)
@@ -1799,6 +1866,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::change_open_file_attributes(
     if (!linked.empty()) {
         static_cast<void>(shared_state_->guest_file_generation_registry->publish_descriptor(
             linked, descriptor, GuestFileMutationKind::Metadata));
+        if (path_form)
+            publish_file_fsevent_locked(bsd::FseventType::ChangeOwner, linked, true, descriptor);
     }
     shared_state_->note_io_event_transition();
     return { };

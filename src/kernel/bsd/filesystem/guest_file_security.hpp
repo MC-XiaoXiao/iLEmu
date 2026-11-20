@@ -31,6 +31,15 @@ struct GuestFileSecurity {
     static constexpr std::size_t acl_offset = 36U;
     static constexpr std::size_t header_size = 44U;
 
+    [[nodiscard]] static bool contains_aces(std::span<const std::byte> security)
+    {
+        if (security.size() < header_size)
+            return true;
+        const auto count = security.subspan(acl_offset, sizeof(std::uint32_t));
+        return !std::ranges::all_of(count, [](std::byte byte) { return byte == std::byte { }; }) &&
+               !std::ranges::all_of(count, [](std::byte byte) { return byte == std::byte { 0xff }; });
+    }
+
     template<class Memory, class Address>
     [[nodiscard]] static GuestFileSecurity read(const Memory& memory, Address address)
     {

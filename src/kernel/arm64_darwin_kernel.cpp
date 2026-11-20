@@ -2686,8 +2686,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case darwin::syscall::change_flags_fd:
         return change_file_flags(number, args);
     case darwin::syscall::update_file_times_fd:
+    case darwin::syscall::change_mode_extended:
     case darwin::syscall::change_mode_extended_fd:
-        return change_open_file_attributes(number, args);
+        return change_extended_file_attributes(number, args);
     case 344:
         return getdirentries64(args);
     case 345:
