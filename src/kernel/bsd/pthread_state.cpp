@@ -9,9 +9,13 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-1699.22.73/bsd/kern/pthread_support.c
 
 #include "kernel/darwin_pthread_runtime.hpp"
+#include "kernel/darwin_proc_info_abi.hpp"
 #include <algorithm>
 
 namespace ilemu {
+
+using darwin::proc_info::workqueue_constrained_limit;
+using darwin::proc_info::workqueue_total_limit;
 
 bool DarwinPthreadRuntime::register_process(
     DarwinPthreadRegistration registration)
@@ -66,6 +70,12 @@ std::optional<DarwinWorkqueueItem> DarwinPthreadRuntime::take_workitem(
         return std::nullopt;
     const auto constrained_allowed =
         can_schedule_workitem(false, returning_processor);
+    if (constrained_allowed)
+        workqueue_limit_flags_ &= static_cast<std::uint8_t>(~workqueue_constrained_limit);
+    const bool total_limited = requires_new_worker &&
+        workers_.size() >= maximum_workqueue_workers;
+    if (!total_limited)
+        workqueue_limit_flags_ &= static_cast<std::uint8_t>(~workqueue_total_limit);
     // libpthread schedules overcommit requests independently of constrained
     // capacity. Leave blocked requests queued while selecting the first
     // eligible request in priority/FIFO order, including within one bucket.
@@ -81,10 +91,19 @@ std::optional<DarwinWorkqueueItem> DarwinPthreadRuntime::take_workitem(
                 active_count = active_workers.classes[item.thread_class];
             }
             const auto unconstrained = item.overcommit || item.event_manager;
-            if ((!unconstrained && (!constrained_allowed ||
-                    active_count >= target_concurrency_[item.priority])) ||
-                (requires_new_worker && !should_create_worker(
-                    item.priority, unconstrained, active_count)))
+            if (!unconstrained && active_count >= target_concurrency_[item.priority])
+                continue;
+            if (total_limited) {
+                workqueue_limit_flags_ |= workqueue_total_limit;
+                continue;
+            }
+            if (!unconstrained && !constrained_allowed) {
+                if (requires_new_worker)
+                    workqueue_limit_flags_ |= workqueue_constrained_limit;
+                continue;
+            }
+            if (requires_new_worker && !should_create_worker(
+                    item.priority, unconstrained, active_count))
                 continue;
             if (ready == queue.end() || item.thread_class > ready->thread_class)
                 ready = candidate;
@@ -190,13 +209,22 @@ void DarwinPthreadRuntime::mark_worker_running(
 
 void DarwinPthreadRuntime::park_worker(std::uint32_t processor)
 {
-    if (const auto found = workers_.find(processor); found != workers_.end())
+    if (const auto found = workers_.find(processor); found != workers_.end()) {
         found->second.idle = true;
+        workqueue_limit_flags_ &= static_cast<std::uint8_t>(~workqueue_total_limit);
+        if (!found->second.overcommit)
+            workqueue_limit_flags_ &= static_cast<std::uint8_t>(~workqueue_constrained_limit);
+    }
 }
 
 void DarwinPthreadRuntime::remove_worker(std::uint32_t processor)
 {
-    workers_.erase(processor);
+    if (const auto found = workers_.find(processor); found != workers_.end()) {
+        if (!found->second.idle && !found->second.overcommit)
+            workqueue_limit_flags_ &= static_cast<std::uint8_t>(~workqueue_constrained_limit);
+        workers_.erase(found);
+        workqueue_limit_flags_ &= static_cast<std::uint8_t>(~workqueue_total_limit);
+    }
     reset_qos_overrides(processor);
 }
 
@@ -269,6 +297,7 @@ bool DarwinPthreadRuntime::set_target_concurrency(
 void DarwinPthreadRuntime::reset_workqueue() noexcept
 {
     workqueue_open_ = false;
+    workqueue_limit_flags_ = 0U;
     workqueue_priority_count_ = 0U;
     for (auto& queue : workitems_)
         queue.clear();

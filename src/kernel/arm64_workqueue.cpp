@@ -32,9 +32,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::workqueue_open()
         !memory_.accessible(registration->workqueue_thread_start, 4,
             MemoryPermission::Execute))
         return ReturnValue::failure(invalid_argument);
-    if (!pthread_runtime_.open_workqueue(
-            device_.processor.topology.logical_cpu_count, priority_count))
-        return ReturnValue::failure(invalid_argument);
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        shared_state_->arm64_workqueues.insert_or_assign(pid(), &pthread_runtime_);
+        if (!pthread_runtime_.open_workqueue(
+                device_.processor.topology.logical_cpu_count, priority_count))
+            return ReturnValue::failure(invalid_argument);
+    }
     output_.line("[pthread] arm64 workqueue open pid=" + std::to_string(pid()));
     return { };
 }

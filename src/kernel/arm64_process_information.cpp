@@ -60,6 +60,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
         return result.error ? ReturnValue::failure(result.error)
                             : ReturnValue { result.result };
     }
+    if (call == call_pid_info && flavor == flavor_pid_workqueue_info)
+        return process_workqueue_information(args);
     const auto short_bsd = flavor == flavor_pid_short_bsd_info;
     const auto full_bsd = flavor == flavor_pid_bsd_info ||
                           flavor == flavor_pid_bsd_info_with_identity;
@@ -115,6 +117,54 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
                output_address, std::span { output }.first(size))
                ? ReturnValue { size }
                : ReturnValue::failure(error::bad_address);
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_workqueue_information(
+    const Arguments& args) const
+{
+    using namespace darwin::proc_info;
+    namespace error = darwin::error;
+    const auto target_pid = static_cast<std::uint32_t>(args[1]);
+    if (target_pid == 0)
+        return ReturnValue::failure(error::invalid_argument);
+    if (static_cast<std::uint32_t>(args[5]) < workqueue_info_size)
+        return ReturnValue::failure(error::no_memory);
+
+    std::array<std::uint32_t, 4> words {};
+    {
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        const auto target = shared_state_->processes.find(target_pid);
+        if (target == shared_state_->processes.end() || target->second.exited)
+            return ReturnValue::failure(error::no_such_process);
+        if (const auto denied = bsd::sandbox::enforce_locked(*shared_state_, pid(),
+                { .operation = "process-info-pidinfo", .signal_self = target_pid == pid() }))
+            return ReturnValue::failure(denied);
+        const auto uid = current_posix_identity().effective_uid;
+        if (uid != 0 && uid != target->second.effective_uid)
+            return ReturnValue::failure(error::operation_not_permitted);
+
+        const auto entry = shared_state_->arm64_workqueues.find(target_pid);
+        if (entry == shared_state_->arm64_workqueues.end() || !entry->second->workqueue_open())
+            return ReturnValue::failure(error::no_such_process);
+        const auto& queue = *entry->second;
+        const auto scheduled = queue.active_worker_processors();
+        const auto is_running = [&](std::uint32_t slot) {
+            const auto thread = scheduler_ ? scheduler_->info({ target_pid, slot }) : std::nullopt;
+            return thread && (thread->state == XnuThreadState::Runnable ||
+                thread->state == XnuThreadState::Running);
+        };
+        const auto running = static_cast<std::uint32_t>(
+            std::ranges::count_if(scheduled, is_running));
+        words = { static_cast<std::uint32_t>(queue.workqueue_worker_count()),
+            running,
+            static_cast<std::uint32_t>(scheduled.size() - running),
+            queue.workqueue_limit_flags() };
+    }
+
+    static_assert(sizeof(words) == workqueue_info_size);
+    return memory_.copy_to_user(args[4], std::as_bytes(std::span { words }))
+        ? ReturnValue { workqueue_info_size }
+        : ReturnValue::failure(error::bad_address);
 }
 
 Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_resource_information(

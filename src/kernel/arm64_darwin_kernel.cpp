@@ -357,6 +357,10 @@ Arm64DarwinKernel::~Arm64DarwinKernel()
     if (registered != shared_state_->arm64_task_address_spaces.end() &&
         registered->second == &memory_)
         shared_state_->arm64_task_address_spaces.erase(registered);
+    const auto workqueue = shared_state_->arm64_workqueues.find(process_->pid);
+    if (workqueue != shared_state_->arm64_workqueues.end() &&
+        workqueue->second == &pthread_runtime_)
+        shared_state_->arm64_workqueues.erase(workqueue);
 }
 
 bool Arm64DarwinKernel::exited() const { return process_->exited; }

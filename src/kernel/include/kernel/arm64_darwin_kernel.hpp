@@ -279,6 +279,7 @@ private:
     ReturnValue dispatch_bsd(
         Cpu64& cpu, std::uint32_t number, const Arguments& args);
     ReturnValue process_information(const Arguments& args);
+    ReturnValue process_workqueue_information(const Arguments& args) const;
     ReturnValue process_resource_information(const Cpu64& cpu, const Arguments& args);
     static void return_bsd(Cpu64& cpu, ReturnValue result);
     std::uint64_t dispatch_mach(

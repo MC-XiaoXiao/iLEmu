@@ -110,6 +110,7 @@
 namespace ilemu {
 
 class AddressSpace64;
+class DarwinPthreadRuntime;
 namespace bsd {
 struct PosixSemaphoreObject;
 }
@@ -2454,6 +2455,8 @@ struct KernelSharedState {
     std::shared_ptr<HostFileMappingPreparer> file_mapping_preparer;
     // The filesystem mutex serializes cloning, publishing and reading.
     std::vector<std::weak_ptr<bsd::FseventWatch>> fsevent_watchers;
+    // Live ARM64 workqueues, registered and released under mach_mutex.
+    std::map<std::uint32_t, const DarwinPthreadRuntime*> arm64_workqueues;
 };
 
 // Queue mutations are protected by KernelSharedState::socket_mutex. Queue
