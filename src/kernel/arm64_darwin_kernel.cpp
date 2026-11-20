@@ -301,6 +301,8 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         shared_state_->device_cpu_subtype =
             mach_cpu_subtype_for_model(device_.processor.model);
         kernel_iokit::publish_firmware_device_tree_locked(*shared_state_, rootfs_);
+        // The N51 exposes the shared virtual en0 even with host sockets isolated.
+        shared_state_->wifi_service_available = device_.identity.board_config == "N51AP";
     }
     // XNU initializes the parentless task's itk_bootstrap with IP_NULL.
     // launchd publishes the bootstrap send right its children inherit.

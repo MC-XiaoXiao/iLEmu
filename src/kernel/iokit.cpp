@@ -731,12 +731,17 @@ namespace {
         return object;
     }
 
-    std::uint32_t ensure_wifi_service_locked(KernelSharedState& shared_state)
+    std::uint32_t ensure_wifi_service_locked(
+        KernelSharedState& shared_state, bool native_64)
     {
         if (shared_state.wifi_service != 0)
             return shared_state.wifi_service;
 
-        const auto bus_object = ensure_wifi_bus_service_locked(shared_state);
+        // The N51's physical WLAN sits on USB. Publish the virtual
+        // controller without the legacy virtual SDIO provider.
+        const auto parent = native_64
+            ? shared_state.iokit_registry_root_object
+            : ensure_wifi_bus_service_locked(shared_state);
         const auto object = shared_state.allocate_mach_object();
         shared_state.wifi_service = object;
         static_cast<void>(shared_state.mach_port_objects.create(object));
@@ -744,7 +749,9 @@ namespace {
 
         KernelSharedState::IOKitService service {
             std::string { io80211_controller_class }, { "IOService" }, { },
-            "IOService:/AppleARMIODevice/IO80211Controller", bus_object
+            native_64 ? "IOService:/IO80211Controller"
+                      : "IOService:/AppleARMIODevice/IO80211Controller",
+            parent
         };
         // The BSD identity belongs to IO80211Interface. Publishing it on
         // the controller makes IOBSDNameMatching resolve the wrong hierarchy.
@@ -791,12 +798,13 @@ namespace {
     }
 
     std::uint32_t ensure_wifi_interface_service_locked(
-        KernelSharedState& shared_state)
+        KernelSharedState& shared_state, bool native_64)
     {
         if (shared_state.wifi_interface_service != 0)
             return shared_state.wifi_interface_service;
 
-        const auto controller_object = ensure_wifi_service_locked(shared_state);
+        const auto controller_object =
+            ensure_wifi_service_locked(shared_state, native_64);
         const auto object = shared_state.allocate_mach_object();
         shared_state.wifi_interface_service = object;
         static_cast<void>(shared_state.mach_port_objects.create(object));
@@ -807,7 +815,8 @@ namespace {
             { std::string { io_ethernet_interface_class },
                 std::string { io_network_interface_class }, "IOService" },
             { },
-            "IOService:/AppleARMIODevice/IO80211Controller/IO80211Interface",
+            shared_state.iokit_services.at(controller_object).registry_path +
+                "/IO80211Interface",
             controller_object };
         service.properties.emplace(std::string { bsd_name_property },
             KernelSharedState::IOKitRegistryProperty {
@@ -897,7 +906,7 @@ namespace {
                 return;
             if (shared_state.wifi_service_available) {
                 static_cast<void>(
-                    ensure_wifi_interface_service_locked(shared_state));
+                    ensure_wifi_interface_service_locked(shared_state, native_64));
             }
             for (const auto& [object, service] : shared_state.iokit_services) {
                 const auto property =
@@ -1037,14 +1046,14 @@ namespace {
         }
         if (shared_state.wifi_service_available &&
             contains_text(matching, io80211_controller_class)) {
-            services.push_back(ensure_wifi_service_locked(shared_state));
+            services.push_back(ensure_wifi_service_locked(shared_state, native_64));
         }
         if (shared_state.wifi_service_available &&
             (contains_text(matching, io80211_interface_class) ||
                 contains_text(matching, io_ethernet_interface_class) ||
                 contains_text(matching, io_network_interface_class))) {
             services.push_back(
-                ensure_wifi_interface_service_locked(shared_state));
+                ensure_wifi_interface_service_locked(shared_state, native_64));
         }
         // IONetworkStack represents the guest kernel's networking subsystem,
         // not an external Wi-Fi uplink. It remains published for loopback and
@@ -1054,7 +1063,7 @@ namespace {
             services.push_back(
                 ensure_network_stack_service_locked(shared_state));
         }
-        if (shared_state.wifi_service_available &&
+        if (!native_64 && shared_state.wifi_service_available &&
             contains_text(matching, sdio_device_name)) {
             services.push_back(ensure_wifi_bus_service_locked(shared_state));
         }

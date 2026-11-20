@@ -163,6 +163,35 @@ namespace {
             bytes.size() - 1 };
     }
 
+    void registry_parent_iterator(
+        KernelSharedState& state, Message& request, std::uint32_t id,
+        const KernelSharedState::IOKitService* service)
+    {
+        constexpr auto plane_argument =
+            xnu::mig::device::io_registry_entry_get_parent_iterator_arguments[1];
+        const std::span<const std::byte> bytes { request.bytes };
+        const auto plane = notification_argument(
+            bytes, plane_argument.request_count_offset, plane_argument.wire_size);
+        if (is_complex(request) || plane.empty() ||
+            bytes.size() != plane_argument.request_offset +
+                    ((plane.size() + 3U) & ~std::size_t { 3 })) {
+            status_reply(state, request, id, darwin::mig::bad_arguments);
+            return;
+        }
+        const auto name = argument_string(plane);
+        if (name != "IOService" && name != "IODeviceTree") {
+            port_reply(state, request, id, 0);
+            return;
+        }
+        std::deque<std::uint32_t> parents;
+        if (service && service->parent_object != 0 &&
+            service->registry_path.starts_with(
+                name == "IOService" ? "IOService:" : "IODeviceTree:"))
+            parents.push_back(service->parent_object);
+        reply_matching_iterator(state, request, id, std::move(parents),
+            std::nullopt);
+    }
+
     void register_interest(KernelSharedState& state,
         const ProcessContext& process, Message& request, std::uint32_t id,
         bool service_plane)
@@ -1004,6 +1033,14 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
     constexpr auto recursive_property = device_mig::id(
         device_mig::Routine::io_registry_entry_get_property_recursively);
     const auto service = state.iokit_services.find(object);
+    if (id == device_mig::id(
+                  device_mig::Routine::io_registry_entry_get_parent_iterator) &&
+        (service != state.iokit_services.end() ||
+            object == state.iokit_registry_root_object)) {
+        registry_parent_iterator(state, request, id,
+            service == state.iokit_services.end() ? nullptr : &service->second);
+        return true;
+    }
     const bool service_plane = object == state.iokit_registry_root_object ||
         (service != state.iokit_services.end() &&
             !service->second.registry_path.starts_with("IODeviceTree:"));
