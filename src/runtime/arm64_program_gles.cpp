@@ -493,13 +493,14 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
         if (!current || !current->linked || !current->uniforms.contains(i(1)))
             return error(invalid_operation);
         const auto& uniform = current->uniforms.at(i(1));
-        const auto type = std::ranges::find(current->active_uniforms, uniform.name,
-            &GlesProgramState::ActiveVariable::name);
-        if (type == current->active_uniforms.end() ||
-            (type->type != sampler_2d && type->type != sampler_cube &&
-                type->type != int_type && type->type != bool_type))
+        const auto reflected = reflected_uniform(*current, uniform.name);
+        if (!reflected || (reflected->array && (reflected->element != 0 ||
+                reflected->variable.size != 1 || reflected->variable.type != sampler_2d)))
             return error(invalid_operation);
-        if ((type->type == sampler_2d || type->type == sampler_cube) &&
+        const auto type = reflected->variable.type;
+        if (type != sampler_2d && type != sampler_cube && type != int_type && type != bool_type)
+            return error(invalid_operation);
+        if ((type == sampler_2d || type == sampler_cube) &&
             (i(2) < 0 || u(2) >= programmable_texture_unit_count))
             return error(invalid_value);
         static_cast<void>(objects.set_uniform(context.program, i(1), i(2)));
