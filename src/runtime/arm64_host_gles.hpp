@@ -30,12 +30,12 @@ namespace runtime_detail {
 class Arm64HostGles {
 public:
     using Functions = EaglContextFirstArm64Profile::Functions;
-    static constexpr std::array<std::string_view, 18> additional_gl_symbols {
+    static constexpr std::array<std::string_view, 19> additional_gl_symbols {
         "_glGenFramebuffers", "_glGenRenderbuffers", "_glGetError", "_glFlush",
         "_glFinish", "_glReadPixels", "_glViewport", "_glClearDepthf", "_glDepthMask",
         "_glGetRenderbufferParameteriv", "_glClearStencil", "_glStencilMask",
         "_glStencilMaskSeparate", "_glGetString", "_glGenTextures",
-        "_glBindTexture", "_glTexParameteri", "_glDeleteTextures"
+        "_glBindTexture", "_glTexParameteri", "_glDeleteTextures", "_glGetIntegerv"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -54,7 +54,7 @@ private:
         Disable, ColorMask, GenFramebuffers, GenRenderbuffers, GetError, Flush,
         Finish, ReadPixels, Viewport, ClearDepth, DepthMask, RenderbufferParameter,
         ClearStencil, StencilMask, StencilMaskSeparate, GetString, GenTextures,
-        BindTexture, TexParameter, DeleteTextures, Count };
+        BindTexture, TexParameter, DeleteTextures, GetIntegerv, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto table_length =
@@ -73,6 +73,7 @@ private:
     };
     struct Renderbuffer { std::shared_ptr<Storage> storage; };
     struct Texture {
+        std::uint32_t name;
         std::uint32_t target;
         GlesSamplerState sampler;
         std::shared_ptr<Storage> storage;
@@ -95,12 +96,14 @@ private:
         std::uint32_t framebuffer { }, renderbuffer { };
         std::uint32_t color { }, error { };
         float clear_depth { 1.0F };
-        std::uint8_t clear_stencil { }, stencil_front_mask { 0xff }, stencil_back_mask { 0xff };
+        std::uint8_t clear_stencil { };
+        std::uint32_t stencil_front_mask { ~0U }, stencil_back_mask { ~0U };
         std::array<std::int32_t, 4> viewport { };
         std::map<std::uint32_t, std::uint32_t> parameters {
             { eagl_gli::context_priority, 1 },
         };
-        bool scissor { }, full_color_mask { true }, depth_mask { true };
+        std::array<bool, 4> color_mask { true, true, true, true };
+        bool scissor { }, depth_mask { true };
     };
     [[nodiscard]] std::uint64_t native(AddressSpace64&, const Arm64State&, Entry,
         std::uint32_t pid, Arm64DisplayResources&, KernelSharedState*);
@@ -123,6 +126,7 @@ private:
         std::uint32_t value);
     void gl(AddressSpace64&, Arm64State&, Context&, Gl, Arm64DisplayResources&);
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
+    void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output);
     static void set_error(Context&, std::uint32_t);
     void report_slot(std::uint32_t pid, std::size_t slot);
     void report_entry(std::uint32_t pid, Entry, std::uint64_t result,

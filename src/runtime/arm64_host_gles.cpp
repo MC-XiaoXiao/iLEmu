@@ -41,7 +41,7 @@ namespace {
     constexpr std::uint32_t bad_renderer = 10015;
     constexpr std::uint32_t renderer_id = 0x01020000U;
     constexpr std::uint32_t rgba8 = 0x8058;
-    constexpr std::uint32_t maximum_target_dimension = 4096;
+    constexpr auto maximum_target_dimension = gles_abi::maximum_texture_dimension;
     constexpr std::size_t maximum_format_words = 50;
 
     bool allows_high_priority(KernelSharedState* kernel, std::uint32_t pid)
@@ -681,6 +681,89 @@ void Arm64HostGles::set_texture_parameter(Context& context, Texture& texture,
     }
 }
 
+void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
+    std::uint32_t name, std::uint64_t output)
+{
+    using namespace gles_abi;
+    constexpr std::uint32_t stencil_back_write_mask = 0x8ca5;
+    constexpr std::uint32_t implementation_color_read_type = 0x8b9a;
+    constexpr std::uint32_t implementation_color_read_format = 0x8b9b;
+    constexpr std::uint32_t shader_compiler = 0x8dfa;
+    std::array<std::uint32_t, 4> values { };
+    std::size_t count = 1;
+    switch (name) {
+    case pack_alignment:
+    case unpack_alignment:
+        values[0] = default_pixel_alignment;
+        break;
+    case framebuffer_binding:
+        values[0] = context.framebuffer;
+        break;
+    case renderbuffer_binding:
+        values[0] = context.renderbuffer;
+        break;
+    case texture_binding_2d:
+    case texture_binding_rectangle_apple: {
+        const auto& bound = context.textures[name == texture_binding_2d ? 0 : 1];
+        values[0] = bound ? bound->name : 0U;
+        break;
+    }
+    case active_texture:
+        values[0] = texture0;
+        break;
+    case maximum_texture_image_units:
+    case maximum_combined_texture_image_units:
+        // The current bridge has the default unit and its per-target bindings.
+        values[0] = 1;
+        break;
+    case viewport_query:
+        count = context.viewport.size();
+        std::ranges::transform(context.viewport, values.begin(), [](auto component) {
+            return std::bit_cast<std::uint32_t>(component);
+        });
+        break;
+    case color_write_mask:
+        count = context.color_mask.size();
+        std::ranges::copy(context.color_mask, values.begin());
+        break;
+    case scissor_test:
+        values[0] = context.scissor;
+        break;
+    case depth_write_mask:
+        values[0] = context.depth_mask;
+        break;
+    case stencil_write_mask:
+        values[0] = context.stencil_front_mask;
+        break;
+    case stencil_back_write_mask:
+        values[0] = context.stencil_back_mask;
+        break;
+    case maximum_texture_size:
+    case maximum_renderbuffer_size:
+    case maximum_rectangle_texture_size_apple:
+        values[0] = maximum_target_dimension;
+        break;
+    case maximum_viewport_dimensions:
+        count = 2;
+        values[0] = values[1] = maximum_target_dimension;
+        break;
+    case implementation_color_read_type:
+        values[0] = unsigned_byte;
+        break;
+    case implementation_color_read_format:
+        values[0] = rgba;
+        break;
+    case shader_compiler:
+        // This bridge does not expose GLSL compilation.
+        break;
+    default:
+        return set_error(context, invalid_enum);
+    }
+    // GLint remains a 32-bit user value in the LP64 ABI.
+    if (output == 0 || !memory.write(output, std::as_bytes(std::span { values }.first(count))))
+        set_error(context, invalid_value);
+}
+
 void Arm64HostGles::set_error(Context& context, std::uint32_t error)
 {
     if (context.error == 0)
@@ -781,7 +864,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
                 return set_error(context, invalid_operation);
             context.textures[*binding] = found->second;
         } else {
-            auto texture = std::make_shared<Texture>(Texture { arg(1),
+            auto texture = std::make_shared<Texture>(Texture { arg(2), arg(1),
                 GlesSamplerState::from_parameters({}, *binding == 1), {} });
             group.textures.insert_or_assign(arg(2), texture);
             context.textures[*binding] = std::move(texture);
@@ -994,7 +1077,7 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         context.clear_stencil = static_cast<std::uint8_t>(arg(1));
         return;
     case Gl::StencilMask:
-        context.stencil_front_mask = context.stencil_back_mask = static_cast<std::uint8_t>(arg(1));
+        context.stencil_front_mask = context.stencil_back_mask = arg(1);
         return;
     case Gl::StencilMaskSeparate: {
         constexpr std::uint32_t front = 0x0404;
@@ -1004,9 +1087,9 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         if (face != front && face != back && face != front_and_back)
             return set_error(context, invalid_enum);
         if (face != back)
-            context.stencil_front_mask = static_cast<std::uint8_t>(arg(2));
+            context.stencil_front_mask = arg(2);
         if (face != front)
-            context.stencil_back_mask = static_cast<std::uint8_t>(arg(2));
+            context.stencil_back_mask = arg(2);
         return;
     }
     case Gl::Enable:
@@ -1016,7 +1099,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         context.scissor = operation == Gl::Enable;
         return;
     case Gl::ColorMask:
-        context.full_color_mask = std::ranges::all_of(std::span { cpu.x }.subspan(1, 4),
+        std::ranges::transform(std::span { cpu.x }.subspan(1, context.color_mask.size()),
+            context.color_mask.begin(),
             [](auto word) { return static_cast<std::uint8_t>(word) != 0; });
         return;
     case Gl::GetError:
@@ -1028,10 +1112,14 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         cpu.x[0] = get_string(memory, context, name);
         return;
     }
+    case Gl::GetIntegerv:
+        return get_integerv(memory, context, arg(1), cpu.x[2]);
     case Gl::Viewport:
         if (integer(3) < 0 || integer(4) < 0)
             return set_error(context, invalid_value);
-        context.viewport = { integer(1), integer(2), integer(3), integer(4) };
+        context.viewport = { integer(1), integer(2),
+            std::min(integer(3), static_cast<std::int32_t>(maximum_target_dimension)),
+            std::min(integer(4), static_cast<std::int32_t>(maximum_target_dimension)) };
         return;
     case Gl::RenderbufferStorageMultisample:
     case Gl::Count:
@@ -1090,17 +1178,18 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             const auto mask = arg(1);
             const bool clear_color = target && (mask & color_buffer_bit) != 0;
             const bool clear_depth = depth && context.depth_mask && (mask & depth_buffer_bit) != 0;
-            const bool clear_stencil = stencil && context.stencil_front_mask &&
+            const auto stencil_mask = static_cast<std::uint8_t>(context.stencil_front_mask);
+            const bool clear_stencil = stencil && stencil_mask &&
                 (mask & stencil_buffer_bit) != 0;
             if ((mask & ~(color_buffer_bit | depth_buffer_bit | stencil_buffer_bit)) != 0)
                 return set_error(context, invalid_value);
             if ((context.scissor && (clear_color || clear_depth || clear_stencil)) ||
-                (clear_color && !context.full_color_mask))
+                (clear_color && !std::ranges::all_of(context.color_mask, [](bool bit) { return bit; })))
                 return set_error(context, invalid_operation);
             if (clear_depth && !depth->depth->clear(context.clear_depth))
                 return set_error(context, invalid_operation);
             if (clear_stencil && !stencil->stencil->clear_stencil(
-                    context.clear_stencil, context.stencil_front_mask))
+                    context.clear_stencil, stencil_mask))
                 return set_error(context, invalid_operation);
             if (!clear_color)
                 return;
