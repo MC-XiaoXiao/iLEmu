@@ -79,9 +79,11 @@ public:
     void retire_process(std::uint32_t pid);
 
 private:
+    enum class SurfaceStorage { Allocated, WrappedPages, WrappedPartialPages };
     struct SurfaceState {
         std::uint32_t seed;
         bool globally_visible;
+        SurfaceStorage storage { SurfaceStorage::Allocated };
     };
 
     struct Mapping {
@@ -107,6 +109,8 @@ private:
     using Client = std::pair<std::uint32_t, std::uint32_t>;
 
     kernel_iokit::display::MethodResult create_surface(AddressSpace64& memory,
+        Client client, std::span<const std::byte> input);
+    kernel_iokit::display::MethodResult wrap_client_image(AddressSpace64& memory,
         Client client, std::span<const std::byte> input);
     kernel_iokit::display::MethodResult lookup_surface(AddressSpace64& memory,
         Client client, std::uint32_t id, bool transferred = false);

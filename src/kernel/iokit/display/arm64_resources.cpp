@@ -55,8 +55,13 @@ namespace {
     Result status(std::uint32_t error) { return { error, { }, { } }; }
 
     Result client_metadata(const SurfaceStore::Backing& surface,
-        std::uint64_t address, std::uint32_t data_offset, std::uint32_t seed)
+        std::uint64_t address, std::uint32_t data_offset, std::uint32_t seed,
+        bool wrapped_client_image = false)
     {
+        if (wrapped_client_image) {
+            address += data_offset;
+            data_offset = 0;
+        }
         std::vector<std::byte> result(metadata_size);
         const auto word = [&](std::size_t offset, std::uint32_t value) {
             write_integer(result, offset - reference_header_size, value);
@@ -369,6 +374,81 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::create_surface(
     return client_metadata(surface, *address, spec->data_offset, 0);
 }
 
+kernel_iokit::display::MethodResult Arm64DisplayResources::wrap_client_image(
+    AddressSpace64& memory, Client client, std::span<const std::byte> input)
+{
+    const auto base = std::uint64_t { read_word(input, 0) } |
+        (std::uint64_t { read_word(input, 4) } << 32U);
+    SurfaceStore::Backing backing;
+    backing.width = read_word(input, 8);
+    backing.height = read_word(input, 12);
+    backing.pixel_format = read_word(input, 16);
+    const auto element_bytes = read_word(input, 20);
+    backing.bytes_per_row = read_word(input, 24);
+    backing.allocation_size = read_word(input, 28);
+    if (!surface_is_32bit(backing.pixel_format))
+        return status(abi::unsupported);
+    if (element_bytes != surface_bytes_per_pixel(backing.pixel_format) ||
+        backing.width == 0 || backing.width > maximum_surface_dimension ||
+        backing.height == 0 || backing.height > maximum_surface_dimension ||
+        backing.allocation_size == 0 || backing.allocation_size > maximum_surface_bytes)
+        return status(abi::bad_argument);
+    const auto row_bytes = std::uint64_t { backing.width } * element_bytes;
+    const auto image_bytes = std::uint64_t { backing.height - 1U } *
+        backing.bytes_per_row + row_bytes;
+    if (row_bytes > backing.bytes_per_row || image_bytes > backing.allocation_size ||
+        base == 0 || base >= AddressSpace64::user_address_end ||
+        backing.allocation_size > AddressSpace64::user_address_end - base)
+        return status(abi::bad_argument);
+
+    constexpr auto page_mask = AddressSpace64::page_size - 1U;
+    const auto start = base & ~page_mask;
+    const auto limit = (base + backing.allocation_size + page_mask) & ~page_mask;
+    const auto mapping_size = static_cast<std::uint32_t>(limit - start);
+    for (auto cursor = start; cursor < limit;) {
+        const auto region = memory.region_at_or_after(cursor);
+        if (!region || region->address > cursor || region->permissions != io_read_write)
+            return status(abi::not_permitted);
+        cursor = region->end;
+    }
+    const auto data_offset = static_cast<std::uint32_t>(base - start);
+    std::optional<std::uint64_t> alias;
+    try {
+        auto pages = memory.share_pages(start, mapping_size);
+        if (!pages)
+            return status(abi::no_memory);
+        alias = memory.map_page_backings(0, *pages, io_read_write,
+            AddressSpace64::user_page_size,
+            { .maximum_permissions = io_read_write,
+                .inheritance = VmInheritance::None },
+            std::nullopt, false);
+        if (!alias)
+            return status(abi::no_memory);
+
+        backing.id = surfaces_.allocate_identifier();
+        backing.provenance.producer_process_id = client.first;
+        auto lease = surfaces_.publish_shared_pages(backing, data_offset, std::move(*pages));
+        if (lease) {
+            auto metadata = client_metadata(backing, *alias, data_offset, 0, true);
+            const bool whole_pages = data_offset == 0 && backing.allocation_size == mapping_size;
+            auto state = std::make_shared<SurfaceState>(SurfaceState { 0, false,
+                whole_pages ? SurfaceStorage::WrappedPages : SurfaceStorage::WrappedPartialPages });
+            surface_states_.emplace(backing.id, state);
+            clients_[client].emplace(backing.id, Mapping { *alias, mapping_size, 1,
+                std::move(lease), std::move(state) });
+            return metadata;
+        }
+    } catch (const std::bad_alloc&) {
+        surface_states_.erase(backing.id);
+        if (const auto owner = clients_.find(client);
+            owner != clients_.end() && owner->second.empty())
+            clients_.erase(owner);
+    }
+    if (alias)
+        static_cast<void>(memory.unmap(*alias, mapping_size));
+    return status(abi::no_memory);
+}
+
 kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
     AddressSpace64& memory, Client client, std::uint32_t id, bool transferred)
 {
@@ -383,29 +463,38 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::lookup_surface(
     auto state = state_entry->second.lock();
     if (!state)
         return status(abi::not_found);
+    // A right retains the surface, but mapping a partial backing page into
+    // another task would also expose bytes outside the wrapped image.
+    if (state->storage == SurfaceStorage::WrappedPartialPages &&
+        !may_access_surface(client.first, id))
+        return status(abi::unsupported);
+    const bool wrapped = state->storage != SurfaceStorage::Allocated;
+    const auto result = [&](std::uint64_t address) {
+        return client_metadata(surface->mapping.metadata,
+            address, surface->data_offset, state->seed, wrapped);
+    };
     auto& mappings = clients_[client];
     if (const auto existing = mappings.find(id); existing != mappings.end()) {
         if (existing->second.references ==
             std::numeric_limits<std::uint32_t>::max())
             return status(abi::no_memory);
         ++existing->second.references;
-        return client_metadata(surface->mapping.metadata,
-            existing->second.address, surface->data_offset,
-            existing->second.state->seed);
+        return result(existing->second.address);
     }
     const auto& mapping = surface->mapping;
-    const auto address = memory.allocate(
-        mapping.mapping_size, io_read_write, 0, AddressSpace64::user_page_size);
+    VmMappingAttributes attributes { .inheritance = VmInheritance::Share };
+    if (wrapped) {
+        attributes.maximum_permissions = io_read_write;
+        attributes.inheritance = VmInheritance::None;
+    }
+    const auto address = memory.map_page_backings(0, surface->pages, io_read_write,
+        AddressSpace64::user_page_size, attributes, std::nullopt, false);
     if (!address)
         return status(abi::no_memory);
-    static_cast<void>(memory.unmap(*address, mapping.mapping_size));
-    if (!memory.map_page_backings(*address, surface->pages, io_read_write))
-        return status(abi::no_memory);
-    const auto seed = state->seed;
+    auto metadata = result(*address);
     mappings.emplace(id, Mapping { *address, mapping.mapping_size, 1,
                              surface->lease, std::move(state) });
-    return client_metadata(
-        mapping.metadata, *address, surface->data_offset, seed);
+    return metadata;
 }
 
 bool Arm64DisplayResources::may_access_surface(
@@ -485,6 +574,11 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
             return lookup_surface(
                 memory, client, static_cast<std::uint32_t>(scalars.front()));
         break;
+    case 8: // IOSurfaceClientWrapClientImage
+        if (scalars.empty() && input.size() == 32 && scalar_output_capacity == 0 &&
+            output_capacity >= metadata_size)
+            return wrap_client_image(memory, client, input);
+        break;
     case 1: { // IOSurfaceClientRelease
         if (!input.empty() || scalars.size() != 1 ||
             scalars.front() > std::numeric_limits<std::uint32_t>::max())
@@ -528,7 +622,8 @@ kernel_iokit::display::MethodResult Arm64DisplayResources::surface_method(
         const auto surface = surfaces_.shared_pages(id);
         return surface
                    ? client_metadata(surface->mapping.metadata,
-                         mapping->second.address, surface->data_offset, seed)
+                         mapping->second.address, surface->data_offset, seed,
+                         mapping->second.state->storage != SurfaceStorage::Allocated)
                    : status(abi::not_found);
     }
     case 10: { // IOSurfaceClientGetYCbCrMatrix
