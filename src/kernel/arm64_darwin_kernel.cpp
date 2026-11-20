@@ -17,6 +17,7 @@
 #include "bsd/process/io_policy.hpp"
 #include "bsd/process/policy.hpp"
 #include "bsd/process/resource_monitor.hpp"
+#include "bsd/process/uuid_policy.hpp"
 #include "bsd/security/sandbox.hpp"
 #include "device_state/darwin_configuration.hpp"
 #include "foundation/address_space64.hpp"
@@ -2674,6 +2675,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 443: // guarded_kqueue_np
     case 444: // change_fdguard_np
         return guarded_descriptor(number, args);
+    case kernel_bsd::uuid_policy::syscall_number:
+        return ReturnValue::failure(kernel_bsd::uuid_policy::control(memory_,
+            current_posix_identity().effective_uid,
+            static_cast<std::uint32_t>(args[0]), args[1], args[2]));
     default:
         trace_unknown(std::bit_cast<std::int32_t>(number));
         return ReturnValue::failure(no_syscall);
