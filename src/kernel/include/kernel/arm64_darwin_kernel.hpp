@@ -345,6 +345,7 @@ private:
         std::string_view operation, bool peer) const;
     ReturnValue socket_call(std::uint32_t number, const Arguments& args);
     ReturnValue descriptor_ioctl(const Arguments& args);
+    ReturnValue apple80211_ioctl(std::uint32_t command, std::uint64_t address);
     ReturnValue system_event_ioctl(NetworkSocket& socket, const Arguments& args);
     ReturnValue socket_message(std::uint32_t number, const Arguments& args);
     struct SocketMessage;

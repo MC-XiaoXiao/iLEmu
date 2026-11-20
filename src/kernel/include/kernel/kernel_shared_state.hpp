@@ -1414,6 +1414,9 @@ struct KernelSharedState {
                      darwin::network::media_type_ieee80211,
                      virtual_network::interface_mac_address, 6 } },
     };
+    // The ARM64 radio shares the socket lock with its published events.
+    bool arm64_wifi_powered { };
+    std::optional<std::uint64_t> arm64_wifi_scan_deadline;
     std::uint32_t next_kernel_event_identifier { 1 };
     std::deque<KernelEvent> kernel_events;
     darwin::route::Table route_table;

@@ -65,6 +65,17 @@ namespace {
         std::span<const std::byte> event_data)
     {
         std::lock_guard socket_lock { state.socket_mutex };
+        kernel_network::post_kernel_event_locked(
+            state, event_class, event_subclass, event_code, event_data);
+    }
+
+} // namespace
+
+namespace kernel_network {
+    void post_kernel_event_locked(KernelSharedState& state,
+        std::uint32_t event_class, std::uint32_t event_subclass,
+        std::uint32_t event_code, std::span<const std::byte> event_data)
+    {
         const auto identifier = state.next_kernel_event_identifier++;
         KernelSharedState::KernelEvent event {
             identifier,
@@ -74,8 +85,7 @@ namespace {
             event_code,
             darwin::network::make_kernel_event(identifier,
                 darwin::network::kernel_event_vendor_apple,
-                event_class, event_subclass,
-                event_code, event_data),
+                event_class, event_subclass, event_code, event_data),
         };
         state.kernel_events.push_back(std::move(event));
         while (state.kernel_events.size() >
@@ -85,9 +95,6 @@ namespace {
         state.note_io_event_transition();
     }
 
-} // namespace
-
-namespace kernel_network {
     darwin::network::InterfaceSnapshot make_interface_snapshot(
         std::string_view name,
         const KernelSharedState::NetworkInterface& interface)

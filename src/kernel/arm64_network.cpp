@@ -27,6 +27,7 @@
 #include <cstring>
 #include <deque>
 #include <iterator>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -58,16 +59,40 @@ namespace {
         (media_request_size << 16U);
     // Stock N51 Apple80211BindToInterface uses user64_apple80211req.
     constexpr std::uint32_t get_apple80211_64 = 0xc02869c9U;
+    constexpr std::uint32_t set_apple80211_64 = 0x802869c8U;
     constexpr std::uint32_t apple80211_request_size = 40;
     constexpr std::uint32_t apple80211_data_address_offset = 32;
     constexpr std::uint32_t apple80211_card_capabilities = 12;
     constexpr std::size_t n51_card_capability_size = 7;
+    // Sizes passed by the N51 Apple80211ScanAsync and result iterator.
+    constexpr std::uint32_t apple80211_scan_request_size = 2452;
+    constexpr std::uint32_t apple80211_scan_result_size = 152;
+    constexpr std::uint32_t apple80211_data_version = 1;
+    constexpr std::uint32_t apple80211_power_changed = 1;
+    constexpr std::uint32_t kernel_event_ieee80211_class = 6;
+    constexpr std::uint32_t kernel_event_apple80211_subclass = 1;
+    constexpr std::uint32_t network_down = 50; // Darwin ENETDOWN.
+    constexpr std::uint64_t wifi_scan_delay_ns = 10'000'000;
     constexpr std::uint32_t get_event_id = 0x40046501U; // SIOCGKEVID
     constexpr std::uint32_t set_event_filter = 0x800c6502U; // SIOCSKEVFILT
     constexpr std::uint32_t get_event_filter = 0x400c6503U; // SIOCGKEVFILT
     constexpr std::array<std::byte, 16> unnamed_unix_peer {
         std::byte { 16 }, static_cast<std::byte>(socket_abi::local)
     };
+
+    void post_apple80211_event_locked(KernelSharedState& shared,
+        std::uint32_t code, std::optional<std::uint32_t> status = {})
+    {
+        constexpr auto name_size = darwin::network::interface_name_size;
+        std::array<std::byte, name_size + sizeof(std::uint32_t)> payload {
+            std::byte { 'e' }, std::byte { 'n' }, std::byte { '0' }
+        };
+        if (status)
+            std::memcpy(payload.data() + name_size, &*status, sizeof(*status));
+        kernel_network::post_kernel_event_locked(shared, kernel_event_ieee80211_class,
+            kernel_event_apple80211_subclass, code, std::span { payload }.first(
+                status ? payload.size() : name_size));
+    }
 
     int descriptor(std::uint64_t value)
     {
@@ -135,6 +160,25 @@ namespace {
     };
 
 } // namespace
+
+std::optional<std::uint64_t> kernel_network::next_arm64_wifi_scan_deadline(
+    const KernelSharedState& shared)
+{
+    const std::lock_guard lock { shared.socket_mutex };
+    return shared.arm64_wifi_scan_deadline;
+}
+
+void kernel_network::deliver_due_arm64_wifi_scan(
+    KernelSharedState& shared, std::uint64_t now)
+{
+    const std::lock_guard lock { shared.socket_mutex };
+    auto& pending = shared.arm64_wifi_scan_deadline;
+    if (pending && *pending <= now) {
+        post_apple80211_event_locked(shared,
+            darwin::network::apple80211_driver::event_scan_completed);
+        pending.reset();
+    }
+}
 
 std::uint32_t Arm64DarwinKernel::check_socket_endpoint(const NetworkSocket& socket,
     std::string_view operation, bool peer) const
@@ -930,12 +974,15 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::descriptor_ioctl(
     const auto command = static_cast<std::uint32_t>(args[1]);
     if (description.pipe || (description.family != net::address_family_inet &&
             description.family != net::address_family_inet6) ||
-        (command != get_media64 && command != get_apple80211_64))
+        (command != get_media64 && command != get_apple80211_64 &&
+            command != set_apple80211_64))
         return ReturnValue::failure(error::inappropriate_ioctl);
 
     const auto address = args[2];
     const auto size = command == get_media64 ? media_request_size : apple80211_request_size;
-    if (!memory_.accessible(address, size, MemoryPermission::Read | MemoryPermission::Write))
+    const auto access = command == set_apple80211_64
+        ? MemoryPermission::Read : MemoryPermission::Read | MemoryPermission::Write;
+    if (!memory_.accessible(address, size, access))
         return ReturnValue::failure(error::bad_address);
     const auto name = memory_.read_c_string(address, interface_name_capacity);
     if (!name || name->empty())
@@ -954,24 +1001,10 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::descriptor_ioctl(
     if (device_.identity.board_config != "N51AP" || media != net::media_type_ieee80211)
         return ReturnValue::failure(error::not_supported);
 
-    if (command == get_apple80211_64) {
-        const auto selector = memory_.read32(address + net::apple80211_driver::command_offset);
-        const auto length = memory_.read32(address + net::apple80211_driver::data_length_offset);
-        const auto data = memory_.read64(address + apple80211_data_address_offset);
-        if (!selector || !length || !data)
-            return ReturnValue::failure(error::bad_address);
-        if (*selector != apple80211_card_capabilities)
-            return ReturnValue::failure(error::not_supported);
-        if (*length < n51_card_capability_size)
-            return ReturnValue::failure(error::invalid_argument);
-        // The isolated virtual radio supplies no optional hardware features.
-        // N51 libApple80211 accepts a seven-byte capability vector at bind.
-        constexpr std::array<std::byte, n51_card_capability_size> capabilities {};
-        if (!*data || !memory_.copy_to_user(*data, capabilities) ||
-            !memory_.write32(address + net::apple80211_driver::data_length_offset,
-                capabilities.size()))
-            return ReturnValue::failure(error::bad_address);
-        return { };
+    if (command != get_media64) {
+        if (*name != "en0")
+            return ReturnValue::failure(error::no_such_device_or_address);
+        return apple80211_ioctl(command, address);
     }
 
     const auto count = memory_.read32(address + net::interface_media_count_offset);
@@ -992,6 +1025,107 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::descriptor_ioctl(
         !memory_.write32(address + net::interface_media_active_offset, selected) ||
         !memory_.write32(address + net::interface_media_count_offset, 1))
         return ReturnValue::failure(error::bad_address);
+    return { };
+}
+
+Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::apple80211_ioctl(
+    std::uint32_t command, std::uint64_t address)
+{
+    namespace wifi = darwin::network::apple80211_driver;
+    const auto selector = memory_.read32(address + wifi::command_offset);
+    const auto length = memory_.read32(address + wifi::data_length_offset);
+    const auto data = memory_.read64(address + apple80211_data_address_offset);
+    if (!selector || !length || !data)
+        return ReturnValue::failure(error::bad_address);
+    const bool setting = command == set_apple80211_64;
+    std::uint32_t size;
+    switch (*selector) {
+    case apple80211_card_capabilities:
+        if (setting)
+            return ReturnValue::failure(error::not_supported);
+        size = n51_card_capability_size;
+        break;
+    case wifi::command_power:
+        size = wifi::power_state_size;
+        break;
+    case wifi::command_scan:
+        if (!setting)
+            return ReturnValue::failure(error::not_supported);
+        size = apple80211_scan_request_size;
+        break;
+    case wifi::command_scan_result:
+        if (setting)
+            return ReturnValue::failure(error::not_supported);
+        size = apple80211_scan_result_size;
+        break;
+    default:
+        return ReturnValue::failure(error::not_supported);
+    }
+
+    if (setting && current_posix_identity().effective_uid != 0)
+        return ReturnValue::failure(error::operation_not_permitted);
+    if (*length < size)
+        return ReturnValue::failure(error::invalid_argument);
+    const auto access = setting ? MemoryPermission::Read : MemoryPermission::Write;
+    if (!*data || !memory_.accessible(*data, size, access))
+        return ReturnValue::failure(error::bad_address);
+
+    if (*selector == apple80211_card_capabilities) {
+        // Stock bind accepts seven bytes with no optional radio features.
+        constexpr std::array<std::byte, n51_card_capability_size> capabilities {};
+        if (!memory_.copy_to_user(*data, capabilities) ||
+            !memory_.write32(address + wifi::data_length_offset, size))
+            return ReturnValue::failure(error::bad_address);
+        return { };
+    }
+
+    if (*selector == wifi::command_power && setting) {
+        std::array<std::uint32_t, wifi::power_state_size / sizeof(std::uint32_t)> power;
+        if (!memory_.copy_out(*data, std::as_writable_bytes(std::span { power })))
+            return ReturnValue::failure(error::bad_address);
+        if (power[0] != apple80211_data_version || power[1] != 1 || power[2] > 1)
+            return ReturnValue::failure(error::invalid_argument);
+        const std::lock_guard lock { shared_state_->socket_mutex };
+        const bool enabled = power[2] != 0;
+        if (shared_state_->arm64_wifi_powered == enabled)
+            return { };
+        post_apple80211_event_locked(*shared_state_, apple80211_power_changed);
+        shared_state_->arm64_wifi_powered = enabled;
+        if (!enabled && shared_state_->arm64_wifi_scan_deadline) {
+            post_apple80211_event_locked(
+                *shared_state_, wifi::event_scan_completed, error::operation_canceled);
+            shared_state_->arm64_wifi_scan_deadline.reset();
+        }
+        return { };
+    }
+
+    const std::lock_guard lock { shared_state_->socket_mutex };
+    if (*selector == wifi::command_power) {
+        // N51 Apple80211GetPower interprets -1 in a radio slot as off.
+        const std::array<std::uint32_t, wifi::power_state_size / sizeof(std::uint32_t)> power {
+            apple80211_data_version, 1, shared_state_->arm64_wifi_powered ? 1U : UINT32_MAX
+        };
+        if (!memory_.copy_to_user(*data, std::as_bytes(std::span { power })) ||
+            !memory_.write32(address + wifi::data_length_offset, size))
+            return ReturnValue::failure(error::bad_address);
+        return { };
+    }
+
+    if (!shared_state_->arm64_wifi_powered)
+        return ReturnValue::failure(network_down);
+    auto& pending = shared_state_->arm64_wifi_scan_deadline;
+    if (pending)
+        return ReturnValue::failure(error::device_busy);
+    if (*selector == wifi::command_scan_result)
+        return ReturnValue::failure(error::io); // End of the empty scan iterator.
+    if (memory_.read32(*data) != apple80211_data_version)
+        return ReturnValue::failure(error::invalid_argument);
+
+    // Let userspace arm the completion source before publishing the event.
+    // Only the virtual environment is scanned and it has no access points.
+    const auto now = shared_state_->clock.now();
+    pending = now + std::min(wifi_scan_delay_ns,
+        std::numeric_limits<std::uint64_t>::max() - now);
     return { };
 }
 

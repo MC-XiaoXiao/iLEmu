@@ -29,6 +29,7 @@
 #include "kernel/mach_timer.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_iokit_hid.hpp"
+#include "kernel/kernel_network.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/kevent_notifications.hpp"
 #include "mach/xnu_scheduler.hpp"
@@ -450,6 +451,7 @@ namespace {
                 });
             update_vm_pressure_locked();
         }
+        kernel_network::deliver_due_arm64_wifi_scan(*shared_, shared_->clock.now());
         for (auto& [pid, process] : processes_) {
             for (const auto slot : process->gles.complete_host_calls())
                 static_cast<void>(scheduler_.make_runnable({ pid, slot }));
@@ -809,6 +811,9 @@ namespace {
                 *shared_));
             consider(shared_->ambient_light_input.next_deadline());
         }
+        if (const auto scan = kernel_network::next_arm64_wifi_scan_deadline(*shared_))
+            consider_counter(VirtualClock::scale_ticks(
+                *scan, nanoseconds_per_second, counter_frequency, true));
         for (const auto& [pid, process] : processes_) {
             if (const auto deadline = process->kernel->next_thread_deadline())
                 consider_counter(*deadline);
