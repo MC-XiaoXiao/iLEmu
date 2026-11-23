@@ -39,6 +39,7 @@
 #include "runtime/boot_options.hpp"
 #include "runtime/live_button_scheduler.hpp"
 #include "runtime/live_touch_scheduler.hpp"
+#include "runtime/realtime_pacer.hpp"
 #include "runtime/session_host.hpp"
 #include "sensor_control.hpp"
 #include "session_device_state.hpp"
@@ -61,6 +62,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 
 namespace ilemu::runtime_detail {
 namespace {
@@ -263,9 +265,10 @@ namespace {
             std::unique_ptr<AddressSpace64> memory,
             Arm64ProcessStart& mapped);
         [[nodiscard]] std::uint64_t counter_ticks() const;
-        void advance_idle_time(std::uint64_t execution_deadline);
+        void advance_device_time(std::uint64_t execution_deadline);
+        void synchronize_touch_time();
         bool service_next_idle_deadline(bool pace_idle);
-        void wake_threads();
+        void wake_threads(bool coalesce = false);
         void clear_cpu_limits(std::uint32_t pid);
         std::size_t resident_guest_pages() const;
         void update_vm_pressure_locked();
@@ -313,6 +316,8 @@ namespace {
             VirtualClock::default_initial_time, nanoseconds_per_second,
             execution_frequency_, true) };
         std::uint64_t host_idle_fraction_ { };
+        std::optional<std::chrono::steady_clock::time_point> next_wait_poll_;
+        std::optional<RealtimePacer> touch_clock_;
     };
 
     Arm64Session::Arm64Session(const BootOptions& options,
@@ -483,8 +488,9 @@ namespace {
             process.public_api = std::move(registry);
     }
 
-    void Arm64Session::wake_threads()
+    void Arm64Session::wake_threads(bool coalesce)
     {
+        synchronize_touch_time();
         for (auto& [thread, ledger] : cpu_limits_) {
             ledger.refill(execution_clock_);
             const bool exhausted = ledger.charged >= ledger.allowance;
@@ -494,6 +500,15 @@ namespace {
                 scheduler_.resume_thread(thread, XnuThreadSuspension::CpuLimit);
                 ledger.held = false;
             }
+        }
+        // Interactive execution can enter the kernel several times within a
+        // single host polling interval. Coalesce scans while another thread
+        // can run. Input, idle waits and explicit handoffs poll immediately.
+        if (next_wait_poll_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (coalesce && scheduler_.runnable_count() != 0 && now < *next_wait_poll_)
+                return;
+            *next_wait_poll_ = now + std::chrono::microseconds { 250 };
         }
         const auto timestamp = counter_ticks();
         {
@@ -675,9 +690,21 @@ namespace {
         pending_frame_.reset();
     }
 
+    void Arm64Session::synchronize_touch_time()
+    {
+        if (!touch_clock_)
+            return;
+        const auto now = VirtualClock::scale_ticks(
+            touch_clock_->allowed_device_monotonic_time(),
+            nanoseconds_per_second, execution_frequency_);
+        if (now > execution_clock_)
+            advance_device_time(now);
+    }
+
     void Arm64Session::deliver_input(const kernel_iokit::hid::Arm64Input& input)
     {
         bool queued = false;
+        synchronize_touch_time();
         const auto timestamp = counter_ticks();
         for (auto& [pid, process] : processes_) {
             queued = kernel_iokit::hid::enqueue_arm64_input(
@@ -687,6 +714,17 @@ namespace {
         output_.marker(queued
                            ? "[input] queued to ARM64 HID"
                            : "[input] no ARM64 HID queue accepted the event");
+        if (const auto* touch = std::get_if<TouchInput>(&input);
+            touch && next_wait_poll_) {
+            // HID reports and the guest's gesture timers share the hardware
+            // clock. Preserve the duration of a physical contact while guest
+            // CPU work would otherwise compress it into a few ticks.
+            if (touch->phase == TouchPhase::Down && queued)
+                touch_clock_.emplace(
+                    counter_nanoseconds(timestamp), options_.time_dilation);
+            else if (touch->phase == TouchPhase::Up || touch->phase == TouchPhase::Cancel)
+                touch_clock_.reset();
+        }
         if (queued)
             wake_threads();
     }
@@ -857,7 +895,7 @@ namespace {
             execution_frequency_ + host_idle_fraction_;
         host_idle_fraction_ = static_cast<std::uint64_t>(numerator % rate);
         const auto ticks = numerator / rate;
-        advance_idle_time(execution_clock_ + static_cast<std::uint64_t>(
+        advance_device_time(execution_clock_ + static_cast<std::uint64_t>(
             std::min<__uint128_t>(ticks, UINT64_MAX - execution_clock_)));
         wake_threads();
         return true;
@@ -869,7 +907,7 @@ namespace {
             execution_clock_, execution_frequency_, counter_frequency);
     }
 
-    void Arm64Session::advance_idle_time(std::uint64_t execution_deadline)
+    void Arm64Session::advance_device_time(std::uint64_t execution_deadline)
     {
         execution_clock_ = execution_deadline;
         scheduler_.synchronize_time(execution_clock_);
@@ -926,7 +964,7 @@ namespace {
             return wait_for_host_input(true, earliest);
         // The deadline sets a new absolute epoch for host idle fractions.
         host_idle_fraction_ = 0;
-        advance_idle_time(*earliest);
+        advance_device_time(*earliest);
         wake_threads();
         return true;
     }
@@ -1296,7 +1334,7 @@ namespace {
             if (pid != initial_pid)
                 progress.active = nullptr;
         }
-        wake_threads();
+        wake_threads(!progress.preferred);
     }
 
     void Arm64Session::run()
@@ -1316,6 +1354,8 @@ namespace {
         Arm64ExecutionRound round { scheduler_ };
         const bool multicore = scheduler_.processor_count() > 1;
         const bool pace_idle = !options_.ticks && (options_.windowed || control_);
+        if (pace_idle)
+            next_wait_poll_.emplace();
         bool threads_exhausted = false;
         const auto should_run = [&] {
             return (!options_.ticks || progress.ticks < *options_.ticks) &&
