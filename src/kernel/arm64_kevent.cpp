@@ -570,6 +570,11 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
             const auto fd = static_cast<int>(ident);
             const auto file = files_.find(fd);
             if (file != files_.end()) {
+                if (file->second.description->hfs_device_offset.has_value()) {
+                    // Raw I/O completes synchronously, including failures.
+                    ready = true;
+                    break;
+                }
                 if (const auto& watch = file->second.description->fsevent_watch()) {
                     const std::scoped_lock lock { shared_state_->filesystem_mutex };
                     event.data = static_cast<std::int64_t>(watch->queue.size() + watch->dropped);
@@ -755,6 +760,8 @@ std::optional<bool> Arm64DarwinKernel::select_ready(int fd,
                collect_kevents(*queue->second, 0, 1, now, frequency, true).first != 0;
     }
     if (const auto file = files_.find(fd); file != files_.end()) {
+        if (file->second.description->hfs_device_offset.has_value())
+            return interest != SelectInterest::Exception;
         if (const auto& watch = file->second.description->fsevent_watch()) {
             const std::scoped_lock lock { shared_state_->filesystem_mutex };
             return interest == SelectInterest::Read && (watch->dropped || !watch->queue.empty());

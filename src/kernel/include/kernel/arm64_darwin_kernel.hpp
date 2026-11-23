@@ -76,7 +76,7 @@ public:
     Arm64DarwinKernel(AddressSpace64& memory, Output& output,
         std::filesystem::path rootfs,
         std::shared_ptr<KernelSharedState> shared_state, ProcessContext process,
-        const DeviceModel& device);
+        const DeviceModel& device, const hfs::VolumeLayout* volumes = nullptr);
     ~Arm64DarwinKernel();
     Arm64DarwinKernel(const Arm64DarwinKernel&) = delete;
     Arm64DarwinKernel& operator=(const Arm64DarwinKernel&) = delete;

@@ -98,6 +98,9 @@ public:
     {
         fsevent_watch_ = std::move(watch);
     }
+    // Directory-backed HFS devices share their seek position across dup and fork.
+    // ARM64 readers and seekers serialize it with the filesystem mutex.
+    std::optional<std::uint64_t> hfs_device_offset;
     std::shared_ptr<PosixSharedMemoryObject> posix_shared_memory;
     std::shared_ptr<SemaphoreState> posix_semaphore;
     // ARM64 registration and mmap access hold KernelSharedState's VFS lock.

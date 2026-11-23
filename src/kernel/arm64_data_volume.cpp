@@ -724,6 +724,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::file_protection(
         file->second.description->posix_semaphore)
         return ReturnValue::failure(error::bad_file_descriptor);
     const auto& opened = file->second;
+    if (opened.description->hfs_device_offset)
+        return ReturnValue::failure(error::invalid_argument);
     const auto label = seatbelt_label();
     const std::scoped_lock lock { shared_state_->filesystem_mutex };
     const auto metadata = guest_vnode_metadata_locked(
@@ -1032,9 +1034,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::open_path(
         where = disk->backing(rootfs_);
         descriptor.reset(::open(
             where.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        if (!descriptor && errno == ENOENT) {
+            if (lock_kind)
+                return ReturnValue::failure(error::not_supported);
+            auto description = shared_state_->advisory_file_locks->open(0, -1);
+            description->hfs_device_offset = 0;
+            OpenFile opened { std::move(description), where, guest.generic_string(),
+                OpenFileStatusFlags { guest_flags }, (guest_flags & flags::close_on_exec) != 0 };
+            return install_open_file(fd, std::move(opened), false, target_fd < 0);
+        }
         if (!descriptor)
-            return ReturnValue::failure(
-                errno == ENOENT ? error::no_such_device_or_address : file_error());
+            return ReturnValue::failure(file_error());
         if (!valid_hfs_partition(descriptor.get()))
             return ReturnValue::failure(error::io);
     } else if (virtual_null || virtual_random) {
@@ -1470,10 +1480,18 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::disk_ioctl(
         copied = memory_.write32(args[2], sector_size);
         break;
     case 0x40086419U: { // DKIOCGETBLOCKCOUNT
-        struct stat status { };
-        if (::fstat(file->second.descriptor(), &status) < 0)
-            return ReturnValue::failure(file_error());
-        copied = memory_.write64(args[2], status.st_size / sector_size);
+        std::uint64_t size;
+        if (file->second.description->hfs_device_offset.has_value()) {
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            const auto& volume = hfs_volumes_.for_mounted_device(disk->block_name());
+            size = hfs::VolumeLayout::device_size(volume);
+        } else {
+            struct stat status { };
+            if (::fstat(file->second.descriptor(), &status) < 0)
+                return ReturnValue::failure(file_error());
+            size = static_cast<std::uint64_t>(status.st_size);
+        }
+        copied = memory_.write64(args[2], size / sector_size);
         break;
     }
     case 0x4004641dU: // DKIOCISWRITABLE
@@ -1900,6 +1918,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mutate_file(
             object, file->second.status_flags, args[1], AddressSpace64::user_page_size));
     }
     if (number == 95) { // fsync does not change guest data or attributes.
+        if (file->second.description->hfs_device_offset)
+            return { };
         if (!memory_.flush_shared_file_descriptor(file->second.descriptor()))
             return ReturnValue::failure(error::io);
         return ::fsync(file->second.descriptor()) == 0

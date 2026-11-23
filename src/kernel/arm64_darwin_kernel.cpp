@@ -277,12 +277,13 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
 Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
     std::filesystem::path rootfs,
     std::shared_ptr<KernelSharedState> shared_state, ProcessContext process,
-    const DeviceModel& device)
+    const DeviceModel& device, const hfs::VolumeLayout* volumes)
     : memory_ { memory }
     , output_ { output }
     , rootfs_ { std::filesystem::canonical(std::move(rootfs)) }
     , device_ { device }
-    , hfs_volumes_ { rootfs_, device_.memory.storage_bytes }
+    , hfs_volumes_ { volumes ? volumes->snapshot()
+                             : hfs::VolumeLayout { rootfs_, device_.memory.storage_bytes } }
     , hfs_metadata_ { rootfs_ }
     , shared_region_ { memory }
     , shared_state_ { std::move(shared_state) }
@@ -636,7 +637,6 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
     if (!memory_.accessible(address, length, MemoryPermission::Write))
         return ReturnValue::failure(error::bad_address);
 
-    std::vector<std::byte> data(static_cast<std::size_t>(length));
     if (found->second.description->posix_shared_memory ||
         found->second.description->posix_semaphore)
         return ReturnValue::failure(error::not_supported);
@@ -646,6 +646,21 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::read(int fd,
                 label, "file-read-data", found->second))
             return ReturnValue::failure(status);
     }
+    if (auto& cursor = found->second.description->hfs_device_offset; cursor) {
+        const std::scoped_lock lock { shared_state_->filesystem_mutex };
+        const auto disk = bsd::hfs_disk::partition(found->second.guest_path);
+        const auto& volume = hfs_volumes_.for_mounted_device(disk->block_name());
+        const auto bytes = hfs::VolumeLayout::read_device(volume,
+            positioned ? offset : *cursor, static_cast<std::size_t>(length));
+        if (!bytes)
+            return ReturnValue::failure(error::not_supported);
+        if (!memory_.copy_to_user(address, *bytes))
+            return ReturnValue::failure(error::bad_address);
+        if (!positioned)
+            *cursor += bytes->size();
+        return { bytes->size() };
+    }
+    std::vector<std::byte> data(static_cast<std::size_t>(length));
     const auto host_fd = found->second.descriptor();
     if (writable_guest_path(found->second.path) && !memory_.flush_shared_file_descriptor(host_fd))
         return ReturnValue::failure(error::io);
@@ -1142,6 +1157,13 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::mmap(const Arguments& args)
         const std::scoped_lock lock { shared_state_->filesystem_mutex };
         if (const auto status = check_seatbelt_fd_locked(label, "file-read-data", file))
             return ReturnValue::failure(status);
+        if (file.description->hfs_device_offset.has_value()) {
+            // Directory-backed devices have no file to map.
+            const auto disk = bsd::hfs_disk::partition(file.guest_path);
+            constexpr std::uint32_t no_such_device = 19U;
+            return ReturnValue::failure(
+                disk->character ? no_such_device : error::invalid_argument);
+        }
         std::shared_ptr<GuestFileGenerationRegistry> live_file_registry;
         if (sharing == map_shared) {
             if ((file.status_flags & open_flag::access_mode) == open_flag::write_only)
@@ -2577,6 +2599,23 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return ReturnValue::failure(error::bad_file_descriptor);
         if (args[2] > 2U)
             return ReturnValue::failure(error::invalid_argument);
+        if (auto& cursor = found->second.description->hfs_device_offset; cursor) {
+            const std::scoped_lock lock { shared_state_->filesystem_mutex };
+            std::uint64_t base = 0;
+            if (args[2] == SEEK_CUR)
+                base = *cursor;
+            else if (args[2] == SEEK_END) {
+                const auto disk = bsd::hfs_disk::partition(found->second.guest_path);
+                base = hfs::VolumeLayout::device_size(
+                    hfs_volumes_.for_mounted_device(disk->block_name()));
+            }
+            const auto position = static_cast<__int128_t>(base) +
+                std::bit_cast<std::int64_t>(args[1]);
+            if (position < 0 || position > INT64_MAX)
+                return ReturnValue::failure(error::invalid_argument);
+            *cursor = static_cast<std::uint64_t>(position);
+            return { *cursor };
+        }
         const auto position = ::lseek(found->second.descriptor(),
             std::bit_cast<std::int64_t>(args[1]), static_cast<int>(args[2]));
         return position < 0
