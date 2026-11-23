@@ -172,10 +172,32 @@ public:
     [[nodiscard]] std::uint64_t executable_generation() const noexcept;
 
 private:
+    friend class Cpu64Memory;
+
+    struct ExecutableRange {
+        std::uint64_t start;
+        std::uint64_t end;
+    };
+    struct ExecutableChange {
+        ExecutableRange range;
+        std::uint64_t previous_generation;
+        std::uint64_t current_generation;
+        std::uint64_t image_generation;
+    };
+    [[nodiscard]] std::uint64_t executable_generation_locked() const noexcept;
+    [[nodiscard]] std::optional<ExecutableRange> executable_range_since_locked(
+        std::uint64_t previous, std::uint64_t current) const noexcept;
+    [[nodiscard]] bool compare_exchange_locked(std::uint64_t address,
+        std::span<const std::byte> expected, std::span<const std::byte> desired);
     struct Page {
         std::shared_ptr<GuestPageBacking> backing;
         bool file_cached { };
         bool shared_writable { };
+
+        [[nodiscard]] bool may_have_external_writers() const
+        {
+            return shared_writable || backing->reflects_file_writes();
+        }
     };
     using PageMap = std::map<std::uint64_t, Page>;
     struct SharedPages {
@@ -206,6 +228,7 @@ private:
         std::shared_ptr<std::mutex> fork_mutex;
         // vfork facades share the whole map and serialize metadata/bytes here.
         std::unique_ptr<std::mutex> vfork_mutex;
+        std::optional<ExecutableChange> last_executable_change;
         std::atomic<std::uint64_t> executable_generation { 1 };
     };
     struct MappingLock {
@@ -221,7 +244,7 @@ private:
         std::shared_ptr<VmPurgableObject> purgable = { },
         std::shared_ptr<const GuestVerifiedCodeFile> verified = { },
         bool shared_vnode = false);
-    void unmap_locked(std::uint64_t start, std::uint64_t end);
+    bool unmap_locked(std::uint64_t start, std::uint64_t end);
     void unmap_file_locked(std::uint64_t start, std::uint64_t end);
     void unmap_shared_locked(std::uint64_t start, std::uint64_t end);
     [[nodiscard]] std::optional<std::uint64_t> find_free_range_locked(
@@ -248,7 +271,12 @@ private:
         bool lock_backings = true);
     [[nodiscard]] bool write_checked(std::uint64_t address,
         std::span<const std::byte> data, MemoryPermission access);
-    void invalidate_executable() noexcept;
+    [[nodiscard]] bool write_checked_locked(std::uint64_t address,
+        std::span<const std::byte> data, MemoryPermission access);
+    [[nodiscard]] bool copy_out_locked(std::uint64_t address,
+        std::span<std::byte> data, MemoryPermission access) const;
+    void invalidate_executable(
+        std::optional<ExecutableRange> range = std::nullopt) noexcept;
     [[nodiscard]] static std::uint64_t next_executable_generation() noexcept;
 
     mutable std::mutex mutex_;

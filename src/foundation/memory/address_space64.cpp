@@ -383,8 +383,9 @@ bool AddressSpace64::map_locked(std::uint64_t start, std::uint64_t end,
         has_permission(permissions, MemoryPermission::Execute) &&
         (!file || !verified || !verified->contains(file->first_offset, end - start)))
         return false;
+    bool executable_unmapped = false;
     if (mode == MappingMode::Replace) {
-        unmap_locked(start, end);
+        executable_unmapped = unmap_locked(start, end);
     } else if (mappings_->map.overlaps(start, end)) {
         return false;
     }
@@ -394,8 +395,10 @@ bool AddressSpace64::map_locked(std::uint64_t start, std::uint64_t end,
             start, FileMapping { end, offset, std::move(file), std::move(verified), shared_vnode });
     }
     mappings_->map.map_or(start, end, permissions, attributes, std::move(purgable));
-    if (has_permission(permissions, MemoryPermission::Execute))
-        invalidate_executable();
+    // Unmapping executable pages already recorded the full replacement range.
+    if (!executable_unmapped &&
+        has_permission(permissions, MemoryPermission::Execute))
+        invalidate_executable(ExecutableRange { start, end });
     return true;
 }
 
@@ -425,7 +428,7 @@ bool AddressSpace64::unmap(std::uint64_t address, std::uint64_t size)
     return true;
 }
 
-void AddressSpace64::unmap_locked(std::uint64_t start, std::uint64_t end)
+bool AddressSpace64::unmap_locked(std::uint64_t start, std::uint64_t end)
 {
     preserve_resident_peak_locked();
     static_cast<void>(mappings_->sync_shared_files(start, end, false));
@@ -437,7 +440,8 @@ void AddressSpace64::unmap_locked(std::uint64_t start, std::uint64_t end)
     mappings_->pages.erase(
         mappings_->pages.lower_bound(start), mappings_->pages.lower_bound(end));
     if (was_executable)
-        invalidate_executable();
+        invalidate_executable(ExecutableRange { start, end });
+    return was_executable;
 }
 
 void AddressSpace64::unmap_file_locked(std::uint64_t start, std::uint64_t end)
@@ -532,7 +536,7 @@ bool AddressSpace64::protect(std::uint64_t address, std::uint64_t size,
         }
     }
     if (result.executable_permissions_changed)
-        invalidate_executable();
+        invalidate_executable(ExecutableRange { start, *end });
     return result.error == VmMap64::ProtectionError::None;
 }
 
@@ -781,7 +785,7 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
         }
         base += page_size;
     }
-    if (mode == MappingMode::Replace)
+    const bool executable_unmapped = mode == MappingMode::Replace &&
         unmap_locked(*address, *end);
     for (const auto& region : regions) {
         mappings_->map.map_or(*address + region.address, *address + region.end,
@@ -789,8 +793,9 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
             copy ? nullptr : region.purgable);
         const auto executable =
             has_permission(region.permissions, MemoryPermission::Execute);
-        if (executable)
-            invalidate_executable();
+        if (executable && !executable_unmapped)
+            invalidate_executable(
+                ExecutableRange { *address + region.address, *address + region.end });
         if (!copy) {
             const auto range = backings.subspan(region.address / page_size,
                 (region.end - region.address) / page_size);
@@ -1252,7 +1257,7 @@ bool AddressSpace64::read_locked(
             page = find_or_fault_page_locked(base);
         }
         if (page) {
-            const auto lock = page->shared_writable
+            const auto lock = page->may_have_external_writers()
                                   ? page->backing->lock_instruction_read()
                                   : std::shared_lock<std::shared_mutex> { };
             const auto offset = address & page_mask;
@@ -1306,14 +1311,26 @@ void AddressSpace64::write_locked(
     }
     if (shared_code_written)
         shared_executable_generation_.fetch_add(1, std::memory_order_release);
-    else if (mappings_->map.overlaps(start, address, MemoryPermission::Execute))
-        invalidate_executable();
+    else if (mappings_->map.overlaps(start, address, MemoryPermission::Execute)) {
+        // A code write also revokes verification for the entire backing page.
+        const auto end = round_up(address, page_size);
+        if (end)
+            invalidate_executable(ExecutableRange { page_base(start), *end });
+        else
+            invalidate_executable();
+    }
 }
 
 bool AddressSpace64::write_checked(std::uint64_t address,
     std::span<const std::byte> data, MemoryPermission access)
 {
     const auto lock = lock_mappings();
+    return write_checked_locked(address, data, access);
+}
+
+bool AddressSpace64::write_checked_locked(std::uint64_t address,
+    std::span<const std::byte> data, MemoryPermission access)
+{
     if (!accessible_locked(address, data.size(), access)) {
         record_vm_fault();
         return false;
@@ -1334,6 +1351,12 @@ bool AddressSpace64::copy_out(std::uint64_t address, std::span<std::byte> data,
     MemoryPermission access) const
 {
     const auto lock = lock_mappings();
+    return copy_out_locked(address, data, access);
+}
+
+bool AddressSpace64::copy_out_locked(std::uint64_t address,
+    std::span<std::byte> data, MemoryPermission access) const
+{
     if (!accessible_locked(address, data.size(), access)) {
         record_vm_fault();
         return false;
@@ -1390,7 +1413,7 @@ std::optional<std::string> AddressSpace64::read_c_string(
         const auto* page = find_or_fault_page_locked(page_base(address));
         if (!page)
             return result;
-        const auto backing_lock = page->shared_writable
+        const auto backing_lock = page->may_have_external_writers()
                                       ? page->backing->lock_instruction_read()
                                       : std::shared_lock<std::shared_mutex> { };
         const auto* start = page->backing->bytes.data() + (address & page_mask);
@@ -1457,9 +1480,15 @@ bool AddressSpace64::write64(std::uint64_t address, std::uint64_t value)
 bool AddressSpace64::compare_exchange(std::uint64_t address,
     std::span<const std::byte> expected, std::span<const std::byte> desired)
 {
+    const auto lock = lock_mappings();
+    return compare_exchange_locked(address, expected, desired);
+}
+
+bool AddressSpace64::compare_exchange_locked(std::uint64_t address,
+    std::span<const std::byte> expected, std::span<const std::byte> desired)
+{
     if (expected.empty() || expected.size() != desired.size())
         return false;
-    const auto lock = lock_mappings();
     if (!accessible_locked(address, expected.size(), MemoryPermission::Write)) {
         record_vm_fault();
         return false;
@@ -1469,18 +1498,20 @@ bool AddressSpace64::compare_exchange(std::uint64_t address,
     // Independent mappings may share physical storage at different virtual
     // addresses. Acquire each distinct alias's physical lock in pointer order
     // and hold it across comparison and publication.
-    std::vector<GuestPageBacking*> aliases;
+    // A checked write can detach a file-backed page while its old backing is
+    // still locked. Retain the backing through lock release.
+    std::vector<std::shared_ptr<GuestPageBacking>> aliases;
     for (auto base = page_base(address); base < address + expected.size();
         base += page_size) {
         const auto* page = find_or_fault_page_locked(base);
-        if (page && page->shared_writable)
-            aliases.push_back(page->backing.get());
+        if (page && page->may_have_external_writers())
+            aliases.push_back(page->backing);
     }
-    std::ranges::sort(aliases, std::less<GuestPageBacking*> { });
+    std::ranges::sort(aliases);
     aliases.erase(std::ranges::unique(aliases).begin(), aliases.end());
     std::vector<std::unique_lock<std::shared_mutex>> backing_locks;
     backing_locks.reserve(aliases.size());
-    for (const auto backing : aliases)
+    for (const auto& backing : aliases)
         backing_locks.push_back(backing->lock_instruction_write());
 
     const auto start = address;
@@ -1504,10 +1535,22 @@ bool AddressSpace64::compare_exchange(std::uint64_t address,
     return true;
 }
 
-void AddressSpace64::invalidate_executable() noexcept
+void AddressSpace64::invalidate_executable(
+    std::optional<ExecutableRange> range) noexcept
 {
-    mappings_->executable_generation.store(
-        next_executable_generation(), std::memory_order_release);
+    const auto next = next_executable_generation();
+    if (range) {
+        const auto previous = executable_generation_locked();
+        const auto previous_local = std::max(image_generation_,
+            mappings_->executable_generation.load(std::memory_order_relaxed));
+        // Both endpoints use the same shared generation snapshot.
+        mappings_->last_executable_change = ExecutableChange {
+            *range, previous, previous + (next - previous_local), image_generation_
+        };
+    } else {
+        mappings_->last_executable_change.reset();
+    }
+    mappings_->executable_generation.store(next, std::memory_order_release);
 }
 
 std::uint64_t AddressSpace64::next_executable_generation() noexcept
@@ -1520,10 +1563,27 @@ std::uint64_t AddressSpace64::next_executable_generation() noexcept
 std::uint64_t AddressSpace64::executable_generation() const noexcept
 {
     const std::scoped_lock lock { mutex_ };
+    return executable_generation_locked();
+}
+
+std::uint64_t AddressSpace64::executable_generation_locked() const noexcept
+{
     return std::max(image_generation_, mappings_->executable_generation.load(
                                            std::memory_order_acquire)) +
            shared_executable_generation_.load(std::memory_order_acquire) +
            GuestPageBacking::shared_execution_generation();
+}
+
+std::optional<AddressSpace64::ExecutableRange>
+AddressSpace64::executable_range_since_locked(
+    std::uint64_t previous, std::uint64_t current) const noexcept
+{
+    const auto& change = mappings_->last_executable_change;
+    if (change && change->image_generation == image_generation_ &&
+        change->previous_generation == previous &&
+        change->current_generation == current)
+        return change->range;
+    return std::nullopt;
 }
 
 } // namespace ilemu

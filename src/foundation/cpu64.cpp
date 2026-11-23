@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "foundation/cpu64.hpp"
+#include "cpu64_memory.hpp"
 
 #include "foundation/address_space64.hpp"
 #include "foundation/virtual_clock.hpp"
@@ -8,7 +9,6 @@
 #include <bit>
 #include <limits>
 #include <map>
-#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -84,6 +84,7 @@ public:
     Impl(AddressSpace64& memory, std::uint32_t counter_frequency,
         std::uint32_t execution_frequency)
         : memory_ { memory }
+        , cpu_memory_ { memory }
         , counter_frequency_ { counter_frequency }
         , execution_frequency_ { execution_frequency }
         , executable_generation_ { memory.executable_generation() }
@@ -134,11 +135,8 @@ public:
         if (ticks == 0)
             return result_;
 
-        const auto generation = memory_.executable_generation();
-        if (generation != executable_generation_) {
-            executable_generation_ = generation;
-            jit_.ClearCache();
-        }
+        const Cpu64Memory::Slice slice { cpu_memory_ };
+        invalidate_changed_code();
 
         if (state.pc % instruction_size != 0) {
             result_.fault = Cpu64MemoryFault { state.pc, instruction_size,
@@ -274,34 +272,39 @@ private:
         // registers by storing the original data before writing status.
         config.define_unpredictable_behaviour = true;
         config.check_halt_on_memory_access = true;
+        config.page_table = cpu_memory_.write_table();
+        config.read_page_table = cpu_memory_.read_table();
+        config.page_table_address_space_bits = Cpu64Memory::address_bits;
+        config.silently_mirror_page_table = false;
+        // Unaligned ordered accesses can fault in host instructions even
+        // within one guest page. Keep them on the checked callback path.
+        config.detect_misaligned_access_via_page_table = 16 | 32 | 64 | 128;
         // The fallback executes one instruction at a time. Keep Dynarmic
         // from merging and charging adjacent instructions before they run.
         config.optimizations &= ~Dynarmic::OptimizationFlag::MiscIROpt;
-        config.code_cache_size = 16 * 1024 * 1024;
+        // Growing tasks otherwise repeatedly evict their entire translations
+        // while loading frameworks and composing the SpringBoard interface.
+        config.code_cache_size = 64 * 1024 * 1024;
         return config;
     }
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr address) override
     {
-        if (address % instruction_size != 0)
+        const auto word = cpu_memory_.read_code(address);
+        if (!word)
             return std::nullopt;
-
-        const auto original =
-            memory_.read32(address, MemoryPermission::Execute);
-        if (original && !fetch_overrides_.empty() &&
-            active_fetch_bypass_ != address) {
+        if (!fetch_overrides_.empty() && active_fetch_bypass_ != address) {
             const auto found = fetch_overrides_.find(address);
-            if (found != fetch_overrides_.end() &&
-                found->second.original == *original)
+            if (found != fetch_overrides_.end() && found->second.original == *word)
                 return found->second.instruction;
         }
-        return original;
+        return word;
     }
 
     template <typename T> T read(VAddr address)
     {
         std::array<std::byte, sizeof(T)> bytes { };
-        if (!memory_.copy_out(address, bytes)) {
+        if (!cpu_memory_.read(address, bytes, MemoryPermission::Read)) {
             memory_fault(address, bytes.size(), MemoryPermission::Read);
             return { };
         }
@@ -312,11 +315,11 @@ private:
     {
         const auto bytes =
             std::bit_cast<std::array<std::byte, sizeof(T)>>(value);
-        if (!memory_.write(address, bytes)) {
+        if (!cpu_memory_.write(address, bytes)) {
             memory_fault(address, bytes.size(), MemoryPermission::Write);
             return;
         }
-        check_executable_write();
+        invalidate_changed_code();
     }
 
     template <typename T>
@@ -326,24 +329,32 @@ private:
             std::bit_cast<std::array<std::byte, sizeof(T)>>(expected);
         const auto after =
             std::bit_cast<std::array<std::byte, sizeof(T)>>(value);
-        if (!memory_.accessible(
-                address, after.size(), MemoryPermission::Write)) {
+        if (!cpu_memory_.writable(address, after.size())) {
             memory_fault(address, after.size(), MemoryPermission::Write);
             return false;
         }
-        const bool written = memory_.compare_exchange(address, before, after);
+        const bool written = cpu_memory_.write_exclusive(address, before, after);
         if (written)
-            check_executable_write();
+            invalidate_changed_code();
         return written;
     }
 
-    void check_executable_write()
+    void invalidate_changed_code()
     {
-        const auto generation = memory_.executable_generation();
-        if (generation != executable_generation_) {
-            executable_generation_ = generation;
+        const auto generation = cpu_memory_.executable_generation();
+        if (generation == executable_generation_)
+            return;
+
+        if (const auto range = cpu_memory_.executable_range_since(
+                executable_generation_, generation);
+            range && range->end - range->start <=
+                std::numeric_limits<std::size_t>::max()) {
+            invalidate_cache_range(range->start,
+                static_cast<std::size_t>(range->end - range->start));
+        } else {
             jit_.ClearCache();
         }
+        executable_generation_ = generation;
     }
 
     std::uint8_t MemoryRead8(VAddr address) override
@@ -544,6 +555,7 @@ private:
     std::uint64_t GetCNTPCT() override { return counter_ticks(); }
 
     AddressSpace64& memory_;
+    Cpu64Memory cpu_memory_;
     struct FetchOverride {
         std::uint32_t original;
         std::uint32_t instruction;

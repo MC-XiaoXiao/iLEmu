@@ -404,6 +404,7 @@ struct GuestPageBacking {
     // checked callback path.
     void publish_shared_write() noexcept;
     [[nodiscard]] bool file_backed() const;
+    [[nodiscard]] bool reflects_file_writes() const;
     [[nodiscard]] bool shared_file_vnode() const { return shared_vnode_; }
     [[nodiscard]] std::optional<SharedMemoryIdentity> shared_file_identity(
         std::uint32_t offset) const;

@@ -7,12 +7,12 @@
 
 namespace ilemu {
 
-// Demand-backed storage shared by serial and per-executor A32 page views.
+// Demand-backed storage for Dynarmic page tables.
 class JitPageTableStorage {
 public:
     static constexpr std::size_t entry_count = std::size_t { 1 } << 20U;
     static constexpr std::size_t byte_size = entry_count * sizeof(std::uint8_t*);
-    JitPageTableStorage();
+    explicit JitPageTableStorage(std::size_t entries = entry_count);
     ~JitPageTableStorage();
     JitPageTableStorage(const JitPageTableStorage&) = delete;
     JitPageTableStorage& operator=(const JitPageTableStorage&) = delete;
@@ -29,6 +29,7 @@ public:
     }
     void clear();
 private:
+    std::size_t size_;
     void* mapping_ { };
 };
 

@@ -35,6 +35,7 @@ add_library(ilemu_foundation STATIC
     arm_unpredictable_instruction.cpp
     cpu.cpp
     cpu64.cpp
+    cpu64_memory.cpp
     cpu_independent_executor.cpp
     code_signature.cpp
     darwin_notify_state_hle.cpp

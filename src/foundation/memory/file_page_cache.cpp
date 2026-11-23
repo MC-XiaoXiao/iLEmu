@@ -1741,6 +1741,12 @@ bool GuestPageBacking::file_backed() const
     return static_cast<bool>(file_writeback_);
 }
 
+bool GuestPageBacking::reflects_file_writes() const
+{
+    return file_writeback_ && !file_writeback_->immutable_snapshot &&
+           !file_writeback_->immutable_file_view;
+}
+
 std::shared_ptr<GuestFileIoState> GuestPageBacking::writeback_io_state() const
 {
     return file_writeback_ ? file_writeback_->io_state : nullptr;
@@ -1905,7 +1911,7 @@ void FilePageCache::insert_page_locked(const Key& key,
 {
     lru_.push_back(key);
     pages_.emplace(key, PageRecord { page, std::prev(lru_.end()) });
-    if (!key.immutable_snapshot) {
+    if (page->reflects_file_writes()) {
         mutable_pages_.emplace(MutablePageKey { key.generation.device,
                                    key.generation.inode, key.file_offset }, page);
         ++mutable_page_insertions_since_prune_;
