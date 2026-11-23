@@ -1024,6 +1024,9 @@ namespace {
             return receive_invalid_name;
         const bool handed_off = ticket && ticket->message.has_value();
         if (ticket && !handed_off) {
+            if (ticket->receive.observed_queue_generation ==
+                state.mach_receive_generation_snapshot(*object))
+                return std::nullopt;
             const auto port_set = ticket->receive.receive_is_port_set;
             const auto right =
                 port_set ? ipc::Right::PortSet : ipc::Right::Receive;
@@ -1032,12 +1035,15 @@ namespace {
                 !state.mach_namespaces.owns_right(pid, *object, right))
                 return receive_port_changed;
         }
+        bool saw_message = false;
         const auto queued = [&](std::uint32_t candidate) {
             const auto queue = state.mach_queues.find(candidate);
+            if (queue == state.mach_queues.end() || queue->second.empty())
+                return false;
+            saw_message = true;
             const auto* first =
                 state.preferred_mach_receive_waiter_locked(candidate);
-            return queue != state.mach_queues.end() && !queue->second.empty() &&
-                   (!first || first == ticket);
+            return !first || first == ticket;
         };
         auto destination = handed_off ? ticket->destination : *object;
         if (!handed_off) {
@@ -1048,6 +1054,11 @@ namespace {
                     destination = *member;
             }
             if (!queued(destination)) {
+                // A waiter ahead of us can retire without a new enqueue.
+                // Only a genuinely empty queue is stable until its next change.
+                if (ticket && !saw_message)
+                    ticket->receive.observed_queue_generation =
+                        state.mach_receive_generation_snapshot(*object);
                 if ((options & option_receive_timeout) != 0U && timeout == 0U)
                     return receive_timed_out;
                 return std::nullopt;
