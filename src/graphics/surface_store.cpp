@@ -407,13 +407,20 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
         return std::nullopt;
 
     const auto& metadata = surface.mapping.metadata;
+    // A native ARGB word already has the guest BGRA byte layout on
+    // little-endian hosts. Copy each row directly from the shared pages.
+    const bool native_bgra = std::endian::native == std::endian::little &&
+        metadata.pixel_format == surface_pixel_format_bgra;
     std::vector<std::uint32_t> pixels(
         std::size_t { metadata.width } * metadata.height);
-    std::vector<std::byte> buffer(std::size_t { metadata.width } * 4U);
+    std::vector<std::byte> buffer(native_bgra ? 0 : std::size_t { metadata.width } * 4U);
     for (std::uint32_t row = 0; row < metadata.height; ++row) {
         auto offset = std::uint64_t { surface.data_offset } +
                       std::uint64_t { row } * metadata.bytes_per_row;
-        auto destination = std::span { buffer };
+        auto output = std::span { pixels }.subspan(
+            std::size_t { row } * metadata.width, metadata.width);
+        auto destination = native_bgra ? std::as_writable_bytes(output)
+                                       : std::span { buffer };
         while (!destination.empty()) {
             const auto& page = surface.pages[offset / guest_memory_page_size];
             if (!page)
@@ -428,10 +435,11 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
             destination = destination.subspan(bytes);
             offset += bytes;
         }
-        for (std::uint32_t column = 0; column < metadata.width; ++column) {
-            pixels[std::size_t { row } * metadata.width + column] =
-                decode_32bit_pixel(
-                    metadata.pixel_format, buffer.data() + column * 4U);
+        if (!native_bgra) {
+            for (std::uint32_t column = 0; column < metadata.width; ++column) {
+                output[column] = decode_32bit_pixel(
+                    metadata.pixel_format, buffer.data() + std::size_t { column } * 4U);
+            }
         }
     }
     return pixels;
@@ -454,16 +462,23 @@ bool SurfaceStore::write_shared_argb(const SharedPages& surface,
 
     const auto left = static_cast<std::uint32_t>(area.x);
     const auto top = static_cast<std::uint32_t>(area.y);
-    std::vector<std::byte> row(std::size_t { area.width } * 4U);
+    const bool native_bgra = std::endian::native == std::endian::little &&
+        metadata.pixel_format == surface_pixel_format_bgra;
+    std::vector<std::byte> buffer(native_bgra ? 0 : std::size_t { area.width } * 4U);
     for (auto y = top; y < top + area.height; ++y) {
-        for (std::uint32_t x = 0; x < area.width; ++x)
-            encode_32bit_pixel(metadata.pixel_format,
-                pixels[std::size_t { y } * metadata.width + left + x],
-                row.data() + std::size_t { x } * 4U);
+        const auto row = pixels.subspan(
+            std::size_t { y } * metadata.width + left, area.width);
+        auto source = std::as_bytes(row);
+        if (!native_bgra) {
+            for (std::uint32_t x = 0; x < area.width; ++x) {
+                encode_32bit_pixel(metadata.pixel_format, row[x],
+                    buffer.data() + std::size_t { x } * 4U);
+            }
+            source = buffer;
+        }
         auto offset = std::uint64_t { surface.data_offset } +
                       std::uint64_t { y } * metadata.bytes_per_row +
                       std::uint64_t { left } * 4U;
-        std::span<const std::byte> source { row };
         while (!source.empty()) {
             const auto& page = surface.pages[offset / guest_memory_page_size];
             const auto in_page = static_cast<std::uint32_t>(offset % guest_memory_page_size);

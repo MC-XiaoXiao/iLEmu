@@ -844,7 +844,19 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         draw.attributes.push_back(std::move(attribute));
     }
     DisplayFrame frame;
+    std::vector<std::uint64_t> surface_generations;
     if (target->iosurface) {
+        // Snapshot before reading the input frame. Any write during the read
+        // then forces the same merge as a write during the draw itself.
+        const auto& pages = target->iosurface->pages;
+        if (std::ranges::all_of(pages, [](const auto& page) {
+                return page && page->shared_write_tracking_enabled() &&
+                    !page->file_backed();
+            })) {
+            surface_generations.reserve(pages.size());
+            for (const auto& page : pages)
+                surface_generations.push_back(page->shared_write_generation());
+        }
         auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
         if (!pixels)
             return set_error(context, invalid_operation);
@@ -867,6 +879,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     raster.render_target_inverted_vertical = target->inverted_vertical;
     wait_for_program(thread, context, [&group, &context, &display, target, thread, mode,
         draw = std::move(draw), frame = std::move(frame), raster,
+        surface_generations = std::move(surface_generations),
         prepared = std::shared_ptr<GlesProgramWorker::PreparedDraw> { },
         gpu = std::shared_ptr<GlesWorkResult> { }, read = std::shared_ptr<GlesWorkResult> { }]
         () mutable {
@@ -904,16 +917,31 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 // Another client can legitimately use the same shared pages
                 // between asynchronous submission and readback. Preserve
                 // channels that this draw left unchanged in its input frame.
-                const auto current = SurfaceStore::read_shared_argb(*target->iosurface);
-                if (!current || current->size() != pixel_count) {
-                    set_error(context, invalid_operation);
-                    return true;
-                }
-                for (std::size_t x = 0; x < pixel_count; ++x) {
-                    auto& output = result.pixels[x];
-                    for (const auto channel : { 0xffU, 0xff00U, 0xff0000U, 0xff000000U }) {
-                        if ((frame.pixels[x] & channel) == (output & channel))
-                            output = (output & ~channel) | ((*current)[x] & channel);
+                const bool unchanged = !surface_generations.empty() &&
+                    std::ranges::equal(target->iosurface->pages, surface_generations,
+                        std::ranges::equal_to {}, [](const auto& page) {
+                            const auto lock = page->lock_instruction_read();
+                            return page->shared_write_generation();
+                        });
+                if (!unchanged) {
+                    const auto current = SurfaceStore::read_shared_argb(*target->iosurface);
+                    if (!current || current->size() != pixel_count) {
+                        set_error(context, invalid_operation);
+                        return true;
+                    }
+                    if (*current != frame.pixels) {
+                        for (std::size_t x = 0; x < pixel_count; ++x) {
+                            const auto before = frame.pixels[x];
+                            const auto latest = (*current)[x];
+                            if (latest == before)
+                                continue;
+                            auto& output = result.pixels[x];
+                            for (const auto channel :
+                                { 0xffU, 0xff00U, 0xff0000U, 0xff000000U }) {
+                                if ((before & channel) == (output & channel))
+                                    output = (output & ~channel) | (latest & channel);
+                            }
+                        }
                     }
                 }
                 if (!display.write_retained_surface_argb(*target->iosurface,
