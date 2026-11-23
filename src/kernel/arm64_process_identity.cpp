@@ -33,6 +33,11 @@ namespace {
     constexpr std::int32_t darwin_gpu_allow = 1;
     constexpr std::int32_t darwin_gpu_deny = 2;
 
+    bool cpu_backgrounded(const ProcessExecutionPolicy& policy)
+    {
+        return policy.darwin_backgrounded() || policy.qos_policy().background;
+    }
+
     std::uint32_t change_process_id(std::uint32_t requested,
         bool privileged, bool replace_ids, std::uint32_t& real,
         std::uint32_t& effective, std::uint32_t& saved, bool& changed)
@@ -359,7 +364,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_priority(
 
 bool Arm64DarwinKernel::task_backgrounded() const noexcept
 {
-    return process_->execution_policy->darwin_backgrounded();
+    return cpu_backgrounded(*process_->execution_policy);
 }
 
 bool Arm64DarwinKernel::gpu_denied() const noexcept
@@ -397,7 +402,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::set_resource_priority(
         if (requested == darwin_background_nonui)
             return { };
         policy.set_darwin_background(external, requested == darwin_background);
-        background = policy.darwin_backgrounded();
+        background = cpu_backgrounded(policy);
     }
     if (scheduler_)
         scheduler_->set_task_background(target_pid, background);

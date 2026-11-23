@@ -5,6 +5,7 @@
 
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_iokit_baseband.hpp"
+#include "kernel/kernel_iokit_keybag.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/device_mig_ids.hpp"
 
@@ -29,6 +30,9 @@ namespace ilemu::kernel_iokit::seatbelt {
     switch (kind) {
     case Client::PowerRoot:
         client_class = "RootDomainUserClient";
+        break;
+    case Client::AppleKeyStore:
+        client_class = keybag::user_client_class;
         break;
     case Client::MobileFileIntegrity:
         client_class = "AppleMobileFileIntegrityUserClient";

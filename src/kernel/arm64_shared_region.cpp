@@ -5,6 +5,7 @@
 #include "kernel/arm64_shared_region.hpp"
 
 #include "foundation/address_space64.hpp"
+#include "foundation/code_signature.hpp"
 #include "foundation/darwin_errno.hpp"
 
 #include <array>
@@ -199,6 +200,12 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
     if (slide != 0 && !slide_mapping)
         return invalid_argument;
 
+    // Data and text come from the same cache generation. Only text carries a
+    // verified instruction range, including when data has executable maxprot.
+    const auto data_source = verified && verified->view
+        ? std::make_shared<const GuestVerifiedCodeFile>(
+              GuestVerifiedCodeFile { .view = verified->view })
+        : nullptr;
     std::size_t installed = 0;
     const auto rollback = [&] {
         while (installed != 0) {
@@ -215,12 +222,12 @@ int Arm64SharedRegion::map(const std::filesystem::path& file, std::uint32_t coun
                 static_cast<MemoryPermission>(mapping.max_protection & permission_bits),
         };
         constexpr auto mode = AddressSpace64::MappingMode::Exclusive;
-        const auto code = has_permission(permissions, MemoryPermission::Execute)
-            ? verified : nullptr;
+        const auto& source = has_permission(permissions, MemoryPermission::Execute)
+            ? verified : data_source;
         const bool mapped = (mapping.protection & zero_fill) != 0
             ? memory_.map(mapping.address, mapping.size, permissions, mode, attributes)
             : memory_.map_file(mapping.address, mapping.size, permissions, file,
-                mapping.file_offset, mode, source_descriptor, attributes, code);
+                mapping.file_offset, mode, source_descriptor, attributes, source);
         if (!mapped) {
             rollback();
             return invalid_argument;

@@ -11,6 +11,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/kern_resource.c
 
 #include "kernel/kernel.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "process/resource_monitor.hpp"
 #include "process/groups.hpp"
 #include "process/job_control.hpp"
@@ -178,6 +179,8 @@ void CompatibilityKernel::exit_process(
             shared_state_->sandbox_extensions->exit_process(process_.pid);
         auto& events = shared_state_->process_kevent_states[process_.pid];
         ++events.exit_generation;
+        if (const auto& notifications = shared_state_->kevent_notifications)
+            notifications->note_process_change();
         if (events.exit_generation == 0U)
             events.exit_generation = 1U;
         events.wait_status =

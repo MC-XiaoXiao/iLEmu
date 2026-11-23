@@ -8,6 +8,9 @@
 #include "foundation/task_vm_events.hpp"
 #include "foundation/vm_map.hpp"
 
+#include <array>
+#include <limits>
+
 namespace ilemu {
 
 struct GuestVerifiedCodeFile;
@@ -223,6 +226,19 @@ private:
         VmMap64 map;
         std::map<std::uint64_t, FileMapping> files;
         mutable PageMap pages;
+
+        // Cache exact resident tree nodes. The mapping lock owns both the
+        // iterator lifetime and the cache, including across vfork facades.
+        struct RecentPage {
+            std::uint64_t base { std::numeric_limits<std::uint64_t>::max() };
+            PageMap::iterator iterator {};
+        };
+        mutable std::array<RecentPage, 64> recent_pages {};
+        bool cpu_slice_active {};
+        [[nodiscard]] PageMap::iterator local_page_lower_bound(std::uint64_t base) const;
+        void erase_local_pages(std::uint64_t start, std::uint64_t end);
+        void clear_local_pages();
+
         std::map<std::uint64_t, SharedMapping> shared_mappings;
         // A fork family locks shared backing bytes after locking its local map.
         std::shared_ptr<std::mutex> fork_mutex;
@@ -264,6 +280,8 @@ private:
     [[nodiscard]] std::size_t resident_page_count_locked() const;
     [[nodiscard]] bool volatile_mapping_at_locked(std::uint64_t address) const;
     void preserve_resident_peak_locked() const;
+    [[nodiscard]] static bool read_page_locked(const Page* page,
+        std::uint32_t offset, std::span<std::byte> data, bool verified = false);
     template <bool ResidentOnly = false>
     [[nodiscard]] bool read_locked(std::uint64_t address,
         std::span<std::byte> data, bool verified = false) const;

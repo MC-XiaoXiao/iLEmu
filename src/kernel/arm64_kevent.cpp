@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <iterator>
 #include <limits>
+#include <new>
 #include <map>
 #include <set>
 #include <poll.h>
@@ -43,6 +45,51 @@ struct Arm64DarwinKernel::Kqueue {
         std::shared_ptr<Kqueue> watched_queue;
         std::optional<Activation> activation;
     };
+    struct NegativeScan {
+        using Generation = xnu::ipc::ReceiveQueueGeneration;
+        bool valid {};
+        bool has_cacheable_notes {};
+        bool tracks_mach {};
+        bool tracks_notifications {};
+        std::uint32_t pid {};
+        std::uint64_t mach_generation {};
+        std::uint64_t notification_generation {};
+        Generation::DependencyMask mach_dependencies;
+        std::optional<std::uint64_t> timer_deadline;
+        std::vector<std::size_t> dynamic_notes;
+
+        bool current(const KernelSharedState& shared, std::uint32_t task,
+            std::uint64_t now_ns)
+        {
+            if (!valid || pid != task ||
+                (timer_deadline && now_ns >= *timer_deadline) ||
+                (tracks_notifications && (!shared.kevent_notifications ||
+                    notification_generation != shared.kevent_notifications->generation())))
+                return false;
+            if (tracks_mach) {
+                if (shared.mach_queue_generation.changed_since(
+                        mach_generation, mach_dependencies, 32))
+                    return false;
+                mach_generation = shared.mach_queue_generation_snapshot();
+            }
+            return true;
+        }
+
+        void begin(const KernelSharedState& shared, std::uint32_t task)
+        {
+            valid = false;
+            tracks_mach = false;
+            tracks_notifications = false;
+            pid = task;
+            mach_generation = shared.mach_queue_generation_snapshot();
+            notification_generation = shared.kevent_notifications
+                ? shared.kevent_notifications->generation() : 0;
+            mach_dependencies.reset();
+            timer_deadline.reset();
+            dynamic_notes.clear();
+        }
+    };
+    NegativeScan negative;
     std::vector<Registration> registrations;
     std::optional<darwin::kqueue::WireFormat> wire_format;
     std::uint32_t level { };
@@ -196,6 +243,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
         return ReturnValue::failure(error::invalid_argument);
     kqueue.wire_format = format;
     auto& notes = kqueue.registrations;
+    if (!changes.empty())
+        kqueue.negative.valid = false;
     const auto apply_change = [&](const KeventValue& event) -> std::uint32_t {
         const auto flags = event.flags;
         const auto ident = static_cast<std::uint32_t>(event.ident);
@@ -281,6 +330,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
                     process->second.parent_pid != process_->pid)
                     return error::permission_denied;
                 update.flags |= event_clear;
+                if (!shared_state_->kevent_notifications)
+                    shared_state_->kevent_notifications = std::make_shared<KeventNotifications>();
                 if (const auto state = shared_state_->process_kevent_states.find(ident);
                     state != shared_state_->process_kevent_states.end()) {
                     update.process_exec_generation = state->second.exec_generation;
@@ -353,6 +404,9 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             default:
                 return error::invalid_argument;
             }
+            if (update.filter != filter_read && update.filter != filter_write &&
+                update.filter != filter_vnode)
+                kqueue.negative.has_cacheable_notes = true;
             if (note == notes.end()) {
                 notes.push_back(std::move(update));
                 note = std::prev(notes.end());
@@ -459,13 +513,34 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
     const KeventWireFormat wire { queue.wire_format.value_or(WireFormat::Legacy64) };
     const bool extended = queue.wire_format == WireFormat::Extended64;
     const auto now_ns = convert_time(now, frequency, nanoseconds_per_second);
+    auto& negative = queue.negative;
+    bool reuse = negative.has_cacheable_notes && negative.current(*shared_state_, pid(), now_ns);
+    bool observe = negative.has_cacheable_notes && !reuse;
+    if (observe)
+        negative.begin(*shared_state_, pid());
+    auto cursor = negative.dynamic_notes.cbegin();
+    const auto next_dynamic = [&] {
+        return cursor == negative.dynamic_notes.cend() ? queue.registrations.end()
+            : queue.registrations.begin() + static_cast<std::ptrdiff_t>(*cursor++);
+    };
+    const auto advance = [&](auto note) { return reuse ? next_dynamic() : std::next(note); };
     std::uint32_t count = 0;
-    for (auto note = queue.registrations.begin();
+    for (auto note = reuse ? next_dynamic() : queue.registrations.begin();
         note != queue.registrations.end() && count < capacity;) {
         if (!note->enabled) {
-            ++note;
+            note = advance(note);
             continue;
         }
+        const auto remember_dynamic = [&] {
+            if (!observe)
+                return;
+            try {
+                negative.dynamic_notes.push_back(static_cast<std::size_t>(
+                    note - queue.registrations.begin()));
+            } catch (const std::bad_alloc&) {
+                observe = false;
+            }
+        };
         KeventValue event { note->ident, note->filter,
             static_cast<std::uint16_t>(
                 note->flags & (event_one_shot | event_clear | event_dispatch)),
@@ -473,14 +548,17 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         const auto ident = static_cast<std::uint32_t>(note->ident);
         bool ready = false;
         std::uint64_t source_generation = 0;
+        std::uint32_t empty_mach_object = 0;
         switch (note->filter) {
         case filter_mach_port: {
             if (note->empty_mach_queue_pid == pid() &&
                 note->empty_mach_queue_object != 0 &&
                 note->empty_mach_queue_generation ==
                     shared_state_->mach_receive_generation_snapshot(
-                        note->empty_mach_queue_object))
+                        note->empty_mach_queue_object)) {
+                empty_mach_object = note->empty_mach_queue_object;
                 break;
+            }
             const auto object = mach_support::resolve_receive_object(
                 *shared_state_, process_->pid, ident);
             if (extended && object != note->mach_receive_object) {
@@ -497,6 +575,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
                 ready = true;
             } else {
                 note->empty_mach_queue_object = *object;
+                empty_mach_object = *object;
                 note->empty_mach_queue_pid = pid();
                 note->empty_mach_queue_generation = source_generation;
             }
@@ -617,9 +696,38 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         }
         }
         if (!ready) {
+            if (observe) {
+                switch (note->filter) {
+                case filter_mach_port:
+                    if (empty_mach_object != 0) {
+                        Kqueue::NegativeScan::Generation::add_dependency(
+                            negative.mach_dependencies, empty_mach_object);
+                        negative.tracks_mach = true;
+                    } else {
+                        remember_dynamic();
+                    }
+                    break;
+                case filter_process:
+                case filter_signal:
+                case filter_filesystem:
+                case filter_vm:
+                    negative.tracks_notifications = true;
+                    break;
+                case filter_timer:
+                    if (const auto deadline = note->timer->deadline();
+                        deadline && (!negative.timer_deadline || *deadline < *negative.timer_deadline))
+                        negative.timer_deadline = deadline;
+                    break;
+                case filter_user:
+                    break;
+                default:
+                    remember_dynamic();
+                    break;
+                }
+            }
             note->clear_delivered = false;
             note->activation.reset();
-            ++note;
+            note = advance(note);
             continue;
         }
         const bool clear = (event.flags & event_clear) != 0;
@@ -633,9 +741,16 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         if (clear && level && note->clear_delivered &&
             note->clear_source_generation == source_generation &&
             note->clear_available == available) {
-            ++note;
+            remember_dynamic();
+            note = advance(note);
             continue;
         }
+
+        // Delivery may change readiness (including another Mach object)
+        // and erase/disable registrations. Resume the ordinary suffix walk.
+        negative.valid = false;
+        reuse = false;
+        observe = false;
         const Kqueue::Activation activity { source_generation,
             note->watched_queue ? 0 : event.data, event.filter_flags, event.flags };
         if (note->activation != activity) {
@@ -704,6 +819,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::scan_kevents(Kqueue& queue,
         }
         ++note;
     }
+    if (observe && capacity != 0)
+        negative.valid = true;
     return { .first = count };
 }
 
@@ -915,11 +1032,12 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
 void Arm64DarwinKernel::forget_kevent_descriptor(int fd)
 {
     for (auto& [number, queue] : kqueues_) {
-        std::erase_if(queue->registrations, [&](const auto& note) {
-            return note.ident == static_cast<std::uint64_t>(fd) &&
-                   (note.filter == filter_read || note.filter == filter_write ||
-                       note.filter == filter_vnode);
-        });
+        if (std::erase_if(queue->registrations, [&](const auto& note) {
+                return note.ident == static_cast<std::uint64_t>(fd) &&
+                       (note.filter == filter_read || note.filter == filter_write ||
+                           note.filter == filter_vnode);
+            }) != 0)
+            queue->negative.valid = false;
     }
 }
 

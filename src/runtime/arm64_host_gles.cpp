@@ -44,6 +44,7 @@ namespace {
     constexpr std::uint32_t shading_language_version = 0x8b8c;
     constexpr std::uint32_t shader_compiler = 0x8dfa;
     constexpr std::uint32_t current_program = 0x8b8d;
+    constexpr std::uint32_t dither = 0x0bd0;
     constexpr auto maximum_target_dimension = gles_abi::maximum_texture_dimension;
     constexpr std::size_t maximum_format_words = 50;
 
@@ -114,11 +115,16 @@ namespace {
         static_cast<void>(memory.unmap(address, AddressSpace64::page_size));
     }
 
-    std::uint32_t channel(std::uint64_t value)
+    float clamped_channel(std::uint64_t value)
     {
         const auto f = std::bit_cast<float>(static_cast<std::uint32_t>(value));
-        return std::isnan(f) ? 0U : static_cast<std::uint32_t>(
-            std::lround(std::clamp(f, 0.0F, 1.0F) * 255.0F));
+        return std::isnan(f) ? 0.0F : std::clamp(f, 0.0F, 1.0F);
+    }
+
+    std::uint32_t channel(std::uint64_t value)
+    {
+        return static_cast<std::uint32_t>(
+            std::lround(clamped_channel(value) * 255.0F));
     }
 
     HostRectangle clip_scissor(const std::array<std::int32_t, 4>& box,
@@ -314,7 +320,7 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                                 query == gles_abi::maximum_texture_image_units ||
                                 query == gles_abi::maximum_combined_texture_image_units));
                     if (((operation >= Gl::ActiveTexture && operation != Gl::BlendFunc &&
-                            operation != Gl::PixelStore) || queries_program_support) &&
+                            operation != Gl::BlendColor && operation != Gl::PixelStore) || queries_program_support) &&
                         initialize_programs(context->second, thread)) {
                         cpu.pc = pc;
                         return true;
@@ -911,6 +917,9 @@ void Arm64HostGles::get_integerv(AddressSpace64& memory, Context& context,
     case scissor_test:
         values[0] = context.scissor;
         break;
+    case dither:
+        values[0] = context.dither_enabled;
+        break;
     case blend:
         values[0] = context.blend_enabled;
         break;
@@ -1006,7 +1015,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     auto& group = sharegroups_.at(context.sharegroup);
     if (operation >= Gl::ActiveTexture && operation < Gl::Count &&
         operation != Gl::DrawArrays && operation != Gl::DrawElements &&
-        operation != Gl::BlendFunc && operation != Gl::PixelStore)
+        operation != Gl::BlendFunc && operation != Gl::BlendColor &&
+        operation != Gl::PixelStore)
         return program_gl(memory, cpu, context, operation, thread);
     switch (operation) {
     case Gl::GenTextures:
@@ -1319,6 +1329,9 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
     case Gl::Enable:
     case Gl::Disable:
         switch (arg(1)) {
+        case dither:
+            context.dither_enabled = operation == Gl::Enable;
+            return;
         case blend:
             context.blend_enabled = operation == Gl::Enable;
             return;
@@ -1328,6 +1341,10 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
         default:
             return set_error(context, invalid_enum);
         }
+    case Gl::BlendColor:
+        for (std::size_t i = 0; i < context.blend_constant.size(); ++i)
+            context.blend_constant[i] = clamped_channel(cpu.v[i][0]);
+        return;
     case Gl::BlendFunc: {
         const auto source = arg(1);
         const auto destination = arg(2);

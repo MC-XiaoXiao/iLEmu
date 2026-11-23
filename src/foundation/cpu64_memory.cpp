@@ -2,6 +2,7 @@
 #include "cpu64_memory.hpp"
 
 #include <cstring>
+#include <limits>
 #include <new>
 
 namespace ilemu {
@@ -19,6 +20,7 @@ Cpu64Memory::Cpu64Memory(AddressSpace64& memory)
 void Cpu64Memory::clear()
 {
     code_page_.reset();
+    cached_read_pages_.reset();
     if (!tables_)
         return;
     auto& [reads, writes, published] = *tables_;
@@ -29,48 +31,52 @@ void Cpu64Memory::clear()
     published.clear();
 }
 
+void Cpu64Memory::publish_page(std::size_t index,
+    const AddressSpace64::Page& page, MemoryPermission permissions, bool written)
+{
+    auto& [reads, writes, published] = *tables_;
+    auto* bytes = reinterpret_cast<std::uint8_t*>(page.backing->bytes.data());
+    const bool readable = has_permission(permissions, MemoryPermission::Read);
+    // The checked store already detached COW and revoked verified bytes.
+    const bool writable = written && !page.file_cached &&
+        page.backing.use_count() == 1 &&
+        !has_permission(permissions, MemoryPermission::Execute);
+    if (!readable && !writable)
+        return;
+    if (!reads.entries()[index] && !writes.entries()[index]) {
+        try {
+            published.push_back(index);
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+    }
+    if (readable)
+        reads.set_entry(index, bytes);
+    if (writable)
+        writes.set_entry(index, bytes);
+}
+
 void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
 {
     if (!tables_ || size == 0)
         return;
-    auto& [reads, writes, published] = *tables_;
     constexpr auto page_size = AddressSpace64::page_size;
     // A split store can detach either previously readable page.
     for (auto index = address / page_size;
         index < pages && index <= (address + size - 1) / page_size; ++index) {
         const auto base = index * page_size;
         const auto& pages_map = memory_.mappings_->pages;
-        const auto it = pages_map.find(base);
-        if (it == pages_map.end())
+        const auto it = memory_.mappings_->local_page_lower_bound(base);
+        if (it == pages_map.end() || it->first != base)
             continue;
         const auto& page = it->second;
         if (page.may_have_external_writers() ||
             page.backing->shared_write_tracking_enabled())
             continue;
         const auto region = memory_.mappings_->map.region_at_or_after(base);
-        if (!region || region->address > base)
+        if (!region || region->address > base || region->end - base < page_size)
             continue;
-        auto* bytes =
-            reinterpret_cast<std::uint8_t*>(page.backing->bytes.data());
-        const bool readable =
-            has_permission(region->permissions, MemoryPermission::Read);
-        // The checked store already detached COW and revoked verified bytes.
-        const bool writable =
-            written && !page.file_cached && page.backing.use_count() == 1 &&
-            !has_permission(region->permissions, MemoryPermission::Execute);
-        if (!readable && !writable)
-            continue;
-        if (!reads.entries()[index] && !writes.entries()[index]) {
-            try {
-                published.push_back(index);
-            } catch (const std::bad_alloc&) {
-                continue;
-            }
-        }
-        if (readable)
-            reads.set_entry(index, bytes);
-        if (writable)
-            writes.set_entry(index, bytes);
+        publish_page(index, page, region->permissions, written);
     }
 }
 
@@ -102,8 +108,8 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
 
     code_page_ = CodePage { base, nullptr };
     const auto& pages_map = memory_.mappings_->pages;
-    const auto entry = pages_map.find(base);
-    if (entry == pages_map.end())
+    const auto entry = memory_.mappings_->local_page_lower_bound(base);
+    if (entry == pages_map.end() || entry->first != base)
         return word;
     const auto& page = entry->second;
     if (page.may_have_external_writers() ||
@@ -120,10 +126,54 @@ std::optional<std::uint32_t> Cpu64Memory::read_code(std::uint64_t address)
 bool Cpu64Memory::read(
     std::uint64_t address, std::span<std::byte> bytes, MemoryPermission access)
 {
+    constexpr auto page_size = AddressSpace64::page_size;
+    if (access == MemoryPermission::Read && !bytes.empty() &&
+        bytes.size() <= page_size - address % page_size &&
+        bytes.size() <= std::numeric_limits<std::uint64_t>::max() - address &&
+        read_single_page(address, bytes))
+        return true;
     if (!memory_.copy_out_locked(address, bytes, access))
         return false;
     if (access == MemoryPermission::Read)
         publish(address, bytes.size(), false);
+    return true;
+}
+
+bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> bytes)
+{
+    constexpr auto page_size = AddressSpace64::page_size;
+    const auto index = address / page_size;
+    const auto offset = static_cast<std::uint32_t>(address % page_size);
+    const auto cache_index = static_cast<std::size_t>(index % read_cache_size);
+    const auto& cached = read_pages_[cache_index];
+    if (cached_read_pages_[cache_index] && cached.index == index) {
+        // COW can replace the backing within a slice. Read the current page
+        // and use the same physical read lock as the checked callback path.
+        const auto shared_lock = memory_.lock_shared_pages();
+        return AddressSpace64::read_page_locked(cached.page, offset, bytes);
+    }
+
+    const auto base = index * page_size;
+    const auto region = memory_.mappings_->map.region_at_or_after(base);
+    if (!region || region->address > base || region->end - base < page_size ||
+        !has_permission(region->permissions, MemoryPermission::Read))
+        return false;
+
+    const auto shared_lock = memory_.lock_shared_pages();
+    auto* shared = memory_.shared_pages_locked(base);
+    auto& resident = shared ? shared->resident : memory_.mappings_->pages;
+    const auto* page = memory_.find_or_fault_page_locked(base, resident);
+    if (!AddressSpace64::read_page_locked(page, offset, bytes))
+        return false;
+    if (!page || shared)
+        return true;
+
+    // The slice's mapping lock keeps local map nodes and permissions stable.
+    read_pages_[cache_index] = { index, page };
+    cached_read_pages_.set(cache_index);
+    if (tables_ && index < pages && !page->may_have_external_writers() &&
+        !page->backing->shared_write_tracking_enabled())
+        publish_page(static_cast<std::size_t>(index), *page, region->permissions, false);
     return true;
 }
 

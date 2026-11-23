@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <utility>
@@ -47,10 +48,17 @@ public:
         return it == waiting_.end() ? nullptr : it->second.begin()->second;
     }
     bool empty() const { return waiting_.empty(); }
+    // Runs under mach_mutex after the completed ticket leaves the wait index.
+    void set_completion_handler(std::function<void(std::uint32_t)> handler)
+    {
+        completion_handler_ = std::move(handler);
+    }
     void complete(Ticket& ticket, State state)
     {
         detach(ticket);
         ticket.state = state;
+        if (completion_handler_)
+            completion_handler_(ticket.task);
     }
     void retire(std::uint64_t sequence)
     {
@@ -92,6 +100,7 @@ private:
         if (it->second.empty())
             waiting_.erase(it);
     }
+    std::function<void(std::uint32_t)> completion_handler_;
     std::map<std::uint64_t, Ticket> tickets_;
     std::map<std::uint32_t, std::map<std::uint64_t, Ticket*>> waiting_;
 };

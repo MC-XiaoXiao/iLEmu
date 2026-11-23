@@ -507,7 +507,9 @@ private:
         std::uint64_t stack_size);
     [[nodiscard]] std::uint32_t create_pthread_port(std::uint32_t slot);
     ReturnValue workqueue_open();
-    ReturnValue workqueue_return(const Arguments& args);
+    ReturnValue workqueue_return(Cpu64& cpu, const Arguments& args);
+    void expire_workqueue_idle_locked(std::uint64_t now);
+    void cancel_workqueue_idle(std::uint32_t slot);
     ReturnValue psynch_call(Cpu64& cpu, std::uint32_t number,
         const Arguments& args);
     [[nodiscard]] std::optional<std::uint64_t> next_psynch_deadline() const;
@@ -627,6 +629,13 @@ private:
         std::uint32_t frequency;
     };
     std::map<std::uint32_t, ClockWait> clock_waits_;
+    struct IdleWorkqueueThread {
+        std::uint64_t deadline;
+        std::uint32_t slot;
+    };
+    // Kernel counter deadlines in ascending order, so wake polling can
+    // skip the whole set until the next worker's wait has expired.
+    std::vector<IdleWorkqueueThread> workqueue_idle_threads_;
     bool thread_blocked_ { };
     XnuScheduler* scheduler_ { };
     std::function<std::size_t()> resident_guest_pages_query_;

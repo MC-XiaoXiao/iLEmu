@@ -11,6 +11,7 @@
 #include <bit>
 #include <iterator>
 #include <limits>
+#include <memory_resource>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -77,8 +78,13 @@ namespace {
             file_descriptor_generation(source_descriptor) == verified->view->generation()) {
             const auto& view = verified->view;
             if (auto file = file_cache()->open_mapping(path, offset, size,
-                    view->generation(), view->content_identity(), { }, view))
+                    view->generation(), view->content_identity(), { }, view)) {
+                if (verified->start == verified->end) {
+                    (*file)->immutable_data_only = true;
+                    verified.reset();
+                }
                 return std::move(*file);
+            }
         }
         verified.reset();
         const auto preparation =
@@ -437,8 +443,7 @@ bool AddressSpace64::unmap_locked(std::uint64_t start, std::uint64_t end)
     mappings_->map.unmap(start, end);
     unmap_file_locked(start, end);
     unmap_shared_locked(start, end);
-    mappings_->pages.erase(
-        mappings_->pages.lower_bound(start), mappings_->pages.lower_bound(end));
+    mappings_->erase_local_pages(start, end);
     if (was_executable)
         invalidate_executable(ExecutableRange { start, end });
     return was_executable;
@@ -636,11 +641,8 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
             mappings_->fork_mutex = std::make_shared<std::mutex>();
         child->mappings_->fork_mutex = mappings_->fork_mutex;
         for (const auto& [start, mapping] : child->mappings_->shared_mappings) {
-            mappings_->pages.erase(mappings_->pages.lower_bound(start),
-                mappings_->pages.lower_bound(mapping.end));
-            child->mappings_->pages.erase(
-                child->mappings_->pages.lower_bound(start),
-                child->mappings_->pages.lower_bound(mapping.end));
+            mappings_->erase_local_pages(start, mapping.end);
+            child->mappings_->erase_local_pages(start, mapping.end);
         }
         mappings_->shared_mappings.swap(parent_shared);
     }
@@ -817,7 +819,7 @@ void AddressSpace64::clear()
     preserve_resident_peak_locked();
     mappings_->map.clear();
     mappings_->files.clear();
-    mappings_->pages.clear();
+    mappings_->clear_local_pages();
     mappings_->shared_mappings.clear();
     mappings_->fork_mutex.reset();
     invalidate_executable();
@@ -955,7 +957,9 @@ std::size_t AddressSpace64::resident_page_count_locked() const
 std::size_t AddressSpace64::resident_page_count(
     std::span<const AddressSpace64* const> spaces)
 {
-    std::unordered_set<const GuestPageBacking*> pages;
+    // This temporary set releases all backing identities together.
+    std::pmr::monotonic_buffer_resource scratch;
+    std::pmr::unordered_set<const GuestPageBacking*> pages { &scratch };
     for (const auto* space : spaces) {
         const auto lock = space->lock_mappings();
         const auto shared_lock = space->lock_shared_pages();
@@ -1123,6 +1127,36 @@ std::unique_lock<std::mutex> AddressSpace64::lock_shared_pages() const
                                  : std::unique_lock<std::mutex> { };
 }
 
+AddressSpace64::PageMap::iterator AddressSpace64::MappingState::local_page_lower_bound(
+    std::uint64_t base) const
+{
+    const auto page = base / page_size;
+    auto& entry = recent_pages[(page ^ (page >> 6)) % recent_pages.size()];
+    if (entry.base == base)
+        return entry.iterator;
+    const auto found = pages.lower_bound(base);
+    if (found != pages.end() && found->first == base)
+        entry = { base, found };
+    return found;
+}
+
+void AddressSpace64::MappingState::erase_local_pages(
+    std::uint64_t start, std::uint64_t end)
+{
+    const auto first = pages.lower_bound(start);
+    const auto last = pages.lower_bound(end);
+    if (first != last) {
+        recent_pages.fill({});
+        pages.erase(first, last);
+    }
+}
+
+void AddressSpace64::MappingState::clear_local_pages()
+{
+    recent_pages.fill({});
+    pages.clear();
+}
+
 AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     std::uint64_t base) const
 {
@@ -1134,7 +1168,9 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
 AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
     std::uint64_t base, PageMap& pages, bool* faulted) const
 {
-    const auto resident = pages.lower_bound(base);
+    const auto resident = mappings_->cpu_slice_active && &pages == &mappings_->pages
+                              ? mappings_->local_page_lower_bound(base)
+                              : pages.lower_bound(base);
     if (resident != pages.end() && resident->first == base)
         return &resident->second;
     const auto after = mappings_->files.upper_bound(base);
@@ -1238,6 +1274,24 @@ std::optional<SharedMemoryIdentity> AddressSpace64::shared_memory_identity(
     return SharedMemoryIdentity { page->backing, offset };
 }
 
+bool AddressSpace64::read_page_locked(const Page* page,
+    std::uint32_t offset, std::span<std::byte> data, bool verified)
+{
+    if (page) {
+        const auto lock = page->may_have_external_writers()
+                              ? page->backing->lock_instruction_read()
+                              : std::shared_lock<std::shared_mutex> { };
+        if (verified && !page->backing->verified_code(offset, data.size()))
+            return false;
+        std::copy_n(page->backing->bytes.data() + offset, data.size(), data.data());
+    } else {
+        if (verified)
+            return false;
+        std::fill(data.begin(), data.end(), std::byte { });
+    }
+    return true;
+}
+
 template <bool ResidentOnly>
 bool AddressSpace64::read_locked(
     std::uint64_t address, std::span<std::byte> data, bool verified) const
@@ -1256,21 +1310,9 @@ bool AddressSpace64::read_locked(
         } else {
             page = find_or_fault_page_locked(base);
         }
-        if (page) {
-            const auto lock = page->may_have_external_writers()
-                                  ? page->backing->lock_instruction_read()
-                                  : std::shared_lock<std::shared_mutex> { };
-            const auto offset = address & page_mask;
-            if (verified && !page->backing->verified_code(
-                    static_cast<std::uint32_t>(offset), count))
-                return false;
-            std::copy_n(
-                page->backing->bytes.data() + offset, count, data.data());
-        } else {
-            if (verified)
-                return false;
-            std::fill_n(data.data(), count, std::byte { });
-        }
+        if (!read_page_locked(page, static_cast<std::uint32_t>(address & page_mask),
+                data.first(count), verified))
+            return false;
         data = data.subspan(count);
         address += count;
     }

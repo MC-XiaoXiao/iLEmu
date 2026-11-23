@@ -463,6 +463,7 @@ namespace {
                is_hid_event_client(kind) ||
                kind == UserClient::PowerRoot ||
                kind == UserClient::NetworkStack ||
+               kind == UserClient::AppleKeyStore ||
                (kind == UserClient::CoreSurface && state.arm64_display) ||
                (kind == UserClient::GraphicsAccelerator &&
                    state.graphics_accelerator ==
@@ -775,6 +776,8 @@ namespace {
                            ? baseband::arm64_connection_type
                        : kind == UserClient::NetworkStack
                            ? iokit_abi::network_stack_service_type
+                       : kind == UserClient::AppleKeyStore
+                           ? keybag::arm64_connection_type
                            : iokit_abi::core_surface_root_service_type)) {
             port_reply(state, request, id, 0, iokit_abi::bad_argument);
             return;
@@ -937,6 +940,12 @@ namespace {
             status_reply(state, message, id, iokit_abi::ipc_error);
             return;
         }
+        if (kind == UserClient::AppleKeyStore &&
+            (input.address != 0 || input.size != 0 ||
+                output.address != 0 || output.size != 0)) {
+            status_reply(state, message, id, iokit_abi::bad_argument);
+            return;
+        }
         const auto maximum = iokit_abi::connect_method::maximum_inband_size;
         if (input.address != 0) {
             if (!request->inband_input.empty() || input.size > maximum) {
@@ -1000,6 +1009,20 @@ namespace {
             result = display::MethodResult { control.return_code,
                 std::move(control.scalar_output),
                 std::move(control.inband_output) };
+        } else if (kind == UserClient::AppleKeyStore) {
+            if (request->selector == keybag::init_user_client_selector ||
+                request->selector == keybag::get_device_lock_state_selector) {
+                auto device_state = keybag::dispatch_device_state_method(
+                    request->selector, scalars, request->inband_input,
+                    request->scalar_output_capacity, output_capacity);
+                if (!device_state) {
+                    status_reply(state, message, id, iokit_abi::bad_argument);
+                    return;
+                }
+                result = display::MethodResult { device_state->return_code,
+                    std::move(device_state->scalar_output),
+                    std::move(device_state->inband_output) };
+            }
         } else if (kind == UserClient::GraphicsAccelerator) {
             const auto type = state.iokit_connections.at(message.destination).type;
             const bool acquires_gpu_resources =
@@ -1307,7 +1330,8 @@ bool dispatch_arm64_display_locked(AddressSpace64& memory,
         return true;
     }
     if (id == static_cast<std::uint32_t>(Routine::ServiceClose)) {
-        if (kind == UserClient::Baseband || kind == UserClient::NetworkStack) {
+        if (kind == UserClient::Baseband || kind == UserClient::NetworkStack ||
+            kind == UserClient::AppleKeyStore) {
             if (request.bytes.size() != message_header_size ||
                 is_complex(request)) {
                 status_reply(state, request, id, darwin::mig::bad_arguments);

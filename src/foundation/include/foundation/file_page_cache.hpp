@@ -294,6 +294,8 @@ struct GuestFileBacking {
     std::shared_ptr<SharedAnonymousPages> shared_anonymous_pages;
     std::uint64_t first_offset { };
     std::uint64_t end_offset { };
+    // Keep data-only immutable views separate from pages carrying code proofs.
+    bool immutable_data_only { };
 };
 
 class FilePageCache;
@@ -344,6 +346,10 @@ struct GuestPageBacking {
     ~GuestPageBacking();
     GuestPageBacking(const GuestPageBacking& other);
     GuestPageBacking& operator=(const GuestPageBacking&) = delete;
+
+    // Includes unmapped cache entries and other sessions, so this is an
+    // upper bound on the resident backing count of any single session.
+    [[nodiscard]] static std::size_t live_count() noexcept;
 
     // The initial reservation seed uniquely names this physical storage and
     // stays fixed when individual exclusive granules are invalidated. Reading
@@ -663,6 +669,7 @@ private:
         bool immutable_snapshot { };
         bool shared_vnode { };
         bool derived_immutable { };
+        bool immutable_data_only { };
 
         [[nodiscard]] bool operator<(const Key& other) const;
     };

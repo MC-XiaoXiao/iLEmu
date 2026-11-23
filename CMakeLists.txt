@@ -217,3 +217,4 @@ target_link_libraries(ilemu_core INTERFACE
 
 add_subdirectory(src/runtime)
 add_subdirectory(app)
+add_subdirectory(tools/checks EXCLUDE_FROM_ALL)

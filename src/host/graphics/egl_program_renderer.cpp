@@ -9,7 +9,9 @@
 #include "egl_fd_program_target.hpp"
 #endif
 #include "graphics/display.hpp"
+#include "graphics/gles_clip_position.hpp"
 #include "graphics/gles_resources.hpp"
+#include "graphics/host_graphics.hpp"
 #if defined(__ANDROID__)
 #include "egl_android_program_target.hpp"
 #endif
@@ -20,6 +22,7 @@
 #include <GLES2/gl2ext.h>
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -28,6 +31,124 @@
 namespace ilemu {
 namespace {
     constexpr std::uint32_t maximum_draws_per_submission = 16;
+
+    struct ClipPosition {
+        GLuint location;
+        bool xy_only;
+        bool matrix_position;
+    };
+
+    std::optional<std::array<std::int32_t, 4>> color_bounds(const GlesProgramDraw& draw,
+        GLenum mode, const GlesRasterState& raster, ClipPosition position,
+        const DisplayFrame& frame, std::array<GLint, 2> viewport_limit,
+        std::span<const float> projection)
+    {
+        if ((mode != GL_TRIANGLES && mode != GL_TRIANGLE_STRIP && mode != GL_TRIANGLE_FAN) ||
+            raster.viewport_x != 0 || raster.viewport_y != 0 ||
+            raster.viewport_width != frame.width || raster.viewport_height != frame.height ||
+            frame.width > 16384 || frame.height > 16384 || viewport_limit[0] <= 0 || viewport_limit[1] <= 0 ||
+            frame.width > static_cast<std::uint32_t>(viewport_limit[0]) ||
+            frame.height > static_cast<std::uint32_t>(viewport_limit[1]))
+            return std::nullopt;
+        const auto attribute = std::ranges::find(draw.attributes, position.location,
+            &GlesProgramDraw::Attribute::location);
+        if (attribute == draw.attributes.end() || attribute->size < 2 ||
+            attribute->size > 4 || attribute->type != GL_FLOAT ||
+            std::find_if(std::next(attribute), draw.attributes.end(), [&](const auto& other) {
+                return other.location == position.location;
+            }) != draw.attributes.end())
+            return std::nullopt;
+        const auto bytes = attribute->buffer.empty()
+            ? std::span<const std::byte> { attribute->client } : attribute->buffer;
+        const auto stride = attribute->stride;
+        const auto width = attribute->size * sizeof(float);
+        const auto vertices = draw.indices.empty() ? draw.vertex_count
+            : std::uint32_t { *std::ranges::max_element(draw.indices) } + 1U;
+        if (vertices == 0 || vertices > 4096 || stride < width ||
+            std::uint64_t { vertices - 1U } * stride + width > bytes.size())
+            return std::nullopt;
+
+        const auto bounded = [](float value) {
+            return std::isfinite(value) && std::abs(value) <= 65536.0F;
+        };
+        if (position.matrix_position &&
+            (projection.size() != 16 || !std::ranges::all_of(projection, bounded)))
+            return std::nullopt;
+        std::array<double, 2> minimum { 1.0, 1.0 }, maximum { -1.0, -1.0 };
+        for (std::uint32_t i = 0; i < vertices; ++i) {
+            std::array<float, 4> clip { 0.0F, 0.0F, 0.0F, 1.0F };
+            std::memcpy(clip.data(), bytes.data() + std::size_t { i } * stride, width);
+            std::array<std::pair<double, double>, 4> coordinates;
+            if (position.matrix_position) {
+                if (!std::ranges::all_of(clip, bounded))
+                    return std::nullopt;
+                for (std::size_t row = 0; row != 4; ++row) {
+                    double sum = 0.0;
+                    double magnitude = 0.0;
+                    for (std::size_t column = 0; column != 4; ++column) {
+                        const auto value = double { projection[column * 4 + row] } * clip[column];
+                        sum += value;
+                        magnitude += std::abs(value);
+                    }
+                    // Bound four products and their sum even with minimum
+                    // ES100 highp precision (16 relative bits), regardless
+                    // of evaluation order, rounding, or fused operations.
+                    const auto error = magnitude / 2048.0 + 1.0 / 1048576.0;
+                    coordinates[row] = { sum - error, sum + error };
+                }
+                const auto [lower_w, upper_w] = coordinates[3];
+                if (lower_w < 0.03125 || upper_w > 32.0)
+                    return std::nullopt;
+                for (std::size_t axis = 0; axis != 3; ++axis) {
+                    auto& [lower, upper] = coordinates[axis];
+                    lower = std::min(lower / lower_w, lower / upper_w);
+                    upper = std::max(upper / lower_w, upper / upper_w);
+                }
+            } else {
+                if ((!position.xy_only && (clip[3] != 1.0F || !std::isfinite(clip[2]))) ||
+                    !std::isfinite(clip[0]) || !std::isfinite(clip[1]))
+                    return std::nullopt;
+                for (std::size_t axis = 0; axis != 3; ++axis)
+                    coordinates[axis] = { clip[axis], clip[axis] };
+                if (position.xy_only)
+                    coordinates[2] = { 0.0, 0.0 };
+            }
+            for (std::size_t axis = 0; axis != 3; ++axis) {
+                const auto [lower, upper] = coordinates[axis];
+                if (lower < -4.0 || upper > 4.0)
+                    return std::nullopt;
+                if (axis == 2)
+                    continue;
+                minimum[axis] = std::min(minimum[axis], std::clamp(lower, -1.0, 1.0));
+                maximum[axis] = std::max(maximum[axis], std::clamp(upper, -1.0, 1.0));
+            }
+        }
+
+        // Every vertex has positive W. Projected interpolation of the
+        // clipped primitive stays inside the projected vertex bounds.
+        // Pad two pixels for viewport arithmetic and subpixel rasterization.
+        const auto edge = [](double coordinate, std::uint32_t extent, bool upper) {
+            const auto pixel = (coordinate + 1.0) * 0.5 * extent;
+            const auto rounded = upper ? std::ceil(pixel) + 2.0 : std::floor(pixel) - 2.0;
+            return static_cast<std::int32_t>(std::clamp(rounded, 0.0, static_cast<double>(extent)));
+        };
+        const auto left = edge(minimum[0], frame.width, false);
+        const auto bottom = edge(minimum[1], frame.height, false);
+        const auto right = edge(maximum[0], frame.width, true);
+        const auto top = edge(maximum[1], frame.height, true);
+        return std::array { left, bottom, right - left, top - bottom };
+    }
+
+    std::array<std::int32_t, 4> intersect_color_bounds(
+        const std::array<std::int32_t, 4>& a, const std::array<std::int32_t, 4>& b)
+    {
+        const auto x = std::max(a[0], b[0]);
+        const auto y = std::max(a[1], b[1]);
+        const auto right = std::min(std::int64_t { a[0] } + a[2], std::int64_t { b[0] } + b[2]);
+        const auto top = std::min(std::int64_t { a[1] } + a[3], std::int64_t { b[1] } + b[3]);
+        return { x, y, static_cast<std::int32_t>(std::max(right - x, std::int64_t { 0 })),
+            static_cast<std::int32_t>(std::max(top - y, std::int64_t { 0 })) };
+    }
 
     bool compile_bound_shader(GLuint shader, std::string_view source)
     {
@@ -113,7 +234,11 @@ namespace {
         return display;
     }
 
-    class EglProgramRenderer final : public GlesProgramRenderer {
+    class EglProgramRenderer final : public GlesProgramRenderer
+#if defined(__linux__) && !defined(__ANDROID__)
+        , public GlesPrivateTargetReuse
+#endif
+    {
         struct Uniform {
             GLint location;
             GLenum type;
@@ -122,6 +247,7 @@ namespace {
             GLuint object { };
             std::map<std::string, Uniform, std::less<>> uniforms;
             GLint fetch_sampler { -1 }, fetch_inverse_size { -1 };
+            std::optional<ClipPosition> clip_position;
         };
         struct Target {
             GLuint framebuffer { }, color { }, depth { };
@@ -130,6 +256,8 @@ namespace {
                 std::numeric_limits<std::uint64_t>::max()
             };
             std::uint64_t last_used { };
+            std::uint64_t cpu_frame_sequence { };
+            std::optional<std::array<std::int32_t, 4>> color_write_bounds;
             bool inverted_vertical { };
             bool native_argb_readback { };
             EglFramebufferFetch fetch;
@@ -229,6 +357,7 @@ namespace {
                 uint_indices_ = extension_list.find(
                     " GL_OES_element_index_uint ") != std::string::npos;
                 GLint fragment_units {}, combined_units {};
+                glGetIntegerv(GL_MAX_VIEWPORT_DIMS, viewport_limit_.data());
                 glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &fragment_units);
                 glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &combined_units);
                 fetch_texture_unit_ =
@@ -411,6 +540,12 @@ namespace {
                         identifier.substr(0, static_cast<std::size_t>(length)),
                         static_cast<std::uint32_t>(location));
             }
+            if (const auto position = gles_clip_position_attribute(vertex)) {
+                const auto location = result.attributes.find(position->name);
+                if (location != result.attributes.end())
+                    program.clip_position = ClipPosition { location->second, position->xy_only,
+                        position->matrix_position };
+            }
             glGetProgramiv(
                 program.object, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maximum);
             glGetProgramiv(program.object, GL_ACTIVE_UNIFORMS, &active);
@@ -502,6 +637,14 @@ namespace {
         {
             return draw_impl(frame, key, draw, mode, state, { });
         }
+        bool draw_cpu_frame(const DisplayFrame& frame, GlesRenderTargetKey key,
+            const GlesProgramDraw& draw, std::uint32_t mode,
+            const GlesRasterState& state, std::uint64_t previous_sequence,
+            std::uint64_t sequence) override
+        {
+            return draw_impl(frame, key, draw, mode, state, { },
+                previous_sequence, sequence);
+        }
         GlesProgramTarget::Api program_target_api() const override
         {
             return native_program_target_;
@@ -518,10 +661,23 @@ namespace {
             return input->identity() == program_target_identity() &&
                    draw_impl(frame, key, draw, mode, state, std::move(input));
         }
+#if defined(__linux__) && !defined(__ANDROID__)
+        std::shared_ptr<GlesProgramTarget> reusable_private_target(
+            const GlesRenderer& renderer, const HostSurface& surface, bool inverted) override
+        {
+            const std::lock_guard lock { mutex_ };
+            const auto found = targets_.find(surface.key());
+            if (found == targets_.end() || found->second.inverted_vertical != inverted)
+                return {};
+            auto* fd = dynamic_cast<EglFdProgramTarget*>(found->second.shared_target.get());
+            return fd ? fd->reusable_input(renderer, surface) : nullptr;
+        }
+#endif
         bool draw_impl(const DisplayFrame& frame, GlesRenderTargetKey key,
             const GlesProgramDraw& draw, std::uint32_t mode,
             const GlesRasterState& state,
-            std::shared_ptr<GlesProgramTarget> input)
+            std::shared_ptr<GlesProgramTarget> input,
+            std::uint64_t previous_sequence = 0, std::uint64_t sequence = 0)
         {
             std::lock_guard lock { mutex_ };
             Binding binding { *this };
@@ -537,11 +693,33 @@ namespace {
             if (frame.pixels.empty() && !input && !targets_.contains(key))
                 return false;
             auto& target = targets_[key];
-            target.inverted_vertical = state.render_target_inverted_vertical;
-            target.last_used = ++use_sequence_;
             const bool replaced =
                 target.width != frame.width || target.height != frame.height;
-            const bool captured = static_cast<bool>(input);
+            bool reuse_input = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+            auto* existing_fd = dynamic_cast<EglFdProgramTarget*>(target.shared_target.get());
+            if (input && input->api() == GlesProgramTarget::Api::ExternalMemoryFd &&
+                static_cast<const FdProgramTarget&>(*input).imported()) {
+                // The capture kept this exact attachment pinned. Never import
+                // a second wait on its already consumed capture semaphore.
+                reuse_input = !replaced && existing_fd && existing_fd->matches(*input) &&
+                    target.inverted_vertical == state.render_target_inverted_vertical;
+                if (!reuse_input)
+                    return false;
+            }
+            if (existing_fd)
+                existing_fd->begin_draw();
+#endif
+            const bool captured = input && !reuse_input;
+            const bool resident = !replaced && !captured && !target.shared_target &&
+                previous_sequence != 0 && target.cpu_frame_sequence == previous_sequence &&
+                target.inverted_vertical == state.render_target_inverted_vertical;
+            // Any command that could modify the attachment invalidates its
+            // contents until the draw succeeds, including commands that fail.
+            target.cpu_frame_sequence = 0;
+            target.color_write_bounds.reset();
+            target.inverted_vertical = state.render_target_inverted_vertical;
+            target.last_used = ++use_sequence_;
             if (replaced) {
                 destroy(target);
                 target = { };
@@ -587,7 +765,7 @@ namespace {
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                     GL_TEXTURE_2D, target.color, 0);
             };
-            if (input) {
+            if (captured) {
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, target.color);
 #if defined(__ANDROID__)
@@ -629,7 +807,7 @@ namespace {
                     std::endian::native == std::endian::little &&
                     read_format == GL_BGRA_EXT && read_type == GL_UNSIGNED_BYTE;
             }
-            if (!frame.pixels.empty()) {
+            if (!resident && !frame.pixels.empty()) {
                 const auto* pixels =
                     upload_pixels(frame.pixels, rgba_, frame.width,
                         frame.height, !state.render_target_inverted_vertical);
@@ -641,6 +819,7 @@ namespace {
                     GL_UNSIGNED_BYTE, pixels);
             }
             glUseProgram(program->second.object);
+            set_enabled(GL_DITHER, draw.dither_enabled);
             glViewport(state.viewport_x, state.viewport_y,
                 static_cast<GLsizei>(state.viewport_width),
                 static_cast<GLsizei>(state.viewport_height));
@@ -649,6 +828,11 @@ namespace {
                 state.scissor_box[2], state.scissor_box[3]);
             set_enabled(GL_BLEND, state.blend_enabled);
             glBlendFunc(state.blend_source, state.blend_destination);
+            if (blend_constant_ != state.blend_constant) {
+                const auto& [r, g, b, a] = state.blend_constant;
+                glBlendColor(r, g, b, a);
+                blend_constant_ = state.blend_constant;
+            }
             set_enabled(GL_CULL_FACE, state.cull_enabled);
             glCullFace(state.cull_mode);
             glFrontFace(state.front_face);
@@ -662,12 +846,21 @@ namespace {
                 glClear(GL_DEPTH_BUFFER_BIT);
                 target.depth_generation = draw.depth_generation;
             }
+            std::span<const float> projection;
+            const bool use_projection = program->second.clip_position &&
+                program->second.clip_position->matrix_position;
             for (const auto& [location, uniform] : draw.state->uniforms) {
                 static_cast<void>(location);
                 const auto active = program->second.uniforms.find(uniform.name);
                 if (active == program->second.uniforms.end())
                     continue;
                 upload_uniform(active->second, uniform);
+                if (use_projection && uniform.name == "vertex_matrix") {
+                    // Certify only the matrix actually uploaded for this draw.
+                    projection = active->second.type == GL_FLOAT_MAT4 &&
+                            uniform.value_count == 16 && !uniform.integer
+                        ? std::span<const float> { uniform.values } : std::span<const float> {};
+                }
             }
             for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
                 glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
@@ -699,6 +892,10 @@ namespace {
                         static_cast<GLsizei>(image.width),
                         static_cast<GLsizei>(image.height), 0, texture_format_,
                         GL_UNSIGNED_BYTE, pixels);
+                    if (glGetError() != GL_NO_ERROR) {
+                        host.revisions.erase(level);
+                        return false;
+                    }
                     host.revisions[level] = image.revision;
                     host.sizes[level] =
                         image.pixels().size() * sizeof(std::uint32_t);
@@ -783,10 +980,29 @@ namespace {
                 glFlush();
                 draws_since_flush_ = 0;
             }
+            target.cpu_frame_sequence = sequence;
+            if (sequence && !input && !frame.pixels.empty() &&
+                program->second.clip_position && program->second.fetch_sampler < 0) {
+                target.color_write_bounds = color_bounds(draw, mode, state,
+                    *program->second.clip_position, frame, viewport_limit_, projection);
+            }
             trim_caches();
             return true;
         }
         bool readback(DisplayFrame& frame, GlesRenderTargetKey key) override
+        {
+            return readback_target(frame, key, nullptr, nullptr);
+        }
+        bool readback_scissored(DisplayFrame& frame, GlesRenderTargetKey key,
+            const std::array<std::int32_t, 4>& scissor,
+            std::optional<HostRectangle>& region) override
+        {
+            region.reset();
+            return readback_target(frame, key, &scissor, &region);
+        }
+        bool readback_target(DisplayFrame& frame, GlesRenderTargetKey key,
+            const std::array<std::int32_t, 4>* scissor,
+            std::optional<HostRectangle>* region)
         {
             std::lock_guard lock { mutex_ };
             Binding binding { *this };
@@ -801,11 +1017,50 @@ namespace {
             frame.height = target.height;
             if (target.shared_target)
                 return target.shared_target->publish(frame);
-            frame.pixels.resize(
-                static_cast<std::size_t>(frame.width) * frame.height);
+            HostRectangle area { 0, 0, target.width, target.height };
+            if (scissor) {
+                const auto edge = [](std::int64_t coordinate, std::uint32_t extent) {
+                    return static_cast<std::int32_t>(std::clamp<std::int64_t>(
+                        coordinate, 0, extent));
+                };
+                const auto box = target.color_write_bounds
+                    ? intersect_color_bounds(*scissor, *target.color_write_bounds)
+                    : *scissor;
+                const auto& [x, y, width, height] = box;
+                const auto left = edge(x, target.width);
+                const auto bottom = edge(y, target.height);
+                const auto right = edge(std::int64_t { x } + width, target.width);
+                const auto top = edge(std::int64_t { y } + height, target.height);
+                area = { left, bottom, static_cast<std::uint32_t>(std::max(right - left, 0)),
+                    static_cast<std::uint32_t>(std::max(top - bottom, 0)) };
+                const auto crop_pixels = std::uint64_t { area.width } * area.height;
+                const auto target_pixels = std::uint64_t { target.width } * target.height;
+                // The CPU still merges compact rows. Near-full rectangles can
+                // cost more than an ordinary full readback and row flip.
+                if (crop_pixels <= target_pixels / 2U) {
+                    if (!area.width || !area.height)
+                        area = {};
+                    auto cpu_area = area;
+                    if (!target.inverted_vertical && area.height)
+                        cpu_area.y = static_cast<std::int32_t>(target.height) - area.y -
+                            static_cast<std::int32_t>(area.height);
+                    *region = cpu_area;
+                } else {
+                    area = { 0, 0, target.width, target.height };
+                }
+            }
+            frame.width = area.width;
+            frame.height = area.height;
+            if (!area.width || !area.height) {
+                // A readback ordinarily waits for completion. Preserve that
+                // boundary even when the scissor has no pixels to transfer.
+                glFinish();
+                return glGetError() == GL_NO_ERROR;
+            }
+            frame.pixels.resize(std::size_t { frame.width } * frame.height);
             glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
             if (target.native_argb_readback) {
-                glReadPixels(0, 0, static_cast<GLsizei>(frame.width),
+                glReadPixels(area.x, area.y, static_cast<GLsizei>(frame.width),
                     static_cast<GLsizei>(frame.height), GL_BGRA_EXT,
                     GL_UNSIGNED_BYTE, frame.pixels.data());
                 if (glGetError() != GL_NO_ERROR)
@@ -827,7 +1082,7 @@ namespace {
                 return true;
             }
             rgba_.resize(frame.pixels.size() * 4U);
-            glReadPixels(0, 0, static_cast<GLsizei>(frame.width),
+            glReadPixels(area.x, area.y, static_cast<GLsizei>(frame.width),
                 static_cast<GLsizei>(frame.height), GL_RGBA, GL_UNSIGNED_BYTE,
                 rgba_.data());
             if (glGetError() != GL_NO_ERROR)
@@ -861,10 +1116,18 @@ namespace {
             constexpr std::size_t maximum_targets = 8U;
             constexpr std::size_t texture_budget = 64U * 1024U * 1024U;
             while (targets_.size() > maximum_targets) {
-                const auto oldest = std::min_element(targets_.begin(),
-                    targets_.end(), [](const auto& a, const auto& b) {
-                        return a.second.last_used < b.second.last_used;
-                    });
+                auto oldest = targets_.end();
+                for (auto entry = targets_.begin(); entry != targets_.end(); ++entry) {
+#if defined(__linux__) && !defined(__ANDROID__)
+                    const auto* fd = dynamic_cast<const EglFdProgramTarget*>(entry->second.shared_target.get());
+                    if (fd && fd->pinned())
+                        continue;
+#endif
+                    if (oldest == targets_.end() || entry->second.last_used < oldest->second.last_used)
+                        oldest = entry;
+                }
+                if (oldest == targets_.end())
+                    break;
                 destroy(oldest->second);
                 targets_.erase(oldest);
             }
@@ -1015,11 +1278,13 @@ namespace {
         std::map<std::uint32_t, Program> programs_;
         std::map<std::uint32_t, Texture> textures_;
         std::map<GlesRenderTargetKey, Target> targets_;
+        std::array<GLint, 2> viewport_limit_ { };
         GlesProgramTarget::Api native_program_target_ {
             GlesProgramTarget::Api::None
         };
         GlesProgramTarget::DeviceIdentity program_device_ { };
         bool dedicated_thread_ { };
+        std::array<float, 4> blend_constant_ {};
         bool flush_on_release_ { true };
         std::uint32_t draws_since_flush_ { };
         std::vector<std::uint8_t> rgba_, texture_rgba_;

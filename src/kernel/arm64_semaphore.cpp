@@ -12,6 +12,7 @@
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/mach_clock_abi.hpp"
 #include "mach/support.hpp"
+#include "mach/xnu_scheduler.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -365,6 +366,11 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_thread_deadline() const
     if (const auto wait = next_psynch_deadline();
         wait && (!deadline || *wait < *deadline))
         deadline = wait;
+    if (!exited() && !workqueue_idle_threads_.empty()) {
+        const auto workqueue_deadline = workqueue_idle_threads_.front().deadline;
+        if (!deadline || workqueue_deadline < *deadline)
+            deadline = workqueue_deadline;
+    }
     return deadline;
 }
 
@@ -374,6 +380,11 @@ std::vector<Arm64ThreadWake> Arm64DarwinKernel::collect_ready_threads(
     const TaskVmEvents::Scope user_access { &memory_.task_vm_events() };
     std::vector<Arm64ThreadWake> ready;
     std::lock_guard lock { shared_state_->mach_mutex };
+    // A queued message may boost an adaptive daemon before its thread wakes.
+    // Apply the current task policy as the scheduler collects that thread.
+    if (scheduler_ && process_->execution_policy->type() == DarwinProcessType::AdaptiveDaemon)
+        scheduler_->set_task_background(pid(), task_backgrounded());
+    expire_workqueue_idle_locked(now);
     for (auto entry = clock_waits_.begin(); entry != clock_waits_.end();) {
         const auto& [slot, wait] = *entry;
         if (wait.deadline > now) {
@@ -439,6 +450,7 @@ void Arm64DarwinKernel::clear_semaphore_waits()
     }
     semaphore_waits_.clear();
     clock_waits_.clear();
+    workqueue_idle_threads_.clear();
     kevent_waits_.clear();
     select_waits_.clear();
     clear_fsevent_waits();

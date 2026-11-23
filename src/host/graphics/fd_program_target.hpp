@@ -14,5 +14,11 @@ public:
     // consumer may still be waiting when GL starts the next publication.
     [[nodiscard]] virtual int begin_publication() = 0;
     [[nodiscard]] virtual int publish() = 0;
+    [[nodiscard]] virtual bool publication_current(const GlesRenderer&, const HostSurface&) const = 0;
+    [[nodiscard]] bool imported() const { return imported_; }
+    void mark_imported() { imported_ = true; }
+
+private:
+    bool imported_ {};
 };
 }

@@ -346,11 +346,29 @@ bool Arm64DisplayResources::write_retained_surface_argb(
     const SurfaceStore::SharedPages& pages,
     std::span<const std::uint32_t> pixels, const HostRectangle& area)
 {
+    return write_retained_surface_argb(pages, pixels, area, {});
+}
+
+bool Arm64DisplayResources::write_retained_surface_argb(
+    const SurfaceStore::SharedPages& pages,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations)
+{
+    return write_retained_surface_argb(pages, pixels, area, expected_generations,
+        SurfaceStore::ArgbSource::FullSurface);
+}
+
+bool Arm64DisplayResources::write_retained_surface_argb(
+    const SurfaceStore::SharedPages& pages,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source)
+{
     const auto state_it = surface_states_.find(pages.mapping.metadata.id);
     if (!pages.lease || state_it == surface_states_.end())
         return false;
     const auto state = state_it->second.lock();
-    if (!state || !SurfaceStore::write_shared_argb(pages, pixels, area))
+    if (!state || !SurfaceStore::write_shared_argb(
+            pages, pixels, area, expected_generations, source))
         return false;
     ++state->seed;
     return true;
@@ -848,7 +866,7 @@ try
                      ((abgr >> 16U) & 0xffU);
     }
     const auto geometry = display_.geometry();
-    std::vector<std::uint32_t> pixels(geometry.pixel_count(), background);
+    std::vector<std::uint32_t> pixels;
     for (const auto& layer : layers) {
         if (!layer.surface)
             continue;
@@ -857,8 +875,11 @@ try
             return abi::ipc_error;
         const auto& backing = layer.surface->mapping.metadata;
         blend_framebuffer_layer(pixels, geometry, *source,
-            { backing.width, backing.height }, layer.source, layer.destination);
+            { backing.width, backing.height }, layer.source, layer.destination,
+            background);
     }
+    if (pixels.empty())
+        pixels.assign(geometry.pixel_count(), background);
     layers_ = std::move(layers);
     background_argb_ = background;
     display_.replace_pixels(std::move(pixels), swap.pid);

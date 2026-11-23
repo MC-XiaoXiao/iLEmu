@@ -195,6 +195,15 @@ public:
     // Pixels describe the entire source frame in host row order.
     [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area);
+    enum class ArgbSource { FullSurface, Rectangle };
+    // Advance expected page versions by the writes performed here. Versions
+    // published by other writers must not be incorporated into this proof.
+    [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations);
+    [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations, ArgbSource source);
     [[nodiscard]] std::optional<SharedMapping> shared_mapping(
         std::uint32_t id) const;
     // A kernel transport port retains its shared backing independently of

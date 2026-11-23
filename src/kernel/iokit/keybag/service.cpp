@@ -26,9 +26,7 @@ namespace {
     constexpr std::string_view effaceable_storage_registry_path {
         "IOService:/AppleEffaceableStorage"
     };
-    constexpr std::uint32_t init_user_client_selector = 0U;
     constexpr std::uint32_t get_keybag_lock_state_selector = 7U;
-    constexpr std::uint32_t get_device_lock_state_selector = 17U;
     constexpr std::uint32_t get_extended_device_lock_state_selector = 35U;
     constexpr std::uint32_t load_key_stash_selector = 34U;
     constexpr std::uint32_t get_system_keybag_selector = 14U;
@@ -145,6 +143,22 @@ std::uint32_t ensure_effaceable_storage_service_locked(
     return object;
 }
 
+std::optional<MethodResult> dispatch_device_state_method(
+    std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
+    std::span<const std::byte> inband_input,
+    std::uint32_t scalar_output_capacity, std::uint32_t inband_output_capacity)
+{
+    if (!scalar_input.empty() || !inband_input.empty() ||
+        inband_output_capacity != 0U)
+        return std::nullopt;
+    if (selector == init_user_client_selector && scalar_output_capacity == 0U)
+        return MethodResult { iokit_abi::success, { }, { } };
+    if (selector == get_device_lock_state_selector && scalar_output_capacity >= 1U)
+        return MethodResult { iokit_abi::success,
+            { device_lock_state_no_passcode }, { } };
+    return std::nullopt;
+}
+
 std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     const ProcessContext& process, std::uint32_t connection_object,
     std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
@@ -164,11 +178,9 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             KernelSharedState::IOKitUserClientKind::AppleKeyStore) {
         return std::nullopt;
     }
-    if (selector == init_user_client_selector && scalar_input.empty() &&
-        inband_input.empty() && scalar_output_capacity == 0U &&
-        inband_output_capacity == 0U) {
-        return MethodResult { iokit_abi::success, { }, { } };
-    }
+    if (auto device_state = dispatch_device_state_method(selector, scalar_input,
+            inband_input, scalar_output_capacity, inband_output_capacity))
+        return device_state;
     // The kernel key store owns the live system-bag handle. User space only
     // falls back to deserializing /private/var/keybags/systembag.kb when the
     // kernel reports that no handle exists; on a restored data volume without
@@ -206,12 +218,6 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
         inband_output_capacity == 0U) {
         return MethodResult {
             iokit_abi::success, { keybag_unlocked_since_boot }, { } };
-    }
-    if (selector == get_device_lock_state_selector && scalar_input.empty() &&
-        inband_input.empty() && scalar_output_capacity >= 1U &&
-        inband_output_capacity == 0U) {
-        return MethodResult {
-            iokit_abi::success, { device_lock_state_no_passcode }, { } };
     }
     if (selector == get_device_lock_state_selector &&
         scalar_input.size() == 1U && inband_input.empty() &&

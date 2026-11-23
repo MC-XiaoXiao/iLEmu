@@ -30,13 +30,42 @@ KernelSharedState::preferred_mach_receive_waiter_locked(std::uint32_t destinatio
 bool KernelSharedState::handoff_mach_message_locked(
     std::uint32_t destination, MachMessage& message)
 {
-    using State = MachReceiveWaiters::State;
     if (mach_receive_waiters.empty())
         return false;
     const auto queue = mach_queues.find(destination);
     // An older queued message must win over a newly arriving one.
     if (queue != mach_queues.end() && !queue->second.empty())
         return false;
+    if (!assign_mach_message_to_waiter_locked(destination, message))
+        return false;
+    // Direct delivery releases the slot now, even when the receiver is
+    // suspended. Existing sender reservations and notifications share it.
+    note_mach_message_dequeued_locked(destination);
+    return true;
+}
+
+void KernelSharedState::handoff_queued_mach_messages_locked(
+    std::uint32_t destination)
+{
+    if (mach_receive_waiters.empty())
+        return;
+    const auto queue = mach_queues.find(destination);
+    if (queue == mach_queues.end())
+        return;
+    // XNU ipc_mqueue_add matches queued messages to new waiters immediately.
+    // Once selected, delivery survives changes to the port's set membership.
+    auto& messages = queue->second;
+    while (!messages.empty() &&
+           assign_mach_message_to_waiter_locked(destination, messages.front())) {
+        messages.pop_front();
+        note_mach_message_dequeued_locked(destination);
+    }
+}
+
+bool KernelSharedState::assign_mach_message_to_waiter_locked(
+    std::uint32_t destination, MachMessage& message)
+{
+    using State = MachReceiveWaiters::State;
     for (;;) {
         auto* selected = preferred_mach_receive_waiter_locked(destination);
         if (!selected)
@@ -68,8 +97,8 @@ bool KernelSharedState::handoff_mach_message_locked(
             receive.receive_size <
                 mach_ipc::receive_buffer_size(
                     message_size, receive.options, darwin_version)) {
-            // LARGE reports size without consuming. Continue with the next
-            // waiter before publishing this message to the port queue.
+            // LARGE reports size without consuming. Offer the same message
+            // to the next waiter.
             mach_receive_waiters.complete(*selected, State::TooLarge);
             mach_queue_generation.note_enqueue(object);
             continue;
@@ -82,9 +111,6 @@ bool KernelSharedState::handoff_mach_message_locked(
         selected->message.emplace(std::move(message));
         mach_receive_waiters.complete(*selected, State::MessageReady);
         mach_queue_generation.note_enqueue(object);
-        // Direct delivery releases the slot now, even when the receiver is
-        // suspended. Existing sender reservations and notifications share it.
-        note_mach_message_dequeued_locked(destination);
         return true;
     }
 }

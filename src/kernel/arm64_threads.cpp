@@ -217,6 +217,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::bsdthread_terminate(
     retire_thread_signals(current_thread_slot_);
     static_cast<void>(shared_state_->psynch_runtime->cancel_wait(
         { pid, current_thread_slot_ }, true));
+    cancel_workqueue_idle(current_thread_slot_);
     pthread_runtime_.remove_worker(current_thread_slot_);
     thread_names_.erase(current_thread_slot_);
     assumed_thread_ids_.erase(current_thread_slot_);

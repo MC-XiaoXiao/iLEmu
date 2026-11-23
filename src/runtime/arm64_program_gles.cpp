@@ -6,6 +6,7 @@
 
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
+#include "foundation/output.hpp"
 #include "graphics/gles_rasterizer.hpp"
 #include "graphics/gles_renderer.hpp"
 #include "kernel/arm64_display_resources.hpp"
@@ -29,6 +30,7 @@ namespace {
     constexpr std::uint32_t bool_vec2 = 0x8b57;
     constexpr std::uint32_t bool_vec3 = 0x8b58;
     constexpr std::uint32_t bool_vec4 = 0x8b59;
+    constexpr std::uint32_t float_mat3 = 0x8b5b;
     constexpr std::uint32_t float_mat4 = 0x8b5c;
     constexpr std::uint32_t sampler_2d = 0x8b5e;
     constexpr std::uint32_t sampler_cube = 0x8b60;
@@ -187,7 +189,7 @@ bool Arm64HostGles::initialize_programs(Context& context, std::uint32_t thread)
     if (!programmable_slots_ || !renderer_ || !renderer_->accelerated() ||
         group.probed_programs)
         return false;
-    wait_for_program(thread, context, [&group,
+    wait_for_program(thread, context, [&group, output = output_,
         init = std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> { },
         limits = std::shared_ptr<GlesValueResult<std::optional<GlesProgramWorker::Limits>>> { }]
         () mutable {
@@ -216,6 +218,8 @@ bool Arm64HostGles::initialize_programs(Context& context, std::uint32_t thread)
                 limits->value->fragment_texture_units >= programmable_texture_unit_count &&
                 limits->value->combined_texture_units >= programmable_texture_unit_count) {
                 group.limits = limits->value;
+                if (output)
+                    output->marker("[gles] ARM64 GLES2 renderer=" + std::string { group.worker->name() });
             } else {
                 group.worker.reset();
             }
@@ -621,9 +625,15 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
     case Gl::Uniform2fv:
     case Gl::Uniform3fv:
     case Gl::Uniform4fv:
+    case Gl::Uniform4f:
+    case Gl::UniformMatrix3fv:
     case Gl::UniformMatrix4fv: {
-        const bool matrix = operation == Gl::UniformMatrix4fv;
-        if (i(2) < 0 || (matrix && static_cast<std::uint8_t>(u(3)) != 0))
+        const bool inline_vector = operation == Gl::Uniform4f;
+        const auto matrix = operation == Gl::UniformMatrix3fv ? float_mat3
+            : operation == Gl::UniformMatrix4fv ? float_mat4 : 0U;
+        const auto requested = inline_vector ? 1U : u(2);
+        if ((!inline_vector && i(2) < 0) ||
+            (matrix && static_cast<std::uint8_t>(u(3)) != 0))
             return error(invalid_value);
         auto* current = objects.program(context.program);
         if (!current || !current->linked)
@@ -638,23 +648,39 @@ void Arm64HostGles::program_gl(AddressSpace64& memory, Arm64State& cpu,
             operation == Gl::Uniform3fv ? 3U : 4U;
         const auto matches_type = [matrix, vectors](std::uint32_t reflected) {
             if (matrix)
-                return reflected == float_mat4;
+                return reflected == matrix;
             constexpr std::array float_types { float_vec2, float_vec3, float_vec4 };
             constexpr std::array bool_types { bool_vec2, bool_vec3, bool_vec4 };
             return reflected == float_types[vectors - 2U] ||
                 reflected == bool_types[vectors - 2U];
         };
-        if (!uniform || (!uniform->array && u(2) > 1) ||
+        if (!uniform || (!uniform->array && requested > 1) ||
             !matches_type(uniform->variable.type))
             return error(invalid_operation);
-        const auto count = std::min(u(2), uniform->variable.size - uniform->element);
+        const auto count = std::min(requested, uniform->variable.size - uniform->element);
         if (!count)
             return;
-        const std::size_t components = matrix ? 16U : vectors;
-        std::vector<float> values(std::size_t { count } * components);
-        const auto address = cpu.x[matrix ? 4 : 3];
-        if (!address || !memory.copy_out(address, std::as_writable_bytes(std::span { values })))
-            return error(invalid_operation);
+        const auto components = matrix == float_mat3 ? 9U
+            : matrix == float_mat4 ? 16U : vectors;
+        std::array<float, 4> inline_values;
+        std::vector<float> pointed_values;
+        std::span<const float> values;
+        if (inline_vector) {
+            // The context is inserted in X0. The four GLfloat arguments
+            // still occupy S0 through S3, independent of integer registers.
+            for (std::size_t component = 0; component < inline_values.size(); ++component) {
+                inline_values[component] = std::bit_cast<float>(
+                    static_cast<std::uint32_t>(cpu.v[component][0]));
+            }
+            values = inline_values;
+        } else {
+            pointed_values.resize(std::size_t { count } * components);
+            const auto address = cpu.x[matrix ? 4 : 3];
+            if (!address || !memory.copy_out(address,
+                    std::as_writable_bytes(std::span { pointed_values })))
+                return error(invalid_operation);
+            values = pointed_values;
+        }
         const auto base = current->remember_uniform_location(uniform->base);
         if (base < 0)
             return error(out_of_memory);
@@ -692,33 +718,56 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
     if (!texture.storage || !texture.storage->target)
         return false;
     const auto& image = *texture.storage;
-    DisplayFrame frame;
-    if (image.iosurface) {
-        auto data = SurfaceStore::read_shared_argb(*image.iosurface);
-        if (!data)
-            return false;
-        frame.pixels = std::move(*data);
-    } else if (!renderer_->read_surface(*image.target, frame)) {
-        return false;
-    }
-    if (frame.pixels.size() != std::size_t { image.width } * image.height)
-        return false;
-    if (!image.inverted_vertical) {
-        const auto pixels = std::span { frame.pixels };
-        for (std::uint32_t row = 0; row < image.height / 2U; ++row) {
-            const auto first = pixels.subspan(std::size_t { row } * image.width, image.width);
-            auto opposite = pixels.subspan(
-                std::size_t { image.height - row - 1U } * image.width, image.width);
-            std::ranges::swap_ranges(first, opposite);
-        }
-    }
     auto& resources = group.sampled_textures;
     resources.ensure_texture(texture.name);
-    const auto internal_format = image.iosurface ? rgba : image.internal_format;
-    if (resources.define_texture_2d(texture.name, 0, internal_format,
-            image.width, image.height, std::move(frame.pixels)) != no_error)
-        return false;
     auto& destination = *resources.texture(texture.name);
+    const auto internal_format = image.iosurface ? rgba : image.internal_format;
+    const auto level = destination.levels.find(0);
+    const auto matches = [&](std::span<const std::uint32_t> pixels) {
+        return level != destination.levels.end() &&
+            level->second.width == image.width && level->second.height == image.height &&
+            level->second.internal_format == internal_format &&
+            std::ranges::equal(level->second.pixels(), pixels);
+    };
+    const auto define = [&](std::vector<std::uint32_t> pixels) {
+        return resources.define_texture_2d(texture.name, 0, internal_format,
+            image.width, image.height, std::move(pixels)) == no_error;
+    };
+    const auto refresh_level = [&] {
+        if (!image.iosurface && image.inverted_vertical) {
+            const auto mapping = image.target->try_map_current_cpu(false,
+                PerfCpuMapReason::SoftwareFallback);
+            // A newer CPU write supersedes the native image. Capture the
+            // current bottom-up texels while holding the same surface lock.
+            if (mapping && mapping->generation() > mapping->gpu_generation()) {
+                const auto& pixels = mapping->frame().pixels;
+                return matches(pixels) || define(pixels);
+            }
+        }
+        DisplayFrame frame;
+        if (image.iosurface) {
+            auto data = SurfaceStore::read_shared_argb(*image.iosurface);
+            if (!data)
+                return false;
+            frame.pixels = std::move(*data);
+        } else if (!renderer_->read_surface(*image.target, frame)) {
+            return false;
+        }
+        if (frame.pixels.size() != std::size_t { image.width } * image.height)
+            return false;
+        if (!image.inverted_vertical) {
+            const auto pixels = std::span { frame.pixels };
+            for (std::uint32_t row = 0; row < image.height / 2U; ++row) {
+                auto first = pixels.subspan(std::size_t { row } * image.width, image.width);
+                auto opposite = pixels.subspan(
+                    std::size_t { image.height - row - 1U } * image.width, image.width);
+                std::ranges::swap_ranges(first, opposite);
+            }
+        }
+        return matches(frame.pixels) || define(std::move(frame.pixels));
+    };
+    if (!refresh_level())
+        return false;
     destination.parameters = {
         { texture_min_filter, texture.sampler.min_filter },
         { texture_mag_filter, texture.sampler.mag_filter },
@@ -753,6 +802,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
 
     GlesProgramDraw draw;
     draw.program = context.program;
+    draw.dither_enabled = context.dither_enabled;
     draw.vertex_count = count;
     draw.state = program;
     std::vector<std::uint16_t> source_vertices;
@@ -793,7 +843,9 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         if (draw.textures[index])
             continue;
         const auto& texture = context.texture_units[index][0];
-        if (!texture || texture->storage == target || !refresh_sampled_texture(group, *texture))
+        // QuartzCore also samples the current color attachment. Refresh before
+        // submitting the draw so the sampler sees a snapshot in its own host texture.
+        if (!texture || !refresh_sampled_texture(group, *texture))
             return set_error(context, invalid_operation);
         const auto min_filter = texture->sampler.min_filter;
         if (min_filter == nearest || min_filter == linear ||
@@ -843,11 +895,21 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         }
         draw.attributes.push_back(std::move(attribute));
     }
-    DisplayFrame frame;
+    // A private GL attachment has no guest-visible page backing. Keep its
+    // authoritative contents on the renderer until a CPU consumer requests it.
+    const bool native_target = !target->iosurface &&
+        group.worker->shares_target_with(*renderer_);
+    DisplayFrame frame { target->width, target->height, 0, { } };
+    std::shared_ptr<const DisplayFrame> retained_frame;
     std::vector<std::uint64_t> surface_generations;
+    std::uint64_t previous_sequence { };
+    const auto generation_under_read_lock = [](const auto& page) {
+        const auto lock = page->lock_instruction_read();
+        return page->shared_write_generation();
+    };
     if (target->iosurface) {
-        // Snapshot before reading the input frame. Any write during the read
-        // then forces the same merge as a write during the draw itself.
+        // Snapshot the page generations before selecting or reading the input.
+        // Subsequent writes still require the completion merge.
         const auto& pages = target->iosurface->pages;
         if (std::ranges::all_of(pages, [](const auto& page) {
                 return page && page->shared_write_tracking_enabled() &&
@@ -857,11 +919,25 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             for (const auto& page : pages)
                 surface_generations.push_back(page->shared_write_generation());
         }
-        auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
-        if (!pixels)
-            return set_error(context, invalid_operation);
-        frame = DisplayFrame { target->width, target->height, 0U, std::move(*pixels) };
-    } else if (!renderer_->read_surface(*target->target, frame)) {
+        const auto resident_input_is_current = [&] {
+            return !surface_generations.empty() &&
+                surface_generations == target->resident_page_generations &&
+                std::ranges::equal(pages, surface_generations,
+                    std::ranges::equal_to {}, generation_under_read_lock);
+        };
+        retained_frame = target->resident_cpu_frame.lock();
+        if (retained_frame && resident_input_is_current()) {
+            previous_sequence = target->resident_draw_sequence;
+        } else {
+            retained_frame.reset();
+            auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
+            if (!pixels)
+                return set_error(context, invalid_operation);
+            frame = DisplayFrame { target->width, target->height, 0U, std::move(*pixels) };
+            if (resident_input_is_current())
+                previous_sequence = target->resident_draw_sequence;
+        }
+    } else if (!native_target && !renderer_->read_surface(*target->target, frame)) {
         return set_error(context, invalid_operation);
     }
     GlesRasterState raster;
@@ -875,82 +951,178 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     raster.blend_enabled = context.blend_enabled;
     raster.blend_source = context.blend_source;
     raster.blend_destination = context.blend_destination;
+    raster.blend_constant = context.blend_constant;
     raster.color_mask = context.color_mask;
     raster.render_target_inverted_vertical = target->inverted_vertical;
     wait_for_program(thread, context, [&group, &context, &display, target, thread, mode,
-        draw = std::move(draw), frame = std::move(frame), raster,
-        surface_generations = std::move(surface_generations),
+        draw = std::move(draw), frame = std::move(frame), raster, previous_sequence,
+        retained_frame = std::move(retained_frame), renderer = renderer_, native_target = native_target,
+        generation_under_read_lock, surface_generations = std::move(surface_generations),
         prepared = std::shared_ptr<GlesProgramWorker::PreparedDraw> { },
-        gpu = std::shared_ptr<GlesWorkResult> { }, read = std::shared_ptr<GlesWorkResult> { }]
+        capture = std::shared_ptr<GlesWorkResult> { },
+        gpu = std::shared_ptr<GlesWorkResult> { }]
         () mutable {
+            if (native_target && !prepared) {
+                std::size_t bytes {};
+                try {
+                    prepared = group.worker->prepare_draw(frame, target->key, draw, mode,
+                        raster, thread, bytes, true, true, display.surface_store());
+                    if (!prepared)
+                        return false;
+                } catch (const std::length_error&) {
+                    // External target preparation can require more credit than
+                    // an ordinary owned CPU draw at this attachment size.
+                    native_target = false;
+                }
+            }
+            if (native_target && !group.worker->inputs_ready(prepared)) {
+                if (!capture)
+                    capture = group.worker->enqueue_input_readback(
+                        prepared, renderer, target->target, true);
+                if (!capture || !capture->ready())
+                    return false;
+                if (capture->succeeded()) {
+                    group.worker->complete_inputs(prepared, group.sampled_textures);
+                } else {
+                    // No GPU draw was issued. Retry using the ordinary CPU
+                    // snapshot if the external target could not be captured.
+                    prepared.reset();
+                    native_target = false;
+                }
+                capture.reset();
+            }
             if (!prepared) {
-                std::size_t payload { };
-                prepared = group.worker->prepare_draw(frame, target->key, draw, mode, raster,
-                    thread, payload, false, false, display.surface_store());
+                if (!target->iosurface && frame.pixels.empty() &&
+                    !renderer->read_surface(*target->target, frame)) {
+                    set_error(context, invalid_operation);
+                    return true;
+                }
+                prepared = retained_frame
+                    ? group.worker->prepare_cpu_draw(retained_frame, target->key, draw,
+                          mode, raster, thread, display.surface_store(), previous_sequence)
+                    : group.worker->prepare_cpu_draw(frame, target->key, draw,
+                          mode, raster, thread, display.surface_store(), previous_sequence);
                 if (!prepared)
                     return false;
+                retained_frame.reset();
                 if (!group.worker->inputs_ready(prepared)) {
                     set_error(context, invalid_operation);
                     return true;
                 }
             }
             if (!gpu)
-                gpu = group.worker->enqueue_draw(prepared);
+                gpu = group.worker->enqueue_draw(prepared, GlesProgramWorker::DrawOutput::CpuFrame);
             if (!gpu || !gpu->ready())
                 return false;
             if (!gpu->succeeded()) {
                 set_error(context, invalid_operation);
                 return true;
             }
+            if (native_target) {
+                if (gpu->frame.host_surface != target->target || !gpu->frame.pixels.empty())
+                    set_error(context, invalid_operation);
+                return true;
+            }
+            const HostRectangle full { 0, 0, target->width, target->height };
+            const auto crop = GlesProgramWorker::cpu_draw_readback_region(*prepared);
+            const auto area = crop.value_or(full);
             const auto pixel_count = std::size_t { target->width } * target->height;
-            if (!read)
-                read = group.worker->enqueue_readback(target->key, pixel_count * 4U);
-            if (!read || !read->ready())
-                return false;
-            auto& result = read->frame;
-            if (!read->succeeded() || result.width != target->width ||
-                result.height != target->height || result.pixels.size() != pixel_count) {
+            auto& result = gpu->frame;
+            if (area.x < 0 || area.y < 0 ||
+                std::uint64_t { static_cast<std::uint32_t>(area.x) } + area.width > target->width ||
+                std::uint64_t { static_cast<std::uint32_t>(area.y) } + area.height > target->height ||
+                result.width != area.width || result.height != area.height ||
+                result.pixels.size() != std::size_t { area.width } * area.height) {
                 set_error(context, invalid_operation);
                 return true;
             }
+            const auto surface_offset = [&](std::uint32_t row) {
+                return (std::size_t { static_cast<std::uint32_t>(area.y) } + row) *
+                    target->width + static_cast<std::uint32_t>(area.x);
+            };
+            std::optional<std::vector<std::uint32_t>> current;
             if (target->iosurface) {
-                // Another client can legitimately use the same shared pages
-                // between asynchronous submission and readback. Preserve
-                // channels that this draw left unchanged in its input frame.
+                // Preserve channels written by another client while the draw
+                // was in flight, relative to the input used by EGL.
                 const bool unchanged = !surface_generations.empty() &&
                     std::ranges::equal(target->iosurface->pages, surface_generations,
-                        std::ranges::equal_to {}, [](const auto& page) {
-                            const auto lock = page->lock_instruction_read();
-                            return page->shared_write_generation();
-                        });
+                        std::ranges::equal_to {}, generation_under_read_lock);
                 if (!unchanged) {
-                    const auto current = SurfaceStore::read_shared_argb(*target->iosurface);
+                    current = SurfaceStore::read_shared_argb(*target->iosurface);
                     if (!current || current->size() != pixel_count) {
                         set_error(context, invalid_operation);
                         return true;
                     }
-                    if (*current != frame.pixels) {
-                        for (std::size_t x = 0; x < pixel_count; ++x) {
-                            const auto before = frame.pixels[x];
-                            const auto latest = (*current)[x];
-                            if (latest == before)
-                                continue;
-                            auto& output = result.pixels[x];
-                            for (const auto channel :
-                                { 0xffU, 0xff00U, 0xff0000U, 0xff000000U }) {
-                                if ((before & channel) == (output & channel))
-                                    output = (output & ~channel) | (latest & channel);
+                    const auto baseline = GlesProgramWorker::cpu_draw_baseline(*prepared);
+                    if (crop || !std::ranges::equal(*current, baseline)) {
+                        for (std::uint32_t row = 0; row < area.height; ++row) {
+                            const auto surface_row = surface_offset(row);
+                            const auto local = std::size_t { row } * area.width;
+                            for (std::uint32_t column = 0; column < area.width; ++column) {
+                                const auto before = baseline[surface_row + column];
+                                const auto latest = (*current)[surface_row + column];
+                                if (latest == before)
+                                    continue;
+                                auto& output = result.pixels[local + column];
+                                for (const auto channel :
+                                    { 0xffU, 0xff00U, 0xff0000U, 0xff000000U }) {
+                                    if ((before & channel) == (output & channel))
+                                        output = (output & ~channel) | (latest & channel);
+                                }
                             }
                         }
                     }
                 }
-                if (!display.write_retained_surface_argb(*target->iosurface,
-                        result.pixels, { 0, 0, target->width, target->height })) {
+            }
+            auto retained_baseline = target->iosurface && crop && area.width && area.height && !current
+                ? GlesProgramWorker::take_retained_cpu_draw_baseline(*prepared) : nullptr;
+            if (crop && !retained_baseline) {
+                auto pixels = current ? std::move(*current)
+                                      : GlesProgramWorker::take_cpu_draw_baseline(*prepared);
+                for (std::uint32_t row = 0; row < area.height && area.width != 0; ++row) {
+                    std::copy_n(result.pixels.begin() + std::size_t { row } * area.width,
+                        area.width, pixels.begin() + surface_offset(row));
+                }
+                result.pixels = std::move(pixels);
+            }
+            // An empty draw still completes the existing publication and seed
+            // update. Other cropped draws touch only their proven rectangle.
+            const auto write_area = area.width && area.height ? area : full;
+            if (retained_baseline) {
+                const auto published = target->target->replace_cpu_retained_region(
+                    area, result.pixels, std::move(retained_baseline), [&] {
+                        return display.write_retained_surface_argb(*target->iosurface,
+                            result.pixels, area, surface_generations, SurfaceStore::ArgbSource::Rectangle);
+                    });
+                if (!published) {
                     set_error(context, invalid_operation);
                     return true;
                 }
+                target->resident_cpu_frame = published;
+            } else {
+                if (target->iosurface) {
+                    if (current)
+                        surface_generations.clear();
+                    if (!display.write_retained_surface_argb(*target->iosurface,
+                            result.pixels, write_area, surface_generations)) {
+                        set_error(context, invalid_operation);
+                        return true;
+                    }
+                }
+                // A failed publication must never pair an older image with the
+                // generations and draw sequence of the newly written target.
+                target->resident_cpu_frame.reset();
+                if (surface_generations.empty()) {
+                    target->target->replace_cpu(std::move(result.pixels));
+                } else {
+                    target->resident_cpu_frame =
+                        target->target->replace_cpu_retained(std::move(result.pixels));
+                }
             }
-            target->target->replace_cpu(result.pixels);
+            if (target->iosurface) {
+                target->resident_page_generations = std::move(surface_generations);
+                target->resident_draw_sequence = gpu->sequence();
+            }
             return true;
         });
 }

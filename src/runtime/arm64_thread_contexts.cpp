@@ -31,6 +31,16 @@ void Arm64ThreadContexts::add(const Arm64ThreadStart& start)
         scheduler_.set_legacy_policy(thread, start.timeshare,
             task_priority_, start.priority);
     }
+    apply_workqueue_policy(start);
+}
+
+void Arm64ThreadContexts::apply_workqueue_policy(const Arm64ThreadStart& start)
+{
+    if (!start.workqueue_importance)
+        return;
+    const XnuThreadId thread { pid_, start.slot };
+    scheduler_.set_timeshare(thread, true);
+    scheduler_.set_precedence(thread, task_priority_, *start.workqueue_importance);
 }
 
 void Arm64ThreadContexts::set_task_priority(std::int32_t priority)
@@ -61,6 +71,7 @@ void Arm64ThreadContexts::restart(const Arm64ThreadStart& start, Cpu64& cpu)
     state = next;
     if (active_ == start.slot)
         cpu.clear_exclusive_state();
+    apply_workqueue_policy(start);
     static_cast<void>(scheduler_.wake_thread({ pid_, start.slot }));
 }
 

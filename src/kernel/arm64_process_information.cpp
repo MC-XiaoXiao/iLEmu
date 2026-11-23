@@ -15,6 +15,7 @@
 #include <bit>
 #include <limits>
 #include <span>
+#include <string>
 
 namespace ilemu {
 
@@ -62,6 +63,34 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::process_information(
     }
     if (call == call_pid_info && flavor == flavor_pid_workqueue_info)
         return process_workqueue_information(args);
+    if (call == call_pid_info && flavor == flavor_pid_path_info) {
+        if (output_size < path_info_size)
+            return ReturnValue::failure(error::no_memory);
+        if (output_size > path_info_max_size)
+            return ReturnValue::failure(error::value_too_large);
+
+        std::string executable_path;
+        {
+            const std::lock_guard lock { shared_state_->mach_mutex };
+            const auto target = shared_state_->processes.find(pid);
+            if (target_pid <= 0 || target == shared_state_->processes.end() ||
+                target->second.exited || target->second.executable_path.empty())
+                return ReturnValue::failure(error::no_such_process);
+            if (const auto denied = bsd::sandbox::enforce_locked(*shared_state_,
+                    process_->pid, { .operation = "process-info-pidinfo",
+                        .signal_self = pid == process_->pid }))
+                return ReturnValue::failure(denied);
+            executable_path = target->second.executable_path;
+        }
+        if (executable_path.size() >= output_size)
+            return ReturnValue::failure(error::no_space_on_device);
+        // The syscall copies the terminated path. libproc computes its length.
+        const auto bytes = std::as_bytes(
+            std::span { executable_path.c_str(), executable_path.size() + 1 });
+        return memory_.copy_to_user(output_address, bytes)
+            ? ReturnValue { } : ReturnValue::failure(error::bad_address);
+    }
+
     const auto short_bsd = flavor == flavor_pid_short_bsd_info;
     const auto full_bsd = flavor == flavor_pid_bsd_info ||
                           flavor == flavor_pid_bsd_info_with_identity;

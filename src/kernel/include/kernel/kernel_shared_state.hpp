@@ -1513,6 +1513,7 @@ struct KernelSharedState {
         }
         note_mach_queue_topology_change_locked(member_object);
         note_mach_queue_topology_change_locked(set_object);
+        handoff_queued_mach_messages_locked(member_object);
         return true;
     }
 
@@ -1630,6 +1631,9 @@ struct KernelSharedState {
     [[nodiscard]] MachReceiveWaiters::Ticket* preferred_mach_receive_waiter_locked(
         std::uint32_t destination);
     bool handoff_mach_message_locked(std::uint32_t destination, MachMessage& message);
+    bool assign_mach_message_to_waiter_locked(
+        std::uint32_t destination, MachMessage& message);
+    void handoff_queued_mach_messages_locked(std::uint32_t destination);
     void cancel_mach_receives_locked(std::uint32_t task,
         std::optional<std::uint32_t> processor = std::nullopt);
     std::map<std::uint32_t, std::deque<MachMessage>> mach_queues;

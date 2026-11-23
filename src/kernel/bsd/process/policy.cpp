@@ -92,6 +92,8 @@ static std::uint32_t control_impl(Memory& memory, KernelSharedState& state,
                 return denied;
         }
 
+        const auto legacy_assertion_error = state.darwin_version == DarwinGeneration::Ios7
+            ? darwin::error::value_too_large : darwin::mach::failure;
         switch (policy) {
         case policy_apptype:
             if (scope != scope_process ||
@@ -108,7 +110,7 @@ static std::uint32_t control_impl(Memory& memory, KernelSharedState& state,
                 else
                     result = (subtype == ios_hold_importance
                         ? importance.hold_legacy() : importance.drop_legacy())
-                        ? 0U : darwin::mach::failure;
+                        ? 0U : legacy_assertion_error;
             } else if (subtype <= 4U) {
                 result = darwin::error::not_supported;
             } else {
@@ -128,7 +130,7 @@ static std::uint32_t control_impl(Memory& memory, KernelSharedState& state,
                 else
                     result = (action == action_hold
                         ? importance.hold_legacy() : importance.drop_legacy())
-                        ? 0U : darwin::mach::failure;
+                        ? 0U : legacy_assertion_error;
             } else {
                 result = darwin::error::invalid_argument;
             }

@@ -27,4 +27,10 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
     DisplayGeometry source_geometry, const FramebufferRectangle& source,
     const FramebufferRectangle& destination);
 
+// An empty destination starts with the given solid premultiplied ARGB background.
+void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
+    DisplayGeometry geometry, std::vector<std::uint32_t>& source_pixels,
+    DisplayGeometry source_geometry, const FramebufferRectangle& source,
+    const FramebufferRectangle& destination, std::uint32_t background);
+
 } // namespace ilemu

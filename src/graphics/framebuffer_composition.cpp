@@ -15,11 +15,20 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
     DisplayGeometry source_geometry, const FramebufferRectangle& source,
     const FramebufferRectangle& destination)
 {
+    blend_framebuffer_layer(pixels, geometry, source_pixels, source_geometry,
+        source, destination, 0);
+}
+
+void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
+    DisplayGeometry geometry, std::vector<std::uint32_t>& source_pixels,
+    DisplayGeometry source_geometry, const FramebufferRectangle& source,
+    const FramebufferRectangle& destination, std::uint32_t background)
+{
     const auto blend_channel = [](std::uint32_t foreground,
-                                   std::uint32_t background,
+                                   std::uint32_t destination_channel,
                                    std::uint32_t inverse_alpha) {
         return std::min(
-            255U, foreground + (background * inverse_alpha + 127U) / 255U);
+            255U, foreground + (destination_channel * inverse_alpha + 127U) / 255U);
     };
     const auto clipped_edge = [](double value, std::uint32_t maximum) {
         return static_cast<int>(std::clamp(
@@ -32,25 +41,30 @@ void blend_framebuffer_layer(std::vector<std::uint32_t>& pixels,
     const auto destination_bottom =
         clipped_edge(static_cast<double>(destination.y) + destination.height,
             geometry.height);
-    if (destination_right <= destination_left ||
-        destination_bottom <= destination_top) {
-        return;
-    }
-    const auto full_surface_copy =
-        destination_left == 0 && destination_top == 0 &&
-        destination_right == static_cast<int>(geometry.width) &&
-        destination_bottom == static_cast<int>(geometry.height) &&
-        destination.x == 0.0F && destination.y == 0.0F &&
-        destination.width == static_cast<float>(geometry.width) &&
-        destination.height == static_cast<float>(geometry.height) &&
-        source.x == 0.0F && source.y == 0.0F &&
-        source.width == static_cast<float>(source_geometry.width) &&
-        source.height == static_cast<float>(source_geometry.height) &&
+    const bool full_layer =
         source_geometry.width == geometry.width &&
         source_geometry.height == geometry.height &&
-        std::all_of(source_pixels.begin(), source_pixels.end(),
-            [](std::uint32_t pixel) { return (pixel >> 24U) == 255U; });
-    if (full_surface_copy) {
+        source == FramebufferRectangle { 0, 0, static_cast<float>(geometry.width),
+            static_cast<float>(geometry.height) } &&
+        destination == source;
+    if (pixels.empty()) {
+        // Premultiplied source-over against transparent black is the source.
+        // Against opaque black it has exactly the same RGB and full alpha.
+        if (full_layer && (background == 0 || background == 0xff000000U)) {
+            if (background == 0xff000000U) {
+                for (auto& pixel : source_pixels)
+                    pixel |= 0xff000000U;
+            }
+            pixels = std::move(source_pixels);
+            return;
+        }
+        pixels.assign(geometry.pixel_count(), background);
+    }
+    if (destination_right <= destination_left ||
+        destination_bottom <= destination_top)
+        return;
+    if (full_layer && std::all_of(source_pixels.begin(), source_pixels.end(),
+            [](std::uint32_t pixel) { return (pixel >> 24U) == 255U; })) {
         pixels = std::move(source_pixels);
         return;
     }

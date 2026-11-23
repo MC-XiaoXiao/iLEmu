@@ -42,6 +42,7 @@
 #include "mach/port/guarded.hpp"
 #include "mach/port/lifecycle.hpp"
 #include "mach/support.hpp"
+#include "mach/task/suspension.hpp"
 #include "mach/xnu_scheduler.hpp"
 #include "network/darwin_route_socket.hpp"
 
@@ -71,6 +72,31 @@ namespace {
     namespace open_flag = darwin::open_flag;
     namespace fcntl_command = darwin::fcntl_command;
     using error::no_syscall;
+
+    // The N51 task_for_pid POSIX check includes both real and saved group
+    // IDs on each side, in addition to the effective and supplementary list.
+    bool task_owner_matches(const KernelSharedState::ProcessRecord& target,
+        std::uint32_t uid, const CredentialGroups& groups, std::uint32_t real_gid,
+        std::uint32_t effective_gid, std::uint32_t saved_gid)
+    {
+        if (target.credentials_changed || target.uid != uid || target.effective_uid != uid ||
+            target.saved_uid.value_or(target.effective_uid) != uid)
+            return false;
+        const auto member = [&](std::uint32_t gid) {
+            if (gid == real_gid || gid == saved_gid)
+                return true;
+            for (std::uint32_t i = 0; i < groups.count(); ++i)
+                if (gid == groups.at(i, effective_gid))
+                    return true;
+            return false;
+        };
+        if (!member(target.gid) || !member(target.saved_gid.value_or(target.effective_gid)))
+            return false;
+        for (std::uint32_t i = 0; i < target.groups.count(); ++i)
+            if (!member(target.groups.at(i, target.effective_gid)))
+                return false;
+        return true;
+    }
 
     constexpr std::uint32_t carry_flag = 1U << 29U;
     constexpr std::uint32_t platform_trap = 0x80000000U;
@@ -301,6 +327,8 @@ Arm64DarwinKernel::Arm64DarwinKernel(AddressSpace64& memory, Output& output,
             device_.identity.hardware_model();
         shared_state_->device_model_number = device_.identity.model_number;
         shared_state_->device_ram_bytes = device_.memory.ram_bytes;
+        shared_state_->apple_key_store_available =
+            device_.keybag.apple_key_store_available;
         shared_state_->device_cpu_type = arm64_mach_cpu_type;
         shared_state_->device_cpu_subtype =
             mach_cpu_subtype_for_model(device_.processor.model);
@@ -2778,7 +2806,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
     case 367:
         return workqueue_open();
     case 368:
-        return workqueue_return(args);
+        return workqueue_return(cpu, args);
     case 372:
         return { current_thread_id() };
     case kernel_bsd::resource_monitor::ledger_route.identifier:
@@ -2821,6 +2849,30 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
             return ReturnValue::failure(error::bad_address);
         }
         return { };
+    }
+    case darwin::syscall::pid_suspend:
+    case darwin::syscall::pid_resume: {
+        const auto target = word(args[0]);
+        const std::lock_guard lock { shared_state_->mach_mutex };
+        if (bsd::sandbox::enforce_locked(*shared_state_, pid(),
+                { .operation = "system-suspend-resume" }) != 0 || target == 0)
+            return ReturnValue::failure(error::operation_not_permitted);
+        const auto found = shared_state_->processes.find(static_cast<std::uint32_t>(target));
+        if (target < 0 || found == shared_state_->processes.end() || found->second.exited)
+            return ReturnValue::failure(error::no_such_process);
+        const auto credentials = current_posix_identity();
+        if (found->first != pid() && credentials.effective_uid != 0) {
+            const auto saved_gid = assumed_thread_ids_.contains(current_thread_slot_)
+                ? credentials.gid : process_->saved_gid.value_or(credentials.effective_gid);
+            if (!task_owner_matches(found->second, credentials.effective_uid, credentials.groups,
+                    credentials.gid, credentials.effective_gid, saved_gid))
+                return ReturnValue::failure(error::operation_not_permitted);
+        }
+        const auto result = task_mig::Suspension::change_locked(*shared_state_, pid(),
+            found->first, number == darwin::syscall::pid_resume, task_mig::Suspension::Hold::Pid);
+        if (result == mach::invalid_argument)
+            return ReturnValue::failure(error::invalid_argument);
+        return ReturnValue::failure(result == mach::success ? 0 : error::operation_not_permitted);
     }
     case darwin::syscall::pid_hibernate: {
         if (device_.identity.product_type != "iPhone6,1" ||

@@ -14,9 +14,22 @@ public:
     ~EglFdProgramTarget() override;
     bool publish(DisplayFrame& frame) override;
     bool immutable_storage() const override { return true; }
+    [[nodiscard]] std::shared_ptr<GlesProgramTarget> reusable_input(
+        const GlesRenderer&, const HostSurface&);
+    [[nodiscard]] bool matches(const GlesProgramTarget& input) const
+    {
+        return input_.get() == &input;
+    }
+    [[nodiscard]] bool pinned() const { return pin_selected_ && input_.use_count() != 1; }
+    void begin_draw()
+    {
+        reusable_ = false;
+        pin_selected_ = false;
+    }
 
 private:
     GLuint texture_, memory_ { };
     std::shared_ptr<FdProgramTarget> input_;
+    bool reusable_ {}, pin_selected_ {};
 };
 }

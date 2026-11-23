@@ -362,6 +362,10 @@ void Arm64DarwinKernel::finish_exec(const Arm64ProcessRequest& request)
     signal_suspends_.clear();
     signal_sources_.clear();
     inherit_signals_for_image(*this, true, request.attributes);
+    // The replaced image cannot complete its old userspace tokens. Queued
+    // port boosts are still owned by their messages and survive exec.
+    if (shared_state_->darwin_version == DarwinGeneration::Ios7)
+        process_->execution_policy->importance()->reset_legacy();
     reset_credentials(*process_, request.attributes, shared_state_->darwin_version);
     update_process_image(request);
 
@@ -401,6 +405,8 @@ Arm64SpawnResult Arm64DarwinKernel::spawn_process(AddressSpace64& child_memory,
         result.kernel->update_process_image(request);
         const std::lock_guard lock { shared_state_->mach_mutex };
         ++shared_state_->process_kevent_states[process_->pid].fork_generation;
+        if (const auto& notifications = shared_state_->kevent_notifications)
+            notifications->note_process_change();
         if (prepared.descriptors->watchports)
             prepared.descriptors->watchports->apply_locked(child_pid);
     }
@@ -527,6 +533,8 @@ Arm64SpawnResult Arm64DarwinKernel::fork_process(AddressSpace64& child_memory,
     record.code_signing_flags = parent.code_signing_flags;
     record.code_signing_identity = std::move(parent.code_signing_identity);
     ++shared_state_->process_kevent_states[process_->pid].fork_generation;
+    if (const auto& notifications = shared_state_->kevent_notifications)
+        notifications->note_process_change();
     return result;
 }
 
@@ -643,9 +651,9 @@ void Arm64DarwinKernel::collect_ready_child_waits_locked(
 
 void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
 {
+    shared_state_->advisory_file_locks->release_process_record_locks(process_->pid);
     process_->execution_policy->importance()->retire();
     clear_semaphore_waits();
-    shared_state_->advisory_file_locks->release_process_record_locks(process_->pid);
     clear_mach_waits();
     clear_psynch_waits();
     child_waits_.clear();
@@ -672,6 +680,8 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
     auto& events = shared_state_->process_kevent_states[process_->pid];
     if (++events.exit_generation == 0)
         events.exit_generation = 1;
+    if (const auto& notifications = shared_state_->kevent_notifications)
+        notifications->note_process_change();
     events.wait_status = record.termination_signal
         ? record.termination_signal & 0x7fU
         : record.exit_status << 8U;
@@ -686,8 +696,14 @@ void Arm64DarwinKernel::finalize_exit(const XnuTaskStatistics& statistics)
 void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
 {
     working_directory_ = request.image.working_directory;
-    process_->execution_policy->set_spawn_policy(
-        request.attributes.process_type, XnuQosTier::Unspecified);
+    const auto type = request.attributes.process_type;
+    process_->execution_policy->set_spawn_policy(type, XnuQosTier::Unspecified);
+    if (shared_state_->darwin_version == DarwinGeneration::Ios7 &&
+        (type == DarwinProcessType::App || type == DarwinProcessType::TalApp ||
+            type == DarwinProcessType::InteractiveDaemon)) {
+        process_->execution_policy->importance()->set_traits(
+            { .donor = true, .receiver = true });
+    }
     std::lock_guard lock { shared_state_->mach_mutex };
     if (request.attributes.process_group) {
         const auto group =
@@ -711,6 +727,8 @@ void Arm64DarwinKernel::update_process_image(const Arm64ProcessRequest& request)
     record.has_executed = true;
     record.suppress_child_exit_signal = signals_.suppress_child_exit_signal();
     ++shared_state_->process_kevent_states[process_->pid].exec_generation;
+    if (const auto& notifications = shared_state_->kevent_notifications)
+        notifications->note_process_change();
 }
 
 } // namespace ilemu

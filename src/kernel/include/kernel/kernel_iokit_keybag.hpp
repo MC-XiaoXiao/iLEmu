@@ -22,6 +22,10 @@ struct ProcessContext;
 namespace kernel_iokit::keybag {
 
     inline constexpr std::string_view service_class { "AppleKeyStore" };
+    inline constexpr std::string_view user_client_class { "AppleKeyStoreUserClient" };
+    inline constexpr std::uint32_t arm64_connection_type = 0U;
+    inline constexpr std::uint32_t init_user_client_selector = 0U;
+    inline constexpr std::uint32_t get_device_lock_state_selector = 17U;
     inline constexpr std::string_view effaceable_storage_service_class {
         "AppleEffaceableStorage"
     };
@@ -43,6 +47,12 @@ namespace kernel_iokit::keybag {
 
     [[nodiscard]] std::uint32_t ensure_effaceable_storage_service_locked(
         KernelSharedState& state, std::uint32_t parent_object);
+
+    [[nodiscard]] std::optional<MethodResult> dispatch_device_state_method(
+        std::uint32_t selector, std::span<const std::uint64_t> scalar_input,
+        std::span<const std::byte> inband_input,
+        std::uint32_t scalar_output_capacity,
+        std::uint32_t inband_output_capacity);
 
     [[nodiscard]] std::optional<MethodResult> dispatch_connect_method(
         KernelSharedState& state, const ProcessContext& process,

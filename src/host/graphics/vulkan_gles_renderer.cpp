@@ -373,7 +373,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
             bool inverted_vertical) override;
-        std::shared_ptr<VulkanFdSemaphore> publish_program_target(
+        VulkanFdProgramPublication publish_program_target(
             HostSurface& surface,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
             std::shared_ptr<VulkanFdSemaphore> written, bool inverted_vertical);
@@ -4099,10 +4099,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             [this, surface, allocation, inverted_vertical](auto written) {
                 return publish_program_target(*surface, allocation,
                     std::move(written), inverted_vertical);
+            }, [this, surface](const auto& published) {
+                const std::lock_guard lock { mutex_ };
+                const auto found = targets_.find(surface->key());
+                return found != targets_.end() && found->second.valid &&
+                    found->second.incarnation == published.incarnation &&
+                    found->second.revision == published.revision &&
+                    surface->pixel_generation() == published.generation;
             });
     }
-    std::shared_ptr<VulkanFdSemaphore>
-    VulkanGlesRenderer::publish_program_target(HostSurface& surface,
+    VulkanFdProgramPublication VulkanGlesRenderer::publish_program_target(HostSurface& surface,
         std::shared_ptr<VulkanFdProgramAllocation> allocation,
         std::shared_ptr<VulkanFdSemaphore> written, bool inverted_vertical)
     {
@@ -4132,8 +4138,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         const HostRectangle damage { 0, 0, descriptor.width,
             descriptor.height };
         record_damage(target, damage);
-        static_cast<void>(surface.mark_gpu_write(damage));
-        return ready;
+        const auto generation = surface.mark_gpu_write(damage);
+        return { std::move(ready), target.incarnation, target.revision, generation };
     }
 #endif
 

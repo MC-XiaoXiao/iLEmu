@@ -12,6 +12,7 @@
 
 #include "foundation/host_file_pager.hpp"
 #include "kernel/kernel.hpp"
+#include "kernel/kevent_notifications.hpp"
 #include "kernel/task_syscall_counters.hpp"
 #include "bsd/security/extensions.hpp"
 #include "foundation/application_display.hpp"
@@ -1482,6 +1483,8 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
         std::lock_guard lock { shared_state_->mach_mutex };
         auto& events = shared_state_->process_kevent_states[process_.pid];
         ++events.exec_generation;
+        if (const auto& notifications = shared_state_->kevent_notifications)
+            notifications->note_process_change();
         if (events.exec_generation == 0U)
             events.exec_generation = 1U;
     }

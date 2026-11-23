@@ -94,8 +94,14 @@ public:
 
     Arm64State state;
 
+    void set_counter_source(std::function<std::uint64_t()> source)
+    {
+        counter_source_ = std::move(source);
+    }
     [[nodiscard]] std::uint64_t counter_ticks() const noexcept
     {
+        if (counter_source_)
+            return counter_source_();
         return VirtualClock::scale_ticks(
             execution_clock_ticks_, execution_frequency_, counter_frequency_);
     }
@@ -565,6 +571,7 @@ private:
     std::optional<std::uint64_t> active_fetch_bypass_;
     const std::uint32_t counter_frequency_;
     const std::uint32_t execution_frequency_;
+    std::function<std::uint64_t()> counter_source_;
     std::uint64_t executable_generation_;
     Dynarmic::ExclusiveMonitor monitor_ { 1 };
     Cpu64RunResult result_;
@@ -591,6 +598,10 @@ Cpu64::~Cpu64() = default;
 
 Arm64State& Cpu64::state() noexcept { return impl_->state; }
 const Arm64State& Cpu64::state() const noexcept { return impl_->state; }
+void Cpu64::set_counter_source(std::function<std::uint64_t()> source)
+{
+    impl_->set_counter_source(std::move(source));
+}
 std::uint64_t Cpu64::counter_ticks() const noexcept
 {
     return impl_->counter_ticks();

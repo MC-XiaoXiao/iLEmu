@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -69,6 +70,9 @@ public:
 
     [[nodiscard]] Arm64State& state() noexcept;
     [[nodiscard]] const Arm64State& state() const noexcept;
+    // A session can supply one monotonic hardware counter for all CPUs.
+    // An empty source derives the counter from deterministic execution time.
+    void set_counter_source(std::function<std::uint64_t()> source);
     [[nodiscard]] std::uint64_t counter_ticks() const noexcept;
     [[nodiscard]] std::uint64_t last_run_guest_ticks() const noexcept;
     [[nodiscard]] std::uint32_t counter_frequency() const noexcept;

@@ -65,6 +65,14 @@ public:
     [[nodiscard]] bool write_retained_surface_argb(
         const SurfaceStore::SharedPages& pages,
         std::span<const std::uint32_t> pixels, const HostRectangle& area);
+    [[nodiscard]] bool write_retained_surface_argb(
+        const SurfaceStore::SharedPages& pages,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations);
+    [[nodiscard]] bool write_retained_surface_argb(
+        const SurfaceStore::SharedPages& pages,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations, SurfaceStore::ArgbSource source);
     [[nodiscard]] kernel_iokit::display::MethodResult import_surface(
         AddressSpace64& memory, std::uint32_t pid, std::uint32_t connection,
         std::uint32_t id, std::uint32_t output_capacity);

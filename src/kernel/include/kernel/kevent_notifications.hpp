@@ -57,30 +57,41 @@ public:
         return note;
     }
 
+    [[nodiscard]] std::uint64_t generation() const { return generation_; }
+    void note_process_change() { ++generation_; }
+
     [[nodiscard]] bool has_vm_pressure_watches() const
     {
         return std::ranges::any_of(vm_pressure_,
             [](const auto& watch) { return !watch.expired(); });
     }
 
-    template <typename Footprint>
-    void update_vm_pressure(std::uint64_t total_pages, std::uint64_t resident_pages,
-        const Footprint& eligible_footprint)
+    [[nodiscard]] static bool under_vm_pressure(
+        std::uint64_t total_pages, std::uint64_t resident_pages)
     {
         // N51 uses the Darwin 13 jetsam pressure threshold without a device
-        // tree override. Track a notification per eligible task per episode.
+        // tree override.
         constexpr std::uint64_t delta_percent = 5;
         constexpr std::uint64_t pressure_percent = 15;
         const auto threshold = (pressure_percent / delta_percent) *
                                (total_pages * delta_percent / 100U);
         const auto available = total_pages - std::min(total_pages, resident_pages);
+        return total_pages != 0 && available <= threshold;
+    }
+
+    template <typename Footprint>
+    void update_vm_pressure(std::uint64_t total_pages, std::uint64_t resident_pages,
+        const Footprint& eligible_footprint)
+    {
+        // Track a notification per eligible task per episode.
+        const auto pressured = under_vm_pressure(total_pages, resident_pages);
         std::uint32_t candidate = 0;
         std::uint64_t largest = 0;
         for (const auto& watch : vm_pressure_) {
             const auto note = watch.lock();
             if (!note)
                 continue;
-            if (available > threshold || total_pages == 0) {
+            if (!pressured) {
                 note->notified = false;
             } else if (!note->notified) {
                 const auto footprint = eligible_footprint(note->pid);
@@ -92,6 +103,7 @@ public:
         }
         if (candidate == 0)
             return;
+        ++generation_;
         for (const auto& watch : vm_pressure_) {
             if (const auto note = watch.lock(); note && note->pid == candidate) {
                 note->notified = true;
@@ -106,7 +118,8 @@ public:
             if (const auto note = watch.lock(); note && note->pid == pid &&
                 note->number == number &&
                 note->pending < std::numeric_limits<std::int64_t>::max()) {
-                ++note->pending;
+                if (note->pending++ == 0)
+                    ++generation_;
             }
         }
     }
@@ -116,6 +129,8 @@ public:
         for (const auto& watch : filesystems_) {
             if (const auto note = watch.lock(); note &&
                 (note->interest == 0 || (note->interest & events) != 0)) {
+                if (note->pending == 0 && events != 0)
+                    ++generation_;
                 note->pending |= events;
             }
         }
@@ -125,6 +140,7 @@ private:
     std::vector<std::weak_ptr<Signal>> signals_;
     std::vector<std::weak_ptr<Filesystem>> filesystems_;
     std::vector<std::weak_ptr<VmPressure>> vm_pressure_;
+    std::uint64_t generation_ {};
 };
 
 } // namespace ilemu

@@ -38,6 +38,8 @@ namespace runtime_detail {
         void retire(std::uint32_t slot, Cpu64& cpu);
 
     private:
+        void apply_workqueue_policy(const Arm64ThreadStart& start);
+
         XnuScheduler& scheduler_;
         std::uint32_t pid_;
         std::int32_t task_priority_;

@@ -46,6 +46,7 @@ struct GlesProgramDraw {
     const GlesProgramState::Program* state { };
     bool depth_test { };
     bool depth_write { true };
+    bool dither_enabled { true };
     std::uint32_t depth_function { 0x0201U };
     float depth_clear { 1.0F };
     std::uint64_t depth_generation { };
@@ -118,6 +119,33 @@ public:
     // The render FIFO owns all subsequent calls and destruction on this
     // thread. Backends may retain thread-bound state between those calls.
     virtual void use_dedicated_thread() { }
+    // CPU input remains valid outside the scissor. When region is set, frame
+    // contains just that rectangle, in the target's CPU orientation.
+    [[nodiscard]] virtual bool readback_scissored(DisplayFrame& frame,
+        GlesRenderTargetKey key, const std::array<std::int32_t, 4>&,
+        std::optional<HostRectangle>& region)
+    {
+        region.reset();
+        return readback(frame, key);
+    }
+    // The full CPU frame remains available if the renderer's confirmed
+    // previous target contents have been replaced or evicted.
+    [[nodiscard]] virtual bool draw_cpu_frame(const DisplayFrame& frame,
+        GlesRenderTargetKey key, const GlesProgramDraw& program,
+        std::uint32_t mode, const GlesRasterState& state, std::uint64_t,
+        std::uint64_t)
+    {
+        return draw(frame, key, program, mode, state);
+    }
+};
+
+// Optional worker-side support for private targets with a reusable native image.
+class GlesPrivateTargetReuse {
+public:
+    virtual ~GlesPrivateTargetReuse() = default;
+    // A returned image owns its exact GL attachment until its draw consumes it.
+    [[nodiscard]] virtual std::shared_ptr<GlesProgramTarget> reusable_private_target(
+        const GlesRenderer&, const HostSurface&, bool inverted_vertical) = 0;
 };
 
 // A retained host-owned result is also a queue credit: completed readbacks
@@ -251,12 +279,39 @@ public:
         const GlesRasterState& state, std::size_t issuer,
         std::size_t& payload_bytes, bool read_target, bool native_target,
         const SurfaceStore& surfaces);
+    // A CPU-owned input remains available to the caller on a capacity wait.
+    // On success the prepared packet takes its pixels without copying them.
+    [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_cpu_draw(
+        DisplayFrame& frame, GlesRenderTargetKey target,
+        const GlesProgramDraw& program, std::uint32_t mode,
+        const GlesRasterState& state, std::size_t issuer,
+        const SurfaceStore& surfaces, std::uint64_t previous_sequence = 0);
+    // An immutable host image follows the same preparation credit as an owned input.
+    [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_cpu_draw(
+        const std::shared_ptr<const DisplayFrame>& frame, GlesRenderTargetKey target,
+        const GlesProgramDraw& program, std::uint32_t mode,
+        const GlesRasterState& state, std::size_t issuer,
+        const SurfaceStore& surfaces, std::uint64_t previous_sequence = 0);
+    // Pixel storage stays alive while the caller retains the prepared draw.
+    [[nodiscard]] static std::span<const std::uint32_t> cpu_draw_baseline(
+        const PreparedDraw& draw);
+    [[nodiscard]] static std::optional<HostRectangle> cpu_draw_readback_region(
+        const PreparedDraw& draw);
+    // Post-completion only. No later renderer access uses this CPU baseline.
+    [[nodiscard]] static std::vector<std::uint32_t> take_cpu_draw_baseline(
+        PreparedDraw& draw);
+    [[nodiscard]] static std::shared_ptr<const DisplayFrame> take_retained_cpu_draw_baseline(
+        PreparedDraw& draw);
     // Completes frozen texture/target pixels on the host worker. Repeated
     // admission returns the same ticket; no guest references cross this API.
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_input_readback(
         const std::shared_ptr<PreparedDraw>& draw,
         std::shared_ptr<GlesRenderer> renderer,
         std::shared_ptr<HostSurface> surface);
+    [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_input_readback(
+        const std::shared_ptr<PreparedDraw>& draw,
+        std::shared_ptr<GlesRenderer> renderer,
+        std::shared_ptr<HostSurface> surface, bool reuse_private_target);
     [[nodiscard]] bool inputs_ready(
         const std::shared_ptr<PreparedDraw>& draw) const;
     // Core-only, idempotent result consumption. Revisions come from the live
@@ -267,8 +322,10 @@ public:
         const std::shared_ptr<PreparedDraw>& draw) const;
     // Null means retry admission; an accepted prepared draw always returns its
     // same ticket on repeated observation, never publishes a second command.
+    enum class DrawOutput { Target, CpuFrame };
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_draw(
-        const std::shared_ptr<PreparedDraw>& draw);
+        const std::shared_ptr<PreparedDraw>& draw,
+        DrawOutput output = DrawOutput::Target);
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
     [[nodiscard]] std::vector<std::size_t> collect_errors();
@@ -286,6 +343,14 @@ public:
     [[nodiscard]] std::string_view name() const;
 
 private:
+    [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_draw_impl(
+        const DisplayFrame& frame, GlesRenderTargetKey target,
+        const GlesProgramDraw& program, std::uint32_t mode,
+        const GlesRasterState& state, std::size_t issuer,
+        std::size_t& payload_bytes, bool read_target, bool native_target,
+        const SurfaceStore& surfaces, std::vector<std::uint32_t>* owned_pixels,
+        std::uint64_t previous_sequence = 0,
+        std::shared_ptr<const DisplayFrame> retained_frame = {});
     struct State;
     explicit GlesProgramWorker(std::unique_ptr<State> state);
     std::unique_ptr<State> state_;

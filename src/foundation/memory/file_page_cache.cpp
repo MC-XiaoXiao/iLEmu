@@ -40,6 +40,7 @@ namespace {
     std::atomic<std::uint64_t> global_shared_write_tracking_epoch { };
     std::atomic<std::uint64_t> global_shared_execution_generation { };
     std::atomic<std::uint64_t> next_reservation_identity { 1 };
+    std::atomic<std::size_t> live_page_backings { };
 
     [[nodiscard]] int open_file_descriptor(const std::filesystem::path& path)
     {
@@ -1533,6 +1534,7 @@ GuestPageBacking::GuestPageBacking()
     : reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {
+    live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
 GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
@@ -1545,11 +1547,18 @@ GuestPageBacking::GuestPageBacking(const GuestPageBacking& other)
     reservation_identity_.store(
         next_reservation_identity.fetch_add(1, std::memory_order_relaxed),
         std::memory_order_release);
+    live_page_backings.fetch_add(1, std::memory_order_relaxed);
 }
 
 GuestPageBacking::~GuestPageBacking()
 {
     delete reservation_granules_.load(std::memory_order_relaxed);
+    live_page_backings.fetch_sub(1, std::memory_order_relaxed);
+}
+
+std::size_t GuestPageBacking::live_count() noexcept
+{
+    return live_page_backings.load(std::memory_order_relaxed);
 }
 
 void GuestPageBacking::mark_verified_code(
@@ -1767,11 +1776,11 @@ bool FilePageCache::Key::operator<(const Key& other) const
     // Compare their cheap offset first; retain every identity field for ties.
     return std::tie(file_offset, path, generation, generation_revision,
                content_identity, byte_count, immutable_snapshot, shared_vnode,
-               derived_immutable) <
+               derived_immutable, immutable_data_only) <
            std::tie(other.file_offset, other.path, other.generation,
                other.generation_revision, other.content_identity,
                other.byte_count, other.immutable_snapshot, other.shared_vnode,
-               other.derived_immutable);
+               other.derived_immutable, other.immutable_data_only);
 }
 
 void FilePageCache::touch_locked(std::map<Key, PageRecord>::iterator iterator)
@@ -1903,7 +1912,8 @@ FilePageCache::Key FilePageCache::file_page_key(const GuestFileBacking& mapping,
     return { mapping.cache_path, mapping.generation, mapping.generation_revision,
         mapping.content_identity, file_offset, byte_count,
         static_cast<bool>(mapping.immutable_snapshot) ||
-            static_cast<bool>(mapping.immutable_file_view), shared_vnode };
+            static_cast<bool>(mapping.immutable_file_view), shared_vnode,
+        false, mapping.immutable_data_only };
 }
 
 void FilePageCache::insert_page_locked(const Key& key,

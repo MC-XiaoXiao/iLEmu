@@ -93,6 +93,7 @@ EglFdProgramTarget::EglFdProgramTarget(
             static_cast<GLsizei>(descriptor.height), memory_, 0);
         check("bind external program image");
         wait_for_image(texture_, input_->export_ready_fd());
+        input_->mark_imported();
     } catch (...) {
         proc<PFNGLDELETEMEMORYOBJECTSEXTPROC>("glDeleteMemoryObjectsEXT")(
             1, &memory_);
@@ -104,8 +105,17 @@ EglFdProgramTarget::~EglFdProgramTarget()
     proc<PFNGLDELETEMEMORYOBJECTSEXTPROC>("glDeleteMemoryObjectsEXT")(
         1, &memory_);
 }
+std::shared_ptr<GlesProgramTarget> EglFdProgramTarget::reusable_input(
+    const GlesRenderer& renderer, const HostSurface& surface)
+{
+    if (!reusable_ || !input_->publication_current(renderer, surface))
+        return {};
+    pin_selected_ = true;
+    return input_;
+}
 bool EglFdProgramTarget::publish(DisplayFrame& frame)
 {
+    reusable_ = false;
     const auto semaphore = import_semaphore(input_->begin_publication());
     const GLenum layout = GL_LAYOUT_GENERAL_EXT;
     proc<PFNGLSIGNALSEMAPHOREEXTPROC>("glSignalSemaphoreEXT")(
@@ -117,6 +127,8 @@ bool EglFdProgramTarget::publish(DisplayFrame& frame)
     // This also orders subsequent GL writes without a CPU/GPU wait.
     wait_for_image(texture_, input_->publish());
     glFlush();
+    check("queue external program image reacquire");
+    reusable_ = true;
     frame.pixels.clear();
     frame.host_surface = input_->surface();
     return true;

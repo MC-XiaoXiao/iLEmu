@@ -40,6 +40,7 @@
 #include "mach/thread/policy.hpp"
 #include "mach/thread/state_server.hpp"
 #include "mach/transport/copyin_cleanup.hpp"
+#include "mach/transport/message_importance.hpp"
 #include "mach/transport/port_copyin.hpp"
 #include "mach/transport/port_copyout.hpp"
 #include "mach/transport/user_header.hpp"
@@ -652,6 +653,22 @@ namespace {
             return 0;
         }
 
+        // Darwin 13 takes a fixed port assertion at send time, including
+        // while waiting for queue capacity. The sender's later policy
+        // transitions do not change a message already copied into the kernel.
+        constexpr std::uint32_t send_no_importance = 0x0004'0000U;
+        if (state.darwin_version == DarwinGeneration::Ios7 &&
+            port->importance_receiver && (options & send_no_importance) == 0 &&
+            process.execution_policy->importance()->donating()) {
+            try {
+                message.importance = ipc::ImportanceAssertion::create(
+                    port->importance, {}, true);
+            } catch (const std::bad_alloc&) {
+                return return_unsent_message(state, memory, process.pid,
+                    address, message, send_no_buffer);
+            }
+        }
+
         const auto depth = state.mach_message_count_locked(message.destination);
         constexpr std::size_t kernel_queue_limit = 65'536;
         if (depth >= port->queue_limit &&
@@ -1000,7 +1017,7 @@ namespace {
     }
 
     std::optional<std::uint32_t> receive_message(KernelSharedState& state,
-        AddressSpace64& memory, std::uint32_t pid, std::uint32_t receive_name,
+        AddressSpace64& memory, const ProcessContext& process, std::uint32_t receive_name,
         std::uint64_t address, std::uint32_t capacity, std::uint32_t options,
         std::uint32_t timeout,
         KernelSharedState::MachReceiveWaiters::Ticket* ticket = nullptr,
@@ -1008,6 +1025,7 @@ namespace {
         std::vector<bsd::sandbox::AuditToken>* senders = nullptr)
     {
         using WaitState = KernelSharedState::MachReceiveWaiters::State;
+        const auto pid = process.pid;
         if (ticket) {
             if (ticket->state == WaitState::TooLarge)
                 return receive_large_status(
@@ -1135,8 +1153,16 @@ namespace {
             message.reply_object.reset();
             message.reply_right.reset();
         }
+        // LP64 Darwin 13 has no voucher right in its message header. The
+        // common legacy receive transaction rehomes the queued assertion and
+        // reports RAISEIMP, rolling it back if guest copyout fails.
+        std::optional<mach_transport::ReceiveImportance> importance;
+        if (message.importance)
+            importance.emplace(state, process, message, 0, received->bytes);
         if (!memory.copy_to_user(address, received->bytes))
             return finish(receive_invalid_data);
+        if (importance)
+            importance->commit();
         mappings.commit();
         const auto trailer =
             (options >> trailer_elements_shift) & trailer_elements_mask;
@@ -1169,7 +1195,7 @@ std::optional<std::uint32_t> Arm64DarwinKernel::receive_kevent_mach_message_lock
     const auto receive_options =
         (options & (option_receive | option_receive_large | trailer_mask)) |
         option_receive_timeout;
-    const auto result = receive_message(*shared_state_, memory_, process_->pid,
+    const auto result = receive_message(*shared_state_, memory_, *process_,
         receive_name, address, static_cast<std::uint32_t>(capacity),
         receive_options, 0, nullptr, &message_size, senders);
     return result == receive_timed_out ? std::nullopt : result;
@@ -1231,7 +1257,7 @@ std::optional<std::uint32_t> Arm64DarwinKernel::begin_mach_receive_locked(
     const auto name = static_cast<std::uint32_t>(args[4]);
     const auto capacity = static_cast<std::uint32_t>(args[3]);
     if (const auto result = receive_message(*shared_state_, memory_,
-            process_->pid, name, address, capacity, options, timeout,
+            *process_, name, address, capacity, options, timeout,
             nullptr, nullptr, senders))
         return *result;
 
@@ -1336,7 +1362,7 @@ void Arm64DarwinKernel::collect_ready_mach_messages_locked(
         if (ticket) {
             const auto& receive = ticket->receive;
             auto* senders = pid() == 1U ? &sandbox_audit_senders_[slot] : nullptr;
-            result = receive_message(*shared_state_, memory_, process_->pid,
+            result = receive_message(*shared_state_, memory_, *process_,
                 receive.receive_name, wait.address, receive.receive_size,
                 receive.options, 1, ticket, nullptr, senders);
         }

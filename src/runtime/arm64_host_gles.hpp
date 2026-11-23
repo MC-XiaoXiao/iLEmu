@@ -53,12 +53,12 @@ public:
         "_glUniform1i", "_glVertexAttribPointer", "_glEnableVertexAttribArray",
         "_glDrawArrays"
     };
-    static constexpr std::array<std::string_view, 15> extension_gl_symbols {
+    static constexpr std::array<std::string_view, 18> extension_gl_symbols {
         "_glDisableVertexAttribArray", "_glDrawElements", "_glBlendFunc",
         "_glUniform4fv", "_glUniformMatrix4fv", "_glBindAttribLocation",
         "_glFinishObjectAPPLE", "_glFenceSync", "_glIsSync", "_glDeleteSync",
         "_glClientWaitSync", "_glGetSynciv", "_glPixelStorei", "_glUniform2fv",
-        "_glUniform3fv"
+        "_glUniform3fv", "_glBlendColor", "_glUniformMatrix3fv", "_glUniform4f"
     };
 
     [[nodiscard]] bool install(AddressSpace64&, const Functions&, std::uint32_t slide,
@@ -89,7 +89,7 @@ private:
         DisableVertexAttribArray, DrawElements, BlendFunc,
         Uniform4fv, UniformMatrix4fv, BindAttribLocation,
         FinishObjectApple, FenceSync, IsSync, DeleteSync, ClientWaitSync, GetSyncIv,
-        PixelStore, Uniform2fv, Uniform3fv, Count };
+        PixelStore, Uniform2fv, Uniform3fv, BlendColor, UniformMatrix3fv, Uniform4f, Count };
     static constexpr auto entry_count = static_cast<std::size_t>(Entry::Count);
     static constexpr auto gl_count = static_cast<std::size_t>(Gl::Count);
     static constexpr auto fixed_gl_count = static_cast<std::size_t>(Gl::ActiveTexture);
@@ -104,6 +104,9 @@ private:
         std::shared_ptr<GlesDepth24Attachment> depth;
         std::shared_ptr<GlesStencil8Attachment> stencil;
         std::optional<SurfaceStore::SharedPages> iosurface;
+        std::weak_ptr<const DisplayFrame> resident_cpu_frame;
+        std::vector<std::uint64_t> resident_page_generations;
+        std::uint64_t resident_draw_sequence { };
         std::uint32_t width { }, height { }, internal_format { };
         bool inverted_vertical { };
         ~Storage();
@@ -165,8 +168,10 @@ private:
             { eagl_gli::context_priority, 1 },
         };
         std::array<bool, 4> color_mask { true, true, true, true };
+        std::array<float, 4> blend_constant {};
         std::uint32_t blend_source { gles_abi::one }, blend_destination { gles_abi::zero };
         bool blend_enabled { }, scissor { }, depth_mask { true };
+        bool dither_enabled { true };
     };
     struct SyncWaitResult { std::optional<std::uint32_t> result; };
     struct PendingHostCall {

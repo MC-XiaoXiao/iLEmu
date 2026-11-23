@@ -4,6 +4,8 @@
 #include "foundation/address_space64.hpp"
 #include "foundation/jit_page_table.hpp"
 
+#include <array>
+#include <bitset>
 #include <optional>
 #include <vector>
 
@@ -22,8 +24,13 @@ public:
             : owner_(owner)
             , lock_(owner.memory_.lock_mappings())
         {
+            owner_.memory_.mappings_->cpu_slice_active = true;
         }
-        ~Slice() { owner_.clear(); }
+        ~Slice()
+        {
+            owner_.clear();
+            owner_.memory_.mappings_->cpu_slice_active = false;
+        }
 
     private:
         Cpu64Memory& owner_;
@@ -75,11 +82,22 @@ private:
         std::uint64_t base;
         const GuestPageBacking* backing;
     };
+    struct ReadPage {
+        std::uint64_t index;
+        const AddressSpace64::Page* page;
+    };
+    static constexpr std::size_t read_cache_size = 64;
+    [[nodiscard]] bool read_single_page(std::uint64_t address,
+        std::span<std::byte> bytes);
+    void publish_page(std::size_t index, const AddressSpace64::Page& page,
+        MemoryPermission permissions, bool written);
     void publish(std::uint64_t address, std::size_t size, bool written);
     void clear();
     AddressSpace64& memory_;
     std::optional<PageTables> tables_;
     std::optional<CodePage> code_page_;
+    std::array<ReadPage, read_cache_size> read_pages_ { };
+    std::bitset<read_cache_size> cached_read_pages_;
 };
 
 } // namespace ilemu
