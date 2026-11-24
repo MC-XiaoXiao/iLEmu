@@ -285,6 +285,10 @@ private:
     template <bool ResidentOnly = false>
     [[nodiscard]] bool read_locked(std::uint64_t address,
         std::span<std::byte> data, bool verified = false) const;
+    void write_page_locked(std::uint64_t address, std::span<const std::byte> data,
+        PageMap& pages, Page* page, bool faulted, bool lock_backings);
+    void finish_write_locked(std::uint64_t start, std::uint64_t end,
+        bool shared_code_written);
     void write_locked(std::uint64_t address, std::span<const std::byte> data,
         bool lock_backings = true);
     [[nodiscard]] bool write_checked(std::uint64_t address,

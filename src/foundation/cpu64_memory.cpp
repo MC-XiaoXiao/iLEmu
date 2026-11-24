@@ -35,7 +35,6 @@ void Cpu64Memory::publish_page(std::size_t index,
     const AddressSpace64::Page& page, MemoryPermission permissions, bool written)
 {
     auto& [reads, writes, published] = *tables_;
-    auto* bytes = reinterpret_cast<std::uint8_t*>(page.backing->bytes.data());
     const bool readable = has_permission(permissions, MemoryPermission::Read);
     // The checked store already detached COW and revoked verified bytes.
     const bool writable = written && !page.file_cached &&
@@ -43,6 +42,21 @@ void Cpu64Memory::publish_page(std::size_t index,
         !has_permission(permissions, MemoryPermission::Execute);
     if (!readable && !writable)
         return;
+
+    auto* entry = reinterpret_cast<std::uint8_t*>(page.backing->bytes.data());
+    if constexpr (absolute_offset_page_table) {
+        const auto guest_base =
+            static_cast<std::uintptr_t>(index) * std::uintptr_t { AddressSpace64::page_size };
+        const auto bias = reinterpret_cast<std::uintptr_t>(entry) - guest_base;
+        // A zero bias collides with the missing-entry marker.
+        if (bias == 0) {
+            reads.set_entry(index, nullptr);
+            writes.set_entry(index, nullptr);
+            return;
+        }
+        entry = reinterpret_cast<std::uint8_t*>(bias);
+    }
+
     if (!reads.entries()[index] && !writes.entries()[index]) {
         try {
             published.push_back(index);
@@ -51,9 +65,9 @@ void Cpu64Memory::publish_page(std::size_t index,
         }
     }
     if (readable)
-        reads.set_entry(index, bytes);
+        reads.set_entry(index, entry);
     if (writable)
-        writes.set_entry(index, bytes);
+        writes.set_entry(index, entry);
 }
 
 void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)

@@ -477,10 +477,13 @@ struct PendingTimer {
 struct SocketReceiveQueue;
 
 struct SocketPairLifetime {
-    explicit SocketPairLifetime(std::uint32_t type = darwin::socket::stream)
-        : socket_type { type } {}
+    SocketPairLifetime(std::uint32_t type,
+        std::shared_ptr<std::atomic_uint64_t> generation)
+        : socket_type { type }
+        , io_generation { std::move(generation) } {}
 
     const std::uint32_t socket_type;
+    const std::shared_ptr<std::atomic_uint64_t> io_generation;
 
     std::array<std::atomic_bool, 2> read_open { true, true };
     std::array<std::atomic_bool, 2> write_open { true, true };
@@ -507,6 +510,9 @@ struct SocketPairOpenDescription {
             return;
         lifetime->read_open[side].store(false, std::memory_order_release);
         lifetime->write_open[side].store(false, std::memory_order_release);
+        // Discarding a transferred descriptor can close the last reference
+        // without a close syscall. Publish EOF after changing the open flags.
+        lifetime->io_generation->fetch_add(1, std::memory_order_release);
     }
 };
 
@@ -573,18 +579,6 @@ struct SocketPairEndpoint {
         }
     }
 };
-
-[[nodiscard]] inline std::pair<SocketPairEndpoint, SocketPairEndpoint>
-make_socket_pair_endpoints(std::uint32_t pair,
-    std::uint32_t type = darwin::socket::stream)
-{
-    auto lifetime = std::make_shared<SocketPairLifetime>(type);
-    return { SocketPairEndpoint { pair, 0,
-                 std::make_shared<SocketPairOpenDescription>(lifetime, 0) },
-        SocketPairEndpoint { pair, 1,
-            std::make_shared<SocketPairOpenDescription>(
-                std::move(lifetime), 1) } };
-}
 
 struct KernelSharedState {
     explicit KernelSharedState(DarwinVersion version = { },
@@ -1659,7 +1653,20 @@ struct KernelSharedState {
     bool shared_timer_deadline_cache_valid { };
     // Non-Mach readiness producers advance this generation at the mutation
     // boundary. Host socket notifications carry their own producer generation.
-    std::atomic_uint64_t io_event_generation { 1 };
+    const std::shared_ptr<std::atomic_uint64_t> io_event_generation =
+        std::make_shared<std::atomic_uint64_t>(1);
+
+    [[nodiscard]] std::pair<SocketPairEndpoint, SocketPairEndpoint>
+    make_socket_pair_endpoints(std::uint32_t pair,
+        std::uint32_t type = darwin::socket::stream) const
+    {
+        auto lifetime = std::make_shared<SocketPairLifetime>(type, io_event_generation);
+        return { SocketPairEndpoint { pair, 0,
+                     std::make_shared<SocketPairOpenDescription>(lifetime, 0) },
+            SocketPairEndpoint { pair, 1,
+                std::make_shared<SocketPairOpenDescription>(
+                    std::move(lifetime), 1) } };
+    }
 
     // The caller holds mach_mutex. Centralizing enqueue makes it impossible for
     // a new message source to publish data without also waking cached empty
@@ -1777,12 +1784,17 @@ struct KernelSharedState {
 
     void note_io_event_transition()
     {
-        io_event_generation.fetch_add(1, std::memory_order_release);
+        io_event_generation->fetch_add(1, std::memory_order_release);
+    }
+
+    [[nodiscard]] std::uint64_t guest_io_event_generation_snapshot() const
+    {
+        return io_event_generation->load(std::memory_order_acquire);
     }
 
     [[nodiscard]] std::uint64_t io_event_generation_snapshot() const
     {
-        return io_event_generation.load(std::memory_order_acquire) +
+        return guest_io_event_generation_snapshot() +
                HostSocketEvents::instance().generation() +
                guest_file_generation_registry->mutation_generation();
     }

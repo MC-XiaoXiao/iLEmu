@@ -211,6 +211,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 queue->ancillary.push_back(KernelSharedState::SocketAncillaryRecord {
                         ancillary_offset, std::move(transfers) });
             }
+            shared_state_->note_io_event_transition();
         }
         output_.write("[network] sendmsg pid=" +
                       std::to_string(process_.pid) + " fd=" +
@@ -218,7 +219,6 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                       " bytes=" + std::to_string(total) +
                       " control=" + std::to_string(control_size) +
                       " rights=" + std::to_string(transfer_count) + "\n");
-        shared_state_->note_io_event_transition();
         bsd_success(cpu, total);
         return;
     }
@@ -688,7 +688,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             return;
         }
         const auto pair = shared_state_->next_socket_pair++;
-        auto endpoints = make_socket_pair_endpoints(pair);
+        auto endpoints = shared_state_->make_socket_pair_endpoints(pair);
         endpoints.first.note_sender(process_.pid);
         endpoints.second.note_sender(listener->owner_pid);
         endpoints.first.peer_credentials = listener->credentials;
@@ -1467,7 +1467,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         file_status_flags_[*second] = darwin::open_flag::read_write;
         descriptor_flags_[*second] = 0;
         const auto pair = shared_state_->next_socket_pair++;
-        auto endpoints = make_socket_pair_endpoints(pair, registers[1]);
+        auto endpoints = shared_state_->make_socket_pair_endpoints(pair, registers[1]);
         endpoints.first.note_sender(process_.pid);
         endpoints.second.note_sender(process_.pid);
         socket_options_[*first] = std::make_shared<SocketOptions>();

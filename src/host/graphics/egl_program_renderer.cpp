@@ -264,9 +264,13 @@ namespace {
             std::unique_ptr<EglProgramTarget> shared_target;
         };
         struct Texture {
+            struct Level {
+                std::optional<std::uint64_t> revision;
+                std::size_t bytes { };
+            };
             GLuint object { };
-            std::map<std::uint32_t, std::uint64_t> revisions;
-            std::map<std::uint32_t, std::size_t> sizes;
+            std::map<std::uint32_t, Level> levels;
+            std::size_t bytes { };
             std::uint64_t last_used { };
         };
         class Binding {
@@ -881,9 +885,8 @@ namespace {
                     if (image.pixels().size() !=
                         static_cast<std::size_t>(image.width) * image.height)
                         return false;
-                    const auto previous = host.revisions.find(level);
-                    if (previous != host.revisions.end() &&
-                        previous->second == image.revision)
+                    auto& cached_level = host.levels.try_emplace(level).first->second;
+                    if (cached_level.revision == image.revision)
                         continue;
                     const auto* pixels = upload_pixels(image.pixels(),
                         texture_rgba_, image.width, image.height, false);
@@ -893,12 +896,13 @@ namespace {
                         static_cast<GLsizei>(image.height), 0, texture_format_,
                         GL_UNSIGNED_BYTE, pixels);
                     if (glGetError() != GL_NO_ERROR) {
-                        host.revisions.erase(level);
+                        cached_level.revision.reset();
                         return false;
                     }
-                    host.revisions[level] = image.revision;
-                    host.sizes[level] =
-                        image.pixels().size() * sizeof(std::uint32_t);
+                    const auto bytes = image.pixels().size() * sizeof(std::uint32_t);
+                    host.bytes = host.bytes - cached_level.bytes + bytes;
+                    texture_bytes_ = texture_bytes_ - cached_level.bytes + bytes;
+                    cached_level = { image.revision, bytes };
                 }
                 for (const auto parameter :
                     { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER,
@@ -1131,23 +1135,12 @@ namespace {
                 destroy(oldest->second);
                 targets_.erase(oldest);
             }
-            std::size_t bytes { };
-            for (const auto& [name, texture] : textures_) {
-                static_cast<void>(name);
-                for (const auto& [level, size] : texture.sizes) {
-                    static_cast<void>(level);
-                    bytes += size;
-                }
-            }
-            while (bytes > texture_budget && textures_.size() > 1U) {
+            while (texture_bytes_ > texture_budget && textures_.size() > 1U) {
                 const auto oldest = std::min_element(textures_.begin(),
                     textures_.end(), [](const auto& a, const auto& b) {
                         return a.second.last_used < b.second.last_used;
                     });
-                for (const auto& [level, size] : oldest->second.sizes) {
-                    static_cast<void>(level);
-                    bytes -= size;
-                }
+                texture_bytes_ -= oldest->second.bytes;
                 glDeleteTextures(1, &oldest->second.object);
                 textures_.erase(oldest);
             }
@@ -1277,6 +1270,7 @@ namespace {
         mutable std::mutex mutex_;
         std::map<std::uint32_t, Program> programs_;
         std::map<std::uint32_t, Texture> textures_;
+        std::size_t texture_bytes_ { };
         std::map<GlesRenderTargetKey, Target> targets_;
         std::array<GLint, 2> viewport_limit_ { };
         GlesProgramTarget::Api native_program_target_ {

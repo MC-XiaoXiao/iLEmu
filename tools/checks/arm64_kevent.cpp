@@ -3,15 +3,21 @@
 #include "foundation/cpu64.hpp"
 #include "foundation/output.hpp"
 #include "kernel/arm64_darwin_kernel.hpp"
+#include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_kernel_control_abi.hpp"
+#include "kernel/kernel_network.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "kernel/kevent_notifications.hpp"
 #include "kernel/kevent_wire.hpp"
 #include "mach/port/lifecycle.hpp"
+#include "network/darwin_network_abi.hpp"
+#include "network/darwin_socket_abi.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -33,6 +39,8 @@ constexpr auto output_address = first + 0x3000;
 constexpr auto timeout_address = first + 0x5000;
 constexpr auto pipe_bytes = first + 0x5010;
 constexpr auto filename_bytes = first + 0x5100;
+constexpr auto message_bytes = first + 0x5200;
+constexpr auto control_bytes = first + 0x5300;
 constexpr auto permissions = MemoryPermission::Read | MemoryPermission::Write;
 
 void require(bool condition, std::string_view message)
@@ -208,6 +216,139 @@ void check_native_fd(Fixture& f, const std::filesystem::path& volume)
     std::filesystem::remove(path);
 }
 
+void check_local_socket(Fixture& f)
+{
+    namespace socket = darwin::socket;
+    f.call(darwin::syscall::socket_pair, std::array<std::uint64_t, 4> {
+        socket::local, socket::stream, 0, pipe_bytes });
+    const auto sender = f.memory.read32(pipe_bytes).value();
+    const auto receiver = f.memory.read32(pipe_bytes + 4).value();
+    const auto queue = f.queue();
+    f.add(queue, { receiver, filter_read, event_add | event_clear });
+    f.expect_empty(queue);
+
+    require(f.call(4, std::array<std::uint64_t, 3> { sender, pipe_bytes, 1 }) == 1,
+        "write to cached empty local socket");
+    require(f.kevent(queue, {}, 1) == 1 && f.event().data == 1,
+        "local stream data invalidates an empty scan");
+    f.expect_empty(queue);
+    require(f.call(3, std::array<std::uint64_t, 3> { receiver, pipe_bytes, 1 }) == 1,
+        "drain local stream data");
+    f.expect_empty(queue);
+
+    const std::array<std::byte, socket::arm64_message::size> header {};
+    require(f.memory.copy_in(message_bytes, header) &&
+        f.memory.write64(message_bytes + socket::arm64_message::control_offset, control_bytes) &&
+        f.memory.write32(message_bytes + socket::arm64_message::control_length_offset, 16) &&
+        f.memory.write32(control_bytes, 16) &&
+        f.memory.write32(control_bytes + 4, socket::option_level) &&
+        f.memory.write32(control_bytes + 8, 1) &&
+        f.memory.write32(control_bytes + 12, 1), "write a control-only SCM_RIGHTS message");
+    require(f.call(28, std::array<std::uint64_t, 3> { sender, message_bytes, 0 }) == 0,
+        "send the control-only message");
+    require(f.kevent(queue, {}, 1) == 1 && f.event().data == 0 &&
+        (f.event().flags & event_end_of_file) == 0,
+        "control-only data invalidates an empty scan");
+    f.call(6, std::array<std::uint64_t, 1> { receiver });
+    f.call(6, std::array<std::uint64_t, 1> { sender });
+    f.expect_empty(queue);
+
+    const auto reader = f.call(42);
+    const auto writer = f.cpu.state().x[1];
+    f.add(queue, { reader, filter_read, event_add | event_clear });
+    AddressSpace64 child_memory;
+    auto child = f.kernel.fork_process(child_memory, 122, Arm64ForkKind::Fork);
+    require(child.kernel != nullptr, "inherit the pipe descriptors");
+    f.call(6, std::array { writer });
+    f.expect_empty(queue);
+    child.kernel.reset();
+    require(f.kevent(queue, {}, 1) == 1 && (f.event().flags & event_end_of_file) != 0,
+        "releasing the final writer without close publishes EOF");
+    f.call(6, std::array { reader });
+}
+
+void check_local_listener(Fixture& f)
+{
+    namespace socket = darwin::socket;
+    constexpr char path[] = "/private/var/kevent-check.sock";
+    constexpr auto address_size = 2 + sizeof(path);
+    std::array<std::byte, address_size> address {
+        static_cast<std::byte>(address_size), static_cast<std::byte>(socket::local)
+    };
+    std::ranges::copy(std::as_bytes(std::span { path }), address.begin() + 2);
+    require(f.memory.copy_in(filename_bytes, address), "write local socket pathname");
+    const auto listener = f.call(97, std::array<std::uint64_t, 3> {
+        socket::local, socket::stream, 0 });
+    const auto queue = f.queue();
+    f.add(queue, { listener, filter_read, event_add | event_clear });
+    f.expect_empty(queue);
+    f.call(104, std::array<std::uint64_t, 3> { listener, filename_bytes, address.size() });
+    f.call(darwin::syscall::listen, std::array<std::uint64_t, 2> { listener, 4 });
+    f.expect_empty(queue);
+
+    const auto client = f.call(97, std::array<std::uint64_t, 3> {
+        socket::local, socket::stream, 0 });
+    f.call(98, std::array<std::uint64_t, 3> { client, filename_bytes, address.size() });
+    require(f.kevent(queue, {}, 1) == 1 && f.event().data == 1,
+        "local connection invalidates an empty listener scan");
+    const auto accepted = f.call(30, std::array<std::uint64_t, 3> { listener, 0, 0 });
+    f.call(6, std::array { accepted });
+    f.expect_empty(queue);
+    f.call(6, std::array { client });
+    f.call(6, std::array { listener });
+}
+
+void check_system_events(Fixture& f)
+{
+    namespace control = darwin::kernel_control;
+    namespace net = darwin::network;
+    namespace socket = darwin::socket;
+    constexpr auto set_event_filter = 0x800c6502U;
+    constexpr auto event_code_offset = 20U;
+    const auto fd = f.call(97, std::array<std::uint64_t, 3> {
+        control::protocol_family_system, socket::raw, control::protocol_event });
+    const auto queue = f.queue();
+    f.add(queue, { fd, filter_read, event_add | event_clear });
+    f.expect_empty(queue);
+
+    const auto set_filter = [&](std::uint32_t subclass) {
+        const std::array filter { net::kernel_event_vendor_apple,
+            net::kernel_event_network_class, subclass };
+        require(f.memory.copy_in(control_bytes, std::as_bytes(std::span { filter })),
+            "write system event filter");
+        f.call(darwin::syscall::ioctl,
+            std::array<std::uint64_t, 3> { fd, set_event_filter, control_bytes });
+    };
+    const auto post = [&](std::uint32_t code) {
+        const std::lock_guard lock { f.shared->socket_mutex };
+        kernel_network::post_kernel_event_locked(*f.shared,
+            net::kernel_event_network_class, net::kernel_event_data_link_subclass,
+            code, {});
+    };
+    set_filter(net::kernel_event_inet_subclass);
+    post(net::kernel_event_link_off);
+    f.expect_empty(queue);
+    set_filter(net::kernel_event_data_link_subclass);
+    f.expect_empty(queue);
+
+    post(net::kernel_event_link_on);
+    require(f.kevent(queue, {}, 1) == 1 && f.event().ident == fd &&
+        f.event().data == static_cast<std::int64_t>(net::kernel_event_header_size),
+        "publishing a matching system event invalidates an empty scan");
+    f.expect_empty(queue);
+    const auto receive = [&](std::uint32_t flags) {
+        require(f.call(darwin::syscall::receive_from, std::array<std::uint64_t, 6> {
+                fd, message_bytes, net::kernel_event_header_size,
+                flags | socket::message_dont_wait, 0, 0 }) == net::kernel_event_header_size &&
+            f.memory.read32(message_bytes + event_code_offset) == net::kernel_event_link_on,
+            "peek and receive return only the event posted under the matching filter");
+    };
+    receive(socket::message_peek);
+    receive(0);
+    f.expect_empty(queue);
+    f.call(6, std::array { fd });
+}
+
 void check_process(Fixture& f)
 {
     AddressSpace64 child_memory;
@@ -311,10 +452,17 @@ void check_mach(Fixture& f)
 int main()
 {
     const std::filesystem::path volume { ILEMU_KEVENT_VOLUME };
-    std::filesystem::create_directories(volume);
+    std::filesystem::create_directories(volume / "private/etc");
+    std::filesystem::create_directories(volume / "private/var");
+    std::ofstream { volume / "private/etc/fstab" }
+        << "/dev/disk0s1s2 /private/var hfs rw 0 2\n";
     Fixture fixture { volume };
+    fixture.shared->mounts.push_back({ "hfs", "/private/var", "/dev/disk0s1s2", 0 });
     check_mixed(fixture);
     check_native_fd(fixture, volume);
+    check_local_socket(fixture);
+    check_local_listener(fixture);
+    check_system_events(fixture);
     check_process(fixture);
     check_mach(fixture);
     std::cout << "ARM64 kqueue negative cache checks passed\n";

@@ -866,7 +866,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         file_status_flags_[*write_fd] = darwin::open_flag::write_only;
         descriptor_flags_[*write_fd] = 0;
         const auto pair = shared_state_->next_socket_pair++;
-        auto endpoints = make_socket_pair_endpoints(pair);
+        auto endpoints = shared_state_->make_socket_pair_endpoints(pair);
         socket_pair_endpoints_[*read_fd] = std::move(endpoints.first);
         socket_pair_endpoints_[*write_fd] = std::move(endpoints.second);
         output_.write("[network] pipe pid=" + std::to_string(process_.pid) +

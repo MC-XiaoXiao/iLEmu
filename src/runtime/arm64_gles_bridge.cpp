@@ -376,6 +376,11 @@ bool Arm64GlesBridge::waiting_for_host(std::uint32_t thread) const
     return host_ && host_->waiting_for_host(thread);
 }
 
+bool Arm64GlesBridge::has_pending_host_call() const
+{
+    return host_ && host_->has_pending_host_call();
+}
+
 std::vector<std::uint32_t> Arm64GlesBridge::complete_host_calls()
 {
     return host_ ? host_->complete_host_calls() : std::vector<std::uint32_t> { };

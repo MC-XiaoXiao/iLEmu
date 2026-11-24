@@ -344,8 +344,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::send_socket_message(
             throw;
         }
         endpoint.note_sender(process_->pid);
+        shared_state_->note_io_event_transition();
     }
-    shared_state_->note_io_event_transition();
     output_.write("[network] arm64 sendmsg pid=" + std::to_string(process_->pid) +
         " bytes=" + std::to_string(bytes.size()) + " rights=" + std::to_string(rights) + "\n");
     return { .first = bytes.size() };

@@ -366,7 +366,7 @@ private:
         std::uint64_t generation { };
     };
     [[nodiscard]] std::optional<SocketReady> socket_kevent_ready(
-        int fd, bool read) const;
+        const NetworkSocket& socket, bool read) const;
     ReturnValue socket_pair(const Arguments& args);
     ReturnValue local_bind_or_connect(NetworkSocket& socket, int fd,
         bool binding, std::vector<std::byte> address);

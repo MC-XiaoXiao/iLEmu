@@ -241,12 +241,8 @@ std::uint32_t Arm64DarwinKernel::check_socket_endpoint_locked(const NetworkSocke
 }
 
 std::optional<Arm64DarwinKernel::SocketReady>
-Arm64DarwinKernel::socket_kevent_ready(int fd, bool read) const
+Arm64DarwinKernel::socket_kevent_ready(const NetworkSocket& socket, bool read) const
 {
-    const auto found = sockets_.find(fd);
-    if (found == sockets_.end())
-        return std::nullopt;
-    const auto& socket = *found->second.socket;
     if (socket.system_events) {
         const std::lock_guard lock { shared_state_->socket_mutex };
         const auto* event = read ? next_kernel_event(*shared_state_, *socket.system_events) : nullptr;
@@ -340,7 +336,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::socket_pair(
         std::lock_guard lock { shared_state_->socket_mutex };
         pair = shared_state_->next_socket_pair++;
     }
-    auto endpoints = make_socket_pair_endpoints(pair, type);
+    auto endpoints = shared_state_->make_socket_pair_endpoints(pair, type);
     auto make_socket = [&](SocketPairEndpoint endpoint) {
         endpoint.note_sender(process_->pid);
         if (type == socket_abi::stream) {
@@ -383,7 +379,7 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::pipe()
     try {
         const std::lock_guard lock { shared_state_->socket_mutex };
         auto [read_end, write_end] =
-            make_socket_pair_endpoints(shared_state_->next_socket_pair++);
+            shared_state_->make_socket_pair_endpoints(shared_state_->next_socket_pair++);
         read_end.shutdown_write();
         write_end.shutdown_read();
         const auto endpoint = [](SocketPairEndpoint value, std::uint32_t access) {
@@ -894,7 +890,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::local_bind_or_connect(
     if (socket.unix_listener && socket.unix_listener->queue_limit != 0)
         return ReturnValue::failure(error::not_supported);
 
-    auto endpoints = make_socket_pair_endpoints(shared_state_->next_socket_pair++);
+    auto endpoints = shared_state_->make_socket_pair_endpoints(
+        shared_state_->next_socket_pair++);
     endpoints.first.note_sender(process_->pid);
     endpoints.second.note_sender(listener->owner_pid);
     endpoints.first.peer_credentials = listener->credentials;

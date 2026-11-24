@@ -60,8 +60,13 @@ void check_private_pages()
         write_word(memory, base, 21);
         require(read_word(memory, base) == 21, "cached node must observe COW replacement");
         if (memory.read_table()) {
-            const auto* mapped = static_cast<const std::byte*>(memory.read_table()[index]);
-            require(mapped && *mapped == std::byte { 21 },
+            const auto* entry = memory.read_table()[index];
+            require(entry, "private page must publish read access");
+            auto address = reinterpret_cast<std::uintptr_t>(entry);
+            if constexpr (Cpu64Memory::absolute_offset_page_table)
+                address += static_cast<std::uintptr_t>(base);
+            const auto* mapped = reinterpret_cast<const std::byte*>(address);
+            require(*mapped == std::byte { 21 },
                 "direct read table must also observe COW replacement");
         }
         require(read_word(memory, base + page_size) == 0, "read demand-zero page");
@@ -136,6 +141,91 @@ void check_vfork_page_replacement()
     }
 }
 
+void check_exclusive_writes()
+{
+    AddressSpace64 space;
+    require(space.map(base, 3 * page_size, writable), "map exclusive pages");
+    require(space.write64(base, 15), "populate first exclusive page");
+    auto sibling = space.clone();
+    Cpu64Memory memory { space };
+    const auto exchange = [&](std::uint64_t address, std::uint64_t expected,
+                              std::uint64_t desired) {
+        return memory.write_exclusive(address, std::as_bytes(std::span { &expected, 1 }),
+            std::as_bytes(std::span { &desired, 1 }));
+    };
+    const auto boundary = base + 2 * page_size - 4;
+    const std::array<std::byte, 8> zero {};
+    std::array<std::byte, 8> desired {};
+    desired.fill(std::byte { 0x72 });
+
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(read_word(memory, base) == 15, "cache exclusive COW page");
+        require(!exchange(base, 14, 29), "reject mismatched exclusive write");
+        require(read_word(memory, base) == 15, "mismatched exclusive write preserves bytes");
+        require(exchange(base, 15, 29), "update exclusive COW page");
+        require(read_word(memory, base) == 29, "cached page observes exclusive COW replacement");
+
+        const auto before = space.task_vm_events().snapshot();
+        if (memory.write_table()) {
+            const auto index = base / page_size;
+            require(memory.write_table()[index] &&
+                    memory.write_table()[index] == memory.read_table()[index],
+                "private exclusive write must publish matching read and write entries");
+        }
+        {
+            const TaskVmEvents::Scope events { &space.task_vm_events() };
+            require(!exchange(base, 15, 33), "reject mismatch after exclusive page publication");
+            require(read_word(memory, base) == 29, "hot exclusive mismatch must preserve bytes");
+            require(exchange(base, 29, 33), "write using a previously published exclusive page");
+        }
+        require(read_word(memory, base) == 33, "hot exclusive write must update bytes");
+        const auto after = space.task_vm_events().snapshot();
+        require(before.faults == after.faults && before.pageins == after.pageins &&
+                before.cow_faults == after.cow_faults,
+            "resident private exclusive writes must not charge VM faults");
+
+        const auto demand_zero = base + page_size;
+        require(!exchange(demand_zero, 1, 41), "reject mismatched demand-zero write");
+        require(exchange(demand_zero, 0, 41), "allocate a page on a matching demand-zero write");
+        require(read_word(memory, demand_zero) == 41, "read allocated exclusive page");
+
+        auto expected = zero;
+        expected.back() = std::byte { 1 };
+        require(!memory.write_exclusive(boundary, expected, desired),
+            "reject a split write when its second page mismatches");
+        std::array<std::byte, 8> actual {};
+        require(memory.read(boundary, actual, read_only) && actual == zero,
+            "rejected split write preserves both pages");
+        require(memory.write_exclusive(boundary, zero, desired), "write across a page boundary");
+        require(memory.read(boundary, actual, read_only) && actual == desired,
+            "matching split write updates both pages");
+    }
+    require(sibling->read64(base) == 15, "exclusive COW preserves the sibling page");
+    if (memory.write_table()) {
+        const auto index = base / page_size;
+        require(!memory.write_table()[index] && !memory.read_table()[index],
+            "ending a slice must retire both exclusive page entries");
+    }
+    require(space.protect(base, page_size, read_only),
+        "revoke permission on the formerly published exclusive page");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(!exchange(base, 33, 44), "reject exclusive write after permission revocation");
+        require(read_word(memory, base) == 33, "denied exclusive write must preserve bytes");
+    }
+    require(space.protect(base + 2 * page_size, page_size, read_only),
+        "revoke write permission on the second page");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(!memory.write_exclusive(boundary, desired, zero),
+            "reject a split write when its second page is read-only");
+        std::array<std::byte, 8> actual {};
+        require(memory.read(boundary, actual, read_only) && actual == desired,
+            "denied split write preserves both pages");
+    }
+}
+
 void check_file_backed_pages()
 {
     const auto close_file = [](std::FILE* file) { std::fclose(file); };
@@ -184,6 +274,11 @@ void check_external_aliases()
     std::thread writer { [&] { require(alias.write64(base, 29), "write through external alias"); } };
     writer.join();
     require(read_word(memory, base) == 29, "cached page must observe external writes");
+    const std::uint64_t expected = 29;
+    const std::uint64_t desired = 31;
+    require(memory.write_exclusive(base, std::as_bytes(std::span { &expected, 1 }),
+                std::as_bytes(std::span { &desired, 1 })) && alias.read64(base) == desired,
+        "exclusive write updates the externally writable backing");
 }
 
 void check_fork_shared_pages()
@@ -276,6 +371,7 @@ int main(int argc, char** argv)
 {
     check_private_pages();
     check_vfork_page_replacement();
+    check_exclusive_writes();
     check_file_backed_pages();
     check_external_aliases();
     check_fork_shared_pages();

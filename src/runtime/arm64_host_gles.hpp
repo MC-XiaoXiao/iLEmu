@@ -68,6 +68,7 @@ public:
         bool gpu_denied = false, KernelSharedState* = nullptr);
     void forget_thread(std::uint32_t thread);
     [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;
+    [[nodiscard]] bool has_pending_host_call() const { return host_call_.has_value(); }
     [[nodiscard]] std::vector<std::uint32_t> complete_host_calls();
     [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts() const;
 
@@ -107,6 +108,7 @@ private:
         std::weak_ptr<const DisplayFrame> resident_cpu_frame;
         std::vector<std::uint64_t> resident_page_generations;
         std::uint64_t resident_draw_sequence { };
+        std::uint64_t sampled_cpu_generation { }, sampled_level_revision { };
         std::uint32_t width { }, height { }, internal_format { };
         bool inverted_vertical { };
         ~Storage();

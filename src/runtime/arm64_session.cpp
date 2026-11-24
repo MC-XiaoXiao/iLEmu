@@ -305,7 +305,7 @@ namespace {
             std::optional<XnuThreadId> preferred = std::nullopt);
         void wake_process(std::uint32_t pid, Arm64Process& process,
             std::uint64_t timestamp);
-        void poll_host_graphics(std::uint32_t pid, Arm64Process& process);
+        bool poll_host_graphics(std::uint32_t pid, Arm64Process& process);
         void clear_cpu_limits(std::uint32_t pid);
         std::size_t resident_guest_pages() const;
         void update_vm_pressure_locked(std::uint64_t now);
@@ -357,6 +357,8 @@ namespace {
         std::uint64_t host_idle_fraction_ { };
         std::optional<std::chrono::steady_clock::time_point> next_wait_poll_;
         std::uint64_t observed_gles_completion_ { };
+        // Retain a task until its ticket completes, even if its thread exits.
+        std::vector<std::uint32_t> gles_waiting_tasks_;
         std::shared_ptr<PendingMachReceiveWakes> pending_mach_receive_wakes_;
         std::vector<std::uint32_t> ready_mach_receive_tasks_;
         std::optional<RealtimePacer> realtime_pacer_;
@@ -587,15 +589,18 @@ namespace {
             if (pending_mach_receive_wakes_->take(ready_mach_receive_tasks_))
                 poll_all = true;
         }
-        if (realtime_pacer_ && scheduler_.host_await_count()) {
+        if (!gles_waiting_tasks_.empty()) {
             // Sample before polling so a completion arriving during the scan
             // is visible on the next slice. A full scan already visits GLES.
             const auto epoch = gles_completion_generation();
             if (epoch != observed_gles_completion_) {
                 observed_gles_completion_ = epoch;
                 if (!poll_all) {
-                    for (auto& [pid, process] : processes_)
-                        poll_host_graphics(pid, *process);
+                    std::erase_if(gles_waiting_tasks_, [&](std::uint32_t pid) {
+                        const auto process = processes_.find(pid);
+                        return process == processes_.end() ||
+                            !poll_host_graphics(pid, *process->second);
+                    });
                 }
             }
         }
@@ -656,16 +661,18 @@ namespace {
         }
     }
 
-    void Arm64Session::poll_host_graphics(std::uint32_t pid, Arm64Process& process)
+    bool Arm64Session::poll_host_graphics(std::uint32_t pid, Arm64Process& process)
     {
         for (const auto slot : process.gles.complete_host_calls())
             static_cast<void>(scheduler_.make_runnable({ pid, slot }));
+        return process.gles.has_pending_host_call();
     }
 
     void Arm64Session::wake_process(std::uint32_t pid, Arm64Process& process,
         std::uint64_t timestamp)
     {
-        poll_host_graphics(pid, process);
+        if (process.gles.has_pending_host_call() && !poll_host_graphics(pid, process))
+            std::erase(gles_waiting_tasks_, pid);
         for (const auto& wake : process.kernel->collect_ready_threads(timestamp)) {
             const XnuThreadId thread { pid, wake.slot };
             if (!scheduler_.contains(thread))
@@ -1203,6 +1210,7 @@ namespace {
     void Arm64Session::retire_exited_process(
         std::uint32_t pid, Arm64Process& process)
     {
+        std::erase(gles_waiting_tasks_, pid);
         auto& kernel = *process.kernel;
         shared_->arm64_display->retire_process(pid);
         kernel_iokit::hid::retire_arm64_input(*shared_, pid);
@@ -1267,6 +1275,7 @@ namespace {
         parent.public_api.reset();
         parent.public_read_sources.clear();
         parent.memory->replace_contents(*memory);
+        std::erase(gles_waiting_tasks_, caller.process);
         parent.gles = { };
         shared_->arm64_display->retire_process(caller.process);
         kernel_iokit::hid::retire_arm64_input(*shared_, caller.process);
@@ -1417,8 +1426,17 @@ namespace {
             defer_time ? XnuTimeAccounting::Deferred : XnuTimeAccounting::Advance);
         // The first poll of a GL continuation submits its worker ticket.
         // Start it as soon as the guest thread is parked.
-        if (realtime_pacer_ && completion == XnuSliceCompletion::HostAwait)
-            poll_host_graphics(pid, process);
+        if (realtime_pacer_ && completion == XnuSliceCompletion::HostAwait) {
+            // Keep the same task order as a full scan when several calls finish.
+            const auto pending = std::ranges::lower_bound(gles_waiting_tasks_, pid);
+            const bool tracked = pending != gles_waiting_tasks_.end() && *pending == pid;
+            if (poll_host_graphics(pid, process)) {
+                if (!tracked)
+                    gles_waiting_tasks_.insert(pending, pid);
+            } else if (tracked) {
+                gles_waiting_tasks_.erase(pending);
+            }
+        }
         if (multicore && !realtime_pacer_)
             scheduler_.synchronize_time(execution_clock_);
         if (thread_exited) {

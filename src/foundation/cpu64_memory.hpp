@@ -16,6 +16,12 @@ namespace ilemu {
 class Cpu64Memory {
 public:
     static constexpr unsigned address_bits = 33;
+#if defined(__x86_64__) || defined(_M_X64)
+    static constexpr bool absolute_offset_page_table =
+        sizeof(std::uintptr_t) == sizeof(std::uint64_t);
+#else
+    static constexpr bool absolute_offset_page_table = false;
+#endif
     explicit Cpu64Memory(AddressSpace64& memory);
 
     class Slice {

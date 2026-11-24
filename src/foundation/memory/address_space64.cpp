@@ -1319,6 +1319,43 @@ bool AddressSpace64::read_locked(
     return true;
 }
 
+void AddressSpace64::write_page_locked(std::uint64_t address,
+    std::span<const std::byte> data, PageMap& pages, Page* page,
+    bool faulted, bool lock_backings)
+{
+    if (!page) {
+        page = allocate_page_locked(page_base(address), pages);
+    } else if (page->file_cached ||
+               (!page->shared_writable && page->backing.use_count() > 1)) {
+        detach_page(*page, faulted);
+    }
+    auto& backing = *page->backing;
+    const auto lock = backing.lock_instruction_write(
+        page->shared_writable && lock_backings);
+    const auto offset = static_cast<std::uint32_t>(address & page_mask);
+    backing.invalidate_verified_code();
+    std::copy_n(data.data(), data.size(), backing.bytes.data() + offset);
+    if (page->shared_writable) {
+        backing.invalidate_reservation_identity(offset, data.size());
+        backing.mark_shared_write();
+    }
+}
+
+void AddressSpace64::finish_write_locked(
+    std::uint64_t start, std::uint64_t end, bool shared_code_written)
+{
+    if (shared_code_written)
+        shared_executable_generation_.fetch_add(1, std::memory_order_release);
+    else if (mappings_->map.overlaps(start, end, MemoryPermission::Execute)) {
+        // A code write also revokes verification for the entire backing page.
+        const auto page_end = round_up(end, page_size);
+        if (page_end)
+            invalidate_executable(ExecutableRange { page_base(start), *page_end });
+        else
+            invalidate_executable();
+    }
+}
+
 void AddressSpace64::write_locked(
     std::uint64_t address, std::span<const std::byte> data, bool lock_backings)
 {
@@ -1331,36 +1368,12 @@ void AddressSpace64::write_locked(
         auto& pages = shared ? shared->resident : mappings_->pages;
         bool faulted = false;
         auto* page = find_or_fault_page_locked(base, pages, &faulted);
-        if (!page) {
-            page = allocate_page_locked(base, pages);
-        } else if (page->file_cached ||
-                   (!page->shared_writable && page->backing.use_count() > 1)) {
-            detach_page(*page, faulted);
-        }
-        auto& backing = *page->backing;
-        const auto lock = backing.lock_instruction_write(
-            page->shared_writable && lock_backings);
-        const auto offset = static_cast<std::uint32_t>(address & page_mask);
-        backing.invalidate_verified_code();
-        std::copy_n(data.data(), count, backing.bytes.data() + offset);
-        if (page->shared_writable) {
-            backing.invalidate_reservation_identity(offset, count);
-            backing.mark_shared_write();
-        }
+        write_page_locked(address, data.first(count), pages, page, faulted, lock_backings);
         shared_code_written |= shared && shared->executable;
         data = data.subspan(count);
         address += count;
     }
-    if (shared_code_written)
-        shared_executable_generation_.fetch_add(1, std::memory_order_release);
-    else if (mappings_->map.overlaps(start, address, MemoryPermission::Execute)) {
-        // A code write also revokes verification for the entire backing page.
-        const auto end = round_up(address, page_size);
-        if (end)
-            invalidate_executable(ExecutableRange { page_base(start), *end });
-        else
-            invalidate_executable();
-    }
+    finish_write_locked(start, address, shared_code_written);
 }
 
 bool AddressSpace64::write_checked(std::uint64_t address,
@@ -1537,6 +1550,35 @@ bool AddressSpace64::compare_exchange_locked(std::uint64_t address,
     }
     const auto shared_lock = lock_shared_pages();
 
+    const auto matches = [](const Page* page, std::uint64_t start,
+                             std::span<const std::byte> bytes) {
+        if (page)
+            return std::equal(bytes.begin(), bytes.end(),
+                page->backing->bytes.data() + (start & page_mask));
+        return std::ranges::all_of(bytes,
+            [](std::byte byte) { return byte == std::byte { }; });
+    };
+
+    if (page_chunk(address, expected.size()) == expected.size()) {
+        const auto base = page_base(address);
+        auto* shared = shared_pages_locked(base);
+        auto& pages = shared ? shared->resident : mappings_->pages;
+        auto* page = find_or_fault_page_locked(base, pages);
+        // Keep an externally writable backing alive even if the write detaches it.
+        const auto alias = page && page->may_have_external_writers()
+                               ? page->backing
+                               : nullptr;
+        const auto backing_lock = alias ? alias->lock_instruction_write()
+                                        : std::unique_lock<std::shared_mutex> { };
+        if (!matches(page, address, expected))
+            return false;
+        // Any file fault occurred during comparison. Account for COW as a write fault.
+        write_page_locked(address, desired, pages, page, /*faulted=*/false,
+            /*lock_backings=*/false);
+        finish_write_locked(address, address + desired.size(), shared && shared->executable);
+        return true;
+    }
+
     // Independent mappings may share physical storage at different virtual
     // addresses. Acquire each distinct alias's physical lock in pointer order
     // and hold it across comparison and publication.
@@ -1559,17 +1601,9 @@ bool AddressSpace64::compare_exchange_locked(std::uint64_t address,
     const auto start = address;
     while (!expected.empty()) {
         const auto count = page_chunk(address, expected.size());
-        const auto chunk = expected.first(count);
         const auto* page = find_or_fault_page_locked(page_base(address));
-        if (page) {
-            const auto* bytes =
-                page->backing->bytes.data() + (address & page_mask);
-            if (!std::equal(chunk.begin(), chunk.end(), bytes))
-                return false;
-        } else if (std::ranges::any_of(chunk,
-                       [](std::byte byte) { return byte != std::byte { }; })) {
+        if (!matches(page, address, expected.first(count)))
             return false;
-        }
         expected = expected.subspan(count);
         address += count;
     }

@@ -717,7 +717,7 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
 {
     if (!texture.storage || !texture.storage->target)
         return false;
-    const auto& image = *texture.storage;
+    auto& image = *texture.storage;
     auto& resources = group.sampled_textures;
     resources.ensure_texture(texture.name);
     auto& destination = *resources.texture(texture.name);
@@ -740,8 +740,19 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
             // A newer CPU write supersedes the native image. Capture the
             // current bottom-up texels while holding the same surface lock.
             if (mapping && mapping->generation() > mapping->gpu_generation()) {
+                // Both sides of the comparison can change independently. Only
+                // reuse the match while the source is still CPU-authoritative
+                // and this texture level still holds the compared texels.
+                if (level != destination.levels.end() &&
+                    image.sampled_cpu_generation == mapping->generation() &&
+                    image.sampled_level_revision == level->second.revision)
+                    return true;
                 const auto& pixels = mapping->frame().pixels;
-                return matches(pixels) || define(pixels);
+                if (!matches(pixels) && !define(pixels))
+                    return false;
+                image.sampled_cpu_generation = mapping->generation();
+                image.sampled_level_revision = destination.levels.at(0).revision;
+                return true;
             }
         }
         DisplayFrame frame;
