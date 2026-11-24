@@ -812,7 +812,11 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         if (!cpu.x[4] || !memory.copy_out(cpu.x[4], std::as_writable_bytes(std::span { elements })))
             return set_error(context, invalid_operation);
         const auto namespace_size = 1U << (8U * index_size);
-        std::vector<std::uint32_t> packed_indices(namespace_size, UINT32_MAX);
+        // A quad has only six indices. Searching its packed vertices avoids
+        // allocating and filling a 256 KiB lookup table for a GLushort draw.
+        std::vector<std::uint32_t> packed_indices;
+        if (count > 16)
+            packed_indices.assign(namespace_size, UINT32_MAX);
         source_vertices.reserve(std::min(count, namespace_size));
         draw.indices.reserve(count);
         // Keep the submitted order and repeated vertices. Pack just the
@@ -821,11 +825,19 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
             auto index = static_cast<std::uint32_t>(elements[offset]);
             if (index_size == 2)
                 index |= static_cast<std::uint32_t>(elements[offset + 1U]) << 8U;
-            auto& packed = packed_indices[index];
-            if (packed == UINT32_MAX) {
-                packed = static_cast<std::uint32_t>(source_vertices.size());
-                source_vertices.push_back(static_cast<std::uint16_t>(index));
+            const auto next = static_cast<std::uint32_t>(source_vertices.size());
+            std::uint32_t packed;
+            if (packed_indices.empty()) {
+                const auto it = std::ranges::find(source_vertices, index);
+                packed = static_cast<std::uint32_t>(it - source_vertices.begin());
+            } else {
+                auto& entry = packed_indices[index];
+                if (entry == UINT32_MAX)
+                    entry = next;
+                packed = entry;
             }
+            if (packed == next)
+                source_vertices.push_back(static_cast<std::uint16_t>(index));
             draw.indices.push_back(static_cast<std::uint16_t>(packed));
         }
     }

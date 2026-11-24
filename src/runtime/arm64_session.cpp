@@ -305,6 +305,7 @@ namespace {
             std::optional<XnuThreadId> preferred = std::nullopt);
         void wake_process(std::uint32_t pid, Arm64Process& process,
             std::uint64_t timestamp);
+        void poll_host_graphics(std::uint32_t pid, Arm64Process& process);
         void clear_cpu_limits(std::uint32_t pid);
         std::size_t resident_guest_pages() const;
         void update_vm_pressure_locked(std::uint64_t now);
@@ -355,6 +356,7 @@ namespace {
             execution_frequency_, true) };
         std::uint64_t host_idle_fraction_ { };
         std::optional<std::chrono::steady_clock::time_point> next_wait_poll_;
+        std::uint64_t observed_gles_completion_ { };
         std::shared_ptr<PendingMachReceiveWakes> pending_mach_receive_wakes_;
         std::vector<std::uint32_t> ready_mach_receive_tasks_;
         std::optional<RealtimePacer> realtime_pacer_;
@@ -572,19 +574,30 @@ namespace {
         // single host polling interval. Handed-off threads and completed
         // Mach receivers can become runnable between full scans.
         bool poll_all = true;
+        std::chrono::steady_clock::time_point poll_started;
         if (next_wait_poll_) {
-            const auto now = std::chrono::steady_clock::now();
+            poll_started = std::chrono::steady_clock::now();
             // Running reservations are absent from the runnable queue.
             // A round with no available slice forces a separate idle poll.
-            poll_all = !coalesce || now >= *next_wait_poll_;
-            if (poll_all)
-                *next_wait_poll_ = now + std::chrono::microseconds { 250 };
+            poll_all = !coalesce || poll_started >= *next_wait_poll_;
         }
         ready_mach_receive_tasks_.clear();
         if (has_pending_mach_receive_wakes()) {
             const std::lock_guard lock { shared_->mach_mutex };
             if (pending_mach_receive_wakes_->take(ready_mach_receive_tasks_))
                 poll_all = true;
+        }
+        if (realtime_pacer_ && scheduler_.host_await_count()) {
+            // Sample before polling so a completion arriving during the scan
+            // is visible on the next slice. A full scan already visits GLES.
+            const auto epoch = gles_completion_generation();
+            if (epoch != observed_gles_completion_) {
+                observed_gles_completion_ = epoch;
+                if (!poll_all) {
+                    for (auto& [pid, process] : processes_)
+                        poll_host_graphics(pid, *process);
+                }
+            }
         }
         if (!poll_all && !preferred && ready_mach_receive_tasks_.empty())
             return;
@@ -618,6 +631,16 @@ namespace {
         if (poll_all) {
             for (auto& [pid, process] : processes_)
                 wake_process(pid, *process, timestamp);
+            if (next_wait_poll_) {
+                // When many tasks have waiters, a fixed period can spend most
+                // of the main thread scanning them. Budget roughly one eighth
+                // of busy time for full scans, with a 1 ms polling ceiling.
+                // Idle, input, and targeted Mach wakeups still bypass this gate.
+                using namespace std::chrono;
+                const auto cost = duration_cast<microseconds>(steady_clock::now() - poll_started);
+                *next_wait_poll_ = poll_started +
+                    std::clamp(cost * 8, microseconds { 250 }, microseconds { 1000 });
+            }
             return;
         }
 
@@ -633,11 +656,16 @@ namespace {
         }
     }
 
-    void Arm64Session::wake_process(std::uint32_t pid, Arm64Process& process,
-        std::uint64_t timestamp)
+    void Arm64Session::poll_host_graphics(std::uint32_t pid, Arm64Process& process)
     {
         for (const auto slot : process.gles.complete_host_calls())
             static_cast<void>(scheduler_.make_runnable({ pid, slot }));
+    }
+
+    void Arm64Session::wake_process(std::uint32_t pid, Arm64Process& process,
+        std::uint64_t timestamp)
+    {
+        poll_host_graphics(pid, process);
         for (const auto& wake : process.kernel->collect_ready_threads(timestamp)) {
             const XnuThreadId thread { pid, wake.slot };
             if (!scheduler_.contains(thread))
@@ -1387,6 +1415,10 @@ namespace {
         const bool defer_time = multicore || realtime_pacer_;
         scheduler_.complete_slice(slice.thread, result.ticks_consumed, completion,
             defer_time ? XnuTimeAccounting::Deferred : XnuTimeAccounting::Advance);
+        // The first poll of a GL continuation submits its worker ticket.
+        // Start it as soon as the guest thread is parked.
+        if (realtime_pacer_ && completion == XnuSliceCompletion::HostAwait)
+            poll_host_graphics(pid, process);
         if (multicore && !realtime_pacer_)
             scheduler_.synchronize_time(execution_clock_);
         if (thread_exited) {
