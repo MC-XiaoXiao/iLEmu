@@ -1530,6 +1530,59 @@ bool GuestFileIoState::synchronize()
     return result == 0;
 }
 
+std::optional<std::uint64_t> GuestSurfaceWriteTracker::generation() const noexcept
+{
+    const auto state = state_.load(std::memory_order_acquire);
+    return state <= version_mask ? std::optional { state } : std::nullopt;
+}
+
+bool GuestSurfaceWriteTracker::usable() const noexcept
+{
+    return state_.load(std::memory_order_acquire) < disabled;
+}
+
+void GuestSurfaceWriteTracker::disable() noexcept
+{
+    state_.store(disabled, std::memory_order_release);
+}
+
+void GuestSurfaceWriteTracker::begin() noexcept
+{
+    auto state = state_.load(std::memory_order_relaxed);
+    while (state < disabled) {
+        const auto next = std::min(state + writer, disabled);
+        if (state_.compare_exchange_weak(state, next, std::memory_order_acq_rel,
+                std::memory_order_relaxed))
+            return;
+    }
+}
+
+void GuestSurfaceWriteTracker::finish() noexcept
+{
+    auto state = state_.load(std::memory_order_relaxed);
+    while (state < disabled) {
+        // Exhausting either packed field disables the shortcut permanently
+        // so an old retained version can never appear current after wrap.
+        const auto next = (state & version_mask) == version_mask
+            ? disabled : state - writer + 1;
+        if (state_.compare_exchange_weak(state, next, std::memory_order_release,
+                std::memory_order_relaxed))
+            return;
+    }
+}
+
+bool GuestPageBacking::bind_surface_tracker(
+    const std::shared_ptr<GuestSurfaceWriteTracker>& tracker)
+{
+    const auto lock = lock_instruction_write();
+    if (file_backed() || surface_tracker_owner_)
+        return false;
+    static_cast<void>(enable_shared_write_tracking());
+    surface_tracker_owner_ = tracker;
+    surface_tracker_.store(tracker.get(), std::memory_order_release);
+    return true;
+}
+
 GuestPageBacking::GuestPageBacking()
     : reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }

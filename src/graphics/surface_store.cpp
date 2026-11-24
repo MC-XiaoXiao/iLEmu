@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <utility>
 #include <vector>
 
@@ -168,6 +169,11 @@ public:
         , id_ { id }
         , publication_sequence_ { publication_sequence }
     {
+    }
+
+    [[nodiscard]] bool matches(std::uint32_t id, std::uint64_t publication) const noexcept
+    {
+        return id_ == id && publication_sequence_ == publication;
     }
 
 private:
@@ -337,7 +343,8 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
 
 std::shared_ptr<SurfaceTransportLease> SurfaceStore::publish_shared_pages(
     Backing backing, std::uint32_t data_offset,
-    std::vector<std::shared_ptr<GuestPageBacking>> pages)
+    std::vector<std::shared_ptr<GuestPageBacking>> pages,
+    SharedPageOwnership ownership)
 {
     if (backing.id == 0 || backing.base != 0 || backing.allocation_size == 0 ||
         pages.size() >
@@ -352,6 +359,15 @@ std::shared_ptr<SurfaceTransportLease> SurfaceStore::publish_shared_pages(
 
     const auto registry = registry_;
     const auto sequence = allocate_host_surface_sequence();
+    if (ownership == SharedPageOwnership::NewlyAllocated) {
+        auto tracker = std::make_shared<GuestSurfaceWriteTracker>(sequence);
+        for (const auto& page : pages) {
+            if (!page->bind_surface_tracker(tracker)) {
+                tracker->disable();
+                break;
+            }
+        }
+    }
     const auto id = backing.id;
     auto lease =
         std::make_shared<SurfaceTransportLease>(registry, id, sequence);
@@ -385,6 +401,38 @@ std::optional<SurfaceStore::SharedPages> SurfaceStore::shared_pages(
         object.page_offset, object.pages, std::move(lease) };
 }
 
+GuestSurfaceWriteTracker* SurfaceStore::shared_page_tracker(const SharedPages& surface)
+{
+    if (surface.pages.empty() || !surface.pages.front() || !surface.lease)
+        return nullptr;
+    auto* tracker = surface.pages.front()->surface_tracker();
+    // Several wrappers may cover all or part of the same physical backing.
+    // Only the publication that installed this tracker can represent its
+    // entire backing with this one counter.
+    return tracker && tracker->publication() ==
+            surface.mapping.metadata.provenance.publication_sequence
+        ? tracker : nullptr;
+}
+
+SurfacePublicationGate* SurfaceStore::shared_page_publication_gate(const SharedPages& surface)
+{
+    auto* tracker = shared_page_tracker(surface);
+    return tracker && tracker->usable() &&
+            surface.lease->matches(surface.mapping.metadata.id, tracker->publication())
+        ? &tracker->publication_gate() : nullptr;
+}
+
+bool SurfaceStore::pin_shared_argb_access(const SharedPages& surface, SurfaceCpuAccessSet& access)
+{
+    if (auto* owned = SurfaceStore::shared_page_publication_gate(surface))
+        return access.acquire(owned);
+    for (const auto& page : surface.pages) {
+        if (page && !access.acquire(page->surface_publication_gate()))
+            return false;
+    }
+    return true;
+}
+
 namespace {
 bool valid_shared_argb(const SurfaceStore::SharedPages& surface)
 {
@@ -405,6 +453,9 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
 {
     if (!valid_shared_argb(surface))
         return std::nullopt;
+    SurfaceCpuAccessSet access;
+    if (!pin_shared_argb_access(surface, access))
+        return std::nullopt;
 
     const auto& metadata = surface.mapping.metadata;
     // A native ARGB word already has the guest BGRA byte layout on
@@ -418,6 +469,8 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
     std::vector<std::uint32_t> pixels(
         std::size_t { metadata.width } * metadata.height);
     std::vector<std::byte> buffer(native_bgra ? 0 : std::size_t { metadata.width } * 4U);
+    std::shared_lock<std::shared_mutex> page_lock;
+    auto locked_page = surface.pages.size();
     for (std::uint32_t row = 0; row < metadata.height; row += rows_per_copy) {
         auto offset = std::uint64_t { surface.data_offset } +
                       std::uint64_t { row } * metadata.bytes_per_row;
@@ -427,14 +480,19 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_shared_argb(
         auto destination = native_bgra ? std::as_writable_bytes(output)
                                        : std::span { buffer };
         while (!destination.empty()) {
-            const auto& page = surface.pages[offset / guest_memory_page_size];
-            if (!page)
-                return std::nullopt;
+            const auto page_index = offset / guest_memory_page_size;
+            const auto& page = surface.pages[page_index];
+            if (page_index != locked_page) {
+                if (!page)
+                    return std::nullopt;
+                page_lock = {};
+                page_lock = page->lock_instruction_read();
+                page->materialize();
+                locked_page = page_index;
+            }
             const auto in_page = offset % guest_memory_page_size;
             const auto bytes = std::min<std::size_t>(
                 destination.size(), guest_memory_page_size - in_page);
-            const auto lock = page->lock_instruction_read();
-            page->materialize();
             std::memcpy(
                 destination.data(), page->bytes.data() + in_page, bytes);
             destination = destination.subspan(bytes);
@@ -468,6 +526,28 @@ bool SurfaceStore::write_shared_argb(const SharedPages& surface,
     std::span<const std::uint32_t> pixels, const HostRectangle& area,
     std::span<std::uint64_t> expected_generations, ArgbSource source_layout)
 {
+    SurfaceCpuAccessSet access;
+    return pin_shared_argb_access(surface, access) &&
+        write_shared_argb_impl(surface, pixels, area, expected_generations, source_layout);
+}
+
+bool SurfaceStore::publish_deferred_shared_argb(const SharedPages& surface,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    const SurfacePublicationGate::Publication& authority)
+{
+    auto* tracker = shared_page_tracker(surface);
+    return tracker && authority.belongs_to(&tracker->publication_gate()) &&
+        surface.lease->matches(surface.mapping.metadata.id, tracker->publication()) &&
+        std::ranges::all_of(surface.pages, [tracker](const auto& page) {
+            return page && page->surface_tracker() == tracker;
+        }) &&
+        write_shared_argb_impl(surface, pixels, area, {}, ArgbSource::Rectangle);
+}
+
+bool SurfaceStore::write_shared_argb_impl(const SharedPages& surface,
+    std::span<const std::uint32_t> pixels, const HostRectangle& area,
+    std::span<std::uint64_t> expected_generations, ArgbSource source_layout)
+{
     const auto& metadata = surface.mapping.metadata;
     const auto compact = source_layout == ArgbSource::Rectangle;
     const auto source_width = compact ? area.width : metadata.width;
@@ -492,6 +572,12 @@ bool SurfaceStore::write_shared_argb(const SharedPages& surface,
         std::uint64_t { metadata.width } * 4U == metadata.bytes_per_row
         ? area.height : 1U;
     std::vector<std::byte> buffer(native_bgra ? 0 : std::size_t { area.width } * 4U);
+    auto* tracker = shared_page_tracker(surface);
+    if (tracker && !tracker->usable())
+        tracker = nullptr;
+    const GuestSurfaceWriteTracker::Write surface_write { tracker };
+    std::unique_lock<std::shared_mutex> page_lock;
+    auto locked_page = surface.pages.size();
     for (auto y = top; y < top + area.height; y += rows_per_copy) {
         const auto start = compact ? std::size_t { y - top } * area.width
                                    : std::size_t { y } * metadata.width + left;
@@ -510,10 +596,18 @@ bool SurfaceStore::write_shared_argb(const SharedPages& surface,
         while (!source.empty()) {
             const auto page_index = offset / guest_memory_page_size;
             const auto& page = surface.pages[page_index];
+            if (page_index != locked_page) {
+                // Rows in a cropped or padded surface can reuse the current
+                // page. Release it before acquiring a potentially aliased page.
+                page_lock = {};
+                page_lock = page->lock_instruction_write();
+                page->materialize();
+                locked_page = page_index;
+            }
             const auto in_page = static_cast<std::uint32_t>(offset % guest_memory_page_size);
             const auto bytes = std::min<std::size_t>(source.size(), guest_memory_page_size - in_page);
-            const auto lock = page->lock_instruction_write();
-            page->materialize();
+            const GuestSurfaceWriteTracker::Write alias_write {
+                tracker ? nullptr : page->surface_tracker() };
             std::copy_n(source.begin(), bytes, page->bytes.begin() + in_page);
             page->invalidate_verified_code();
             page->invalidate_reservation_identity(in_page, bytes);
@@ -570,9 +664,28 @@ std::optional<SurfaceStore::Backing> SurfaceStore::import(AddressSpace& memory,
 {
     if (mapping_lease_token)
         *mapping_lease_token = 0;
+    const auto id = expected.metadata.id;
+    {
+        const std::lock_guard lock { mutex_ };
+        if (const auto local = backings_.find(id); local != backings_.end()) {
+            if (mapping_lease_token)
+                return std::nullopt;
+            return local->second;
+        }
+    }
+    // An earlier FIFO command can retire a transport lease before the
+    // readback runs. Keep the pins across the later mapping without waiting
+    // under either SurfaceStore mutex.
+    const auto retained = shared_pages(id);
+    SurfaceCpuAccessSet surface_access;
+    if (!retained || retained->mapping.metadata.provenance.publication_sequence !=
+            expected.metadata.provenance.publication_sequence ||
+        retained->mapping.mapping_size != expected.mapping_size ||
+        !pin_shared_argb_access(*retained, surface_access)) {
+        return std::nullopt;
+    }
     const auto registry = registry_;
     std::scoped_lock lock { mutex_, registry->mutex };
-    const auto id = expected.metadata.id;
     if (const auto local = backings_.find(id); local != backings_.end()) {
         if (mapping_lease_token)
             return std::nullopt;

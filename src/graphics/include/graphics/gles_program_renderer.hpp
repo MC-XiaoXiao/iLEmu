@@ -139,6 +139,29 @@ public:
     }
 };
 
+// Rejection happens before driver or target mutation. Failure can mean the
+// driver modified the attachment before reporting an error.
+enum class GlesDeferredDrawStatus { Failed, Rejected, Drawn };
+
+// Optional EGL capability. Both calls execute on the render FIFO. Readback
+// returns a CPU-oriented bounding rectangle containing every deferred draw.
+class GlesDeferredCpuRenderer {
+public:
+    virtual ~GlesDeferredCpuRenderer() = default;
+    [[nodiscard]] virtual GlesDeferredDrawStatus draw_deferred_cpu(
+        const DisplayFrame& frame, GlesRenderTargetKey target,
+        const GlesProgramDraw& draw, std::uint32_t mode,
+        const GlesRasterState& raster, std::uint64_t previous_sequence,
+        std::uint64_t sequence) = 0;
+    [[nodiscard]] virtual bool readback_deferred_cpu(DisplayFrame& frame,
+        GlesRenderTargetKey target, std::uint64_t sequence, HostRectangle& area) = 0;
+    // The caller has failed-closed its CPU backing and will not publish any
+    // more pixels from this native incarnation. Only the exact failed or
+    // still-pending sequence can be discarded.
+    [[nodiscard]] virtual bool discard_deferred_cpu(
+        GlesRenderTargetKey target, std::uint64_t sequence) = 0;
+};
+
 // Optional worker-side support for private targets with a reusable native image.
 class GlesPrivateTargetReuse {
 public:
@@ -326,6 +349,27 @@ public:
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_draw(
         const std::shared_ptr<PreparedDraw>& draw,
         DrawOutput output = DrawOutput::Target);
+    // Rejected draws may be retried after draining. Failed draws may already
+    // have changed native pixels and must never be replayed through fallback.
+    [[nodiscard]] std::shared_ptr<GlesValueResult<GlesDeferredDrawStatus>>
+    enqueue_deferred_cpu_draw(const std::shared_ptr<PreparedDraw>& draw);
+    // One process-wide deferred batch owns the emergency drain credit.
+    // Results own pixels in completion->frame and their CPU rectangle in value.
+    [[nodiscard]] std::shared_ptr<GlesValueResult<HostRectangle>>
+    enqueue_deferred_cpu_readback(GlesRenderTargetKey target, std::uint64_t sequence,
+        std::uint32_t width, std::uint32_t height);
+    // Releases a failed or abandoned native attachment on the ordered FIFO.
+    // Uses an independent zero-byte emergency FIFO credit.
+    [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_discard_deferred_cpu(
+        GlesRenderTargetKey target, std::uint64_t sequence);
+    [[nodiscard]] bool supports_deferred_cpu_draws() const noexcept;
+    [[nodiscard]] static bool can_capture_private_target(const PreparedDraw& draw);
+    // Capture and publish in one FIFO command. A successful empty frame means
+    // capture was unavailable before drawing, so the caller can retry via CPU.
+    [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_private_draw(
+        const std::shared_ptr<PreparedDraw>& draw,
+        std::shared_ptr<GlesRenderer> renderer, std::shared_ptr<HostSurface> surface,
+        std::shared_ptr<void> target_lifetime);
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
     [[nodiscard]] std::vector<std::size_t> collect_errors();
@@ -343,6 +387,10 @@ public:
     [[nodiscard]] std::string_view name() const;
 
 private:
+    struct PrivateTarget;
+    [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_draw_impl(
+        const std::shared_ptr<PreparedDraw>& draw, DrawOutput output,
+        PrivateTarget target);
     [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_draw_impl(
         const DisplayFrame& frame, GlesRenderTargetKey target,
         const GlesProgramDraw& program, std::uint32_t mode,

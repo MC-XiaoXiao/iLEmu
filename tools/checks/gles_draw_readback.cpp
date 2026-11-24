@@ -1,13 +1,27 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "../../src/runtime/arm64_host_gles.hpp"
+#include "../../src/runtime/lazy_shared_drain.hpp"
+#include "../../src/runtime/lazy_shared_resident.hpp"
+#include "foundation/file_page_cache.hpp"
+#include "foundation/address_space.hpp"
+#include "foundation/address_space64.hpp"
+#include "foundation/vm_purgable.hpp"
 #include "graphics/framebuffer_composition.hpp"
 #include "graphics/gles_clip_position.hpp"
 #include "graphics/gles_program_renderer.hpp"
+#include "graphics/gles_renderer.hpp"
 #include "graphics/surface_store.hpp"
+#include "host/native_gles.hpp"
+#include "kernel/arm64_display_resources.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <future>
+#include <latch>
+#include <thread>
+#include <utility>
 
 namespace {
 using namespace ilemu;
@@ -49,6 +63,389 @@ void check_framebuffer_background()
     }
 }
 
+void check_shared_surface_rows()
+{
+    constexpr std::uint32_t page_size = guest_memory_page_size;
+    constexpr std::uint32_t width = 7, height = 3, pitch = 36;
+    constexpr HostRectangle rectangle { 1, 0, 4, height };
+    constexpr auto untouched = std::byte { 0xcc };
+    const std::vector<std::uint32_t> compact(rectangle.width * rectangle.height,
+        0x11223344);
+    for (const auto format : { surface_pixel_format_bgra, surface_pixel_format_rgba }) {
+        SurfaceStore::SharedPages surface {
+            { { .allocation_size = pitch * height, .width = width, .height = height,
+                  .bytes_per_row = pitch, .pixel_format = format }, 2 * page_size },
+            page_size - 14,
+            { std::make_shared<GuestPageBacking>(), std::make_shared<GuestPageBacking>() },
+            { }
+        };
+        for (const auto& page : surface.pages) {
+            require(page->enable_shared_write_tracking(), "surface page was already tracked");
+            page->bytes.fill(untouched);
+        }
+        const auto& second_page = *surface.pages[1];
+        const auto touched = second_page.reservation_identity(0);
+        const auto untouched_reservation = second_page.reservation_identity(page_size - 1);
+        std::array expected_generations { surface.pages[0]->shared_write_generation(),
+            second_page.shared_write_generation() };
+        {
+            const auto lock = second_page.lock_instruction_write();
+            surface.pages[1]->mark_shared_write();
+        }
+        require(SurfaceStore::write_shared_argb(surface, compact, rectangle,
+                    expected_generations, SurfaceStore::ArgbSource::Rectangle),
+            "padded compact shared-surface write was refused");
+        const auto read = SurfaceStore::read_shared_argb(surface);
+        std::vector<std::uint32_t> expected(width * height, 0xcccccccc);
+        for (std::uint32_t row = 0; row < height; ++row)
+            std::copy_n(compact.data() + row * rectangle.width, rectangle.width,
+                expected.data() + row * width + rectangle.x);
+        require(read == expected, "cropped shared-surface pixels differ across the page boundary");
+        for (std::uint32_t row = 0; row < height; ++row) {
+            const auto padding = surface.data_offset + row * pitch + width * 4;
+            for (auto offset = padding; offset < padding + (pitch - width * 4); ++offset)
+                require(surface.pages[offset / page_size]->bytes[offset % page_size] == untouched,
+                    "shared-surface row padding was changed");
+        }
+        require(second_page.reservation_identity(0) != touched &&
+                second_page.reservation_identity(page_size - 1) == untouched_reservation,
+            "cropped write invalidated the wrong exclusive reservation");
+        require(surface.pages[0]->shared_write_generation() == expected_generations[0] &&
+                second_page.shared_write_generation() == expected_generations[1] + 1,
+            "writeback lost or adopted another writer's generation");
+    }
+
+    auto page = std::make_shared<GuestPageBacking>();
+    SurfaceStore::SharedPages aliased {
+        { { .allocation_size = page_size + 4, .width = 1, .height = 2,
+              .bytes_per_row = page_size, .pixel_format = surface_pixel_format_bgra },
+            2 * page_size },
+        0, { page, page }, { }
+    };
+    const std::array rows { 0x12345678U, 0x90abcdefU };
+    require(SurfaceStore::write_shared_argb(aliased, rows, { 0, 0, 1, 2 }) &&
+            SurfaceStore::read_shared_argb(aliased) == std::vector(2, rows.back()),
+        "logical page transition failed when the next row shares its backing");
+}
+
+void check_owned_surface_generation()
+{
+    constexpr auto bytes = guest_memory_page_size;
+    constexpr auto permissions = MemoryPermission::Read | MemoryPermission::Write;
+    constexpr auto base = 0x20000U;
+    SurfaceStore store;
+    SurfaceStore::Backing backing {
+        .id = store.allocate_identifier(), .allocation_size = 2 * bytes,
+        .width = 1, .height = 2, .bytes_per_row = bytes, .pixel_format = surface_pixel_format_bgra
+    };
+    const std::vector pages { std::make_shared<GuestPageBacking>(),
+        std::make_shared<GuestPageBacking>() };
+    const auto lease = store.publish_shared_pages(backing, 0, pages,
+        SurfaceStore::SharedPageOwnership::NewlyAllocated);
+    require(lease != nullptr, "unable to publish an owned IOSurface");
+    auto owned = store.shared_pages(backing.id);
+    require(owned.has_value(), "owned IOSurface has no physical pages");
+    auto* tracker = SurfaceStore::shared_page_tracker(*owned);
+    require(tracker && tracker->generation() == 0, "owned IOSurface has no clean generation");
+
+    AddressSpace64 owner, alias;
+    require(owner.map_page_backings(base, pages, permissions) &&
+            alias.map_page_backings(base + 2 * bytes, pages, permissions),
+        "shared ARM64 aliases were not mapped");
+    const std::array written { std::byte { 0x12 }, std::byte { 0x23 } };
+    const std::array replacement { std::byte { 0x34 }, std::byte { 0x45 } };
+    require(alias.write(base + 3 * bytes - 1, written) && tracker->generation() == 2 &&
+            owner.compare_exchange(base + bytes - 1, written, replacement) &&
+            tracker->generation() == 4 &&
+            !owner.compare_exchange(base + bytes - 1, written, replacement) &&
+            tracker->generation() == 4,
+        "cross-page alias or exclusive write did not publish both physical pages");
+
+    backing.id = store.allocate_identifier();
+    const auto borrowed = store.publish_shared_pages(backing, 0, pages);
+    require(borrowed != nullptr, "unable to publish an overlapping surface");
+    auto wrapped = store.shared_pages(backing.id);
+    require(wrapped && !SurfaceStore::shared_page_tracker(*wrapped),
+        "overlapping wrapper inherited an unrelated aggregate proof");
+    const std::array image { 0xff102030U, 0xff506070U };
+    require(SurfaceStore::write_shared_argb(*wrapped, image, { 0, 0, 1, 2 }) &&
+            tracker->generation() == 6,
+        "a wrapped write missed its owned surface's invalidation");
+    auto purgable = std::make_shared<VmPurgableObject>();
+    for (const auto& page : pages)
+        purgable->track_page(page);
+    require(purgable->control(vm_purgable::set_state, vm_purgable::empty).has_value() &&
+            tracker->generation() == 8 &&
+            SurfaceStore::read_shared_argb(*owned) == std::vector<std::uint32_t>(2),
+        "purging an aliased page left the owning snapshot current");
+    require(SurfaceStore::write_shared_argb(*owned, image, { 0, 0, 1, 2 }) &&
+            tracker->generation() == 9,
+        "owned GLES publication did not coalesce generation changes");
+
+    std::promise<void> entered, allow_finish;
+    auto writer_entered = entered.get_future();
+    auto released = allow_finish.get_future();
+    auto parallel = std::async(std::launch::async, [&] {
+        const GuestSurfaceWriteTracker::Write active { tracker };
+        entered.set_value();
+        released.wait();
+    });
+    writer_entered.wait();
+    require(!tracker->generation(), "an active alias writer appeared idle");
+    require(owner.write(base, written) && !tracker->generation(),
+        "finishing a second writer made an active alias appear idle");
+    allow_finish.set_value();
+    parallel.get();
+    require(tracker->generation() == 11,
+        "overlapping writers lost their individual writes");
+
+    AddressSpace arm32;
+    require(arm32.map_page_backings(base, 2 * bytes, permissions, pages,
+                AddressSpace::PageMappingMode::Shared) &&
+            !tracker->usable() && !tracker->generation(),
+        "an ARM32 alias left the aggregate proof usable");
+}
+
+void check_deferred_draw_seed()
+{
+    enum class Outcome { Failed, Rejected, Drawn };
+    struct Completion {
+        bool success;
+        std::uint64_t ticket;
+        [[nodiscard]] bool succeeded() const { return success; }
+        [[nodiscard]] std::uint64_t sequence() const { return ticket; }
+    };
+    struct Result {
+        std::shared_ptr<Completion> completion;
+        Outcome value;
+    };
+    using Receipt = runtime_detail::LazySharedDrawReceipt<Outcome, Result>;
+    auto seed = std::make_shared<std::atomic<std::uint32_t>>(3);
+    const auto receipt = [&](Outcome outcome, std::uint64_t ticket, std::uint64_t prior) {
+        auto observed = std::make_unique<Receipt>();
+        observed->seed = seed;
+        observed->prior_sequence = prior;
+        observed->ticket = std::make_shared<Result>(
+            Result { std::make_shared<Completion>(Completion { outcome != Outcome::Failed, ticket }),
+                outcome });
+        return observed;
+    };
+    const auto drawn = receipt(Outcome::Drawn, 22, 20);
+    {
+        constexpr int observer_count = 4;
+        std::latch start(observer_count);
+        std::array<std::jthread, observer_count> observers;
+        for (auto& observer : observers) {
+            observer = std::jthread([&] {
+                start.arrive_and_wait();
+                const auto outcome = drawn->settle();
+                require(outcome == Outcome::Drawn && drawn->sequence(outcome) == 22 &&
+                    seed->load() == 4, "the first draw was not visible exactly once");
+            });
+        }
+    }
+    const auto rejected = receipt(Outcome::Rejected, 23, 22);
+    const auto status = rejected->settle();
+    require(status == Outcome::Rejected && rejected->sequence(status) == 22,
+        "preflight rejection removed the last successful draw");
+    require(receipt(Outcome::Failed, 24, 22)->settle() == Outcome::Failed && seed->load() == 4,
+        "a rejected or failed draw changed the shared seed");
+}
+
+void check_deferred_surface_publication()
+{
+    constexpr auto page_size = guest_memory_page_size;
+    constexpr auto parent_base = 0x10000U, alias_base = 0x30000U;
+    constexpr auto permissions = MemoryPermission::Read | MemoryPermission::Write;
+    constexpr SurfacePublicationGate::Key key { 1, 2, 3 };
+    SurfaceStore surfaces;
+    SurfaceStore::Backing backing {
+        .id = surfaces.allocate_identifier(), .allocation_size = 2 * page_size,
+        .width = 1, .height = 2, .bytes_per_row = page_size, .pixel_format = surface_pixel_format_bgra
+    };
+    const std::vector pages { std::make_shared<GuestPageBacking>(), std::make_shared<GuestPageBacking>() };
+    const auto lease = surfaces.publish_shared_pages(backing, 0, pages,
+        SurfaceStore::SharedPageOwnership::NewlyAllocated);
+    require(static_cast<bool>(lease), "owned pages failed to publish");
+    const auto surface = surfaces.shared_pages(backing.id);
+    require(static_cast<bool>(surface), "owned surface was unavailable");
+    auto* gate = SurfaceStore::shared_page_publication_gate(*surface);
+    require(gate, "owned surface has no deferred gate");
+    AddressSpace64 parent, alias;
+    require(parent.map_page_backings(parent_base, pages, permissions, page_size,
+        { .inheritance = VmInheritance::Copy }, AddressSpace64::MappingMode::Exclusive, false).has_value(),
+        "parent copy-inherited mapping failed");
+    require(alias.map_page_backings(alias_base, pages, permissions), "shared alias failed to map");
+
+    backing.id = surfaces.allocate_identifier();
+    const auto borrowed = surfaces.publish_shared_pages(backing, 0, pages);
+    require(static_cast<bool>(borrowed), "wrapped pages failed to publish");
+    const auto wrapped = surfaces.shared_pages(backing.id);
+    require(wrapped && !SurfaceStore::shared_page_publication_gate(*wrapped), "wrapped surface inherited the owner gate");
+
+    const SurfacePublicationGate::Key peer_key { 4, 2, 5 };
+    constexpr auto one_pixel = HostRectangle { 0, 0, 1, 1 };
+    constexpr std::uint32_t red_mask = 0x00ff0000;
+    constexpr std::uint32_t blue_mask = 0x000000ff;
+    constexpr std::uint32_t initial = 0xff123456;
+    require(alias.write32(alias_base, initial), "could not seed the shared pixel");
+    {
+        SurfaceCpuAccessSet ordinary;
+        require(SurfaceStore::pin_shared_argb_access(*wrapped, ordinary),
+            "ordinary producer could not pin the shared alias");
+        require(!gate->try_begin_draw(peer_key, [] { return true; }),
+            "a distinct context started a draw while the ordinary producer was pending");
+        constexpr std::array red { (initial & ~red_mask) | 0x00780000U, 0U };
+        require(SurfaceStore::write_shared_argb(*surface, red, one_pixel),
+            "ordinary producer failed to publish its red channel");
+    }
+    const auto prior_pixel = parent.read32(parent_base);
+    require(prior_pixel && *prior_pixel == 0xff783456,
+        "other alias did not observe the completed ordinary draw");
+    {
+        auto draw = gate->try_begin_draw(peer_key, [] { return true; });
+        require(draw && !draw.inherits_pending(), "second context failed to reserve after publication");
+        const std::array blue { (*prior_pixel & ~blue_mask) | 0x90U };
+        draw.accept([&, blue](const auto& authority) {
+            return SurfaceStore::publish_deferred_shared_argb(*surface, blue, one_pixel, authority);
+        });
+        require(!gate->try_begin_draw(key, [] { return true; }),
+            "wrong context replaced a pending draw");
+        require(alias.read32(alias_base) == 0xff783490,
+            "ordered alias draws lost one of the disjoint channel writes");
+    }
+
+    unsigned drains = 0;
+    const auto defer = [&](std::uint32_t upper, std::uint32_t lower) {
+        auto draw = gate->try_begin_draw(key, [] { return true; });
+        require(static_cast<bool>(draw), "deferred draw could not reserve its owner gate");
+        draw.accept([&, upper, lower](const auto& authority) {
+            ++drains;
+            auto pixels = std::array { upper, lower };
+            // An overlapping wrapper cannot exercise the owned bypass.
+            require(!SurfaceStore::publish_deferred_shared_argb(*wrapped, pixels,
+                { 0, 0, 1, 2 }, authority), "wrapped surface accepted the owned ROI bypass");
+            return SurfaceStore::publish_deferred_shared_argb(*surface, pixels,
+                { 0, 0, 1, 2 }, authority);
+        });
+    };
+    defer(0xff123456, 0xff654321);
+    defer(0xffabcdef, 0xffabcdef);
+    require(drains == 0, "GPU-only draw prepared an early readback");
+    require(alias.read32(alias_base) == 0xffabcdef && drains == 1, "first ARM64 alias read did not drain the latest draw once");
+    require(parent.read32(parent_base + page_size) == 0xffabcdef && drains == 1, "second alias re-read an already complete draw");
+
+    defer(0xff000001, 0xff000002);
+    require(alias.write8(alias_base, 0x33) && drains == 2, "alias store failed to drain before overwriting");
+    require(parent.read32(parent_base) == 0xff000033, "post-draw alias CPU change was overwritten");
+
+    defer(0xff000040, 0xff000041);
+    const std::array expected { std::byte { 0 }, std::byte { 0x41 } };
+    const std::array result { std::byte { 0xde }, std::byte { 0xad } };
+    require(alias.compare_exchange(alias_base + page_size - 1, expected, result) && drains == 3, "cross-page compare observed stale aliased pixels");
+    require(parent.read8(parent_base + page_size - 1) == 0xde, "CAS first page did not preserve its write");
+    require(parent.read8(parent_base + page_size) == 0xad, "CAS second page did not preserve its write");
+
+    defer(0xff000050, 0xff000051);
+    const auto child = parent.clone();
+    require(child && drains == 4 && child->read32(parent_base) == 0xff000050, "fork snapshot observed stale shared backing");
+
+    defer(0xff000060, 0xff000061);
+    const auto exported = parent.share_pages(parent_base, page_size * 2);
+    require(exported && drains == 5, "page export did not publish before exposing backing");
+    require(alias.read32(alias_base + page_size) == 0xff000061, "exported alias failed to observe published content");
+
+    auto purgable = std::make_shared<VmPurgableObject>();
+    for (const auto& page : pages)
+        purgable->track_page(page);
+    defer(0xff000070, 0xff000071);
+    require(purgable->control(vm_purgable::set_state, vm_purgable::empty) && drains == 6, "purgable discard did not drain first");
+    require(alias.read32(alias_base) == 0 && alias.read32(alias_base + page_size) == 0, "purgable discard left deferred pixels visible");
+
+    defer(0xff000080, 0xff000081);
+    require(purgable->control(vm_purgable::set_state, vm_purgable::volatile_memory) == vm_purgable::empty &&
+        purgable->control(vm_purgable::get_state, 0) == vm_purgable::volatile_memory && drains == 7, "purgable refill state ignored a deferred write");
+
+    defer(0xff000090, 0xff000091);
+    const auto read = SurfaceStore::read_shared_argb(*wrapped);
+    require(read && *read == std::vector<std::uint32_t>({ 0xff000090, 0xff000091 }) && drains == 8, "wrapped read observed stale owner bytes");
+
+    backing.id = surfaces.allocate_identifier();
+    const std::vector second_pages { std::make_shared<GuestPageBacking>(), std::make_shared<GuestPageBacking>() };
+    const auto second_lease = surfaces.publish_shared_pages(backing, 0, second_pages,
+        SurfaceStore::SharedPageOwnership::NewlyAllocated);
+    require(static_cast<bool>(second_lease), "second owned surface publication failed");
+    const auto second = surfaces.shared_pages(backing.id);
+    require(static_cast<bool>(second), "second owned pages were not retained");
+    auto* second_gate = SurfaceStore::shared_page_publication_gate(*second);
+    require(second_gate && second_gate != gate, "distinct allocations shared a publication gate");
+
+    backing.id = surfaces.allocate_identifier();
+    const auto mixed_lease = surfaces.publish_shared_pages(backing, 0, { pages.front(), second_pages.back() });
+    require(static_cast<bool>(mixed_lease), "mixed wrapped surface publish failed");
+    const auto mixed = surfaces.shared_pages(backing.id);
+    require(mixed && !SurfaceStore::shared_page_publication_gate(*mixed), "mixed wrapper incorrectly inherited the first owner gate");
+    defer(0xff0000a0, 0xff0000a1);
+    auto second_draw = second_gate->try_begin_draw(key, [] { return true; });
+    require(static_cast<bool>(second_draw), "second draw failed to reserve its gate");
+    second_draw.accept([&](const auto& authority) {
+        const std::array pixels { 0xff0000b0U, 0xff0000b1U };
+        auto malformed = *second;
+        malformed.pages[1] = pages.back();
+        return !SurfaceStore::publish_deferred_shared_argb(malformed, pixels, { 0, 0, 1, 2 }, authority) &&
+            SurfaceStore::publish_deferred_shared_argb(*second, pixels, { 0, 0, 1, 2 }, authority);
+    });
+    require(SurfaceStore::read_shared_argb(*mixed) == std::vector<std::uint32_t>({ 0xff0000a0, 0xff0000b1 }) && drains == 9, "mixed wrapped observer did not drain all affected owners");
+
+    auto failure = gate->try_begin_draw(key, [] { return true; });
+    require(static_cast<bool>(failure), "failed draw fixture could not reserve a gate");
+    failure.accept([](const auto&) { return false; });
+    require(!alias.read32(alias_base), "failed drain exposed stale bytes to an alias");
+    require(!parent.write32(parent_base, 0), "failed drain allowed subsequent CPU writes");
+}
+
+void check_deferred_arm32_import_order()
+{
+    constexpr auto page_size = guest_memory_page_size;
+    constexpr std::uint32_t address = 0x10000U;
+    SurfaceStore surfaces;
+    const SurfaceStore::Backing backing {
+        .id = surfaces.allocate_identifier(), .allocation_size = page_size,
+        .width = 1, .height = 1, .bytes_per_row = 4, .pixel_format = surface_pixel_format_bgra
+    };
+    const auto owned = surfaces.publish_shared_pages(backing, 0,
+        { std::make_shared<GuestPageBacking>() }, SurfaceStore::SharedPageOwnership::NewlyAllocated);
+    const auto retained = surfaces.shared_pages(backing.id);
+    require(owned && retained, "import fixture could not retain an owned surface");
+    auto* gate = SurfaceStore::shared_page_publication_gate(*retained);
+    require(gate, "import source missed its owned gate");
+    auto queued_lease = surfaces.acquire_transport_lease(backing.id);
+    require(static_cast<bool>(queued_lease), "FIFO lease fixture could not retain target");
+    auto draw = gate->try_begin_draw({ 1, 2, 3 }, [] { return true; });
+    require(static_cast<bool>(draw), "import fixture could not reserve draw");
+
+    constexpr std::array pixels { 0xff123456U };
+    draw.accept([&](const auto& authority) {
+        // Earlier FIFO work can drop its final transport reference. That
+        // destructor takes the registry lock before our readback can run.
+        auto worker = std::async(std::launch::async, [lease = std::move(queued_lease)]() mutable {
+            lease.reset();
+        });
+        require(worker.wait_for(2s) == std::future_status::ready,
+            "ARM32 import held the registry lock while waiting for draw publication");
+        worker.get();
+        return SurfaceStore::publish_deferred_shared_argb(*retained, pixels,
+            { 0, 0, 1, 1 }, authority);
+    });
+
+    AddressSpace arm32;
+    const auto imported = surfaces.import(arm32, backing.id, address);
+    require(imported && arm32.read32(address) == pixels.front(),
+        "ARM32 import did not receive the deferred publication");
+    require(!SurfaceStore::shared_page_publication_gate(*retained),
+        "ARM32 import did not disable the ARM64-only publication gate");
+}
+
 void await(const std::shared_ptr<GlesWorkResult>& result)
 {
     require(result != nullptr, "worker refused command");
@@ -61,6 +458,59 @@ void await(const std::shared_ptr<GlesWorkResult>& result)
     }
     require(result->succeeded(), "worker command failed");
 }
+
+constexpr auto native_api = GlesProgramTarget::Api::ExternalMemoryFd;
+
+class NativeTarget final : public GlesProgramTarget {
+public:
+    NativeTarget(std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface)
+        : GlesProgramTarget { std::move(owner), std::move(surface) }
+    {
+    }
+    Api api() const override { return native_api; }
+};
+
+class FixedRenderer final : public GlesRenderer {
+public:
+    explicit FixedRenderer(bool capture_available) : capture_available_ { capture_available } { }
+    GlesProgramTarget::Api program_target_api() const override { return native_api; }
+    std::shared_ptr<GlesProgramTarget> capture_program_target(
+        std::shared_ptr<HostSurface> surface, bool) override
+    {
+        if (!capture_available_)
+            throw std::runtime_error { "target capture unsupported" };
+        return std::make_shared<NativeTarget>(shared_from_this(), std::move(surface));
+    }
+    bool draw(DisplayFrame&, GlesRenderTargetKey, std::span<const GlesRasterVertex>,
+        std::uint32_t, const GlesRasterState&) override { return false; }
+    bool flush(GlesRenderTargetKey) override { return true; }
+    bool finish(GlesRenderTargetKey) override { return true; }
+    bool synchronize(DisplayFrame& frame, GlesRenderTargetKey,
+        std::optional<HostRectangle>*, ReadbackStamp* stamp) override
+    {
+        ++readbacks;
+        if (!native_pixels.empty()) {
+            frame.pixels = std::exchange(native_pixels, {});
+            if (stamp)
+                *stamp = { 1, 1, readbacks };
+        }
+        if (after_capture)
+            std::exchange(after_capture, {})();
+        return true;
+    }
+    void invalidate(GlesRenderTargetKey) override { }
+    bool release(std::span<const GlesRenderTargetKey>) override { return true; }
+    bool release_owner(std::uint64_t) override { return true; }
+    std::string_view name() const override { return "private target fixture"; }
+    bool accelerated() const override { return true; }
+    bool software_fallback_allowed() const override { return true; }
+    PerfFallbackReason failure_reason() const override { return PerfFallbackReason::None; }
+    std::uint64_t readbacks {};
+    std::vector<std::uint32_t> native_pixels;
+    std::function<void()> after_capture;
+private:
+    bool capture_available_;
+};
 
 class Renderer final : public GlesProgramRenderer {
 public:
@@ -80,15 +530,34 @@ public:
         frame_ = frame;
         return true;
     }
+    GlesProgramTarget::Identity program_target_identity() const override
+    {
+        return { native_api, {} };
+    }
+    bool draw_shared_target(const DisplayFrame& frame, GlesRenderTargetKey,
+        const GlesProgramDraw&, std::uint32_t, const GlesRasterState&,
+        std::shared_ptr<GlesProgramTarget> input) override
+    {
+        const auto& surface = input->surface();
+        auto pixels = surface->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels;
+        ++pixels.front();
+        surface->replace_cpu(std::move(pixels));
+        frame_ = frame;
+        frame_.host_surface = surface;
+        return true;
+    }
     bool readback(DisplayFrame& frame, GlesRenderTargetKey) override
     {
         frame = frame_;
         return true;
     }
-    bool readback_scissored(DisplayFrame& frame, GlesRenderTargetKey,
+    bool readback_scissored(DisplayFrame& frame, GlesRenderTargetKey key,
         const std::array<std::int32_t, 4>& scissor,
         std::optional<HostRectangle>& region) override
     {
+        if (frame_.width == 1 && frame_.height == 1 &&
+            scissor == std::array<std::int32_t, 4>{0, 0, 1, 1})
+            return GlesProgramRenderer::readback_scissored(frame, key, scissor, region);
         if (frame_.width != 2 || frame_.height != 1 ||
             scissor != std::array<std::int32_t, 4>{1, 0, 1, 1})
             return false;
@@ -100,6 +569,64 @@ public:
 private:
     DisplayFrame frame_;
 };
+
+void check_private_target(GlesProgramWorker& worker, const GlesProgramDraw& draw,
+    const SurfaceStore& surfaces)
+{
+    auto renderer = std::make_shared<FixedRenderer>(true);
+    auto surface = renderer->create_surface({}, { .width = 1, .height = 1 });
+    auto storage = std::make_shared<int>();
+    const std::weak_ptr<int> retained = storage;
+    const auto prepare = [&] {
+        std::size_t bytes {};
+        auto prepared = worker.prepare_draw(DisplayFrame { 1, 1, 0, {} },
+            surface->key(), draw, 0, {}, 3, bytes, true, true, surfaces);
+        require(prepared && worker.can_capture_private_target(*prepared),
+            "could not prepare a private target with frozen sampler inputs");
+        return prepared;
+    };
+    auto first = prepare();
+    auto second = prepare();
+    std::promise<void> start;
+    auto permit = start.get_future().share();
+    auto earlier = enqueue_gles_host_work(0, [surface, permit](DisplayFrame&) {
+        permit.wait();
+        surface->replace_cpu({ 17 });
+        return true;
+    });
+    require(earlier != nullptr, "worker did not admit the earlier write");
+    auto one = worker.enqueue_private_draw(first, renderer, surface, storage);
+    auto two = worker.enqueue_private_draw(second, renderer, surface, storage);
+    require(one && two && worker.enqueue_private_draw(first, renderer, surface, storage) == one,
+        "private draw admission was not idempotent");
+    require(earlier->sequence() + 1 == one->sequence() && one->sequence() + 1 == two->sequence() &&
+            worker.issuer_boundary(3) == two->sequence() && !worker.issuer_ready(3),
+        "private draw capture and publication did not share their FIFO command");
+    storage.reset();
+    require(!retained.expired(), "queued private draw did not retain the fixed target storage");
+    start.set_value();
+    await(one);
+    await(two);
+    require(one->frame.host_surface == surface && two->frame.host_surface == surface &&
+            one->frame.pixels.empty() && two->frame.pixels.empty() && worker.issuer_ready(3) &&
+            surface->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels == std::vector { 19U },
+        "fused draws did not publish the preceding write and both draws in order");
+    await(enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }));
+    require(retained.expired(), "finished private draw retained the fixed target storage");
+
+    auto unavailable = std::make_shared<FixedRenderer>(false);
+    auto failed = worker.enqueue_private_draw(prepare(), unavailable, surface, std::make_shared<int>());
+    await(failed);
+    require(!failed->frame.host_surface && failed->frame.pixels.empty() && worker.collect_errors().empty() &&
+            surface->snapshot_cpu(PerfCpuMapReason::Internal).frame.pixels == std::vector { 19U },
+        "failed native capture executed the draw or prevented CPU fallback");
+    auto cpu = surface->snapshot_cpu(PerfCpuMapReason::Internal).frame;
+    auto fallback = worker.prepare_cpu_draw(cpu, surface->key(), draw, 0, {}, 3, surfaces);
+    require(fallback != nullptr, "could not prepare CPU fallback after failed capture");
+    auto result = worker.enqueue_draw(fallback, GlesProgramWorker::DrawOutput::CpuFrame);
+    await(result);
+    require(result->frame.pixels == std::vector { 19U }, "CPU fallback lost the target pixels");
+}
 
 void check_clip_position()
 {
@@ -135,6 +662,7 @@ void check()
     GlesProgramState::Program program;
     GlesProgramDraw draw { .state = &program };
     SurfaceStore surfaces;
+    check_private_target(*worker, draw, surfaces);
     const auto submit = [&](std::uint32_t pixel, std::size_t issuer) {
         std::size_t bytes {};
         const auto prepared = worker->prepare_draw(DisplayFrame { 1, 1, 0, {pixel} },
@@ -288,12 +816,328 @@ void check()
     await(link->completion);
     require(link->value.result.linked, "new program did not link");
 }
+void check_resident_hint_cache()
+{
+    using namespace runtime_detail::lazy_shared_resident;
+    Hints cache;
+    SurfacePublicationGate gate;
+    auto worker = std::make_shared<int>();
+    int context = 0;
+    const auto binding = [&](int identity) -> Binding {
+        return { std::make_shared<int>(identity), worker, &context, &gate, 4, false };
+    };
+    const auto first = binding(2);
+    const auto second = binding(3);
+    const auto third = binding(4);
+    cache.remember(first, 5, 12);
+    cache.remember(second, 5, 13);
+    require(cache.sequence(first, 5) == 12 && cache.sequence(second, 5) == 13 &&
+            !cache.sequence(first, 6) && !cache.sequence(first, std::nullopt),
+        "resident hint did not match both bindings and the stable generation");
+    auto flipped = second;
+    flipped.inverted = true;
+    require(!cache.sequence(flipped, 5), "resident hint crossed attachment orientation");
+    cache.remember(third, 5, 14);
+    require(!cache.sequence(first, 5) && cache.sequence(second, 5) == 13,
+        "resident cache failed to bound retention to two bindings");
+    cache.discard_context(&context);
+    require(!cache.sequence(second, 5) && !cache.sequence(third, 5),
+        "destroyed context retained resident hints");
+}
+
+void check_resident_egl_orientation(const std::shared_ptr<GlesProgramWorker>& worker,
+    const GlesProgramWorker::LinkedProgram& link, bool inverted)
+{
+    using namespace runtime_detail::lazy_shared_resident;
+    constexpr std::uint32_t width = 8, height = 8, pitch = 64;
+    constexpr auto owner_base = 0x20000U, alias_base = 0x30000U;
+    constexpr auto permissions = MemoryPermission::Read | MemoryPermission::Write;
+    SurfaceStore surfaces;
+    const SurfaceStore::Backing backing { .id = surfaces.allocate_identifier(),
+        .allocation_size = height * pitch, .width = width, .height = height,
+        .bytes_per_row = pitch, .pixel_format = surface_pixel_format_bgra };
+    const std::vector pages { std::make_shared<GuestPageBacking>() };
+    const auto lease = surfaces.publish_shared_pages(backing, 0, pages,
+        SurfaceStore::SharedPageOwnership::NewlyAllocated);
+    const auto shared = surfaces.shared_pages(backing.id);
+    require(lease && shared, "could not allocate resident EGL test backing");
+    auto* tracker = SurfaceStore::shared_page_tracker(*shared);
+    auto* gate = SurfaceStore::shared_page_publication_gate(*shared);
+    AddressSpace64 owner, alias;
+    require(tracker && gate && owner.map_page_backings(owner_base, pages, permissions)
+            && alias.map_page_backings(alias_base, pages, permissions),
+        "could not map physical aliases for resident EGL test");
+    const Binding binding { std::make_shared<int>(), worker, &link, gate,
+        tracker->publication(), inverted };
+    Hints cache;
+    const HostSurfaceKey key { allocate_gles_renderer_owner(), 1 };
+    const SurfacePublicationGate::Key gate_key { key.owner, key.surface, 1 };
+    constexpr HostRectangle full { 0, 0, width, height };
+    const auto full_input = std::make_shared<DisplayFrame>(
+        DisplayFrame { width, height, 0, std::vector<std::uint32_t>(width * height, 0xff123456) });
+    const auto resident = std::make_shared<DisplayFrame>(DisplayFrame { width, height, 0, {} });
+    GlesProgramState::Program state;
+    GlesProgramDraw draw;
+    draw.program = 17;
+    draw.state = &state;
+    draw.dither_enabled = false;
+    draw.vertex_count = 6;
+    draw.indices = { 0, 1, 2, 2, 1, 3 };
+    draw.attributes.resize(2);
+    auto& position = draw.attributes[0];
+    position.location = link.result.attributes.at("p");
+    position.type = gles_abi::float_type;
+    position.size = 2;
+    position.stride = 2 * sizeof(float);
+    constexpr std::array<float, 8> quad { -1, -1, 1, -1, -1, 1, 1, 1 };
+    const auto vertices = std::as_bytes(std::span { quad });
+    position.client.assign(vertices.begin(), vertices.end());
+    auto& color = draw.attributes[1];
+    color.location = link.result.attributes.at("c");
+    color.value = { 1, 0, 0, 1 };
+    GlesRasterState raster;
+    raster.viewport_width = width;
+    raster.viewport_height = height;
+    raster.render_target_inverted_vertical = inverted;
+    const auto enqueue = [&](const auto& frame, std::uint64_t previous) {
+        const auto prepared = worker->prepare_cpu_draw(frame, key, draw,
+            gles_abi::triangles, raster, 0, surfaces, previous);
+        require(static_cast<bool>(prepared), "could not prepare resident EGL draw");
+        auto issue = worker->enqueue_deferred_cpu_draw(prepared);
+        require(static_cast<bool>(issue), "could not submit resident EGL draw");
+        await(issue->completion);
+        return issue;
+    };
+    const auto publish = [&](const auto& frame, std::uint64_t predecessor, HostRectangle expected_roi) {
+        const auto generation = tracker->generation();
+        auto reservation = gate->try_begin_draw(gate_key,
+            [&] { return tracker->generation() == generation; });
+        require(reservation && !reservation.inherits_pending(), "could not reserve the resident EGL gate");
+        const auto issued = enqueue(frame, predecessor);
+        require(issued->value == GlesDeferredDrawStatus::Drawn, "live resident EGL input was rejected");
+        const auto sequence = issued->completion->sequence();
+        reservation.accept([&](const auto& authority) {
+            const auto read = worker->enqueue_deferred_cpu_readback(key, sequence, width, height);
+            require(static_cast<bool>(read), "resident EGL readback could not queue");
+            await(read->completion);
+            require(read->value == expected_roi, "resident EGL output has the wrong compact ROI");
+            if (!SurfaceStore::publish_deferred_shared_argb(*shared, read->completion->frame.pixels,
+                    read->value, authority))
+                return false;
+            const auto published_generation = tracker->generation();
+            require(published_generation.has_value(), "published surface generation is unstable");
+            cache.remember(binding, *published_generation, sequence);
+            return true;
+        });
+        require(alias.read32(alias_base).has_value(), "guest alias did not publish the resident draw");
+        await(enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }));
+        return sequence;
+    };
+    const auto first = publish(full_input, 0, full);
+    require(cache.sequence(binding, tracker->generation()) == first,
+        "successful full readback did not supply an exact resident hint");
+    raster.scissor_enabled = true;
+    raster.scissor_box = { 0, 0, width, height / 2 };
+    color.value = { 0, 1, 0, 1 };
+    const auto band_y = inverted ? 0U : height / 2;
+    const HostRectangle band { 0, static_cast<std::int32_t>(band_y), width, height / 2 };
+    const auto second = publish(resident, first, band);
+    const auto outside = inverted ? height - 1 : 0;
+    const auto verify = [&](std::uint32_t band_color, bool mutated) {
+        for (unsigned y = 0; y < height; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                auto expected = y >= band_y && y < band_y + height / 2 ? band_color : 0xffff0000U;
+                if (mutated && y == outside && x < 2)
+                    expected = 0xff654321U;
+                require(alias.read32(alias_base + y * pitch + x * 4) == expected,
+                    "resident EGL readback changed a logical pixel outside the write");
+            }
+        }
+    };
+    verify(0xff00ff00U, false);
+    require(owner.write32(owner_base + outside * pitch, 0xff654321U) &&
+            alias.write32(alias_base + outside * pitch + 4, 0xff654321U) &&
+            !cache.sequence(binding, tracker->generation()),
+        "owner or alias write failed to invalidate the resident hint");
+    const auto fresh_frame = [&] {
+        auto pixels = SurfaceStore::read_shared_argb(*shared);
+        require(pixels.has_value(), "could not capture fresh resident EGL CPU baseline");
+        return std::make_shared<DisplayFrame>(DisplayFrame { width, height, 0, std::move(*pixels) });
+    };
+    const auto third = publish(fresh_frame(), 0, band);
+    require(third != second && cache.sequence(binding, tracker->generation()) == third,
+        "CPU baseline arrived with the wrong resident predecessor");
+    verify(0xff00ff00U, true);
+
+    for (unsigned i = 0; i < 9; ++i) {
+        const HostSurfaceKey other { allocate_gles_renderer_owner(), 1 };
+        auto prepared = worker->prepare_cpu_draw(full_input, other, draw,
+            gles_abi::triangles, raster, 0, surfaces);
+        require(static_cast<bool>(prepared), "could not prepare a resident eviction target");
+        await(worker->enqueue_draw(prepared, GlesProgramWorker::DrawOutput::CpuFrame));
+    }
+    require(cache.sequence(binding, tracker->generation()) == third &&
+            enqueue(resident, third)->value == GlesDeferredDrawStatus::Rejected,
+        "an evicted EGL attachment did not reject its unchanged backing hint");
+    verify(0xff00ff00U, true);
+    color.value = { 0, 0, 1, 1 };
+    const auto fallback = worker->prepare_cpu_draw(fresh_frame(), key, draw,
+        gles_abi::triangles, raster, 0, surfaces);
+    require(static_cast<bool>(fallback), "could not prepare fallback after EGL eviction");
+    const auto work = worker->enqueue_draw(fallback, GlesProgramWorker::DrawOutput::CpuFrame);
+    await(work);
+    require(GlesProgramWorker::cpu_draw_readback_region(*fallback) == band &&
+            SurfaceStore::write_shared_argb(*shared, work->frame.pixels, band, {},
+                SurfaceStore::ArgbSource::Rectangle),
+        "EGL eviction fallback lost its compact output geometry");
+    verify(0xff0000ffU, true);
+}
+
+void check_resident_egl()
+{
+    configure_gles_program_renderer_factory(nullptr);
+    register_native_gles_renderer();
+    std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> init;
+    std::shared_ptr<GlesProgramWorker> worker = GlesProgramWorker::begin_create(init);
+    require(worker && init, "could not create the EGL resident fixture worker");
+    await(init->completion);
+    worker->complete_initialization(std::move(init->value));
+    init.reset();
+    require(worker->supports_deferred_cpu_draws(), "resident fixture requires the EGL deferred renderer");
+    auto link = worker->enqueue_link(17,
+        "attribute highp vec4 p; attribute lowp vec4 c; varying lowp vec4 v;"
+        "void main(){gl_Position=p;v=c;}",
+        "varying lowp vec4 v; void main(){gl_FragColor=v;}", {});
+    require(static_cast<bool>(link), "could not queue the resident fixture shader");
+    await(link->completion);
+    require(link->value.result.linked, "could not link the resident fixture shader");
+    // Keep the linked program metadata while returning the worker's result
+    // credit before queuing ordinary readbacks in the eviction check.
+    const auto program = std::move(link->value);
+    link.reset();
+    worker->record_program(17, true);
+    check_resident_egl_orientation(worker, program, false);
+    check_resident_egl_orientation(worker, program, true);
+    worker.reset();
+    shutdown_gles_program_worker();
+    std::cout << "EGL resident full/band, physical aliases, orientations and eviction passed\n";
+}
+
 } // namespace
 
-int main()
+namespace ilemu::runtime_detail {
+
+struct Arm64HostGlesSamplingCheck {
+    static void run()
+    {
+        using namespace gles_abi;
+        constexpr std::uint32_t rgba8 = 0x8058;
+        const auto renderer = std::make_shared<FixedRenderer>(true);
+        Arm64HostGles gles;
+        gles.renderer_ = renderer;
+        const std::vector<std::uint32_t> pixels {
+            0xffff0000, 0xff00ff00, 0xff0000ff, 0xff123456
+        };
+        const std::vector<std::uint32_t> flipped {
+            pixels[2], pixels[3], pixels[0], pixels[1]
+        };
+        Arm64HostGles::Sharegroup group;
+        Arm64HostGles::Context context;
+        auto& texture = context.bindings()[0];
+        texture = std::make_shared<Arm64HostGles::Texture>();
+        texture->name = 7;
+        texture->target = texture_2d;
+        texture->storage = gles.make_storage(2, 2, surface_pixel_format_rgba, pixels);
+        require(static_cast<bool>(texture->storage), "create private sampled storage");
+        auto& surface = *texture->storage->target;
+        surface.mark_gpu_synchronized(surface.cpu_generation());
+        const auto level = [&](std::uint32_t name) -> const GlesResourceStore::TextureLevel& {
+            return group.sampled_textures.texture(name)->levels.at(0);
+        };
+        const auto refresh = [&](const Arm64HostGles::Texture& input, const auto& expected) {
+            require(gles.refresh_sampled_texture(group, input) &&
+                    std::ranges::equal(level(input.name).pixels(), expected),
+                "private sampler did not freeze the expected pixels");
+        };
+        refresh(*texture, flipped);
+        const auto revision = level(texture->name).revision;
+        refresh(*texture, flipped);
+        require(renderer->readbacks == 0 && level(texture->name).revision == revision,
+            "equal CPU/GPU generations did not avoid a private readback");
+
+        auto alias = *texture;
+        alias.name = 8;
+        alias.sampler.mag_filter = nearest;
+        refresh(alias, flipped);
+        require(level(alias.name).revision != revision &&
+                group.sampled_textures.texture(alias.name)->parameters.at(texture_mag_filter) == nearest,
+            "two names sharing storage lost their independent image and sampler state");
+
+        const std::array names { texture->name };
+        const auto queued = group.sampled_textures.snapshot_textures(names);
+        AddressSpace64 memory;
+        constexpr std::uint64_t argument = 0x1'0010'0000ULL;
+        require(memory.map(argument, AddressSpace64::page_size,
+                    MemoryPermission::Read | MemoryPermission::Write) &&
+                memory.write32(argument, texture_2d) && memory.write32(argument + 4, 0),
+            "write EAGL orientation arguments");
+        Arm64DisplayResources display { { 2, 2 } };
+        require(gles.set_integer(memory, context, eagl_gli::iosurface_orientation,
+                    argument, 1, display, nullptr) == 0,
+            "set private sampler orientation");
+        refresh(*texture, pixels);
+        refresh(alias, pixels);
+        require(std::ranges::equal(queued.texture(texture->name)->levels.at(0).pixels(), flipped),
+            "orientation change modified an already prepared image");
+
+        refresh(*texture, pixels);
+        require(group.sampled_textures.define_texture_2d(texture->name, 0, rgba8, 2, 2,
+                    std::vector<std::uint32_t>(4)) == no_error,
+            "redefine sampled level outside the refresh");
+        refresh(*texture, pixels);
+        texture->storage->internal_format = rgba;
+        refresh(*texture, pixels);
+        require(level(texture->name).internal_format == rgba,
+            "cached sampler ignored a changed content format");
+
+        renderer->native_pixels = flipped;
+        static_cast<void>(surface.mark_gpu_write());
+        renderer->after_capture = [&] { surface.replace_cpu(pixels); };
+        refresh(*texture, flipped);
+        refresh(*texture, pixels);
+        require(renderer->readbacks == 1,
+            "a newer CPU write adopted the earlier GPU capture's sampled stamp");
+
+        auto pending = std::make_shared<GlesWorkResult>();
+        pending->assign_sequence(17);
+        std::shared_ptr<const GlesWorkCompletion> previous;
+        require(surface.begin_write(pending->completion(), previous) &&
+                !gles.refresh_sampled_texture(group, *texture),
+            "private sampler observed past a pending writer");
+        pending->publish(false);
+        require(!gles.refresh_sampled_texture(group, *texture),
+            "private sampler ignored a failed writer");
+        surface.abandon_write(pending->completion(), std::move(previous));
+    }
+};
+
+} // namespace ilemu::runtime_detail
+
+int main(int argc, char** argv)
 {
     check_framebuffer_background();
+    check_shared_surface_rows();
+    check_owned_surface_generation();
+    check_deferred_draw_seed();
+    check_deferred_surface_publication();
+    check_deferred_arm32_import_order();
     check();
     ilemu::shutdown_gles_program_worker();
+    require(argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--egl"),
+        "usage: ilemu_gles_draw_readback_check [--egl]");
+    check_resident_hint_cache();
+    ilemu::runtime_detail::Arm64HostGlesSamplingCheck::run();
+    if (argc == 2)
+        check_resident_egl();
     std::cout << "GLES ordered readback and subsequent program link passed\n";
 }

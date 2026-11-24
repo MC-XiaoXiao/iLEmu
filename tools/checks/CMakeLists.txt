@@ -21,6 +21,10 @@ target_link_libraries(ilemu_arm64_process_path_check PRIVATE iLEmu::kernel)
 target_compile_definitions(ilemu_arm64_process_path_check PRIVATE
     "ILEMU_PROCESS_PATH_VOLUME=\"${CMAKE_CURRENT_BINARY_DIR}/arm64_process_path_volume\"")
 
+add_executable(ilemu_arm64_seatbelt_check arm64_seatbelt.cpp)
+target_link_libraries(ilemu_arm64_seatbelt_check PRIVATE iLEmu::kernel)
+target_include_directories(ilemu_arm64_seatbelt_check PRIVATE "${PROJECT_SOURCE_DIR}/src/kernel")
+
 add_executable(ilemu_arm64_pid_suspension_check arm64_pid_suspension.cpp)
 target_link_libraries(ilemu_arm64_pid_suspension_check PRIVATE iLEmu::kernel)
 target_compile_definitions(ilemu_arm64_pid_suspension_check PRIVATE
@@ -37,7 +41,8 @@ target_include_directories(ilemu_arm64_memory_callbacks_check PRIVATE
     "${PROJECT_SOURCE_DIR}/src/foundation")
 
 add_executable(ilemu_gles_draw_readback_check gles_draw_readback.cpp)
-target_link_libraries(ilemu_gles_draw_readback_check PRIVATE iLEmu::graphics)
+target_link_libraries(ilemu_gles_draw_readback_check PRIVATE
+    iLEmu::host_graphics iLEmu::runtime iLEmu::kernel)
 
 add_executable(ilemu_arm64_keybag_state_check arm64_keybag_state.cpp)
 target_link_libraries(ilemu_arm64_keybag_state_check PRIVATE iLEmu::kernel)

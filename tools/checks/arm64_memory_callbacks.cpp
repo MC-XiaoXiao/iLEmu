@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "cpu64_memory.hpp"
+#include "foundation/code_signature.hpp"
+#include "foundation/content_identity.hpp"
+#include "foundation/cpu64.hpp"
+#include "foundation/vm_purgable.hpp"
 
 #include <array>
+#include <barrier>
+#include <filesystem>
+#include <unistd.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -204,8 +211,8 @@ void check_exclusive_writes()
     require(sibling->read64(base) == 15, "exclusive COW preserves the sibling page");
     if (memory.write_table()) {
         const auto index = base / page_size;
-        require(!memory.write_table()[index] && !memory.read_table()[index],
-            "ending a slice must retire both exclusive page entries");
+        require(!memory.write_table()[index],
+            "ending a slice must retire write page entries");
     }
     require(space.protect(base, page_size, read_only),
         "revoke permission on the formerly published exclusive page");
@@ -298,6 +305,259 @@ void check_fork_shared_pages()
     require(updated && read_word(memory, base) == 82, "read updated fork-family page");
 }
 
+void check_retained_pte_invalidation()
+{
+    AddressSpace64 space;
+    require(space.map(base, 2 * page_size, writable), "map two private pages");
+    require(space.write64(base, 7), "materialize guest page");
+    Cpu64Memory memory { space };
+    if (!memory.read_table())
+        return;
+    const auto index = base / page_size;
+    auto retained = [&] { return memory.read_table()[index]; };
+    auto direct = [&](std::uint64_t offset = 0) {
+        const auto pointer = reinterpret_cast<std::uintptr_t>(retained());
+        const auto address = Cpu64Memory::absolute_offset_page_table
+            ? pointer + base + offset : pointer + offset;
+        return *reinterpret_cast<const std::byte*>(address);
+    };
+    auto read = [&](std::uint64_t value) {
+        require(read_word(memory, base) == value, "read current guest backing");
+        require(retained() && direct() == std::byte { static_cast<unsigned char>(value) },
+            "direct PTE is current");
+    };
+    {
+        const Cpu64Memory::Slice slice { memory };
+        read(7);
+    }
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(retained() && direct() == std::byte { 7 },
+            "second slice uses the same valid PTE before any callback");
+    }
+    require(space.protect(base, page_size, MemoryPermission::None),
+        "revoke read permission without executable change");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        std::array<std::byte, 1> output {};
+        require(!retained(), "permission revocation must invalidate old PTE");
+        require(!memory.read(base, output, read_only), "revoked read must fail");
+    }
+    require(space.protect(base, page_size, writable), "restore permission");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        read(7);
+    }
+    auto sibling = space.clone();
+    require(space.write64(base, 9), "detach a COW backing outside the CPU");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(!retained(), "host COW must invalidate old PTE");
+        read(9);
+    }
+    require(sibling->read64(base) == 7, "sibling retains original private contents");
+    auto child = space.borrow_for_vfork();
+    require(child->unmap(base, page_size), "unmap through a second facade");
+    require(child->map(base, page_size, writable), "remap same address through second facade");
+    require(child->write64(base, 16), "materialize replacement");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(!retained(), "vfork facade must invalidate parent PTE");
+        read(16);
+    }
+    auto backings = child->share_pages(base, page_size);
+    AddressSpace64 alias;
+    require(backings && alias.map_page_backings(base, *backings, writable),
+        "export page and map it writable elsewhere");
+    require(alias.write64(base, 22), "write exported physical page");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(!retained(), "alias export must invalidate old PTE");
+        require(read_word(memory, base) == 22, "callback sees alias update");
+        require(!retained(), "writable alias stays on synchronized callbacks");
+    }
+    AddressSpace64 prepared;
+    require(prepared.map(base, page_size, writable) && prepared.write64(base, 26),
+        "prepare another image");
+    space.replace_contents(prepared);
+    {
+        const Cpu64Memory::Slice slice { memory };
+        read(26);
+    }
+}
+
+void check_retained_pte_native_read()
+{
+    constexpr auto code_address = base - page_size;
+    constexpr std::array<std::uint32_t, 2> instruction {
+        0xf9400020, // LDR X0, [X1]
+        0x14000000, // B .
+    };
+    AddressSpace64 space;
+    require(space.map(code_address, page_size, verified_executable),
+        "map executable instruction");
+    require(space.copy_in(code_address, std::as_bytes(std::span { instruction })),
+        "write executable instruction");
+    require(space.map(base, page_size, writable) && space.write64(base, 91),
+        "prepare resident data page");
+    Cpu64 cpu { space };
+    const auto run = [&] {
+        cpu.state().pc = code_address;
+        cpu.state().x[0] = 0;
+        cpu.state().x[1] = base;
+        return cpu.run(2);
+    };
+    require(!run().fault && cpu.state().x[0] == 91, "populate PTE using native JIT");
+    require(!run().fault && cpu.state().x[0] == 91, "native JIT reads retained page");
+    require(space.protect(base, page_size, MemoryPermission::None),
+        "revoke permission while the native block remains compiled");
+    const auto fault = run().fault;
+    require(fault && fault->address == base && fault->access == read_only &&
+        cpu.state().pc == code_address && cpu.state().x[0] == 0,
+        "native JIT honors a revoked data PTE and precise fault");
+}
+
+void check_retained_file_and_purgable_pages()
+{
+    auto path = (std::filesystem::temp_directory_path() / "ilemu-pte-XXXXXX").string();
+    const int fd = mkstemp(path.data());
+    require(fd >= 0, "open file for retained PTE checks");
+    struct FileCleanup {
+        std::string_view path;
+        int fd;
+        ~FileCleanup()
+        {
+            close(fd);
+            unlink(path.data());
+        }
+    } cleanup { path, fd };
+
+    std::array<std::byte, page_size> content {};
+    content[0] = std::byte { 42 };
+    require(::write(fd, content.data(), content.size()) ==
+        static_cast<ssize_t>(content.size()), "initialize file");
+    const auto generation = file_descriptor_generation(fd);
+    require(generation.has_value(), "identify source generation");
+    const auto view = ImmutableFileView::open(path, *generation, sha256(content), content.size());
+    require(bool(view), "create immutable data snapshot");
+
+    AddressSpace64 space, second;
+    const auto data = std::make_shared<const GuestVerifiedCodeFile>(
+        GuestVerifiedCodeFile { view, 0, 0 });
+    for (auto* mapping : { &space, &second }) {
+        require(mapping->map_file(base, page_size, writable, path, 0,
+                    AddressSpace64::MappingMode::Exclusive, fd, {}, data),
+            "map private snapshot");
+    }
+    constexpr auto live_address = base + page_size;
+    require(space.map_file(live_address, page_size, writable, path, 0,
+                AddressSpace64::MappingMode::Exclusive, fd),
+        "map a live file view");
+    constexpr auto purgable_address = live_address + page_size;
+    const auto purgable = std::make_shared<VmPurgableObject>();
+    require(space.map(purgable_address, page_size, writable,
+                AddressSpace64::MappingMode::Exclusive, {}, purgable) &&
+            space.write64(purgable_address, 17), "populate purgeable page");
+    Cpu64Memory memory { space };
+    const auto pte = [&](std::uint64_t address) {
+        return memory.read_table() ? memory.read_table()[address / page_size] : nullptr;
+    };
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(read_word(memory, base) == 42 && read_word(memory, live_address) == 42,
+            "page in snapshot and live view");
+        require(read_word(memory, purgable_address) == 17, "read purgeable page");
+        if (memory.read_table())
+            require(pte(base) && !pte(live_address) && !pte(purgable_address),
+                "publish only the immutable file PTE");
+    }
+
+    const std::array replacement {std::byte { 56 }};
+    require(pwrite(fd, replacement.data(), replacement.size(), 0) ==
+        static_cast<ssize_t>(replacement.size()), "update live file");
+    AddressSpace64::reflect_file_descriptor_write(fd, 0, replacement);
+    require(purgable->control(vm_purgable::set_state, vm_purgable::volatile_memory)
+            .has_value(), "make page volatile");
+    space.purge_volatile_objects();
+    {
+        const Cpu64Memory::Slice slice { memory };
+        if (memory.read_table())
+            require(pte(base) && !pte(live_address) && !pte(purgable_address),
+                "external file updates and purge preserve only the snapshot PTE");
+        require(read_word(memory, base) == 42, "snapshot ignores file modification");
+        require(read_word(memory, live_address) == 56, "live file sees current bytes");
+        require(read_word(memory, purgable_address) == 0, "purge is visible");
+    }
+    require(second.read64(base) == 42 && space.write64(base, 73),
+        "copy on write from a cached immutable page");
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(!pte(base), "host-side file COW clears its old immutable PTE");
+        require(read_word(memory, base) == 73 && second.read64(base) == 42,
+            "file COW stays local to the writer");
+    }
+}
+
+void check_retained_pte_shared_map_concurrency()
+{
+    AddressSpace64 space;
+    require(space.map(base, page_size, writable) && space.write64(base, 37),
+        "initialize a private backing");
+    Cpu64Memory memory { space };
+    {
+        const Cpu64Memory::Slice slice { memory };
+        require(read_word(memory, base) == 37, "publish a private read PTE");
+    }
+    auto sibling = space.clone();
+    std::barrier rendezvous { 2 };
+    std::thread copy_writer { [&] {
+        rendezvous.arrive_and_wait();
+        require(sibling->write64(base, 53), "concurrent sibling write detaches");
+    } };
+    {
+        const Cpu64Memory::Slice slice { memory };
+        rendezvous.arrive_and_wait();
+        require(read_word(memory, base) == 37, "concurrent COW preserves source bytes");
+        if (memory.read_table()) {
+            const auto raw = reinterpret_cast<std::uintptr_t>(memory.read_table()[base / page_size]);
+            require(raw != 0, "unrelated COW preserves the source PTE");
+            const auto address = Cpu64Memory::absolute_offset_page_table ? raw + base : raw;
+            require(*reinterpret_cast<const std::byte*>(address) == std::byte { 37 },
+                "direct read still uses the original private backing");
+        }
+    }
+    copy_writer.join();
+
+    auto facade = space.borrow_for_vfork();
+    Cpu64Memory second { *facade };
+    {
+        const Cpu64Memory::Slice slice { second };
+        require(read_word(second, base) == 37, "second facade caches same map");
+    }
+    require(facade->map(base, page_size, writable, AddressSpace64::MappingMode::Replace)
+            && facade->write64(base, 61), "replace backing through the second facade");
+    for (auto* cpu : { &memory, &second }) {
+        const Cpu64Memory::Slice slice { *cpu };
+        if (cpu->read_table())
+            require(!cpu->read_table()[base / page_size],
+                "both CPUs see shared mapping invalidation");
+        require(read_word(*cpu, base) == 61, "facade reads replacement bytes");
+    }
+
+    require(space.inherit(base, page_size, VmInheritance::Share),
+        "set shared fork inheritance");
+    auto shared = space.clone();
+    require(shared->write64(base, 99), "write to fork family's shared resident tree");
+    const Cpu64Memory::Slice slice { memory };
+    if (memory.read_table())
+        require(!memory.read_table()[base / page_size],
+            "moving a retained local page into the shared tree invalidates the PTE");
+    require(read_word(memory, base) == 99, "parent observes shared fork write");
+    if (memory.read_table())
+        require(!memory.read_table()[base / page_size],
+            "fork shared page continues to use synchronized access");
+}
+
 void run_benchmark()
 {
     constexpr std::size_t resident_pages = 8192;
@@ -369,6 +629,10 @@ void run_benchmark()
 
 int main(int argc, char** argv)
 {
+    check_retained_pte_invalidation();
+    check_retained_pte_native_read();
+    check_retained_file_and_purgable_pages();
+    check_retained_pte_shared_map_concurrency();
     check_private_pages();
     check_vfork_page_replacement();
     check_exclusive_writes();

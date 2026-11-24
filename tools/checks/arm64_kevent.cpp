@@ -145,6 +145,38 @@ struct Fixture {
     std::uint64_t ticks {};
 };
 
+void check_wait_deadlines(Fixture& f)
+{
+    const auto parent = f.queue();
+    const auto child = f.queue();
+    const auto millisecond = f.cpu.counter_frequency() / 1'000;
+    f.add(parent, { child, filter_read, event_add });
+    f.wait(parent, 0);
+    f.kernel.select_thread(1);
+    require(!f.kernel.next_thread_deadline(), "empty child has no deadline");
+
+    f.add(child, { 1, filter_timer, event_add | event_one_shot, 0, 20 });
+    f.add(child, { 2, filter_timer, event_add | event_one_shot, 0, 10 });
+    f.expect_empty(child);
+    require(f.kernel.next_thread_deadline() == 10 * millisecond,
+        "parent wait uses the earliest child timer after an empty scan");
+    f.add(child, { 2, filter_timer, event_disable });
+    require(f.kernel.next_thread_deadline() == 20 * millisecond,
+        "disabling the earliest timer invalidates its deadline");
+    f.expect_empty(child);
+    f.add(child, { 2, filter_timer, event_enable });
+    f.expect_empty(child);
+    f.ticks = 10 * millisecond;
+    require(f.kernel.next_thread_deadline() == f.ticks, "cached timer is due");
+    require(f.kevent(child, {}, 1) == 1 && f.event().ident == 2, "consume first timer");
+    require(f.kernel.next_thread_deadline() == 20 * millisecond,
+        "one-shot delivery exposes the next deadline");
+    f.ticks = 20 * millisecond;
+    const auto ready = f.kernel.collect_ready_threads(f.ticks);
+    require(ready.size() == 1 && ready.front().slot == 0, "due child wakes parent");
+    require(f.kevent(child, {}, 1) == 1 && f.event().ident == 1, "consume final timer");
+}
+
 void check_mixed(Fixture& f)
 {
     const auto outer = f.queue();
@@ -458,6 +490,7 @@ int main()
         << "/dev/disk0s1s2 /private/var hfs rw 0 2\n";
     Fixture fixture { volume };
     fixture.shared->mounts.push_back({ "hfs", "/private/var", "/dev/disk0s1s2", 0 });
+    check_wait_deadlines(fixture);
     check_mixed(fixture);
     check_native_fd(fixture, volume);
     check_local_socket(fixture);

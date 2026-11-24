@@ -36,8 +36,8 @@ public:
     void purge_if_volatile();
 
 private:
-    void discard_contents_locked();
-    [[nodiscard]] bool refilled_since_discard_locked() const;
+    [[nodiscard]] bool discard_contents_locked();
+    [[nodiscard]] std::optional<bool> refilled_since_discard_locked() const;
 
     std::mutex mutex_;
     std::map<std::weak_ptr<GuestPageBacking>, std::uint64_t, std::owner_less<>> pages_;

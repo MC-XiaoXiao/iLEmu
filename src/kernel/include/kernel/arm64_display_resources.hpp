@@ -8,6 +8,7 @@
 #include "graphics/framebuffer_composition.hpp"
 #include "graphics/surface_store.hpp"
 #include "kernel/kernel_iokit_display.hpp"
+#include <atomic>
 #include <array>
 #include <list>
 #include <map>
@@ -62,6 +63,8 @@ public:
     [[nodiscard]] bool write_surface_argb(AddressSpace64& memory,
         std::uint32_t pid, std::uint32_t id,
         std::span<const std::uint32_t> pixels);
+    [[nodiscard]] std::shared_ptr<std::atomic<std::uint32_t>> deferred_surface_seed(
+        const SurfaceStore::SharedPages&) const;
     [[nodiscard]] bool write_retained_surface_argb(
         const SurfaceStore::SharedPages& pages,
         std::span<const std::uint32_t> pixels, const HostRectangle& area);
@@ -99,7 +102,10 @@ public:
 private:
     enum class SurfaceStorage { Allocated, WrappedPages, WrappedPartialPages };
     struct SurfaceState {
-        std::uint32_t seed;
+        explicit SurfaceState(bool visible,
+            SurfaceStorage kind = SurfaceStorage::Allocated, bool tiled_view = false)
+            : globally_visible(visible), storage(kind), tiled(tiled_view) {}
+        std::atomic<std::uint32_t> seed {};
         bool globally_visible;
         SurfaceStorage storage { SurfaceStorage::Allocated };
         bool tiled { };

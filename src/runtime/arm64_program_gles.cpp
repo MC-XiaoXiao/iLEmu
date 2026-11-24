@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "arm64_host_gles.hpp"
+#include "lazy_shared_drain.hpp"
+#include "lazy_shared_resident.hpp"
 
 #include "foundation/address_space64.hpp"
 #include "foundation/cpu64.hpp"
@@ -14,7 +16,10 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <chrono>
+#include <cstdio>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -723,34 +728,69 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
     auto& destination = *resources.texture(texture.name);
     const auto internal_format = image.iosurface ? rgba : image.internal_format;
     const auto level = destination.levels.find(0);
-    const auto matches = [&](std::span<const std::uint32_t> pixels) {
+    const auto level_has_shape = [&] {
         return level != destination.levels.end() &&
             level->second.width == image.width && level->second.height == image.height &&
-            level->second.internal_format == internal_format &&
-            std::ranges::equal(level->second.pixels(), pixels);
+            level->second.internal_format == internal_format;
+    };
+    const auto matches = [&](std::span<const std::uint32_t> pixels) {
+        return level_has_shape() && std::ranges::equal(level->second.pixels(), pixels);
     };
     const auto define = [&](std::vector<std::uint32_t> pixels) {
         return resources.define_texture_2d(texture.name, 0, internal_format,
             image.width, image.height, std::move(pixels)) == no_error;
     };
+    const auto pixel_count = std::size_t { image.width } * image.height;
+    const auto reversed_rows = [&](std::span<const std::uint32_t> pixels, const auto& read) {
+        for (std::uint32_t row = 0; row < image.height; ++row) {
+            const auto source = pixels.subspan(
+                std::size_t { image.height - row - 1U } * image.width, image.width);
+            if (!read(row, source))
+                return false;
+        }
+        return true;
+    };
     const auto refresh_level = [&] {
-        if (!image.iosurface && image.inverted_vertical) {
-            const auto mapping = image.target->try_map_current_cpu(false,
+        if (!image.iosurface) {
+            auto mapping = image.target->try_map_current_cpu(false,
                 PerfCpuMapReason::SoftwareFallback);
-            // A newer CPU write supersedes the native image. Capture the
-            // current bottom-up texels while holding the same surface lock.
-            if (mapping && mapping->generation() > mapping->gpu_generation()) {
-                // Both sides of the comparison can change independently. Only
-                // reuse the match while the source is still CPU-authoritative
-                // and this texture level still holds the compared texels.
-                if (level != destination.levels.end() &&
+            if (mapping) {
+                // The read lock covers the generation and texels. A pending
+                // or failed writer and a GPU-newer surface need the capture
+                // path below. Equal generations also make the CPU copy current.
+                if (level_has_shape() &&
                     image.sampled_cpu_generation == mapping->generation() &&
                     image.sampled_level_revision == level->second.revision)
                     return true;
-                const auto& pixels = mapping->frame().pixels;
-                if (!matches(pixels) && !define(pixels))
+                const std::span<const std::uint32_t> pixels =
+                    std::as_const(*mapping).frame().pixels;
+                if (pixels.size() != pixel_count)
                     return false;
-                image.sampled_cpu_generation = mapping->generation();
+                std::optional<std::vector<std::uint32_t>> replacement;
+                if (image.inverted_vertical) {
+                    if (!matches(pixels))
+                        replacement.emplace(pixels.begin(), pixels.end());
+                } else {
+                    const auto previous = level_has_shape()
+                        ? level->second.pixels() : std::span<const std::uint32_t> { };
+                    if (previous.size() != pixel_count ||
+                        !reversed_rows(pixels, [&](std::uint32_t row, auto source) {
+                            return std::ranges::equal(source, previous.subspan(
+                                std::size_t { row } * image.width, image.width));
+                        })) {
+                        auto& flipped = replacement.emplace();
+                        flipped.reserve(pixel_count);
+                        reversed_rows(pixels, [&](std::uint32_t, auto source) {
+                            flipped.insert(flipped.end(), source.begin(), source.end());
+                            return true;
+                        });
+                    }
+                }
+                const auto generation = mapping->generation();
+                mapping.reset();
+                if (replacement && !define(std::move(*replacement)))
+                    return false;
+                image.sampled_cpu_generation = generation;
                 image.sampled_level_revision = destination.levels.at(0).revision;
                 return true;
             }
@@ -764,7 +804,7 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
         } else if (!renderer_->read_surface(*image.target, frame)) {
             return false;
         }
-        if (frame.pixels.size() != std::size_t { image.width } * image.height)
+        if (frame.pixels.size() != pixel_count)
             return false;
         if (!image.inverted_vertical) {
             const auto pixels = std::span { frame.pixels };
@@ -775,8 +815,11 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
                 std::ranges::swap_ranges(first, opposite);
             }
         }
+        // This capture can race a newly queued writer. A later current CPU
+        // mapping stamps its own generation along with its authoritative texels.
         return matches(frame.pixels) || define(std::move(frame.pixels));
     };
+
     if (!refresh_level())
         return false;
     destination.parameters = {
@@ -785,6 +828,91 @@ bool Arm64HostGles::refresh_sampled_texture(Sharegroup& group, const Texture& te
         { texture_wrap_s, texture.sampler.wrap_s },
         { texture_wrap_t, texture.sampler.wrap_t },
     };
+    return true;
+}
+
+struct Arm64HostGles::LazySharedBatch {
+    LazySharedBatch(const std::shared_ptr<Storage>& destination,
+        const std::shared_ptr<GlesProgramWorker>& producer, const Context* producer_context,
+        std::shared_ptr<const DisplayFrame> cpu_baseline, SurfacePublicationGate* backing_gate)
+        : storage(destination), worker_owner(producer), context(producer_context),
+          baseline(std::move(cpu_baseline)), gate(backing_gate),
+          inverted(destination->inverted_vertical)
+    {
+    }
+
+    std::shared_ptr<Storage> storage;
+    std::shared_ptr<GlesProgramWorker> worker_owner;
+    const Context* context;
+    std::shared_ptr<const DisplayFrame> baseline;
+    SurfacePublicationGate* gate;
+    const bool inverted;
+    std::atomic<std::uint64_t> last_sequence {};
+    std::atomic<bool> published {};
+    std::atomic<bool> cleanup_failed {};
+};
+
+struct Arm64HostGles::LazySharedStream {
+    std::mutex mutex;
+    std::shared_ptr<LazySharedBatch> active;
+};
+
+Arm64HostGles::LazySharedStream& Arm64HostGles::lazy_shared_stream()
+{
+    // One host render FIFO per emulator process, shared by all guest tasks
+    // and sharegroups. A backing's own gate still serializes its CPU aliases.
+    static LazySharedStream stream;
+    return stream;
+}
+
+bool Arm64HostGles::drain_lazy_shared()
+{
+    return drain_lazy_shared(nullptr);
+}
+
+bool Arm64HostGles::drain_lazy_shared(const Storage* drawing_target,
+    const Context* observing_context)
+{
+    auto& stream = lazy_shared_stream();
+    const std::lock_guard lock(stream.mutex);
+    if (!stream.active)
+        return true;
+    const auto current = std::move(stream.active);
+    // This callback never reenters the GL runtime or acquires its mutex.
+    const auto access = current->gate->cpu_access();
+    if (access)
+        return true;
+    std::fprintf(stderr, "Deferred IOSurface publication failed (surface %u%s)\n",
+        current->storage->iosurface->mapping.metadata.id,
+        current->cleanup_failed.load(std::memory_order_acquire) ? ", GPU cleanup failed" : "");
+    // Publication failure is attached to this backing. An unrelated draw
+    // must not consume the same error and lose its own command.
+    return (drawing_target && drawing_target != current->storage.get()) ||
+        (observing_context && observing_context != current->context);
+}
+
+Arm64HostGles::~Arm64HostGles()
+{
+    static_cast<void>(drain_lazy_shared());
+    for (const auto& [_, context] : contexts_)
+        lazy_shared_resident::discard_context(&context);
+}
+
+bool Arm64HostGles::synchronize_shared_shadow(Storage& storage)
+{
+    if (!storage.lazy_shadow_dirty)
+        return true;
+    auto* gate = SurfaceStore::shared_page_publication_gate(*storage.iosurface);
+    if (!gate)
+        return false;
+    const auto cpu = gate->cpu_access();
+    if (!cpu)
+        return false;
+    auto pixels = SurfaceStore::read_shared_argb(*storage.iosurface);
+    if (!pixels)
+        return false;
+    storage.target->replace_cpu(std::move(*pixels));
+    storage.lazy_shadow_dirty = false;
     return true;
 }
 
@@ -924,44 +1052,143 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
         group.worker->shares_target_with(*renderer_);
     DisplayFrame frame { target->width, target->height, 0, { } };
     std::shared_ptr<const DisplayFrame> retained_frame;
+    GuestSurfaceWriteTracker* tracker = nullptr;
+    std::optional<std::uint64_t> surface_generation;
     std::vector<std::uint64_t> surface_generations;
     std::uint64_t previous_sequence { };
-    const auto generation_under_read_lock = [](const auto& page) {
-        const auto lock = page->lock_instruction_read();
-        return page->shared_write_generation();
+    const auto generations_match = [](const auto& pages,
+                                       std::span<const std::uint64_t> expected) {
+        return !expected.empty() && std::ranges::equal(pages, expected,
+            std::ranges::equal_to {}, [](const auto& page) {
+                const auto lock = page->lock_instruction_read();
+                return page->shared_write_generation();
+            });
     };
-    if (target->iosurface) {
-        // Snapshot the page generations before selecting or reading the input.
-        // Subsequent writes still require the completion merge.
-        const auto& pages = target->iosurface->pages;
-        if (std::ranges::all_of(pages, [](const auto& page) {
-                return page && page->shared_write_tracking_enabled() &&
-                    !page->file_backed();
-            })) {
-            surface_generations.reserve(pages.size());
-            for (const auto& page : pages)
-                surface_generations.push_back(page->shared_write_generation());
+    const auto capture_baseline = [target, generations_match, native_target, renderer = renderer_](
+                                      auto& baseline_frame, auto& baseline_retained_frame, auto& baseline_tracker,
+                                      auto& baseline_surface_generation, auto& baseline_surface_generations,
+                                      auto& baseline_previous_sequence) {
+        baseline_frame = DisplayFrame { target->width, target->height, 0, {} };
+        baseline_retained_frame.reset();
+        baseline_surface_generation.reset();
+        baseline_surface_generations.clear();
+        baseline_previous_sequence = 0;
+        if (target->iosurface) {
+            baseline_tracker = SurfaceStore::shared_page_tracker(*target->iosurface);
+            if (baseline_tracker && !baseline_tracker->usable())
+                baseline_tracker = nullptr;
+            if (baseline_tracker)
+                baseline_surface_generation = baseline_tracker->generation();
+            const auto& pages = target->iosurface->pages;
+            const auto& resident_generations = target->resident_page_generations;
+            baseline_retained_frame = target->resident_cpu_frame.lock();
+            const auto retained_pixels_current = [&] {
+                return baseline_tracker
+                    ? baseline_surface_generation && baseline_surface_generation == target->resident_surface_generation &&
+                        baseline_tracker->generation() == baseline_surface_generation
+                    : generations_match(pages, resident_generations);
+            };
+            if (baseline_retained_frame && retained_pixels_current()) {
+                if (!baseline_tracker)
+                    baseline_surface_generations = resident_generations;
+                baseline_previous_sequence = target->resident_draw_sequence;
+            } else {
+                baseline_retained_frame.reset();
+                // Capture generations before reading input pixels so a racing
+                // write still forces the completion merge.
+                if (!baseline_tracker) {
+                    baseline_surface_generations.reserve(pages.size());
+                    for (const auto& page : pages) {
+                        if (!page || !page->shared_write_tracking_enabled() || page->file_backed()) {
+                            baseline_surface_generations.clear();
+                            break;
+                        }
+                        baseline_surface_generations.push_back(page->shared_write_generation());
+                    }
+                }
+                auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
+                if (!pixels)
+                    return false;
+                baseline_frame = DisplayFrame { target->width, target->height, 0U, std::move(*pixels) };
+                if ((baseline_tracker || baseline_surface_generations == resident_generations) && retained_pixels_current())
+                    baseline_previous_sequence = target->resident_draw_sequence;
+            }
+        } else if (!native_target && !renderer->read_surface(*target->target, baseline_frame)) {
+            return false;
         }
-        const auto resident_input_is_current = [&] {
-            return !surface_generations.empty() &&
-                surface_generations == target->resident_page_generations &&
-                std::ranges::equal(pages, surface_generations,
-                    std::ranges::equal_to {}, generation_under_read_lock);
-        };
-        retained_frame = target->resident_cpu_frame.lock();
-        if (retained_frame && resident_input_is_current()) {
-            previous_sequence = target->resident_draw_sequence;
-        } else {
-            retained_frame.reset();
-            auto pixels = SurfaceStore::read_shared_argb(*target->iosurface);
-            if (!pixels)
+        return true;
+    };
+    std::shared_ptr<const DisplayFrame> lazy_baseline;
+    std::shared_ptr<LazySharedBatch> lazy_batch;
+    std::uint64_t lazy_previous {};
+    std::shared_ptr<SurfaceCpuAccessSet> ordinary_access;
+    const auto pin_ordinary_target = [target](auto& access) {
+        if (!target->iosurface || access)
+            return true;
+        auto pages = std::make_shared<SurfaceCpuAccessSet>();
+        if (!SurfaceStore::pin_shared_argb_access(*target->iosurface, *pages))
+            return false;
+        access = std::move(pages);
+        return true;
+    };
+    auto* gate = target->iosurface
+        ? SurfaceStore::shared_page_publication_gate(*target->iosurface)
+        : nullptr;
+    using DeferredStatus = GlesDeferredDrawStatus;
+    using Receipt = LazyDrawReceipt;
+    auto seed = gate && group.worker->supports_deferred_cpu_draws()
+        ? display.deferred_surface_seed(*target->iosurface)
+        : nullptr;
+    // The CPU baseline is needed only at the beginning of a batch. Acquiring a
+    // pixel snapshot on each draw would itself observe the previous draw.
+    if (seed) {
+        auto& shared_draw = lazy_shared_stream();
+        std::shared_ptr<LazySharedBatch> current;
+        {
+            const std::lock_guard lock(shared_draw.mutex);
+            current = shared_draw.active;
+            if (current && (current->storage != target ||
+                               current->worker_owner != group.worker ||
+                               current->context != &context)) {
+                current.reset();
+            }
+        }
+        if (current && !current->published.load(std::memory_order_acquire)) {
+            lazy_baseline = current->baseline;
+            lazy_previous = current->last_sequence;
+            lazy_batch = std::move(current);
+        }
+    }
+    if (!lazy_batch) {
+        if (!drain_lazy_shared(target.get()) ||
+            (!seed && !pin_ordinary_target(ordinary_access)))
+            return set_error(context, invalid_operation);
+        if (seed) {
+            const auto& shared = *target->iosurface;
+            tracker = SurfaceStore::shared_page_tracker(shared);
+            if (tracker && SurfaceStore::shared_page_publication_gate(shared) == gate) {
+                surface_generation = tracker->generation();
+                lazy_previous = lazy_shared_resident::published_sequence(
+                    { target, group.worker, &context, gate, tracker->publication(),
+                        target->inverted_vertical }, surface_generation);
+                if (lazy_previous)
+                    lazy_baseline = std::make_shared<DisplayFrame>(
+                        DisplayFrame { target->width, target->height, 0U, {} });
+            }
+        }
+        if (!lazy_baseline) {
+            if (!capture_baseline(frame, retained_frame, tracker, surface_generation,
+                        surface_generations, previous_sequence))
                 return set_error(context, invalid_operation);
-            frame = DisplayFrame { target->width, target->height, 0U, std::move(*pixels) };
-            if (resident_input_is_current())
-                previous_sequence = target->resident_draw_sequence;
+            if (seed && tracker && surface_generation) {
+                lazy_baseline = retained_frame;
+                if (!lazy_baseline) {
+                    lazy_baseline = std::make_shared<DisplayFrame>(std::move(frame));
+                    retained_frame = lazy_baseline;
+                }
+                lazy_previous = previous_sequence;
+            }
         }
-    } else if (!native_target && !renderer_->read_surface(*target->target, frame)) {
-        return set_error(context, invalid_operation);
     }
     GlesRasterState raster;
     raster.resources = &group.sampled_textures;
@@ -980,11 +1207,126 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
     wait_for_program(thread, context, [&group, &context, &display, target, thread, mode,
         draw = std::move(draw), frame = std::move(frame), raster, previous_sequence,
         retained_frame = std::move(retained_frame), renderer = renderer_, native_target = native_target,
-        generation_under_read_lock, surface_generations = std::move(surface_generations),
+        generations_match, tracker, surface_generation, capture_baseline,
+        surface_generations = std::move(surface_generations),
+        lazy_baseline = std::move(lazy_baseline), lazy_batch = std::move(lazy_batch),
+        lazy_previous, gate, seed = std::move(seed), receipt = std::shared_ptr<Receipt> {},
+        pin_ordinary_target, ordinary_access = std::move(ordinary_access),
         prepared = std::shared_ptr<GlesProgramWorker::PreparedDraw> { },
         capture = std::shared_ptr<GlesWorkResult> { },
         gpu = std::shared_ptr<GlesWorkResult> { }]
         () mutable {
+            if (lazy_baseline && !receipt) {
+                if (!prepared) {
+                    prepared = group.worker->prepare_cpu_draw(lazy_baseline,
+                        target->key, draw, mode, raster, thread, display.surface_store(),
+                        lazy_previous);
+                    if (!prepared)
+                        return false;
+                }
+                if (group.worker->inputs_ready(prepared)) {
+                    auto next = std::make_shared<Receipt>();
+                    next->seed = seed;
+                    // A regular resident sequence can be used to skip upload,
+                    // but only an inherited draw belongs to the deferred ROI.
+                    next->prior_sequence = lazy_batch ? lazy_previous : 0;
+                    auto& stream = lazy_shared_stream();
+                    const std::lock_guard lock(stream.mutex);
+                    if (stream.active == lazy_batch) {
+                        using Gate = SurfacePublicationGate;
+                        auto batch = lazy_batch;
+                        if (!batch) {
+                            batch = std::make_shared<LazySharedBatch>(target, group.worker,
+                                &context, lazy_baseline, gate);
+                        }
+                        const auto width = target->width;
+                        const auto height = target->height;
+                        const auto key = target->key;
+                        Gate::Drain drain = [next, weak_batch = std::weak_ptr(batch), key, width, height]
+                            (const Gate::Publication& authority) {
+                                const auto active = weak_batch.lock();
+                                if (!active)
+                                    return false;
+                                bool ok = false;
+                                bool cleanup_failed = false;
+                                std::uint64_t published_sequence = 0;
+                                const auto& shared = *active->storage->iosurface;
+                                try {
+                                    ok = drain_lazy_shared_draw(*next, *active->worker_owner, key,
+                                        shared, width, height, authority, &cleanup_failed,
+                                        &published_sequence);
+                                } catch (...) {
+                                    // The gate fails closed for every observer.
+                                }
+                                if (ok && published_sequence) {
+                                    try {
+                                        auto* backing_tracker = SurfaceStore::shared_page_tracker(shared);
+                                        if (backing_tracker &&
+                                            SurfaceStore::shared_page_publication_gate(shared) == active->gate) {
+                                            // The draining gate still excludes every tracked CPU observer.
+                                            // Record the post-scatter version before it becomes visible.
+                                            const auto generation = backing_tracker->generation();
+                                            if (generation) {
+                                                lazy_shared_resident::hints().remember(
+                                                    { active->storage, active->worker_owner, active->context,
+                                                        active->gate, backing_tracker->publication(),
+                                                        active->inverted }, *generation, published_sequence);
+                                            }
+                                        }
+                                    } catch (...) {
+                                        // An unavailable optional hint cannot fail a real publication.
+                                    }
+                                }
+                                active->cleanup_failed.store(cleanup_failed, std::memory_order_release);
+                                active->published.store(ok, std::memory_order_release);
+                                return ok;
+                            };
+                        auto reservation = gate->try_begin_draw(
+                            { key.owner, key.surface, reinterpret_cast<std::uintptr_t>(&context) },
+                            [&] { return tracker && tracker->usable() &&
+                                surface_generation == tracker->generation(); });
+                        if (reservation &&
+                            reservation.inherits_pending() == static_cast<bool>(lazy_batch)) {
+                            next->ticket = group.worker->enqueue_deferred_cpu_draw(prepared);
+                            if (!next->ticket)
+                                return false;
+                            stream.active = batch;
+                            lazy_batch = std::move(batch);
+                            reservation.accept(std::move(drain));
+                            receipt = std::move(next);
+                            target->lazy_shadow_dirty = true;
+                        }
+                    }
+                }
+            }
+            if (receipt) {
+                if (!receipt->ticket->completion->ready())
+                    return false;
+                const auto status = receipt->settle();
+                if (status == DeferredStatus::Drawn) {
+                    lazy_batch->last_sequence.store(receipt->sequence(status),
+                        std::memory_order_relaxed);
+                    return true;
+                }
+                if (status == DeferredStatus::Failed) {
+                    static_cast<void>(drain_lazy_shared());
+                    set_error(context, invalid_operation);
+                    return true;
+                }
+                // Rejection is before GL mutation. Publish the preceding
+                // batch, then take a fresh CPU snapshot for the ordinary draw.
+            }
+            if (target->iosurface && !ordinary_access) {
+                if (!drain_lazy_shared(target.get()) || !pin_ordinary_target(ordinary_access) ||
+                    !capture_baseline(frame, retained_frame, tracker, surface_generation,
+                        surface_generations, previous_sequence)) {
+                    set_error(context, invalid_operation);
+                    return true;
+                }
+                receipt.reset();
+                prepared.reset();
+                lazy_baseline.reset();
+            }
             if (native_target && !prepared) {
                 std::size_t bytes {};
                 try {
@@ -997,6 +1339,21 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                     // an ordinary owned CPU draw at this attachment size.
                     native_target = false;
                 }
+            }
+            if (native_target && GlesProgramWorker::can_capture_private_target(*prepared)) {
+                if (!gpu)
+                    gpu = group.worker->enqueue_private_draw(prepared, renderer, target->target, target);
+                if (!gpu || !gpu->ready())
+                    return false;
+                if (!gpu->succeeded()) {
+                    set_error(context, invalid_operation);
+                    return true;
+                }
+                if (gpu->frame.host_surface)
+                    return true;
+                gpu.reset();
+                prepared.reset();
+                native_target = false;
             }
             if (native_target && !group.worker->inputs_ready(prepared)) {
                 if (!capture)
@@ -1064,12 +1421,21 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                     target->width + static_cast<std::uint32_t>(area.x);
             };
             std::optional<std::vector<std::uint32_t>> current;
+            SurfaceCpuAccessSet surface_access;
             if (target->iosurface) {
+                // The retained-frame writeback calls the guest publisher
+                // while holding a HostSurface lock. Resolve every physical
+                // owner first so it cannot wait on the render FIFO there.
+                if (!ordinary_access &&
+                    !SurfaceStore::pin_shared_argb_access(*target->iosurface, surface_access)) {
+                    set_error(context, invalid_operation);
+                    return true;
+                }
                 // Preserve channels written by another client while the draw
                 // was in flight, relative to the input used by EGL.
-                const bool unchanged = !surface_generations.empty() &&
-                    std::ranges::equal(target->iosurface->pages, surface_generations,
-                        std::ranges::equal_to {}, generation_under_read_lock);
+                const bool unchanged = tracker
+                    ? surface_generation && tracker->generation() == surface_generation
+                    : generations_match(target->iosurface->pages, surface_generations);
                 if (!unchanged) {
                     current = SurfaceStore::read_shared_argb(*target->iosurface);
                     if (!current || current->size() != pixel_count) {
@@ -1124,8 +1490,10 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 target->resident_cpu_frame = published;
             } else {
                 if (target->iosurface) {
-                    if (current)
+                    if (current) {
+                        surface_generation.reset();
                         surface_generations.clear();
+                    }
                     if (!display.write_retained_surface_argb(*target->iosurface,
                             result.pixels, write_area, surface_generations)) {
                         set_error(context, invalid_operation);
@@ -1135,7 +1503,7 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 // A failed publication must never pair an older image with the
                 // generations and draw sequence of the newly written target.
                 target->resident_cpu_frame.reset();
-                if (surface_generations.empty()) {
+                if (!surface_generation && surface_generations.empty()) {
                     target->target->replace_cpu(std::move(result.pixels));
                 } else {
                     target->resident_cpu_frame =
@@ -1143,6 +1511,11 @@ void Arm64HostGles::draw_program(AddressSpace64& memory, Arm64State& cpu,
                 }
             }
             if (target->iosurface) {
+                // Advance by this draw's one owned publication only. An
+                // interleaved alias write must invalidate the retained copy.
+                if (surface_generation)
+                    ++*surface_generation;
+                target->resident_surface_generation = surface_generation;
                 target->resident_page_generations = std::move(surface_generations);
                 target->resident_draw_sequence = gpu->sequence();
             }

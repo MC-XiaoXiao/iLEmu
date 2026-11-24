@@ -98,6 +98,8 @@ struct Arm64DarwinKernel::Kqueue {
         }
     };
     NegativeScan negative;
+    bool may_have_timers {};
+    bool may_watch_queues {};
     std::vector<Registration> registrations;
     std::optional<darwin::kqueue::WireFormat> wire_format;
     std::uint32_t level { };
@@ -425,6 +427,8 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::kevent(
             if (update.filter != filter_read && update.filter != filter_write &&
                 update.filter != filter_vnode)
                 kqueue.negative.has_cacheable_notes = true;
+            kqueue.may_have_timers |= update.timer.has_value();
+            kqueue.may_watch_queues |= static_cast<bool>(update.watched_queue);
             if (note == notes.end()) {
                 notes.push_back(std::move(update));
                 note = std::prev(notes.end());
@@ -1039,6 +1043,14 @@ std::optional<std::uint64_t> Arm64DarwinKernel::next_kevent_deadline() const
     std::set<std::pair<const Kqueue*, std::uint32_t>> visited;
     const auto consider_timers = [&](const auto& self, const Kqueue& queue,
                                      std::uint32_t frequency) -> void {
+        // A complete empty scan records the earliest enabled local timer. A
+        // child queue can change independently, so always visit nested queues.
+        if (!queue.may_watch_queues && (!queue.may_have_timers || queue.negative.valid)) {
+            if (queue.negative.timer_deadline && queue.negative.valid)
+                consider(convert_time(*queue.negative.timer_deadline,
+                    nanoseconds_per_second, frequency, true));
+            return;
+        }
         if (!visited.emplace(&queue, frequency).second)
             return;
         for (const auto& note : queue.registrations) {

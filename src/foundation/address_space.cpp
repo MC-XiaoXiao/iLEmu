@@ -1301,6 +1301,11 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
     const auto end = page_range_end(address, size);
     if (vm_map_.overlaps(address, end))
         return false;
+    SurfaceCpuAccessSet surface_access;
+    for (const auto& backing : backings) {
+        if (!surface_access.acquire(backing->surface_publication_gate()))
+            return false;
+    }
     invalidate_mapping_leases_locked(address, end);
     const auto shared_writable = mode != PageMappingMode::CopyOnWrite;
     const auto initial_tracking_epoch =
@@ -1327,6 +1332,10 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
         const auto file_writeback =
             file_writeback_capable &&
             has_permission(permissions, MemoryPermission::Write);
+        // ARM32 can read an imported backing without ARM64 observation hooks,
+        // including before the first write to a copy-on-write mapping.
+        if (auto* tracker = backings[index]->surface_tracker())
+            tracker->disable();
         auto [page, inserted] = pages_->emplace(base,
             Page { backings[index], 0, false, shared_writable,
                 file_writeback_capable, file_writeback, !shared_writable, { } });

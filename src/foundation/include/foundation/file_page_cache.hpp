@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "foundation/surface_publication_gate.hpp"
+
 #include "foundation/shared_memory_identity.hpp"
 #include <array>
 #include <atomic>
@@ -338,6 +340,57 @@ private:
     std::atomic<bool> ready_ { false };
 };
 
+// An aggregate version for anonymous physical pages owned by one IOSurface.
+// Writes remain protected by the existing backing locks. The counter allows
+// a reader reusing an already retained snapshot to detect in-flight writes.
+class GuestSurfaceWriteTracker {
+public:
+    explicit GuestSurfaceWriteTracker(std::uint64_t publication) noexcept
+        : publication_ { publication }
+    {
+    }
+
+    class Write {
+    public:
+        explicit Write(GuestSurfaceWriteTracker* tracker) noexcept
+            : tracker_ { tracker }
+        {
+            if (tracker_)
+                tracker_->begin();
+        }
+        ~Write()
+        {
+            if (tracker_)
+                tracker_->finish();
+        }
+        Write(const Write&) = delete;
+        Write& operator=(const Write&) = delete;
+        Write(Write&& other) noexcept : tracker_ { other.tracker_ }
+        {
+            other.tracker_ = nullptr;
+        }
+    private:
+        GuestSurfaceWriteTracker* tracker_;
+    };
+
+    [[nodiscard]] std::optional<std::uint64_t> generation() const noexcept;
+    [[nodiscard]] bool usable() const noexcept;
+    [[nodiscard]] std::uint64_t publication() const noexcept { return publication_; }
+    [[nodiscard]] SurfacePublicationGate& publication_gate() noexcept { return publication_gate_; }
+    void disable() noexcept;
+
+private:
+    void begin() noexcept;
+    void finish() noexcept;
+
+    static constexpr std::uint64_t writer = std::uint64_t { 1 } << 48;
+    static constexpr std::uint64_t version_mask = writer - 1;
+    static constexpr std::uint64_t disabled = std::uint64_t { 1 } << 63;
+    const std::uint64_t publication_;
+    std::atomic<std::uint64_t> state_ { };
+    SurfacePublicationGate publication_gate_;
+};
+
 struct GuestPageBacking {
     // Preserve vector and cache-line alignment in shared allocations.
     alignas(64) mutable GuestPageBytes bytes { };
@@ -411,6 +464,19 @@ struct GuestPageBacking {
     void publish_shared_write() noexcept;
     [[nodiscard]] bool file_backed() const;
     [[nodiscard]] bool reflects_file_writes() const;
+    // Installed once while the backing is still owned by its creator. The
+    // page retains the tracker for all later aliases and maps.
+    [[nodiscard]] bool bind_surface_tracker(
+        const std::shared_ptr<GuestSurfaceWriteTracker>& tracker);
+    [[nodiscard]] GuestSurfaceWriteTracker* surface_tracker() const noexcept
+    {
+        return surface_tracker_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] SurfacePublicationGate* surface_publication_gate() const noexcept
+    {
+        auto* tracker = surface_tracker();
+        return tracker ? &tracker->publication_gate() : nullptr;
+    }
     [[nodiscard]] bool shared_file_vnode() const { return shared_vnode_; }
     [[nodiscard]] std::optional<SharedMemoryIdentity> shared_file_identity(
         std::uint32_t offset) const;
@@ -445,6 +511,8 @@ private:
     std::atomic<bool> shared_write_tracking_ { };
     std::atomic<bool> shared_execution_tracking_ { };
     std::atomic<std::uint64_t> shared_write_generation_ { };
+    std::shared_ptr<GuestSurfaceWriteTracker> surface_tracker_owner_;
+    std::atomic<GuestSurfaceWriteTracker*> surface_tracker_ { };
 };
 
 // A volatile VM object owns physical 4 KiB pages for its lifetime, including

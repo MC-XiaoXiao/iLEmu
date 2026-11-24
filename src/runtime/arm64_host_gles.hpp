@@ -34,6 +34,8 @@ namespace runtime_detail {
 
 class Arm64HostGles {
 public:
+    ~Arm64HostGles();
+    [[nodiscard]] static bool drain_lazy_shared();
     using Functions = EaglContextFirstArm64Profile::Functions;
     static constexpr std::array<std::string_view, 20> additional_gl_symbols {
         "_glGenFramebuffers", "_glGenRenderbuffers", "_glGetError", "_glFlush",
@@ -73,6 +75,8 @@ public:
     [[nodiscard]] std::shared_ptr<Arm64HostGles> fork_without_contexts() const;
 
 private:
+    friend struct Arm64HostGlesSamplingCheck;
+
     enum class Entry : std::size_t { Choose, DestroyFormat, Create, CreateWithShared,
         Destroy, GetInteger, SetInteger, CreateShared, RetainShared, ReleaseShared, Count };
     enum class Gl : std::size_t { Clear, ClearColor, BindFramebuffer, BindRenderbuffer,
@@ -106,11 +110,13 @@ private:
         std::shared_ptr<GlesStencil8Attachment> stencil;
         std::optional<SurfaceStore::SharedPages> iosurface;
         std::weak_ptr<const DisplayFrame> resident_cpu_frame;
+        std::optional<std::uint64_t> resident_surface_generation;
         std::vector<std::uint64_t> resident_page_generations;
         std::uint64_t resident_draw_sequence { };
         std::uint64_t sampled_cpu_generation { }, sampled_level_revision { };
         std::uint32_t width { }, height { }, internal_format { };
         bool inverted_vertical { };
+        bool lazy_shadow_dirty { };
         ~Storage();
     };
     struct Renderbuffer { std::shared_ptr<Storage> storage; };
@@ -137,7 +143,7 @@ private:
         std::map<std::uint32_t, std::map<std::string, std::uint32_t, std::less<>>>
             attribute_bindings;
         std::uint32_t next_shader_or_program { 1 };
-        std::unique_ptr<GlesProgramWorker> worker;
+        std::shared_ptr<GlesProgramWorker> worker;
         std::optional<GlesProgramWorker::Limits> limits;
         bool probed_programs { };
         [[nodiscard]] bool programmable() const { return limits.has_value(); }
@@ -213,6 +219,12 @@ private:
         Arm64DisplayResources&, const std::shared_ptr<Storage>& target, bool indexed);
     void delete_unused_program(Sharegroup&, std::uint32_t name,
         std::uint32_t thread, Context&);
+    struct LazySharedBatch;
+    struct LazySharedStream;
+    [[nodiscard]] static LazySharedStream& lazy_shared_stream();
+    [[nodiscard]] static bool drain_lazy_shared(
+        const Storage* drawing_target, const Context* observing_context = nullptr);
+    [[nodiscard]] static bool synchronize_shared_shadow(Storage&);
     [[nodiscard]] bool refresh_sampled_texture(Sharegroup&, const Texture&);
     [[nodiscard]] std::uint64_t get_string(AddressSpace64&, Context&, std::uint32_t name);
     void get_integerv(AddressSpace64&, Context&, std::uint32_t name, std::uint64_t output);

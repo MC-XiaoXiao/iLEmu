@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <utility>
+#include <vector>
+
+namespace ilemu {
+
+class SurfacePublicationGate {
+public:
+    struct Key {
+        std::uint64_t owner, surface, context;
+        friend bool operator==(const Key&, const Key&) = default;
+    };
+    class Publication {
+    public:
+        Publication(const Publication&) = delete;
+        Publication& operator=(const Publication&) = delete;
+        [[nodiscard]] bool belongs_to(const SurfacePublicationGate* gate) const noexcept
+        {
+            return gate_ == gate;
+        }
+
+    private:
+        friend class SurfacePublicationGate;
+        explicit Publication(const SurfacePublicationGate* gate) : gate_(gate) {}
+        const SurfacePublicationGate* gate_;
+    };
+    using Drain = std::function<bool(const Publication&)>;
+
+    class CpuAccess {
+    public:
+        CpuAccess(CpuAccess&& other) noexcept : gate_(std::exchange(other.gate_, nullptr)) {}
+        CpuAccess(const CpuAccess&) = delete;
+        CpuAccess& operator=(const CpuAccess&) = delete;
+        ~CpuAccess()
+        {
+            if (gate_)
+                gate_->leave_cpu_access();
+        }
+        [[nodiscard]] explicit operator bool() const noexcept { return gate_ != nullptr; }
+        [[nodiscard]] bool belongs_to(const SurfacePublicationGate* gate) const noexcept
+        {
+            return gate_ == gate;
+        }
+
+    private:
+        friend class SurfacePublicationGate;
+        explicit CpuAccess(SurfacePublicationGate* gate) : gate_(gate) {}
+        SurfacePublicationGate* gate_;
+    };
+
+    class Draw {
+    public:
+        Draw(Draw&& other) noexcept
+            : gate_(std::exchange(other.gate_, nullptr)), inherited_(other.inherited_) {}
+        Draw(const Draw&) = delete;
+        Draw& operator=(const Draw&) = delete;
+        ~Draw()
+        {
+            if (gate_)
+                gate_->abort_enqueue(inherited_);
+        }
+
+        [[nodiscard]] explicit operator bool() const noexcept { return gate_ != nullptr; }
+        [[nodiscard]] bool inherits_pending() const noexcept { return inherited_; }
+        // Preallocate the callback before enqueueing externally visible GPU
+        // work. Abandon the reservation only if the submission failed.
+        void accept(Drain drain)
+        {
+            std::exchange(gate_, nullptr)->accept_enqueue(std::move(drain));
+        }
+
+    private:
+        friend class SurfacePublicationGate;
+        explicit Draw(SurfacePublicationGate* gate, bool inherited = false)
+            : gate_(gate), inherited_(inherited) {}
+        SurfacePublicationGate* gate_;
+        bool inherited_;
+    };
+
+    // Complete any guest-memory work before reserving a draw. Once reserved,
+    // the owner can enqueue only host work that needs no observer-held locks.
+    // The baseline validator may read the generation atomically; it cannot
+    // acquire a page or VM lock while this gate is locked.
+    template <typename ValidateBaseline>
+    [[nodiscard]] Draw try_begin_draw(Key key, ValidateBaseline&& valid_baseline)
+    {
+        const std::lock_guard lock(mutex_);
+        const bool inherited = state_ == State::Pending;
+        if (active_cpu_ || (state_ != State::Clean && !inherited) ||
+            (inherited ? key != key_ : !valid_baseline())) {
+            return Draw(nullptr);
+        }
+        state_ = State::Enqueuing;
+        key_ = key;
+        return Draw(this, inherited);
+    }
+
+    // A CPU observer must hold no physical page locks. It holds its access pin
+    // through the actual bytes/seed/backing operation. One observer drains
+    // the latest accepted publication while the others wait for the result.
+    [[nodiscard]] CpuAccess cpu_access()
+    {
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, [this] { return state_ != State::Enqueuing && state_ != State::Draining; });
+        if (state_ == State::Failed)
+            return CpuAccess(nullptr);
+        if (state_ == State::Clean) {
+            ++active_cpu_;
+            return CpuAccess(this);
+        }
+
+        auto drain = std::move(pending_);
+        state_ = State::Draining;
+        lock.unlock();
+        bool published = false;
+        try {
+            published = drain(Publication(this));
+        } catch (...) {
+            // The caller must treat a failed access as a publication failure.
+        }
+        lock.lock();
+        state_ = published ? State::Clean : State::Failed;
+        if (published)
+            ++active_cpu_;
+        lock.unlock();
+        changed_.notify_all();
+        return CpuAccess(published ? this : nullptr);
+    }
+
+private:
+    enum class State { Clean, Enqueuing, Pending, Draining, Failed };
+
+    void accept_enqueue(Drain drain)
+    {
+        Drain retired;
+        {
+            const std::lock_guard lock(mutex_);
+            retired = std::move(pending_);
+            if (drain) {
+                pending_ = std::move(drain);
+                state_ = State::Pending;
+            } else {
+                state_ = State::Failed;
+            }
+        }
+        changed_.notify_all();
+    }
+
+    void abort_enqueue(bool inherited)
+    {
+        {
+            const std::lock_guard lock(mutex_);
+            state_ = inherited ? State::Pending : State::Clean;
+        }
+        changed_.notify_all();
+    }
+
+    void leave_cpu_access()
+    {
+        const std::lock_guard lock(mutex_);
+        --active_cpu_;
+    }
+
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    State state_ { State::Clean };
+    std::size_t active_cpu_ {};
+    Key key_ {};
+    Drain pending_;
+};
+
+class SurfaceCpuAccessSet {
+public:
+    [[nodiscard]] bool acquire(SurfacePublicationGate* gate)
+    {
+        if (!gate || (first_ && first_->belongs_to(gate)))
+            return true;
+        for (const auto& pin : additional_) {
+            if (pin.belongs_to(gate))
+                return true;
+        }
+        auto pin = gate->cpu_access();
+        if (!pin)
+            return false;
+        if (first_)
+            additional_.push_back(std::move(pin));
+        else
+            first_.emplace(std::move(pin));
+        return true;
+    }
+
+private:
+    std::optional<SurfacePublicationGate::CpuAccess> first_;
+    std::vector<SurfacePublicationGate::CpuAccess> additional_;
+};
+
+} // namespace ilemu

@@ -150,6 +150,59 @@ namespace {
             static_cast<std::int32_t>(std::max(top - y, std::int64_t { 0 })) };
     }
 
+    // A framebuffer-fetch extension can observe the target through otherwise
+    // ordinary fragment outputs. Keep every extension-enabled program on the
+    // ordinary synchronized path, including native framebuffer fetch.
+    bool deferred_fragment_shader(std::string_view source)
+    {
+        if (source.find("gl_LastFrag") != std::string_view::npos)
+            return false;
+        for (auto directive = source.find('#'); directive != std::string_view::npos;
+            directive = source.find('#', directive + 1)) {
+            const auto keyword = source.find_first_not_of(" \t", directive + 1);
+            if (keyword == std::string_view::npos)
+                return false;
+            const auto remainder = source.substr(keyword);
+            // Keep unrecognized directives out, including extensions with
+            // comments between the directive marker and keyword.
+            if (!remainder.starts_with("define ") && !remainder.starts_with("define\t") &&
+                !remainder.starts_with("version 100\n") &&
+                !remainder.starts_with("version 100\r\n"))
+                return false;
+        }
+        return true;
+    }
+
+    HostRectangle clipped_read_area(const std::array<std::int32_t, 4>& box,
+        std::uint32_t width, std::uint32_t height)
+    {
+        const auto edge = [](std::int64_t coordinate, std::uint32_t extent) {
+            return static_cast<std::int32_t>(std::clamp<std::int64_t>(coordinate, 0, extent));
+        };
+        const auto& [x, y, horizontal, vertical] = box;
+        const auto left = edge(x, width);
+        const auto bottom = edge(y, height);
+        const auto right = edge(std::int64_t { x } + horizontal, width);
+        const auto top = edge(std::int64_t { y } + vertical, height);
+        if (right <= left || top <= bottom)
+            return { };
+        return { left, bottom, static_cast<std::uint32_t>(right - left),
+            static_cast<std::uint32_t>(top - bottom) };
+    }
+
+    HostRectangle unite_read_areas(HostRectangle left, HostRectangle right)
+    {
+        if (!left.width || !left.height)
+            return right;
+        if (!right.width || !right.height)
+            return left;
+        const auto x = std::min(left.x, right.x);
+        const auto y = std::min(left.y, right.y);
+        const auto xmax = std::max(std::int64_t(left.x) + left.width, std::int64_t(right.x) + right.width);
+        const auto ymax = std::max(std::int64_t(left.y) + left.height, std::int64_t(right.y) + right.height);
+        return {x, y, static_cast<std::uint32_t>(xmax - x), static_cast<std::uint32_t>(ymax - y)};
+    }
+
     bool compile_bound_shader(GLuint shader, std::string_view source)
     {
         if (!shader || source.size() > static_cast<std::size_t>(std::numeric_limits<GLint>::max()))
@@ -234,7 +287,7 @@ namespace {
         return display;
     }
 
-    class EglProgramRenderer final : public GlesProgramRenderer
+    class EglProgramRenderer final : public GlesProgramRenderer, public GlesDeferredCpuRenderer
 #if defined(__linux__) && !defined(__ANDROID__)
         , public GlesPrivateTargetReuse
 #endif
@@ -248,6 +301,17 @@ namespace {
             std::map<std::string, Uniform, std::less<>> uniforms;
             GLint fetch_sampler { -1 }, fetch_inverse_size { -1 };
             std::optional<ClipPosition> clip_position;
+            bool deferred_cpu_compatible { };
+        };
+        struct DeferredCpuIdentity {
+            GlesRenderTargetKey target;
+            std::uint64_t sequence;
+        };
+        struct DeferredCpuBatch {
+            GlesRenderTargetKey target;
+            std::uint64_t sequence;
+            HostRectangle area; // GL coordinates until readback finishes.
+            bool poisoned { };
         };
         struct Target {
             GLuint framebuffer { }, color { }, depth { };
@@ -575,6 +639,7 @@ namespace {
                 program.uniforms.emplace(
                     std::move(key), Uniform { location, type });
             }
+            program.deferred_cpu_compatible = fetch.sampler.empty() && deferred_fragment_shader(fragment);
             programs_.emplace(name, std::move(program));
             result.linked = true;
             return result;
@@ -677,13 +742,27 @@ namespace {
             return fd ? fd->reusable_input(renderer, surface) : nullptr;
         }
 #endif
+        GlesDeferredDrawStatus draw_deferred_cpu(const DisplayFrame& frame,
+            GlesRenderTargetKey key, const GlesProgramDraw& draw, std::uint32_t mode,
+            const GlesRasterState& state, std::uint64_t previous_sequence,
+            std::uint64_t sequence) override
+        {
+            auto result = GlesDeferredDrawStatus::Rejected;
+            static_cast<void>(draw_impl(frame, key, draw, mode, state, { }, previous_sequence,
+                sequence, &result));
+            return result;
+        }
+
         bool draw_impl(const DisplayFrame& frame, GlesRenderTargetKey key,
             const GlesProgramDraw& draw, std::uint32_t mode,
             const GlesRasterState& state,
             std::shared_ptr<GlesProgramTarget> input,
-            std::uint64_t previous_sequence = 0, std::uint64_t sequence = 0)
+            std::uint64_t previous_sequence = 0, std::uint64_t sequence = 0,
+            GlesDeferredDrawStatus* deferred = nullptr)
         {
             std::lock_guard lock { mutex_ };
+            if (failed_cpu_draw_ || (deferred_cpu_ && !deferred))
+                return false;
             Binding binding { *this };
             if (!binding)
                 return false;
@@ -693,6 +772,53 @@ namespace {
                     frame.pixels.size() !=
                         static_cast<std::size_t>(frame.width) * frame.height))
                 return false;
+            if (deferred) {
+                if (!sequence || !frame.width || !frame.height ||
+                    frame.width > std::uint32_t(std::numeric_limits<GLsizei>::max()) ||
+                    frame.height > std::uint32_t(std::numeric_limits<GLsizei>::max()) ||
+                    draw.depth_test || !program->second.deferred_cpu_compatible ||
+                    (state.scissor_enabled && (state.scissor_box[2] < 0 || state.scissor_box[3] < 0)))
+                    return false;
+                if (frame.pixels.empty()) {
+                    // A version-only hint cannot bootstrap an EGL attachment.
+                    // Reject before allocating, trimming or mutating the target.
+                    const auto target = targets_.find(key);
+                    if (!previous_sequence || target == targets_.end() ||
+                        !target->second.framebuffer || !target->second.color || target->second.shared_target ||
+                        target->second.width != frame.width || target->second.height != frame.height ||
+                        target->second.inverted_vertical != state.render_target_inverted_vertical ||
+                        target->second.cpu_frame_sequence != previous_sequence ||
+                        target->second.depth_generation != draw.depth_generation)
+                        return false;
+                }
+                if (deferred_cpu_) {
+                    const auto target = targets_.find(key);
+                    if (deferred_cpu_->poisoned || deferred_cpu_->target != key ||
+                        deferred_cpu_->sequence != previous_sequence || target == targets_.end() ||
+                        target->second.cpu_frame_sequence != previous_sequence || target->second.shared_target ||
+                        target->second.width != frame.width || target->second.height != frame.height ||
+                        target->second.inverted_vertical != state.render_target_inverted_vertical ||
+                        target->second.depth_generation != draw.depth_generation)
+                        return false;
+                }
+                // From here onward the driver may have touched the target.
+                *deferred = GlesDeferredDrawStatus::Failed;
+            }
+            struct Mutation {
+                DeferredCpuBatch* pending;
+                GlesDeferredDrawStatus* status;
+                std::optional<DeferredCpuIdentity>& failed;
+                DeferredCpuIdentity identity;
+                ~Mutation()
+                {
+                    if (!status || *status != GlesDeferredDrawStatus::Failed)
+                        return;
+                    failed = identity;
+                    if (pending)
+                        pending->poisoned = true;
+                }
+            } mutation { deferred_cpu_ ? &*deferred_cpu_ : nullptr, deferred,
+                failed_cpu_draw_, { key, sequence } };
             while (glGetError() != GL_NO_ERROR) { }
             if (frame.pixels.empty() && !input && !targets_.contains(key))
                 return false;
@@ -916,7 +1042,12 @@ namespace {
                 }
             }
             attributes_.clear();
+            std::uint32_t enabled_arrays { };
             for (const auto& attribute : draw.attributes) {
+                if (attribute.location >= gles_abi::maximum_vertex_attributes)
+                    return false;
+                if (attribute.size)
+                    enabled_arrays |= std::uint32_t { 1 } << attribute.location;
                 const auto bytes =
                     attribute.buffer.empty()
                         ? std::span<const std::byte> { attribute.client }
@@ -930,13 +1061,17 @@ namespace {
             glBufferData(GL_ARRAY_BUFFER,
                 static_cast<GLsizeiptr>(attributes_.size()), attributes_.data(),
                 GL_STREAM_DRAW);
-            for (GLuint index = 0; index < gles_abi::maximum_vertex_attributes;
-                ++index)
+            // Array enables belong to this EGL context. Readback and target
+            // changes leave them intact.
+            auto arrays_to_disable = enabled_vertex_arrays_ & ~enabled_arrays;
+            while (arrays_to_disable) {
+                const auto index =
+                    static_cast<GLuint>(std::countr_zero(arrays_to_disable));
                 glDisableVertexAttribArray(index);
+                arrays_to_disable &= ~(std::uint32_t { 1 } << index);
+            }
             std::size_t offset { };
             for (const auto& attribute : draw.attributes) {
-                if (attribute.location >= gles_abi::maximum_vertex_attributes)
-                    return false;
                 if (!attribute.size) {
                     glVertexAttrib4fv(
                         attribute.location, attribute.value.data());
@@ -946,7 +1081,8 @@ namespace {
                     attribute.buffer.empty()
                         ? std::span<const std::byte> { attribute.client }
                         : attribute.buffer;
-                glEnableVertexAttribArray(attribute.location);
+                if (!(enabled_vertex_arrays_ & (std::uint32_t { 1 } << attribute.location)))
+                    glEnableVertexAttribArray(attribute.location);
                 glVertexAttribPointer(attribute.location,
                     static_cast<GLint>(attribute.size), attribute.type,
                     attribute.normalized ? GL_TRUE : GL_FALSE,
@@ -954,6 +1090,7 @@ namespace {
                     reinterpret_cast<const void*>(offset));
                 offset = (offset + bytes.size() + 3U) & ~std::size_t { 3U };
             }
+            enabled_vertex_arrays_ = enabled_arrays;
             if (program->second.fetch_sampler >= 0) {
                 glUniform1i(program->second.fetch_sampler, fetch_texture_unit_);
                 glUniform2f(program->second.fetch_inverse_size,
@@ -985,13 +1122,78 @@ namespace {
                 draws_since_flush_ = 0;
             }
             target.cpu_frame_sequence = sequence;
-            if (sequence && !input && !frame.pixels.empty() &&
+            if (sequence && !input && (!frame.pixels.empty() || deferred) &&
                 program->second.clip_position && program->second.fetch_sampler < 0) {
+                // color_bounds uses the logical extent, vertices and shader
+                // projection. A preflighted resident-only draw has all three.
                 target.color_write_bounds = color_bounds(draw, mode, state,
                     *program->second.clip_position, frame, viewport_limit_, projection);
             }
             trim_caches();
+            if (deferred) {
+                auto box = state.scissor_enabled ? state.scissor_box :
+                    std::array<std::int32_t, 4> { 0, 0,
+                        static_cast<std::int32_t>(frame.width), static_cast<std::int32_t>(frame.height) };
+                if (target.color_write_bounds)
+                    box = intersect_color_bounds(box, *target.color_write_bounds);
+                const auto area = clipped_read_area(box, frame.width, frame.height);
+                if (!deferred_cpu_) {
+                    deferred_cpu_.emplace(DeferredCpuBatch { key, sequence, area });
+                } else {
+                    deferred_cpu_->area = unite_read_areas(deferred_cpu_->area, area);
+                    deferred_cpu_->sequence = sequence;
+                }
+                *deferred = GlesDeferredDrawStatus::Drawn;
+            }
             return true;
+        }
+        bool readback_deferred_cpu(DisplayFrame& frame, GlesRenderTargetKey key,
+            std::uint64_t sequence, HostRectangle& area) override
+        {
+            std::lock_guard lock { mutex_ };
+            if (!deferred_cpu_ || deferred_cpu_->target != key ||
+                deferred_cpu_->sequence != sequence || deferred_cpu_->poisoned)
+                return false;
+            Binding binding { *this };
+            if (!binding)
+                return false;
+            const auto target = targets_.find(key);
+            if (target == targets_.end() || target->second.shared_target ||
+                target->second.cpu_frame_sequence != sequence)
+                return false;
+            const auto gl_area = deferred_cpu_->area;
+            if (!read_pixels(frame, target->second, gl_area))
+                return false;
+            area = gl_area;
+            if (!target->second.inverted_vertical && area.height)
+                area.y = static_cast<std::int32_t>(target->second.height) - area.y -
+                    static_cast<std::int32_t>(area.height);
+            deferred_cpu_.reset();
+            return true;
+        }
+        bool discard_deferred_cpu(GlesRenderTargetKey key, std::uint64_t sequence) override
+        {
+            std::lock_guard lock { mutex_ };
+            // A failed first draw may already have installed or modified an
+            // FBO. Later failures leave both the old batch and the failed
+            // sequence. An explicitly abandoned readback matches its live batch.
+            if (failed_cpu_draw_) {
+                if (failed_cpu_draw_->target != key || failed_cpu_draw_->sequence != sequence)
+                    return false;
+            } else if (!deferred_cpu_ || deferred_cpu_->target != key ||
+                       deferred_cpu_->sequence != sequence) {
+                return false;
+            }
+            Binding binding { *this };
+            if (!binding)
+                return false;
+            if (const auto target = targets_.find(key); target != targets_.end()) {
+                destroy(target->second);
+                targets_.erase(target);
+            }
+            deferred_cpu_.reset();
+            failed_cpu_draw_.reset();
+            return glGetError() == GL_NO_ERROR;
         }
         bool readback(DisplayFrame& frame, GlesRenderTargetKey key) override
         {
@@ -1009,6 +1211,8 @@ namespace {
             std::optional<HostRectangle>* region)
         {
             std::lock_guard lock { mutex_ };
+            if (deferred_cpu_ || failed_cpu_draw_)
+                return false;
             Binding binding { *this };
             if (!binding)
                 return false;
@@ -1023,20 +1227,10 @@ namespace {
                 return target.shared_target->publish(frame);
             HostRectangle area { 0, 0, target.width, target.height };
             if (scissor) {
-                const auto edge = [](std::int64_t coordinate, std::uint32_t extent) {
-                    return static_cast<std::int32_t>(std::clamp<std::int64_t>(
-                        coordinate, 0, extent));
-                };
                 const auto box = target.color_write_bounds
                     ? intersect_color_bounds(*scissor, *target.color_write_bounds)
                     : *scissor;
-                const auto& [x, y, width, height] = box;
-                const auto left = edge(x, target.width);
-                const auto bottom = edge(y, target.height);
-                const auto right = edge(std::int64_t { x } + width, target.width);
-                const auto top = edge(std::int64_t { y } + height, target.height);
-                area = { left, bottom, static_cast<std::uint32_t>(std::max(right - left, 0)),
-                    static_cast<std::uint32_t>(std::max(top - bottom, 0)) };
+                area = clipped_read_area(box, target.width, target.height);
                 const auto crop_pixels = std::uint64_t { area.width } * area.height;
                 const auto target_pixels = std::uint64_t { target.width } * target.height;
                 // The CPU still merges compact rows. Near-full rectangles can
@@ -1053,6 +1247,12 @@ namespace {
                     area = { 0, 0, target.width, target.height };
                 }
             }
+            return read_pixels(frame, target, area);
+        }
+
+        bool read_pixels(DisplayFrame& frame, const Target& target, HostRectangle area)
+        {
+            draws_since_flush_ = 0;
             frame.width = area.width;
             frame.height = area.height;
             if (!area.width || !area.height) {
@@ -1263,6 +1463,9 @@ namespace {
         EGLSurface surface_ { EGL_NO_SURFACE };
         GLuint attribute_buffer_ { };
         GLuint index_buffer_ { };
+        static_assert(gles_abi::maximum_vertex_attributes <=
+            std::numeric_limits<std::uint32_t>::digits);
+        std::uint32_t enabled_vertex_arrays_ { };
         GLenum texture_format_ { GL_RGBA };
         bool native_framebuffer_fetch_ {}, uint_indices_ {};
         GLint fetch_texture_unit_ { -1 };
@@ -1272,6 +1475,8 @@ namespace {
         std::map<std::uint32_t, Texture> textures_;
         std::size_t texture_bytes_ { };
         std::map<GlesRenderTargetKey, Target> targets_;
+        std::optional<DeferredCpuBatch> deferred_cpu_;
+        std::optional<DeferredCpuIdentity> failed_cpu_draw_;
         std::array<GLint, 2> viewport_limit_ { };
         GlesProgramTarget::Api native_program_target_ {
             GlesProgramTarget::Api::None

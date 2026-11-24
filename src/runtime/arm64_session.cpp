@@ -794,16 +794,14 @@ namespace {
 
     void Arm64Session::register_host_io_wake()
     {
-        const auto notify =
-            [display = display_presenter_, control = control_.get()] {
-                if (display)
-                    display->wake_event_wait();
-                if (control)
-                    control->wake_event_wait();
-            };
-        set_gles_completion_wake(notify);
         if (options_.network != HostNetworkPolicy::Isolated)
-            HostSocketEvents::instance().set_wake(notify);
+            HostSocketEvents::instance().set_wake(
+                [display = display_presenter_, control = control_.get()] {
+                    if (display)
+                        display->wake_event_wait();
+                    if (control)
+                        control->wake_event_wait();
+                });
     }
 
     void Arm64Session::present_frame()
@@ -979,11 +977,28 @@ namespace {
             duration = std::min(duration,
                 realtime_pacer_->delay_until(device_deadline));
         }
-        if (control_open)
-            control_->wait_for(duration);
-        else if (display_presenter_) {
-            if (!display_presenter_->wait_for_event(duration))
-                control_quit_ = true;
+        if (control_open || display_presenter_) {
+            // Active slices observe the completion generation directly. Arm
+            // the frontend wake only while its host wait can block the core.
+            if (control_open) {
+                set_gles_completion_wake([control = control_.get()] {
+                    control->wake_event_wait();
+                });
+            } else {
+                set_gles_completion_wake([display = display_presenter_] {
+                    display->wake_event_wait();
+                });
+            }
+            // Registration shares the publisher's mutex. A completion before
+            // registration changes the generation, and a later one wakes the
+            // selected frontend through its event queue or pipe.
+            if (gles_completion_generation() == graphics_epoch) {
+                if (control_open)
+                    control_->wait_for(duration);
+                else if (!display_presenter_->wait_for_event(duration))
+                    control_quit_ = true;
+            }
+            set_gles_completion_wake({ });
         } else if (graphics_wait) {
             wait_gles_host_activity(graphics_epoch, duration);
         } else {
@@ -1212,6 +1227,7 @@ namespace {
     {
         std::erase(gles_waiting_tasks_, pid);
         auto& kernel = *process.kernel;
+        process.gles.flush_shared_publications();
         shared_->arm64_display->retire_process(pid);
         kernel_iokit::hid::retire_arm64_input(*shared_, pid);
         kernel.finalize_exit(scheduler_.task_statistics(pid, true)
@@ -1274,6 +1290,7 @@ namespace {
             return error;
         parent.public_api.reset();
         parent.public_read_sources.clear();
+        parent.gles.flush_shared_publications();
         parent.memory->replace_contents(*memory);
         std::erase(gles_waiting_tasks_, caller.process);
         parent.gles = { };

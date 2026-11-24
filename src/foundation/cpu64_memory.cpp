@@ -17,24 +17,48 @@ Cpu64Memory::Cpu64Memory(AddressSpace64& memory)
     }
 }
 
+void Cpu64Memory::begin_slice()
+{
+    if (!tables_)
+        return;
+    const auto& mapping = memory_.mappings_;
+    // Weak ownership distinguishes an exec replacement even if either map
+    // has never discarded a page. Keeping the map alive would pin old memory.
+    const bool same_mapping = !read_mapping_.owner_before(mapping) &&
+        !mapping.owner_before(read_mapping_);
+    const auto generation = mapping->read_page_table_generation;
+    if (same_mapping && read_page_table_generation_ == generation)
+        return;
+    auto& tables = *tables_;
+    for (const auto index : tables.retained_reads)
+        tables.reads.set_entry(index, nullptr);
+    tables.retained_reads.clear();
+    read_mapping_ = mapping;
+    read_page_table_generation_ = generation;
+}
+
 void Cpu64Memory::clear()
 {
     code_page_.reset();
     cached_read_pages_.reset();
     if (!tables_)
         return;
-    auto& [reads, writes, published] = *tables_;
-    for (const auto index : published) {
-        reads.set_entry(index, nullptr);
-        writes.set_entry(index, nullptr);
-    }
-    published.clear();
+    auto& tables = *tables_;
+    for (const auto index : tables.transient_reads)
+        tables.reads.set_entry(index, nullptr);
+    for (const auto index : tables.transient_writes)
+        tables.writes.set_entry(index, nullptr);
+    tables.transient_reads.clear();
+    tables.transient_writes.clear();
 }
 
 void Cpu64Memory::publish_page(std::size_t index,
-    const AddressSpace64::Page& page, MemoryPermission permissions, bool written)
+    const AddressSpace64::Page& page, MemoryPermission permissions,
+    bool written, bool purgable)
 {
-    auto& [reads, writes, published] = *tables_;
+    auto& tables = *tables_;
+    auto& reads = tables.reads;
+    auto& writes = tables.writes;
     const bool readable = has_permission(permissions, MemoryPermission::Read);
     // The checked store already detached COW and revoked verified bytes.
     const bool writable = written && !page.file_cached &&
@@ -57,17 +81,27 @@ void Cpu64Memory::publish_page(std::size_t index,
         entry = reinterpret_cast<std::uint8_t*>(bias);
     }
 
-    if (!reads.entries()[index] && !writes.entries()[index]) {
-        try {
-            published.push_back(index);
-        } catch (const std::bad_alloc&) {
-            return;
+    const auto publish = [index, entry](auto& table, auto& published) {
+        if (!table.entries()[index]) {
+            try {
+                published.push_back(index);
+            } catch (const std::bad_alloc&) {
+                return;
+            }
         }
+        table.set_entry(index, entry);
+    };
+    if (readable) {
+        constexpr std::size_t retained_limit = 4096;
+        // Callers only pass untracked local pages. Immutable file backings
+        // and private pages must detach before a different mapping can write.
+        const bool retain = !purgable &&
+            tables.retained_reads.size() < retained_limit &&
+            (page.file_cached || page.backing.use_count() == 1);
+        publish(reads, retain ? tables.retained_reads : tables.transient_reads);
     }
-    if (readable)
-        reads.set_entry(index, entry);
     if (writable)
-        writes.set_entry(index, entry);
+        publish(writes, tables.transient_writes);
 }
 
 void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
@@ -90,7 +124,7 @@ void Cpu64Memory::publish(std::uint64_t address, std::size_t size, bool written)
         const auto region = memory_.mappings_->map.region_at_or_after(base);
         if (!region || region->address > base || region->end - base < page_size)
             continue;
-        publish_page(index, page, region->permissions, written);
+        publish_page(index, page, region->permissions, written, bool(region->purgable));
     }
 }
 
@@ -187,7 +221,8 @@ bool Cpu64Memory::read_single_page(std::uint64_t address, std::span<std::byte> b
     cached_read_pages_.set(cache_index);
     if (tables_ && index < pages && !page->may_have_external_writers() &&
         !page->backing->shared_write_tracking_enabled())
-        publish_page(static_cast<std::size_t>(index), *page, region->permissions, false);
+        publish_page(static_cast<std::size_t>(index), *page, region->permissions,
+            false, bool(region->purgable));
     return true;
 }
 

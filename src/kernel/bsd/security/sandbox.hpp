@@ -34,6 +34,8 @@ enum class CallResult {
     std::uint32_t operation, std::uint32_t argument);
 
 inline constexpr std::uint32_t check_operation = 2U;
+inline constexpr std::size_t ios7_daemon_profile_size = 1482;
+inline constexpr std::uint32_t compiled_profile_operation = 0U;
 inline constexpr std::uint32_t named_profile_operation = 1U;
 inline constexpr std::uint32_t container_path_operation = 4U;
 inline constexpr std::uint32_t issue_extension_operation = 5U;
@@ -73,6 +75,9 @@ using FilePathQuery = std::function<std::uint32_t(
     const FilePathQuery& check_file_path = { });
 [[nodiscard]] std::uint32_t container_path_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument);
+[[nodiscard]] std::uint32_t install_compiled_arm64(AddressSpace64& memory,
+    KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
+    const std::filesystem::path& rootfs);
 [[nodiscard]] std::uint32_t install_named_arm64(AddressSpace64& memory,
     KernelSharedState& state, std::uint32_t caller, std::uint64_t argument,
     const std::filesystem::path& rootfs, std::string_view* installed_name = nullptr);
@@ -81,6 +86,8 @@ struct FirmwareProfileIdentity {
     std::string_view signing_identifier;
 };
 
+[[nodiscard]] const FirmwareProfileIdentity* ios7_compiled_profile(
+    std::span<const std::byte> declaration);
 [[nodiscard]] const FirmwareProfileIdentity* ios7_named_profile(std::string_view name);
 [[nodiscard]] std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(
     const std::filesystem::path& rootfs, const PlatformTrustCache& trust,

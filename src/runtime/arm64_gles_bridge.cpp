@@ -364,6 +364,12 @@ void Arm64GlesBridge::issue(AddressSpace64& memory, Arm64State& state,
     }
 }
 
+void Arm64GlesBridge::flush_shared_publications() const
+{
+    if (host_)
+        static_cast<void>(Arm64HostGles::drain_lazy_shared());
+}
+
 void Arm64GlesBridge::forget_thread(std::uint32_t slot)
 {
     calls_.erase(slot);

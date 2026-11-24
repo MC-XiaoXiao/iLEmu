@@ -2719,6 +2719,14 @@ Arm64DarwinKernel::ReturnValue Arm64DarwinKernel::dispatch_bsd(
                 return sandbox_extension(operation, args[2]);
             if (operation == bsd::sandbox::register_container_operation)
                 return set_container_path(args[2]);
+            if (operation == bsd::sandbox::compiled_profile_operation) {
+                const auto result = bsd::sandbox::install_compiled_arm64(
+                    memory_, *shared_state_, pid(), args[2], rootfs_);
+                if (result == 0)
+                    output_.line("[security] applied stock compiled ARM64 Seatbelt profile pid=" +
+                        std::to_string(pid()));
+                return ReturnValue::failure(result);
+            }
             if (operation == bsd::sandbox::named_profile_operation) {
                 std::string_view profile;
                 const auto result = bsd::sandbox::install_named_arm64(

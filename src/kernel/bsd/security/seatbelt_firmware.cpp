@@ -35,9 +35,12 @@ namespace {
         FirmwareProfileIdentity identity;
         std::size_t size;
         std::string_view digest;
+        bool compiled_only { false };
     };
 
     constexpr std::array profiles {
+        FirmwareProfile { { "com.apple.sandboxd", "com.apple.sandboxd" }, ios7_daemon_profile_size,
+            "60562536507002356017907db89d7bf6408930d6d99545720927b195d333457e", true },
         FirmwareProfile { { "mDNSResponder", "com.apple.mDNSResponder" }, 4058,
             "7817b2bc87e90e9bde7bffb770ec8050cbd439908685c1c1a20d6d423c49f80c" },
         FirmwareProfile { { "com.apple.tccd", "com.apple.tccd" }, 1283,
@@ -130,7 +133,17 @@ namespace {
 const FirmwareProfileIdentity* ios7_named_profile(std::string_view name)
 {
     const auto* profile = firmware_profile(name);
-    return profile ? &profile->identity : nullptr;
+    return profile && !profile->compiled_only ? &profile->identity : nullptr;
+}
+
+const FirmwareProfileIdentity* ios7_compiled_profile(std::span<const std::byte> declaration)
+{
+    for (const auto& profile : profiles) {
+        if (profile.compiled_only && profile.size == declaration.size() &&
+            sha256(declaration).hex() == profile.digest)
+            return &profile.identity;
+    }
+    return nullptr;
 }
 
 std::shared_ptr<const SeatbeltProfile> load_ios7_named_profile(

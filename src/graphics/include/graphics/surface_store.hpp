@@ -185,11 +185,20 @@ public:
     [[nodiscard]] std::uint32_t allocate_identifier();
     [[nodiscard]] std::uint64_t publication_watermark() const;
     [[nodiscard]] bool publish(AddressSpace& memory, Backing backing);
+    enum class SharedPageOwnership { Borrowed, NewlyAllocated };
     [[nodiscard]] std::shared_ptr<SurfaceTransportLease> publish_shared_pages(
         Backing backing, std::uint32_t data_offset,
-        std::vector<std::shared_ptr<GuestPageBacking>> pages);
+        std::vector<std::shared_ptr<GuestPageBacking>> pages,
+        SharedPageOwnership ownership = SharedPageOwnership::Borrowed);
     [[nodiscard]] std::optional<SharedPages> shared_pages(
         std::uint32_t id) const;
+    [[nodiscard]] static GuestSurfaceWriteTracker* shared_page_tracker(
+        const SharedPages& surface);
+    [[nodiscard]] static SurfacePublicationGate* shared_page_publication_gate(const SharedPages& surface);
+    // Pin before taking a registry or HostSurface lock if the next operation
+    // may inspect or write the shared image, including through a wrapper.
+    [[nodiscard]] static bool pin_shared_argb_access(const SharedPages& surface,
+        SurfaceCpuAccessSet& access);
     [[nodiscard]] static std::optional<std::vector<std::uint32_t>>
     read_shared_argb(const SharedPages& surface);
     // Pixels describe the entire source frame in host row order.
@@ -204,6 +213,9 @@ public:
     [[nodiscard]] static bool write_shared_argb(const SharedPages& surface,
         std::span<const std::uint32_t> pixels, const HostRectangle& area,
         std::span<std::uint64_t> expected_generations, ArgbSource source);
+    [[nodiscard]] static bool publish_deferred_shared_argb(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        const SurfacePublicationGate::Publication& authority);
     [[nodiscard]] std::optional<SharedMapping> shared_mapping(
         std::uint32_t id) const;
     // A kernel transport port retains its shared backing independently of
@@ -266,6 +278,9 @@ public:
         std::uint32_t source_id, std::uint32_t destination_id) const;
 
 private:
+    [[nodiscard]] static bool write_shared_argb_impl(const SharedPages& surface,
+        std::span<const std::uint32_t> pixels, const HostRectangle& area,
+        std::span<std::uint64_t> expected_generations, ArgbSource source);
     friend class SurfaceTransportLease;
     struct SyncState {
         std::mutex mutex;

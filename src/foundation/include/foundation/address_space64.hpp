@@ -235,6 +235,10 @@ private:
         };
         mutable std::array<RecentPage, 64> recent_pages {};
         bool cpu_slice_active {};
+
+        // Accessed under the map lease shared by all vfork facades. Advance
+        // this when a readable page loses its permission or its backing.
+        std::uint64_t read_page_table_generation {};
         [[nodiscard]] PageMap::iterator local_page_lower_bound(std::uint64_t base) const;
         void erase_local_pages(std::uint64_t start, std::uint64_t end);
         void clear_local_pages();
@@ -273,7 +277,7 @@ private:
     [[nodiscard]] Page* find_or_fault_page_locked(std::uint64_t base) const;
     [[nodiscard]] Page* find_or_fault_page_locked(
         std::uint64_t base, PageMap& resident_pages, bool* faulted = nullptr) const;
-    static void detach_page(Page& page, bool faulted);
+    void detach_page(Page& page, bool faulted);
     [[nodiscard]] Page* allocate_page_locked(std::uint64_t base, PageMap& pages);
     [[nodiscard]] SharedPages* shared_pages_locked(std::uint64_t base) const;
     [[nodiscard]] std::unique_lock<std::mutex> lock_shared_pages() const;
@@ -285,11 +289,11 @@ private:
     template <bool ResidentOnly = false>
     [[nodiscard]] bool read_locked(std::uint64_t address,
         std::span<std::byte> data, bool verified = false) const;
-    void write_page_locked(std::uint64_t address, std::span<const std::byte> data,
+    [[nodiscard]] bool write_page_locked(std::uint64_t address, std::span<const std::byte> data,
         PageMap& pages, Page* page, bool faulted, bool lock_backings);
     void finish_write_locked(std::uint64_t start, std::uint64_t end,
         bool shared_code_written);
-    void write_locked(std::uint64_t address, std::span<const std::byte> data,
+    [[nodiscard]] bool write_locked(std::uint64_t address, std::span<const std::byte> data,
         bool lock_backings = true);
     [[nodiscard]] bool write_checked(std::uint64_t address,
         std::span<const std::byte> data, MemoryPermission access);

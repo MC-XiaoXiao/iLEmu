@@ -218,6 +218,84 @@ void configure_arm64_enforcement_locked(KernelSharedState& state)
         state.seatbelt_enforcement = required_enforcement;
 }
 
+namespace {
+std::uint32_t install_firmware_profile(AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t caller, const std::filesystem::path& rootfs,
+    const FirmwareProfileIdentity& identity, std::string_view* installed_name)
+{
+    namespace error = darwin::error;
+    std::uint32_t generation;
+    try {
+        std::optional<PlatformTrustCache> trust;
+        {
+            const std::lock_guard lock { state.mach_mutex };
+            const auto found = state.processes.find(caller);
+            if (found == state.processes.end() || found->second.exited)
+                return error::no_such_process;
+            if ((state.seatbelt_enforcement & required_enforcement) !=
+                    required_enforcement ||
+                state.darwin_kernel_identity.build_version != "11A470a" ||
+                !state.platform_trust_cache)
+                return error::no_syscall;
+            if (found->second.seatbelt_profile ||
+                !code_identity(found->second, identity.signing_identifier))
+                return error::operation_not_permitted;
+            generation = found->second.audit_identity_version;
+            trust = state.platform_trust_cache;
+        }
+        auto profile = load_ios7_named_profile(rootfs, *trust, identity.name);
+        if (!profile)
+            return error::invalid_argument;
+        const auto execution = profile->decide({ .operation = "load-unsigned-code" });
+        if (execution == Decision::Unavailable)
+            return error::not_supported;
+        const std::lock_guard lock { state.mach_mutex };
+        const auto found = state.processes.find(caller);
+        if (found == state.processes.end() || found->second.exited ||
+            found->second.audit_identity_version != generation)
+            return error::no_such_process;
+        if (found->second.seatbelt_profile ||
+            (state.seatbelt_enforcement & required_enforcement) != required_enforcement)
+            return error::operation_not_permitted;
+        if (execution == Decision::Deny)
+            memory.require_verified_execution(true);
+        found->second.seatbelt_profile = std::move(profile);
+        if (installed_name)
+            *installed_name = identity.name;
+        return 0;
+    } catch (const std::bad_alloc&) {
+        return error::no_memory;
+    } catch (const std::exception&) {
+        return error::invalid_argument;
+    }
+}
+} // namespace
+
+std::uint32_t install_compiled_arm64(AddressSpace64& memory, KernelSharedState& state,
+    std::uint32_t caller, std::uint64_t argument, const std::filesystem::path& rootfs)
+{
+    namespace error = darwin::error;
+    std::array<std::byte, 2 * sizeof(std::uint64_t)> raw;
+    if (!argument || !memory.copy_out(argument, raw))
+        return error::bad_address;
+    // The original service supplies its own compiled policy. Accept only a
+    // declaration identical to the supported profile in the trusted firmware.
+    std::array<std::byte, ios7_daemon_profile_size> declaration;
+    if (read_slot(raw, 1) != declaration.size())
+        return error::no_syscall;
+    if (!read_slot(raw, 0) || !memory.copy_out(read_slot(raw, 0), declaration))
+        return error::bad_address;
+    try {
+        const auto* identity = ios7_compiled_profile(declaration);
+        return identity ? install_firmware_profile(memory, state, caller, rootfs, *identity, nullptr)
+                        : error::no_syscall;
+    } catch (const std::bad_alloc&) {
+        return error::no_memory;
+    } catch (const std::exception&) {
+        return error::invalid_argument;
+    }
+}
+
 std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& state,
     std::uint32_t caller, std::uint64_t argument, const std::filesystem::path& rootfs,
     std::string_view* installed_name)
@@ -237,50 +315,7 @@ std::uint32_t install_named_arm64(AddressSpace64& memory, KernelSharedState& sta
     if (!identity)
         return error::no_syscall;
 
-    std::uint32_t generation;
-    try {
-        std::optional<PlatformTrustCache> trust;
-        {
-            const std::lock_guard lock { state.mach_mutex };
-            const auto found = state.processes.find(caller);
-            if (found == state.processes.end() || found->second.exited)
-                return error::no_such_process;
-            if ((state.seatbelt_enforcement & required_enforcement) !=
-                    required_enforcement ||
-                state.darwin_kernel_identity.build_version != "11A470a" ||
-                !state.platform_trust_cache)
-                return error::no_syscall;
-            if (found->second.seatbelt_profile ||
-                !code_identity(found->second, identity->signing_identifier))
-                return error::operation_not_permitted;
-            generation = found->second.audit_identity_version;
-            trust = state.platform_trust_cache;
-        }
-        auto profile = load_ios7_named_profile(rootfs, *trust, identity->name);
-        if (!profile)
-            return error::invalid_argument;
-        const auto execution = profile->decide({ .operation = "load-unsigned-code" });
-        if (execution == Decision::Unavailable)
-            return error::not_supported;
-        const std::lock_guard lock { state.mach_mutex };
-        const auto found = state.processes.find(caller);
-        if (found == state.processes.end() || found->second.exited ||
-            found->second.audit_identity_version != generation)
-            return error::no_such_process;
-        if (found->second.seatbelt_profile ||
-            (state.seatbelt_enforcement & required_enforcement) != required_enforcement)
-            return error::operation_not_permitted;
-        if (execution == Decision::Deny)
-            memory.require_verified_execution(true);
-        found->second.seatbelt_profile = std::move(profile);
-        if (installed_name)
-            *installed_name = identity->name;
-        return 0;
-    } catch (const std::bad_alloc&) {
-        return error::no_memory;
-    } catch (const std::exception&) {
-        return error::invalid_argument;
-    }
+    return install_firmware_profile(memory, state, caller, rootfs, *identity, installed_name);
 }
 
 std::uint32_t container_path_arm64(AddressSpace64& memory,

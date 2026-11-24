@@ -30,6 +30,7 @@ public:
             : owner_(owner)
             , lock_(owner.memory_.lock_mappings())
         {
+            owner_.begin_slice();
             owner_.memory_.mappings_->cpu_slice_active = true;
         }
         ~Slice()
@@ -82,7 +83,9 @@ private:
     struct PageTables {
         JitPageTableStorage reads { pages };
         JitPageTableStorage writes { pages };
-        std::vector<std::size_t> published;
+        std::vector<std::size_t> transient_reads;
+        std::vector<std::size_t> retained_reads;
+        std::vector<std::size_t> transient_writes;
     };
     struct CodePage {
         std::uint64_t base;
@@ -96,10 +99,13 @@ private:
     [[nodiscard]] bool read_single_page(std::uint64_t address,
         std::span<std::byte> bytes);
     void publish_page(std::size_t index, const AddressSpace64::Page& page,
-        MemoryPermission permissions, bool written);
+        MemoryPermission permissions, bool written, bool purgable);
     void publish(std::uint64_t address, std::size_t size, bool written);
+    void begin_slice();
     void clear();
     AddressSpace64& memory_;
+    std::weak_ptr<AddressSpace64::MappingState> read_mapping_;
+    std::uint64_t read_page_table_generation_ {};
     std::optional<PageTables> tables_;
     std::optional<CodePage> code_page_;
     std::array<ReadPage, read_cache_size> read_pages_ { };

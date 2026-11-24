@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "arm64_host_gles.hpp"
+#include "lazy_shared_resident.hpp"
 
 #include "foundation/address_space64.hpp"
 #include "foundation/code_signature.hpp"
@@ -282,7 +283,11 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
             (operation == Entry::SetInteger &&
                 static_cast<std::uint32_t>(cpu.x[1]) == iosurface_attachment);
         try {
-            cpu.x[0] = gpu_denied && needs_gpu ? bad_renderer
+            const bool publication_barrier = operation == Entry::Destroy ||
+                operation == Entry::ReleaseShared || operation == Entry::SetInteger ||
+                operation == Entry::GetInteger;
+            cpu.x[0] = ((gpu_denied && needs_gpu) ||
+                           (publication_barrier && !drain_lazy_shared())) ? bad_renderer
                 : native(memory, cpu, operation, pid, display, kernel);
         } catch (const std::bad_alloc&) {
             cpu.x[0] = operation == Entry::CreateShared ? 0 : bad_renderer;
@@ -307,6 +312,26 @@ bool Arm64HostGles::dispatch(AddressSpace64& memory, Arm64State& cpu,
                 cpu.v[0] = { };
             } else {
                 try {
+                    const bool publication_barrier = operation == Gl::Clear ||
+                        operation == Gl::Flush || operation == Gl::Finish || operation == Gl::GetError ||
+                        operation == Gl::ReadPixels || operation == Gl::TexImage2D ||
+                        operation == Gl::GetIntegerv || operation == Gl::GetString ||
+                        operation == Gl::FramebufferStatus || operation == Gl::RenderbufferParameter ||
+                        operation == Gl::GetShaderIv || operation == Gl::GetShaderInfoLog ||
+                        operation == Gl::GetProgramIv || operation == Gl::GetProgramInfoLog ||
+                        operation == Gl::GetAttribLocation || operation == Gl::GetUniformLocation ||
+                        operation == Gl::DeleteProgram || operation == Gl::DeleteFramebuffers ||
+                        operation == Gl::DeleteRenderbuffers || operation == Gl::DeleteTextures ||
+                        operation == Gl::FramebufferRenderbuffer || operation == Gl::FramebufferTexture ||
+                        operation == Gl::RenderbufferStorage ||
+                        (operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv);
+                    if (publication_barrier && !drain_lazy_shared(nullptr, &context->second)) {
+                        set_error(context->second, gles_abi::invalid_operation);
+                        cpu.x[0] = operation == Gl::GetError
+                            ? std::exchange(context->second.error, 0) : 0;
+                        cpu.pc = cpu.x[30];
+                        return true;
+                    }
                     if (operation >= Gl::FinishObjectApple && operation <= Gl::GetSyncIv) {
                         const bool parked = sync_gles(memory, cpu, context->second, operation, thread);
                         cpu.pc = parked ? pc : cpu.x[30];
@@ -612,6 +637,7 @@ std::uint64_t Arm64HostGles::native(AddressSpace64& memory, const Arm64State& cp
         return bad_context;
     case Entry::Destroy:
         if (const auto context = contexts_.extract(x[0]); !context.empty()) {
+            lazy_shared_resident::discard_context(&context.mapped());
             const auto shared = context.mapped().sharegroup;
             --sharegroups_.at(shared).context_references;
             retire_sharegroup(memory, shared);
@@ -721,7 +747,11 @@ std::uint32_t Arm64HostGles::set_integer(AddressSpace64& memory, Context& contex
         if (!invert)
             return bad_address;
         // A zero invert flag puts the GL lower edge on the first surface row.
-        (*image)->inverted_vertical = *invert == 0;
+        const auto inverted_vertical = *invert == 0;
+        if ((*image)->inverted_vertical != inverted_vertical) {
+            (*image)->inverted_vertical = inverted_vertical;
+            (*image)->sampled_level_revision = 0;
+        }
         return 0;
     }
     if (parameter != iosurface_attachment)
@@ -1444,6 +1474,8 @@ void Arm64HostGles::gl(AddressSpace64& memory, Arm64State& cpu,
             operation == Gl::DrawElements);
     }
     try {
+        if (target && !synchronize_shared_shadow(*target))
+            return set_error(context, invalid_operation);
         DisplayFrame frame;
         const bool tiled = target && target->iosurface &&
                            display.uses_tiled_gpu_view(*target->iosurface);

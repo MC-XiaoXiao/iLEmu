@@ -30,6 +30,7 @@ namespace runtime_detail {
             const DyldSharedCache&, bool use_host_contexts = false);
         void install(AddressSpace64&, const Functions&, std::uint32_t slide,
             bool use_host_contexts = false, Output* output = nullptr);
+        void flush_shared_publications() const;
         void forget_thread(std::uint32_t slot);
         void inherit_call(std::uint32_t caller);
         [[nodiscard]] bool waiting_for_host(std::uint32_t thread) const;

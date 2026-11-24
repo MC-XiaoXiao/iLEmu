@@ -131,11 +131,24 @@ void VmPurgableObject::track_page(
     pages_.try_emplace(page, page->shared_write_generation());
 }
 
-void VmPurgableObject::discard_contents_locked()
+bool VmPurgableObject::discard_contents_locked()
 {
+    std::vector<std::shared_ptr<GuestPageBacking>> retained;
+    SurfaceCpuAccessSet access;
+    for (const auto& [backing, generation] : pages_) {
+        static_cast<void>(generation);
+        if (auto page = backing.lock()) {
+            if (auto* gate = page->surface_publication_gate()) {
+                if (!access.acquire(gate))
+                    return false;
+                retained.push_back(std::move(page));
+            }
+        }
+    }
     for (auto entry = pages_.begin(); entry != pages_.end();) {
         if (const auto page = entry->first.lock()) {
             const auto lock = page->lock_instruction_write();
+            const GuestSurfaceWriteTracker::Write surface_write { page->surface_tracker() };
             page->bytes.fill(std::byte { });
             page->invalidate_reservation_identity();
             page->mark_shared_write();
@@ -146,14 +159,21 @@ void VmPurgableObject::discard_contents_locked()
         }
     }
     state_ = vm_purgable::empty;
+    return true;
 }
 
-bool VmPurgableObject::refilled_since_discard_locked() const
+std::optional<bool> VmPurgableObject::refilled_since_discard_locked() const
 {
-    return std::ranges::any_of(pages_, [](const auto& entry) {
-        const auto page = entry.first.lock();
-        return page && page->shared_write_generation() != entry.second;
-    });
+    for (const auto& [backing, generation] : pages_) {
+        if (const auto page = backing.lock()) {
+            SurfaceCpuAccessSet access;
+            if (!access.acquire(page->surface_publication_gate()))
+                return std::nullopt;
+            if (page->shared_write_generation() != generation)
+                return true;
+        }
+    }
+    return false;
 }
 
 std::optional<std::uint32_t> VmPurgableObject::control(
@@ -173,10 +193,15 @@ std::optional<std::uint32_t> VmPurgableObject::control(
     discard_when_volatile_ |= (argument & debug_empty) != 0;
     if (requested == empty ||
         (requested == volatile_memory && discard_when_volatile_)) {
-        if (previous != empty)
-            discard_contents_locked();
-    } else if (requested != volatile_memory || previous != empty ||
-               refilled_since_discard_locked()) {
+        if (previous != empty && !discard_contents_locked())
+            return std::nullopt;
+    } else if (requested == volatile_memory && previous == empty) {
+        const auto refilled = refilled_since_discard_locked();
+        if (!refilled)
+            return std::nullopt;
+        if (*refilled)
+            state_ = requested;
+    } else {
         state_ = requested;
     }
     return previous;
@@ -186,7 +211,7 @@ void VmPurgableObject::purge_if_volatile()
 {
     const std::lock_guard lock { mutex_ };
     if (state_ == vm_purgable::volatile_memory)
-        discard_contents_locked();
+        static_cast<void>(discard_contents_locked());
 }
 
 std::atomic<std::uint64_t> AddressSpace64::executable_generation_source_ { 1 };
@@ -515,6 +540,9 @@ bool AddressSpace64::protect(std::uint64_t address, std::uint64_t size,
     }
     const auto result = mappings_->map.protect(
         start, *end, permissions, set_maximum, copy);
+    if (result.error == VmMap64::ProtectionError::None &&
+        !has_permission(permissions, MemoryPermission::Read))
+        ++mappings_->read_page_table_generation;
     if (result.error == VmMap64::ProtectionError::None && !set_maximum &&
         has_permission(permissions, MemoryPermission::Execute)) {
         const auto shared_lock = lock_shared_pages();
@@ -569,12 +597,15 @@ std::unique_ptr<AddressSpace64> AddressSpace64::clone()
     child->mappings_->pages = mappings_->pages;
     child->verified_execution_required_ = verified_execution_required_;
     auto parent_shared = mappings_->shared_mappings;
+    SurfaceCpuAccessSet surface_access;
     const auto make_private = [&](std::uint64_t start, std::uint64_t end) {
         for (auto page = child->mappings_->pages.lower_bound(start);
             page != child->mappings_->pages.end() && page->first < end;
             ++page) {
             auto& snapshot = page->second;
             if (snapshot.shared_writable) {
+                if (!surface_access.acquire(snapshot.backing->surface_publication_gate()))
+                    throw std::runtime_error { "IOSurface publication failed before fork" };
                 const auto guard = snapshot.backing->lock_instruction_read();
                 auto backing =
                     std::make_shared<GuestPageBacking>(*snapshot.backing);
@@ -675,6 +706,7 @@ AddressSpace64::share_pages(std::uint64_t address, std::uint64_t size)
     const auto shared_lock = lock_shared_pages();
     std::vector<std::shared_ptr<GuestPageBacking>> result;
     std::vector<Page*> exported;
+    SurfaceCpuAccessSet surface_access;
     result.reserve(size / page_size);
     exported.reserve(size / page_size);
     for (auto base = address; base < *end; base += page_size) {
@@ -683,6 +715,8 @@ AddressSpace64::share_pages(std::uint64_t address, std::uint64_t size)
         auto* page = find_or_fault_page_locked(base, pages);
         if (!page)
             page = allocate_page_locked(base, pages);
+        if (!surface_access.acquire(page->backing->surface_publication_gate()))
+            return std::nullopt;
         const auto detach =
             page->file_cached ||
             (!page->shared_writable && page->backing.use_count() != 1);
@@ -691,6 +725,7 @@ AddressSpace64::share_pages(std::uint64_t address, std::uint64_t size)
                    : page->backing);
         exported.push_back(page);
     }
+    ++mappings_->read_page_table_generation;
     auto base = address;
     for (std::size_t index = 0; index < result.size(); ++index) {
         auto& backing = result[index];
@@ -776,7 +811,10 @@ std::optional<std::uint64_t> AddressSpace64::map_page_backings(
 
     PageMap pages;
     auto base = *address;
+    SurfaceCpuAccessSet surface_access;
     for (const auto& backing : backings) {
+        if (!surface_access.acquire(backing->surface_publication_gate()))
+            return std::nullopt;
         backing->materialize();
         if (copy) {
             const auto read = backing->lock_instruction_read();
@@ -1146,6 +1184,7 @@ void AddressSpace64::MappingState::erase_local_pages(
     const auto first = pages.lower_bound(start);
     const auto last = pages.lower_bound(end);
     if (first != last) {
+        ++read_page_table_generation;
         recent_pages.fill({});
         pages.erase(first, last);
     }
@@ -1153,6 +1192,7 @@ void AddressSpace64::MappingState::erase_local_pages(
 
 void AddressSpace64::MappingState::clear_local_pages()
 {
+    ++read_page_table_generation;
     recent_pages.fill({});
     pages.clear();
 }
@@ -1219,6 +1259,7 @@ AddressSpace64::Page* AddressSpace64::find_or_fault_page_locked(
 void AddressSpace64::detach_page(Page& page, bool faulted)
 {
     page.backing = std::make_shared<GuestPageBacking>(*page.backing);
+    ++mappings_->read_page_table_generation;
     page.file_cached = false;
     if (auto* events = TaskVmEvents::current()) {
         if (!faulted)
@@ -1278,6 +1319,10 @@ bool AddressSpace64::read_page_locked(const Page* page,
     std::uint32_t offset, std::span<std::byte> data, bool verified)
 {
     if (page) {
+        auto* gate = page->shared_writable ? page->backing->surface_publication_gate() : nullptr;
+        const auto surface_access = gate ? std::optional { gate->cpu_access() } : std::nullopt;
+        if (surface_access && !*surface_access)
+            return false;
         const auto lock = page->may_have_external_writers()
                               ? page->backing->lock_instruction_read()
                               : std::shared_lock<std::shared_mutex> { };
@@ -1319,7 +1364,7 @@ bool AddressSpace64::read_locked(
     return true;
 }
 
-void AddressSpace64::write_page_locked(std::uint64_t address,
+bool AddressSpace64::write_page_locked(std::uint64_t address,
     std::span<const std::byte> data, PageMap& pages, Page* page,
     bool faulted, bool lock_backings)
 {
@@ -1330,8 +1375,14 @@ void AddressSpace64::write_page_locked(std::uint64_t address,
         detach_page(*page, faulted);
     }
     auto& backing = *page->backing;
+    auto* gate = page->shared_writable && lock_backings ? backing.surface_publication_gate() : nullptr;
+    const auto surface_access = gate ? std::optional { gate->cpu_access() } : std::nullopt;
+    if (surface_access && !*surface_access)
+        return false;
     const auto lock = backing.lock_instruction_write(
         page->shared_writable && lock_backings);
+    const GuestSurfaceWriteTracker::Write surface_write {
+        page->shared_writable && lock_backings ? backing.surface_tracker() : nullptr };
     const auto offset = static_cast<std::uint32_t>(address & page_mask);
     backing.invalidate_verified_code();
     std::copy_n(data.data(), data.size(), backing.bytes.data() + offset);
@@ -1339,6 +1390,7 @@ void AddressSpace64::write_page_locked(std::uint64_t address,
         backing.invalidate_reservation_identity(offset, data.size());
         backing.mark_shared_write();
     }
+    return true;
 }
 
 void AddressSpace64::finish_write_locked(
@@ -1356,7 +1408,7 @@ void AddressSpace64::finish_write_locked(
     }
 }
 
-void AddressSpace64::write_locked(
+bool AddressSpace64::write_locked(
     std::uint64_t address, std::span<const std::byte> data, bool lock_backings)
 {
     const auto start = address;
@@ -1368,12 +1420,16 @@ void AddressSpace64::write_locked(
         auto& pages = shared ? shared->resident : mappings_->pages;
         bool faulted = false;
         auto* page = find_or_fault_page_locked(base, pages, &faulted);
-        write_page_locked(address, data.first(count), pages, page, faulted, lock_backings);
+        if (!write_page_locked(address, data.first(count), pages, page, faulted, lock_backings)) {
+            finish_write_locked(start, address, shared_code_written);
+            return false;
+        }
         shared_code_written |= shared && shared->executable;
         data = data.subspan(count);
         address += count;
     }
     finish_write_locked(start, address, shared_code_written);
+    return true;
 }
 
 bool AddressSpace64::write_checked(std::uint64_t address,
@@ -1391,8 +1447,7 @@ bool AddressSpace64::write_checked_locked(std::uint64_t address,
         return false;
     }
     const auto shared_lock = lock_shared_pages();
-    write_locked(address, data);
-    return true;
+    return write_locked(address, data);
 }
 
 bool AddressSpace64::copy_in(
@@ -1444,7 +1499,8 @@ bool AddressSpace64::copy_to_user(std::uint64_t address,
             record_vm_fault();
             return false;
         }
-        write_locked(address, data.first(count));
+        if (!write_locked(address, data.first(count)))
+            return false;
         if (transferred)
             *transferred += count;
         data = data.subspan(count);
@@ -1468,6 +1524,10 @@ std::optional<std::string> AddressSpace64::read_c_string(
         const auto* page = find_or_fault_page_locked(page_base(address));
         if (!page)
             return result;
+        auto* gate = page->shared_writable ? page->backing->surface_publication_gate() : nullptr;
+        const auto surface_access = gate ? std::optional { gate->cpu_access() } : std::nullopt;
+        if (surface_access && !*surface_access)
+            return std::nullopt;
         const auto backing_lock = page->may_have_external_writers()
                                       ? page->backing->lock_instruction_read()
                                       : std::shared_lock<std::shared_mutex> { };
@@ -1568,13 +1628,19 @@ bool AddressSpace64::compare_exchange_locked(std::uint64_t address,
         const auto alias = page && page->may_have_external_writers()
                                ? page->backing
                                : nullptr;
+        SurfaceCpuAccessSet surface_access;
+        if (alias && !surface_access.acquire(alias->surface_publication_gate()))
+            return false;
         const auto backing_lock = alias ? alias->lock_instruction_write()
                                         : std::unique_lock<std::shared_mutex> { };
         if (!matches(page, address, expected))
             return false;
+        const GuestSurfaceWriteTracker::Write surface_write {
+            alias ? alias->surface_tracker() : nullptr };
         // Any file fault occurred during comparison. Account for COW as a write fault.
-        write_page_locked(address, desired, pages, page, /*faulted=*/false,
-            /*lock_backings=*/false);
+        if (!write_page_locked(address, desired, pages, page, /*faulted=*/false,
+                /*lock_backings=*/false))
+            return false;
         finish_write_locked(address, address + desired.size(), shared && shared->executable);
         return true;
     }
@@ -1593,6 +1659,11 @@ bool AddressSpace64::compare_exchange_locked(std::uint64_t address,
     }
     std::ranges::sort(aliases);
     aliases.erase(std::ranges::unique(aliases).begin(), aliases.end());
+    SurfaceCpuAccessSet surface_access;
+    for (const auto& backing : aliases) {
+        if (!surface_access.acquire(backing->surface_publication_gate()))
+            return false;
+    }
     std::vector<std::unique_lock<std::shared_mutex>> backing_locks;
     backing_locks.reserve(aliases.size());
     for (const auto& backing : aliases)
@@ -1607,8 +1678,14 @@ bool AddressSpace64::compare_exchange_locked(std::uint64_t address,
         expected = expected.subspan(count);
         address += count;
     }
-    write_locked(start, desired, false);
-    return true;
+    // Keep every tracked surface touched by the exchange active until all
+    // writes complete, matching the backing locks held across the exchange.
+    std::vector<GuestSurfaceWriteTracker::Write> surface_writes;
+    for (const auto& backing : aliases) {
+        if (auto* tracker = backing->surface_tracker())
+            surface_writes.emplace_back(tracker);
+    }
+    return write_locked(start, desired, false);
 }
 
 void AddressSpace64::invalidate_executable(
