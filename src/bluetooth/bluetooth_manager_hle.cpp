@@ -25,10 +25,18 @@ void register_bluetooth_manager_hle(UserlandHleRegistry& registry)
 {
     registry.register_function(std::string { mobile_bluetooth_image },
         "_BTSessionAttachWithRunLoop", [](UserlandHleCall& call) {
-            // There is no emulated Bluetooth controller. Report attachment
-            // failure at the public MobileBluetooth backend boundary so every
-            // daemon and framework takes its native no-Bluetooth fallback.
+            // Keep the legacy entry point available for firmware revisions
+            // that export the synchronous MobileBluetooth ABI.
             call.set_return(1);
+        });
+    registry.register_function(std::string { mobile_bluetooth_image },
+        "_BTSessionAttachWithRunLoopAsync", [](UserlandHleCall& call) {
+            // iOS 7's CoreBluetooth path uses the asynchronous entry point.
+            // A missing BTServer is reported as error 9 by MobileBluetooth.
+            // Returning that result here prevents CoreBluetooth from treating
+            // a failed attach as a live session and retaining a null dispatch
+            // object in wirelessproxd.
+            call.set_return(9);
         });
 }
 
