@@ -39,7 +39,10 @@ GraphicsServicesKeyboard::encode(
                     text[offset + 1U] > 0xdfff)) ||
             (first >= 0xdc00 && first <= 0xdfff) || first == 0)
             return std::nullopt;
-        const auto extended = profile == KeyboardWireProfile::Utf16Extended;
+        const auto flags_at_158 =
+            profile == KeyboardWireProfile::Utf16ExtendedFlagsAt158;
+        const auto extended = flags_at_158 ||
+                              profile == KeyboardWireProfile::Utf16Extended;
         Payload info(extended ? 162U : 10U, std::byte { 0 });
         const auto half = [&info](std::size_t at, std::uint16_t value) {
             info[at] = static_cast<std::byte>(value);
@@ -64,7 +67,7 @@ GraphicsServicesKeyboard::encode(
             half(60U + i * 2U, text[offset + i]);
         }
         // The host has already committed its IME composition.
-        half(154U, 4U);
+        half(flags_at_158 ? 158U : 154U, 4U);
         result.push_back(std::move(info));
         offset += count;
     }
@@ -77,10 +80,21 @@ KeyboardWireProfile GraphicsServicesKeyboard::detect(const MachOImage& image)
         return KeyboardWireProfile::Unavailable;
     if (size == 48U)
         return KeyboardWireProfile::ScalarCompact;
-    if (size == 52U)
-        return image.find_symbol("_GSEventSetCharacters")
-                   ? KeyboardWireProfile::Utf16Extended
-                   : KeyboardWireProfile::ScalarExtended;
-    return KeyboardWireProfile::Unavailable;
+    if (size != 52U)
+        return KeyboardWireProfile::Unavailable;
+    if (!image.find_symbol("_GSEventSetCharacters"))
+        return KeyboardWireProfile::ScalarExtended;
+    if (const auto* accessor =
+            image.find_symbol("_GSEventIsKeyShouldSkipCandidateSelection");
+        accessor && accessor->thumb_definition()) {
+        const auto address = accessor->value & ~1U;
+        // LDRH.W r0, [r0, #0xda] reads the flags after the 8-byte
+        // CFRuntime base and the 52-byte event record.
+        if (image.read_vm_u16(address) == 0xf8b0U &&
+            image.read_vm_u16(address + 2U) == 0x00daU) {
+            return KeyboardWireProfile::Utf16ExtendedFlagsAt158;
+        }
+    }
+    return KeyboardWireProfile::Utf16Extended;
 }
 } // namespace ilemu
