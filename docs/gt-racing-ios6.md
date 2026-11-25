@@ -18,7 +18,7 @@ On the first game launch, dismiss the system push notification alert if it appea
 
 ## Display and native controls
 
-SpringBoard selects the interface orientation on the device. When leaving a race, press Home to return to the portrait Home Screen, then tap the game icon to return to the landscape pause menu. Tap **Resume** to continue. The SDL window and touch mapping follow the orientation reported by the firmware.
+SpringBoard selects the interface orientation on the device. When leaving a race, press Home to return to the portrait Home Screen, then tap the game icon to return to the landscape pause menu. The pause menu shows the system status bar. Tap **Resume** to hide it and restore the full racing HUD. The same transition occurs after pausing with the in-game button. The SDL window and touch mapping follow the orientation reported by the firmware.
 
 The game supplies its EAGL drawable to QuartzCore. BackBoard submits the game and system UI layers to IOMobileFramebuffer, including the push notification alert, profile keyboard and pause-menu status bar.
 
@@ -46,6 +46,7 @@ The saved session uses the stock Setup Assistant completion preferences in the m
 | Display | SpringBoard publishes its interface orientation to BackBoard on Home and app reactivation. The desktop window and pointer coordinates use that orientation for the completed frame. |
 | VideoToolbox | The stock H264H4 plug-in uses the VXD390 decoder. The emulated device decodes H.264 into native CoreVideo pixel buffers, preserves output during realtime playback, and completes delayed frames when VideoToolbox drains the session. |
 | CoreAudio and IOKit | The native HAL enumerates the speaker feedback and duplex Voice streams, including multi-selector controls. Stopping an IOProc allows an in-flight guest callback to release the native audio lock. |
+| OpenAL | GT Racing requeued completed sound-effect buffers after a zero-byte upload failed at end-of-file. For the tested ARMv7 executable UUID, an in-memory guard lets the native source drain after the last samples. OpenAL still handles the original audio buffers and queue. |
 
 ## Audio verification
 
@@ -78,3 +79,5 @@ In the validated iOS 6.1.4 run, the intro decoder returned all 1,157 frames and 
 | France Raceway | `QYUTHIK0ROUTHIREROUTA1AA.ba6` |
 
 The game can choose a different track on subsequent launches. The verbose VFS log identifies the file it opened. The race track above matched with correlation 0.996–1.000 before the start and remained identifiable under the louder driving sounds after accelerating.
+
+In a separate run, **Options** → **Back** played the original menu effect once. The race countdown sources also reached OpenAL's stopped state after their last buffers played. The previously repeating menu effect and countdown were absent from the subsequent gameplay recording. The menu and race music still matched the original IPA assets.
