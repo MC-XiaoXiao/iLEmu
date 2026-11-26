@@ -899,12 +899,13 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             return_server_failure(call, call.argument(0), call.argument(2),
                 equipment_info_unavailable_error);
         });
-    // These queries require physical modem/SIM data. The offline transport
+    // These queries require carrier/modem/SIM data. The offline transport
     // cannot provide it, including to system services starting before
     // CommCenter. Let each native client handle the missing hardware result.
     for (const auto symbol : {
              "__CTServerConnectionCopyMobileEquipmentInfo",
              "__CTServerConnectionCopyAudioVocoderInfo",
+             "__CTServerConnectionGetCarrierEntitlements",
              "__CTServerConnectionCopyGid1",
              "__CTServerConnectionCopyGid2",
          }) {
