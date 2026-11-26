@@ -899,6 +899,20 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             return_server_failure(call, call.argument(0), call.argument(2),
                 equipment_info_unavailable_error);
         });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionCopyDataStatus",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport) {
+                call.resume_original();
+                return;
+            }
+            // The packet-context identifier occupies argument 2; the retained
+            // status dictionary is returned through argument 3.
+            return_server_failure(call, call.argument(0), call.argument(3),
+                call.argument(1) && call.argument(3)
+                    ? equipment_info_unavailable_error
+                    : 22U);
+        });
     // These queries require carrier/modem/SIM data. The offline transport
     // cannot provide it, including to system services starting before
     // CommCenter. Let each native client handle the missing hardware result.
