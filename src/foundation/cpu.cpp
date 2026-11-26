@@ -1444,8 +1444,18 @@ public:
     std::optional<std::uint32_t> MemoryReadCode(std::uint32_t address) override
     {
         const TaskVmEvents::Scope observation { nullptr };
+        if (immutable_code_page_) {
+            if (const auto value = immutable_code_page_->read32(memory_, address))
+                return value;
+            immutable_code_page_.reset();
+        }
         if (!prepare_file_access(address, 4, MemoryPermission::Execute))
             return std::nullopt;
+        immutable_code_page_ = memory_.pin_immutable_executable_page(address);
+        if (immutable_code_page_) {
+            if (const auto value = immutable_code_page_->read32(memory_, address))
+                return value;
+        }
         return memory_.read32(address, MemoryPermission::Execute);
     }
 
@@ -1713,6 +1723,7 @@ public:
         std::chrono::nanoseconds host_slice_budget =
             default_host_cooperative_slice_budget)
     {
+        immutable_code_page_.reset();
         ticks_remaining_ = ticks;
         consumed_ = 0;
         translated_code_ = false;
@@ -2257,6 +2268,7 @@ private:
 
     JitCompilationMode compilation_mode_ { JitCompilationMode::Optimized };
     AddressSpace& memory_;
+    std::optional<AddressSpace::ImmutableExecutablePage> immutable_code_page_;
     const ArmCpuModel& cpu_model_;
     Cpu* owner_ { };
     std::uint32_t process_id_ { };

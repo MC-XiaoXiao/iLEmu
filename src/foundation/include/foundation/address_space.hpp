@@ -191,6 +191,18 @@ public:
     };
     [[nodiscard]] std::optional<InstructionPageView>
     instruction_page_view(std::uint32_t address);
+    // A resident private RX snapshot whose physical bytes cannot become
+    // writable through another mapping. Mapping/content changes revoke reads.
+    struct ImmutableExecutablePage {
+        std::shared_ptr<const GuestPageBacking> backing;
+        std::span<const std::byte> bytes;
+        std::uint32_t base;
+        std::uint64_t generation;
+        [[nodiscard]] std::optional<std::uint32_t> read32(
+            const AddressSpace& memory, std::uint32_t address) const noexcept;
+    };
+    [[nodiscard]] std::optional<ImmutableExecutablePage>
+    pin_immutable_executable_page(std::uint32_t address) const;
     [[nodiscard]] std::uint8_t** jit_read_page_table();
     [[nodiscard]] std::uint8_t** jit_write_page_table();
     // Debug watchpoints can require every access to pass through callbacks.

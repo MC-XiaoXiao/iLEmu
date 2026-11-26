@@ -2651,7 +2651,7 @@ bool AddressSpace::write64(std::uint32_t address, std::uint64_t value)
 bool AddressSpace::accessible(
     std::uint32_t address, std::size_t size, MemoryPermission access) const
 {
-    auto lock = read_lock();
+    auto lock = metadata_lock();
     return range_accessible_locked(address, size, access);
 }
 
@@ -2661,7 +2661,7 @@ bool AddressSpace::is_read_only_executable(
     if (size == 0 || range_overflows(address, size))
         return false;
     const auto end = page_range_end(address, size);
-    auto lock = read_lock();
+    auto lock = metadata_lock();
     if (!range_accessible_locked(address, size, MemoryPermission::Execute) ||
         range_accessible_locked(address, size, MemoryPermission::Write)) {
         return false;
@@ -2692,7 +2692,7 @@ AddressSpace::executable_backing_identity(
     if (size == 0 || range_overflows(address, size))
         return std::nullopt;
     const auto end = page_range_end(address, size);
-    auto lock = read_lock();
+    auto lock = metadata_lock();
     if (!range_accessible_locked(address, size, MemoryPermission::Execute) ||
         range_accessible_locked(address, size, MemoryPermission::Write)) {
         return std::nullopt;
@@ -2733,7 +2733,7 @@ AddressSpace::executable_backing_identity(
         const auto identity = mapping.backing->content_identity;
         if (end - page_base(address) == page_size) {
             // All live eligibility checks above still run under the memory
-            // read lock. Cache only the deterministic single-page digests.
+            // metadata lock. Cache only the deterministic single-page digests.
             static thread_local ExecutableIdentityCache identity_cache;
             return identity_cache.get(identity, base, mapping.end, file_offset);
         }

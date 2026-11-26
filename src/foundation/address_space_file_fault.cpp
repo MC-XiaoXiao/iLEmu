@@ -10,7 +10,9 @@ bool AddressSpace::prepare_file_access(std::uint32_t address,
     if (!file_pager_ || !FilePageFaultScope::enabled() || size == 0 ||
         size > (std::uint64_t { 1 } << 32U) - address)
         return true;
-    auto lock = read_lock();
+    // Preparation observes mapping metadata only. The checked access drains
+    // conflicting native leases before reading or writing guest bytes.
+    auto lock = metadata_lock();
     // Preserve the ordinary protection-fault contract without reading a file.
     if (!range_accessible_locked(address, size, access))
         return true;

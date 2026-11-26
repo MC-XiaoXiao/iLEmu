@@ -3,6 +3,44 @@
 #include <stdexcept>
 
 namespace ilemu {
+std::optional<std::uint32_t> AddressSpace::ImmutableExecutablePage::read32(
+    const AddressSpace& memory, std::uint32_t address) const noexcept
+{
+    if (address < base || address - base > page_size - sizeof(std::uint32_t) ||
+        memory.executable_content_generation() != generation ||
+        backing->shared_write_tracking_enabled())
+        return std::nullopt;
+    const auto offset = address - base;
+    std::uint32_t value = 0;
+    for (unsigned byte = 0; byte < sizeof(value); ++byte)
+        value |= std::to_integer<std::uint32_t>(bytes[offset + byte]) << (byte * 8U);
+    if (memory.executable_content_generation() != generation)
+        return std::nullopt;
+    return value;
+}
+
+std::optional<AddressSpace::ImmutableExecutablePage>
+AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
+{
+    const auto base = address & ~(page_size - 1U);
+    auto lock = metadata_lock();
+    if (!range_accessible_locked(base, page_size,
+            MemoryPermission::Read | MemoryPermission::Execute) ||
+        range_accessible_locked(base, page_size, MemoryPermission::Write))
+        return std::nullopt;
+    const auto* mapping = find_file_mapping_locked(base);
+    const auto* page = find_page_locked(base);
+    if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
+        !page || !page->backing || !page->file_cached || page->instructions ||
+        page->shared_writable || page->backing->shared_write_tracking_enabled() ||
+        !page->backing->has_immutable_bytes())
+        return std::nullopt;
+    // Borrowed snapshot bytes have no writable storage. Shared imports reject
+    // them and private writes detach; ordinary vnode pages remain checked.
+    return ImmutableExecutablePage { page->backing, page->backing->bytes(),
+        base, executable_content_generation() };
+}
+
 std::optional<AddressSpace::InstructionPageView>
 AddressSpace::instruction_page_view(std::uint32_t address)
 {
