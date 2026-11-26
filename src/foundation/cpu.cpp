@@ -783,7 +783,6 @@ public:
                     location_descriptor ||
                 !dependencies_match(*lookup.artifact))
                 return {};
-            artifact_store_->record_validation_success();
             native_template_lookup_ = std::move(lookup);
             if (diagnostics)
                 native_template_import_started_ = std::chrono::steady_clock::now();
@@ -812,12 +811,9 @@ public:
                     translation_recorder_->record(location_descriptor));
             }
         }
-        if (imported && native_template_lookup_ && artifact_store_) {
-            if (newly_emitted)
-                artifact_store_->record_native_imported(native_template_lookup_);
-            else
-                artifact_store_->record_already_present(native_template_lookup_);
-        }
+        if (native_template_lookup_ && artifact_store_)
+            artifact_store_->record_native_template_completed(
+                native_template_lookup_, imported, newly_emitted);
         native_template_lookup_ = {};
         maybe_check_host_yield(0U, true);
     }

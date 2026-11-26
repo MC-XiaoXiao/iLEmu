@@ -98,6 +98,21 @@ namespace {
     constexpr std::uint8_t lookup_state_imported = 1U << 3U;
     std::atomic<std::uint64_t> next_context_id { 1 };
 
+    bool claim_native_import(const JitArtifactLookup& lookup) noexcept
+    {
+        if (!lookup.artifact || !lookup.token)
+            return false;
+        auto state = lookup.token->state.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((state & lookup_state_imported) != 0U)
+                return false;
+            if (lookup.token->state.compare_exchange_weak(state,
+                    static_cast<std::uint8_t>(state | lookup_state_imported),
+                    std::memory_order_acq_rel, std::memory_order_relaxed))
+                return true;
+        }
+    }
+
     template <typename T, typename Compare>
     [[nodiscard]] bool stable_sort_cancellable(std::vector<T>& values,
         Compare compare, const std::function<bool()>& cancelled)
@@ -2345,7 +2360,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             touch_locked(artifact);
             return make_lookup(artifact->second.artifact, disk_hit);
         }
-        if (const auto pending = pending_writebacks_.find(key);
+        if (const auto pending = pending_writebacks_.find(resident_key);
             pending != pending_writebacks_.end()) {
             ++stats_.memory_hits;
             return make_lookup(pending->second.artifact, false);
@@ -2357,7 +2372,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             ++stats_.misses;
             return { };
         }
-        const auto disk_artifact = disk_artifacts_.find(key);
+        const auto disk_artifact = disk_artifacts_.find(resident_key);
         if (disk_artifact == disk_artifacts_.end() ||
             disk_artifact->second.serialized_bytes >
                 std::numeric_limits<std::size_t>::max()) {
@@ -2434,12 +2449,12 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                     return finish_locked(
                         lock, artifact->second.artifact, disk_hit);
                 }
-                if (const auto pending = pending_writebacks_.find(key);
+                if (const auto pending = pending_writebacks_.find(resident_key);
                     pending != pending_writebacks_.end()) {
                     ++stats_.memory_hits;
                     return finish_locked(lock, pending->second.artifact, false);
                 }
-                const auto disk_artifact = disk_artifacts_.find(key);
+                const auto disk_artifact = disk_artifacts_.find(resident_key);
                 if (disk_artifact == disk_artifacts_.end() ||
                     disk_artifact->second.serialized_bytes >
                         std::numeric_limits<std::size_t>::max()) {
@@ -2483,12 +2498,12 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                 touch_locked(artifact);
                 return finish_locked(lock, artifact->second.artifact, disk_hit);
             }
-            if (const auto pending = pending_writebacks_.find(key);
+            if (const auto pending = pending_writebacks_.find(resident_key);
                 pending != pending_writebacks_.end()) {
                 ++stats_.memory_hits;
                 return finish_locked(lock, pending->second.artifact, false);
             }
-            const auto current = disk_artifacts_.find(key);
+            const auto current = disk_artifacts_.find(resident_key);
             const auto current_path =
                 current != disk_artifacts_.end()
                     ? (current->second.append_log ? disk_append_path_
@@ -2786,7 +2801,6 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::promote_retention_lock
     const auto resident = artifacts_.find(resident_key);
     if (retention != JitArtifactRetention::BootWorkingSet)
         return resident;
-    const auto& key = *resident_key;
     bool changed = false;
     std::uint64_t membership_generation = 0U;
     const auto generation = [this, &membership_generation] {
@@ -2796,7 +2810,7 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::promote_retention_lock
         return membership_generation;
     };
     if (!disk_artifacts_.empty()) {
-        if (const auto disk = disk_artifacts_.find(key);
+        if (const auto disk = disk_artifacts_.find(resident_key);
             disk != disk_artifacts_.end() && !disk->second.boot_working_set) {
             disk->second.boot_working_set = true;
             disk->second.benefit_generation = generation();
@@ -2812,7 +2826,7 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::promote_retention_lock
         }
     }
     if (!pending_writebacks_.empty()) {
-        if (const auto pending = pending_writebacks_.find(key);
+        if (const auto pending = pending_writebacks_.find(resident_key);
             pending != pending_writebacks_.end() &&
                 !pending->second.boot_working_set) {
             pending->second.boot_working_set = true;
@@ -3027,16 +3041,17 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
             if (lru_.empty())
                 boot_lru_begin_ = lru_.end();
         }
-        if (const auto pending = pending_writebacks_.find(key);
+        if (const auto pending = pending_writebacks_.find(resident_key);
             pending != pending_writebacks_.end()) {
             ++stats_.deduplicated_publishes;
             return pending->second.artifact;
         }
         auto artifact = std::make_shared<const BlockArtifact>(
             BlockArtifact { std::move(key), std::move(data) });
+        const ResidentKey published_key { &artifact->key, resident_key.hash() };
         const auto disk = disk_artifacts_.empty()
                               ? disk_artifacts_.end()
-                              : disk_artifacts_.find(artifact->key);
+                              : disk_artifacts_.find(published_key);
         // The queue owns the immutable artifact before insertion can evict
         // a resident entry to make room for it.
         const auto requires_writeback =
@@ -3233,26 +3248,37 @@ void JitArtifactStore::record_staged(
 void JitArtifactStore::record_native_imported(
     const JitArtifactLookup& lookup) const noexcept
 {
-    if (!lookup.artifact || !lookup.token)
+    if (!claim_native_import(lookup))
         return;
-    auto state = lookup.token->state.load(std::memory_order_relaxed);
-    for (;;) {
-        if ((state & lookup_state_imported) != 0U)
-            return;
-        if (lookup.token->state.compare_exchange_weak(state,
-                static_cast<std::uint8_t>(state | lookup_state_imported),
-                std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            const std::lock_guard lock { mutex_ };
-            ++stats_.native_imported;
-            const ResidentKey resident_key { &lookup.artifact->key };
-            if (const auto resident = artifacts_.find(resident_key);
-                resident != artifacts_.end() &&
-                resident->second.artifact == lookup.artifact &&
-                lookup.artifact->data.native_only()) {
-                resident->second.native_reused = true;
-            }
-            return;
-        }
+    const std::lock_guard lock { mutex_ };
+    record_native_imported_locked(lookup);
+}
+
+void JitArtifactStore::record_native_template_completed(
+    const JitArtifactLookup& lookup, bool imported, bool newly_emitted) const noexcept
+{
+    if (!lookup.artifact)
+        return;
+    const bool first_import =
+        imported && newly_emitted && claim_native_import(lookup);
+    const std::lock_guard lock { mutex_ };
+    ++stats_.validation_successes;
+    if (first_import)
+        record_native_imported_locked(lookup);
+    else if (imported && !newly_emitted)
+        ++stats_.already_present;
+}
+
+void JitArtifactStore::record_native_imported_locked(
+    const JitArtifactLookup& lookup) const noexcept
+{
+    ++stats_.native_imported;
+    const ResidentKey resident_key { &lookup.artifact->key };
+    if (const auto resident = artifacts_.find(resident_key);
+        resident != artifacts_.end() &&
+        resident->second.artifact == lookup.artifact &&
+        lookup.artifact->data.native_only()) {
+        resident->second.native_reused = true;
     }
 }
 

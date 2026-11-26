@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <iterator>
 #include <optional>
 #include <sstream>
@@ -229,14 +230,24 @@ void LiveControl::wait_for(std::chrono::nanoseconds timeout)
     if (closed_ || timeout <= std::chrono::nanoseconds::zero())
         return;
     const auto nanoseconds = timeout.count();
+    pollfd descriptors[] { { descriptor_, POLLIN | POLLHUP, 0 },
+        { wake_read_, POLLIN, 0 } };
+#if defined(__linux__)
+    // File I/O and realtime pacing can request a sub-millisecond deadline.
+    // Keep that precision instead of extending every such wait to a full ms.
+    const timespec poll_timeout {
+        static_cast<time_t>(nanoseconds / 1'000'000'000),
+        static_cast<long>(nanoseconds % 1'000'000'000)
+    };
+    while (::ppoll(descriptors, 2, &poll_timeout, nullptr) < 0 && errno == EINTR) { }
+#else
     const auto whole_milliseconds = nanoseconds / 1'000'000;
     const auto milliseconds =
         whole_milliseconds + (nanoseconds % 1'000'000 != 0 ? 1 : 0);
     const auto poll_timeout =
         milliseconds >= INT_MAX ? INT_MAX : static_cast<int>(milliseconds);
-    pollfd descriptors[] { { descriptor_, POLLIN | POLLHUP, 0 },
-        { wake_read_, POLLIN, 0 } };
     while (::poll(descriptors, 2, poll_timeout) < 0 && errno == EINTR) { }
+#endif
     if ((descriptors[1].revents & POLLIN) != 0) {
         char bytes[128];
         while (::read(wake_read_, bytes, sizeof(bytes)) > 0) { }

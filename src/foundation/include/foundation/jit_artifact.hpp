@@ -411,6 +411,10 @@ public:
     void record_validation_success() const noexcept;
     void record_staged(const JitArtifactLookup& lookup) const noexcept;
     void record_native_imported(const JitArtifactLookup& lookup) const noexcept;
+    // A successful native-template lookup is paired with completion even when
+    // import fails. Account for validation and its outcome under one lock.
+    void record_native_template_completed(const JitArtifactLookup& lookup,
+        bool imported, bool newly_emitted) const noexcept;
     void record_already_present(const JitArtifactLookup& lookup) const noexcept;
     void record_demand_native_emitted() const noexcept;
     void record_demand_emit_failed() const noexcept;
@@ -573,6 +577,11 @@ private:
     };
     struct JitArtifactKeyPointerEqual {
         using is_transparent = void;
+        [[nodiscard]] bool operator()(const JitArtifactKey& left,
+            const JitArtifactKey& right) const noexcept
+        {
+            return left == right;
+        }
         [[nodiscard]] bool operator()(const ResidentKey& left,
             const ResidentKey& right) const noexcept
         {
@@ -599,7 +608,7 @@ private:
     using ArtifactMap = std::unordered_map<ResidentKey,
         ArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
     using DiskArtifactMap = std::unordered_map<JitArtifactKey,
-        DiskArtifactRecord, JitArtifactKeyHash>;
+        DiskArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
     using PendingWritebackMap =
         std::unordered_map<const JitArtifactKey*, PendingWriteback,
             JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
@@ -615,6 +624,8 @@ private:
     [[nodiscard]] std::uint64_t next_disk_generation_locked() const noexcept;
     [[nodiscard]] std::uint64_t next_benefit_generation_locked() const noexcept;
     void note_artifact_consumed_locked(
+        const JitArtifactLookup& lookup) const noexcept;
+    void record_native_imported_locked(
         const JitArtifactLookup& lookup) const noexcept;
     void mark_hotset_dirty_locked() const noexcept;
     [[nodiscard]] std::optional<HotsetSnapshot> hotset_snapshot_locked() const;
