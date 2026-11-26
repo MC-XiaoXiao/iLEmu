@@ -2155,6 +2155,10 @@ void CompatibilityKernel::pending_event_poll_candidates(
     pending_event_mach_snapshot_valid_ = false;
     pending_event_mach_candidates_.clear();
     if (mach_snapshot_valid) {
+        pending_event_mach_dependency_mask_.reset();
+        for (const auto& dependency : pending_event_mach_dependencies_)
+            xnu::ipc::ReceiveQueueGeneration::add_dependency(
+                pending_event_mach_dependency_mask_, dependency.object);
         pending_event_mach_candidates_ = processors;
         pending_event_mach_snapshot_valid_ = true;
     }
@@ -2195,6 +2199,13 @@ bool CompatibilityKernel::pending_mach_poll_snapshot_current_locked(
         shared_state_->hid_event_queue.has_receiver(process_.pid,
             pending_event_processors_.begin(), pending_event_processors_.end()))
         return false;
+    // Reuse the workqueue's bounded IPC journal before visiting each negative
+    // receive. Relevant buckets and journal overflow retain the object checks.
+    if (!shared_state_->mach_queue_generation.changed_since(
+            pending_event_poll_mach_generation_,
+            pending_event_mach_dependency_mask_,
+            pending_event_mach_dependencies_.size()))
+        return true;
     return std::all_of(pending_event_mach_dependencies_.begin(),
         pending_event_mach_dependencies_.end(), [this](const auto& dependency) {
             return dependency.generation ==

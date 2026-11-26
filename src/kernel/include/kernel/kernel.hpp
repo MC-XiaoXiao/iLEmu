@@ -1486,6 +1486,7 @@ private:
     // Negative observations can absorb unrelated IPC while retaining eligible
     // processors for delivery. Other readiness domains retain their own gates.
     std::vector<MachPollDependency> pending_event_mach_dependencies_;
+    xnu::ipc::ReceiveQueueGeneration::DependencyMask pending_event_mach_dependency_mask_;
     std::vector<std::size_t> pending_event_mach_candidates_;
     std::uint64_t pending_event_mach_snapshot_receiver_generation_ { };
     bool pending_event_mach_snapshot_valid_ { };
