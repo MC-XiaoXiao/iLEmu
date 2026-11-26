@@ -41,6 +41,9 @@ struct GuestExecutionRequest {
     std::exception_ptr error;
     const execution::GuestCooperationSignal* cooperation_signal { };
     std::uint64_t completion_generation { };
+    // Fixed at batch publication, before any lane can complete a deferred SVC.
+    execution::GuestCooperationSignal* commit_signal { };
+    std::uint64_t commit_generation { };
     GuestExecutionContinuation* continuation { };
     std::chrono::steady_clock::time_point host_deadline {
         std::chrono::steady_clock::time_point::max() };
@@ -81,7 +84,9 @@ public:
     [[nodiscard]] static bool in_execution_channel() noexcept;
 
 private:
-    void publish_locked(GuestExecutionRequest& request);
+    void publish_locked(GuestExecutionRequest& request,
+        execution::GuestCooperationSignal* commit_signal = nullptr,
+        std::uint64_t commit_generation = 0);
     void worker_loop(std::size_t index);
     void stop() noexcept;
 

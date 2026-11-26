@@ -47,6 +47,7 @@ struct GuestExecutionCoordinator::Impl {
     std::size_t outstanding { };
     bool stopping { };
     CpuTimeSource cpu_time_source;
+    execution::GuestCooperationSignal commit_signal;
 };
 
 GuestExecutionCoordinator::GuestExecutionCoordinator(std::size_t worker_count,
@@ -100,11 +101,15 @@ void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
     publish_locked(request);
 }
 
-void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request)
+void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request,
+    execution::GuestCooperationSignal* commit_signal,
+    std::uint64_t commit_generation)
 {
     auto& channel = impl_->channels[request.execution_slot];
     request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
     request.completion_generation = polled_completion_generation_;
+    request.commit_signal = commit_signal;
+    request.commit_generation = commit_generation;
     channel.request = &request;
     channel.state = Impl::State::Submitted;
     ++impl_->outstanding;
@@ -170,8 +175,12 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
         }
         if (requests.empty())
             return;
+        // Capture once before any worker can run. A late-starting lane must
+        // still observe an SVC completed by an earlier lane in this window.
+        auto* commit_signal = requests.size() > 1U ? &impl_->commit_signal : nullptr;
+        const auto commit_generation = impl_->commit_signal.generation();
         for (auto* request : requests)
-            publish_locked(*request);
+            publish_locked(*request, commit_signal, commit_generation);
     }
     try {
         for (;;) {
@@ -214,7 +223,8 @@ void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
     request.cpu_time_ns = 0;
     try {
         const execution::GuestCooperationScope cooperation {
-            request.cooperation_signal, request.completion_generation };
+            request.cooperation_signal, request.completion_generation,
+            request.commit_signal, request.commit_generation };
         std::optional<AddressSpace::ExclusiveAccess> access;
         if (request.exclusive_memory)
             access.emplace(*request.exclusive_memory);
@@ -238,6 +248,7 @@ void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
             accumulate_cpu_run(request.result, std::move(part));
             request.result.backend_switch = backend_switch;
             if (!request.continuation || request.cooperation_signal ||
+                request.commit_signal ||
                 (request.result.file_page_fault && !request.exclusive_memory) ||
                 request.result.reason != Dynarmic::HaltReason::UserDefined5 ||
                 request.result.host_yielded || request.result.fault ||
@@ -275,6 +286,11 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         const auto cpu_started =
             impl_->cpu_time_source ? impl_->cpu_time_source() : 0U;
         execute(*request);
+        // Deferred SVC dispatch requires the whole Guest commit window back.
+        // Only request host cooperation; peers retain their actual ticks,
+        // Guest quantum and scheduler state at existing safe checkpoints.
+        if (request->commit_signal && request->result.svc)
+            request->commit_signal->notify();
         if (impl_->cpu_time_source)
             request->cpu_time_ns = impl_->cpu_time_source() - cpu_started;
         execution_channel_active = false;
