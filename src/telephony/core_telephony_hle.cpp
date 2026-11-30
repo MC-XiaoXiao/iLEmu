@@ -618,6 +618,31 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             }
             call.resume_original_persistently();
         });
+    // An offline modem needs no radio dormancy assertion. Skip this radio-only
+    // policy so SpringBoard does not wait for CommCenter during launch or enter
+    // connection recovery when an unavailable assertion is reported.
+    registry.register_objc_instance_method(std::string { springboard_image },
+        "SBTelephonyManager", "setFastDormancySuspended:",
+        "-[SBTelephonyManager setFastDormancySuspended:]",
+        [offline_transport](UserlandHleCall& call) {
+            if (offline_transport) {
+                call.set_return(0);
+                return;
+            }
+            call.resume_original_persistently();
+        });
+    // The offline telephony backend needs no user identity module. Keep this
+    // policy query out of the same synchronous CommCenter recovery path.
+    registry.register_objc_instance_method(std::string { springboard_image },
+        "SBTelephonyManager", "needsUserIdentificationModule",
+        "-[SBTelephonyManager needsUserIdentificationModule]",
+        [offline_transport](UserlandHleCall& call) {
+            if (offline_transport) {
+                call.set_return(0);
+                return;
+            }
+            call.resume_original_persistently();
+        });
     // SBTelephonyManager registers this observer before it has any SIM or
     // service state. A silent transport is not evidence that a physical radio
     // died, so suppress only that firmware-owned observer in the offline
@@ -751,6 +776,19 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             }
             static_cast<void>(call.write32(call.argument(2), 0));
             static_cast<void>(call.write32(call.argument(3), 0));
+            return_server_success(call, call.argument(0));
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionCopyNextCallWithTypes",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport) {
+                call.resume_original();
+                return;
+            }
+            // The type mask precedes the cursor and retained call output.
+            // An offline modem has no calls to enumerate.
+            static_cast<void>(call.write32(call.argument(3), 0));
+            static_cast<void>(call.write32(call.argument(4), 0));
             return_server_success(call, call.argument(0));
         });
     for (const auto symbol : offline_scalar_queries) {
@@ -913,11 +951,28 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
                     ? equipment_info_unavailable_error
                     : 22U);
         });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionCopyPacketContextInterfaceNameByServiceType",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport) {
+                call.resume_original();
+                return;
+            }
+            // wifid queries the cellular interface before serving Wi-Fi clients.
+            // The service type is argument 2 and the retained CFString output
+            // is argument 3. An offline modem has no packet-context interface.
+            return_server_failure(call, call.argument(0), call.argument(3),
+                call.argument(1) && call.argument(2) && call.argument(3)
+                    ? equipment_info_unavailable_error
+                    : 22U);
+        });
     // These queries require carrier/modem/SIM data. The offline transport
     // cannot provide it, including to system services starting before
     // CommCenter. Let each native client handle the missing hardware result.
     for (const auto symbol : {
              "__CTServerConnectionCopyMobileEquipmentInfo",
+             "__CTServerConnectionCopyMobileSubscriberIdentity",
+             "__CTServerConnectionCopyBootloaderVersion",
              "__CTServerConnectionCopyAudioVocoderInfo",
              "__CTServerConnectionGetCarrierEntitlements",
              "__CTServerConnectionCopyGid1",
