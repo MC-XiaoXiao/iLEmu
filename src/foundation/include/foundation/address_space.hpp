@@ -113,9 +113,9 @@ public:
     // thread; multi-core sessions synchronize memory accesses. Direct JIT
     // access is available only inside a serialized exclusive scope.
     void set_parallel_access(bool enabled);
-    // A serialized execution slice can hold the memory lock once. Nested
-    // accesses on its own thread reuse that lock; other host readers retain
-    // ordinary exclusion. Parallel guest lanes must not use this scope.
+    // A guest lane running alone in this VM can hold the memory lock once.
+    // Nested accesses on that thread reuse the lock. Other address spaces
+    // can execute independently; shared writable backings use checked access.
     class ExclusiveAccess {
     public:
         explicit ExclusiveAccess(AddressSpace& memory);

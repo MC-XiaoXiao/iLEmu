@@ -4334,12 +4334,21 @@ void EmulatorSession::run()
         }
         for (auto& prepared : prepared_slices) {
             prepared.deferred_svc = parallel_guest_batch;
+            // Independent processes can each own their address space for this
+            // slice. Only threads executing in the same VM need lane-local
+            // memory tables. Shared writable backings still use checked access.
+            const auto shared_vm = parallel_guest_batch &&
+                std::any_of(prepared_slices.begin(), prepared_slices.end(),
+                    [&](const auto& peer) {
+                        return &peer != &prepared &&
+                            peer.runtime->memory == prepared.runtime->memory;
+                    });
             prepared.execution.exclusive_memory =
-                !parallel_guest_batch && !tiered_execution &&
+                !shared_vm && !tiered_execution &&
                     prepared.runtime->precompile_tasks.empty()
                 ? prepared.runtime->memory.get() : nullptr;
             prepared.execution.cpu->set_parallel_memory_allowed(
-                (parallel_guest_batch || tiered_execution) &&
+                (shared_vm || tiered_execution) &&
                 prepared.runtime->precompile_tasks.empty());
             prepared.execution.cpu->set_svc_dispatch_mode(
                 parallel_guest_batch ? SvcDispatchMode::Deferred
