@@ -22,7 +22,6 @@
 #include "foundation/address_space.hpp"
 #include "foundation/application_path.hpp"
 #include "foundation/cpu.hpp"
-#include "foundation/firmware_routine.hpp"
 #include "foundation/output.hpp"
 #include "foundation/userland_hle.hpp"
 #include "network/wifi_state.hpp"
@@ -148,43 +147,6 @@ namespace {
         "__CTServerConnectionCopyOperatorName",
         "__CTServerConnectionCopyProviderName",
     };
-
-    // 10A405 PCPersistentInterfaceManager's Internet context query: the input
-    // sequence initializes its context ivar to -1; the caller ignores CTError
-    // and active, then normalizes every negative context back to -1.
-    constexpr FirmwareRoutine persistent_context_inputs { 0x32U,
-        { 0x14, 0xbc, 0xfc, 0x60, 0x7c, 0xe5, 0x0e, 0xc4,
-            0x52, 0xce, 0x23, 0xd5, 0x3e, 0xad, 0xd7, 0x95,
-            0x57, 0x8a, 0x4e, 0x67, 0x02, 0x46, 0xd6, 0xaf,
-            0x9f, 0x42, 0xee, 0x26, 0x0b, 0xd5, 0x2e, 0xfa } };
-    constexpr FirmwareRoutine persistent_context_query { 0x12U,
-        { 0xbe, 0x82, 0xcf, 0x08, 0xac, 0x8e, 0x82, 0x56,
-            0x66, 0x83, 0x94, 0x03, 0x47, 0xbe, 0x11, 0x25,
-            0x2d, 0x77, 0xf3, 0xa0, 0x44, 0x46, 0x92, 0x80,
-            0xcc, 0x77, 0xba, 0xbf, 0x13, 0xd0, 0xb0, 0xa7 } };
-
-    void skip_offline_persistent_context_query(UserlandHleCall& call)
-    {
-        auto& memory = call.memory();
-        const AddressSpace::ExclusiveAccess access { memory };
-        const auto& registers = call.cpu().registers();
-        const auto entry = registers[15] - 2U; // Thumb SVC instruction.
-        const auto context = registers[4] + registers[11];
-        if (call.cpu().guest_debugging_enabled() ||
-            !persistent_context_inputs.matches(
-                memory, entry - persistent_context_inputs.size) ||
-            memory.read32(context) != 0xffffffffU ||
-            call.objc_string_argument(2) !=
-                "kCTDataConnectionServiceTypeInternet") {
-            // Restore the real BLX at its original PC; its relative target
-            // cannot be executed from a copied instruction trampoline.
-            call.resume_original();
-            return;
-        }
-        // No offline cellular context exists. Keep the caller's initial ivar
-        // and execute its original read/normalization; no query outputs escape.
-        call.resume_original_at((entry + 4U) | 1U);
-    }
 
     bool is_offline_ui_client(const UserlandHleCall& call)
     {
@@ -616,12 +578,6 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
         wifi_state_changed,
     bool offline_transport)
 {
-    if (offline_transport) {
-        registry.register_thumb_instructions(
-            "/PersistentConnection.framework/PersistentConnection",
-            "-[PCPersistentInterfaceManager _createCTConnection]",
-            { persistent_context_query }, &skip_offline_persistent_context_query);
-    }
     for (const auto symbol : core_telephony_data_exports) {
         registry.register_guest_data_symbol(
             std::string { core_telephony_image }, std::string { symbol });
@@ -961,6 +917,20 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
                 true);
         });
     registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionGetEmergencyCallStatus",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(0) || !call.argument(1) ||
+                !call.argument(2)) {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, Boolean*: the native error path clears
+            // only this byte when emergency call status is unavailable.
+            static_cast<void>(call.memory().write8(call.argument(2), 0));
+            return_server_failure(
+                call, call.argument(0), 0, equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionGetEmergencyCallBackMode",
         [offline_transport](UserlandHleCall& call) {
             if (!offline_transport) {
@@ -1007,6 +977,58 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
                     : 22U);
         });
     registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionSetCampOnlyMode",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(0) || !call.argument(1)) {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, Boolean: no offline modem to configure.
+            return_server_failure(
+                call, call.argument(0), 0, equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionIsInHomeCountry",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(1) || !call.argument(2)) {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, Boolean*: no offline carrier country.
+            static_cast<void>(call.memory().write8(call.argument(2), 0));
+            return_server_failure(
+                call, call.argument(0), 0, equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionGetPacketContextCount",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(0) || !call.argument(1) ||
+                !call.argument(2)) {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, int32_t*: preserve the native zero count
+            // when the offline modem cannot enumerate packet contexts.
+            return_server_failure(call, call.argument(0), call.argument(2),
+                equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionGetPacketContextActiveByServiceType",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(1) || !call.argument(2) ||
+                !call.argument(3) || !call.argument(4) ||
+                call.objc_string_argument(2) !=
+                    "kCTDataConnectionServiceTypeInternet") {
+                call.resume_original();
+                return;
+            }
+            // CTError*, connection, service, Boolean*, int32_t*: no context.
+            static_cast<void>(call.memory().write8(call.argument(3), 0));
+            static_cast<void>(call.write32(call.argument(4), 0xffffffffU));
+            return_server_failure(
+                call, call.argument(0), 0, equipment_info_unavailable_error);
+        });
+    registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionCopyPacketContextInterfaceNameByServiceType",
         [offline_transport](UserlandHleCall& call) {
             if (!offline_transport) {
@@ -1020,6 +1042,16 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
                 call.argument(1) && call.argument(2) && call.argument(3)
                     ? equipment_info_unavailable_error
                     : 22U);
+        });
+    registry.register_function(std::string { core_telephony_image },
+        "__CTServerConnectionCopyMobileSubscriberCountryCode",
+        [offline_transport](UserlandHleCall& call) {
+            if (!offline_transport || !call.argument(1) || !call.argument(2)) {
+                call.resume_original();
+                return;
+            }
+            return_server_failure(call, call.argument(0), call.argument(2),
+                equipment_info_unavailable_error);
         });
     // These queries require carrier/modem/SIM data. The offline transport
     // cannot provide it, including to system services starting before
