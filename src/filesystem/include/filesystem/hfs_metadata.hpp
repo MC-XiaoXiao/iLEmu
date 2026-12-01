@@ -210,6 +210,11 @@ struct VolumeMetadata {
     std::array<std::byte, 16> uuid { };
 };
 
+enum class MetadataQueryFields : std::uint8_t {
+    All,
+    Stat,
+};
+
 class MetadataProvider {
 public:
     explicit MetadataProvider(std::filesystem::path root);
@@ -220,7 +225,8 @@ public:
     [[nodiscard]] std::optional<Metadata> query(
         const std::filesystem::path& path, bool follow_symlink,
         bool include_directory_entry_count = true,
-        int host_descriptor = -1) const;
+        int host_descriptor = -1,
+        MetadataQueryFields fields = MetadataQueryFields::All) const;
     [[nodiscard]] std::optional<DirectoryEntryMetadata> query_directory_entry(
         const std::filesystem::path& path, bool follow_symlink) const;
     [[nodiscard]] static bool valid_request(const AttributeRequest& request);

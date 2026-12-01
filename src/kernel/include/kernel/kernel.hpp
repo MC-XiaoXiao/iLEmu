@@ -915,7 +915,8 @@ private:
     [[nodiscard]] std::optional<hfs::Metadata> query_hfs_metadata(
         const std::filesystem::path& path, bool follow_symlink,
         bool include_directory_entry_count = true,
-        int host_descriptor = -1) const;
+        int host_descriptor = -1,
+        hfs::MetadataQueryFields fields = hfs::MetadataQueryFields::All) const;
     [[nodiscard]] std::optional<std::vector<std::byte>>
     query_hfs_named_attribute(const std::filesystem::path& path,
         bool follow_symlink, std::string_view name,

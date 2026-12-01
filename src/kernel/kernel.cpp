@@ -4168,7 +4168,8 @@ bool CompatibilityKernel::write_guest_stat(std::uint32_t address,
     };
 
     auto metadata =
-        query_hfs_metadata(path, follow_symlink, false, host_descriptor);
+        query_hfs_metadata(path, follow_symlink, false, host_descriptor,
+            hfs::MetadataQueryFields::Stat);
     if (!metadata)
         return false;
     put32(0, root_disk_device); // st_dev
@@ -4284,7 +4285,8 @@ bool CompatibilityKernel::write_guest_stat64(std::uint32_t address,
     };
 
     auto metadata =
-        query_hfs_metadata(path, follow_symlink, false, host_descriptor);
+        query_hfs_metadata(path, follow_symlink, false, host_descriptor,
+            hfs::MetadataQueryFields::Stat);
     if (!metadata)
         return false;
 
@@ -4429,10 +4431,11 @@ std::filesystem::path CompatibilityKernel::resolve_guest_path(
 
 std::optional<hfs::Metadata> CompatibilityKernel::query_hfs_metadata(
     const std::filesystem::path& path, bool follow_symlink,
-    bool include_directory_entry_count, int host_descriptor) const
+    bool include_directory_entry_count, int host_descriptor,
+    hfs::MetadataQueryFields fields) const
 {
     auto metadata = hfs_metadata_.query(
-        path, follow_symlink, include_directory_entry_count, host_descriptor);
+        path, follow_symlink, include_directory_entry_count, host_descriptor, fields);
     if (!metadata)
         return std::nullopt;
     const std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };

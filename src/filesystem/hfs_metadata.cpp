@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <span>
@@ -66,17 +67,16 @@ namespace {
     }
 
     std::optional<std::uint32_t> numeric_xattr(
-        const std::filesystem::path& path, std::string_view name, bool follow,
+        const std::filesystem::path& path, const char* name, bool follow,
         int descriptor = -1)
     {
         std::array<char, std::numeric_limits<std::uint32_t>::digits10 + 2>
             inline_value;
-        const std::string attribute { name };
         const auto reader = follow ? ::getxattr : ::lgetxattr;
         const auto size = descriptor >= 0
-            ? ::fgetxattr(descriptor, attribute.c_str(), inline_value.data(),
+            ? ::fgetxattr(descriptor, name, inline_value.data(),
                   inline_value.size())
-            : reader(path.c_str(), attribute.c_str(), inline_value.data(),
+            : reader(path.c_str(), name, inline_value.data(),
                   inline_value.size());
         std::optional<std::vector<std::byte>> extended_value;
         std::string_view text;
@@ -135,9 +135,9 @@ namespace {
 
     std::uint32_t catalog_id(const std::filesystem::path& root,
         const std::filesystem::path& path, const struct stat& status,
-        bool follow_symlink, int descriptor = -1)
+        bool follow_symlink, bool is_root, int descriptor = -1)
     {
-        if (path.lexically_normal() == root.lexically_normal())
+        if (is_root)
             return hfs_root_catalog_id;
         if (const auto original = numeric_xattr(
                 path, "user.hfsfuse.record.cnid", follow_symlink, descriptor))
@@ -147,30 +147,31 @@ namespace {
         return inode_catalog_id(status);
     }
 
-    bool is_within_root(
-        const std::filesystem::path& root, const std::filesystem::path& path)
+    bool is_descendant_path(const std::filesystem::path& relative)
     {
-        const auto normalized_root = root.lexically_normal();
-        const auto normalized_path = path.lexically_normal();
-        if (normalized_path == normalized_root)
-            return true;
-        const auto relative =
-            normalized_path.lexically_relative(normalized_root);
         return !relative.empty() && relative != "." &&
-               relative.begin()->string() != "..";
+               *relative.begin() != "..";
     }
 
-    std::optional<std::uint32_t> inherited_identity(
-        const std::filesystem::path& root, const std::filesystem::path& path,
-        std::string_view name)
+    void inherit_identity(const std::filesystem::path& root,
+        const std::filesystem::path& path, std::size_t parent_count,
+        std::optional<std::uint32_t>& owner,
+        std::optional<std::uint32_t>& group)
     {
-        auto current = path.lexically_normal();
-        while (is_within_root(root, current) && current != root) {
-            current = current.parent_path();
-            if (const auto value = numeric_xattr(current, name, true))
-                return value;
+        auto current = path;
+        // The query established containment once. Walk both attributes along
+        // that same parent chain, stopping each independently when found and
+        // never reading the root's parent. Use root itself on the final hop
+        // so relative roots (including ".") retain their correct spelling.
+        while ((!owner || !group) && parent_count != 0U) {
+            current = --parent_count == 0U ? root : current.parent_path();
+            if (!owner)
+                owner = numeric_xattr(
+                    current, "user.hfsfuse.record.owner_id", true);
+            if (!group)
+                group = numeric_xattr(
+                    current, "user.hfsfuse.record.group_id", true);
         }
-        return std::nullopt;
     }
 
     constexpr std::int64_t days_from_civil(
@@ -383,17 +384,22 @@ std::optional<DirectoryEntryMetadata> MetadataProvider::query_directory_entry(
     // Enumeration only needs identity and type. Full attribute queries may
     // walk ancestors and read resource forks; none of that changes these
     // fields.
-    const auto id = catalog_id(root_, path, status, follow_symlink);
+    const auto normalized_root = root_.lexically_normal();
+    const auto normalized_path = path.lexically_normal();
+    const auto is_root = normalized_path == normalized_root;
+    const auto id = catalog_id(root_, path, status, follow_symlink, is_root);
     const auto permanent = !S_ISDIR(status.st_mode) && status.st_nlink > 1
         ? inode_catalog_id(status) : id;
-    if (is_within_root(root_, path))
+    if (is_root ||
+        is_descendant_path(normalized_path.lexically_relative(normalized_root)))
         remember_catalog_path(id, permanent, path);
     return DirectoryEntryMetadata { id, type, permanent };
 }
 
 std::optional<Metadata> MetadataProvider::query(
     const std::filesystem::path& path, bool follow_symlink,
-    bool include_directory_entry_count, int host_descriptor) const
+    bool include_directory_entry_count, int host_descriptor,
+    MetadataQueryFields fields) const
 {
     struct stat status { };
     if ((host_descriptor >= 0 ? ::fstat(host_descriptor, &status)
@@ -401,7 +407,11 @@ std::optional<Metadata> MetadataProvider::query(
                               : ::lstat(path.c_str(), &status)) != 0) {
         return std::nullopt;
     }
-    const auto is_root = path.lexically_normal() == root_.lexically_normal();
+    const auto normalized_root = root_.lexically_normal();
+    const auto normalized_path = path.lexically_normal();
+    const auto is_root = normalized_path == normalized_root;
+    const auto relative = normalized_path.lexically_relative(normalized_root);
+    const auto is_descendant = is_descendant_path(relative);
     Metadata result;
     result.host_path = path;
     result.host_descriptor = host_descriptor;
@@ -415,70 +425,35 @@ std::optional<Metadata> MetadataProvider::query(
     result.mode = numeric_xattr(
         path, "user.hfsfuse.record.file_mode", follow_symlink, host_descriptor)
                       .value_or(static_cast<std::uint32_t>(status.st_mode));
-    if (const auto owner = numeric_xattr(path, "user.hfsfuse.record.owner_id",
-            follow_symlink, host_descriptor))
-        result.owner = *owner;
-    else
-        result.owner =
-            inherited_identity(root_, path, "user.hfsfuse.record.owner_id")
-                .value_or(0);
-    if (const auto group = numeric_xattr(path, "user.hfsfuse.record.group_id",
-            follow_symlink, host_descriptor))
-        result.group = *group;
-    else
-        result.group =
-            inherited_identity(root_, path, "user.hfsfuse.record.group_id")
-                .value_or(0);
+    auto owner = numeric_xattr(path, "user.hfsfuse.record.owner_id",
+        follow_symlink, host_descriptor);
+    auto group = numeric_xattr(path, "user.hfsfuse.record.group_id",
+        follow_symlink, host_descriptor);
+    if ((!owner || !group) && is_descendant)
+        inherit_identity(normalized_root, normalized_path,
+            static_cast<std::size_t>(std::distance(relative.begin(), relative.end())),
+            owner, group);
+    result.owner = owner.value_or(0);
+    result.group = group.value_or(0);
     result.flags = numeric_xattr(
         path, "user.hfsfuse.record.bsd_flags", follow_symlink, host_descriptor)
                        .value_or(0);
-    result.data_protection_class = numeric_xattr(path,
-        "user.hfsfuse.record.protection_class", follow_symlink, host_descriptor)
-                                       .value_or(0);
     result.link_count = static_cast<std::uint32_t>(status.st_nlink);
     // Extracted HFS volumes preserve the guest catalog ID as an xattr. Use
     // that identity for ordinary vnodes; only true hard links need the host
     // inode to share one identity across multiple catalog names.
     const auto hardlinked_file = !result.directory && status.st_nlink > 1;
     result.catalog_id =
-        catalog_id(root_, path, status, follow_symlink, host_descriptor);
+        catalog_id(root_, path, status, follow_symlink, is_root, host_descriptor);
     result.permanent_id = hardlinked_file
         ? inode_catalog_id(status) : result.catalog_id;
-    if (is_within_root(root_, path))
+    if (is_root || is_descendant)
         remember_catalog_path(result.catalog_id, result.permanent_id, path);
-    if (is_root) {
-        result.parent_catalog_id = hfs_root_parent_id;
-    } else {
-        struct stat parent_status { };
-        const auto parent = path.parent_path();
-        result.parent_catalog_id =
-            ::stat(parent.c_str(), &parent_status) == 0
-                ? numeric_xattr(parent, "user.hfsfuse.record.cnid", true)
-                      .value_or(parent == root_
-                                    ? hfs_root_catalog_id
-                                    : inode_catalog_id(parent_status))
-                : hfs_root_catalog_id;
-    }
     result.data_length = S_ISREG(status.st_mode)
                              ? static_cast<std::uint64_t>(status.st_size)
                              : 0;
     result.data_allocation_size =
         static_cast<std::uint64_t>(status.st_blocks) * 512U;
-    const auto sidecar = resource_sidecar(path);
-    std::error_code resource_error;
-    if (std::filesystem::is_regular_file(sidecar, resource_error)) {
-        result.resource_length =
-            std::filesystem::file_size(sidecar, resource_error);
-        result.resource_allocation_size =
-            (result.resource_length + hfs_block_size - 1U) &
-            ~(static_cast<std::uint64_t>(hfs_block_size) - 1U);
-    } else if (const auto fork = read_xattr(path, "user.com.apple.ResourceFork",
-                   follow_symlink, host_descriptor)) {
-        result.resource_length = fork->size();
-        result.resource_allocation_size =
-            (result.resource_length + hfs_block_size - 1U) &
-            ~(static_cast<std::uint64_t>(hfs_block_size) - 1U);
-    }
     result.modification_time =
         Timestamp { static_cast<std::int32_t>(status.st_mtim.tv_sec),
             static_cast<std::int32_t>(status.st_mtim.tv_nsec) };
@@ -495,6 +470,41 @@ std::optional<Metadata> MetadataProvider::query(
                            follow_symlink, host_descriptor)
                            .value_or(std::vector<std::byte> { }))
             .value_or(result.change_time);
+    // stat/stat64 consume only the fields above. Keep vnode index publication,
+    // descriptor identity and host timestamps before skipping extended HFS data.
+    if (fields == MetadataQueryFields::Stat)
+        return result;
+    result.data_protection_class = numeric_xattr(path,
+        "user.hfsfuse.record.protection_class", follow_symlink, host_descriptor)
+                                       .value_or(0);
+    if (is_root) {
+        result.parent_catalog_id = hfs_root_parent_id;
+    } else {
+        struct stat parent_status { };
+        const auto parent = path.parent_path();
+        result.parent_catalog_id =
+            ::stat(parent.c_str(), &parent_status) == 0
+                ? numeric_xattr(parent, "user.hfsfuse.record.cnid", true)
+                      .value_or(parent == root_
+                                    ? hfs_root_catalog_id
+                                    : inode_catalog_id(parent_status))
+                : hfs_root_catalog_id;
+    }
+    const auto sidecar = resource_sidecar(path);
+    std::error_code resource_error;
+    if (std::filesystem::is_regular_file(sidecar, resource_error)) {
+        result.resource_length =
+            std::filesystem::file_size(sidecar, resource_error);
+        result.resource_allocation_size =
+            (result.resource_length + hfs_block_size - 1U) &
+            ~(static_cast<std::uint64_t>(hfs_block_size) - 1U);
+    } else if (const auto fork = read_xattr(path, "user.com.apple.ResourceFork",
+                   follow_symlink, host_descriptor)) {
+        result.resource_length = fork->size();
+        result.resource_allocation_size =
+            (result.resource_length + hfs_block_size - 1U) &
+            ~(static_cast<std::uint64_t>(hfs_block_size) - 1U);
+    }
     result.backup_time =
         parse_hfs_time(read_xattr(path, "user.hfsfuse.record.date_backedup",
                            follow_symlink, host_descriptor)
