@@ -1045,9 +1045,14 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
     auto& record = iterator->second;
     const auto consumed_ticks = charge.usage_ticks;
     record.execution_pending = false;
+    // XNU's thread_timer_delta includes running user and kernel CPU time.
+    // Interactive execution measures that same CPU duration for the quantum;
+    // use it for scheduling pressure too, including translation and HLE work.
+    // Architectural usage/statistics below retain instruction ticks. In
+    // deterministic execution both charges already use instruction ticks.
     if (record.priority_usage_shift && record.info.timeshare) {
         record.info.scheduling_usage =
-            saturating_add(record.info.scheduling_usage, consumed_ticks);
+            saturating_add(record.info.scheduling_usage, charge.quantum_ticks);
     }
     record.info.cpu_usage =
         saturating_add(record.info.cpu_usage, consumed_ticks);
@@ -1056,7 +1061,7 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
         std::min(record.info.remaining_quantum, charge.quantum_ticks);
     if (!record.info.timeshare) {
         record.info.computation_metered =
-            saturating_add(record.info.computation_metered, consumed_ticks);
+            saturating_add(record.info.computation_metered, charge.quantum_ticks);
     }
     if (record.info.remaining_quantum == 0 && !record.info.timeshare &&
         record.info.computation_metered >

@@ -296,8 +296,8 @@ public:
     bool complete_slice(XnuThreadId thread, std::uint64_t consumed_ticks,
         XnuSliceCompletion completion,
         XnuTimeAccounting time_accounting = XnuTimeAccounting::Advance);
-    // Translation and host syscall work can consume the execution quantum
-    // without inflating architectural Guest CPU usage and priority decay.
+    // Interactive scheduling charges running CPU time to the quantum and
+    // priority decay. Guest-visible CPU statistics use instruction ticks.
     bool complete_slice(XnuThreadId thread, XnuSliceCharge charge,
         XnuSliceCompletion completion,
         XnuTimeAccounting time_accounting = XnuTimeAccounting::Advance);
