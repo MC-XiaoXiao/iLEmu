@@ -80,6 +80,7 @@ public:
     void set_traits(Traits traits, bool live_donor_active = false);
     void set_donor(bool donor);
     void set_live_donor_active(bool active);
+    void inherit_traits_from(const TaskImportance& parent);
     void retire();
     void reset_legacy();
     [[nodiscard]] bool receiver() const;

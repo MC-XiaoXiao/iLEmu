@@ -2863,8 +2863,7 @@ void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
                    std::min(limits_.resident_bytes, required_bytes) &&
            !lru_.empty()) {
         const auto victim = lru_.begin();
-        const auto* key = *victim;
-        const auto iterator = artifacts_.find(ResidentKey { key });
+        const auto iterator = artifacts_.find(*victim);
         // A successful native import proves reuse across a cache miss. Give
         // that template one more turn before a stream of first translations
         // evicts it; the existing queue and byte budget remain authoritative.
@@ -2900,10 +2899,11 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
     const bool native_only = artifact->data.native_only();
     if (native_only)
         retention = JitArtifactRetention::Normal;
-    // Resident keys keep their full hash so growth does not hash every retained
-    // artifact again. Include the additional node metadata in the byte budget.
+    // Both map and recency keys retain their full hash. Reuse it during growth,
+    // eviction and second-chance rotation instead of hashing the immutable key
+    // again. Include both additional hash words in the byte budget.
     auto resident_bytes = serialized_bytes +
-        (sizeof(ResidentKey) - sizeof(const JitArtifactKey*));
+        2U * (sizeof(ResidentKey) - sizeof(const JitArtifactKey*));
     if (artifact->data.native_template) {
         const auto native_bytes =
             artifact->data.native_template->MemoryFootprint();
@@ -2942,14 +2942,15 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
     const auto benefit_hits =
         disk != disk_artifacts_.end() ? disk->second.benefit_hits : 0U;
     const bool had_boot_records = boot_lru_begin_ != lru_.end();
+    const ResidentKey resident_key { key_pointer, key_hash };
     const auto lru_position = boot_working_set
-                                  ? lru_.insert(lru_.end(), key_pointer)
-                                  : lru_.insert(boot_lru_begin_, key_pointer);
+                                  ? lru_.insert(lru_.end(), resident_key)
+                                  : lru_.insert(boot_lru_begin_, resident_key);
     if (boot_working_set && !had_boot_records) {
         boot_lru_begin_ = lru_position;
     }
     const auto iterator = artifacts_.try_emplace(
-        ResidentKey { key_pointer, key_hash },
+        resident_key,
         ArtifactRecord { std::move(artifact), resident_bytes, lru_position,
             loaded_from_disk, startup_prefetched, false, benefit_generation,
             benefit_hits, boot_working_set }).first;
@@ -3445,8 +3446,8 @@ std::size_t JitArtifactStore::trim_resident_bytes(
     for (auto iterator = lru_.begin();
         iterator != boot_lru_begin_ && resident_bytes_ > target_bytes;) {
         const auto next = std::next(iterator);
-        const auto* key = *iterator;
-        const auto artifact = artifacts_.find(key);
+        const auto* key = static_cast<const JitArtifactKey*>(*iterator);
+        const auto artifact = artifacts_.find(*iterator);
         if (artifact != artifacts_.end() &&
             !artifact->second.boot_working_set &&
             artifact->second.artifact.use_count() == 1U) {
@@ -4445,7 +4446,7 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
                         pending->second.artifact);
                 }
             };
-            for (const auto* key : lru_)
+            for (const auto& key : lru_)
                 consider(key);
             for (const auto& entry : artifacts_)
                 consider(entry.first);
@@ -4908,7 +4909,7 @@ bool JitArtifactStore::save_full(const std::filesystem::path& path,
                             record.boot_working_set });
                 }
             };
-            for (const auto* key : lru_) {
+            for (const auto& key : lru_) {
                 if (snapshot_cancelled())
                     return false;
                 append_resident_entry(*key);

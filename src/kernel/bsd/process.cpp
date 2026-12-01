@@ -425,8 +425,9 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
             }
-            // This compatibility kernel has no separate Darwin background
-            // thread policy; zero is the native default state.
+            // XNU 2050 queries UT_BACKGROUND_TRAFFIC_MGT here, separately
+            // from the CPU self-background state used by Apple daemons.
+            // Per-thread network traffic management is not installed here.
             priority = 0;
             break;
         case darwin::resource::priority_darwin_process:
@@ -585,6 +586,32 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         return;
     }
     case 96: // setpriority
+        if (shared_state_->darwin_version == DarwinGeneration::Ios6 &&
+            process_.execution_policy->type() == DarwinProcessType::LegacyAppleDaemon &&
+            registers[0] == darwin::resource::priority_darwin_thread) {
+            // XNU 2050 accepts only the calling thread; every value other
+            // than PRIO_DARWIN_BG restores its saved thread importance.
+            if (registers[1] == 0U) {
+                const std::lock_guard lock { shared_state_->mach_mutex };
+                if (shared_state_->processes.at(process_.pid).in_vfork) {
+                    bsd_error(cpu, darwin::error::operation_not_permitted);
+                    return;
+                }
+            }
+            if (registers[1] != 0U || !legacy_daemon_thread_policy_handler_ ||
+                !legacy_daemon_thread_policy_handler_(cpu.processor_id(),
+                    registers[2] == 0x1000U
+                        ? LegacyDaemonThreadAction::Background
+                        : LegacyDaemonThreadAction::Restore, 0)) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+            } else {
+                bsd_success(cpu, 0);
+                if (scheduler_preemption_query_ &&
+                    scheduler_preemption_query_(cpu.processor_id()))
+                    cpu.request_guest_preemption();
+            }
+            return;
+        }
         if (registers[0] != 0 ||
             (registers[1] != 0 && registers[1] != process_.pid)) {
             bsd_error(cpu, bsd_support::invalid_argument);

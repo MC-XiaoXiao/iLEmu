@@ -3590,6 +3590,14 @@ private:
 
     void load_state(Cpu& cpu)
     {
+        // A slot's local monitor and saved exclusive value belong to its last
+        // owner. Clear both on a new owner or migration, including a return to
+        // an older slot whose last owner happens to be this same thread.
+        // Repeated slices on the same binding must retain LDREX/STREX progress.
+        if (callbacks_->current_cpu() != &cpu ||
+            cpu.last_native_execution_slot_ != execution_slot_)
+            clear_exclusive_state();
+        cpu.last_native_execution_slot_ = execution_slot_;
         bind_memory_tables();
         clear_halt();
         jit_->Regs() = cpu.state_.registers;
@@ -5976,6 +5984,7 @@ CpuRunResult Cpu::step(std::size_t execution_slot)
 void Cpu::reset()
 {
     state_ = { };
+    last_native_execution_slot_.reset();
     if (active_executor_) {
         active_executor_->reset_live_state();
     }

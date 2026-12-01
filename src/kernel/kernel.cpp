@@ -3861,7 +3861,9 @@ void CompatibilityKernel::inherit_process_state(
         inherited_type = inherited_policy.importance()->boosted()
             ? DarwinProcessType::InteractiveDaemon : DarwinProcessType::BackgroundDaemon;
     process_.execution_policy->set_spawn_policy(
-        inherited_type, inherited_policy.qos_policy().clamp);
+        inherited_type, inherited_policy.qos_policy().clamp, shared_state_->darwin_version);
+    process_.execution_policy->importance()->inherit_traits_from(
+        *inherited_policy.importance());
     process_.parent_pid = parent.process_.pid;
     process_.pid = child_pid;
     process_.exited = false;

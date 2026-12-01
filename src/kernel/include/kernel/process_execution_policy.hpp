@@ -24,6 +24,9 @@ enum class DarwinProcessRole : std::int32_t {
 enum class DarwinProcessType : std::uint32_t {
     Unspecified, App, TalApp, StandardDaemon, InteractiveDaemon,
     BackgroundDaemon, AdaptiveDaemon,
+    // Pre-QoS embedded apptype bit 1: threads start self-backgrounded,
+    // without imposing the modern background daemon task ceiling.
+    LegacyAppleDaemon,
 };
 
 struct ProcessPriorityProfile {
@@ -50,15 +53,18 @@ public:
     {
         role_.store(role, std::memory_order_relaxed);
     }
-    void set_spawn_policy(DarwinProcessType type, XnuQosTier clamp) noexcept
+    void set_spawn_policy(DarwinProcessType type, XnuQosTier clamp,
+        DarwinVersion version) noexcept
     {
         if (type != DarwinProcessType::Unspecified) {
             type_.store(type, std::memory_order_relaxed);
             using Traits = xnu::ipc::TaskImportance::Traits;
-            const auto traits = [type] {
+            const auto traits = [type, version] {
                 switch (type) {
                 case DarwinProcessType::App:
                 case DarwinProcessType::TalApp:
+                    if (version < DarwinGeneration::Ios8)
+                        return Traits { true, false, false, false };
                     return Traits { false, true, false, true };
                 case DarwinProcessType::StandardDaemon:
                 case DarwinProcessType::InteractiveDaemon:

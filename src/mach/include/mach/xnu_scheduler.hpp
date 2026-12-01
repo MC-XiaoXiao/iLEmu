@@ -248,6 +248,12 @@ public:
     bool set_base_priority(XnuThreadId thread, std::int32_t priority);
     bool set_precedence(XnuThreadId thread, std::int32_t task_priority,
         std::int32_t importance);
+    // XNU 2050 Apple daemons use reversible thread self-backgrounding, not
+    // a task-wide max_priority change. Direct Mach precedence remains valid.
+    bool set_legacy_daemon_background(XnuThreadId thread,
+        std::int32_t task_priority, bool background);
+    bool save_legacy_daemon_importance(XnuThreadId thread,
+        std::int32_t importance);
     bool set_task_priority(XnuThreadId thread, std::int32_t priority);
     bool set_legacy_policy(XnuThreadId thread, bool timeshare,
         std::int32_t task_priority, std::int32_t priority);
@@ -398,6 +404,8 @@ private:
     struct ThreadRecord : mcl::intrusive_list_node<ThreadRecord> {
         XnuThreadSchedulingInfo info;
         std::int32_t importance { };
+        std::int32_t legacy_daemon_saved_importance { };
+        bool legacy_daemon_background { };
         std::int32_t legacy_base_priority { };
         XnuTaskQosPolicy task_qos;
         XnuSchedulerLoad::Bucket load_bucket { XnuSchedulerLoad::Bucket::Fixed };

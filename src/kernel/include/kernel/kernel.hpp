@@ -158,6 +158,11 @@ public:
         std::function<bool(std::uint32_t, std::uint32_t, std::uint32_t, std::int32_t)>;
     using ThreadPolicyHandler = std::function<bool(std::uint32_t,
         std::uint32_t, std::uint32_t, std::span<const std::uint32_t>)>;
+    enum class LegacyDaemonThreadAction { Background, Restore, SaveImportance };
+    // SaveImportance returns false when the thread is no longer backgrounded,
+    // so the caller applies its ordinary scheduling attributes instead.
+    using LegacyDaemonThreadPolicyHandler = std::function<bool(std::size_t,
+        LegacyDaemonThreadAction, std::int32_t)>;
     using ThreadQosOverrideHandler =
         std::function<bool(std::size_t, std::optional<std::int32_t>)>;
     using ThreadUserPromotionHandler = std::function<bool(std::size_t,
@@ -342,6 +347,11 @@ public:
     void set_thread_policy_handler(ThreadPolicyHandler handler)
     {
         thread_policy_handler_ = std::move(handler);
+    }
+    void set_legacy_daemon_thread_policy_handler(
+        LegacyDaemonThreadPolicyHandler handler)
+    {
+        legacy_daemon_thread_policy_handler_ = std::move(handler);
     }
     void set_task_priority_handler(TaskPriorityHandler handler)
     {
@@ -1395,6 +1405,7 @@ private:
     SchedulerRunnableQuery scheduler_runnable_query_;
     LegacyThreadPolicyHandler legacy_thread_policy_handler_;
     ThreadPolicyHandler thread_policy_handler_;
+    LegacyDaemonThreadPolicyHandler legacy_daemon_thread_policy_handler_;
     ThreadQosOverrideHandler thread_qos_override_handler_;
     ThreadUserPromotionHandler thread_user_promotion_handler_;
     TaskPriorityHandler task_priority_handler_;

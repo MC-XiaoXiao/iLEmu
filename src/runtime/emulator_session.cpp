@@ -1696,6 +1696,12 @@ void EmulatorSession::run()
                         runtime_ptr->allocated[index] = false;
                         return std::nullopt;
                     }
+                    if (runtime_ptr->kernel->process().execution_policy->type() ==
+                        DarwinProcessType::LegacyAppleDaemon)
+                        static_cast<void>(scheduler.set_legacy_daemon_background(
+                            { runtime_ptr->kernel->process().pid,
+                                static_cast<std::uint32_t>(index) },
+                            runtime_ptr->kernel->process().thread_base_priority, true));
                     return index;
                 };
                 for (std::size_t index = 1; index < runtime_ptr->cpus->size();
@@ -1947,6 +1953,11 @@ void EmulatorSession::run()
                     static_cast<void>(scheduler.set_requested_qos(
                         { child_pid, 0 }, parent->requested_qos));
             }
+            if (inheritance == CompatibilityKernel::ProcessInheritance::Fork &&
+                child->kernel->process().execution_policy->type() ==
+                    DarwinProcessType::LegacyAppleDaemon)
+                static_cast<void>(scheduler.set_legacy_daemon_background(
+                    { child_pid, 0 }, child->kernel->process().thread_base_priority, true));
             observe_runtime_jit_memory_counted(*child);
             runtime_index.insert(*child);
             runtimes.push_back(std::move(child));
@@ -2023,6 +2034,11 @@ void EmulatorSession::run()
                         scheduler.set_task_qos_policy(child_pid, policy.qos_policy());
                         static_cast<void>(scheduler.set_requested_qos(
                             { child_pid, 0 }, policy.main_thread_qos()));
+                    } else if (child_runtime->kernel->process().execution_policy->type() ==
+                        DarwinProcessType::LegacyAppleDaemon) {
+                        static_cast<void>(scheduler.set_legacy_daemon_background(
+                            { child_pid, 0 }, child_runtime->kernel->process().thread_base_priority,
+                            true));
                     }
                     auto& child_cpu = child_runtime->cpus->cpu(0);
                     child_cpu.reset();
@@ -2209,6 +2225,21 @@ void EmulatorSession::run()
                     : scheduler.promote_user_thread(target,
                         { pid, static_cast<std::uint32_t>(donor) }, token,
                         action == XnuUserPromotionAction::Add);
+            });
+        runtime.kernel->set_legacy_daemon_thread_policy_handler(
+            [runtime_ptr, &scheduler](std::size_t processor,
+                CompatibilityKernel::LegacyDaemonThreadAction action,
+                std::int32_t importance) {
+                const auto& process = runtime_ptr->kernel->process();
+                if (process.execution_policy->type() != DarwinProcessType::LegacyAppleDaemon)
+                    return false;
+                const XnuThreadId thread { process.pid,
+                    static_cast<std::uint32_t>(processor) };
+                if (action == CompatibilityKernel::LegacyDaemonThreadAction::SaveImportance)
+                    return scheduler.save_legacy_daemon_importance(thread, importance);
+                return scheduler.set_legacy_daemon_background(thread,
+                    process.thread_base_priority,
+                    action == CompatibilityKernel::LegacyDaemonThreadAction::Background);
             });
         runtime.kernel->set_thread_policy_handler(
             [runtime_ptr, &runtime_index, &scheduler, guest_ticks_per_second,
@@ -2565,7 +2596,8 @@ void EmulatorSession::run()
                 continue;
             const auto process_id = runtime->kernel->process().pid;
             const auto& policy = *runtime->kernel->process().execution_policy;
-            if (native_thread_qos)
+            if (native_thread_qos || (darwin_version == DarwinGeneration::Ios6 &&
+                    policy.type() == DarwinProcessType::AdaptiveDaemon))
                 scheduler.set_task_qos_policy(process_id, policy.qos_policy());
             if (policy.role() == DarwinProcessRole::FocalUi)
                 foreground_processes.push_back(process_id);
@@ -4596,6 +4628,11 @@ void EmulatorSession::run()
                         scheduler.set_task_qos_policy(process_id, policy.qos_policy());
                         static_cast<void>(scheduler.set_requested_qos(
                             scheduled->thread, policy.main_thread_qos()));
+                    } else if (runtime.kernel->process().execution_policy->type() ==
+                        DarwinProcessType::LegacyAppleDaemon) {
+                        static_cast<void>(scheduler.set_legacy_daemon_background(
+                            scheduled->thread, runtime.kernel->process().thread_base_priority,
+                            true));
                     }
                     guest_execution_policy.forget_process(
                         runtime.kernel->process().pid);

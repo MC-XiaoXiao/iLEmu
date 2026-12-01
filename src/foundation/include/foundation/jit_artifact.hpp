@@ -487,10 +487,11 @@ private:
         std::uint64_t translation_nanoseconds { };
         bool boot_working_set { };
     };
+    class ResidentKey;
     struct ArtifactRecord {
         std::shared_ptr<const BlockArtifact> artifact;
         std::size_t resident_bytes { };
-        std::list<const JitArtifactKey*>::iterator lru_position;
+        std::list<ResidentKey>::iterator lru_position;
         bool loaded_from_disk { };
         bool startup_prefetched { };
         bool startup_prefetch_used { };
@@ -667,8 +668,8 @@ private:
     // Pointer-keyed resident and pending metadata is anchored by the immutable
     // artifact shared_ptr in each value. Their order lists borrow the same key.
     mutable ArtifactMap artifacts_;
-    mutable std::list<const JitArtifactKey*> lru_;
-    mutable std::list<const JitArtifactKey*>::iterator boot_lru_begin_;
+    mutable std::list<ResidentKey> lru_;
+    mutable std::list<ResidentKey>::iterator boot_lru_begin_;
     mutable PendingWritebackMap pending_writebacks_;
     mutable std::list<const JitArtifactKey*> writeback_order_;
     mutable DiskReadFlightMap disk_read_flights_;

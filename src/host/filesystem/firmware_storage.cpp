@@ -173,13 +173,19 @@ void FirmwareStorage::normalize(
     if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))
         throw std::runtime_error(
             "unsupported firmware file type: " + path.string());
+    // Already prepared inodes retain their guest mode. Other attributes
+    // only need to be read when applying an update or migrating permissions.
+    const auto normalized_mode = S_ISDIR(info.st_mode) ? 0700U : 0600U;
+    if (values.empty() && (info.st_mode & 07777U) == normalized_mode &&
+        ::fgetxattr(descriptor, "user.hfsfuse.record.file_mode", nullptr, 0) >= 0)
+        return;
     try {
         const auto existing = read_attributes(path, descriptor);
         for (const auto& [name, value] : existing)
             values.try_emplace(name, value);
         numeric(values, "file_mode", info.st_mode);
-        const auto mode = S_ISDIR(info.st_mode) ? 0700U : 0600U;
-        if ((info.st_mode & 07777U) != mode && ::fchmod(descriptor, mode) != 0)
+        if ((info.st_mode & 07777U) != normalized_mode &&
+            ::fchmod(descriptor, normalized_mode) != 0)
             throw std::system_error(
                 errno, std::generic_category(), path.string());
         for (const auto& [name, value] : existing) {

@@ -40,8 +40,9 @@ namespace {
     // Early ARM libc passes a four-word descriptor. Port actions extend that
     // wire object to six words in the later spawn contract (XNU1228+).
     struct SpawnDescriptorProfile {
+        enum class ProcessTypeEncoding { None, Legacy, Modern };
         bool port_actions;
-        bool process_type;
+        ProcessTypeEncoding process_type;
         bool qos_clamp;
         std::int32_t maximum_role;
         bool persona;
@@ -50,7 +51,10 @@ namespace {
             DarwinVersion version)
         {
             return { version >= DarwinGeneration::IphoneOs2,
-                version >= DarwinGeneration::Ios7,
+                version >= DarwinGeneration::Ios7
+                    ? ProcessTypeEncoding::Modern
+                    : version >= DarwinGeneration::Ios6
+                        ? ProcessTypeEncoding::Legacy : ProcessTypeEncoding::None,
                 version >= DarwinGeneration::Ios8,
                 version >= DarwinGeneration::Ios9
                     ? ProcessPriorityProfile::for_version(version).maximum_role : 0,
@@ -165,13 +169,33 @@ namespace {
         if (*attribute_address != 0U) {
             // New fields are appended to the fixed spawnattr ABI. Short older
             // structures retain their zero defaults, as XNU's copyin does.
-            if (profile.process_type && *attribute_size >= 40U) {
+            if (profile.process_type != SpawnDescriptorProfile::ProcessTypeEncoding::None &&
+                *attribute_size >= 40U) {
                 const auto encoded = memory.read32(*attribute_address + 36U);
                 if (!encoded)
                     return std::nullopt;
-                const auto type = (*encoded & 0xf00U) >> 8U;
-                if (type <= static_cast<std::uint32_t>(DarwinProcessType::AdaptiveDaemon))
-                    result.task.process_type = static_cast<DarwinProcessType>(type);
+                if (profile.process_type == SpawnDescriptorProfile::ProcessTypeEncoding::Modern) {
+                    const auto type = (*encoded & 0xf00U) >> 8U;
+                    if (type <= static_cast<std::uint32_t>(DarwinProcessType::AdaptiveDaemon))
+                        result.task.process_type = static_cast<DarwinProcessType>(type);
+                } else {
+                    // The earlier embedded ABI uses low bits, not the later
+                    // 0xf00 process-type enum. Apple daemons start backgrounded;
+                    // adaptive daemons receive importance from their watchports.
+                    // Zero has no spawn policy: launchd marks interactive jobs
+                    // through the native process-policy donation call instead.
+                    switch (*encoded & 0x7U) {
+                    case 1U:
+                        result.task.process_type = DarwinProcessType::LegacyAppleDaemon;
+                        break;
+                    case 2U:
+                        result.task.process_type = DarwinProcessType::App;
+                        break;
+                    case 4U:
+                        result.task.process_type = DarwinProcessType::AdaptiveDaemon;
+                        break;
+                    }
+                }
             }
             if (profile.qos_clamp && *attribute_size >= 88U) {
                 const auto clamp = memory.read64(*attribute_address + 80U);
@@ -338,7 +362,8 @@ void CompatibilityKernel::apply_spawn_attributes(
         record.effective_gid = persona.effective_gid;
         record.groups = persona.groups;
     }
-    process_.execution_policy->set_spawn_policy(attributes.process_type, attributes.qos_clamp);
+    process_.execution_policy->set_spawn_policy(attributes.process_type,
+        attributes.qos_clamp, shared_state_->darwin_version);
     if (attributes.role)
         process_.execution_policy->set_role(*attributes.role);
     if (attributes.mask)

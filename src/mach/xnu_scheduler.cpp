@@ -598,6 +598,40 @@ bool XnuScheduler::set_precedence(XnuThreadId thread,
     return set_base_priority(thread, priority);
 }
 
+bool XnuScheduler::set_legacy_daemon_background(XnuThreadId thread,
+    std::int32_t task_priority, bool background)
+{
+    const auto iterator = threads_.find(thread);
+    if (iterator == threads_.end())
+        return false;
+    auto& record = iterator->second;
+    if (background) {
+        if (record.legacy_daemon_background)
+            return true;
+        record.legacy_daemon_saved_importance = record.importance;
+        record.legacy_daemon_background = true;
+        return set_precedence(thread, task_priority,
+            std::numeric_limits<std::int32_t>::min());
+    }
+    const auto importance = record.legacy_daemon_saved_importance;
+    record.legacy_daemon_saved_importance = 0;
+    record.legacy_daemon_background = false;
+    return set_precedence(thread, task_priority, importance);
+}
+
+bool XnuScheduler::save_legacy_daemon_importance(XnuThreadId thread,
+    std::int32_t importance)
+{
+    const auto iterator = threads_.find(thread);
+    if (iterator == threads_.end() ||
+        !iterator->second.legacy_daemon_background)
+        return false;
+    // proc_setthread_saved_importance changes only the value to restore;
+    // it neither changes current precedence nor exits self-backgrounding.
+    iterator->second.legacy_daemon_saved_importance = importance;
+    return true;
+}
+
 bool XnuScheduler::set_task_priority(XnuThreadId thread, std::int32_t priority)
 {
     const auto iterator = threads_.find(thread);

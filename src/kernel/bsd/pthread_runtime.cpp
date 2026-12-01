@@ -79,6 +79,35 @@ bool CompatibilityKernel::apply_workqueue_qos_policy(
     std::uint32_t processor, const DarwinWorkqueueItem& item)
 {
     const auto& contract = shared_state_->pthread_contract;
+    if (process_.execution_policy->type() == DarwinProcessType::LegacyAppleDaemon) {
+        // XNU 2050 workqueue_run_one saves the requested precedence while
+        // an Apple daemon worker remains self-backgrounded. On a worker that
+        // has explicitly restored itself, apply the legacy queue policy.
+        static constexpr std::array<std::int32_t, 4> importance {
+            2, 0, -2, INT32_MIN };
+        if (item.priority >= importance.size())
+            return false;
+        const auto previous = pthread_runtime_.worker(processor);
+        if (previous && previous->priority == item.priority)
+            return true;
+        if (!legacy_daemon_thread_policy_handler_)
+            return false;
+        if (legacy_daemon_thread_policy_handler_(processor,
+                LegacyDaemonThreadAction::SaveImportance, importance[item.priority]))
+            return true;
+        if (item.priority == 3U &&
+            !legacy_daemon_thread_policy_handler_(processor,
+                LegacyDaemonThreadAction::Background, 0))
+            return false;
+        const std::array<std::uint32_t, 1> extended { 1U };
+        const std::array<std::uint32_t, 1> precedence {
+            static_cast<std::uint32_t>(importance[item.priority]) };
+        return thread_policy_handler_ &&
+            thread_policy_handler_(process_.pid, processor,
+                darwin::mach::thread_policy::extended_policy, extended) &&
+            thread_policy_handler_(process_.pid, processor,
+                darwin::mach::thread_policy::precedence_policy, precedence);
+    }
     if (!contract.supports_bsdthread_ctl || item.event_manager ||
         item.delivery == DarwinWorkqueueDelivery::WorkItem)
         return true;
@@ -518,13 +547,18 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
             const std::array<std::uint32_t, 1> precedence {
                 static_cast<std::uint32_t>(
                     priority - xnu::scheduler::default_base_priority) };
-            scheduling_applied = thread_policy_handler_ &&
+            // Preserve the 2050 bsdthread_create argument as written: its
+            // saved-importance call precedes the BASEPRI_DEFAULT subtraction.
+            const auto saved = legacy_daemon_thread_policy_handler_ &&
+                legacy_daemon_thread_policy_handler_(created->processor,
+                    LegacyDaemonThreadAction::SaveImportance, priority);
+            scheduling_applied = saved || (thread_policy_handler_ &&
                 thread_policy_handler_(process_.pid,
                     static_cast<std::uint32_t>(created->processor),
                     extended_policy, extended) &&
                 thread_policy_handler_(process_.pid,
                     static_cast<std::uint32_t>(created->processor),
-                    precedence_policy, precedence);
+                    precedence_policy, precedence));
             output_.write("[process] pthread-scheduling pid=" +
                 std::to_string(process_.pid) + " cpu=" +
                 std::to_string(created->processor) + " policy=" +

@@ -13,9 +13,6 @@ bool AddressSpace::prepare_file_access(std::uint32_t address,
     // Preparation observes mapping metadata only. The checked access drains
     // conflicting native leases before reading or writing guest bytes.
     auto lock = metadata_lock();
-    // Preserve the ordinary protection-fault contract without reading a file.
-    if (!range_accessible_locked(address, size, access))
-        return true;
     constexpr std::uint64_t batch_bytes =
         guest_file_read_batch_pages * page_size;
     const auto end = std::uint64_t { address } + size;
@@ -37,6 +34,10 @@ bool AddressSpace::prepare_file_access(std::uint32_t address,
         if (!mapping.cache->needs_file_read(
                 mapping.backing, offset, count, shared))
             continue;
+        // The subsequent guest access checks permissions even for resident pages.
+        // Only an actual page-in needs the whole range checked here, before I/O.
+        if (!range_accessible_locked(address, size, access))
+            return true;
         const auto limit = std::min({ mapping.backing->end_offset,
             mapping.file_offset + mapping.end - entry->first,
             offset + batch_bytes });

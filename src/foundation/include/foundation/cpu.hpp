@@ -288,6 +288,9 @@ private:
     std::size_t processor_id_ { };
     std::shared_ptr<CpuExecutionPool> execution_pool_;
     CpuThreadState state_;
+    // Execution binding only: ARM local exclusive state is not saved in the
+    // thread register context and cannot follow a thread between native slots.
+    std::optional<std::size_t> last_native_execution_slot_;
     JitExecutor* active_executor_ { };
     IndependentCpuExecutor* active_independent_executor_ { };
     SvcHandler svc_handler_;
