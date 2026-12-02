@@ -931,16 +931,12 @@ private:
         std::uint32_t source, std::uint32_t destination);
     [[nodiscard]] std::shared_ptr<bsd::RegularFileOpenDescription>
     ensure_regular_file_open_description(std::uint32_t fd);
-    bool write_guest_stat(std::uint32_t address,
-        const std::filesystem::path& path, bool follow_symlink = true,
-        int host_descriptor = -1);
+    bool write_guest_stat(std::uint32_t address, const hfs::Metadata& metadata);
     bool write_guest_device_stat(
         std::uint32_t address, std::uint32_t minor, bool character_device);
     bool write_guest_kqueue_stat(std::uint32_t address,
         std::uint64_t pending_event_count, bool stat64_layout);
-    bool write_guest_stat64(std::uint32_t address,
-        const std::filesystem::path& path, bool follow_symlink = true,
-        int host_descriptor = -1);
+    bool write_guest_stat64(std::uint32_t address, const hfs::Metadata& metadata);
     bool write_guest_device_stat64(
         std::uint32_t address, std::uint32_t minor, bool character_device);
     bool write_guest_statfs(

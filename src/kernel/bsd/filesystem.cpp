@@ -2032,15 +2032,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             ? (registers[3] & at_symlink_nofollow) == 0U
             : number == 338 || number == 341;
         const auto host = resolve_guest_path(cpu, *path, follow_symlink);
-        std::error_code error;
-        const auto status = follow_symlink
-                                ? std::filesystem::status(host, error)
-                                : std::filesystem::symlink_status(host, error);
-        if (error || status.type() == std::filesystem::file_type::not_found) {
+        const auto metadata = query_hfs_metadata(host, follow_symlink, false, -1,
+            hfs::MetadataQueryFields::Stat);
+        if (!metadata) {
             bsd_error(cpu, darwin::error::no_entry);
             return;
         }
-        if (!write_guest_stat64(stat_address, host, follow_symlink)) {
+        if (!write_guest_stat64(stat_address, *metadata)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
@@ -2115,8 +2113,10 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         const auto description =
             ensure_regular_file_open_description(descriptor);
-        if (!write_guest_stat64(registers[1], found->second, true,
-                description ? description->host_descriptor() : -1)) {
+        const auto metadata = query_hfs_metadata(found->second, true, false,
+            description ? description->host_descriptor() : -1,
+            hfs::MetadataQueryFields::Stat);
+        if (!metadata || !write_guest_stat64(registers[1], *metadata)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
@@ -2182,15 +2182,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         const auto follow_symlink = number == 188;
         const auto host = resolve_guest_path(cpu, *path, follow_symlink);
-        std::error_code error;
-        const auto status = follow_symlink
-                                ? std::filesystem::status(host, error)
-                                : std::filesystem::symlink_status(host, error);
-        if (error || status.type() == std::filesystem::file_type::not_found) {
+        const auto metadata = query_hfs_metadata(host, follow_symlink, false, -1,
+            hfs::MetadataQueryFields::Stat);
+        if (!metadata) {
             bsd_error(cpu, 2);
             return;
         }
-        if (!write_guest_stat(registers[1], host, follow_symlink)) {
+        if (!write_guest_stat(registers[1], *metadata)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
@@ -2253,8 +2251,10 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         const auto description =
             ensure_regular_file_open_description(descriptor);
-        if (!write_guest_stat(registers[1], found->second, true,
-                description ? description->host_descriptor() : -1)) {
+        const auto metadata = query_hfs_metadata(found->second, true, false,
+            description ? description->host_descriptor() : -1,
+            hfs::MetadataQueryFields::Stat);
+        if (!metadata || !write_guest_stat(registers[1], *metadata)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }

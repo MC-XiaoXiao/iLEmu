@@ -4193,7 +4193,7 @@ void CompatibilityKernel::bsd_error(Cpu& cpu, std::uint32_t error)
 }
 
 bool CompatibilityKernel::write_guest_stat(std::uint32_t address,
-    const std::filesystem::path& path, bool follow_symlink, int host_descriptor)
+    const hfs::Metadata& metadata)
 {
     // Darwin 8 32-bit struct stat is 96 bytes. Keep this explicit instead of
     // copying the host struct: field widths and alignment differ by ABI.
@@ -4215,31 +4215,26 @@ bool CompatibilityKernel::write_guest_stat(std::uint32_t address,
         }
     };
 
-    auto metadata =
-        query_hfs_metadata(path, follow_symlink, false, host_descriptor,
-            hfs::MetadataQueryFields::Stat);
-    if (!metadata)
-        return false;
     put32(0, root_disk_device); // st_dev
-    put32(4, metadata->permanent_id); // st_ino
-    put16(8, static_cast<std::uint16_t>(metadata->mode)); // st_mode
-    put16(10, static_cast<std::uint16_t>(std::min(metadata->link_count,
+    put32(4, metadata.permanent_id); // st_ino
+    put16(8, static_cast<std::uint16_t>(metadata.mode)); // st_mode
+    put16(10, static_cast<std::uint16_t>(std::min(metadata.link_count,
                   static_cast<std::uint32_t>(
                       std::numeric_limits<std::uint16_t>::max()))));
-    put32(12, metadata->owner); // st_uid
-    put32(16, metadata->group); // st_gid
+    put32(12, metadata.owner); // st_uid
+    put32(16, metadata.group); // st_gid
     put32(20, 0); // st_rdev
-    put32(24, static_cast<std::uint32_t>(metadata->access_time.seconds));
-    put32(28, static_cast<std::uint32_t>(metadata->access_time.nanoseconds));
-    put32(32, static_cast<std::uint32_t>(metadata->modification_time.seconds));
+    put32(24, static_cast<std::uint32_t>(metadata.access_time.seconds));
+    put32(28, static_cast<std::uint32_t>(metadata.access_time.nanoseconds));
+    put32(32, static_cast<std::uint32_t>(metadata.modification_time.seconds));
     put32(36,
-        static_cast<std::uint32_t>(metadata->modification_time.nanoseconds));
-    put32(40, static_cast<std::uint32_t>(metadata->change_time.seconds));
-    put32(44, static_cast<std::uint32_t>(metadata->change_time.nanoseconds));
-    put64(48, metadata->data_length); // st_size
-    put64(56, (metadata->data_allocation_size + 511U) / 512U); // st_blocks
+        static_cast<std::uint32_t>(metadata.modification_time.nanoseconds));
+    put32(40, static_cast<std::uint32_t>(metadata.change_time.seconds));
+    put32(44, static_cast<std::uint32_t>(metadata.change_time.nanoseconds));
+    put64(48, metadata.data_length); // st_size
+    put64(56, (metadata.data_allocation_size + 511U) / 512U); // st_blocks
     put32(64, AddressSpace::page_size); // st_blksize
-    put32(68, metadata->flags); // st_flags
+    put32(68, metadata.flags); // st_flags
     return memory_.copy_in(address, bytes);
 }
 
@@ -4305,7 +4300,7 @@ bool CompatibilityKernel::write_guest_kqueue_stat(std::uint32_t address,
 }
 
 bool CompatibilityKernel::write_guest_stat64(std::uint32_t address,
-    const std::filesystem::path& path, bool follow_symlink, int host_descriptor)
+    const hfs::Metadata& metadata)
 {
     // Darwin 9 ARM32 struct stat64 keeps 64-bit inode, size, block count, and
     // qspare fields, while time_t/long timespec members remain 32-bit and
@@ -4332,29 +4327,24 @@ bool CompatibilityKernel::write_guest_stat64(std::uint32_t address,
         put32(offset + 4U, static_cast<std::uint32_t>(timestamp.nanoseconds));
     };
 
-    auto metadata =
-        query_hfs_metadata(path, follow_symlink, false, host_descriptor,
-            hfs::MetadataQueryFields::Stat);
-    if (!metadata)
-        return false;
 
     put32(0, root_disk_device); // st_dev
-    put16(4, static_cast<std::uint16_t>(metadata->mode)); // st_mode
-    put16(6, static_cast<std::uint16_t>(std::min(metadata->link_count,
+    put16(4, static_cast<std::uint16_t>(metadata.mode)); // st_mode
+    put16(6, static_cast<std::uint16_t>(std::min(metadata.link_count,
                  static_cast<std::uint32_t>(
                      std::numeric_limits<std::uint16_t>::max()))));
-    put64(8, metadata->permanent_id); // st_ino
-    put32(16, metadata->owner);
-    put32(20, metadata->group);
+    put64(8, metadata.permanent_id); // st_ino
+    put32(16, metadata.owner);
+    put32(20, metadata.group);
     put32(24, 0); // st_rdev
-    put_time(28, metadata->access_time);
-    put_time(36, metadata->modification_time);
-    put_time(44, metadata->change_time);
-    put_time(52, metadata->creation_time);
-    put64(60, metadata->data_length);
-    put64(68, (metadata->data_allocation_size + 511U) / 512U);
+    put_time(28, metadata.access_time);
+    put_time(36, metadata.modification_time);
+    put_time(44, metadata.change_time);
+    put_time(52, metadata.creation_time);
+    put64(60, metadata.data_length);
+    put64(68, (metadata.data_allocation_size + 511U) / 512U);
     put32(76, AddressSpace::page_size);
-    put32(80, metadata->flags);
+    put32(80, metadata.flags);
     return memory_.copy_in(address, bytes);
 }
 
