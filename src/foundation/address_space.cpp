@@ -1623,6 +1623,7 @@ std::optional<std::vector<std::byte>> AddressSpace::read_bytes(
                 return std::nullopt;
             }
             if (!range_needs_file_fault_locked(address, size)) {
+                // Unmaterialized anonymous pages retain the vector's initial zeros.
                 std::vector<std::byte> result(size);
                 std::size_t copied = 0;
                 while (copied < size) {
@@ -1637,10 +1638,6 @@ std::optional<std::vector<std::byte>> AddressSpace::read_bytes(
                             chunk,
                             result.begin() +
                                 static_cast<std::ptrdiff_t>(copied));
-                    } else {
-                        std::fill_n(result.begin() +
-                                        static_cast<std::ptrdiff_t>(copied),
-                            chunk, std::byte { });
                     }
                     copied += chunk;
                 }
