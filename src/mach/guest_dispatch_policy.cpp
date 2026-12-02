@@ -277,14 +277,17 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
             GuestDispatchReason::IpcDependency);
     }
 
-    if (!observation.active_process && input_target_burst_ == 0U) {
+    if (!observation.active_process && input_target_burst_ == 0U &&
+        (observation.foreground_transition_process ||
+            observation.interaction_generation != 0U)) {
         if (!realtime_burst_deadline_)
             realtime_burst_deadline_ =
                 observation.now + realtime_burst_period_;
         if (observation.now >= *realtime_burst_deadline_) {
             // Native resume can wait for service workers after the display
             // callback lease expires. Keep handoff fairness until firmware
-            // establishes foreground ownership, even without a realtime hint.
+            // establishes foreground ownership. Before the first input or app
+            // launch, ordinary boot services follow the Guest run queues.
             realtime_burst_deadline_.reset();
             const auto dependency = scheduler.oldest_runnable_thread_except();
             return direct(dependency, dependency

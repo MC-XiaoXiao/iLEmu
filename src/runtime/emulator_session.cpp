@@ -3023,7 +3023,7 @@ void EmulatorSession::run()
         }
     };
     auto last_interactive_host_activity = std::chrono::steady_clock::now();
-    std::uint64_t interaction_generation { 1U };
+    std::uint64_t interaction_generation { };
     std::optional<std::uint32_t> input_receiver_process;
     const auto note_interactive_host_activity = [&]() {
         last_interactive_host_activity = std::chrono::steady_clock::now();
