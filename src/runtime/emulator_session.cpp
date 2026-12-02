@@ -4321,13 +4321,21 @@ void EmulatorSession::run()
             }
         }
 
-        const auto parallel_guest_batch =
-            prepared_slices.size() > 1U &&
-            std::none_of(prepared_slices.begin(), prepared_slices.end(),
-                [&guest_parallelism_policy](const auto& prepared) {
-                    return guest_parallelism_policy.should_serialize(
-                        prepared.scheduled.thread);
-                });
+        const auto serial_lanes = std::count_if(prepared_slices.begin(),
+            prepared_slices.end(), [&](const auto& prepared) {
+                return guest_parallelism_policy.should_serialize(
+                    prepared.scheduled.thread);
+            });
+        // Keep two parallel candidates running together when a third VM
+        // prefers serial execution. Its first SVC still asks both peers to
+        // cooperate before the ordered kernel commit.
+        const auto mixed_parallel_batch = prepared_slices.size() == 3U &&
+            serial_lanes == 1 &&
+            prepared_slices[0].runtime->memory != prepared_slices[1].runtime->memory &&
+            prepared_slices[0].runtime->memory != prepared_slices[2].runtime->memory &&
+            prepared_slices[1].runtime->memory != prepared_slices[2].runtime->memory;
+        const auto parallel_guest_batch = prepared_slices.size() > 1U &&
+            (serial_lanes == 0 || mixed_parallel_batch);
         if (parallel_guest_batch) {
             // A nearly exhausted Guest quantum must not leave its lane idle
             // for a full peer quantum before the kernel commit window closes.
