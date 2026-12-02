@@ -61,6 +61,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -549,19 +550,24 @@ void EmulatorSession::run()
     std::mutex host_activity_mutex;
     std::condition_variable host_activity_changed;
     std::uint64_t host_activity_generation = 1;
+    enum class HostWait { None, Display, Control, Condition };
+    auto host_wait = HostWait::None;
     const auto host_completion_wake = [&host_activity_mutex, &host_activity_changed,
-        &host_activity_generation, display = display_presenter.get(), control = live_control.get(),
+        &host_activity_generation, &host_wait, display = display_presenter.get(), control = live_control.get(),
             execution = guest_execution_coordinator.get()] {
+            HostWait waiting;
             {
                 std::lock_guard lock { host_activity_mutex };
                 ++host_activity_generation;
+                waiting = std::exchange(host_wait, HostWait::None);
             }
-            host_activity_changed.notify_all();
             execution->notify_host_completion();
-            if (display)
+            if (waiting == HostWait::Display)
                 display->wake_event_wait();
-            if (control)
+            else if (waiting == HostWait::Control)
                 control->wake_event_wait();
+            else if (waiting == HostWait::Condition)
+                host_activity_changed.notify_one();
         };
     set_gles_completion_wake(host_completion_wake);
     HostSocketEvents::instance().set_wake(host_completion_wake);
@@ -2460,31 +2466,33 @@ void EmulatorSession::run()
         const auto waitable_window_session =
             display_presenter && (!live_control || live_control->closed()) &&
             !gdb_server;
-        // Native wake events are level retained by SDL/the control pipe. A
-        // completion before this comparison returns immediately; one after it
-        // interrupts the impending wait, including before wait entry.
-        {
-            std::lock_guard lock { host_activity_mutex };
-            if (host_activity_generation != activity_generation)
-                return;
-        }
-        if (waitable_window_session) {
-            static_cast<void>(display_presenter->wait_for_event(delay));
-            return;
-        }
-        if (display_presenter) {
+        if (!waitable_window_session && display_presenter) {
             delay = std::min(
                 delay, std::chrono::duration_cast<std::chrono::nanoseconds>(
                            host_event_poll_fallback));
         }
-        if (live_control && !live_control->closed()) {
+        // Arm only the adapter that is about to sleep. SDL and the control
+        // pipe retain a wake delivered between unlocking and wait entry.
+        std::unique_lock lock { host_activity_mutex };
+        if (host_activity_generation != activity_generation)
+            return;
+        if (waitable_window_session) {
+            host_wait = HostWait::Display;
+            lock.unlock();
+            static_cast<void>(display_presenter->wait_for_event(delay));
+            lock.lock();
+        } else if (live_control && !live_control->closed()) {
+            host_wait = HostWait::Control;
+            lock.unlock();
             live_control->wait_for(delay);
+            lock.lock();
         } else {
-            std::unique_lock lock { host_activity_mutex };
+            host_wait = HostWait::Condition;
             host_activity_changed.wait_for(lock, delay, [&] {
                 return host_activity_generation != activity_generation;
             });
         }
+        host_wait = HostWait::None;
     };
     std::optional<std::string> display_performance_window;
     const auto native_code_map_output =
