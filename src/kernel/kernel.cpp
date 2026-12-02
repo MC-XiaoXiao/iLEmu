@@ -2014,9 +2014,18 @@ void CompatibilityKernel::pending_event_poll_candidates(
         }
     }
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Cache);
-    const auto graphics_generation = gles_completion_generation();
+    if (pending_event_processors_.empty()) {
+        // Workqueue redrive still needs its producer generations. The next
+        // parked thread will build a fresh readiness and deadline snapshot.
+        pending_event_poll_io_generation_ = io_generation;
+        pending_event_poll_mach_generation_ = mach_generation;
+        pending_event_poll_observed_ = false;
+        pending_event_mach_snapshot_valid_ = false;
+        return;
+    }
     // Host graphics waits park HLE calls. Unrelated processes keep their own
     // Mach/I/O generations and deadlines instead of walking every waiter.
+    const auto graphics_generation = gles_completion_generation();
     const auto graphics_changed =
         graphics_generation != pending_graphics_generation_ &&
         userland_hle_.has_pending_calls();
