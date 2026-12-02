@@ -1397,6 +1397,8 @@ void EmulatorSession::run()
     initial->kernel->set_process_image(process.executable_path,
         process.executable.code_signature_entitlements(),
         &process.dynamic_linker, &process.executable);
+    initial->kernel->install_loaded_image_hle(initial->cpus->cpu(0),
+        std::make_shared<MachOImage>(std::move(process.dynamic_linker)));
     precompile_startup_profile(*initial, process.executable_path);
     observe_runtime_jit_memory_counted(*initial);
     initial->kernel->enqueue_baseband_input(baseband_input);
@@ -2054,8 +2056,10 @@ void EmulatorSession::run()
                                                : JitCodeCacheClass::Background);
                     assign_jit_process_profile(*child_runtime, loaded,
                         precompile_phase_for_lifecycle(interactive_activation));
-                    child_runtime->kernel->install_main_image_hle(
+                    child_runtime->kernel->install_loaded_image_hle(
                         child_cpu, std::make_shared<MachOImage>(std::move(loaded.executable)));
+                    child_runtime->kernel->install_loaded_image_hle(
+                        child_cpu, std::make_shared<MachOImage>(std::move(loaded.dynamic_linker)));
                     precompile_startup_profile(
                         *child_runtime, loaded.executable_path);
                     observe_runtime_jit_memory_counted(*child_runtime);
@@ -4621,8 +4625,10 @@ void EmulatorSession::run()
                             : JitCodeCacheClass::Background);
                     assign_jit_process_profile(runtime, loaded,
                         precompile_phase_for_lifecycle(interactive_activation));
-                    runtime.kernel->install_main_image_hle(
+                    runtime.kernel->install_loaded_image_hle(
                         exec_cpu, std::make_shared<MachOImage>(std::move(loaded.executable)));
+                    runtime.kernel->install_loaded_image_hle(
+                        exec_cpu, std::make_shared<MachOImage>(std::move(loaded.dynamic_linker)));
                     precompile_startup_profile(runtime, loaded.executable_path);
                     observe_runtime_jit_memory_counted(runtime);
                     runtime.activate_image_epoch(image_epoch);

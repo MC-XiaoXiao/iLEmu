@@ -560,7 +560,7 @@ public:
         std::size_t parent_processor = 0);
     void prepare_exec(std::size_t processor_id);
     void apply_spawn_attributes(const SpawnAttributes& attributes);
-    void install_main_image_hle(
+    void install_loaded_image_hle(
         Cpu& cpu, std::shared_ptr<const MachOImage> image);
     void set_process_image(std::string_view guest_path,
         std::span<const std::byte> code_signature_entitlements = { },

@@ -55,6 +55,7 @@
 #include "kernel/mach_thread_policy_abi.hpp"
 #include "foundation/macho.hpp"
 #include "foundation/memory_routine_hle.hpp"
+#include "foundation/dyld_cache_lookup_hle.hpp"
 #include "kernel/mbx_connect_hle.hpp"
 #include "mach/mig_wire_abi.hpp"
 #include "kernel/offline_serial_device.hpp"
@@ -630,6 +631,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         register_vimage_tent_hle(userland_hle_);
     }
     register_memory_routine_hle(userland_hle_, architecture);
+    register_dyld_cache_lookup_hle(userland_hle_, architecture,
+        [this] { return dyld_shared_cache_; });
     register_unicode_search_hle(userland_hle_, architecture);
     register_mbx_connect_hle(userland_hle_);
     userland_hle_.register_function(
@@ -1495,7 +1498,7 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
     return installed;
 }
 
-void CompatibilityKernel::install_main_image_hle(
+void CompatibilityKernel::install_loaded_image_hle(
     Cpu& cpu, std::shared_ptr<const MachOImage> image)
 {
     for (const auto& segment : image->segments()) {

@@ -67,6 +67,7 @@ add_library(ilemu_foundation STATIC
     jit_work_scheduler.cpp
     macho.cpp
     firmware_routine.cpp
+    dyld_cache_lookup_hle.cpp
     memory_routine_hle.cpp
     output.cpp
     performance.cpp
