@@ -1008,7 +1008,7 @@ public:
                     artifact.data.translation_nanoseconds;
                 const auto confidence =
                     artifact.data.translation_nanoseconds != 0U &&
-                            !artifact.data.code_dependencies.empty()
+                            artifact.data.code_dependency_count() != 0U
                         ? static_cast<std::uint8_t>(100U)
                         : static_cast<std::uint8_t>(0U);
                 if (!artifact_store_->admit_demand_artifact(
@@ -1339,8 +1339,18 @@ private:
     [[nodiscard]] bool dependencies_match(
         const BlockArtifact& artifact) const noexcept
     {
-        if (artifact.data.code_dependencies.empty())
+        if (artifact.data.implicit_native_page_dependency) {
+            const auto page = artifact.key.guest_pc & ~(AddressSpace::page_size - 1U);
+            // Revalidate the entire live page; a key lookup is not proof of
+            // current residency, permissions, COW state or mapping identity.
+            const auto current = memory_.executable_backing_identity(
+                page, AddressSpace::page_size, ExecutableBackingResidency::Resident);
+            if (!current || current->content != artifact.key.content_identity ||
+                current->layout != artifact.key.layout_identity)
+                return false;
+        } else if (artifact.data.code_dependencies.empty()) {
             return false;
+        }
         for (const auto& dependency : artifact.data.code_dependencies) {
             const auto current = memory_.executable_backing_identity(
                 dependency.address, dependency.size,
@@ -2075,23 +2085,33 @@ private:
             if (constant_dependency_failed_)
                 return false;
 
+            const bool native_capture = !portable_generation_location_ &&
+                !explicit_artifact_publication_ && produced_native_template_ &&
+                produced_native_template_->LocationDescriptor() == location_descriptor;
+            const bool compact_primary_page = native_capture &&
+                translation_code_pages_.size() == 1U &&
+                translation_constant_dependencies_.empty() &&
+                translation_code_pages_.front() ==
+                    (key->guest_pc & ~(AddressSpace::page_size - 1U));
             JitArtifactData data;
-            data.code_dependencies.reserve(translation_code_pages_.size());
+            if (!compact_primary_page)
+                data.code_dependencies.reserve(translation_code_pages_.size());
             for (const auto page : translation_code_pages_) {
                 const auto dependency = memory_.executable_backing_identity(
                     page, AddressSpace::page_size);
                 if (!dependency)
                     return false;
-                data.code_dependencies.push_back(
-                    JitCodeDependency { page, AddressSpace::page_size,
-                        dependency->content, dependency->layout });
+                if (compact_primary_page && dependency->content == key->content_identity &&
+                    dependency->layout == key->layout_identity) {
+                    data.implicit_native_page_dependency = true;
+                } else {
+                    data.code_dependencies.push_back(
+                        JitCodeDependency { page, AddressSpace::page_size,
+                            dependency->content, dependency->layout });
+                }
             }
             data.constant_dependencies = translation_constant_dependencies_;
-            if (!portable_generation_location_ &&
-                !explicit_artifact_publication_ &&
-                produced_native_template_ &&
-                produced_native_template_->LocationDescriptor() ==
-                    location_descriptor) {
+            if (native_capture) {
                 data.native_template = std::move(produced_native_template_);
             } else if (optimized_block != nullptr) {
                 const auto serialized = serialize_dynarmic_ir(*optimized_block);

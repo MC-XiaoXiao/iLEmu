@@ -898,6 +898,10 @@ namespace {
     [[nodiscard]] std::optional<std::size_t> serialized_artifact_bytes(
         const JitArtifactData& data)
     {
+        if (data.implicit_native_page_dependency &&
+            (!data.native_only() || !data.code_dependencies.empty() ||
+                !data.constant_dependencies.empty()))
+            return std::nullopt;
         return serialized_artifact_bytes(data.normalized_ir.size(),
             data.relocation_targets.size(), data.exit_locations.size(),
             data.code_dependencies.size(), data.constant_dependencies.size());

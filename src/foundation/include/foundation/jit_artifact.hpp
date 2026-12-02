@@ -120,19 +120,26 @@ struct JitArtifactData {
     std::vector<std::uint64_t> relocation_targets;
     std::vector<std::uint64_t> exit_locations;
     std::uint32_t instruction_count { };
+    // Native-only, one complete primary page with both identities equal to
+    // the key. No dependency vector or persistent-format field is needed.
+    bool implicit_native_page_dependency { };
     // Translation timing is advisory metadata. It is useful for deciding
     // whether an entry was produced by a real translation rather than a
     // speculative profile hint, but it does not participate in executable
     // artifact identity.
     std::uint64_t translation_nanoseconds { };
     // Every executable page observed by Dynarmic while translating the block.
-    // Empty dependencies are not importable by the CPU integration.
+    // Empty explicit dependencies require the native-only implicit-page flag.
     std::vector<JitCodeDependency> code_dependencies;
     // Read-only values folded by Dynarmic's constant-memory pass.
     std::vector<JitConstantDependency> constant_dependencies;
     // Process-local reuse only. Native-only entries are budgeted by this store
     // but never enter writeback, journals, or snapshots.
     std::shared_ptr<const Dynarmic::A32::NativeCodeTemplate> native_template;
+    [[nodiscard]] std::size_t code_dependency_count() const noexcept
+    {
+        return code_dependencies.size() + (implicit_native_page_dependency ? 1U : 0U);
+    }
     [[nodiscard]] bool native_only() const noexcept
     {
         return native_template != nullptr && normalized_ir.empty();
