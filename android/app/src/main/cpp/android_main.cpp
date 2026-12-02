@@ -5,6 +5,7 @@
 #include "android_sensors.hpp"
 #include "app/android_touch_timing.hpp"
 #include "app/command_line.hpp"
+#include "foundation/jit_artifact.hpp"
 
 #include <SDL.h>
 #include <SDL_system.h>
@@ -78,7 +79,20 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_prepare(
         return JNI_FALSE;
     stop_requested.store(false);
     ilemu::android_sensors()->reset();
+    ilemu::JitArtifactStore::begin_native_session_retention();
     return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_xxiao_ilemu_NativeBridge_suspendNativeSessionRetention(JNIEnv*, jobject)
+{
+    ilemu::JitArtifactStore::suspend_native_session_retention();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_xxiao_ilemu_NativeBridge_reclaimNativeSessionRetention(JNIEnv*, jobject)
+{
+    ilemu::JitArtifactStore::reclaim_native_session_retention();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_command(
@@ -135,7 +149,13 @@ extern "C" int SDL_main(int argc, char** argv)
     if (running.exchange(true))
         return 1;
     struct RunningGuard {
-        ~RunningGuard() { running.store(false); }
+        ~RunningGuard()
+        {
+            // Drain a pressure-invalidated pool if queued host work was
+            // cancelled during shutdown. A valid warm pool is left intact.
+            ilemu::JitArtifactStore::reclaim_native_session_retention();
+            running.store(false);
+        }
     } guard;
     try {
         const auto* storage = SDL_AndroidGetInternalStoragePath();

@@ -110,6 +110,32 @@
 namespace ilemu {
 using namespace runtime_detail;
 namespace {
+#if defined(__ANDROID__)
+    [[nodiscard]] std::size_t native_session_retention_budget(
+        const HostMemoryBudgetSnapshot& memory,
+        std::optional<std::size_t> configured_jit_budget,
+        std::size_t artifact_budget)
+    {
+        constexpr std::uint64_t mib = 1024U * 1024U;
+        const auto limit = effective_host_memory_limit(memory);
+        if (!limit || *limit < 4096U * mib ||
+            host_memory_pressure_level(memory) !=
+                HostMemoryPressureLevel::Normal)
+            return 0U;
+        // Use stable resource limits for capacity. Available/RSS already
+        // include the previous warm pool; subtracting them again on each boot
+        // would steadily shrink that same pool. Live pressure remains a veto.
+        // Respect a smaller artifact cache configuration without allowing
+        // multiplication of a user-supplied size to overflow the cap.
+        auto bytes = std::min<std::uint64_t>(artifact_budget, 128U * mib) * 3U;
+        if (configured_jit_budget)
+            bytes = std::min(bytes,
+                static_cast<std::uint64_t>(*configured_jit_budget) / 2U);
+        return bytes < 64U * mib ? 0U
+                                : static_cast<std::size_t>(bytes / mib * mib);
+    }
+#endif
+
     // CPU run intervals exclude the serial host work between execution windows.
     // Retain exceptional gaps even when the bounded per-source table rolls over.
     class SerialPhaseDiagnostics {
@@ -769,6 +795,11 @@ void EmulatorSession::run()
     }
     JitArtifactLimits jit_artifact_limits;
     jit_artifact_limits.resident_bytes = options.artifact_memory_bytes;
+#if defined(__ANDROID__)
+    jit_artifact_limits.native_session_bytes =
+        native_session_retention_budget(initial_host_memory,
+            options.jit_cache_budget_bytes, options.artifact_memory_bytes);
+#endif
     constexpr auto minimum_artifact_free_bytes =
         std::uintmax_t { 128U } * 1024U * 1024U;
     constexpr auto maximum_artifact_disk_bytes =
@@ -811,6 +842,11 @@ void EmulatorSession::run()
         " filesystem=" +
         (artifact_filesystem.empty() ? std::string { "unavailable" }
                                      : artifact_filesystem.string()));
+#if defined(__ANDROID__)
+    output.line("[jit-artifact] native-session-mib=" +
+        std::to_string(jit_artifact_limits.native_session_bytes /
+            bytes_per_mebibyte));
+#endif
     auto jit_artifacts = std::make_shared<JitArtifactStore>(
         host_cache / "jit-artifacts.bin", jit_artifact_limits);
     std::shared_ptr<HostWorkToken> artifact_compaction_task;
@@ -2424,6 +2460,10 @@ void EmulatorSession::run()
     bool jit_cache_pressure =
         host_memory_is_pressured(latest_host_memory_budget);
     bool pressure_reclamation_applied { };
+#if defined(__ANDROID__)
+    bool native_retention_pressure_applied { };
+    bool native_retention_reclaim_pending { };
+#endif
     const auto wait_for_host_activity = [&](std::chrono::nanoseconds delay,
                                             bool idle_batch = false) {
         // Sample before the serial readiness scan, not after it. Headless
@@ -4935,6 +4975,23 @@ void EmulatorSession::run()
             latest_host_memory_budget = host.memory_budget_snapshot();
             const auto memory_pressured =
                 host_memory_is_pressured(latest_host_memory_budget);
+#if defined(__ANDROID__)
+            if (memory_pressured && !native_retention_pressure_applied) {
+                JitArtifactStore::suspend_native_session_retention();
+                native_retention_reclaim_pending = true;
+            }
+            native_retention_pressure_applied = memory_pressured;
+            if (native_retention_reclaim_pending) {
+                // Immutable, unexecuted templates can be dropped while Guest
+                // tasks are runnable; existing active-JIT reclamation keeps
+                // its separate idle/quiescence requirements below.
+                if (host_resources.submit(HostWorkKind::Maintenance,
+                        std::nullopt, [] {
+                            JitArtifactStore::reclaim_native_session_retention();
+                        }))
+                    native_retention_reclaim_pending = false;
+            }
+#endif
             jit_code_cache_governor.set_pressure_limited(memory_pressured);
             for (const auto& runtime : runtimes) {
                 if (runtime->jit_cache_reservation &&

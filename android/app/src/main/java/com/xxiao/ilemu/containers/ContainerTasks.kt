@@ -13,6 +13,10 @@ internal object ContainerTasks {
     fun reserve(id: String): Boolean = busy.add(id)
     fun release(id: String) { busy.remove(id) }
 
+    fun reclaimNativeSessionMemory() {
+        executor.execute { NativeBridge.reclaimNativeSessionRetention() }
+    }
+
     fun run(id: String, operation: () -> Unit, completed: (Throwable?) -> Unit) {
         check(reserve(id)) { "容器正在使用中" }
         executor.execute {
