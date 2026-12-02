@@ -2028,12 +2028,14 @@ private:
     }
 
     [[nodiscard]] std::optional<JitArtifactKey> make_artifact_key(
-        std::uint64_t location_descriptor) const noexcept
+        std::uint64_t location_descriptor, bool full_primary_page = false) const noexcept
     {
         try {
             const auto pc = static_cast<std::uint32_t>(location_descriptor);
             const auto backing = memory_.executable_backing_identity(
-                pc & ~std::uint32_t { 3 }, sizeof(std::uint32_t));
+                full_primary_page ? pc & ~(AddressSpace::page_size - 1U)
+                                  : pc & ~std::uint32_t { 3 },
+                full_primary_page ? AddressSpace::page_size : sizeof(std::uint32_t));
             if (!backing)
                 return std::nullopt;
 
@@ -2077,9 +2079,6 @@ private:
         try {
             const auto* translation_block = translation_block_;
             translation_block_ = nullptr;
-            auto key = make_artifact_key(location_descriptor);
-            if (!key)
-                return false;
             if (translation_code_pages_.empty())
                 return false;
             if (constant_dependency_failed_)
@@ -2092,19 +2091,24 @@ private:
                 translation_code_pages_.size() == 1U &&
                 translation_constant_dependencies_.empty() &&
                 translation_code_pages_.front() ==
-                    (key->guest_pc & ~(AddressSpace::page_size - 1U));
+                    (static_cast<std::uint32_t>(location_descriptor) &
+                        ~(AddressSpace::page_size - 1U));
+            // A single-page identity has the same digest for the aligned PC
+            // word and the full page. Query the complete dependency once here;
+            // imports still revalidate the entire live resident page.
+            auto key = make_artifact_key(location_descriptor, compact_primary_page);
+            if (!key)
+                return false;
             JitArtifactData data;
-            if (!compact_primary_page)
+            if (compact_primary_page) {
+                data.implicit_native_page_dependency = true;
+            } else {
                 data.code_dependencies.reserve(translation_code_pages_.size());
-            for (const auto page : translation_code_pages_) {
-                const auto dependency = memory_.executable_backing_identity(
-                    page, AddressSpace::page_size);
-                if (!dependency)
-                    return false;
-                if (compact_primary_page && dependency->content == key->content_identity &&
-                    dependency->layout == key->layout_identity) {
-                    data.implicit_native_page_dependency = true;
-                } else {
+                for (const auto page : translation_code_pages_) {
+                    const auto dependency = memory_.executable_backing_identity(
+                        page, AddressSpace::page_size);
+                    if (!dependency)
+                        return false;
                     data.code_dependencies.push_back(
                         JitCodeDependency { page, AddressSpace::page_size,
                             dependency->content, dependency->layout });
