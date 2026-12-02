@@ -2763,6 +2763,75 @@ AddressSpace::executable_backing_identity(
         sha256(layout_material) };
 }
 
+bool AddressSpace::matches_immutable_file_data(std::uint32_t base,
+    std::span<const ImmutableFileDataRange> ranges,
+    const ImmutableFileView& source) const
+{
+    if (ranges.empty() || base % page_size != 0U)
+        return false;
+    auto lock = metadata_lock();
+    auto mapping = file_mappings_.end();
+    std::uint64_t previous_end = 0;
+    std::uint64_t previous_page = std::uint64_t { 1 } << 32U;
+    const Page* page = nullptr;
+    const auto required = permission_bits(MemoryPermission::Read | MemoryPermission::Execute);
+    for (const auto& data : ranges) {
+        const auto end = std::uint64_t { data.offset } + data.size;
+        if (data.size == 0U || data.offset < previous_end ||
+            end > source.size() || end > (std::uint64_t { 1 } << 32U) - base)
+            return false;
+        previous_end = end;
+        for (std::uint64_t offset = data.offset; offset < end;) {
+            const auto address = std::uint64_t { base } + offset;
+            const auto page_address = page_base(static_cast<std::uint32_t>(address));
+            const auto in_page = address - page_address;
+            const auto size = std::min<std::uint64_t>(end - offset, page_size - in_page);
+            if (page_address != previous_page) {
+                if (mapping == file_mappings_.end()) {
+                    const auto after = file_mappings_.upper_bound(page_address);
+                    if (after == file_mappings_.begin())
+                        return false;
+                    mapping = std::prev(after);
+                } else {
+                    while (std::next(mapping) != file_mappings_.end() &&
+                        std::next(mapping)->first <= page_address)
+                        ++mapping;
+                }
+                const auto flags = page_permission_locked(page_address / page_size);
+                if ((flags & required) != required ||
+                    (flags & permission_bits(MemoryPermission::Write)) != 0U)
+                    return false;
+                const auto& file = mapping->second;
+                const auto file_page = offset - in_page;
+                if (page_address < mapping->first || std::uint64_t { page_address } + page_size > file.end ||
+                    file.mode != PageMappingMode::CopyOnWrite || file.transform ||
+                    !file.backing || !file.backing->immutable_file_view ||
+                    file.backing->content_identity != source.content_identity() ||
+                    file.backing->immutable_file_view->content_identity() != source.content_identity() ||
+                    file.file_offset > file_page ||
+                    page_address - mapping->first != file_page - file.file_offset)
+                    return false;
+                page = find_page_locked(page_address);
+                // Instruction-fetch overlays have separate storage. A private
+                // data patch is acceptable only if every requested byte agrees.
+                if (page && (!page->backing || page->shared_writable ||
+                        page->backing->shared_write_tracking_enabled()))
+                    return false;
+                previous_page = page_address;
+            }
+            if (page && !page->file_cached) {
+                const auto bytes = page->backing->bytes().subspan(
+                    static_cast<std::size_t>(in_page), static_cast<std::size_t>(size));
+                const auto original = source.range(offset, size);
+                if (original.size() != size || !std::ranges::equal(bytes, original))
+                    return false;
+            }
+            offset += size;
+        }
+    }
+    return true;
+}
+
 std::uint64_t AddressSpace::executable_content_generation() const noexcept
 {
     return executable_content_generation_.load(std::memory_order_acquire);

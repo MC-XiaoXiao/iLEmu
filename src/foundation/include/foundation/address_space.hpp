@@ -424,6 +424,18 @@ public:
     [[nodiscard]] std::optional<ExecutableBackingIdentity>
     executable_backing_identity(std::uint32_t address, std::size_t size,
         ExecutableBackingResidency residency = ExecutableBackingResidency::Mapped) const;
+    struct ImmutableFileDataRange {
+        std::uint32_t offset;
+        std::uint32_t size;
+    };
+    // Validate sorted, disjoint data ranges against one immutable private RX
+    // file source. Fetch overlays do not change data. On privately changed
+    // pages compare only the requested bytes, allowing unrelated HLE patches.
+    // This neither faults cold pages nor hashes their mapping layout. Reuse a
+    // successful result only while executable_content_generation is unchanged.
+    [[nodiscard]] bool matches_immutable_file_data(std::uint32_t base,
+        std::span<const ImmutableFileDataRange> ranges,
+        const ImmutableFileView& source) const;
     // Monotonic, lock-free content/mapping stamp for cheap JIT probe validity.
     // It changes on mapping mutations and writes to executable ranges; it is a
     // validity token only, never an artifact identity or a hash filter.
