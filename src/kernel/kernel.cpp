@@ -12,6 +12,7 @@
 
 #include "foundation/host_file_pager.hpp"
 #include "kernel/kernel.hpp"
+#include "foundation/host_file_mapping.hpp"
 #include "kernel/task_syscall_counters.hpp"
 #include "bsd/security/extensions.hpp"
 #include "foundation/application_display.hpp"
@@ -2258,7 +2259,8 @@ std::optional<std::chrono::steady_clock::time_point>
 CompatibilityKernel::next_host_event_poll_deadline()
 {
     std::lock_guard lock { mutex_ };
-    if (shared_state_->file_io.owns(process_.pid))
+    if (shared_state_->file_io.owns(process_.pid) &&
+        shared_state_->file_io.requires_host_poll())
         return std::chrono::steady_clock::now() + std::chrono::microseconds { 100 };
     if (pending_event_processors_.empty())
         return std::nullopt;
@@ -2368,12 +2370,39 @@ bool CompatibilityKernel::pending_io_wait_ignores_mach_locked(
     return timer != pending_timers_.end() && !timer->second.bootstrap_retry;
 }
 
+void CompatibilityKernel::set_host_file_completion_wake(
+    std::function<void()> wake, bool reliable)
+{
+    const std::lock_guard lock { shared_state_->filesystem_mutex };
+    reliable = reliable && static_cast<bool>(wake);
+    const auto publish = [generation = shared_state_->io_event_generation,
+                             wake = std::move(wake)] {
+        generation->fetch_add(1, std::memory_order_release);
+        if (wake)
+            wake();
+    };
+    shared_state_->file_io.set_completion_wake(publish, reliable);
+    if (shared_state_->file_mapping_preparer)
+        shared_state_->file_mapping_preparer->set_completion_wake(publish, reliable);
+}
+
 bool CompatibilityKernel::pending_io_poll_required_locked(
     std::size_t processor)
 {
     if (const auto fault = pending_file_page_faults_.find(processor);
         fault != pending_file_page_faults_.end())
         return fault->second.read->ready();
+    // Readiness is published before the completion generation and host wake.
+    // Do not hold a completed syscall/mapping behind an earlier negative probe.
+    if (const auto file = pending_file_ios_.find(processor);
+        file != pending_file_ios_.end() &&
+        (file->second->committed || file->second->ready() ||
+            (file->second->mapping_sync && file->second->mapping_sync->ready())))
+        return true;
+    if (const auto mapping = pending_file_mappings_.find(processor);
+        mapping != pending_file_mappings_.end() &&
+        mapping->second.preparation && mapping->second.preparation->ready())
+        return true;
     const auto cached = pending_io_poll_cache_.find(processor);
     if (cached == pending_io_poll_cache_.end())
         return true;
@@ -2561,10 +2590,17 @@ CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
 bool CompatibilityKernel::pending_io_requires_host_poll_locked(
     std::size_t processor) const
 {
-    if (pending_file_ios_.contains(processor) ||
-        pending_aio_suspends_.contains(processor) ||
-        pending_file_mappings_.contains(processor) ||
-        pending_process_images_.contains(processor) ||
+    if (const auto file = pending_file_ios_.find(processor);
+        file != pending_file_ios_.end())
+        return file->second->mapping_sync ||
+               shared_state_->file_io.requires_host_poll();
+    if (pending_aio_suspends_.contains(processor))
+        return shared_state_->file_io.requires_host_poll();
+    if (pending_file_mappings_.contains(processor))
+        return shared_state_->shared_file_writer->pending() ||
+               !shared_state_->file_mapping_preparer ||
+               !shared_state_->file_mapping_preparer->has_reliable_completion_wake();
+    if (pending_process_images_.contains(processor) ||
         pending_file_renames_.contains(processor) ||
         pending_filesystem_dispatches_.contains(processor) ||
         pending_baseband_writes_.contains(processor)) {

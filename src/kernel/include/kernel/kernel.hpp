@@ -526,6 +526,7 @@ public:
         const std::lock_guard lock { shared_state_->filesystem_mutex };
         shared_state_->file_mapping_preparer = std::move(preparer);
     }
+    void set_host_file_completion_wake(std::function<void()> wake, bool reliable);
     void set_host_network_policy(HostNetworkPolicy policy);
     [[nodiscard]] WifiSnapshot wifi_snapshot() const
     {

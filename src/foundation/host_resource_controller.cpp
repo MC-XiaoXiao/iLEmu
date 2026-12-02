@@ -277,9 +277,10 @@ HostResourceController::~HostResourceController() { stop(); }
 
 std::shared_ptr<HostWorkToken> HostResourceController::submit(HostWorkKind kind,
     std::optional<Clock::time_point> deadline, Work work,
-    std::chrono::nanoseconds estimated_cost)
+    std::chrono::nanoseconds estimated_cost, Work completion)
 {
-    return submit_impl(kind, deadline, std::move(work), { }, estimated_cost);
+    return submit_impl(kind, deadline, std::move(work), { }, estimated_cost,
+        std::move(completion));
 }
 
 std::shared_ptr<HostWorkToken> HostResourceController::submit_cancellable(
@@ -291,7 +292,8 @@ std::shared_ptr<HostWorkToken> HostResourceController::submit_cancellable(
 
 std::shared_ptr<HostWorkToken> HostResourceController::submit_impl(
     HostWorkKind kind, std::optional<Clock::time_point> deadline, Work work,
-    CancellableWork cancellable_work, std::chrono::nanoseconds estimated_cost)
+    CancellableWork cancellable_work, std::chrono::nanoseconds estimated_cost,
+    Work completion)
 {
     if (!work && !cancellable_work)
         return nullptr;
@@ -337,7 +339,8 @@ std::shared_ptr<HostWorkToken> HostResourceController::submit_impl(
     }
     const auto sequence = next_sequence_++;
     tasks_.emplace(sequence, Task { kind, deadline, sequence, token,
-                                 std::move(task_work), estimated_cost });
+                                 std::move(task_work), estimated_cost,
+                                 std::move(completion) });
     work_available_.notify_one();
     return token;
 }
@@ -486,9 +489,18 @@ void HostResourceController::worker_loop()
             }
         }
         const auto elapsed = Clock::now() - started;
+        task.token->mark_finished();
+        // Publish terminal readiness before waking a host wait. Keep the task
+        // active until this callback returns so wait_idle also drains publishers.
+        if (task.completion) {
+            try {
+                task.completion();
+            } catch (...) {
+                // A notification failure must not strand the maintenance lane.
+            }
+        }
         {
             const std::lock_guard lock { mutex_ };
-            task.token->mark_finished();
             if (task.budget_reserved) {
                 if (is_interactive_work(task.kind)) {
                     interactive_reserved_ -= task.estimated_cost;

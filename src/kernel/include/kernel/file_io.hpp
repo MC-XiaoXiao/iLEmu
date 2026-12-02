@@ -56,6 +56,18 @@ struct FileIoOperation {
 // FIFO commit also orders append EOF selection and shared dup/fork cursors.
 class FileIoQueue {
 public:
+    // Bind before the first submission. Worker callbacks publish readiness and
+    // a host wake; the serial owner still performs every FIFO commit.
+    void set_completion_wake(std::function<void()> wake, bool reliable)
+    {
+        reliable_completion_wake_ = reliable && static_cast<bool>(wake);
+        completion_wake_ = std::move(wake);
+    }
+    [[nodiscard]] bool requires_host_poll() const
+    {
+        return !reliable_completion_wake_ ||
+               (shared_file_writer_ && shared_file_writer_->pending());
+    }
     [[nodiscard]] bool admits(std::size_t size) const;
     void push(std::shared_ptr<FileIoOperation> operation);
     [[nodiscard]] std::shared_ptr<FileIoOperation> completed(
@@ -88,6 +100,8 @@ public:
 
 private:
     void start();
+    std::function<void()> completion_wake_;
+    bool reliable_completion_wake_ { };
     static constexpr std::size_t maximum_operations = 64;
     static constexpr std::size_t maximum_bytes = 64U * 1024U * 1024U;
     std::size_t bytes_ { };

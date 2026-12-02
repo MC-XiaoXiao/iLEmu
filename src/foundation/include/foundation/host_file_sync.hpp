@@ -30,10 +30,12 @@ private:
 // pins its file until the real host fsync has completed.
 class HostFileSynchronizer {
 public:
+    explicit HostFileSynchronizer(std::function<void()> completion_wake = { });
     ~HostFileSynchronizer();
     [[nodiscard]] std::shared_ptr<HostFileSyncRequest> synchronize(int descriptor);
 
 private:
+    std::function<void()> completion_wake_;
     HostResourceController worker_;
 };
 

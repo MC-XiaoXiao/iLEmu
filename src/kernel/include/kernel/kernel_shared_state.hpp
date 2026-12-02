@@ -1556,7 +1556,10 @@ struct KernelSharedState {
     bool shared_timer_deadline_cache_valid { };
     // Non-Mach readiness producers advance this generation at the mutation
     // boundary. Host socket notifications carry their own producer generation.
-    std::atomic_uint64_t io_event_generation { 1 };
+    // Host completion publishers retain only this ticket, never the kernel.
+    std::shared_ptr<std::atomic_uint64_t> io_event_generation {
+        std::make_shared<std::atomic_uint64_t>(1)
+    };
 
     // The caller holds mach_mutex. Centralizing enqueue makes it impossible for
     // a new message source to publish data without also waking cached empty
@@ -1675,12 +1678,12 @@ struct KernelSharedState {
 
     void note_io_event_transition()
     {
-        io_event_generation.fetch_add(1, std::memory_order_release);
+        io_event_generation->fetch_add(1, std::memory_order_release);
     }
 
     [[nodiscard]] std::uint64_t io_event_generation_snapshot() const
     {
-        return io_event_generation.load(std::memory_order_acquire) +
+        return io_event_generation->load(std::memory_order_acquire) +
                HostSocketEvents::instance().generation() +
                guest_file_generation_registry->mutation_generation();
     }

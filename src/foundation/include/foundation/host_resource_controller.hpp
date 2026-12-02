@@ -216,10 +216,12 @@ public:
     // after the deadline advances. Background work reserves estimated_cost when
     // it starts; a zero estimate conservatively consumes the full configured
     // interactive compile budget for that duty window.
+    // Completion runs outside the controller lock after the token is finished,
+    // including failed/cancelled work. wait_idle also waits for this publisher.
     [[nodiscard]] std::shared_ptr<HostWorkToken> submit(HostWorkKind kind,
         std::optional<Clock::time_point> deadline, Work work,
         std::chrono::nanoseconds estimated_cost =
-            std::chrono::nanoseconds::zero());
+            std::chrono::nanoseconds::zero(), Work completion = { });
     // The token is passed to the work body so a task that has already started
     // can stop at its own safe points. Cancellation remains cooperative: the
     // controller never interrupts a host function in the middle of an ABI or
@@ -249,6 +251,7 @@ private:
         std::shared_ptr<HostWorkToken> token;
         Work work;
         std::chrono::nanoseconds estimated_cost { };
+        Work completion;
         bool budget_reserved { };
     };
 
@@ -257,7 +260,7 @@ private:
     [[nodiscard]] std::shared_ptr<HostWorkToken> submit_impl(HostWorkKind kind,
         std::optional<Clock::time_point> deadline, Work work,
         CancellableWork cancellable_work,
-        std::chrono::nanoseconds estimated_cost);
+        std::chrono::nanoseconds estimated_cost, Work completion = { });
     void worker_loop();
     void stop();
 

@@ -47,7 +47,7 @@ HostFileMappingPreparer::prepare(
                 admission = std::move(admission)] {
                 if (auto preparation = pending.lock())
                     preparation->complete();
-            });
+            }, std::chrono::nanoseconds::zero(), completion_wake_);
         if (!task)
             return std::nullopt;
     }

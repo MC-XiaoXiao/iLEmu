@@ -31,6 +31,11 @@ std::optional<int> HostFileSyncRequest::result() const
     return error < 0 ? std::nullopt : std::optional<int> { error };
 }
 
+HostFileSynchronizer::HostFileSynchronizer(std::function<void()> completion_wake)
+    : completion_wake_ { std::move(completion_wake) }
+{
+}
+
 HostFileSynchronizer::~HostFileSynchronizer()
 {
     // Process exit may abandon a guest waiter, but must not discard a sync
@@ -54,7 +59,7 @@ std::shared_ptr<HostFileSyncRequest> HostFileSynchronizer::synchronize(
             } while (result != 0 && errno == EINTR);
             request->error_.store(result == 0 ? 0 : errno,
                 std::memory_order_release);
-        });
+        }, std::chrono::nanoseconds::zero(), completion_wake_);
     if (!task)
         request->error_.store(EIO, std::memory_order_release);
     return request;

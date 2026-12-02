@@ -15,6 +15,14 @@ namespace ilemu {
 class HostFileMappingPreparer {
 public:
     ~HostFileMappingPreparer();
+    // Bind once before submitting work; forked tasks share this preparer.
+    void set_completion_wake(std::function<void()> wake, bool reliable)
+    {
+        completion_wake_ = std::move(wake);
+        reliable_completion_wake_ = reliable && static_cast<bool>(completion_wake_);
+    }
+    [[nodiscard]] bool has_reliable_completion_wake() const
+    { return reliable_completion_wake_; }
     // No value means admission failed; a null preparation means invalid input.
     [[nodiscard]] std::optional<std::shared_ptr<FileMappingPreparation>> prepare(
         std::shared_ptr<FilePageCache> cache, const std::filesystem::path& path,
@@ -25,6 +33,8 @@ private:
     // speculative page bytes; the pager handles actual guest demand.
     // Cancelled guest continuations release admission when the host work ends.
     struct Admission;
+    std::function<void()> completion_wake_;
+    bool reliable_completion_wake_ { };
     std::shared_ptr<std::atomic<std::size_t>> admitted_ {
         std::make_shared<std::atomic<std::size_t>>(0)
     };

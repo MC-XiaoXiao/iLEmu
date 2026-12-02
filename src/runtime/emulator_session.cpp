@@ -1611,7 +1611,6 @@ void EmulatorSession::run()
     std::function<void(Runtime&)> configure_runtime;
     configure_runtime = [&](Runtime& runtime) {
         auto* runtime_ptr = &runtime;
-        runtime.kernel->set_file_mapping_preparer(file_mapping_preparer);
         runtime.memory->set_file_pager(file_pager);
         runtime.kernel->set_process_image_preparer(process_image_preparer);
         runtime.kernel->set_host_network_policy(network_policy);
@@ -2288,6 +2287,9 @@ void EmulatorSession::run()
                 return false;
             });
     };
+    initial_runtime->kernel->set_file_mapping_preparer(file_mapping_preparer);
+    initial_runtime->kernel->set_host_file_completion_wake(
+        host_completion_wake, reliable_completion_wake);
     configure_runtime(*initial_runtime);
 
     if (host.stop_requested())
