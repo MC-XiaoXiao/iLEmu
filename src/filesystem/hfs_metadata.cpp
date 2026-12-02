@@ -42,25 +42,37 @@ namespace {
         const std::filesystem::path& path, std::string_view name, bool follow,
         int descriptor = -1)
     {
-        if (descriptor >= 0) {
-            const auto size = ::fgetxattr(
-                descriptor, std::string { name }.c_str(), nullptr, 0);
-            if (size < 0)
-                return std::nullopt;
-            std::vector<std::byte> result(static_cast<std::size_t>(size));
-            if (::fgetxattr(descriptor, std::string { name }.c_str(),
-                    result.data(), result.size()) != size)
-                return std::nullopt;
-            return result;
-        }
+        const std::string attribute { name };
         const auto reader = follow ? ::getxattr : ::lgetxattr;
-        const auto size =
-            reader(path.c_str(), std::string { name }.c_str(), nullptr, 0);
+        const auto read = [&](void* buffer, std::size_t size) {
+            return descriptor >= 0
+                ? ::fgetxattr(descriptor, attribute.c_str(), buffer, size)
+                : reader(path.c_str(), attribute.c_str(), buffer, size);
+        };
+        // Dates and FinderInfo fit here. Fetch their value in one syscall,
+        // without retaining metadata that a later host/guest write may change.
+        // Arbitrary named attributes and resource forks can be large: keep
+        // their two-call path instead of adding a likely ERANGE syscall.
+        if (name == "user.hfsfuse.record.date_created" ||
+            name == "user.hfsfuse.record.date_backedup" ||
+            name == "user.com.apple.FinderInfo") {
+            std::array<std::byte, 128> inline_value;
+            const auto inline_size =
+                read(inline_value.data(), inline_value.size());
+            if (inline_size >= 0) {
+                return std::vector<std::byte> { inline_value.begin(),
+                    inline_value.begin() + inline_size };
+            }
+            if (errno != ERANGE)
+                return std::nullopt;
+        }
+
+        const auto size = read(nullptr, 0);
         if (size < 0)
             return std::nullopt;
         std::vector<std::byte> result(static_cast<std::size_t>(size));
-        if (size != 0 && reader(path.c_str(), std::string { name }.c_str(),
-                             result.data(), result.size()) != size) {
+        if ((size != 0 || descriptor >= 0) &&
+            read(result.data(), result.size()) != size) {
             return std::nullopt;
         }
         return result;
