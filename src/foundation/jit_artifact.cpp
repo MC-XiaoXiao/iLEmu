@@ -2242,6 +2242,9 @@ JitArtifactStore::JitArtifactStore(
     , persistence_path_ { std::move(persistence_path) }
 {
     const auto initialization_started = std::chrono::steady_clock::now();
+    // Runtime template misses probe this table while holding the store mutex.
+    // Shorter chains reduce random key/record loads across the shared hot set.
+    artifacts_.max_load_factor(0.5F);
     boot_lru_begin_ = lru_.end();
     bool persistence_ready = false;
     if (!persistence_path_.empty() && limits_.persistence_enabled) {
@@ -2901,9 +2904,11 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
         retention = JitArtifactRetention::Normal;
     // Both map and recency keys retain their full hash. Reuse it during growth,
     // eviction and second-chance rotation instead of hashing the immutable key
-    // again. Include both additional hash words in the byte budget.
+    // again. Include both additional hash words and the extra bucket space
+    // from the half-full resident table in the byte budget.
     auto resident_bytes = serialized_bytes +
-        2U * (sizeof(ResidentKey) - sizeof(const JitArtifactKey*));
+        2U * (sizeof(ResidentKey) - sizeof(const JitArtifactKey*)) +
+        2U * sizeof(void*);
     if (artifact->data.native_template) {
         const auto native_bytes =
             artifact->data.native_template->MemoryFootprint();
