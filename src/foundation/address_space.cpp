@@ -717,9 +717,16 @@ void AddressSpace::map_range_locked(std::uint32_t first, std::uint64_t end,
     invalidate_mapping_leases_locked(first, end);
     vm_map_.map_or(first, end, permissions, attributes);
     add_page_permissions_locked(first, end, permissions);
-    if (has_permission(permissions, MemoryPermission::Execute))
+    if (has_permission(permissions, MemoryPermission::Execute)) {
         stamp_instruction_pages_locked(first, end);
-    refresh_jit_page_range_locked(first, end);
+        refresh_jit_page_range_locked(first, end);
+    } else if (jit_read_page_table_ || jit_write_page_table_) {
+        // map_or adds permissions. A data-only addition cannot change execute
+        // access, and data translations exist only for materialized pages.
+        for (auto it = pages_->lower_bound(first);
+             it != pages_->end() && it->first < end; ++it)
+            refresh_jit_page_locked(it->first);
+    }
     bump_executable_content_generation_locked();
 }
 
@@ -764,23 +771,33 @@ void AddressSpace::unmap_range_locked(
     vm_map_.unmap(address, end);
     translation_profile_map_.unmap(address, end);
     unmap_file_mappings_locked(address, end);
-    ensure_unique_page_map_locked();
+    clear_page_permissions_locked(address, end);
     auto page = pages_->lower_bound(address);
+    if (pages_.use_count() != 1 && page != pages_->end() && page->first < end) {
+        ensure_unique_page_map_locked();
+        page = pages_->lower_bound(address);
+    }
     while (page != pages_->end() && page->first < end) {
-        uncache_page_locked(page->first);
+        const auto base = page->first;
+        uncache_page_locked(base);
         resident_pages_.current -= page->second.backing ? 1U : 0U;
         page = pages_->erase(page);
+        refresh_jit_page_locked(base);
     }
-    for (std::uint64_t base = address; base < end; base += page_size) {
-        exclusive_write_tracked_pages_.erase(static_cast<std::uint32_t>(base));
+    // Execute permission can have a translation even without a data page.
+    if (jit_instruction_page_table_) {
+        for (std::uint64_t base = address; base < end; base += page_size)
+            jit_instruction_page_table_->set_entry(base / page_size, nullptr);
+    }
+    if (!exclusive_write_tracked_pages_.empty()) {
+        for (std::uint64_t base = address; base < end; base += page_size)
+            exclusive_write_tracked_pages_.erase(static_cast<std::uint32_t>(base));
     }
     if (exclusive_write_tracked_pages_.empty()) {
         clear_exclusive_write_backings_locked();
         exclusive_write_tracking_active_.store(
             false, std::memory_order_release);
     }
-    clear_page_permissions_locked(address, end);
-    refresh_jit_page_range_locked(address, end);
     bump_executable_content_generation_locked();
 }
 
