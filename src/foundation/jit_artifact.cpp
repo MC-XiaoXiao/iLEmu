@@ -2240,12 +2240,277 @@ std::size_t JitArtifactKeyHash::operator()(
     return hash;
 }
 
+#if defined(__ANDROID__)
+// Only immutable import inputs survive a session. The normal resident table
+// owns active recency/admission; this pool is consulted only after its miss.
+class JitNativeSessionPool {
+public:
+    static constexpr std::size_t maximum_bytes = 384U * 1024U * 1024U;
+
+    static void begin() noexcept
+    {
+        auto& generation = registry().generation;
+        auto current = generation.load(std::memory_order_relaxed);
+        while ((current & 1U) != 0U &&
+               !generation.compare_exchange_weak(current, current + 1U,
+                   std::memory_order_release, std::memory_order_relaxed)) { }
+    }
+
+    static void suspend() noexcept
+    {
+        auto& generation = registry().generation;
+        auto current = generation.load(std::memory_order_relaxed);
+        while ((current & 1U) == 0U &&
+               !generation.compare_exchange_weak(current, current + 1U,
+                   std::memory_order_release, std::memory_order_relaxed)) { }
+    }
+
+    static void reclaim() noexcept
+    {
+        auto& state = registry();
+        std::shared_ptr<JitNativeSessionPool> retired;
+        {
+            const std::lock_guard lock { state.mutex };
+            if (state.pool && !state.pool->current())
+                retired = std::move(state.pool);
+        }
+        if (retired)
+            retired->release();
+    }
+
+    static std::shared_ptr<JitNativeSessionPool> acquire(
+        const std::filesystem::path& container, std::size_t requested_bytes) noexcept
+    {
+        auto& state = registry();
+        const auto budget = std::min(requested_bytes, maximum_bytes);
+        try {
+            for (;;) {
+                std::shared_ptr<JitNativeSessionPool> retired;
+                std::unique_lock lock { state.mutex };
+                if (state.owner_active)
+                    return {};
+                const auto generation = state.generation.load(std::memory_order_acquire);
+                if (state.pool && (budget == 0U || !state.pool->current() ||
+                        state.container != container ||
+                        state.pool->retained_bytes() > budget || !state.pool->available())) {
+                    retired = std::move(state.pool);
+                    lock.unlock();
+                    retired->release();
+                    continue;
+                }
+                if (budget == 0U || (generation & 1U) != 0U || container.empty())
+                    return {};
+                if (!state.pool) {
+                    auto pool = std::make_shared<JitNativeSessionPool>(generation, budget);
+                    if (pool->bytes_ > budget)
+                        return {};
+                    if (!pool->current())
+                        return {};
+                    state.container = container;
+                    state.pool = std::move(pool);
+                }
+                state.owner_active = true;
+                return state.pool;
+            }
+        } catch (const std::bad_alloc&) {
+            // Failure to allocate optional retention leaves ordinary JIT intact.
+            return {};
+        }
+    }
+
+    JitNativeSessionPool(std::uint64_t generation, std::size_t budget)
+        : generation_ { generation }, budget_ { budget }
+    {
+        auto count = maximum_slots;
+        const auto metadata_bytes = [](std::size_t value) {
+            return sizeof(JitNativeSessionPool) + 2U * sizeof(void*) +
+                   value * (sizeof(Slot) + 2U * sizeof(std::uint32_t));
+        };
+        while (count > 1024U && metadata_bytes(count) > budget / 16U)
+            count /= 2U;
+        slots_.resize(count);
+        index_.resize(count * 2U, no_slot);
+        bytes_ = sizeof(JitNativeSessionPool) + 2U * sizeof(void*) +
+                 slots_.capacity() * sizeof(Slot) +
+                 index_.capacity() * sizeof(std::uint32_t);
+    }
+
+    [[nodiscard]] bool capturing() const noexcept
+    {
+        return capture_open_.load(std::memory_order_acquire) && current();
+    }
+
+    void offer(const std::shared_ptr<const BlockArtifact>& artifact,
+        std::size_t hash) noexcept
+    {
+        if (!capturing() || !eligible(*artifact))
+            return;
+        const std::lock_guard lock { mutex_ };
+        if (!capturing() || find(artifact->key, hash) != no_slot)
+            return;
+        const auto charge = footprint(*artifact);
+        if (entries_ == slots_.size() || charge > budget_ - bytes_) {
+            capture_open_.store(false, std::memory_order_release);
+            return;
+        }
+        const auto id = static_cast<std::uint32_t>(entries_);
+        slots_[id] = Slot { artifact, hash };
+        auto bucket = hash & (index_.size() - 1U);
+        while (index_[bucket] != no_slot)
+            bucket = (bucket + 1U) & (index_.size() - 1U);
+        index_[bucket] = id;
+        bytes_ += charge;
+        ++entries_;
+    }
+
+    [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
+        const JitArtifactKey& key, std::size_t hash) const
+    {
+        if (!available())
+            return {};
+        const std::lock_guard lock { mutex_ };
+        if (!available())
+            return {};
+        const auto id = find(key, hash);
+        return id == no_slot ? nullptr : slots_[id].artifact;
+    }
+
+    [[nodiscard]] bool available() const noexcept
+    {
+        return ready_.load(std::memory_order_acquire) && current();
+    }
+
+    void finish() noexcept
+    {
+        {
+            const std::lock_guard lock { mutex_ };
+            capture_open_.store(false, std::memory_order_release);
+            ready_.store(entries_ != 0U && current(), std::memory_order_release);
+        }
+        auto& state = registry();
+        const std::lock_guard lock { state.mutex };
+        state.owner_active = false;
+    }
+
+private:
+    static constexpr std::uint32_t no_slot = UINT32_MAX;
+    static constexpr std::size_t maximum_slots = 524288U;
+    struct Slot {
+        std::shared_ptr<const BlockArtifact> artifact;
+        std::size_t hash {};
+    };
+    struct Registry {
+        std::mutex mutex;
+        // Odd epochs suspend retention, even epochs belong to a foreground
+        // reservation. A normal completed session leaves the epoch unchanged.
+        std::atomic<std::uint64_t> generation { 1U };
+        std::filesystem::path container;
+        std::shared_ptr<JitNativeSessionPool> pool;
+        bool owner_active {};
+    };
+    static Registry& registry() noexcept
+    {
+        static Registry state;
+        return state;
+    }
+    [[nodiscard]] bool current() const noexcept
+    {
+        return generation_ == registry().generation.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::size_t retained_bytes() const
+    {
+        const std::lock_guard lock { mutex_ };
+        return bytes_;
+    }
+    [[nodiscard]] static bool eligible(const BlockArtifact& artifact) noexcept
+    {
+        return artifact.data.native_only() &&
+               artifact.data.constant_dependencies.empty() &&
+               artifact.data.code_dependency_count() == 1U;
+    }
+    [[nodiscard]] static std::size_t footprint(const BlockArtifact& artifact) noexcept
+    {
+        const auto& data = artifact.data;
+        // Explicit object/control-block allowances and buffer capacities.
+        // Native MemoryFootprint also conservatively charges shared link maps.
+        return sizeof(BlockArtifact) + 2U * sizeof(void*) +
+               data.normalized_ir.capacity() * sizeof(std::byte) +
+               data.relocation_targets.capacity() * sizeof(std::uint64_t) +
+               data.exit_locations.capacity() * sizeof(std::uint64_t) +
+               data.code_dependencies.capacity() * sizeof(JitCodeDependency) +
+               data.constant_dependencies.capacity() * sizeof(JitConstantDependency) +
+               data.native_template->MemoryFootprint() + 4U * sizeof(void*);
+    }
+    [[nodiscard]] std::uint32_t find(
+        const JitArtifactKey& key, std::size_t hash) const noexcept
+    {
+        auto bucket = hash & (index_.size() - 1U);
+        for (;;) {
+            const auto id = index_[bucket];
+            if (id == no_slot)
+                return no_slot;
+            if (slots_[id].hash == hash && slots_[id].artifact->key == key)
+                return id;
+            bucket = (bucket + 1U) & (index_.size() - 1U);
+        }
+    }
+    void release() noexcept
+    {
+        std::vector<Slot> retired_slots;
+        std::vector<std::uint32_t> retired_index;
+        {
+            const std::lock_guard lock { mutex_ };
+            capture_open_.store(false, std::memory_order_release);
+            ready_.store(false, std::memory_order_release);
+            slots_.swap(retired_slots);
+            index_.swap(retired_index);
+            bytes_ = entries_ = 0U;
+        }
+        // Native payload destructors can release hundreds of MiB. Never run
+        // them while holding either the pool mutex or the registry mutex.
+    }
+
+    const std::uint64_t generation_;
+    const std::size_t budget_;
+    mutable std::mutex mutex_;
+    std::vector<Slot> slots_;
+    std::vector<std::uint32_t> index_;
+    std::size_t bytes_ {}, entries_ {};
+    std::atomic<bool> capture_open_ { true };
+    std::atomic<bool> ready_ {};
+};
+#endif
+
+void JitArtifactStore::begin_native_session_retention() noexcept
+{
+#if defined(__ANDROID__)
+    JitNativeSessionPool::begin();
+#endif
+}
+
+void JitArtifactStore::suspend_native_session_retention() noexcept
+{
+#if defined(__ANDROID__)
+    JitNativeSessionPool::suspend();
+#endif
+}
+
+void JitArtifactStore::reclaim_native_session_retention() noexcept
+{
+#if defined(__ANDROID__)
+    JitNativeSessionPool::reclaim();
+#endif
+}
+
 JitArtifactStore::JitArtifactStore(
     std::filesystem::path persistence_path, JitArtifactLimits limits)
     : limits_ { std::move(limits) }
     , persistence_path_ { std::move(persistence_path) }
 {
     const auto initialization_started = std::chrono::steady_clock::now();
+#if defined(__ANDROID__)
+    const auto native_session_container = persistence_path_;
+#endif
     // Runtime template misses probe this table while holding the store mutex.
     // Shorter chains reduce random key/record loads across the shared hot set.
     artifacts_.max_load_factor(0.5F);
@@ -2265,6 +2530,12 @@ JitArtifactStore::JitArtifactStore(
     writeback_disabled_ = !persistence_ready || limits_.writeback_bytes == 0U;
     background_worker_started_ = true;
     writeback_thread_ = std::thread { [this] { writeback_loop(); } };
+#if defined(__ANDROID__)
+    // Bind only after throwing initialization has completed, so a failed store
+    // constructor cannot leave a live session owner in the process registry.
+    native_session_pool_ = JitNativeSessionPool::acquire(
+        native_session_container, limits_.native_session_bytes);
+#endif
 }
 
 JitArtifactStore::~JitArtifactStore()
@@ -2284,6 +2555,16 @@ JitArtifactStore::~JitArtifactStore()
     if (writeback_thread_.joinable())
         writeback_thread_.join();
     static_cast<void>(save());
+#if defined(__ANDROID__)
+    if (native_session_pool_) {
+        const std::lock_guard lock { mutex_ };
+        if (native_session_pool_->capturing()) {
+            for (const auto& [key, record] : artifacts_)
+                native_session_pool_->offer(record.artifact, key.hash());
+        }
+        native_session_pool_->finish();
+    }
+#endif
 }
 
 JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
@@ -2372,6 +2653,14 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             ++stats_.memory_hits;
             return make_lookup(pending->second.artifact, false);
         }
+#if defined(__ANDROID__)
+        if (!allow_disk_payload && native_session_pool_) {
+            if (auto artifact = native_session_pool_->lookup(key, resident_key.hash())) {
+                ++stats_.memory_hits;
+                return make_lookup(std::move(artifact), false);
+            }
+        }
+#endif
         // Guest execution may opt into memory/hotset-only admission. Do not
         // probe the disk index or wait on a disk flight on that path; a later
         // background pass can perform the full lookup outside the CPU slice.
@@ -2890,6 +3179,10 @@ void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
         resident_bytes_ -= iterator->second.resident_bytes;
         ++stats_.evictions;
         ++stats_.payload_evictions;
+#if defined(__ANDROID__)
+        if (native_session_pool_)
+            native_session_pool_->offer(iterator->second.artifact, iterator->first.hash());
+#endif
         artifacts_.erase(iterator);
     }
 }
@@ -3097,7 +3390,11 @@ bool JitArtifactStore::empty() const
 {
     const std::lock_guard lock { mutex_ };
     return disk_artifacts_.empty() && artifacts_.empty() &&
-           pending_writebacks_.empty();
+           pending_writebacks_.empty()
+#if defined(__ANDROID__)
+           && (!native_session_pool_ || !native_session_pool_->available())
+#endif
+        ;
 }
 
 std::size_t JitArtifactStore::size() const

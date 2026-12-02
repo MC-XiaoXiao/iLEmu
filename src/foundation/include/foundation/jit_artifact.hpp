@@ -169,6 +169,9 @@ struct JitArtifactLimits {
     // back into an unbounded payload load.
     std::size_t startup_prefetch_entries { 256U };
     std::size_t startup_prefetch_bytes { 8U * 1024U * 1024U };
+    // Optional Android same-process reuse across completed boot sessions.
+    // The host supplies a memory budget; zero disables this retention.
+    std::size_t native_session_bytes { };
 };
 
 struct JitArtifactStoreStats {
@@ -383,9 +386,21 @@ struct JitArtifactCompactionResult {
     std::uint64_t records_before_cancel { };
 };
 
+#if defined(__ANDROID__)
+class JitNativeSessionPool;
+#endif
+
 class JitArtifactStore {
 public:
     using CancellationCheck = std::function<bool()>;
+
+    // A successful foreground session reservation permits optional retention.
+    // Suspension is O(1); reclaim runs on a host worker and destroys stale
+    // payloads outside the store/registry locks. Late reclaim cannot affect a
+    // newly reserved session.
+    static void begin_native_session_retention() noexcept;
+    static void suspend_native_session_retention() noexcept;
+    static void reclaim_native_session_retention() noexcept;
 
     explicit JitArtifactStore(std::filesystem::path persistence_path = { },
         JitArtifactLimits limits = { });
@@ -675,6 +690,9 @@ private:
     // Pointer-keyed resident and pending metadata is anchored by the immutable
     // artifact shared_ptr in each value. Their order lists borrow the same key.
     mutable ArtifactMap artifacts_;
+#if defined(__ANDROID__)
+    std::shared_ptr<JitNativeSessionPool> native_session_pool_;
+#endif
     mutable std::list<ResidentKey> lru_;
     mutable std::list<ResidentKey>::iterator boot_lru_begin_;
     mutable PendingWritebackMap pending_writebacks_;
