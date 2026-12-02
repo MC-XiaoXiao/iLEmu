@@ -157,36 +157,32 @@ void GuestExecutionCoordinator::notify_host_completion() noexcept
 void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
     const std::function<void()>& service_host)
 {
-    {
-        std::lock_guard lock { impl_->mutex };
-        if (impl_->outstanding != 0U)
-            throw std::logic_error { "guest execution windows cannot overlap" };
-        if (impl_->stopping)
-            throw std::logic_error { "guest execution channels are stopping" };
-        // Validate before dispatch so a malformed window cannot partially execute.
-        for (std::size_t i = 0; i < requests.size(); ++i) {
-            if (!requests[i] || !requests[i]->cpu ||
-                requests[i]->execution_slot >= impl_->channels.size())
-                throw std::invalid_argument { "invalid guest execution request" };
-            for (std::size_t j = 0; j < i; ++j)
-                if (requests[i]->cpu == requests[j]->cpu ||
-                    requests[i]->execution_slot == requests[j]->execution_slot)
-                    throw std::invalid_argument { "duplicate guest execution channel or CPU" };
-        }
-        if (requests.empty())
-            return;
-        // Capture once before any worker can run. A late-starting lane must
-        // still observe an SVC completed by an earlier lane in this window.
-        auto* commit_signal = requests.size() > 1U ? &impl_->commit_signal : nullptr;
-        const auto commit_generation = impl_->commit_signal.generation();
-        for (auto* request : requests)
-            publish_locked(*request, commit_signal, commit_generation);
+    std::unique_lock lock { impl_->mutex };
+    if (impl_->outstanding != 0U)
+        throw std::logic_error { "guest execution windows cannot overlap" };
+    if (impl_->stopping)
+        throw std::logic_error { "guest execution channels are stopping" };
+    // Validate before dispatch so a malformed window cannot partially execute.
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        if (!requests[i] || !requests[i]->cpu ||
+            requests[i]->execution_slot >= impl_->channels.size())
+            throw std::invalid_argument { "invalid guest execution request" };
+        for (std::size_t j = 0; j < i; ++j)
+            if (requests[i]->cpu == requests[j]->cpu ||
+                requests[i]->execution_slot == requests[j]->execution_slot)
+                throw std::invalid_argument { "duplicate guest execution channel or CPU" };
     }
+    if (requests.empty())
+        return;
+    // Capture once before any worker can run. A late-starting lane must
+    // still observe an SVC completed by an earlier lane in this window.
+    auto* commit_signal = requests.size() > 1U ? &impl_->commit_signal : nullptr;
+    const auto commit_generation = impl_->commit_signal.generation();
+    for (auto* request : requests)
+        publish_locked(*request, commit_signal, commit_generation);
+
     try {
-        for (;;) {
-            std::unique_lock lock { impl_->mutex };
-            if (impl_->outstanding == 0U)
-                break;
+        while (impl_->outstanding != 0U) {
             const auto completed = [this] {
                 return std::any_of(impl_->channels.begin(), impl_->channels.end(),
                     [](const auto& channel) {
@@ -205,12 +201,15 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
                     --impl_->outstanding;
                 }
             }
-            const bool pending = impl_->outstanding != 0U;
-            lock.unlock();
-            if (pending && service_host)
+            if (impl_->outstanding != 0U && service_host) {
+                lock.unlock();
                 service_host();
+                lock.lock();
+            }
         }
     } catch (...) {
+        if (lock.owns_lock())
+            lock.unlock();
         while (wait()) { }
         throw;
     }
