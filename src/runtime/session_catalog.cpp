@@ -19,17 +19,27 @@
 namespace ilemu::runtime_detail {
 
 SessionCatalog::SessionCatalog(std::filesystem::path rootfs,
-    ArmArchitectureVersion architecture, std::string manifest, Output& output)
+    ArmArchitectureVersion architecture, std::string manifest, Output& output,
+    Population population)
     : rootfs_ { std::move(rootfs) }
     , manifest_ { std::move(manifest) }
     , output_ { output }
 {
     loaded_ = entries_.load(manifest_);
+    manifest_complete_ = loaded_;
     std::string catalog_source = loaded_ ? "manifest" : "fallback";
+    if (!loaded_ && population == Population::OnDemand) {
+        // Ordinary demand execution registers the images it actually loads.
+        // Catalog and firmware preparation commands still build a full tree;
+        // do not put their optional scan on the path to the first guest run.
+        loaded_ = true;
+        catalog_source = "on-demand";
+    }
     if (!loaded_) {
         try {
             const auto summary = entries_.register_tree(rootfs_, architecture);
             loaded_ = true;
+            manifest_complete_ = true;
             catalog_source = "startup-scan";
             const auto manifest_saved = entries_.save(manifest_);
             output_.line(
@@ -54,7 +64,7 @@ SessionCatalog::SessionCatalog(std::filesystem::path rootfs,
 
 void SessionCatalog::save() const
 {
-    if (loaded_ && !entries_.save(manifest_))
+    if (loaded_ && manifest_complete_ && !entries_.save(manifest_))
         output_.line("[catalog] manifest-save=failed");
 }
 
@@ -115,9 +125,11 @@ void CatalogMaintenance::accept_completion()
                    catalog_completion->base_revision) {
             ++stale_;
             requeue_completion_paths();
-            std::error_code remove_error;
-            std::filesystem::remove(
-                catalog_completion->staged_manifest, remove_error);
+            if (!catalog_completion->staged_manifest.empty()) {
+                std::error_code remove_error;
+                std::filesystem::remove(
+                    catalog_completion->staged_manifest, remove_error);
+            }
         } else if (catalog_completion->catalog->revision() !=
                    catalog_completion->base_revision) {
             // Data-file and directory events still need inspection, but only
@@ -136,7 +148,7 @@ void CatalogMaintenance::accept_completion()
                         catalog_completion->staged_manifest, remove_error);
                 }
             }
-            if (!manifest_published) {
+            if (catalog_.manifest_complete_ && !manifest_published) {
                 output_.line("[catalog] mutation-refresh manifest-save=failed");
             }
             output_.line(
@@ -271,9 +283,10 @@ void CatalogMaintenance::schedule()
         std::make_shared<ExecutableCatalog>(catalog_.entries_);
     const auto base_revision = catalog_.entries_.revision();
     const auto sequence = ++sequence_;
-    const auto staged_manifest = std::filesystem::path {
-        catalog_.manifest_ + ".refresh-" + std::to_string(sequence)
-    };
+    const auto staged_manifest = catalog_.manifest_complete_
+        ? std::filesystem::path {
+              catalog_.manifest_ + ".refresh-" + std::to_string(sequence) }
+        : std::filesystem::path { };
     task_ = host_resources_.submit(
         HostWorkKind::Maintenance, std::nullopt,
         [state = state_, catalog = std::move(catalog_snapshot),
@@ -289,7 +302,8 @@ void CatalogMaintenance::schedule()
             try {
                 completion.summary = completion.catalog->refresh_paths(
                     root, completion.paths, architecture, *known_identities);
-                if (completion.catalog->revision() != base_revision) {
+                if (!staged_manifest.empty() &&
+                    completion.catalog->revision() != base_revision) {
                     completion.manifest_staged =
                         completion.catalog->save(staged_manifest);
                 }

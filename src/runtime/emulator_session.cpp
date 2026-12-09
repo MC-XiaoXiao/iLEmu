@@ -251,7 +251,9 @@ void EmulatorSession::run()
     const auto native_thread_qos = resolve_pthread_contract(darwin_version).supports_bsdthread_ctl;
     SessionCatalog session_catalog { rootfs,
         arm_architecture_for_model(device.processor.model), catalog_manifest,
-        output };
+        output, options.catalog || options.jit_profile_mode != JitProfileMode::Off
+                    ? SessionCatalog::Population::FullTree
+                    : SessionCatalog::Population::OnDemand };
     if (host.stop_requested())
         return;
     const auto gles_backend = options.gles_backend;

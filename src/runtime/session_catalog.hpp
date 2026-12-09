@@ -31,9 +31,11 @@ namespace ilemu::runtime_detail {
 // it; a completed refresh replaces its contents only at the runtime poll point.
 class SessionCatalog {
 public:
+    enum class Population { FullTree, OnDemand };
+
     SessionCatalog(std::filesystem::path rootfs,
         ArmArchitectureVersion architecture, std::string manifest,
-        Output& output);
+        Output& output, Population population = Population::FullTree);
     SessionCatalog(const SessionCatalog&) = delete;
     SessionCatalog& operator=(const SessionCatalog&) = delete;
     [[nodiscard]] bool available() const { return loaded_; }
@@ -54,6 +56,9 @@ private:
     Output& output_;
     ExecutableCatalog entries_;
     bool loaded_ { };
+    // Runtime discovery is partial. Only a loaded manifest or a completed full
+    // scan may be published for later catalog/preparation consumers.
+    bool manifest_complete_ { };
 };
 
 // Bounded file observation and asynchronous catalog refresh. Worker captures
