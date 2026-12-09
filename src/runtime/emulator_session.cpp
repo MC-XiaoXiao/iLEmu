@@ -4369,16 +4369,23 @@ void EmulatorSession::run()
                 return guest_parallelism_policy.should_serialize(
                     prepared.scheduled.thread);
             });
-        // Keep two parallel candidates running together when a third VM
-        // prefers serial execution. Its first SVC still asks both peers to
-        // cooperate before the ordered kernel commit.
-        const auto mixed_parallel_batch = prepared_slices.size() == 3U &&
-            serial_lanes == 1 &&
-            prepared_slices[0].runtime->memory != prepared_slices[1].runtime->memory &&
-            prepared_slices[0].runtime->memory != prepared_slices[2].runtime->memory &&
-            prepared_slices[1].runtime->memory != prepared_slices[2].runtime->memory;
+        // Already selected threads in different VMs can run to their next SVC
+        // concurrently. Keep a compute lane active while syscall-heavy peers
+        // approach the same ordered kernel commit.
+        const auto independent_memory = [&] {
+            for (auto current = prepared_slices.begin();
+                current != prepared_slices.end(); ++current) {
+                if (std::any_of(prepared_slices.begin(), current,
+                        [&](const auto& earlier) {
+                            return earlier.runtime->memory == current->runtime->memory;
+                        }))
+                    return false;
+            }
+            return true;
+        };
         const auto parallel_guest_batch = prepared_slices.size() > 1U &&
-            (serial_lanes == 0 || mixed_parallel_batch);
+            (serial_lanes == 0 ||
+                (serial_lanes < std::ssize(prepared_slices) && independent_memory()));
         if (parallel_guest_batch) {
             // A nearly exhausted Guest quantum must not leave its lane idle
             // for a full peer quantum before the kernel commit window closes.
