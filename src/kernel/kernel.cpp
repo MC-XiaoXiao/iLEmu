@@ -2639,15 +2639,17 @@ bool CompatibilityKernel::pending_io_requires_host_poll_locked(
         found != pending_selects_.end()) {
         for (std::size_t word = 0; word < found->second.read_words.size();
             ++word) {
-            const auto requested = found->second.read_words[word] |
-                                   found->second.write_words[word];
-            for (std::uint32_t bit = 0; bit < 32U; ++bit) {
+            auto requested = found->second.read_words[word] |
+                             found->second.write_words[word];
+            while (requested != 0U) {
+                const auto bit = static_cast<std::uint32_t>(
+                    std::countr_zero(requested));
+                requested &= requested - 1U;
                 const auto descriptor =
                     static_cast<std::uint32_t>(word * 32U + bit);
                 if (descriptor >= found->second.descriptor_count)
                     break;
-                if ((requested & (std::uint32_t { 1 } << bit)) != 0U &&
-                    descriptor_requires_host_poll(descriptor)) {
+                if (descriptor_requires_host_poll(descriptor)) {
                     return true;
                 }
             }

@@ -1156,11 +1156,17 @@ bool CompatibilityKernel::system_event_available(std::uint32_t fd) const
     if (cursor == system_event_next_identifiers_.end())
         return false;
     std::lock_guard socket_lock { shared_state_->socket_mutex };
-    return std::any_of(shared_state_->kernel_events.begin(),
-        shared_state_->kernel_events.end(), [&](const auto& event) {
-            return event.identifier >= cursor->second &&
-                   system_event_matches(fd, event);
-        });
+    const auto& events = shared_state_->kernel_events;
+    if (events.empty())
+        return false;
+    // The retained queue is appended in identifier order. A cursor beyond its
+    // tail has nothing to read; retain the full scan across identifier wrap.
+    if (events.front().identifier <= events.back().identifier &&
+        events.back().identifier < cursor->second)
+        return false;
+    return std::any_of(events.begin(), events.end(), [&](const auto& event) {
+        return event.identifier >= cursor->second && system_event_matches(fd, event);
+    });
 }
 
 std::optional<KernelSharedState::KernelEvent>
@@ -1483,16 +1489,13 @@ bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd) const
         const auto queue = kqueues_.find(fd);
         if (queue == kqueues_.end())
             return false;
-        const auto active = any_descriptor_knote(queue->second,
-            [](std::uint32_t) { return true; });
-        if (!active)
-            return false;
-        // The root is already classified. Retain its cycle marker without
-        // repeating the descriptor lookups in the recursive leaf probe.
         DescriptorPollVisited visited;
-        visited.try_emplace(fd, true);
         return any_descriptor_knote(queue->second,
             [&](std::uint32_t descriptor) {
+                // Mark the root only when its first active descriptor is
+                // reached, avoiding a separate scan of the same knote prefix.
+                if (visited.empty())
+                    visited.try_emplace(fd, true);
                 return descriptor_requires_host_poll(descriptor, visited);
             });
     }
