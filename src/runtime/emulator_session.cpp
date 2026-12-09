@@ -3968,7 +3968,10 @@ void EmulatorSession::run()
                     transition_process.reset();
             }
         }
-        if (!input_preferred_thread) {
+        const auto& hid_queue = initial_runtime->kernel->hid_event_queue();
+        // An interactive callback can outlive its queue entry, but none can
+        // be in flight before the first input has been enqueued.
+        if (!input_preferred_thread && hid_queue.delivery_generation_snapshot() != 0U) {
             input_receivers.clear();
             for (const auto& runtime : runtimes) {
                 runtime->kernel->visit_interactive_input_processors(
@@ -3984,9 +3987,9 @@ void EmulatorSession::run()
                 std::span<const XnuThreadId> { input_receivers });
         }
         std::optional<XnuThreadId> queued_input_thread;
-        if (!input_preferred_thread) {
+        if (!input_preferred_thread && hid_queue.has_pending_events()) {
             for (const auto& runtime : runtimes) {
-                const auto processor = runtime->kernel->pending_input_processor();
+                const auto processor = hid_queue.pending_processor(runtime->kernel->process().pid);
                 if (!processor)
                     continue;
                 const XnuThreadId thread { runtime->kernel->process().pid,

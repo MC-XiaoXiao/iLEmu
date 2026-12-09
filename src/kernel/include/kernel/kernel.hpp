@@ -612,10 +612,9 @@ public:
         std::lock_guard lock { mutex_ };
         hid_event_system_hle_.visit_interactive_processors(process_.pid, visitor);
     }
-    // A queued physical event can precede entry into the native callback.
-    [[nodiscard]] std::optional<std::size_t> pending_input_processor() const
+    [[nodiscard]] const HidEventQueue& hid_event_queue() const
     {
-        return shared_state_->hid_event_queue.pending_processor(process_.pid);
+        return shared_state_->hid_event_queue;
     }
     [[nodiscard]] std::optional<std::uint64_t> next_timer_deadline() const;
     [[nodiscard]] TimerDeadlineSnapshot timer_deadline_snapshot() const;
