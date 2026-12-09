@@ -28,16 +28,24 @@ AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
             MemoryPermission::Read | MemoryPermission::Execute) ||
         range_accessible_locked(base, page_size, MemoryPermission::Write))
         return std::nullopt;
-    const auto* mapping = find_file_mapping_locked(base);
     const auto* page = find_page_locked(base);
+    if (!page || !page->backing || page->shared_writable ||
+        page->backing->shared_write_tracking_enabled())
+        return std::nullopt;
+    if (page->instructions) {
+        // Instruction overlays are immutable snapshots, separate from the
+        // data backing. Keep the snapshot alive until this view is revoked.
+        return ImmutableExecutablePage { page->backing, page->instructions,
+            std::span<const std::byte> { *page->instructions }, base,
+            executable_content_generation() };
+    }
+    const auto* mapping = find_file_mapping_locked(base);
     if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
-        !page || !page->backing || !page->file_cached || page->instructions ||
-        page->shared_writable || page->backing->shared_write_tracking_enabled() ||
-        !page->backing->has_immutable_bytes())
+        !page->file_cached || !page->backing->has_immutable_bytes())
         return std::nullopt;
     // Borrowed snapshot bytes have no writable storage. Shared imports reject
     // them and private writes detach; ordinary vnode pages remain checked.
-    return ImmutableExecutablePage { page->backing, page->backing->bytes(),
+    return ImmutableExecutablePage { page->backing, {}, page->backing->bytes(),
         base, executable_content_generation() };
 }
 

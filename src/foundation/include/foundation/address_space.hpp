@@ -191,10 +191,11 @@ public:
     };
     [[nodiscard]] std::optional<InstructionPageView>
     instruction_page_view(std::uint32_t address);
-    // A resident private RX snapshot whose physical bytes cannot become
-    // writable through another mapping. Mapping/content changes revoke reads.
+    // A resident RX snapshot whose instruction bytes cannot become writable
+    // through another mapping. Mapping/content changes revoke reads.
     struct ImmutableExecutablePage {
         std::shared_ptr<const GuestPageBacking> backing;
+        std::shared_ptr<const std::array<std::byte, page_size>> instruction_overlay;
         std::span<const std::byte> bytes;
         std::uint32_t base;
         std::uint64_t generation;
