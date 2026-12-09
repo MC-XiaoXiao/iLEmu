@@ -65,6 +65,13 @@ namespace {
         return static_cast<std::uint8_t>(permissions);
     }
 
+    constexpr bool has_read_only_execute_permission(std::uint8_t flags)
+    {
+        constexpr auto executable = mapped_page_flag | permission_bits(MemoryPermission::Execute);
+        constexpr auto mask = executable | permission_bits(MemoryPermission::Write);
+        return (flags & mask) == executable;
+    }
+
     bool range_overflows(std::uint32_t address, std::size_t size)
     {
         if (size == 0) {
@@ -2676,12 +2683,10 @@ bool AddressSpace::is_read_only_executable(
         return false;
     const auto end = page_range_end(address, size);
     auto lock = metadata_lock();
-    if (!range_accessible_locked(address, size, MemoryPermission::Execute) ||
-        range_accessible_locked(address, size, MemoryPermission::Write)) {
-        return false;
-    }
     for (std::uint64_t base = page_base(address); base < end;
         base += page_size) {
+        if (!has_read_only_execute_permission(page_permission_locked(base / page_size)))
+            return false;
         const auto page_address = static_cast<std::uint32_t>(base);
         const auto* page = find_page_locked(page_address);
         // Translation must not demand-read a cold file page to fold a
@@ -2707,15 +2712,13 @@ AddressSpace::executable_backing_identity(
         return std::nullopt;
     const auto end = page_range_end(address, size);
     auto lock = metadata_lock();
-    if (!range_accessible_locked(address, size, MemoryPermission::Execute) ||
-        range_accessible_locked(address, size, MemoryPermission::Write)) {
-        return std::nullopt;
-    }
 
     std::vector<ContentIdentity> source_identities;
     std::vector<std::byte> layout_material;
     for (std::uint64_t base = page_base(address); base < end;
         base += page_size) {
+        if (!has_read_only_execute_permission(page_permission_locked(base / page_size)))
+            return std::nullopt;
         const auto page_address = static_cast<std::uint32_t>(base);
         const auto mapping_after = file_mappings_.upper_bound(page_address);
         if (mapping_after == file_mappings_.begin())
