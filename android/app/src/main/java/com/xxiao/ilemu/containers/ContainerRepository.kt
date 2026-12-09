@@ -32,6 +32,13 @@ internal class ContainerRepository(context: Context) {
         save(change(get(id)))
     }
 
+    fun prepareSession(id: String) = synchronized(lock) {
+        val current = get(id)
+        val dirty = current.storageTree.isNotEmpty()
+        if (current.dirty != dirty || current.error.isNotEmpty())
+            save(current.copy(dirty = dirty, error = ""))
+    }
+
     fun removeOwned(id: String) {
         val container = get(id)
         // A migrated rootfs remains owned by the user; remove only its list entry.
