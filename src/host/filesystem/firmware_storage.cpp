@@ -207,10 +207,14 @@ void FirmwareStorage::prepare(const std::filesystem::path& root)
         return;
     for (const auto& child : std::filesystem::directory_iterator(root)) {
         try {
-            const auto info = host_status(child.path());
-            if (S_ISDIR(info.st_mode))
+            // Type observers reuse the iterator's cached type when available.
+            // Exclude symlinks first, before observers that follow their target.
+            // normalize() still validates the pinned inode and migrates modes.
+            if (child.is_symlink())
+                continue;
+            if (child.is_directory())
                 prepare(child.path());
-            else if (S_ISREG(info.st_mode))
+            else if (child.is_regular_file())
                 normalize(child.path());
         } catch (const std::system_error& error) {
             if (error.code() != std::errc::no_such_file_or_directory)
