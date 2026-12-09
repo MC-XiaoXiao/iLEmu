@@ -9,6 +9,8 @@
 
 namespace ilemu {
 
+class HostEventOwner;
+
 class AndroidHost final : public SessionHost {
 public:
     AndroidHost(
@@ -27,11 +29,13 @@ public:
     HostMemorySnapshot memory_snapshot() const override;
     HostMemoryBudgetSnapshot memory_budget_snapshot() const override;
     std::uint64_t thread_cpu_time_nanoseconds() const override;
+    void run_guest_control(const std::function<void(bool)>& control) override;
 
 private:
     std::filesystem::path control_path_;
     const std::atomic<bool>& stop_;
     int control_fd_ { -1 };
+    std::unique_ptr<HostEventOwner> event_owner_;
 };
 
 } // namespace ilemu

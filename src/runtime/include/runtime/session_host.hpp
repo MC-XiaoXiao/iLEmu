@@ -8,6 +8,7 @@
 #pragma once
 
 #include <memory>
+#include <functional>
 #include <string>
 
 #include "foundation/host_memory.hpp"
@@ -45,6 +46,10 @@ public:
     [[nodiscard]] virtual HostMemoryBudgetSnapshot
     memory_budget_snapshot() const = 0;
     [[nodiscard]] virtual std::uint64_t thread_cpu_time_nanoseconds() const = 0;
+    // A frontend may retain its event owner while one stable Guest owner runs
+    // this loop. True permits singleton execution on that independent owner.
+    virtual void run_guest_control(const std::function<void(bool)>& control)
+    { control(false); }
 };
 
 } // namespace ilemu

@@ -98,8 +98,16 @@ Java_com_xxiao_ilemu_NativeBridge_reclaimNativeSessionRetention(JNIEnv*, jobject
 extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_command(
     JNIEnv* env, jobject, jstring path, jstring command, jboolean stop)
 {
-    if (stop)
+    if (stop) {
         stop_requested.store(true);
+        // Match SdlDisplay's retained wake for a window-only idle owner.
+        // Keep commands before SDL initialization/after shutdown unchanged.
+        if (SDL_WasInit(SDL_INIT_EVENTS) != 0) {
+            SDL_Event wake { };
+            wake.type = SDL_USEREVENT;
+            SDL_PushEvent(&wake);
+        }
+    }
     const char* file = env->GetStringUTFChars(path, nullptr);
     if (!file)
         return JNI_FALSE;

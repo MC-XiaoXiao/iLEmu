@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "android_host.hpp"
 #include "android_sensors.hpp"
+#include "runtime/host_event_owner.hpp"
 
 #include <cerrno>
 #include <fcntl.h>
@@ -24,6 +25,7 @@ AndroidHost::AndroidHost(
     std::filesystem::path control_path, const std::atomic<bool>& stop)
     : control_path_ { std::move(control_path) }
     , stop_ { stop }
+    , event_owner_ { std::make_unique<HostEventOwner>() }
 {
     // Private app storage restricts this channel to the app and adb run-as in
     // debuggable builds. RDWR keeps the parser alive between command writers.
@@ -46,7 +48,11 @@ AndroidHost::~AndroidHost()
     ::unlink(control_path_.c_str());
 }
 
-bool AndroidHost::stop_requested() const { return stop_.load(); }
+bool AndroidHost::stop_requested() const
+{ return stop_.load() || event_owner_->stop_requested(); }
+
+void AndroidHost::run_guest_control(const std::function<void(bool)>& control)
+{ event_owner_->run_guest_control(control, [this] { return stop_.load(); }); }
 
 std::shared_ptr<SensorInput> AndroidHost::sensors() { return android_sensors(); }
 
@@ -55,15 +61,15 @@ void AndroidHost::initialize_graphics() { register_native_gles_renderer(); }
 std::unique_ptr<DisplayPresenter> AndroidHost::create_display(
     const DeviceModel& device)
 {
-    return std::make_unique<SdlDisplay>(
-        device.screen.panel, device.screen.user_interface);
+    return event_owner_->wrap_display(std::make_unique<SdlDisplay>(
+        device.screen.panel, device.screen.user_interface));
 }
 
 std::unique_ptr<ControlChannel> AndroidHost::create_control(
     const DeviceModel& device)
 {
-    return std::make_unique<LiveControl>(control_fd_,
-        device.screen.user_interface, device.input.system_gestures);
+    return event_owner_->wrap_control(std::make_unique<LiveControl>(control_fd_,
+        device.screen.user_interface, device.input.system_gestures));
 }
 
 SessionAudio AndroidHost::create_audio()

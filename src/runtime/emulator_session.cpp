@@ -3118,6 +3118,9 @@ void EmulatorSession::run()
                 pending_control_commands.push_back(std::move(command));
     };
 
+    host.run_guest_control([&](bool independent_event_owner) {
+        if (independent_event_owner)
+            output.marker("[execution] separate-event-owner singleton-on-control=1");
     while ((!bounded_execution || remaining_ticks != 0) &&
            !initial_runtime->kernel->process().exited && !hard_stop &&
            !host.stop_requested()) {
@@ -4489,7 +4492,10 @@ void EmulatorSession::run()
                     }
                 }
                 std::array<GuestExecutionRequest*, 1> request { &execution };
-                guest_execution_coordinator->run(request, service_host);
+                if (independent_event_owner)
+                    guest_execution_coordinator->run_on_control_owner(execution, service_host);
+                else
+                    guest_execution_coordinator->run(request, service_host);
             }
         }
 
@@ -5583,6 +5589,7 @@ void EmulatorSession::run()
             wait_for_host_activity(delay, true);
         }
     }
+    });
     snapshots.cancel();
     output.line(
         "[display-attribution] vsync-pulses=" +
