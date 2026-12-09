@@ -780,9 +780,24 @@ public:
                 native_template_lookup_receipt_);
             if (!lookup || !lookup.artifact->data.native_template ||
                 lookup.artifact->data.native_template->LocationDescriptor() !=
-                    location_descriptor ||
-                !dependencies_match(*lookup.artifact))
+                    location_descriptor)
                 return {};
+            if (!dependencies_match(*lookup.artifact)) {
+                // A new VM can name this immutable page before its first code
+                // read makes it resident. Perform only the demand translator's
+                // first aligned read, preserving its async fault/retry boundary,
+                // then revalidate the complete live dependency before import.
+                // Explicit preparation must never fault pages through this path.
+                if (!lookup.artifact->data.implicit_native_page_dependency ||
+                    !FilePageFaultScope::enabled() ||
+                    FilePageFaultScope::suspended() ||
+                    portable_generation_location_ ||
+                    explicit_artifact_publication_ ||
+                    !MemoryReadCode(
+                        static_cast<std::uint32_t>(location_descriptor) & ~3U) ||
+                    !dependencies_match(*lookup.artifact))
+                    return {};
+            }
             native_template_lookup_ = std::move(lookup);
             if (diagnostics)
                 native_template_import_started_ = std::chrono::steady_clock::now();
