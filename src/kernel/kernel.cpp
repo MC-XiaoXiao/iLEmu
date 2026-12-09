@@ -226,8 +226,27 @@ namespace {
         }
         ~EventPollDiagnostics()
         {
+            // Keep ordinary polls out of the reporting function's stream and
+            // stack-protector prologue when diagnostics did not sample them.
+            if (sampled_)
+                finish_sample();
+        }
+        void checkpoint(Phase next)
+        {
             if (!sampled_)
                 return;
+            const auto now = std::chrono::steady_clock::now();
+            batch_.nanoseconds[static_cast<std::size_t>(phase_)] +=
+                static_cast<std::uint64_t>(std::chrono::duration_cast<
+                    std::chrono::nanoseconds>(now - started_).count());
+            phase_ = next;
+            started_ = now;
+        }
+        void scanned() { scanned_ = true; }
+        void redriven() { redriven_ = true; }
+    private:
+        [[gnu::noinline]] void finish_sample()
+        {
             checkpoint(Phase::Count);
             ++batch_.samples;
             batch_.scans += scanned_;
@@ -247,20 +266,6 @@ namespace {
             batch_.samples = batch_.scans = batch_.redrives = 0;
             batch_.nanoseconds.fill(0);
         }
-        void checkpoint(Phase next)
-        {
-            if (!sampled_)
-                return;
-            const auto now = std::chrono::steady_clock::now();
-            batch_.nanoseconds[static_cast<std::size_t>(phase_)] +=
-                static_cast<std::uint64_t>(std::chrono::duration_cast<
-                    std::chrono::nanoseconds>(now - started_).count());
-            phase_ = next;
-            started_ = now;
-        }
-        void scanned() { scanned_ = true; }
-        void redriven() { redriven_ = true; }
-    private:
         struct Batch {
             std::uint64_t random { 1 }, samples { }, scans { }, redrives { };
             std::array<std::uint64_t, 6> nanoseconds { };
