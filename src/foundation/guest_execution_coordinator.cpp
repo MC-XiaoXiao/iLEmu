@@ -174,6 +174,8 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
     }
     if (requests.empty())
         return;
+    auto next_host_service =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds { 1 };
     // Capture once before any worker can run. A late-starting lane must
     // still observe an SVC completed by an earlier lane in this window.
     auto* commit_signal = requests.size() > 1U ? &impl_->commit_signal : nullptr;
@@ -190,8 +192,8 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
                     });
             };
             if (service_host)
-                impl_->completion_available.wait_for(
-                    lock, std::chrono::milliseconds { 1 }, completed);
+                impl_->completion_available.wait_until(
+                    lock, next_host_service, completed);
             else
                 impl_->completion_available.wait(lock, completed);
             for (auto& channel : impl_->channels) {
@@ -201,9 +203,11 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
                     --impl_->outstanding;
                 }
             }
-            if (impl_->outstanding != 0U && service_host) {
+            if (service_host && std::chrono::steady_clock::now() >= next_host_service) {
                 lock.unlock();
                 service_host();
+                next_host_service = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds { 1 };
                 lock.lock();
             }
         }
