@@ -50,11 +50,9 @@ std::chrono::nanoseconds GuestExecutionPolicy::budget(
             "guest execution budget requires a registered XNU thread"
         };
     }
-    const auto history = histories_.find(request.thread);
-    const auto saturation_level =
-        history == histories_.end() ? 0U : history->second.saturation_level;
-    const auto translation_active = history != histories_.end() &&
-        history->second.translation_active;
+    auto& turn = histories_[request.thread];
+    const auto saturation_level = turn.saturation_level;
+    const auto translation_active = turn.translation_active;
     auto policy_cap = throughput_budget_;
 
     // A thread which just translated guest code is still building its cold
@@ -114,7 +112,6 @@ std::chrono::nanoseconds GuestExecutionPolicy::budget(
     limit_for_deadline(request.host_control_delay);
     limit_for_deadline(request.guest_realtime_deadline_delay);
     result = std::clamp(result, minimum_budget_, throughput_budget_);
-    auto& turn = histories_[request.thread];
     if (turn.deadline <= request.now) {
         turn.deadline = request.now + result;
         turn.continuation_host_ns = 0;
