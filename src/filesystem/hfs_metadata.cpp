@@ -411,8 +411,11 @@ std::optional<DirectoryEntryMetadata> MetadataProvider::query_directory_entry(
 std::optional<Metadata> MetadataProvider::query(
     const std::filesystem::path& path, bool follow_symlink,
     bool include_directory_entry_count, int host_descriptor,
-    MetadataQueryFields fields) const
+    MetadataQueryFields fields, const AttributeRequest* attributes) const
 {
+    const auto needs_common = [attributes](std::uint32_t mask) {
+        return !attributes || (attributes->common & mask) != 0U;
+    };
     struct stat status { };
     if ((host_descriptor >= 0 ? ::fstat(host_descriptor, &status)
             : follow_symlink  ? ::stat(path.c_str(), &status)
@@ -434,22 +437,29 @@ std::optional<Metadata> MetadataProvider::query(
     result.object_type = result.directory          ? 2U
                          : S_ISLNK(status.st_mode) ? 5U
                                                    : 1U;
-    result.mode = numeric_xattr(
-        path, "user.hfsfuse.record.file_mode", follow_symlink, host_descriptor)
-                      .value_or(static_cast<std::uint32_t>(status.st_mode));
-    auto owner = numeric_xattr(path, "user.hfsfuse.record.owner_id",
-        follow_symlink, host_descriptor);
-    auto group = numeric_xattr(path, "user.hfsfuse.record.group_id",
-        follow_symlink, host_descriptor);
+    result.mode = static_cast<std::uint32_t>(status.st_mode);
+    if (needs_common(attribute::common_access_mask))
+        result.mode = numeric_xattr(path, "user.hfsfuse.record.file_mode",
+            follow_symlink, host_descriptor).value_or(result.mode);
+    // An unrequested identity is already resolved for this partial query, so
+    // the shared parent walk visits only missing, requested owner/group data.
+    auto owner = needs_common(attribute::common_owner_id)
+        ? numeric_xattr(path, "user.hfsfuse.record.owner_id",
+              follow_symlink, host_descriptor)
+        : std::optional<std::uint32_t> { 0U };
+    auto group = needs_common(attribute::common_group_id)
+        ? numeric_xattr(path, "user.hfsfuse.record.group_id",
+              follow_symlink, host_descriptor)
+        : std::optional<std::uint32_t> { 0U };
     if ((!owner || !group) && is_descendant)
         inherit_identity(normalized_root, normalized_path,
             static_cast<std::size_t>(std::distance(relative.begin(), relative.end())),
             owner, group);
     result.owner = owner.value_or(0);
     result.group = group.value_or(0);
-    result.flags = numeric_xattr(
-        path, "user.hfsfuse.record.bsd_flags", follow_symlink, host_descriptor)
-                       .value_or(0);
+    if (needs_common(attribute::common_flags))
+        result.flags = numeric_xattr(path, "user.hfsfuse.record.bsd_flags",
+            follow_symlink, host_descriptor).value_or(0);
     result.link_count = static_cast<std::uint32_t>(status.st_nlink);
     // Extracted HFS volumes preserve the guest catalog ID as an xattr. Use
     // that identity for ordinary vnodes; only true hard links need the host
@@ -477,21 +487,26 @@ std::optional<Metadata> MetadataProvider::query(
             static_cast<std::int32_t>(status.st_atim.tv_nsec) };
     result.host_modification_time = result.modification_time;
     result.host_change_time = result.change_time;
-    result.creation_time =
-        parse_hfs_time(read_xattr(path, "user.hfsfuse.record.date_created",
-                           follow_symlink, host_descriptor)
-                           .value_or(std::vector<std::byte> { }))
-            .value_or(result.change_time);
+    result.creation_time = result.change_time;
+    if (needs_common(attribute::common_creation_time))
+        result.creation_time =
+            parse_hfs_time(read_xattr(path, "user.hfsfuse.record.date_created",
+                               follow_symlink, host_descriptor)
+                               .value_or(std::vector<std::byte> { }))
+                .value_or(result.change_time);
     // stat/stat64 consume only the fields above. Keep vnode index publication,
     // descriptor identity and host timestamps before skipping extended HFS data.
     if (fields == MetadataQueryFields::Stat)
         return result;
-    result.data_protection_class = numeric_xattr(path,
-        "user.hfsfuse.record.protection_class", follow_symlink, host_descriptor)
-                                       .value_or(0);
+    if (!attributes)
+        result.data_protection_class = numeric_xattr(path,
+            "user.hfsfuse.record.protection_class", follow_symlink, host_descriptor)
+                                           .value_or(0);
     if (is_root) {
         result.parent_catalog_id = hfs_root_parent_id;
-    } else {
+    } else if (!attributes || (attributes->volume == 0U &&
+                   needs_common(attribute::common_parent_id |
+                       attribute::common_parent_file_id))) {
         struct stat parent_status { };
         const auto parent = path.parent_path();
         result.parent_catalog_id =
@@ -502,33 +517,46 @@ std::optional<Metadata> MetadataProvider::query(
                                     : inode_catalog_id(parent_status))
                 : hfs_root_catalog_id;
     }
-    const auto sidecar = resource_sidecar(path);
-    std::error_code resource_error;
-    if (std::filesystem::is_regular_file(sidecar, resource_error)) {
-        result.resource_length =
-            std::filesystem::file_size(sidecar, resource_error);
-        result.resource_allocation_size =
-            (result.resource_length + hfs_block_size - 1U) &
-            ~(static_cast<std::uint64_t>(hfs_block_size) - 1U);
-    } else if (const auto fork = read_xattr(path, "user.com.apple.ResourceFork",
-                   follow_symlink, host_descriptor)) {
-        result.resource_length = fork->size();
+    constexpr auto resource_fields = attribute::file_total_size |
+        attribute::file_allocation_size | attribute::file_resource_length |
+        attribute::file_resource_allocation_size;
+    if (!attributes || (!result.directory && attributes->volume == 0U &&
+            (attributes->file & resource_fields) != 0U)) {
+        const auto sidecar = resource_sidecar(path);
+        std::error_code resource_error;
+        const auto sidecar_size = std::filesystem::file_size(sidecar, resource_error);
+        if (!resource_error) {
+            result.resource_length = sidecar_size;
+        } else {
+            // Attribute encoders consume only the fork length, not its bytes.
+            const auto reader = follow_symlink ? ::getxattr : ::lgetxattr;
+            const auto size = host_descriptor >= 0
+                ? ::fgetxattr(host_descriptor, "user.com.apple.ResourceFork", nullptr, 0)
+                : reader(path.c_str(), "user.com.apple.ResourceFork", nullptr, 0);
+            if (size >= 0)
+                result.resource_length = static_cast<std::uint64_t>(size);
+        }
         result.resource_allocation_size =
             (result.resource_length + hfs_block_size - 1U) &
             ~(static_cast<std::uint64_t>(hfs_block_size) - 1U);
     }
-    result.backup_time =
-        parse_hfs_time(read_xattr(path, "user.hfsfuse.record.date_backedup",
-                           follow_symlink, host_descriptor)
-                           .value_or(std::vector<std::byte> { }))
-            .value_or(Timestamp { });
-    if (const auto finder = read_xattr(path, "user.com.apple.FinderInfo",
-            follow_symlink, host_descriptor)) {
-        std::copy_n(finder->begin(),
-            std::min(finder->size(), result.finder_info.size()),
-            result.finder_info.begin());
+    if (needs_common(attribute::common_backup_time))
+        result.backup_time =
+            parse_hfs_time(read_xattr(path, "user.hfsfuse.record.date_backedup",
+                               follow_symlink, host_descriptor)
+                               .value_or(std::vector<std::byte> { }))
+                .value_or(Timestamp { });
+    if (needs_common(attribute::common_finder_info)) {
+        if (const auto finder = read_xattr(path, "user.com.apple.FinderInfo",
+                follow_symlink, host_descriptor)) {
+            std::copy_n(finder->begin(),
+                std::min(finder->size(), result.finder_info.size()),
+                result.finder_info.begin());
+        }
     }
-    if (result.directory && include_directory_entry_count) {
+    if (result.directory && include_directory_entry_count &&
+        (!attributes || (attributes->volume == 0U &&
+            (attributes->directory & attribute::directory_entry_count) != 0U))) {
         std::error_code error;
         for (std::filesystem::directory_iterator iterator { path, error }, end;
             !error && iterator != end; iterator.increment(error)) {

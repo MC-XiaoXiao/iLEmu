@@ -94,7 +94,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
             work->started_ns = steady_nanoseconds();
             work->path = bsd_support::resolve_guest_path(root, directory, path, follow);
             work->metadata = provider.query(work->path, follow,
-                (request.directory & hfs::attribute::directory_entry_count) != 0U);
+                (request.directory & hfs::attribute::directory_entry_count) != 0U,
+                -1, hfs::MetadataQueryFields::All, &request);
             work->error = work->metadata ? 0U : 2U;
             work->elapsed_ns = steady_nanoseconds() - work->started_ns;
         };

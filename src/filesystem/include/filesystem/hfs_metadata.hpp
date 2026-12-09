@@ -222,11 +222,14 @@ public:
     [[nodiscard]] std::optional<std::filesystem::path> path_for_catalog_id(
         std::uint64_t object_id) const;
 
+    // An attribute request limits collection to values its encoder consumes.
+    // Vnode identity, catalog publication and host timestamps stay complete.
     [[nodiscard]] std::optional<Metadata> query(
         const std::filesystem::path& path, bool follow_symlink,
         bool include_directory_entry_count = true,
         int host_descriptor = -1,
-        MetadataQueryFields fields = MetadataQueryFields::All) const;
+        MetadataQueryFields fields = MetadataQueryFields::All,
+        const AttributeRequest* attributes = nullptr) const;
     [[nodiscard]] std::optional<DirectoryEntryMetadata> query_directory_entry(
         const std::filesystem::path& path, bool follow_symlink) const;
     [[nodiscard]] static bool valid_request(const AttributeRequest& request);
