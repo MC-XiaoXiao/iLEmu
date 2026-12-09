@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -22,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -70,27 +73,37 @@ inline constexpr auto jit_artifact_validation_rejection_count =
 struct JitArtifactKey {
     PortableExecutableIdentity content_identity;
     PortableLayoutIdentity layout_identity;
-    std::uint32_t guest_pc { };
-    bool thumb { };
     // Dynarmic's complete block location. guest_pc/thumb remain as readable
     // fields for diagnostics, but this value is the cache identity for all
     // CPSR/FPSCR/IT/single-step state that affects translation.
     std::uint64_t location_descriptor { };
-    ArmArchitectureVersion architecture { ArmArchitectureVersion::Armv6K };
-    ArmCpuModelKind cpu_model { ArmCpuModelKind::Arm1176JzfS };
+    std::uint64_t dynarmic_build_fingerprint { };
+    std::uint64_t codegen_options { };
+    std::uint64_t host_feature_mask { };
+    std::uint32_t guest_pc { };
     std::uint32_t timing_model_version { };
     std::uint32_t guest_ticks_per_second { };
     std::uint32_t image_slide { };
     std::uint32_t hle_abi_version { };
     std::uint32_t backend_abi_version { };
-    std::uint64_t dynarmic_build_fingerprint { };
-    std::uint64_t codegen_options { };
-    JitHostIsa host_isa { JitHostIsa::Unknown };
-    std::uint64_t host_feature_mask { };
     std::uint32_t artifact_format_version { };
+    ArmArchitectureVersion architecture { ArmArchitectureVersion::Armv6K };
+    ArmCpuModelKind cpu_model { ArmCpuModelKind::Arm1176JzfS };
+    JitHostIsa host_isa { JitHostIsa::Unknown };
+    bool thumb { };
 
-    friend bool operator==(
-        const JitArtifactKey&, const JitArtifactKey&) = default;
+    friend constexpr bool operator==(
+        const JitArtifactKey& left, const JitArtifactKey& right) noexcept
+    {
+        // The in-memory key has no padding. Disk records encode each field
+        // separately and retain their own field order.
+        static_assert(std::has_unique_object_representations_v<JitArtifactKey>);
+        if (std::is_constant_evaluated()) {
+            using Bytes = std::array<std::byte, sizeof(JitArtifactKey)>;
+            return std::bit_cast<Bytes>(left) == std::bit_cast<Bytes>(right);
+        }
+        return std::memcmp(&left, &right, sizeof(left)) == 0;
+    }
 };
 
 struct JitArtifactKeyHash {

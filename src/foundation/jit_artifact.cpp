@@ -27,8 +27,6 @@
 #include <unordered_set>
 #include <utility>
 
-#include <boost/container_hash/hash.hpp>
-
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/native_code_template.h>
 
@@ -2210,34 +2208,8 @@ namespace {
 std::size_t JitArtifactKeyHash::operator()(
     const JitArtifactKey& key) const noexcept
 {
-    auto hash = std::size_t { 0 };
-    // This hash selects an in-memory bucket; equality still compares the full
-    // key. Hash each complete digest with the standard library's byte-range
-    // implementation and combine scalar values rather than serializing them.
-    const auto combine_identity = [&hash](const ContentIdentity& identity) {
-        const std::string_view bytes {
-            reinterpret_cast<const char*>(identity.digest.data()),
-            identity.digest.size() };
-        boost::hash_combine(hash, std::hash<std::string_view> { }(bytes));
-    };
-    combine_identity(key.content_identity);
-    combine_identity(key.layout_identity);
-    boost::hash_combine(hash, key.guest_pc);
-    boost::hash_combine(hash, key.thumb);
-    boost::hash_combine(hash, key.location_descriptor);
-    boost::hash_combine(hash, static_cast<std::uint8_t>(key.architecture));
-    boost::hash_combine(hash, static_cast<std::uint8_t>(key.cpu_model));
-    boost::hash_combine(hash, key.timing_model_version);
-    boost::hash_combine(hash, key.guest_ticks_per_second);
-    boost::hash_combine(hash, key.image_slide);
-    boost::hash_combine(hash, key.hle_abi_version);
-    boost::hash_combine(hash, key.backend_abi_version);
-    boost::hash_combine(hash, key.dynarmic_build_fingerprint);
-    boost::hash_combine(hash, key.codegen_options);
-    boost::hash_combine(hash, static_cast<std::uint8_t>(key.host_isa));
-    boost::hash_combine(hash, key.host_feature_mask);
-    boost::hash_combine(hash, key.artifact_format_version);
-    return hash;
+    return std::hash<std::string_view> { }(
+        { reinterpret_cast<const char*>(&key), sizeof(key) });
 }
 
 #if defined(__ANDROID__)
