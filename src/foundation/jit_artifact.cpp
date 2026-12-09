@@ -2671,7 +2671,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             if (auto resident = artifacts_.find(resident_key);
                 resident != artifacts_.end()) {
                 if (retention == JitArtifactRetention::BootWorkingSet) {
-                    resident->second.boot_working_set = true;
+                    resident.value().boot_working_set = true;
                 }
                 touch_locked(resident);
             }
@@ -2922,7 +2922,7 @@ void JitArtifactStore::touch_locked(ArtifactMap::iterator iterator) const
         const bool was_first_boot = position == boot_lru_begin_;
         const auto next = std::next(position);
         lru_.splice(lru_.end(), lru_, position);
-        iterator->second.lru_position = std::prev(lru_.end());
+        iterator.value().lru_position = std::prev(lru_.end());
         if (was_first_boot) {
             boot_lru_begin_ =
                 next == lru_.end() ? iterator->second.lru_position : next;
@@ -2968,7 +2968,7 @@ void JitArtifactStore::note_artifact_consumed_locked(
                 lookup.artifact->data.translation_nanoseconds);
     }
     if (resident != artifacts_.end()) {
-        increment_benefit(resident->second);
+        increment_benefit(resident.value());
     }
     if (pending != pending_writebacks_.end()) {
         increment_benefit(pending->second);
@@ -2998,13 +2998,13 @@ void JitArtifactStore::note_artifact_consumed_locked(
                 std::numeric_limits<std::uint64_t>::max()) {
                 ++stats_.prefetched_useful;
             }
-            resident->second.startup_prefetch_used = true;
-            resident->second.loaded_from_disk = false;
+            resident.value().startup_prefetch_used = true;
+            resident.value().loaded_from_disk = false;
         }
     }
     if (resident != artifacts_.end() &&
         resident->second.artifact == lookup.artifact) {
-        resident->second.loaded_from_disk = false;
+        resident.value().loaded_from_disk = false;
     }
 }
 
@@ -3092,7 +3092,7 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::promote_retention_lock
         if (!resident->second.boot_working_set &&
             !resident->second.artifact->data.native_only()) {
             promote_resident_retention_locked(resident);
-            resident->second.benefit_generation = generation();
+            resident.value().benefit_generation = generation();
             changed = true;
         }
     }
@@ -3118,8 +3118,8 @@ void JitArtifactStore::promote_resident_retention_locked(
         return;
     const bool had_boot_records = boot_lru_begin_ != lru_.end();
     lru_.splice(lru_.end(), lru_, iterator->second.lru_position);
-    iterator->second.lru_position = std::prev(lru_.end());
-    iterator->second.boot_working_set = true;
+    iterator.value().lru_position = std::prev(lru_.end());
+    iterator.value().boot_working_set = true;
     if (!had_boot_records) {
         boot_lru_begin_ = iterator->second.lru_position;
     }
@@ -3139,7 +3139,7 @@ void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
         // that template one more turn before a stream of first translations
         // evicts it; the existing queue and byte budget remain authoritative.
         if (iterator != artifacts_.end() && iterator->second.native_reused) {
-            iterator->second.native_reused = false;
+            iterator.value().native_reused = false;
             touch_locked(iterator);
             continue;
         }
@@ -3560,7 +3560,7 @@ void JitArtifactStore::record_native_imported_locked(
         resident != artifacts_.end() &&
         resident->second.artifact == lookup.artifact &&
         lookup.artifact->data.native_only()) {
-        resident->second.native_reused = true;
+        resident.value().native_reused = true;
     }
 }
 

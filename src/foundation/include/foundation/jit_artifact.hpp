@@ -28,6 +28,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <tsl/robin_map.h>
+
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
 
@@ -641,7 +643,7 @@ private:
             return left == *right;
         }
     };
-    using ArtifactMap = std::unordered_map<ResidentKey,
+    using ArtifactMap = tsl::robin_map<ResidentKey,
         ArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
     using DiskArtifactMap = std::unordered_map<JitArtifactKey,
         DiskArtifactRecord, JitArtifactKeyPointerHash, JitArtifactKeyPointerEqual>;
