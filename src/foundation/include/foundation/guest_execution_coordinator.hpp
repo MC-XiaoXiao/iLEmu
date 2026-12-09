@@ -80,6 +80,11 @@ public:
     // kernel state or the requests. Completion wakes the coordinator directly.
     void run(std::span<GuestExecutionRequest*> requests,
         const std::function<void()>& service_host = {});
+    // Only for a control owner whose frontend collects events independently.
+    // Uses the identical slot, execution scope and CPU-time accounting without
+    // submitting a singleton to a worker. Multi-lane run() remains unchanged.
+    void run_on_control_owner(GuestExecutionRequest& request,
+        const std::function<void()>& service_host = {});
     static void execute(GuestExecutionRequest& request) noexcept;
     [[nodiscard]] static bool in_execution_channel() noexcept;
 
@@ -87,6 +92,7 @@ private:
     void publish_locked(GuestExecutionRequest& request,
         execution::GuestCooperationSignal* commit_signal = nullptr,
         std::uint64_t commit_generation = 0);
+    void execute_on_channel(GuestExecutionRequest& request);
     void worker_loop(std::size_t index);
     void stop() noexcept;
 

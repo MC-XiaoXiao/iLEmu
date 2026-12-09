@@ -219,6 +219,61 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
     }
 }
 
+void GuestExecutionCoordinator::run_on_control_owner(GuestExecutionRequest& request,
+    const std::function<void()>& service_host)
+{
+    const auto host_service_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds { 1 };
+    {
+        std::lock_guard lock { impl_->mutex };
+        if (impl_->outstanding != 0U || impl_->stopping ||
+            !request.cpu || request.execution_slot >= impl_->channels.size())
+            throw std::logic_error { "invalid control-owner execution window" };
+        auto& channel = impl_->channels[request.execution_slot];
+        if (channel.state != Impl::State::Idle)
+            throw std::logic_error { "control-owner execution channel is occupied" };
+        request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
+        request.completion_generation = polled_completion_generation_;
+        request.commit_signal = nullptr;
+        request.commit_generation = impl_->commit_signal.generation();
+        channel.request = &request;
+        channel.state = Impl::State::Running;
+        ++impl_->outstanding;
+    }
+    const auto release = [&] {
+        std::lock_guard lock { impl_->mutex };
+        auto& channel = impl_->channels[request.execution_slot];
+        channel.request = nullptr;
+        channel.state = Impl::State::Idle;
+        --impl_->outstanding;
+    };
+    try {
+        execute_on_channel(request);
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
+    // Frontend collection continues independently during execute(). Deliver its
+    // retained commands on the same overdue final boundary as run(singleton).
+    if (service_host && std::chrono::steady_clock::now() >= host_service_deadline)
+        service_host();
+}
+
+void GuestExecutionCoordinator::execute_on_channel(GuestExecutionRequest& request)
+{
+    struct ChannelScope {
+        bool previous { std::exchange(execution_channel_active, true) };
+        ~ChannelScope() { execution_channel_active = previous; }
+    } scope;
+    const auto cpu_started = impl_->cpu_time_source ? impl_->cpu_time_source() : 0U;
+    execute(request);
+    if (request.commit_signal && request.result.svc)
+        request.commit_signal->notify();
+    if (impl_->cpu_time_source)
+        request.cpu_time_ns = impl_->cpu_time_source() - cpu_started;
+}
+
 void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
 {
     request.result = { };
@@ -285,18 +340,9 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
         channel.state = Impl::State::Running;
         auto* request = channel.request;
         lock.unlock();
-        execution_channel_active = true;
-        const auto cpu_started =
-            impl_->cpu_time_source ? impl_->cpu_time_source() : 0U;
-        execute(*request);
-        // Deferred SVC dispatch requires the whole Guest commit window back.
-        // Only request host cooperation; peers retain their actual ticks,
-        // Guest quantum and scheduler state at existing safe checkpoints.
-        if (request->commit_signal && request->result.svc)
-            request->commit_signal->notify();
-        if (impl_->cpu_time_source)
-            request->cpu_time_ns = impl_->cpu_time_source() - cpu_started;
-        execution_channel_active = false;
+        // The same scope/accounting wrapper is used by the independent
+        // control owner for singleton requests.
+        execute_on_channel(*request);
         lock.lock();
         channel.state = Impl::State::Completed;
         impl_->completion_available.notify_one();
