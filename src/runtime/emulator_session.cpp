@@ -3120,7 +3120,7 @@ void EmulatorSession::run()
 
     host.run_guest_control([&](bool independent_event_owner) {
         if (independent_event_owner)
-            output.marker("[execution] separate-event-owner singleton-on-control=1");
+            output.marker("[execution] separate-event-owner singleton-on-control=1 multi-control-lane=1");
     while ((!bounded_execution || remaining_ticks != 0) &&
            !initial_runtime->kernel->process().exited && !hard_stop &&
            !host.stop_requested()) {
@@ -4457,7 +4457,11 @@ void EmulatorSession::run()
         if (parallel_guest_batch) {
             for (auto& prepared : prepared_slices)
                 execution_requests.push_back(&prepared.execution);
-            guest_execution_coordinator->run(execution_requests, service_host);
+            if (independent_event_owner)
+                guest_execution_coordinator->run_with_control_lane(
+                    execution_requests, service_host);
+            else
+                guest_execution_coordinator->run(execution_requests, service_host);
         } else {
             for (auto& prepared : prepared_slices) {
                 const auto thread = prepared.scheduled.thread;

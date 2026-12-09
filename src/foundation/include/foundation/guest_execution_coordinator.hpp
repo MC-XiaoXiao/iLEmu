@@ -85,13 +85,21 @@ public:
     // submitting a singleton to a worker. Multi-lane run() remains unchanged.
     void run_on_control_owner(GuestExecutionRequest& request,
         const std::function<void()>& service_host = {});
+    // An independently serviced frontend permits the first lane of a parallel
+    // window to run on the control owner. Deferred completion and commit still
+    // wait for every lane. Overdue service_host runs when that lane returns;
+    // callers needing it to publish host completions must keep using run().
+    void run_with_control_lane(std::span<GuestExecutionRequest*> requests,
+        const std::function<void()>& service_host = {});
     static void execute(GuestExecutionRequest& request) noexcept;
     [[nodiscard]] static bool in_execution_channel() noexcept;
 
 private:
     void publish_locked(GuestExecutionRequest& request,
         execution::GuestCooperationSignal* commit_signal = nullptr,
-        std::uint64_t commit_generation = 0);
+        std::uint64_t commit_generation = 0, bool control_owner = false);
+    void run_window(std::span<GuestExecutionRequest*> requests,
+        const std::function<void()>& service_host, bool use_control_lane);
     void execute_on_channel(GuestExecutionRequest& request);
     void worker_loop(std::size_t index);
     void stop() noexcept;

@@ -103,7 +103,7 @@ void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
 
 void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request,
     execution::GuestCooperationSignal* commit_signal,
-    std::uint64_t commit_generation)
+    std::uint64_t commit_generation, bool control_owner)
 {
     auto& channel = impl_->channels[request.execution_slot];
     request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
@@ -111,9 +111,10 @@ void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request,
     request.commit_signal = commit_signal;
     request.commit_generation = commit_generation;
     channel.request = &request;
-    channel.state = Impl::State::Submitted;
+    channel.state = control_owner ? Impl::State::Running : Impl::State::Submitted;
     ++impl_->outstanding;
-    channel.work_available.notify_one();
+    if (!control_owner)
+        channel.work_available.notify_one();
 }
 
 GuestExecutionRequest* GuestExecutionCoordinator::wait()
@@ -157,6 +158,20 @@ void GuestExecutionCoordinator::notify_host_completion() noexcept
 void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
     const std::function<void()>& service_host)
 {
+    run_window(requests, service_host, false);
+}
+
+void GuestExecutionCoordinator::run_with_control_lane(
+    std::span<GuestExecutionRequest*> requests,
+    const std::function<void()>& service_host)
+{
+    run_window(requests, service_host, true);
+}
+
+void GuestExecutionCoordinator::run_window(
+    std::span<GuestExecutionRequest*> requests,
+    const std::function<void()>& service_host, bool use_control_lane)
+{
     std::unique_lock lock { impl_->mutex };
     if (impl_->outstanding != 0U)
         throw std::logic_error { "guest execution windows cannot overlap" };
@@ -180,10 +195,29 @@ void GuestExecutionCoordinator::run(std::span<GuestExecutionRequest*> requests,
     // still observe an SVC completed by an earlier lane in this window.
     auto* commit_signal = requests.size() > 1U ? &impl_->commit_signal : nullptr;
     const auto commit_generation = impl_->commit_signal.generation();
+    // Preserve scheduler order and every physical slot. Only the carrier of
+    // the first selected lane changes; its worker stays idle for this window.
+    auto* control_request = use_control_lane && requests.size() > 1U
+        ? requests.front() : nullptr;
     for (auto* request : requests)
-        publish_locked(*request, commit_signal, commit_generation);
+        publish_locked(*request, commit_signal, commit_generation,
+            request == control_request);
 
     try {
+        if (control_request) {
+            std::exception_ptr execution_error;
+            lock.unlock();
+            try {
+                execute_on_channel(*control_request);
+            } catch (...) {
+                execution_error = std::current_exception();
+            }
+            lock.lock();
+            impl_->channels[control_request->execution_slot].state =
+                Impl::State::Completed;
+            if (execution_error)
+                std::rethrow_exception(execution_error);
+        }
         while (impl_->outstanding != 0U) {
             const auto completed = [this] {
                 return std::any_of(impl_->channels.begin(), impl_->channels.end(),
