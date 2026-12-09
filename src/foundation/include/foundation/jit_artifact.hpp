@@ -169,8 +169,8 @@ struct JitArtifactLimits {
     // back into an unbounded payload load.
     std::size_t startup_prefetch_entries { 256U };
     std::size_t startup_prefetch_bytes { 8U * 1024U * 1024U };
-    // Optional Android same-process reuse across completed boot sessions.
-    // The host supplies a memory budget; zero disables this retention.
+    // Retain evicted Android native templates for other VMs in this boot
+    // and later sessions in the same process. A zero host budget disables it.
     std::size_t native_session_bytes { };
 };
 

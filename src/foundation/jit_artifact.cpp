@@ -2361,6 +2361,10 @@ public:
         index_[bucket] = id;
         bytes_ += charge;
         ++entries_;
+        // An eviction can be needed by another VM in this very boot. The
+        // slot already owns the complete immutable template under this lock.
+        if (entries_ == 1U)
+            has_entries_.store(true, std::memory_order_release);
     }
 
     [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
@@ -2377,7 +2381,7 @@ public:
 
     [[nodiscard]] bool available() const noexcept
     {
-        return ready_.load(std::memory_order_acquire) && current();
+        return has_entries_.load(std::memory_order_acquire) && current();
     }
 
     void finish() noexcept
@@ -2385,7 +2389,6 @@ public:
         {
             const std::lock_guard lock { mutex_ };
             capture_open_.store(false, std::memory_order_release);
-            ready_.store(entries_ != 0U && current(), std::memory_order_release);
         }
         auto& state = registry();
         const std::lock_guard lock { state.mutex };
@@ -2461,7 +2464,7 @@ private:
         {
             const std::lock_guard lock { mutex_ };
             capture_open_.store(false, std::memory_order_release);
-            ready_.store(false, std::memory_order_release);
+            has_entries_.store(false, std::memory_order_release);
             slots_.swap(retired_slots);
             index_.swap(retired_index);
             bytes_ = entries_ = 0U;
@@ -2477,7 +2480,7 @@ private:
     std::vector<std::uint32_t> index_;
     std::size_t bytes_ {}, entries_ {};
     std::atomic<bool> capture_open_ { true };
-    std::atomic<bool> ready_ {};
+    std::atomic<bool> has_entries_ {};
 };
 #endif
 
