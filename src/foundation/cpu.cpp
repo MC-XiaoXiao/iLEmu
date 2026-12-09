@@ -3160,6 +3160,16 @@ private:
         std::uint64_t slab_generation) noexcept
     {
         auto& executor = *static_cast<JitExecutor*>(user_arg);
+        // An empty native-code intersection no longer stops every executor.
+        // The staged IR still belongs to the epoch observed before preloading.
+        if (executor.execution_context_->cache_invalidation_epoch() !=
+            executor.observed_invalidation_epoch_)
+            return nullptr;
+        if constexpr (JitBackendCapabilities::shared_native_cache) {
+            if (executor.portable_demand_revision_ !=
+                executor.execution_context_->native_code_slab()->compilation_revision())
+                return nullptr;
+        }
         return executor.callbacks_->take_demand_artifact(
             location_descriptor, slab_generation);
     }
@@ -3291,6 +3301,8 @@ private:
     {
         if constexpr (!JitBackendCapabilities::portable_ir)
             return false;
+        const auto compilation_revision = JitBackendCapabilities::shared_native_cache
+            ? execution_context_->native_code_slab()->compilation_revision() : 0U;
         if (demand_artifact_attempt_generation_ !=
             std::numeric_limits<std::uint64_t>::max()) {
             ++demand_artifact_attempt_generation_;
@@ -3357,6 +3369,7 @@ private:
         const auto result =
             callbacks_->stage_demand_artifact(location, slab_generation, *key);
         if (result == JitDemandArtifactStageResult::Staged) {
+            portable_demand_revision_ = compilation_revision;
             transient_backoff.reset();
         } else {
             // The former always-installed Dynarmic provider reported a miss
@@ -3598,6 +3611,8 @@ private:
         recorded_recycled_descriptors_ = 0;
         recorded_recycled_code_bytes_ = 0;
         recorded_full_generation_clears_ = 0;
+        recorded_empty_range_invalidations_ = 0;
+        recorded_avoided_executor_halts_ = 0;
         const auto elapsed =
             measure ? static_cast<std::uint64_t>(
                           std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3696,7 +3711,11 @@ private:
                 cache_stats.recycled_descriptors ||
             recorded_recycled_code_bytes_ != cache_stats.recycled_code_bytes ||
             recorded_full_generation_clears_ !=
-                cache_stats.full_generation_clears) {
+                cache_stats.full_generation_clears ||
+            recorded_empty_range_invalidations_ !=
+                cache_stats.empty_range_invalidations ||
+            recorded_avoided_executor_halts_ !=
+                cache_stats.avoided_executor_halts) {
             performance_counters().record_jit_shared_cache_state(
                 execution_context_->context_id(),
                 execution_context_->process_id(),
@@ -3706,7 +3725,9 @@ private:
                 cache_stats.retired_code_bytes, cache_stats.segment_recycles,
                 cache_stats.recycled_descriptors,
                 cache_stats.recycled_code_bytes,
-                cache_stats.full_generation_clears);
+                cache_stats.full_generation_clears,
+                cache_stats.empty_range_invalidations,
+                cache_stats.avoided_executor_halts);
             recorded_shared_cache_state_ = true;
             recorded_shared_range_count_ = cache_stats.range_count;
             recorded_shared_descriptor_count_ = cache_stats.descriptor_count;
@@ -3718,6 +3739,10 @@ private:
             recorded_recycled_code_bytes_ = cache_stats.recycled_code_bytes;
             recorded_full_generation_clears_ =
                 cache_stats.full_generation_clears;
+            recorded_empty_range_invalidations_ =
+                cache_stats.empty_range_invalidations;
+            recorded_avoided_executor_halts_ =
+                cache_stats.avoided_executor_halts;
         }
         const auto executor_local = executor_local_memory_bytes();
         if (executor_local != recorded_executor_local_bytes_) {
@@ -3847,6 +3872,8 @@ private:
     std::uint64_t recorded_recycled_descriptors_ { };
     std::uint64_t recorded_recycled_code_bytes_ { };
     std::uint64_t recorded_full_generation_clears_ { };
+    std::uint64_t recorded_empty_range_invalidations_ { };
+    std::uint64_t recorded_avoided_executor_halts_ { };
     std::uint64_t recorded_executor_local_bytes_ { };
     Dynarmic::A32::DispatchCounters recorded_dispatch_counters_ { };
     std::uint64_t observed_invalidation_epoch_ { };
@@ -3862,6 +3889,7 @@ private:
     bool demand_artifact_enabled_ { };
     bool native_code_versions_ { };
     bool portable_demand_provider_installed_ { };
+    std::uint64_t portable_demand_revision_ { };
     bool guest_preemption_requested_ { };
     std::optional<std::chrono::steady_clock::time_point>
         guest_preemption_requested_at_;

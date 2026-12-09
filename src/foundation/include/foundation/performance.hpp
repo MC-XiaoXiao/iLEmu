@@ -282,6 +282,8 @@ struct PerformanceSnapshot {
     std::uint64_t jit_recycled_descriptors { };
     std::uint64_t jit_recycled_code_bytes { };
     std::uint64_t jit_full_generation_clears { };
+    std::uint64_t jit_empty_range_invalidations { };
+    std::uint64_t jit_avoided_executor_halts { };
     std::uint64_t jit_fast_link_hits { };
     std::uint64_t jit_fast_link_misses { };
     std::uint64_t jit_stable_table_probes { };
@@ -482,7 +484,9 @@ public:
         std::uint64_t invalidated_descriptors, std::uint64_t retired_code_bytes,
         std::uint64_t segment_recycles, std::uint64_t recycled_descriptors,
         std::uint64_t recycled_code_bytes,
-        std::uint64_t full_generation_clears);
+        std::uint64_t full_generation_clears,
+        std::uint64_t empty_range_invalidations = 0,
+        std::uint64_t avoided_executor_halts = 0);
     void record_jit_executor_memory_usage(std::uint64_t slab_id,
         std::uint32_t process_id, std::uint32_t slot,
         std::uint64_t current_bytes);
@@ -694,6 +698,8 @@ private:
     std::atomic<std::uint64_t> jit_recycled_descriptors_ { };
     std::atomic<std::uint64_t> jit_recycled_code_bytes_ { };
     std::atomic<std::uint64_t> jit_full_generation_clears_ { };
+    std::atomic<std::uint64_t> jit_empty_range_invalidations_ { };
+    std::atomic<std::uint64_t> jit_avoided_executor_halts_ { };
     std::atomic<std::uint64_t> jit_fast_link_hits_ { };
     std::atomic<std::uint64_t> jit_fast_link_misses_ { };
     std::atomic<std::uint64_t> jit_stable_table_probes_ { };
@@ -811,6 +817,8 @@ private:
         std::uint64_t recycled_descriptors { };
         std::uint64_t recycled_code_bytes { };
         std::uint64_t full_generation_clears { };
+        std::uint64_t empty_range_invalidations { };
+        std::uint64_t avoided_executor_halts { };
     };
     mutable std::mutex jit_memory_mutex_;
     std::map<std::uint64_t, SharedSlabUsage> jit_shared_slabs_;

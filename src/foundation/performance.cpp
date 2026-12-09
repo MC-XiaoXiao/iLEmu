@@ -593,6 +593,8 @@ void PerformanceCounters::reset(bool enabled)
     jit_recycled_descriptors_.store(0, std::memory_order_relaxed);
     jit_recycled_code_bytes_.store(0, std::memory_order_relaxed);
     jit_full_generation_clears_.store(0, std::memory_order_relaxed);
+    jit_empty_range_invalidations_.store(0, std::memory_order_relaxed);
+    jit_avoided_executor_halts_.store(0, std::memory_order_relaxed);
     jit_fast_link_hits_.store(0, std::memory_order_relaxed);
     jit_fast_link_misses_.store(0, std::memory_order_relaxed);
     jit_stable_table_probes_.store(0, std::memory_order_relaxed);
@@ -834,6 +836,10 @@ bool PerformanceCounters::begin_display_window()
         jit_recycled_code_bytes_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.jit_full_generation_clears =
         jit_full_generation_clears_.load(std::memory_order_relaxed);
+    diagnostic_work_baseline.jit_empty_range_invalidations =
+        jit_empty_range_invalidations_.load(std::memory_order_relaxed);
+    diagnostic_work_baseline.jit_avoided_executor_halts =
+        jit_avoided_executor_halts_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.jit_demand_artifact_probes =
         jit_demand_artifact_probes_.load(std::memory_order_relaxed);
     diagnostic_work_baseline.jit_demand_artifact_hits =
@@ -1016,6 +1022,12 @@ std::optional<PerformanceSnapshot> PerformanceCounters::end_display_window()
     result.jit_full_generation_clears = diagnostic_delta(
         jit_full_generation_clears_.load(std::memory_order_relaxed),
         diagnostic_work_baseline.jit_full_generation_clears);
+    result.jit_empty_range_invalidations = diagnostic_delta(
+        jit_empty_range_invalidations_.load(std::memory_order_relaxed),
+        diagnostic_work_baseline.jit_empty_range_invalidations);
+    result.jit_avoided_executor_halts = diagnostic_delta(
+        jit_avoided_executor_halts_.load(std::memory_order_relaxed),
+        diagnostic_work_baseline.jit_avoided_executor_halts);
     result.jit_demand_artifact_probes = diagnostic_delta(
         jit_demand_artifact_probes_.load(std::memory_order_relaxed),
         diagnostic_work_baseline.jit_demand_artifact_probes);
@@ -1301,7 +1313,9 @@ void PerformanceCounters::record_jit_shared_cache_state(std::uint64_t slab_id,
     std::uint64_t descriptor_count,
     std::uint64_t invalidated_descriptors, std::uint64_t retired_code_bytes,
     std::uint64_t segment_recycles, std::uint64_t recycled_descriptors,
-    std::uint64_t recycled_code_bytes, std::uint64_t full_generation_clears)
+    std::uint64_t recycled_code_bytes, std::uint64_t full_generation_clears,
+    std::uint64_t empty_range_invalidations,
+    std::uint64_t avoided_executor_halts)
 {
     if (!enabled())
         return;
@@ -1342,6 +1356,12 @@ void PerformanceCounters::record_jit_shared_cache_state(std::uint64_t slab_id,
             recycled_code_delta, std::memory_order_relaxed);
         jit_full_generation_clears_.fetch_add(
             full_clear_delta, std::memory_order_relaxed);
+        jit_empty_range_invalidations_.fetch_add(
+            delta(empty_range_invalidations, slab.empty_range_invalidations),
+            std::memory_order_relaxed);
+        jit_avoided_executor_halts_.fetch_add(
+            delta(avoided_executor_halts, slab.avoided_executor_halts),
+            std::memory_order_relaxed);
         const auto previous_ranges = slab.range_count;
         const auto previous_descriptors = slab.descriptor_count;
         slab.range_count = range_count;
@@ -1352,6 +1372,8 @@ void PerformanceCounters::record_jit_shared_cache_state(std::uint64_t slab_id,
         slab.recycled_descriptors = recycled_descriptors;
         slab.recycled_code_bytes = recycled_code_bytes;
         slab.full_generation_clears = full_generation_clears;
+        slab.empty_range_invalidations = empty_range_invalidations;
+        slab.avoided_executor_halts = avoided_executor_halts;
         jit_shared_range_count_.store(update_saturated_sum(
             jit_shared_range_count_.load(std::memory_order_relaxed),
             previous_ranges, range_count, jit_shared_slabs_,
@@ -2932,6 +2954,10 @@ PerformanceSnapshot PerformanceCounters::snapshot() const
         jit_recycled_code_bytes_.load(std::memory_order_relaxed);
     result.jit_full_generation_clears =
         jit_full_generation_clears_.load(std::memory_order_relaxed);
+    result.jit_empty_range_invalidations =
+        jit_empty_range_invalidations_.load(std::memory_order_relaxed);
+    result.jit_avoided_executor_halts =
+        jit_avoided_executor_halts_.load(std::memory_order_relaxed);
     result.jit_fast_link_hits =
         jit_fast_link_hits_.load(std::memory_order_relaxed);
     result.jit_fast_link_misses =
@@ -3472,6 +3498,10 @@ std::string format_performance_summary(const PerformanceSnapshot& snapshot)
          << " jit-recycled-code-bytes=" << snapshot.jit_recycled_code_bytes
          << " jit-full-generation-clears="
          << snapshot.jit_full_generation_clears
+         << " jit-empty-range-invalidations="
+         << snapshot.jit_empty_range_invalidations
+         << " jit-avoided-executor-halts="
+         << snapshot.jit_avoided_executor_halts
          << " jit-fast-link=" << snapshot.jit_fast_link_hits << "/"
          << snapshot.jit_fast_link_misses << " jit-stable-table-collision-rate="
          << snapshot.jit_stable_table_collisions << "/"
@@ -3708,6 +3738,10 @@ std::string format_display_performance_summary(
          << snapshot.jit_recycled_descriptors << "/"
          << snapshot.jit_recycled_code_bytes << " jit-full-generation-clears="
          << snapshot.jit_full_generation_clears
+         << " jit-empty-range-invalidations="
+         << snapshot.jit_empty_range_invalidations
+         << " jit-avoided-executor-halts="
+         << snapshot.jit_avoided_executor_halts
          << " native-attempt=" << snapshot.native_present_attempts
          << " native-coalesced=" << snapshot.native_present_mailbox_coalesced
          << " native-queued=" << snapshot.native_presents
