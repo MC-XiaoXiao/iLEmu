@@ -923,7 +923,7 @@ public:
 
     [[nodiscard]] bool demand_artifact_catalog_nonempty() const noexcept
     {
-        return artifact_store_ && !artifact_store_->empty();
+        return artifact_store_ && artifact_store_->has_portable_artifacts();
     }
 
     // Preparation is deliberately separate from the Dynarmic miss callback:
@@ -1468,12 +1468,14 @@ public:
 
     std::optional<std::uint32_t> MemoryReadCode(std::uint32_t address) override
     {
-        const TaskVmEvents::Scope observation { nullptr };
         if (immutable_code_page_) {
             if (const auto value = immutable_code_page_->read32(memory_, address))
                 return value;
             immutable_code_page_.reset();
         }
+        // Pinned immutable reads cannot fault or record VM events. Switch the
+        // observation scope only when the checked path may make a page resident.
+        const TaskVmEvents::Scope observation { nullptr };
         if (!prepare_file_access(address, 4, MemoryPermission::Execute))
             return std::nullopt;
         immutable_code_page_ = memory_.pin_immutable_executable_page(address);
@@ -2595,7 +2597,6 @@ public:
         diagnostics.checkpoint(PerfLatencyKind::CpuRunSharedWriteSync);
         ensure_jit();
         if (!demand_artifact_enabled_ &&
-            callbacks_->artifact_publication_generation() != 0U &&
             callbacks_->demand_artifact_catalog_nonempty()) {
             demand_artifact_enabled_ = true;
         }

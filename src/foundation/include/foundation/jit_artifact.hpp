@@ -477,6 +477,13 @@ public:
         JitArtifactRetention retention = JitArtifactRetention::Normal);
     // Constant-time catalog presence, including disk-only and queued entries.
     [[nodiscard]] bool empty() const;
+    // Conservative, lock-free admission hint for portable demand preparation.
+    // Once a portable payload or disk record is available, keep this true for
+    // the store's lifetime; eviction may cause a harmless later lookup miss.
+    [[nodiscard]] bool has_portable_artifacts() const noexcept
+    {
+        return portable_artifacts_available_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] JitArtifactStoreStats stats() const;
     // Changes whenever a new artifact becomes available to runtime lookups.
@@ -752,6 +759,7 @@ private:
     mutable std::atomic<std::uint64_t> transient_retries_ { };
     std::thread writeback_thread_;
     mutable JitArtifactStoreStats stats_;
+    mutable std::atomic<bool> portable_artifacts_available_ { };
 };
 
 // Per-process mutable execution state. CPU registers, AddressSpace and HLE

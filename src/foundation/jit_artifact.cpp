@@ -3234,6 +3234,8 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
     resident_bytes_ += resident_bytes;
     if (loaded_from_disk)
         ++stats_.disk_loaded_entries;
+    if (!iterator->second.artifact->data.normalized_ir.empty())
+        portable_artifacts_available_.store(true, std::memory_order_release);
     return iterator;
 }
 
@@ -3272,6 +3274,8 @@ bool JitArtifactStore::enqueue_absent_writeback_locked(
         mark_hotset_dirty_locked();
     }
     ++stats_.writeback_enqueued;
+    if (!artifact->data.normalized_ir.empty())
+        portable_artifacts_available_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -4557,6 +4561,8 @@ bool JitArtifactStore::load_coordinated(
             entry.second.generation = next_disk_generation_locked();
         }
         disk_artifacts_ = std::move(loaded_index);
+        if (!disk_artifacts_.empty())
+            portable_artifacts_available_.store(true, std::memory_order_release);
         disk_order_ = std::move(loaded_order);
         disk_source_path_ = std::move(loaded_source_path);
         disk_append_path_ = std::move(loaded_append_path);
@@ -4690,6 +4696,9 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
                 disk_append_path_ = append_path;
                 disk_append_valid_bytes_ = journal.valid_bytes;
                 disk_append_indexed_ = journal.indexed;
+                if (!disk_artifacts_.empty())
+                    portable_artifacts_available_.store(
+                        true, std::memory_order_release);
             }
 
             for (auto pending = writeback_order_.begin();
@@ -5791,6 +5800,8 @@ bool JitArtifactStore::save_full(const std::filesystem::path& path,
                 retire_writeback_locked(*entry.key);
             }
             disk_artifacts_ = std::move(output_index);
+            if (!disk_artifacts_.empty())
+                portable_artifacts_available_.store(true, std::memory_order_release);
             disk_order_ = std::move(output_order);
             disk_source_path_ = std::move(new_source_path);
             disk_append_path_ = append_path_for(path);
