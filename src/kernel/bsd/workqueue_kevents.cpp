@@ -218,14 +218,21 @@ CompatibilityKernel::workqueue_kevent_deadline() const
 
 bool CompatibilityKernel::workqueue_kevent_poll_required(
     std::span<const KeventRegistration> registrations,
-    std::uint64_t guest_now, std::uint64_t io_generation, bool io_changed) const
+    std::optional<std::uint64_t>& sampled_guest_time,
+    std::uint64_t io_generation, bool io_changed) const
 {
     KeventProbeDiagnostics diagnostics { output_ };
     const auto generation = shared_state_->mach_queue_generation_snapshot();
     // Separate retained readiness checks from source queries, passing the
     // registration directly through the common evaluation path.
     const auto query_source = [&](const KeventRegistration& registration) {
-        if (const auto source = kevent_source_state(registration, guest_now)) {
+        // Quiet Mach observations and untimed sources do not need to sample
+        // the host-mapped Guest clock. Timers share the outer poll's lazy
+        // sample when their readiness actually needs to be queried.
+        if (registration.filter == darwin::kqueue::filter_timer &&
+            !sampled_guest_time)
+            sampled_guest_time = shared_state_->clock.now();
+        if (const auto source = kevent_source_state(registration, sampled_guest_time)) {
             if (!source->ready &&
                 registration.filter != darwin::kqueue::filter_timer)
                 registration.inactive_source_io_generation = io_generation;

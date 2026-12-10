@@ -2015,7 +2015,7 @@ void CompatibilityKernel::pending_event_poll_candidates(
 
         if (workqueue_kevent_redrive_ || workqueue_timer_due ||
             workqueue_kevent_poll_required(
-                queue->second, guest_time(), io_generation, io_changed)) {
+                queue->second, sampled_guest_time, io_generation, io_changed)) {
             poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Redrive);
             poll_diagnostics.redriven();
             // A timer pop activates the knote without unrelated I/O or IPC.
