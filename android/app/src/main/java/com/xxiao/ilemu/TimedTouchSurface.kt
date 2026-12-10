@@ -15,7 +15,9 @@ internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
         const val CANCELLED_PRESSURE = -1f
     }
 
-    private val activePointers = SparseArray<MutableSet<Int>>()
+    private class Pointer(var x: Float, var y: Float)
+
+    private val activePointers = SparseArray<MutableMap<Int, Pointer>>()
 
     override fun onTouch(view: View, event: MotionEvent): Boolean {
         val action = event.actionMasked
@@ -46,14 +48,19 @@ internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
                 }
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                     if (action == MotionEvent.ACTION_DOWN) cancelDevice(device, timeNs, timed)
-                    val pointers = activePointers[device] ?: mutableSetOf<Int>().also {
+                    val pointers = activePointers[device] ?: mutableMapOf<Int, Pointer>().also {
                         activePointers.put(device, it)
                     }
                     val index = event.actionIndex
                     val finger = event.getPointerId(index)
                     movePointers(device, pointers, event, timeNs, timed, except = index)
-                    if (pointers.add(finger))
-                        submit(device, finger, event, index, MotionEvent.ACTION_DOWN, timeNs, timed)
+                    if (finger !in pointers) {
+                        val x = event.getX(index) / mWidth
+                        val y = event.getY(index) / mHeight
+                        pointers[finger] = Pointer(x, y)
+                        submit(device, finger, MotionEvent.ACTION_DOWN, timeNs, timed,
+                            x, y, event.getPressure(index))
+                    }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                     val pointers = activePointers[device] ?: return true
@@ -62,9 +69,19 @@ internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
                     movePointers(device, pointers, event, timeNs, timed, except = index)
                     val cancelled = Build.VERSION.SDK_INT >= 33 &&
                         (event.flags and MotionEvent.FLAG_CANCELED) != 0
-                    if (pointers.remove(finger)) {
+                    val pointer = pointers.remove(finger)
+                    if (pointer != null) {
                         if (cancelled) cancelPointer(device, finger, timeNs, timed)
-                        else submit(device, finger, event, index, MotionEvent.ACTION_UP, timeNs, timed)
+                        else {
+                            val x = event.getX(index) / mWidth
+                            val y = event.getY(index) / mHeight
+                            val pressure = event.getPressure(index)
+                            // Android can deliver the last displacement with UP. Let the
+                            // guest recognizer see it while the contact is still active.
+                            if (x != pointer.x || y != pointer.y)
+                                submit(device, finger, MotionEvent.ACTION_MOVE, timeNs, timed, x, y, pressure)
+                            submit(device, finger, MotionEvent.ACTION_UP, timeNs, timed, x, y, pressure)
+                        }
                     }
                     if (action == MotionEvent.ACTION_UP) cancelDevice(device, timeNs, timed)
                     else if (pointers.isEmpty()) activePointers.remove(device)
@@ -84,20 +101,26 @@ internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
         return true
     }
 
-    private fun movePointers(device: Int, pointers: Set<Int>, event: MotionEvent,
+    private fun movePointers(device: Int, pointers: Map<Int, Pointer>, event: MotionEvent,
         timeNs: Long, timed: Boolean, history: Int = -1, except: Int = -1) {
         for (index in 0 until event.pointerCount) {
             if (index == except) continue
             val finger = event.getPointerId(index)
-            if (finger in pointers)
-                submit(device, finger, event, index, MotionEvent.ACTION_MOVE, timeNs, timed, history)
+            val pointer = pointers[finger] ?: continue
+            val x = if (history < 0) event.getX(index) else event.getHistoricalX(index, history)
+            val y = if (history < 0) event.getY(index) else event.getHistoricalY(index, history)
+            val pressure = if (history < 0) event.getPressure(index)
+                else event.getHistoricalPressure(index, history)
+            pointer.x = x / mWidth
+            pointer.y = y / mHeight
+            submit(device, finger, MotionEvent.ACTION_MOVE, timeNs, timed, pointer.x, pointer.y, pressure)
         }
     }
 
     private fun cancelDevice(device: Int, timeNs: Long, timed: Boolean) {
         val pointers = activePointers[device] ?: return
         activePointers.remove(device)
-        for (finger in pointers) cancelPointer(device, finger, timeNs, timed)
+        for (finger in pointers.keys) cancelPointer(device, finger, timeNs, timed)
     }
 
     private fun cancelPointer(device: Int, finger: Int, timeNs: Long, timed: Boolean) {
@@ -106,16 +129,10 @@ internal class TimedTouchSurface(context: Context) : SDLSurface(context) {
         SDLActivity.onNativeTouch(device, finger, MotionEvent.ACTION_UP, 0f, 0f, CANCELLED_PRESSURE)
     }
 
-    private fun submit(device: Int, finger: Int, event: MotionEvent, index: Int, action: Int,
-        timeNs: Long, timed: Boolean, history: Int = -1) {
-        val x = if (history < 0) event.getX(index) else event.getHistoricalX(index, history)
-        val y = if (history < 0) event.getY(index) else event.getHistoricalY(index, history)
-        val pressure = if (history < 0) event.getPressure(index)
-            else event.getHistoricalPressure(index, history)
-        val normalizedX = x / mWidth
-        val normalizedY = y / mHeight
+    private fun submit(device: Int, finger: Int, action: Int, timeNs: Long, timed: Boolean,
+        x: Float, y: Float, pressure: Float) {
         if (timed)
-            NativeBridge.annotateAndroidTouchSample(device, finger, action, timeNs, normalizedX, normalizedY)
-        SDLActivity.onNativeTouch(device, finger, action, normalizedX, normalizedY, pressure.coerceIn(0f, 1f))
+            NativeBridge.annotateAndroidTouchSample(device, finger, action, timeNs, x, y)
+        SDLActivity.onNativeTouch(device, finger, action, x, y, pressure.coerceIn(0f, 1f))
     }
 }
