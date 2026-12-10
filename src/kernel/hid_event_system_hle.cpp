@@ -79,7 +79,7 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry)
                     !completed.symbol_address("_CFRelease"))
                     return;
                 // Both native dispatch and the older session callback route
-                // digitizer objects through the firmware's event system.
+                // keyboard and digitizer events through the firmware.
                 consumer.digitizer_events =
                     completed.symbol_address("_IOHIDEventCreateDigitizerEvent") &&
                     completed.symbol_address(
@@ -87,7 +87,6 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry)
                     completed.symbol_address("_IOHIDEventAppendEvent") &&
                     (dispatch || completed.symbol_address(
                         "_IOHIDEventCreateTranslationEvent"));
-                consumer.keyboard_events = consumer.keyboard_events && dispatch;
                 consumer.client_delivery = dispatch && completed.symbol_address(
                     "_IOHIDEventSystemConnectionDispatchEvent")
                     ? HidEventQueue::ClientDelivery::NativeQueues
