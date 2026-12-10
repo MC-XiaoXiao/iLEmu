@@ -42,7 +42,7 @@ public:
     // Called only at the serial kernel boundary. The worker publishes versioned
     // notifications; this method commits their host readiness snapshots.
     void commit();
-    [[nodiscard]] std::uint64_t generation() const;
+    [[nodiscard]] std::uint64_t committed_generation() const;
     void set_wake(std::function<void()> wake);
 
 private:

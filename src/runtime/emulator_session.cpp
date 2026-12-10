@@ -3649,7 +3649,7 @@ void EmulatorSession::run()
                     ? runtime->kernel->display_vsync_receiver_processor()
                     : std::nullopt;
             runtime->kernel->pending_event_poll_candidates(
-                pending_event_candidates);
+                pending_event_candidates, runtime_slot == 0);
             for (const auto processor : pending_event_candidates) {
                 if (processor >= runtime->cpus->size() ||
                     !runtime->allocated[processor]) {

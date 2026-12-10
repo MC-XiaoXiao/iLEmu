@@ -582,8 +582,10 @@ public:
     // kernel owns the topology/generation/deadline gate so an idle frontend has
     // an O(1) fast path and never rediscovers wait state by scanning CPUs.
     // Caller storage retains capacity and remains independent of kernel state
-    // while delivering candidates changes the pending wait topology.
-    void pending_event_poll_candidates(std::vector<std::size_t>& processors);
+    // while delivering candidates changes the pending wait topology. The first
+    // process in each pass services the shared event sources.
+    void pending_event_poll_candidates(std::vector<std::size_t>& processors,
+        bool service_shared_events);
     // Bound frontend sleeps while host work is pending, independently of
     // guest timer deadlines. Reuse the indexed readiness/polling state.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>

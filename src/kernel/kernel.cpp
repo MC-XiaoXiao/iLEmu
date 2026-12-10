@@ -1951,7 +1951,7 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
 }
 
 void CompatibilityKernel::pending_event_poll_candidates(
-    std::vector<std::size_t>& processors)
+    std::vector<std::size_t>& processors, bool service_shared_events)
 {
     processors.clear();
     const auto diagnostics_enabled =
@@ -1961,13 +1961,18 @@ void CompatibilityKernel::pending_event_poll_candidates(
     EventPollDiagnostics poll_diagnostics {
         diagnostics_enabled ? &output_ : nullptr };
     std::lock_guard lock { mutex_ };
-    // Capture before committing notifications. A publication racing the
-    // commit must remain newer than any negative wait observation below.
+    if (service_shared_events) {
+        if (shared_state_->fsevents.next_deadline() &&
+            shared_state_->fsevents.service(shared_state_->clock.now()))
+            shared_state_->note_kernel_event_transition();
+        HostSocketEvents::instance().commit();
+    }
+    // Cache only committed socket readiness. A producer publishing during
+    // the pass wakes the next pass without invalidating waits prematurely.
+    // Still capture the I/O generation before servicing completions below.
     const auto io_generation = io_event_generation_snapshot_locked();
-    if (shared_state_->fsevents.service(shared_state_->clock.now()))
-        shared_state_->note_kernel_event_transition();
-    HostSocketEvents::instance().commit();
-    service_completed_file_renames();
+    if (service_shared_events || !file_rename_effects_.empty())
+        service_completed_file_renames();
     service_file_io();
     opengles_hle_.service_graphics_completions(!process_.exited);
     mbx2d_hle_.service_graphics_completions();
@@ -1998,18 +2003,17 @@ void CompatibilityKernel::pending_event_poll_candidates(
     // Each filter retains its own wake source. Unrelated IPC need not rescan
     // unchanged I/O filters; timers are independently driven by their deadline.
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Probe);
-    if (const auto queue = kqueues_.rbegin();
-        (workqueue_kevent_redrive_ || workqueue_timer_due ||
-            pending_event_poll_mach_generation_ != mach_generation ||
-            pending_event_poll_io_generation_ != io_generation) &&
-        queue != kqueues_.rend() &&
-        queue->first == darwin::kqueue::workqueue_descriptor) {
+    if (workqueue_kevent_redrive_ || workqueue_timer_due ||
+        pending_event_poll_mach_generation_ != mach_generation ||
+        pending_event_poll_io_generation_ != io_generation) {
+        const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
         const auto io_changed =
             pending_event_poll_io_generation_ != io_generation;
 
-        if (workqueue_kevent_redrive_ || workqueue_timer_due ||
-            workqueue_kevent_poll_required(
-                queue->second, sampled_guest_time, io_generation, io_changed)) {
+        if (queue != kqueues_.end() &&
+            (workqueue_kevent_redrive_ || workqueue_timer_due ||
+                workqueue_kevent_poll_required(
+                    queue->second, sampled_guest_time, io_generation, io_changed))) {
             poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Redrive);
             poll_diagnostics.redriven();
             // A timer pop activates the knote without unrelated I/O or IPC.

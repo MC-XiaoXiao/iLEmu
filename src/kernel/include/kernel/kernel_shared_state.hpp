@@ -1694,7 +1694,7 @@ struct KernelSharedState {
     {
         return io_event_generation->load(std::memory_order_acquire) +
                fsevents.generation() +
-               HostSocketEvents::instance().generation() +
+               HostSocketEvents::instance().committed_generation() +
                guest_file_generation_registry->mutation_generation();
     }
     // launchd remains the authority for the bootstrap namespace. These caches

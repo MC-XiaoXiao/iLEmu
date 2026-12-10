@@ -249,9 +249,9 @@ void HostSocketEvents::commit()
         std::memory_order_release);
 }
 
-std::uint64_t HostSocketEvents::generation() const
+std::uint64_t HostSocketEvents::committed_generation() const
 {
-    return impl_->generation.load(std::memory_order_acquire);
+    return impl_->committed_generation.load(std::memory_order_acquire);
 }
 
 void HostSocketEvents::set_wake(std::function<void()> wake)
