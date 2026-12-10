@@ -12,11 +12,13 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace ilemu::bsd {
@@ -88,6 +90,12 @@ public:
         device_number_ = device;
         filesystem_type_ = type;
     }
+    void mark_written() { written_ = true; }
+    void set_close_owner(std::uint32_t pid) { close_owner_ = pid; }
+    void set_final_close_handler(std::function<void(int, std::uint32_t)> handler)
+    {
+        final_close_handler_ = std::move(handler);
+    }
 
 private:
     std::uint64_t identifier_ { };
@@ -96,6 +104,9 @@ private:
     bool regular_file_ { false };
     std::uint32_t device_number_ {};
     std::uint32_t filesystem_type_ {};
+    bool written_ {};
+    std::uint32_t close_owner_ {};
+    std::function<void(int, std::uint32_t)> final_close_handler_;
     std::weak_ptr<AdvisoryFileLockRegistry> lock_registry_;
 };
 

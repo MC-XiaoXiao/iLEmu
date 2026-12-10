@@ -126,6 +126,10 @@ void CompatibilityKernel::release_process_mach_rights()
 void CompatibilityKernel::release_process_descriptors()
 {
     abandon_file_io();
+    for (const auto& [descriptor, file] : regular_file_open_descriptions_) {
+        static_cast<void>(descriptor);
+        file->set_close_owner(process_.pid);
+    }
     file_descriptors_.clear();
     regular_file_open_descriptions_.clear();
     virtual_block_descriptors_.clear();
@@ -133,6 +137,10 @@ void CompatibilityKernel::release_process_descriptors()
     file_status_flags_.clear();
     descriptor_flags_.clear();
     virtual_descriptors_.clear();
+    std::erase_if(pending_socket_reads_, [](const auto& pending) {
+        return static_cast<bool>(pending.second.fsevent_read);
+    });
+    fsevent_descriptors_.clear();
     posix_semaphore_descriptors_.clear();
     baseband_open_descriptions_.clear();
     bpf_descriptors_.clear();

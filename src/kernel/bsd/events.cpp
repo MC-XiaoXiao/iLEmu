@@ -121,6 +121,8 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
     switch (number) {
     case 54: { // ioctl
         const auto fd = registers[0];
+        if (ioctl_fsevents(cpu, fd))
+            return;
         if (const auto block = virtual_block_descriptors_.find(fd);
             block != virtual_block_descriptors_.end()) {
             switch (registers[1]) {

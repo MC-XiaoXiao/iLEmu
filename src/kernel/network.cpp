@@ -1347,6 +1347,9 @@ void CompatibilityKernel::synchronize_interface_routes(
 
 bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
 {
+    if (const auto stream = fsevent_descriptors_.find(fd);
+        stream != fsevent_descriptors_.end())
+        return stream->second->state().pending != 0;
     if (const auto policy = network_policy_descriptors_.find(fd);
         policy != network_policy_descriptors_.end())
         return policy->second->readable();

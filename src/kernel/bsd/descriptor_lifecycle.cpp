@@ -25,12 +25,16 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     release_record_locks_for_descriptor(descriptor);
     if (host_sockets_.contains(descriptor))
         close_host_socket_waits(descriptor);
+    if (const auto file = regular_file_open_descriptions_.find(descriptor);
+        file != regular_file_open_descriptions_.end())
+        file->second->set_close_owner(process_.pid);
     const auto erased = file_descriptors_.erase(descriptor) +
                         virtual_descriptors_.erase(descriptor) +
                         baseband_open_descriptions_.erase(descriptor) +
                         duplicated_descriptors_.erase(descriptor);
     posix_semaphore_descriptors_.erase(descriptor);
     network_policy_descriptors_.erase(descriptor);
+    fsevent_descriptors_.erase(descriptor);
     nexus_controllers_.erase(descriptor);
     if (erased != 0)
         detach_kevents_for_descriptor(descriptor);

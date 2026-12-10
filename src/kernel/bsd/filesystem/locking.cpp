@@ -12,8 +12,10 @@
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
+#include "fsevent_info.hpp"
 
 #include <limits>
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -61,6 +63,10 @@ RegularFileOpenDescription::RegularFileOpenDescription(std::uint64_t identifier,
 
 RegularFileOpenDescription::~RegularFileOpenDescription()
 {
+    // Like fileglob's FWASWRITTEN, this survives dup/fork/SCM_RIGHTS and
+    // outstanding I/O references. Report only when the last holder closes.
+    if (written_ && final_close_handler_ && host_descriptor_ >= 0)
+        final_close_handler_(host_descriptor_, close_owner_);
     if (const auto registry = lock_registry_.lock()) {
         registry->release(*this);
         registry->unlock_record_lock(permanent_file_id_,
@@ -289,6 +295,64 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
     auto description = shared_state_->advisory_file_locks->open(
         metadata->permanent_id, host_descriptor);
     description->set_volume_identity(metadata->device_number, metadata->filesystem_type);
+    description->set_close_owner(process_.pid);
+    if (description->is_regular_file() && access != darwin::open_flag::read_only)
+        description->set_final_close_handler(
+        [weak_state = std::weak_ptr { shared_state_ }, root = rootfs_,
+            fallback = file->second, provider = hfs_metadata_,
+            device = metadata->device_number,
+            filesystem_type = metadata->filesystem_type](
+            int descriptor, std::uint32_t pid) {
+            const auto state = weak_state.lock();
+            if (!state || !state->fsevents.interested(FseventType::ContentModified))
+                return;
+            auto path = fallback;
+            std::error_code error;
+#if defined(__linux__)
+            const auto current = std::filesystem::read_symlink(
+                "/proc/self/fd/" + std::to_string(descriptor), error);
+            if (!error) {
+                auto name = current.native();
+                struct stat status {};
+                constexpr std::string_view deleted_suffix { " (deleted)" };
+                if (::fstat(descriptor, &status) == 0 && status.st_nlink == 0 &&
+                    name.ends_with(deleted_suffix))
+                    name.resize(name.size() - deleted_suffix.size());
+                path = std::move(name);
+            }
+#elif defined(__APPLE__)
+            std::array<char, 1024> current {};
+            if (::fcntl(descriptor, F_GETPATH, current.data()) == 0)
+                path = current.data();
+#endif
+            auto relative = path.lexically_relative(root);
+            if (relative.empty() || *relative.begin() == "..") {
+                error.clear();
+                const auto canonical_root = std::filesystem::weakly_canonical(root, error);
+                if (error)
+                    return;
+                relative = path.lexically_relative(canonical_root);
+                if (relative.empty() || *relative.begin() == "..")
+                    return;
+                path = root / relative;
+            }
+            auto vnode = provider.query(path, true, false, descriptor,
+                hfs::MetadataQueryFields::Stat);
+            if (!vnode)
+                return;
+            {
+                const std::lock_guard lock { state->filesystem_mutex };
+                if (const auto update = state->hfs_metadata_overrides.find(vnode->host_identity);
+                    update != state->hfs_metadata_overrides.end())
+                    hfs::MetadataProvider::apply_override(*vnode, update->second);
+                // A mount over this pathname cannot change an already open
+                // vnode's volume. Its descriptor and Guest identity stay live.
+                vnode->device_number = device;
+                vnode->filesystem_type = filesystem_type;
+            }
+            publish_fsevent_record(*state, root, FseventType::ContentModified,
+                pid, path, {}, make_fsevent_file_info(*vnode));
+        });
     regular_file_open_descriptions_[fd] = description;
     return description;
 }

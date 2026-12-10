@@ -10,6 +10,8 @@
 #include "kernel/kernel.hpp"
 
 #include "guest_file_security.hpp"
+#include "fsevent_info.hpp"
+#include "mounted_volume.hpp"
 #include "kernel/darwin_abi.hpp"
 
 #include <algorithm>
@@ -149,6 +151,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
         metadata_override.change_time =
             bsd_support::guest_filesystem_timestamp(shared_state_->clock);
         persist_hfs_metadata(metadata, metadata_override);
+        publish_fsevent(FseventType::Chown, metadata.host_path, {},
+            make_fsevent_file_info(metadata, &metadata_override));
         return true;
     };
     const auto change_mode = [&](const hfs::Metadata& metadata,
@@ -169,6 +173,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
         metadata_override.change_time =
             bsd_support::guest_filesystem_timestamp(shared_state_->clock);
         persist_hfs_metadata(metadata, metadata_override);
+        publish_fsevent(FseventType::Chown, metadata.host_path, {},
+            make_fsevent_file_info(metadata, &metadata_override));
         return true;
     };
     switch (number) {
@@ -254,6 +260,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
             work->error = work->metadata ? 0U : darwin::error::no_entry;
         };
         operation->host_complete = [work, state, provider, read_only, guest_path, fd,
+                                      root = rootfs_, volumes = hfs_volumes_.snapshot(),
                                       uid = process_.effective_uid,
                                       mode = registers[1], output = &output_](
                                       FileIoOperation& result, AddressSpace*) {
@@ -330,6 +337,13 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                               guest_path + "\n");
             output->write("[vfs] fchmod fd=" + std::to_string(fd) + " mode=" +
                           std::to_string(mode & permission_bits) + "\n");
+            auto event_metadata = metadata;
+            kernel_bsd::set_volume_identity(event_metadata,
+                kernel_bsd::mounted_volume_for_host_path(
+                    volumes, root, state->mounts, metadata.host_path));
+            publish_fsevent_record(*state, root, FseventType::Chown,
+                result.owner, metadata.host_path, {},
+                make_fsevent_file_info(event_metadata, &work->update));
             result.result = 0;
             return true;
         };
@@ -414,6 +428,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                       " uid=" + std::to_string(requested_owner) +
                       " gid=" + std::to_string(requested_group) + " mode=" +
                       std::to_string(requested_mode & permission_bits) + "\n");
+        publish_fsevent(FseventType::Chown, host);
         bsd_success(cpu, 0);
         return true;
     }
@@ -500,6 +515,11 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                       " uid=" + std::to_string(requested_owner) +
                       " gid=" + std::to_string(requested_group) + " mode=" +
                       std::to_string(requested_mode & permission_bits) + "\n");
+        const auto changed = query_hfs_metadata(descriptor->second, true,
+            false, description ? description->host_descriptor() : -1);
+        const auto event_info = changed
+            ? std::optional { make_fsevent_file_info(*changed) } : std::nullopt;
+        publish_fsevent(FseventType::Chown, descriptor->second, {}, event_info);
         bsd_success(cpu, 0);
         return true;
     }
@@ -594,6 +614,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
         metadata_override.change_time =
             bsd_support::guest_filesystem_timestamp(shared_state_->clock);
         persist_hfs_metadata(*metadata, metadata_override);
+        publish_fsevent(FseventType::StatChanged, host, {},
+            make_fsevent_file_info(*metadata, &metadata_override));
         bsd_success(cpu, 0);
         return true;
     }
@@ -628,6 +650,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                 bsd_support::guest_filesystem_timestamp(shared_state_->clock);
             bsd_success(cpu, 0);
             persist_hfs_metadata(*metadata, metadata_override);
+            publish_fsevent(FseventType::StatChanged, descriptor->second, {},
+                make_fsevent_file_info(*metadata, &metadata_override));
         } else if (fd > 2 && !virtual_descriptors_.contains(fd)) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
         } else {

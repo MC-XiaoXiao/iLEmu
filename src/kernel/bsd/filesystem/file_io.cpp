@@ -262,6 +262,8 @@ void CompatibilityKernel::service_file_io()
                 static_cast<void>(shared_state_->guest_file_generation_registry
                         ->publish_descriptor(operation->path, descriptor,
                             GuestFileMutationKind::Write));
+                if (!bytes.empty())
+                    operation->description->mark_written();
             } else if (!operation->abandoned) {
                 const GuestReadBuffer target { operation->address,
                     operation->vectors };

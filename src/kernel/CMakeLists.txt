@@ -51,6 +51,7 @@ add_library(ilemu_kernel STATIC
     iokit.cpp
     iokit/diagnostic_data.cpp
     vnode_watch.cpp
+    fsevents.cpp
     kevent_timer.cpp
     network.cpp)
 target_sources(ilemu_kernel PRIVATE host_socket_waits.cpp)
@@ -283,6 +284,7 @@ target_sources(ilemu_kernel PRIVATE
     bsd/dispatch_table.cpp
     bsd/coalition.cpp
     bsd/network_policy.cpp
+    bsd/fsevents.cpp
     bsd/network/nexus_control.cpp
     bsd/network/nexus_options.cpp
     bsd/network/nexus_registry.cpp

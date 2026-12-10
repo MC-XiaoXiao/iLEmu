@@ -17,6 +17,7 @@
 #include <kernel/credential_groups.hpp>
 #include <kernel/open_file_offset.hpp>
 #include "kernel/file_io.hpp"
+#include "kernel/fsevents.hpp"
 #include <kernel/open_file_status.hpp>
 #include <kernel/semaphore_state.hpp>
 #include <kernel/socket_options.hpp>
@@ -306,6 +307,7 @@ struct PendingSocketRead {
     std::size_t processor { };
     std::optional<std::uint64_t> deadline;
     std::vector<GuestReadVector> vectors {};
+    std::shared_ptr<FseventRead> fsevent_read {};
 };
 
 struct PendingHostConnect {
@@ -327,6 +329,10 @@ struct PendingFilesystemDispatch {
 struct PendingFileRename {
     std::filesystem::path source;
     std::filesystem::path destination;
+    std::optional<FseventFileInfo> source_info;
+    std::optional<FseventFileInfo> destination_info;
+    std::uint32_t owner {};
+    bool report_fsevent {};
     std::shared_ptr<HostFileRenameRequest> request;
     std::atomic<bool> published { false };
 };
@@ -766,6 +772,7 @@ struct KernelSharedState {
         std::optional<std::pair<std::uint32_t, bool>> block_device;
         std::string virtual_type;
         std::shared_ptr<SemaphoreState> posix_semaphore;
+        std::shared_ptr<FseventSubscription> fsevent_subscription;
         std::shared_ptr<bsd::baseband_device::OpenDescription>
             baseband_open_description;
         std::optional<SocketPairEndpoint> socket_endpoint;
@@ -784,6 +791,7 @@ struct KernelSharedState {
         {
             // Other represented descriptions are vnode, socket, pipe or shm.
             return !posix_semaphore && virtual_type != "kqueue" &&
+                virtual_type != "fsevents-stream" &&
                 virtual_type != "necp" && virtual_type != "nexus";
         }
     };
@@ -1560,6 +1568,7 @@ struct KernelSharedState {
     std::shared_ptr<std::atomic_uint64_t> io_event_generation {
         std::make_shared<std::atomic_uint64_t>(1)
     };
+    Fsevents fsevents;
 
     // The caller holds mach_mutex. Centralizing enqueue makes it impossible for
     // a new message source to publish data without also waking cached empty
@@ -1684,6 +1693,7 @@ struct KernelSharedState {
     [[nodiscard]] std::uint64_t io_event_generation_snapshot() const
     {
         return io_event_generation->load(std::memory_order_acquire) +
+               fsevents.generation() +
                HostSocketEvents::instance().generation() +
                guest_file_generation_registry->mutation_generation();
     }

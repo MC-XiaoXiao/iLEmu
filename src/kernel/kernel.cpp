@@ -1708,6 +1708,9 @@ CompatibilityKernel::export_descriptor(std::uint32_t fd) const
     KernelSharedState::DescriptorTransfer transfer;
     transfer.kind = KernelSharedState::DescriptorTransfer::Kind::Virtual;
     transfer.virtual_type = virtual_descriptor->second;
+    if (const auto stream = fsevent_descriptors_.find(fd);
+        stream != fsevent_descriptors_.end())
+        transfer.fsevent_subscription = stream->second;
     if (const auto semaphore = posix_semaphore_descriptors_.find(fd);
         semaphore != posix_semaphore_descriptors_.end()) {
         transfer.posix_semaphore = semaphore->second;
@@ -1784,6 +1787,8 @@ std::optional<std::uint32_t> CompatibilityKernel::import_descriptor(
         }
     } else {
         virtual_descriptors_[*fd] = transfer.virtual_type;
+        if (transfer.fsevent_subscription)
+            fsevent_descriptors_[*fd] = transfer.fsevent_subscription;
         if (transfer.posix_semaphore) {
             posix_semaphore_descriptors_[*fd] = transfer.posix_semaphore;
         }
@@ -1970,6 +1975,8 @@ void CompatibilityKernel::pending_event_poll_candidates(
     // Capture before committing notifications. A publication racing the
     // commit must remain newer than any negative wait observation below.
     const auto io_generation = io_event_generation_snapshot_locked();
+    if (shared_state_->fsevents.service(shared_state_->clock.now()))
+        shared_state_->note_kernel_event_transition();
     HostSocketEvents::instance().commit();
     service_completed_file_renames();
     service_file_io();
@@ -3164,6 +3171,16 @@ bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
     }
     if (const auto pending = pending_socket_reads_.find(cpu.processor_id());
         pending != pending_socket_reads_.end()) {
+        if (pending->second.fsevent_read) {
+            if (!read_fsevents(cpu, pending->second.fsevent_read,
+                    pending->second.address, pending->second.size,
+                    pending->second.vectors))
+                return false;
+            pending_socket_reads_.erase(pending);
+            process_.waiting_for_events = false;
+            cpu.clear_halt();
+            return true;
+        }
         if (const auto descriptor =
                 virtual_descriptors_.find(pending->second.fd);
             descriptor != virtual_descriptors_.end() &&
@@ -3570,6 +3587,8 @@ CompatibilityKernel::shared_timer_deadline_snapshot() const
                 auto shared_deadline =
                     shared_state_->mach_timer_deadlines.next_deadline();
                 consider(shared_deadline,
+                    shared_state_->fsevents.next_deadline());
+                consider(shared_deadline,
                     next_clock_alarm_deadline_locked(*shared_state_));
                 consider(shared_deadline,
                     shared_state_->display_console.next_deadline());
@@ -3668,6 +3687,8 @@ void CompatibilityKernel::service_time_dependent_devices(std::uint64_t deadline)
 
 void CompatibilityKernel::service_shared_devices(std::uint64_t deadline)
 {
+    if (shared_state_->fsevents.service(deadline))
+        shared_state_->note_kernel_event_transition();
     std::optional<std::vector<std::uint32_t>> console_pixels;
     std::optional<std::uint8_t> backlight_level;
     {
@@ -3947,6 +3968,7 @@ void CompatibilityKernel::inherit_process_state(
     descriptor_flags_ = parent.descriptor_flags_;
     virtual_descriptors_ = parent.virtual_descriptors_;
     network_policy_descriptors_ = parent.network_policy_descriptors_;
+    fsevent_descriptors_ = parent.fsevent_descriptors_;
     nexus_controllers_ = parent.nexus_controllers_;
     posix_semaphore_descriptors_ = parent.posix_semaphore_descriptors_;
     baseband_open_descriptions_ = parent.baseband_open_descriptions_;
@@ -4247,7 +4269,8 @@ bool CompatibilityKernel::write_guest_stat(std::uint32_t address,
 }
 
 bool CompatibilityKernel::write_guest_device_stat(
-    std::uint32_t address, std::uint32_t minor, bool character_device)
+    std::uint32_t address, std::uint32_t minor, bool character_device,
+    std::uint16_t permissions)
 {
     std::array<std::byte, 96> bytes { };
     const auto put16 = [&](std::size_t offset, std::uint16_t value) {
@@ -4262,7 +4285,7 @@ bool CompatibilityKernel::write_guest_device_stat(
     put32(0, 1); // st_dev
     put32(4, 0x100U + minor); // stable virtual inode
     put16(8, static_cast<std::uint16_t>(
-                 (character_device ? 0020000U : 0060000U) | 0640U));
+                 (character_device ? 0020000U : 0060000U) | permissions));
     put16(10, 1); // st_nlink
     put32(20, (virtual_disk_major << 24U) | minor); // Darwin device rdev
     put32(64, AddressSpace::page_size); // st_blksize
@@ -4357,7 +4380,8 @@ bool CompatibilityKernel::write_guest_stat64(std::uint32_t address,
 }
 
 bool CompatibilityKernel::write_guest_device_stat64(
-    std::uint32_t address, std::uint32_t minor, bool character_device)
+    std::uint32_t address, std::uint32_t minor, bool character_device,
+    std::uint16_t permissions)
 {
     std::array<std::byte, 108> bytes { };
     const auto put16 = [&](std::size_t offset, std::uint16_t value) {
@@ -4376,7 +4400,7 @@ bool CompatibilityKernel::write_guest_device_stat64(
     };
     put32(0, 1); // st_dev
     put16(4, static_cast<std::uint16_t>(
-                 (character_device ? 0020000U : 0060000U) | 0640U));
+                 (character_device ? 0020000U : 0060000U) | permissions));
     put16(6, 1); // st_nlink
     put64(8, 0x100U + minor); // stable virtual inode
     put32(24, (virtual_disk_major << 24U) | minor);

@@ -71,7 +71,8 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
             const auto descriptor = virtual_descriptors_.find(
                 static_cast<std::uint32_t>(ident));
             if (descriptor != virtual_descriptors_.end() &&
-                descriptor->second == "nexus")
+                (descriptor->second == "nexus" ||
+                    descriptor->second == "fsevents-device"))
                 return darwin::error::not_supported;
         }
         KeventRegistration registration {
@@ -106,6 +107,14 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
         else if ((flags & darwin::kqueue::event_enable) != 0U)
             registration.enabled = true;
         if (signed_filter == darwin::kqueue::filter_vnode) {
+            if (const auto stream = fsevent_descriptors_.find(
+                    static_cast<std::uint32_t>(ident));
+                stream != fsevent_descriptors_.end()) {
+                registration.clear_source_generation =
+                    found != queue->second.end()
+                    ? found->clear_source_generation
+                    : stream->second->state().write_generation;
+            }
             if (found != queue->second.end()) {
                 registration.vnode_watch = found->vnode_watch;
             } else if (const auto file = file_descriptors_.find(

@@ -911,6 +911,17 @@ private:
         bool include_directory_entry_count = true,
         int host_descriptor = -1,
         hfs::MetadataQueryFields fields = hfs::MetadataQueryFields::All) const;
+    [[nodiscard]] std::optional<FseventFileInfo> fsevent_file_info(
+        const std::filesystem::path& path) const;
+    void publish_fsevent(FseventType type, const std::filesystem::path& source,
+        std::optional<std::filesystem::path> destination = {},
+        std::optional<FseventFileInfo> source_info = {},
+        std::optional<FseventFileInfo> destination_info = {},
+        std::uint32_t owner = 0);
+    [[nodiscard]] bool ioctl_fsevents(Cpu& cpu, std::uint32_t fd);
+    [[nodiscard]] bool read_fsevents(Cpu& cpu,
+        const std::shared_ptr<FseventRead>& read, std::uint32_t address,
+        std::uint32_t size, const std::vector<GuestReadVector>& vectors);
     [[nodiscard]] std::optional<std::vector<std::byte>>
     query_hfs_named_attribute(const hfs::Metadata& metadata,
         bool follow_symlink, std::string_view name) const;
@@ -924,12 +935,14 @@ private:
     ensure_regular_file_open_description(std::uint32_t fd);
     bool write_guest_stat(std::uint32_t address, const hfs::Metadata& metadata);
     bool write_guest_device_stat(
-        std::uint32_t address, std::uint32_t minor, bool character_device);
+        std::uint32_t address, std::uint32_t minor, bool character_device,
+        std::uint16_t permissions = 0640);
     bool write_guest_kqueue_stat(std::uint32_t address,
         std::uint64_t pending_event_count, bool stat64_layout);
     bool write_guest_stat64(std::uint32_t address, const hfs::Metadata& metadata);
     bool write_guest_device_stat64(
-        std::uint32_t address, std::uint32_t minor, bool character_device);
+        std::uint32_t address, std::uint32_t minor, bool character_device,
+        std::uint16_t permissions = 0640);
     bool write_guest_statfs(
         std::uint32_t address, const hfs::VolumeMetadata& volume);
     bool write_guest_statfs64(
@@ -1304,6 +1317,8 @@ private:
     std::unordered_map<std::uint32_t, std::string> virtual_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<darwin::necp::Clients::Session>>
         network_policy_descriptors_;
+    std::map<std::uint32_t, std::shared_ptr<FseventSubscription>>
+        fsevent_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<nexus::Controller>> nexus_controllers_;
     std::map<std::uint32_t, std::shared_ptr<SemaphoreState>> posix_semaphore_descriptors_;
     std::map<std::uint32_t,

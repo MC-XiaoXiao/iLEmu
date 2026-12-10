@@ -58,6 +58,13 @@ void CompatibilityKernel::service_completed_file_renames()
                 shared_state_->guest_file_generation_registry->publish_rename(
                     operation->source, operation->destination);
             }
+            // The source has already disappeared, and an overwritten target
+            // no longer names its old vnode. Both identities were captured
+            // before the host rename, matching XNU's two-path rename record.
+            if (operation->report_fsevent)
+                publish_fsevent(FseventType::Rename, operation->source,
+                    operation->destination, operation->source_info,
+                    operation->destination_info, operation->owner);
         }
         operation->published.store(true, std::memory_order_release);
         shared_state_->filesystem_renames_pending.fetch_sub(
@@ -207,11 +214,18 @@ void CompatibilityKernel::dispatch_bsd_filesystem_rename(Cpu& cpu)
         shared_state_->filesystem_renames_pending.fetch_add(
             1, std::memory_order_release);
     }
+    auto operation = std::make_shared<PendingFileRename>();
+    operation->report_fsevent =
+        shared_state_->fsevents.interested(FseventType::Rename);
+    if (operation->report_fsevent) {
+        operation->source_info = fsevent_file_info(source);
+        operation->destination_info = fsevent_file_info(destination);
+    }
     auto request = renamer->rename(
         rootfs_, source, destination);
-    auto operation = std::make_shared<PendingFileRename>();
     operation->source = std::move(source);
     operation->destination = std::move(destination);
+    operation->owner = process_.pid;
     operation->request = std::move(request);
     {
         std::lock_guard lock { shared_state_->file_rename_completions_mutex };

@@ -13,6 +13,7 @@
 #include "../mach/vm/protect.hpp"
 #include "vm/protection.hpp"
 #include "filesystem/hfs_path_configuration.hpp"
+#include "filesystem/fsevent_info.hpp"
 
 #include "kernel/baseband_device.hpp"
 #include "kernel/darwin_abi.hpp"
@@ -145,6 +146,33 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             return;
         }
         const auto virtual_descriptor = virtual_descriptors_.find(fd);
+        if (const auto subscription = fsevent_descriptors_.find(fd);
+            subscription != fsevent_descriptors_.end()) {
+            auto read = subscription->second->begin_read();
+            if (!read) {
+                bsd_error(cpu, bsd_support::would_block);
+                return;
+            }
+            if (read_fsevents(cpu, read, registers[1],
+                    static_cast<std::uint32_t>(size), vectors))
+                return;
+            // fmod_watch sleeps even with FNONBLOCK; FIONBIO is a no-op in
+            // XNU's fseventsf_ioctl. Keep the real blocking device contract.
+            record_bsd_sleep();
+            pending_socket_reads_[cpu.processor_id()] = PendingSocketRead {fd,
+                registers[1], static_cast<std::uint32_t>(size), {},
+                cpu.processor_id(), {}, std::move(vectors), std::move(read)};
+            process_.waiting_for_events = true;
+            cpu.halt(Dynarmic::HaltReason::UserDefined5);
+            return;
+        }
+        if (virtual_descriptor != virtual_descriptors_.end() &&
+            virtual_descriptor->second == "fsevents-device") {
+            bsd_error(cpu, (file_status_flags_[fd] &
+                darwin::open_flag::access_mode) == darwin::open_flag::write_only
+                ? darwin::error::bad_file_descriptor : darwin::error::io);
+            return;
+        }
         if (virtual_descriptor != virtual_descriptors_.end() &&
             virtual_descriptor->second == "nexus") {
             bsd_error(cpu, darwin::error::no_such_device_or_address);
@@ -302,6 +330,17 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         if (const auto duplicate = duplicated_descriptors_.find(fd);
             duplicate != duplicated_descriptors_.end()) {
             fd = duplicate->second;
+        }
+        if (const auto descriptor = virtual_descriptors_.find(fd);
+            descriptor != virtual_descriptors_.end() &&
+            (descriptor->second == "fsevents-device" ||
+                descriptor->second == "fsevents-stream")) {
+            bsd_error(cpu, (file_status_flags_[fd] &
+                darwin::open_flag::access_mode) == darwin::open_flag::read_only
+                ? darwin::error::bad_file_descriptor
+                : descriptor->second == "fsevents-stream"
+                ? darwin::error::io : darwin::error::not_supported);
+            return;
         }
         if (const auto descriptor = virtual_descriptors_.find(fd);
             descriptor != virtual_descriptors_.end() &&
@@ -805,6 +844,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 policy != network_policy_descriptors_.end()) {
                 network_policy_descriptors_[allocated] = policy->second;
             }
+            if (const auto stream = fsevent_descriptors_.find(source);
+                stream != fsevent_descriptors_.end())
+                fsevent_descriptors_[allocated] = stream->second;
             if (const auto nexus = nexus_controllers_.find(source);
                 nexus != nexus_controllers_.end())
                 nexus_controllers_[allocated] = nexus->second;
@@ -1047,6 +1089,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 policy != network_policy_descriptors_.end()) {
                 network_policy_descriptors_[destination] = policy->second;
             }
+            if (const auto stream = fsevent_descriptors_.find(source);
+                stream != fsevent_descriptors_.end())
+                fsevent_descriptors_[destination] = stream->second;
             if (const auto nexus = nexus_controllers_.find(source);
                 nexus != nexus_controllers_.end())
                 nexus_controllers_[destination] = nexus->second;
@@ -1201,6 +1246,8 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 update.data_protection_class =
                     requested == UINT32_MAX ? 0U : requested;
                 persist_hfs_metadata(*metadata, update);
+                publish_fsevent(FseventType::StatChanged, file->second, {},
+                    make_fsevent_file_info(*metadata, &update));
                 bsd_success(cpu, 0);
                 return;
             }

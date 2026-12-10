@@ -8,6 +8,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/vfs/vfs_syscalls.c
 
 #include "kernel/kernel.hpp"
+#include "fsevent_info.hpp"
 
 #include "kernel/darwin_abi.hpp"
 
@@ -173,6 +174,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_timestamps(
                   target +
                   " mtime=" + std::to_string(modification_time.seconds) + "." +
                   std::to_string(modification_time.nanoseconds) + "\n");
+    publish_fsevent(FseventType::StatChanged, host, {},
+        make_fsevent_file_info(*metadata));
     bsd_success(cpu, 0);
     return true;
 }

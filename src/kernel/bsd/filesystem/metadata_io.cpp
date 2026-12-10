@@ -4,6 +4,7 @@
 #include "../support.hpp"
 #include "kernel/kernel.hpp"
 #include "mounted_volume.hpp"
+#include "fsevent_info.hpp"
 #include "foundation/performance.hpp"
 #include <algorithm>
 #include <chrono>
@@ -212,14 +213,25 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
             execute();
             work->elapsed_ns = steady_nanoseconds() - work->started_ns;
         };
-        operation->host_complete = [work, state, report](FileIoOperation& result, AddressSpace*) {
+        operation->host_complete = [work, state, report, root,
+                                      volumes = hfs_volumes_.snapshot()](
+                                      FileIoOperation& result, AddressSpace*) {
             report();
+            std::optional<FseventFileInfo> event_info;
             if (work->metadata) {
                 const std::lock_guard lock { state->filesystem_mutex };
+                kernel_bsd::set_volume_identity(*work->metadata,
+                    kernel_bsd::mounted_volume_for_host_path(
+                        volumes, root, state->mounts, work->path));
                 state->hfs_metadata_overrides[work->metadata->host_identity] = work->update;
+                event_info = make_fsevent_file_info(*work->metadata, &work->update);
             }
-            if (work->created)
+            if (work->created) {
                 state->guest_file_generation_registry->publish_subtree_create(work->path);
+                publish_fsevent_record(*state, root,
+                    FseventType::CreateDirectory, result.owner, work->path,
+                    {}, event_info);
+            }
             result.error = work->error;
             result.result = 0;
             return true;
