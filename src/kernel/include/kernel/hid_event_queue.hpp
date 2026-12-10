@@ -212,18 +212,20 @@ public:
             consumer_->processor != processor ||
             consumer_->client_delivery != ClientDelivery::NativeQueues)
             return;
-        if (!delivered) {
+        if (!delivered || event.contacts.size() != 1 ||
+            touch->phase != TouchPhase::Move) {
             reset_native_touch_handoff_locked();
-            return;
-        }
-        if (touch->phase != TouchPhase::Move) {
-            reset_native_touch_handoff_locked();
-            if (touch->phase == TouchPhase::Down || event.contacts.size() > 1)
+            if (delivered && event.contacts.size() == 1 &&
+                touch->phase == TouchPhase::Down)
                 last_native_touch_handoff_ = event;
             return;
         }
-        if (!last_native_touch_handoff_)
+        if (!last_native_touch_handoff_ ||
+            last_native_touch_handoff_->contacts.front().identity !=
+                event.contacts.front().identity) {
+            reset_native_touch_handoff_locked();
             return;
+        }
         last_native_touch_handoff_ = event;
         if (native_touch_moves_delivered_ < initial_native_move_count)
             ++native_touch_moves_delivered_;
@@ -392,18 +394,28 @@ private:
         if (native_touch_moves_delivered_ < initial_native_move_count)
             return;
         const auto& last = *last_native_touch_handoff_;
+        const auto& origin = std::get<TouchInput>(last.input);
         while (events_.size() >= 2) {
-            const auto& first = events_[0];
-            auto& next = events_[1];
-            if (!compatible_moves(first, next))
+            const auto* first = std::get_if<TouchInput>(&events_[0].input);
+            const auto* next = std::get_if<TouchInput>(&events_[1].input);
+            if (!first || !next || first->phase != TouchPhase::Move ||
+                next->phase != TouchPhase::Move ||
+                events_[0].contacts.size() != 1 || events_[1].contacts.size() != 1 ||
+                events_[0].contacts.front().identity != last.contacts.front().identity ||
+                events_[1].contacts.front().identity != last.contacts.front().identity)
                 return;
 
             // The latest point of the same segment supersedes interior
             // moves. Keep turns, pauses and the final move before a
             // terminal edge or a different event type.
-            if (!continues_motion(last, first, next))
+            const auto dx = static_cast<double>(first->x) - origin.x;
+            const auto dy = static_cast<double>(first->y) - origin.y;
+            const auto step_x = static_cast<double>(next->x) - first->x;
+            const auto step_y = static_cast<double>(next->y) - first->y;
+            const auto dot = dx * step_x + dy * step_y;
+            const auto cross = dx * step_y - dy * step_x;
+            if (dot <= 0 || cross * cross > dot * dot / 16.0)
                 return;
-            merge_move_changes(next, first);
             events_.pop_front();
         }
     }
@@ -438,7 +450,7 @@ private:
         queue.push_back(std::move(event));
         const auto& newest = queue.back();
         if (queue.size() <= static_cast<std::size_t>(pending_move_limit) ||
-            !is_move(newest))
+            newest.contacts.size() != 1 || !is_move(newest))
             return;
 
         const auto first = queue.end() - (pending_move_limit + 1);
@@ -447,20 +459,17 @@ private:
             }))
             return;
 
-        // Keep the onset and endpoint. Prefer thinning a straight segment to
-        // removing a turn, and retain a spread of samples on long drags.
-        const auto discard_cost = [](auto sample) {
-            const auto& before = *(sample - 1);
-            const auto& after = *(sample + 1);
-            return std::pair { !continues_motion(before, *sample, after),
-                after.input_sequence - before.input_sequence };
+        // Keep the first and last moves and thin the most closely spaced
+        // interior samples. A firmware pan needs motion after its first move
+        // passes the recognition threshold, even when the host delivers a burst.
+        const auto sample_span = [](auto sample) {
+            return (sample + 1)->input_sequence - (sample - 1)->input_sequence;
         };
         auto discard = first + 1;
         for (auto sample = discard + 1; sample != queue.end() - 1; ++sample) {
-            if (discard_cost(sample) < discard_cost(discard))
+            if (sample_span(sample) < sample_span(discard))
                 discard = sample;
         }
-        merge_move_changes(*(discard + 1), *discard);
         queue.erase(discard);
     }
 
@@ -484,32 +493,6 @@ private:
     {
         for (std::size_t i = 0; i < destination.contacts.size(); ++i)
             destination.contacts[i].changed |= source.contacts[i].changed;
-    }
-
-    [[nodiscard]] static bool continues_motion(
-        const Event& last, const Event& first, const Event& second)
-    {
-        for (std::size_t i = 0; i < first.contacts.size(); ++i) {
-            const auto& from = first.contacts[i];
-            const auto& to = second.contacts[i];
-            if (!from.changed || !to.changed)
-                continue;
-            const auto origin = std::find_if(last.contacts.begin(), last.contacts.end(),
-                [&from](const Contact& contact) {
-                    return contact.identity == from.identity;
-                });
-            if (origin == last.contacts.end())
-                return false;
-            const auto dx = static_cast<double>(from.input.x) - origin->input.x;
-            const auto dy = static_cast<double>(from.input.y) - origin->input.y;
-            const auto step_x = static_cast<double>(to.input.x) - from.input.x;
-            const auto step_y = static_cast<double>(to.input.y) - from.input.y;
-            const auto dot = dx * step_x + dy * step_y;
-            const auto cross = dx * step_y - dy * step_x;
-            if (dot <= 0 || cross * cross > dot * dot / 16.0)
-                return false;
-        }
-        return true;
     }
 
     struct ObserverState {
