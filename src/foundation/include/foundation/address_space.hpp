@@ -199,8 +199,12 @@ public:
         std::span<const std::byte> bytes;
         std::uint32_t base;
         std::uint64_t generation;
+        mutable std::optional<ExecutableBackingIdentity> identity;
         [[nodiscard]] std::optional<std::uint32_t> read32(
             const AddressSpace& memory, std::uint32_t address) const noexcept;
+        [[nodiscard]] std::optional<ExecutableBackingIdentity> backing_identity(
+            const AddressSpace& memory, std::uint32_t address,
+            std::size_t size) const noexcept;
     };
     [[nodiscard]] std::optional<ImmutableExecutablePage>
     pin_immutable_executable_page(std::uint32_t address) const;

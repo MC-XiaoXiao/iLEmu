@@ -19,6 +19,39 @@ std::optional<std::uint32_t> AddressSpace::ImmutableExecutablePage::read32(
     return value;
 }
 
+std::optional<ExecutableBackingIdentity>
+AddressSpace::ImmutableExecutablePage::backing_identity(
+    const AddressSpace& memory, std::uint32_t address, std::size_t size) const noexcept
+{
+    // This identity covers the whole resident page. The same mapping/content
+    // stamp that protects instruction reads also revokes its RX/COW eligibility.
+    if (instruction_overlay || size == 0 || size > page_size || address < base ||
+        address - base > page_size - size ||
+        memory.executable_content_generation() != generation ||
+        backing->shared_write_tracking_enabled())
+        return std::nullopt;
+    if (!identity) {
+        try {
+            // Instruction-only users pay no identity-query cost when pinning.
+            // Collect the complete checked identity only on the first artifact
+            // query, while the pinned snapshot's generation still matches.
+            const auto current = memory.executable_backing_identity(
+                base, page_size, ExecutableBackingResidency::Resident);
+            if (!current || memory.executable_content_generation() != generation ||
+                backing->shared_write_tracking_enabled())
+                return std::nullopt;
+            identity = current;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    const auto result = *identity;
+    if (memory.executable_content_generation() != generation ||
+        backing->shared_write_tracking_enabled())
+        return std::nullopt;
+    return result;
+}
+
 std::optional<AddressSpace::ImmutableExecutablePage>
 AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
 {
@@ -37,7 +70,7 @@ AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
         // data backing. Keep the snapshot alive until this view is revoked.
         return ImmutableExecutablePage { page->backing, page->instructions,
             std::span<const std::byte> { *page->instructions }, base,
-            executable_content_generation() };
+            executable_content_generation(), {} };
     }
     const auto* mapping = find_file_mapping_locked(base);
     if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
@@ -46,7 +79,7 @@ AddressSpace::pin_immutable_executable_page(std::uint32_t address) const
     // Borrowed snapshot bytes have no writable storage. Shared imports reject
     // them and private writes detach; ordinary vnode pages remain checked.
     return ImmutableExecutablePage { page->backing, {}, page->backing->bytes(),
-        base, executable_content_generation() };
+        base, executable_content_generation(), {} };
 }
 
 std::optional<AddressSpace::InstructionPageView>

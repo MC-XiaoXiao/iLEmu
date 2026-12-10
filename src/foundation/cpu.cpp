@@ -1328,7 +1328,7 @@ private:
             return;
         }
         const auto identity =
-            memory_.executable_backing_identity(address, size);
+            executable_backing_identity(address, size);
         if (!identity) {
             constant_dependency_failed_ = true;
             return;
@@ -1358,7 +1358,7 @@ private:
             const auto page = artifact.key.guest_pc & ~(AddressSpace::page_size - 1U);
             // Revalidate the entire live page; a key lookup is not proof of
             // current residency, permissions, COW state or mapping identity.
-            const auto current = memory_.executable_backing_identity(
+            const auto current = executable_backing_identity(
                 page, AddressSpace::page_size, ExecutableBackingResidency::Resident);
             if (!current || current->content != artifact.key.content_identity ||
                 current->layout != artifact.key.layout_identity)
@@ -1367,7 +1367,7 @@ private:
             return false;
         }
         for (const auto& dependency : artifact.data.code_dependencies) {
-            const auto current = memory_.executable_backing_identity(
+            const auto current = executable_backing_identity(
                 dependency.address, dependency.size,
                 ExecutableBackingResidency::Resident);
             if (!current || current->content != dependency.content_identity ||
@@ -1376,7 +1376,7 @@ private:
             }
         }
         for (const auto& constant : artifact.data.constant_dependencies) {
-            const auto current = memory_.executable_backing_identity(
+            const auto current = executable_backing_identity(
                 constant.address, constant.size);
             if (!current || current->content != constant.content_identity ||
                 current->layout != constant.layout_identity) {
@@ -2044,12 +2044,38 @@ private:
         }
     }
 
+    [[nodiscard]] std::optional<ExecutableBackingIdentity> executable_backing_identity(
+        std::uint32_t address, std::size_t size,
+        ExecutableBackingResidency residency = ExecutableBackingResidency::Mapped) const
+    {
+        if (immutable_code_page_) {
+            if (const auto identity =
+                    immutable_code_page_->backing_identity(memory_, address, size))
+                return identity;
+        }
+        // Demand imports validate resident dependencies before installing code.
+        // Pin only already resident immutable pages; cold pages retain the
+        // original code-read fault/retry boundary and checked fallback.
+        if (residency == ExecutableBackingResidency::Resident && size != 0 &&
+            size <= AddressSpace::page_size &&
+            address % AddressSpace::page_size <= AddressSpace::page_size - size) {
+            auto page = memory_.pin_immutable_executable_page(address);
+            if (page) {
+                if (const auto identity = page->backing_identity(memory_, address, size)) {
+                    immutable_code_page_ = std::move(page);
+                    return identity;
+                }
+            }
+        }
+        return memory_.executable_backing_identity(address, size, residency);
+    }
+
     [[nodiscard]] std::optional<JitArtifactKey> make_artifact_key(
         std::uint64_t location_descriptor, bool full_primary_page = false) const noexcept
     {
         try {
             const auto pc = static_cast<std::uint32_t>(location_descriptor);
-            const auto backing = memory_.executable_backing_identity(
+            const auto backing = executable_backing_identity(
                 full_primary_page ? pc & ~(AddressSpace::page_size - 1U)
                                   : pc & ~std::uint32_t { 3 },
                 full_primary_page ? AddressSpace::page_size : sizeof(std::uint32_t));
@@ -2122,7 +2148,7 @@ private:
             } else {
                 data.code_dependencies.reserve(translation_code_pages_.size());
                 for (const auto page : translation_code_pages_) {
-                    const auto dependency = memory_.executable_backing_identity(
+                    const auto dependency = executable_backing_identity(
                         page, AddressSpace::page_size);
                     if (!dependency)
                         return false;
@@ -2309,7 +2335,7 @@ private:
 
     JitCompilationMode compilation_mode_ { JitCompilationMode::Optimized };
     AddressSpace& memory_;
-    std::optional<AddressSpace::ImmutableExecutablePage> immutable_code_page_;
+    mutable std::optional<AddressSpace::ImmutableExecutablePage> immutable_code_page_;
     const ArmCpuModel& cpu_model_;
     Cpu* owner_ { };
     std::uint32_t process_id_ { };

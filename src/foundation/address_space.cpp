@@ -2731,7 +2731,8 @@ AddressSpace::executable_backing_identity(
             return std::nullopt;
         const auto mapping_iterator = std::prev(mapping_after);
         const auto& mapping = mapping_iterator->second;
-        if (page_address >= mapping.end || !mapping.backing ||
+        // A transform can change instruction bytes while keeping the file identity.
+        if (page_address >= mapping.end || !mapping.backing || mapping.transform ||
             mapping.mode != PageMappingMode::CopyOnWrite) {
             return std::nullopt;
         }
