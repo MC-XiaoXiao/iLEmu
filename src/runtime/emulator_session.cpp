@@ -2416,9 +2416,6 @@ void EmulatorSession::run()
             debug_request = request;
         }
     }
-    if (touch_replay) {
-        touch_replay->start();
-    }
     std::optional<RealtimePacer> realtime_pacer;
     std::vector<
         std::pair<std::chrono::steady_clock::time_point, std::filesystem::path>>
@@ -3107,6 +3104,13 @@ void EmulatorSession::run()
         }
         host_resources.wake();
     };
+    const auto enqueue_sampled_touch = [&](const TouchInput& input) {
+        const auto timestamp = realtime_pacer && input.host_sample_time
+            ? std::optional { realtime_pacer->device_time_at(
+                  *input.host_sample_time) }
+            : std::nullopt;
+        initial_runtime->kernel->enqueue_touch_input(input, timestamp);
+    };
     SessionDiagnostics diagnostics { *initial_runtime, runtimes, scheduler,
         display_presenter.get(), output };
     std::vector<XnuScheduledSlice> scheduled_batch;
@@ -3133,6 +3137,8 @@ void EmulatorSession::run()
     host.run_guest_control([&](bool independent_event_owner) {
         if (independent_event_owner)
             output.marker("[execution] separate-event-owner singleton-on-control=1 multi-control-lane=1");
+        if (touch_replay)
+            touch_replay->start();
     while ((!bounded_execution || remaining_ticks != 0) &&
            !initial_runtime->kernel->process().exited && !hard_stop &&
            !host.stop_requested()) {
@@ -3169,11 +3175,7 @@ void EmulatorSession::run()
             }
             for (const auto& input : display_presenter->take_touch_events()) {
                 note_interactive_host_activity();
-                const auto timestamp = realtime_pacer && input.host_sample_time
-                    ? std::optional { realtime_pacer->device_time_at(
-                          *input.host_sample_time) }
-                    : std::nullopt;
-                initial_runtime->kernel->enqueue_touch_input(input, timestamp);
+                enqueue_sampled_touch(input);
             }
             for (const auto& input : display_presenter->take_button_events()) {
                 note_interactive_host_activity();
@@ -3189,12 +3191,12 @@ void EmulatorSession::run()
         if (touch_replay) {
             for (const auto& input : touch_replay->poll()) {
                 note_interactive_host_activity();
-                initial_runtime->kernel->enqueue_touch_input(input);
+                enqueue_sampled_touch(input);
             }
         }
         for (const auto& input : live_touch_scheduler.poll()) {
             note_interactive_host_activity();
-            initial_runtime->kernel->enqueue_touch_input(input);
+            enqueue_sampled_touch(input);
         }
         if (pending_touch_input_completion && live_touch_scheduler.empty()) {
             mark_transition_input_complete(*pending_touch_input_completion);
@@ -3252,7 +3254,7 @@ void EmulatorSession::run()
                     // barrier even though the remainder of the gesture is paced
                     // over later host iterations.
                     for (const auto& input : live_touch_scheduler.poll()) {
-                        initial_runtime->kernel->enqueue_touch_input(input);
+                        enqueue_sampled_touch(input);
                     }
                     output.marker("[control] gesture=" + command.message +
                                 " scheduled events=" +

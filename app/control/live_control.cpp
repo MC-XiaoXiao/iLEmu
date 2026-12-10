@@ -594,17 +594,21 @@ std::vector<LiveControlCommand> LiveControl::parse_line(std::string line)
     const auto phase = parse_phase(phase_name);
     float x = 0.0F;
     float y = 0.0F;
-    std::string trailing;
-    if (!phase || !(parser >> x >> y) || (parser >> trailing) ||
-        !valid_touch_position(x, y, geometry_)) {
+    if (!phase || !(parser >> x >> y) || !valid_touch_position(x, y, geometry_)) {
         return { error_command(
-            "expected touch <down|move|up|cancel> x y inside " +
+            "expected touch <down|move|up|cancel> x y [contact-id] inside " +
             std::to_string(geometry_.width) + "x" +
             std::to_string(geometry_.height)) };
     }
     LiveControlCommand command;
     command.kind = LiveControlCommandKind::Touch;
     command.touch = TouchInput { *phase, x, y };
+    parser >> std::ws;
+    if (!parser.eof()) {
+        if (parser.peek() == '-' || !(parser >> command.touch.contact_id) ||
+            !(parser >> std::ws).eof())
+            return { error_command("expected one unsigned touch contact ID") };
+    }
     return { std::move(command) };
 }
 

@@ -7,6 +7,7 @@
 
 #include "graphics/touch_replay.hpp"
 
+#include <charconv>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -51,13 +52,25 @@ TouchReplay::TouchReplay(const std::filesystem::path& path)
         std::uint64_t delay = 0;
         std::string phase;
         TouchInput input;
-        std::string trailing;
+        const auto invalid_line = [&] {
+            return std::runtime_error { "invalid touch replay line " +
+                std::to_string(line_number) };
+        };
         if (!(parser >> delay >> phase >> input.x >> input.y) ||
-            (parser >> trailing) || delay < previous_delay ||
+            delay < previous_delay ||
             delay > static_cast<std::uint64_t>(
                         std::numeric_limits<std::int64_t>::max())) {
-            throw std::runtime_error { "invalid touch replay line " +
-                                       std::to_string(line_number) };
+            throw invalid_line();
+        }
+        if (std::string contact; parser >> contact) {
+            const auto end = contact.data() + contact.size();
+            const auto parsed = std::from_chars(
+                contact.data(), end, input.contact_id);
+            std::string trailing;
+            if (parsed.ec != std::errc { } || parsed.ptr != end ||
+                (parser >> trailing)) {
+                throw invalid_line();
+            }
         }
         input.phase = parse_phase(phase);
         events_.push_back(Event {
@@ -82,7 +95,10 @@ std::vector<TouchInput> TouchReplay::poll()
     const auto elapsed = std::chrono::steady_clock::now() - start_time_;
     while (
         next_event_ < events_.size() && elapsed >= events_[next_event_].delay) {
-        result.push_back(events_[next_event_].input);
+        const auto& event = events_[next_event_];
+        auto input = event.input;
+        input.host_sample_time = start_time_ + event.delay;
+        result.push_back(input);
         ++next_event_;
     }
     return result;
