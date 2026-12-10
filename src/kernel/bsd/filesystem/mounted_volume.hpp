@@ -13,8 +13,8 @@ namespace ilemu::kernel_bsd {
 // until userland has successfully mounted them.
 // Mount-table access is on the executor, or under filesystem_mutex when a
 // final open-description release runs on another host thread.
-inline const hfs::VolumeMetadata& mounted_volume_for_host_path(
-    const hfs::VolumeLayout& volumes, const std::filesystem::path& root,
+inline const KernelSharedState::MountEntry* mounted_entry_for_host_path(
+    const std::filesystem::path& root,
     std::span<const KernelSharedState::MountEntry> mounts,
     const std::filesystem::path& path)
 {
@@ -50,6 +50,15 @@ inline const hfs::VolumeMetadata& mounted_volume_for_host_path(
         if (point == "/" || guest.size() == point.size() || guest[point.size()] == '/')
             selected = &mount;
     }
+    return selected;
+}
+
+inline const hfs::VolumeMetadata& mounted_volume_for_host_path(
+    const hfs::VolumeLayout& volumes, const std::filesystem::path& root,
+    std::span<const KernelSharedState::MountEntry> mounts,
+    const std::filesystem::path& path)
+{
+    const auto* selected = mounted_entry_for_host_path(root, mounts, path);
     if (selected) {
         if (const auto* device = volumes.find_device(selected->source))
             return *device;

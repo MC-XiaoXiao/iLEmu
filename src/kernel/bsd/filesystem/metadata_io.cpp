@@ -158,22 +158,49 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
     } else {
         const auto mode = registers[number == 475U ? 2U : 1U] & ~process_.file_creation_mask;
         operation->host_call = [work, root, directory, path = *path, provider, state,
-                                  volumes = hfs_volumes_.snapshot(), mode, uid = process_.effective_uid,
+                                  volumes = hfs_volumes_.snapshot(), mounts = state->mounts,
+                                  mode, uid = process_.effective_uid,
                                   gid = process_.effective_gid]() mutable {
             work->started_ns = steady_nanoseconds();
-            work->path = bsd_support::resolve_guest_path(root, directory, path, true);
+            // CREATE looks up the leaf itself, including a dangling symlink;
+            // only parent symlinks are followed for mkdir.
+            work->path = bsd_support::resolve_guest_path(root, directory, path, false);
             const auto execute = [&] {
+                if (path.empty()) {
+                    work->error = darwin::error::no_entry;
+                    return;
+                }
                 std::error_code error;
-                if (std::filesystem::exists(work->path, error)) {
+                const auto existing = std::filesystem::symlink_status(work->path, error);
+                if (std::filesystem::exists(existing)) {
                     work->error = 17U;
                     return;
                 }
-                error.clear();
-                if (!std::filesystem::is_directory(work->path.parent_path(), error)) {
-                    work->error = 2U;
+                if (error && error != std::errc::no_such_file_or_directory) {
+                    work->error = bsd_support::darwin_filesystem_error(error);
                     return;
                 }
-                const auto volume = volumes.for_host_path(work->path);
+                error.clear();
+                const auto parent = work->path.parent_path();
+                const auto parent_status = std::filesystem::status(parent, error);
+                if (error) {
+                    work->error = bsd_support::darwin_filesystem_error(error);
+                    return;
+                }
+                if (!std::filesystem::is_directory(parent_status)) {
+                    work->error = std::filesystem::exists(parent_status) ? 20U : 2U;
+                    return;
+                }
+                // XNU finishes name lookup (and EEXIST/ENOENT/ENOTDIR) before
+                // authorizing creation on the resolved parent's mounted volume.
+                // Check before quota accounting or any host namespace mutation.
+                const auto& volume = kernel_bsd::mounted_volume_for_host_path(
+                    volumes, root, mounts, parent);
+                const auto* mount = kernel_bsd::mounted_entry_for_host_path(root, mounts, parent);
+                if (((mount ? mount->flags : volume.mount_flags) & 1U) != 0U) {
+                    work->error = 30U; // EROFS
+                    return;
+                }
                 const auto now = static_cast<std::uint32_t>(state->clock.now() / 1'000'000'000U);
                 const auto quota_error = volumes.quotas.change(volume.mount_point,
                     uid, gid, 0, 1, uid == 0U, now);
@@ -184,7 +211,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
                 error.clear();
                 if (!std::filesystem::create_directory(work->path, error)) {
                     static_cast<void>(volumes.quotas.change(volume.mount_point, uid, gid, 0, -1, true, now));
-                    work->error = error == std::errc::permission_denied ? 13U : 5U;
+                    work->error = error ? bsd_support::darwin_filesystem_error(error)
+                                       : 17U; // A creator won the lookup/create race.
                     return;
                 }
                 work->created = true;
