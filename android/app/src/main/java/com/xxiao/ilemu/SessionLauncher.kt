@@ -36,7 +36,7 @@ internal class SessionLauncher(private val activity: AppCompatActivity) {
         var nativeReserved = false
         try {
             if (id != null) { check(ContainerTasks.reserve(id)) { "容器正在使用中" }; reserved = true }
-            check(NativeBridge.prepareSession(id)) { activity.getString(R.string.session_stopping) }
+            check(NativeBridge.prepareSession(activity.cacheDir, id)) { activity.getString(R.string.session_stopping) }
             nativeReserved = true
             if (id != null) ContainerRepository(activity).prepareSession(id)
             activity.startActivity(Intent(activity, EmulatorActivity::class.java).putExtra("arguments", arguments).putExtra("containerId", id))

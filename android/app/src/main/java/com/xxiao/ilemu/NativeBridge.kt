@@ -1,6 +1,13 @@
 package com.xxiao.ilemu
 
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import com.xxiao.ilemu.containers.ContainerTasks
+import java.io.File
+import java.security.KeyStore
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
 
 internal object NativeBridge {
     init {
@@ -14,8 +21,8 @@ internal object NativeBridge {
     private var activityReserved = false
     private var activeContainerId: String? = null
 
-    fun prepareSession(containerId: String? = null): Boolean {
-        if (activityReserved || !prepare()) return false
+    fun prepareSession(cacheDirectory: File, containerId: String? = null): Boolean {
+        if (activityReserved || !prepare(File(cacheDirectory, "jit-native-v1").path)) return false
         activityReserved = true
         activeContainerId = containerId
         return true
@@ -37,7 +44,27 @@ internal object NativeBridge {
         whenNs: Long, x: Float, y: Float)
     external fun endAndroidTouchBatch()
     external fun isRunning(): Boolean
-    private external fun prepare(): Boolean
+    private val nativeCacheKey: SecretKey by lazy {
+        val alias = "ilemu.native-cache.hmac.v1"
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        store.getKey(alias, null) as SecretKey? ?: KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore"
+        ).run {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                .setKeySize(256).build())
+            generateKey()
+        }
+    }
+
+    // JNI authenticates a domain-separated digest of the complete cache prefix.
+    // The signing key remains in AndroidKeyStore across application restarts.
+    @JvmStatic private fun authenticateNativeCache(message: ByteArray): ByteArray =
+        Mac.getInstance("HmacSHA256").run {
+            init(nativeCacheKey)
+            doFinal(message)
+        }
+
+    private external fun prepare(cacheDirectory: String): Boolean
     private external fun suspendNativeSessionRetention()
     external fun reclaimNativeSessionRetention()
     external fun command(path: String, command: String, stop: Boolean): Boolean

@@ -6,6 +6,7 @@
 #include "app/android_touch_timing.hpp"
 #include "app/command_line.hpp"
 #include "foundation/jit_artifact.hpp"
+#include "foundation/jit_native_cache.hpp"
 
 #include <SDL.h>
 #include <SDL_system.h>
@@ -23,6 +24,42 @@
 namespace {
 std::atomic<bool> stop_requested { false };
 std::atomic<bool> running { false };
+
+// NativeBridge is process-wide. Cache its class on the Java caller thread so
+// background cache writers can call the same class loader through SDL's JNI env.
+jclass native_bridge_class {};
+jmethodID native_cache_mac {};
+
+std::optional<std::array<std::byte, 32>> authenticate_native_cache(
+    std::span<const std::byte> message)
+{
+    auto* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+    if (!env || env->PushLocalFrame(2) < 0) {
+        if (env) env->ExceptionClear();
+        return std::nullopt;
+    }
+    std::optional<std::array<std::byte, 32>> mac;
+    const auto length = static_cast<jsize>(message.size());
+    const auto input = env->NewByteArray(length);
+    if (input) {
+        env->SetByteArrayRegion(input, 0, length,
+            reinterpret_cast<const jbyte*>(message.data()));
+        if (!env->ExceptionCheck()) {
+            const auto tag = static_cast<jbyteArray>(env->CallStaticObjectMethod(
+                native_bridge_class, native_cache_mac, input));
+            if (tag && env->GetArrayLength(tag) == 32) {
+                env->GetByteArrayRegion(tag, 0, 32,
+                    reinterpret_cast<jbyte*>(mac.emplace().data()));
+            }
+        }
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        mac.reset();
+    }
+    env->PopLocalFrame(nullptr);
+    return mac;
+}
 
 void redirect_native_log(const std::filesystem::path& path)
 {
@@ -73,10 +110,27 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_isRunnin
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_prepare(
-    JNIEnv*, jobject)
+    JNIEnv* env, jobject bridge, jstring directory)
 {
     if (running.load())
         return JNI_FALSE;
+    if (!native_bridge_class) {
+        const auto type = env->GetObjectClass(bridge);
+        if (type) {
+            native_cache_mac = env->GetStaticMethodID(type, "authenticateNativeCache", "([B)[B");
+            if (native_cache_mac)
+                native_bridge_class = static_cast<jclass>(env->NewGlobalRef(type));
+        }
+        if (env->ExceptionCheck())
+            env->ExceptionClear();
+    }
+    if (native_bridge_class) {
+        const char* path = env->GetStringUTFChars(directory, nullptr);
+        if (!path)
+            return JNI_FALSE;
+        ilemu::configure_jit_native_cache(path, authenticate_native_cache);
+        env->ReleaseStringUTFChars(directory, path);
+    }
     stop_requested.store(false);
     ilemu::android_sensors()->reset();
     ilemu::JitArtifactStore::begin_native_session_retention();
