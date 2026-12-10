@@ -15,6 +15,7 @@
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace ilemu {
 
@@ -61,7 +62,7 @@ private:
     std::unordered_map<std::uint32_t, EventSystemClient> event_clients_;
     std::unordered_set<std::size_t> delivering_processors_;
     std::unordered_set<std::size_t> interactive_processors_;
-    std::optional<TouchInput> previous_contact_;
+    std::vector<HidEventQueue::Contact> previous_contacts_;
     HidAccelerometer accelerometer_;
 };
 

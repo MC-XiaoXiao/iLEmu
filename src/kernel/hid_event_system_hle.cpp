@@ -21,6 +21,36 @@
 #include <string>
 
 namespace ilemu {
+namespace {
+    // The legacy session callback consumes one translation for the hand.
+    // Compare common fingers so adding or lifting one cannot move the hand
+    // by the distance between two unrelated fingers.
+    std::array<float, 2> hand_translation(
+        const std::vector<HidEventQueue::Contact>& previous,
+        const std::vector<HidEventQueue::Contact>& current)
+    {
+        std::array<float, 2> delta { };
+        unsigned count = 0;
+        for (const auto& contact : current) {
+            if (contact.changed && contact.input.phase == TouchPhase::Down)
+                continue;
+            const auto prior = std::ranges::find(previous, contact.identity,
+                &HidEventQueue::Contact::identity);
+            if (prior == previous.end() || prior->input.phase == TouchPhase::Up ||
+                prior->input.phase == TouchPhase::Cancel)
+                continue;
+            delta[0] += contact.input.x - prior->input.x;
+            delta[1] += contact.input.y - prior->input.y;
+            ++count;
+        }
+        if (count != 0) {
+            delta[0] /= static_cast<float>(count);
+            delta[1] /= static_cast<float>(count);
+        }
+        return delta;
+    }
+} // namespace
+
 HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry)
     : registry_ { registry }
 {
@@ -65,7 +95,7 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry)
                 consumer_process_ = consumer.process;
                 consumer_processor_ = consumer.processor;
                 state_->hid_event_queue.open(consumer);
-                previous_contact_.reset();
+                previous_contacts_.clear();
                 if (consumer.digitizer_events)
                     completed.output().line(
                         std::string { "[loader] HID digitizer transport=" } +
@@ -206,17 +236,19 @@ bool HidEventSystemHle::enqueue_touch(const TouchInput& input,
 {
     if (!state_)
         return false;
-    const TouchInput sanitized { input.phase,
-        std::isfinite(input.x) ? input.x : 0.0F,
-        std::isfinite(input.y) ? input.y : 0.0F };
+    auto sanitized = input;
+    sanitized.x = std::isfinite(input.x) ? input.x : 0.0F;
+    sanitized.y = std::isfinite(input.y) ? input.y : 0.0F;
     std::lock_guard lock { state_->mach_mutex };
     const auto sequence = state_->allocate_physical_input_sequence_locked();
     if (input_sequence)
         *input_sequence = sequence;
+    std::size_t contact_count = 0;
     const auto queued = state_->hid_event_queue.enqueue(
-        { sanitized, timestamp ? *timestamp : state_->clock.now(), 1U, { },
-            sequence });
-    if (queued) {
+        { sanitized, timestamp ? *timestamp : state_->clock.now(), sequence },
+        &contact_count);
+    // Additional fingers belong to the same physical launch gesture.
+    if (queued && contact_count == 1) {
         if (input.phase == TouchPhase::Down) {
             state_->pending_application_launch_touch_sequence = sequence;
             state_->pending_application_launch_incarnation_boundary =
@@ -239,7 +271,7 @@ void HidEventSystemHle::reset(std::uint32_t process)
     consumer_process_ = 0U;
     delivering_processors_.clear();
     interactive_processors_.clear();
-    previous_contact_.reset();
+    previous_contacts_.clear();
     accelerometer_.stop();
     if (state_)
         state_->note_kernel_event_transition();
@@ -384,22 +416,11 @@ bool HidEventSystemHle::prepare_pending_event(
     }
     if (!consumer || !event)
         return false;
-    std::array<float, 2> translation { };
     const bool track_touch_handoff =
         consumer->client_delivery == HidEventQueue::ClientDelivery::NativeQueues &&
         std::holds_alternative<TouchInput>(event->input);
-    if (const auto* contact = std::get_if<TouchInput>(&event->input)) {
-        // Measure motion after dequeue/coalescing, relative to the last report
-        // delivered to this consumer rather than the last host sample.
-        if (previous_contact_ && contact->phase != TouchPhase::Down)
-            translation = { contact->x - previous_contact_->x,
-                contact->y - previous_contact_->y };
-        if (contact->phase == TouchPhase::Up ||
-            contact->phase == TouchPhase::Cancel)
-            previous_contact_.reset();
-        else
-            previous_contact_ = *contact;
-    }
+    const auto translation = track_touch_handoff ? std::array<float, 2> { }
+        : hand_translation(previous_contacts_, event->contacts);
     delivering_processors_.insert(processor);
     const bool ambient =
         std::holds_alternative<HidEventQueue::AmbientLight>(event->input);
@@ -410,13 +431,15 @@ bool HidEventSystemHle::prepare_pending_event(
         registry_, *consumer, *event, state_->user_interface_geometry,
         state_->darwin_version, sender_for(*event),
         translation,
-        [this, process, processor, event = *event, track_touch_handoff](bool delivered) {
+        [this, process, processor, event = *event, track_touch_handoff](bool delivered) mutable {
             delivering_processors_.erase(processor);
             interactive_processors_.erase(processor);
             if (state_) {
                 if (track_touch_handoff) {
                     state_->hid_event_queue.note_native_touch_handoff(
                         process, processor, event, delivered);
+                } else if (delivered && !event.contacts.empty()) {
+                    previous_contacts_ = std::move(event.contacts);
                 }
                 state_->note_kernel_event_transition();
                 // A report queued during the callback becomes ready now.

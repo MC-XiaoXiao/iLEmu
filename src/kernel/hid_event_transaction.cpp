@@ -70,73 +70,111 @@ namespace {
     constexpr auto copy_service = "_IOHIDEventSystemCopyService";
     constexpr auto create_number = "_CFNumberCreate";
 
+    bool is_touching(const TouchInput& input)
+    {
+        return input.phase == TouchPhase::Down || input.phase == TouchPhase::Move;
+    }
+
     void prepare_digitizer(UserlandHleCall& call,
         const HidEventQueue::Event& event, float width, float height,
-        bool collection, bool collection_contact_changes,
+        const HidEventQueue::Contact* finger, bool collection_contact_changes,
         DarwinVersion digitizer_abi, DigitizerReport report)
     {
-        const auto& touch = std::get<TouchInput>(event.input);
-        const auto active =
-            touch.phase == TouchPhase::Down || touch.phase == TouchPhase::Move;
+        const auto& touch =
+            finger ? finger->input : std::get<TouchInput>(event.input);
+        auto active = is_touching(touch);
+        auto position_x = touch.x;
+        auto position_y = touch.y;
         using Profile = Arm32DigitizerEventProfile;
-        auto mask = Profile::position_changed;
-        // Raw IOHIDEventSystemClient callbacks consume collection lifecycle
-        // changes. Darwin's primary dispatcher may instead require the
-        // device-profiled child-only contract, so keep the roles independent.
-        if (!collection || collection_contact_changes ||
-            (digitizer_abi < DarwinGeneration::Ios6 ||
-                digitizer_abi >= DarwinGeneration::Ios7)) {
-            if (touch.phase != TouchPhase::Move)
-                mask |= Profile::range_changed | Profile::touch_changed;
-            if (touch.phase == TouchPhase::Down)
-                mask |= Profile::identity_changed;
-            if (touch.phase == TouchPhase::Cancel)
-                mask |= Profile::cancelled;
-        }
-        // iOS 10 BackBoard rebuilds the hand for each client from its fingers.
+        // Firmware starting with iOS 7 reads edge information on the hand.
+        // iOS 10 BackBoard also needs it on individual finger events.
         const auto edge_abi =
-            collection ? DarwinGeneration::Ios7 : DarwinGeneration::Ios10;
-        if (event.contact_origin && digitizer_abi >= edge_abi) {
-            const auto& origin = *event.contact_origin;
-            const bool horizontal_edge =
-                origin[0] < Profile::edge_extent ||
-                origin[0] >= width - Profile::edge_extent;
-            const bool vertical_edge =
-                origin[1] < Profile::edge_extent ||
-                origin[1] >= height - Profile::edge_extent;
-            if (horizontal_edge && vertical_edge)
-                mask |= Profile::corner;
-            else if (horizontal_edge || vertical_edge)
-                mask |= Profile::edge_tip;
+            finger ? DarwinGeneration::Ios10 : DarwinGeneration::Ios7;
+        // The iOS 6 native dispatcher expects lifecycle bits on the fingers.
+        const bool lifecycle = finger || collection_contact_changes ||
+            digitizer_abi < DarwinGeneration::Ios6 ||
+            digitizer_abi >= DarwinGeneration::Ios7;
+        const auto contact_mask = [&](TouchPhase phase,
+                                      const std::array<float, 2>& origin) {
+            auto mask = Profile::position_changed;
+            if (lifecycle) {
+                if (phase != TouchPhase::Move)
+                    mask |= Profile::range_changed | Profile::touch_changed;
+                if (phase == TouchPhase::Down)
+                    mask |= Profile::identity_changed;
+                if (phase == TouchPhase::Cancel)
+                    mask |= Profile::cancelled;
+            }
+            if (digitizer_abi >= edge_abi) {
+                const bool horizontal_edge =
+                    origin[0] < Profile::edge_extent ||
+                    origin[0] >= width - Profile::edge_extent;
+                const bool vertical_edge =
+                    origin[1] < Profile::edge_extent ||
+                    origin[1] >= height - Profile::edge_extent;
+                if (horizontal_edge && vertical_edge)
+                    mask |= Profile::corner;
+                else if (horizontal_edge || vertical_edge)
+                    mask |= Profile::edge_tip;
+            }
+            return mask;
+        };
+        std::uint32_t mask = 0U;
+        if (finger) {
+            if (finger->changed)
+                mask = contact_mask(touch.phase, finger->origin);
+        } else {
+            // The hand is still touching if one finger leaves while others
+            // stay. Use the centroid of the remaining contacts as its center.
+            float sum_x = 0.0F;
+            float sum_y = 0.0F;
+            unsigned active_count = 0U;
+            for (const auto& contact : event.contacts) {
+                if (contact.changed)
+                    mask |= contact_mask(contact.input.phase, contact.origin);
+                if (!is_touching(contact.input))
+                    continue;
+                sum_x += contact.input.x;
+                sum_y += contact.input.y;
+                ++active_count;
+            }
+            active = active_count != 0U;
+            if (active) {
+                position_x = sum_x / static_cast<float>(active_count);
+                position_y = sum_y / static_cast<float>(active_count);
+                // A cancellation on the hand applies to the whole contact
+                // group. Keep a partial cancellation on its finger event.
+                mask &= ~Profile::cancelled;
+            }
         }
         auto& r = call.cpu().registers();
         r[13] -= Profile::stack_scratch_bytes;
         r[0] = 0U;
         r[1] = static_cast<std::uint32_t>(event.timestamp);
         r[2] = static_cast<std::uint32_t>(event.timestamp >> 32U);
-        r[3] = collection ? Profile::hand : 1U;
+        r[3] = finger ? finger->index : Profile::hand;
         const auto display_coordinates =
             report == DigitizerReport::DisplayWithTranslation;
         const auto x = std::bit_cast<std::uint32_t>(
-            display_coordinates ? touch.x : touch.x / width);
+            display_coordinates ? position_x : position_x / width);
         const auto y = std::bit_cast<std::uint32_t>(
-            display_coordinates ? touch.y : touch.y / height);
+            display_coordinates ? position_y : position_y / height);
         const auto pressure =
             std::bit_cast<std::uint32_t>(active ? 1.0F : 0.0F);
-        if (!collection) {
+        if (finger) {
             // The native finger factory supplies the same quality orientation
             // and contact radius defaults as IOHIDFamily's finger reports.
-            const std::array<std::uint32_t, 10> arguments { event.identity,
-                mask, x, y, 0U, pressure, 0U, active ? 1U : 0U,
-                active ? 1U : 0U, Profile::display_integrated };
+            const std::array<std::uint32_t, 10> arguments {
+                finger->identity, mask, x, y, 0U, pressure, 0U,
+                active ? 1U : 0U, active ? 1U : 0U,
+                Profile::display_integrated };
             static_cast<void>(call.memory().copy_in(
                 r[13], std::as_bytes(std::span { arguments })));
             return;
         }
         const std::array<std::uint32_t, 12> arguments { 1U, 1U, mask, 0U, x, y,
             0U, pressure, 0U, active ? 1U : 0U, active ? 1U : 0U,
-            Profile::display_integrated |
-                (collection ? Profile::collection_option : 0U) };
+            Profile::display_integrated | Profile::collection_option };
         static_cast<void>(call.memory().copy_in(
             r[13], std::as_bytes(std::span { arguments })));
     }
@@ -150,7 +188,7 @@ namespace {
             std::uint64_t sender_id, std::array<float, 2> translation,
             Completion completion,
             HidEventTransaction::ReportDelivery report_delivery)
-            : event_ { event }
+            : event_ { std::move(event) }
             , system_ { system }
             , geometry_ { geometry }
             , digitizer_abi_ { digitizer_abi }
@@ -158,13 +196,13 @@ namespace {
             , translation_ { translation }
             , completion_ { std::move(completion) }
             , report_delivery_ { std::move(report_delivery) }
-            , step_ { std::holds_alternative<TouchInput>(event.input)
+            , step_ { std::holds_alternative<TouchInput>(event_.input)
                           ? Step::Hand
                       : std::holds_alternative<HidEventQueue::KeyboardInput>(
-                            event.input)
+                            event_.input)
                           ? Step::Keyboard
                       : std::holds_alternative<HidEventQueue::AmbientLight>(
-                            event.input)
+                            event_.input)
                           ? (digitizer_abi == DarwinGeneration::IphoneOs1
                                     ? Step::LegacyAmbientLight
                                     : Step::AmbientLight)
@@ -175,7 +213,7 @@ namespace {
             HidEventQueue::Observer observer, DisplayGeometry geometry,
             DarwinVersion digitizer_abi, std::uint64_t sender_id,
             Completion completion)
-            : event_ { event }
+            : event_ { std::move(event) }
             , observer_ { observer }
             , geometry_ { geometry }
             , digitizer_abi_ { digitizer_abi }
@@ -239,6 +277,7 @@ namespace {
             Dispatch,
             SessionCallback,
             Callback,
+            AbortChild,
             ReleaseEvent
         };
         void setup(UserlandHleCall& call)
@@ -326,7 +365,9 @@ namespace {
             case Step::Finger:
                 prepare_digitizer(call, event_,
                     static_cast<float>(geometry_.width),
-                    static_cast<float>(geometry_.height), step_ == Step::Hand,
+                    static_cast<float>(geometry_.height),
+                    step_ == Step::Hand ? nullptr
+                                        : &event_.contacts[finger_index_],
                     observer_.has_value(), digitizer_abi_, report_);
                 break;
             case Step::Translation: {
@@ -349,6 +390,7 @@ namespace {
                 break;
             case Step::ReleaseFinger:
             case Step::ReleaseTranslation:
+            case Step::AbortChild:
                 r[0] = child_event_;
                 break;
             case Step::SetSender:
@@ -521,6 +563,13 @@ namespace {
                 // Hardware keys use the registered service's native filters.
                 [[fallthrough]];
             case Step::ReleaseFinger:
+                child_event_ = 0U;
+                if (step_ == Step::ReleaseFinger &&
+                    ++finger_index_ < event_.contacts.size()) {
+                    step_ = Step::Finger;
+                    symbol = create_finger;
+                    break;
+                }
                 if (report_ == DigitizerReport::DisplayWithTranslation) {
                     step_ = Step::Translation;
                     symbol = create_translation;
@@ -528,6 +577,7 @@ namespace {
                 }
                 [[fallthrough]];
             case Step::ReleaseTranslation:
+                child_event_ = 0U;
                 if (sender_id_ && call.symbol_address("_IOHIDEventSetSenderID")) {
                     step_ = Step::SetSender;
                     symbol = "_IOHIDEventSetSenderID";
@@ -612,6 +662,7 @@ namespace {
                 handed_off_ = true;
                 [[fallthrough]];
             case Step::ReleaseService:
+            case Step::AbortChild:
                 step_ = Step::ReleaseEvent;
                 symbol = "_CFRelease";
                 break;
@@ -638,9 +689,18 @@ namespace {
                                           observer_->callback, setup, completed)
                                     : call.continue_deferred_guest_function(
                                           symbol, setup, completed);
-            if (!queued) {
-                completion_(handed_off_);
+            if (queued)
+                return;
+            // A child factory may be unavailable after the hand or previous
+            // fingers have been allocated. Release the partial collection.
+            if (std::holds_alternative<TouchInput>(event_.input) &&
+                root_event_ && step_ != Step::ReleaseEvent) {
+                step_ = child_event_ ? Step::AbortChild : Step::ReleaseEvent;
+                if (call.continue_deferred_guest_function(
+                        "_CFRelease", setup, completed))
+                    return;
             }
+            completion_(handed_off_);
         }
         HidEventQueue::Event event_;
         std::uint32_t system_ { };
@@ -658,6 +718,7 @@ namespace {
         std::uint32_t acceleration_axis_ { };
         std::uint32_t root_event_ { };
         std::uint32_t child_event_ { };
+        std::size_t finger_index_ { };
         std::uint32_t sender_number_ { };
         std::uint32_t service_ { };
         std::uint32_t dispatch_queue_ { };

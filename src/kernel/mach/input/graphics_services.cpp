@@ -1791,7 +1791,7 @@ EnqueueResult enqueue_system_button(KernelSharedState& state,
     // also publishes the legacy GraphicsServices port.
     if ((native_controls || service == state.bootstrap_service_objects.end()) &&
         state.hid_event_queue.enqueue(
-            { hid_button(input), state.clock.now(), 1U, { }, sequence }))
+            { hid_button(input), state.clock.now(), sequence }))
         return EnqueueResult::Queued;
     if (service == state.bootstrap_service_objects.end()) {
         state.pending_graphics_system_events.push_back(
