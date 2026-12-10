@@ -7,9 +7,11 @@
 #include "graphics/display.hpp"
 #include "graphics/display_presenter.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -171,6 +173,65 @@ class HostEventOwner {
                 for (auto& value : from)
                     into.push_back(std::move(value));
         }
+        static double touch_deviation(const TouchInput& point,
+            const TouchInput& first, const TouchInput& last)
+        {
+            const auto dx = static_cast<double>(last.x) - first.x;
+            const auto dy = static_cast<double>(last.y) - first.y;
+            const auto px = static_cast<double>(point.x) - first.x;
+            const auto py = static_cast<double>(point.y) - first.y;
+            const auto length_squared = dx * dx + dy * dy;
+            const auto position = length_squared > 0.0
+                ? std::clamp((px * dx + py * dy) / length_squared, 0.0, 1.0)
+                : 0.0;
+            const auto offset_x = px - position * dx;
+            const auto offset_y = py - position * dy;
+            return offset_x * offset_x + offset_y * offset_y;
+        }
+        void append_touch(std::vector<TouchInput> from)
+        {
+            constexpr std::size_t move_budget = 4;
+            if (touch.empty() && from.size() <= move_budget) {
+                touch = std::move(from);
+                return;
+            }
+            for (auto& input : from) {
+                touch.push_back(std::move(input));
+                const auto& newest = touch.back();
+                if (newest.phase != TouchPhase::Move)
+                    continue;
+
+                // A phase boundary closes the batch for every contact. Only
+                // prune an interior sample from the contact over its budget.
+                std::array<std::size_t, move_budget + 1> samples;
+                std::size_t count = 0;
+                for (auto i = touch.size(); i > 0 && count < samples.size();) {
+                    const auto& sample = touch[--i];
+                    if (sample.phase != TouchPhase::Move)
+                        break;
+                    if (sample.contact_id == newest.contact_id)
+                        samples[count++] = i;
+                }
+                if (count < samples.size())
+                    continue;
+
+                // Keep the first and latest points and favor turns over
+                // points that already lie along their neighbors' segment.
+                auto remove = samples.size() - 2;
+                auto least_deviation = touch_deviation(touch[samples[remove]],
+                    touch[samples[remove + 1]], touch[samples[remove - 1]]);
+                for (auto i = remove - 1; i > 0; --i) {
+                    const auto deviation = touch_deviation(touch[samples[i]],
+                        touch[samples[i + 1]], touch[samples[i - 1]]);
+                    if (deviation < least_deviation) {
+                        least_deviation = deviation;
+                        remove = i;
+                    }
+                }
+                touch.erase(touch.begin() +
+                    static_cast<std::ptrdiff_t>(samples[remove]));
+            }
+        }
     };
     class Display final : public DisplayPresenter {
         std::shared_ptr<State> state_;
@@ -280,7 +341,7 @@ class HostEventOwner {
                 if (!running)
                     state_->stopping.store(true);
                 State::append(state_->text, std::move(text));
-                State::append(state_->touch, std::move(touch));
+                state_->append_touch(std::move(touch));
                 State::append(state_->buttons, std::move(buttons));
                 State::append(state_->ringer, std::move(ringer));
                 if (changed)
