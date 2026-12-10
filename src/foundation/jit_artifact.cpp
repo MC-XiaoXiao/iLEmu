@@ -6,6 +6,7 @@
 // artifacts.
 
 #include "foundation/jit_artifact.hpp"
+#include "foundation/jit_native_cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2483,6 +2484,9 @@ JitArtifactStore::JitArtifactStore(
     , persistence_path_ { std::move(persistence_path) }
 {
     const auto initialization_started = std::chrono::steady_clock::now();
+#if defined(__ANDROID__) || defined(ILEMU_NATIVE_CACHE_TESTING)
+    native_cache_namespace_ = persistence_path_;
+#endif
 #if defined(__ANDROID__)
     const auto native_session_container = persistence_path_;
 #endif
@@ -2498,6 +2502,38 @@ JitArtifactStore::JitArtifactStore(
             persistence_ready = save(persistence_path_);
         }
     }
+#if defined(__ANDROID__) || defined(ILEMU_NATIVE_CACHE_TESTING)
+    if (limits_.persistence_enabled) {
+        auto native_budget = limits_.persistence_bytes;
+        bool available = true;
+        if (native_budget != 0U) {
+            std::uintmax_t portable_bytes{};
+            for (const auto& path : {persistence_path_, append_path_for(persistence_path_), hotset_path_for(persistence_path_),
+                     std::filesystem::path{persistence_path_.string() + ".writer.lock"}}) {
+                if (persistence_path_.empty()) break;
+                std::error_code error;
+                const auto bytes = std::filesystem::file_size(path, error);
+                if (error == std::errc::no_such_file_or_directory) continue;
+                if (error || bytes > native_budget - portable_bytes) {
+                    available = false; break;
+                }
+                portable_bytes += bytes;
+            }
+            constexpr auto native_commit_bytes = JitNativeCache::commit_metadata_bytes;
+            if (!available || portable_bytes >= native_budget || native_budget - portable_bytes <= native_commit_bytes) {
+                available = false;
+            } else {
+                native_budget -= static_cast<std::size_t>(portable_bytes) + native_commit_bytes;
+                available = native_budget >= JitNativeCache::minimum_quota_bytes;
+            }
+        }
+        if (available)
+            native_persistent_cache_ = JitNativeCache::open(
+                native_cache_namespace_, native_budget, limits_.resident_bytes);
+        else
+            native_portable_reservation_ = JitNativeCache::reserve_portable_namespace(native_cache_namespace_);
+    }
+#endif
     stats_.initialization_nanoseconds = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - initialization_started)
@@ -2572,31 +2608,35 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                (!left.checksum_valid || left.checksum == right.checksum);
     };
     constexpr unsigned maximum_record_attempts = 3U;
+    using Provenance = JitArtifactLookupProvenance;
     const auto make_lookup = [this, &resident_key, &receipt](
                                  std::shared_ptr<const BlockArtifact> artifact,
-                                 bool disk_hit,
+                                 Provenance source,
                                  bool transient_failure = false) {
         JitArtifactLookup result;
         result.artifact = std::move(artifact);
         result.transient_failure = transient_failure;
         if (!result.artifact)
             return result;
-        if (disk_hit) {
-            result.provenance = JitArtifactLookupProvenance::DiskDemand;
+        result.provenance = source;
+        if (source == Provenance::DiskDemand) {
             if (const auto resident = artifacts_.find(resident_key);
                 resident != artifacts_.end() &&
                 resident->second.startup_prefetched) {
-                result.provenance = JitArtifactLookupProvenance::DiskPrefetched;
+                result.provenance = Provenance::DiskPrefetched;
             }
         }
         switch (result.provenance) {
-        case JitArtifactLookupProvenance::MemoryPublished:
+        case Provenance::MemoryPublished:
             ++stats_.memory_published_lookups;
             break;
-        case JitArtifactLookupProvenance::DiskDemand:
+        case Provenance::NativePack:
+            ++stats_.native_pack_lookups;
+            break;
+        case Provenance::DiskDemand:
             ++stats_.disk_demand_lookups;
             break;
-        case JitArtifactLookupProvenance::DiskPrefetched:
+        case Provenance::DiskPrefetched:
             ++stats_.disk_prefetched_lookups;
             break;
         }
@@ -2621,21 +2661,48 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                 ++stats_.memory_hits;
             }
             touch_locked(artifact);
-            return make_lookup(artifact->second.artifact, disk_hit);
+            return make_lookup(artifact->second.artifact,
+                disk_hit ? Provenance::DiskDemand : Provenance::MemoryPublished);
         }
         if (const auto pending = pending_writebacks_.find(resident_key);
             pending != pending_writebacks_.end()) {
             ++stats_.memory_hits;
-            return make_lookup(pending->second.artifact, false);
+            return make_lookup(pending->second.artifact, Provenance::MemoryPublished);
         }
 #if defined(__ANDROID__)
         if (!allow_disk_payload && native_session_pool_) {
             if (auto artifact = native_session_pool_->lookup(key, resident_key.hash())) {
                 ++stats_.memory_hits;
-                return make_lookup(std::move(artifact), false);
+                return make_lookup(std::move(artifact), Provenance::MemoryPublished);
             }
         }
 #endif
+        if (!allow_disk_payload && native_persistent_cache_) {
+            // Authentication and pack I/O completed at construction. Decode
+            // outside the store lock; the caller still validates every live
+            // Guest dependency before importing the returned native template.
+            const auto cache = native_persistent_cache_;
+            lock.unlock();
+            auto artifact = cache->lookup(key);
+            lock.lock();
+            if (artifact) {
+                if (const auto resident = promote_retention_locked(resident_key, retention);
+                    resident != artifacts_.end()) {
+                    ++stats_.memory_hits;
+                    touch_locked(resident);
+                    return make_lookup(resident->second.artifact, Provenance::MemoryPublished);
+                }
+                const auto bytes = serialized_artifact_bytes(artifact->data);
+                if (bytes) {
+                    const auto resident = insert_absent_locked(artifact,
+                        resident_key.hash(), *bytes, disk_artifacts_.end(),
+                        false, false, retention);
+                    if (resident != artifacts_.end())
+                        artifact = resident->second.artifact;
+                }
+                return make_lookup(std::move(artifact), Provenance::NativePack);
+            }
+        }
         // Guest execution may opt into memory/hotset-only admission. Do not
         // probe the disk index or wait on a disk flight on that path; a later
         // background pass can perform the full lookup outside the CPU slice.
@@ -2675,7 +2742,8 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                 }
                 touch_locked(resident);
             }
-            return make_lookup(result, flight->disk_hit);
+            return make_lookup(result, flight->disk_hit ? Provenance::DiskDemand
+                                                       : Provenance::MemoryPublished);
         }
         flight = std::make_shared<DiskReadFlight>();
         disk_read_flights_.emplace(key, flight);
@@ -2695,7 +2763,9 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                 disk_read_flights_.erase(active);
             }
             auto result =
-                make_lookup(std::move(artifact), disk_hit, transient_failure);
+                make_lookup(std::move(artifact),
+                    disk_hit ? Provenance::DiskDemand : Provenance::MemoryPublished,
+                    transient_failure);
             lock.unlock();
             flight->condition.notify_all();
             return result;
@@ -3362,6 +3432,8 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
     }
     if (notify_writeback)
         writeback_condition_.notify_one();
+    if (result && result->data.native_only() && native_persistent_cache_)
+        native_persistent_cache_->offer(result);
     return result;
 }
 
@@ -3769,6 +3841,8 @@ void JitArtifactStore::cancel_writeback() noexcept
         pending_writeback_bytes_ = 0;
     }
     writeback_condition_.notify_all();
+    if (native_persistent_cache_)
+        native_persistent_cache_->cancel_writeback();
 }
 
 void JitArtifactStore::writeback_loop()
@@ -3997,6 +4071,24 @@ void JitArtifactStore::perform_background_prepare(
             stats_.background_prepared_entries);
 }
 
+bool JitArtifactStore::prepare_portable_persistence() const noexcept
+{
+#if defined(__ANDROID__) || defined(ILEMU_NATIVE_CACHE_TESTING)
+    if (limits_.persistence_bytes == 0U)
+        return true;
+    // Called only by existing filesystem persistence paths, never publication
+    // or Guest lookup. Keep all existing portable data and retire the optional
+    // native writer before portable payloads can grow into its reservation.
+    if (native_persistent_cache_)
+        return native_persistent_cache_->discard_persistence();
+    if (!native_portable_reservation_)
+        native_portable_reservation_ = JitNativeCache::reserve_portable_namespace(native_cache_namespace_);
+    return native_portable_reservation_.has_value();
+#else
+    return true;
+#endif
+}
+
 bool JitArtifactStore::append_writeback_batch(
     const std::vector<std::shared_ptr<const BlockArtifact>>& batch)
     const noexcept
@@ -4055,6 +4147,8 @@ bool JitArtifactStore::append_writeback_batch(
         }
         if (artifacts.empty())
             return true;
+        if (!prepare_portable_persistence())
+            return false;
         if (artifacts.size() > maximum_artifacts)
             return false;
 
@@ -4763,6 +4857,8 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
             }
             if (!snapshot)
                 return AppendResult::Saved;
+            if (!snapshot->candidates.empty() && !prepare_portable_persistence())
+                return AppendResult::Failed;
             std::sort(snapshot->candidates.begin(), snapshot->candidates.end(),
                 [](const HotsetCandidate& left, const HotsetCandidate& right) {
                     if (left.benefit_hits != right.benefit_hits) {
@@ -4807,6 +4903,8 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
         if (new_artifacts.empty()) {
             return publish_hotset_if_dirty();
         }
+        if (!prepare_portable_persistence())
+            return AppendResult::Failed;
 
         if (!journal.header_valid) {
             const auto parent = append_path.parent_path();
@@ -5242,6 +5340,8 @@ bool JitArtifactStore::save_full(const std::filesystem::path& path,
         if (cancelled())
             return false;
         if (entries.size() > maximum_artifacts)
+            return false;
+        if (!entries.empty() && !prepare_portable_persistence())
             return false;
         std::vector<std::uint64_t> record_bytes;
         record_bytes.reserve(entries.size());

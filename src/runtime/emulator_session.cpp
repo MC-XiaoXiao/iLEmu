@@ -6034,6 +6034,8 @@ void EmulatorSession::run()
             disk_hit_fingerprint_text(artifact_stats) +
             " lookup-memory-published=" +
             std::to_string(artifact_stats.memory_published_lookups) +
+            " lookup-native-pack=" +
+            std::to_string(artifact_stats.native_pack_lookups) +
             " lookup-disk-demand=" +
             std::to_string(artifact_stats.disk_demand_lookups) +
             " lookup-disk-prefetched=" +

@@ -1,0 +1,53 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+
+namespace ilemu {
+
+// Only the platform entry point supplies this directory and non-exportable
+// authentication service. Command-line cache/rootfs paths never supply either.
+void configure_jit_native_cache(std::filesystem::path directory,
+    std::optional<std::array<std::byte, 32>> (*authenticate)(
+        std::span<const std::byte>));
+
+struct JitArtifactKey;
+struct BlockArtifact;
+
+class JitNativeCache final {
+public:
+    static constexpr std::size_t minimum_quota_bytes = 512U * 1024U;
+    static constexpr std::size_t commit_metadata_bytes = 80U;
+    [[nodiscard]] static std::shared_ptr<JitNativeCache> open(
+        const std::filesystem::path& namespace_hint, std::size_t quota_bytes,
+        std::size_t resident_budget_bytes = 0);
+    ~JitNativeCache();
+    // Lookup never performs file I/O or platform authentication. It only
+    // decodes a record from the exact, previously authenticated memory buffer.
+    [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
+        const JitArtifactKey& key) noexcept;
+    // Only compiler-produced native artifacts may enter the signing queue.
+    void offer(std::shared_ptr<const BlockArtifact> artifact) noexcept;
+    void cancel_writeback() noexcept;
+    // Persistence-worker operations: retire optional native files before a
+    // portable payload takes the shared disk budget. Authenticated memory
+    // remains valid for concurrent lookups.
+    [[nodiscard]] bool discard_persistence() noexcept;
+    // An engaged result owns a shared namespace lease until portable writes
+    // end; native writers require the exclusive form of the same lease.
+    [[nodiscard]] static std::optional<std::shared_ptr<void>> reserve_portable_namespace(
+        const std::filesystem::path& namespace_hint) noexcept;
+
+private:
+    struct Impl;
+    explicit JitNativeCache(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace ilemu

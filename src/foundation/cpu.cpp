@@ -1015,6 +1015,7 @@ public:
                     case JitArtifactLookupProvenance::DiskPrefetched:
                         estimated_load += 45'000U;
                         break;
+                    case JitArtifactLookupProvenance::NativePack:
                     case JitArtifactLookupProvenance::MemoryPublished:
                         break;
                     }

@@ -44,6 +44,8 @@ class Block;
 
 namespace ilemu {
 
+class JitNativeCache;
+
 enum class JitHostIsa : std::uint8_t {
     Unknown,
     X86_64,
@@ -232,6 +234,7 @@ struct JitArtifactStoreStats {
     std::uint64_t probe_table_entries { };
     std::uint64_t probe_table_peak_entries { };
     std::uint64_t memory_published_lookups { };
+    std::uint64_t native_pack_lookups { };
     std::uint64_t disk_demand_lookups { };
     std::uint64_t disk_prefetched_lookups { };
     std::uint64_t load_cost_nanoseconds { };
@@ -340,6 +343,7 @@ enum class JitArtifactLookupProvenance : std::uint8_t {
     MemoryPublished,
     DiskDemand,
     DiskPrefetched,
+    NativePack,
 };
 
 struct JitArtifactLookupToken {
@@ -696,6 +700,7 @@ private:
     [[nodiscard]] bool append_writeback_batch(
         const std::vector<std::shared_ptr<const BlockArtifact>>& batch)
         const noexcept;
+    [[nodiscard]] bool prepare_portable_persistence() const noexcept;
     [[nodiscard]] bool load_coordinated(
         const std::filesystem::path& path) const noexcept;
     [[nodiscard]] AppendResult append_new_artifacts(
@@ -760,6 +765,9 @@ private:
     std::thread writeback_thread_;
     mutable JitArtifactStoreStats stats_;
     mutable std::atomic<bool> portable_artifacts_available_ { };
+    std::shared_ptr<JitNativeCache> native_persistent_cache_;
+    std::filesystem::path native_cache_namespace_;
+    mutable std::optional<std::shared_ptr<void>> native_portable_reservation_;
 };
 
 // Per-process mutable execution state. CPU registers, AddressSpace and HLE
