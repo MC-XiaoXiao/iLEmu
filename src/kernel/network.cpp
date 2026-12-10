@@ -1390,14 +1390,13 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
         offline_serial_state_.pending_bytes() != 0) {
         return true;
     }
-    if (const auto host = host_sockets_.find(fd);
-        host != host_sockets_.end() && host->second->readable()) {
-        return true;
-    }
+    // These backends own the descriptor's complete receive state. A negative
+    // result cannot become ready through a different descriptor kind below.
+    if (const auto host = host_sockets_.find(fd); host != host_sockets_.end())
+        return host->second->readable() || socket_defunct(fd);
     if (const auto udp = virtual_udp_sockets_.find(fd);
-        udp != virtual_udp_sockets_.end() && udp->second->readable()) {
-        return true;
-    }
+        udp != virtual_udp_sockets_.end())
+        return udp->second->readable() || socket_defunct(fd);
     // Receive shutdown/error remains readable even after SO_ERROR is cleared.
     if (socket_defunct(fd))
         return true;
@@ -1410,18 +1409,14 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
             }
         }
     }
-    const auto socket_ready = [&](std::uint32_t socket_fd) {
-        const auto endpoint = socket_pair_endpoints_.find(socket_fd);
-        if (endpoint == socket_pair_endpoints_.end())
-            return false;
+    if (const auto endpoint = socket_pair_endpoints_.find(fd);
+        endpoint != socket_pair_endpoints_.end()) {
         std::lock_guard socket_lock { shared_state_->socket_mutex };
         return endpoint->second.description &&
                (!endpoint->second.receive_queue().bytes.empty() ||
                    !endpoint->second.local_read_open() ||
                    !endpoint->second.peer_write_open());
-    };
-    if (socket_ready(fd))
-        return true;
+    }
     if (system_event_available(fd))
         return true;
     if (route_message_available(fd))
