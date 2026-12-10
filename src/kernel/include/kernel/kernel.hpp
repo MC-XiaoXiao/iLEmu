@@ -574,7 +574,9 @@ public:
     [[nodiscard]] std::vector<std::uint32_t> queued_mach_dependency_providers();
     // Scheduler-facing event dispatch. A guest thread can block in only one
     // syscall at a time, so this avoids probing every unrelated pending table.
-    bool deliver_pending_event(Cpu& cpu);
+    // The optional sequence identifies graphics work whose HLE resumed here.
+    bool deliver_pending_event(Cpu& cpu,
+        std::uint64_t* completed_graphics_sequence = nullptr);
     bool handle_cpu_exception(Cpu& cpu, const CpuRunResult& result);
     [[nodiscard]] bool cpu_exception_pending(std::size_t slot) const
     { return exception_delivery_.waiting(slot); }

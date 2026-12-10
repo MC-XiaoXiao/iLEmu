@@ -3562,6 +3562,21 @@ void EmulatorSession::run()
             scheduled_snapshots.erase(scheduled_snapshots.begin());
         }
         serial_phase.detail("snapshot-submit");
+        synchronize_device_time_to_host();
+        synchronize_scheduler_time();
+        // Synchronization can queue VSync without a guest slice. Select its
+        // owner after servicing the clock so the receive below follows the
+        // oldest pending registration, even without a mapped scanout.
+        auto next_display_owner =
+            initial_runtime->kernel->next_display_vsync_process();
+        if (!next_display_owner && display_scanout_owner != nullptr)
+            next_display_owner = display_scanout_owner->kernel->process().pid;
+        if (next_display_owner != display_urgent_process) {
+            display_urgent_process = next_display_owner;
+            display_urgent_thread.reset();
+            display_urgent_receiver_thread.reset();
+            display_urgent_lease_deadline.reset();
+        }
         bool display_receive_pending = false;
         const auto resolve_display_urgent_threads = [&]() {
             display_receive_pending = false;
@@ -3613,12 +3628,6 @@ void EmulatorSession::run()
                 display_urgent_receiver_thread.reset();
         };
         resolve_display_urgent_threads();
-        synchronize_device_time_to_host();
-        synchronize_scheduler_time();
-        // Host synchronization can deliver a VSync notification without guest
-        // execution consuming a slice. Re-resolve here so the already-pending
-        // receive gets the same bounded callback lease in this iteration.
-        resolve_display_urgent_threads();
         // Materialize a queued VSync receive before realtime pacing. If guest
         // execution is slightly ahead of the fixed host mapping, sleeping first
         // hides the already-due display callback and turns a small pacing lead
@@ -3640,6 +3649,8 @@ void EmulatorSession::run()
         // A completed syscall can publish a child runtime. Keep the current
         // poll batch fixed and retain heap pointers across vector growth.
         const auto polled_runtime_count = runtimes.size();
+        std::optional<std::pair<XnuThreadId, std::uint64_t>>
+            completed_display_graphics;
         for (std::size_t runtime_slot = 0; runtime_slot < polled_runtime_count;
             ++runtime_slot) {
             auto* runtime = runtimes[runtime_slot].get();
@@ -3661,7 +3672,10 @@ void EmulatorSession::run()
                 const auto delivered_display_vsync =
                     display_vsync_receiver &&
                     *display_vsync_receiver == processor;
-                if (runtime->kernel->deliver_pending_event(waiting_cpu)) {
+                std::uint64_t completed_graphics_sequence { };
+                if (runtime->kernel->deliver_pending_event(waiting_cpu,
+                        runtime == display_scanout_owner
+                            ? &completed_graphics_sequence : nullptr)) {
                     // Exception replies and failed signal-frame copyout can
                     // terminate a task during continuation completion. Retire
                     // it before selecting a dead queue head with live peers.
@@ -3705,6 +3719,14 @@ void EmulatorSession::run()
                     const auto made_runnable = scheduler.make_runnable(thread);
                     if (made_runnable && scheduler.host_continuation_allowed(thread))
                         guest_execution_policy.host_completed(thread);
+                    if (made_runnable && completed_graphics_sequence != 0U) {
+                        const auto display =
+                            runtime->kernel->display_vsync_scheduling_snapshot();
+                        if (display.inflight_callback &&
+                            display.inflight_callback->first == processor)
+                            completed_display_graphics = std::pair {
+                                thread, display.inflight_callback->second };
+                    }
                     if (made_runnable && delivered_input) {
                         // A just-delivered input event is a generic interactive
                         // wakeup, not a process-specific priority. Let its
@@ -4052,6 +4074,22 @@ void EmulatorSession::run()
         }
         const auto host_continuation = guest_execution_policy.host_continuation(
             scheduler, dispatch_now);
+        // The old implementation turn can expire while the renderer works.
+        // Give its exact frame issuer one bounded handoff after completion.
+        if (!frame_dependency_thread && completed_display_graphics &&
+            display_scanout_owner) {
+            const auto& [thread, sequence] = *completed_display_graphics;
+            if (host_continuation != thread &&
+                display_scanout_owner->kernel->process().pid == thread.process) {
+                const auto display = display_urgent_process == thread.process
+                    ? display_dispatch_snapshot
+                    : display_scanout_owner->kernel->display_vsync_scheduling_snapshot();
+                if (display.inflight_callback &&
+                    display.inflight_callback->first == thread.thread &&
+                    display.inflight_callback->second == sequence)
+                    frame_dependency_thread = thread;
+            }
+        }
         const auto dispatch = guest_dispatch_policy.decide(scheduler,
             GuestDispatchObservation {
                 .now = dispatch_now,
@@ -4975,16 +5013,6 @@ void EmulatorSession::run()
                     display_scanout_owner->kernel->refresh_display_scanout());
         }
         refresh_jit_runtime_classes();
-        // Host synchronization can queue VSync without advancing guest ticks.
-        // Keep its registration owner for the next poll independently of
-        // direct framebuffer scanout: native GLES can receive notifications
-        // without a mapped scanout buffer. Thread hints still require a real
-        // pending receive or callback in that task.
-        display_urgent_process =
-            initial_runtime->kernel->next_display_vsync_process();
-        if (!display_urgent_process && display_scanout_owner != nullptr)
-            display_urgent_process =
-                display_scanout_owner->kernel->process().pid;
         const auto display_submissions =
             initial_runtime->kernel->display_submitted_frames();
         if (display_submissions != observed_display_submissions) {

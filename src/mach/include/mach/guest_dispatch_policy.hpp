@@ -30,8 +30,8 @@ struct GuestDispatchObservation {
     std::optional<XnuThreadId> realtime_receiver_thread;
     std::optional<XnuThreadId> realtime_yielded_thread;
     std::optional<XnuThreadId> realtime_inflight_thread;
-    // Exact foreground receiver of a queued frame notification. Keep it
-    // separate from the compositor's own realtime dependency chain.
+    // Exact foreground frame receiver or compositor returning from a
+    // completed host operation for its current frame.
     std::optional<XnuThreadId> frame_dependency_thread;
     std::optional<XnuThreadId> input_target_thread;
     std::optional<XnuThreadId> queued_input_thread;

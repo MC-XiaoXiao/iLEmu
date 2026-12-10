@@ -1857,8 +1857,11 @@ bool CompatibilityKernel::deliver_pending_io(Cpu& cpu)
     return delivered;
 }
 
-bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
+bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
+    std::uint64_t* completed_graphics_sequence)
 {
+    if (completed_graphics_sequence)
+        *completed_graphics_sequence = 0U;
     const PerformanceLatencyScope latency { PerfLatencyKind::KernelEventDelivery,
         performance_counters().cpu_source_diagnostics_enabled() };
     std::lock_guard lock { mutex_ };
@@ -1871,9 +1874,15 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu)
     bool delivered = false;
     const auto processor = cpu.processor_id();
     if (userland_hle_.pending_call(processor)) {
+        const auto graphics_sequence = completed_graphics_sequence &&
+                userland_hle_.pending_host_continuation(processor)
+            ? userland_hle_.pending_call_sequence(processor).value_or(0U)
+            : 0U;
         delivered = !process_.exited &&
                     userland_hle_.complete_pending_call(cpu, process_.pid);
         if (delivered) {
+            if (completed_graphics_sequence)
+                *completed_graphics_sequence = graphics_sequence;
             if (!pending_thread_aborts_.empty())
                 static_cast<void>(complete_thread_abort(cpu));
             if (signal_state_.ready(processor))

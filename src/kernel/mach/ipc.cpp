@@ -156,6 +156,7 @@ CompatibilityKernel::display_vsync_callback_processor()
         shared_state_->iokit_display_vsync) {
         static_cast<void>(connection_object);
         if (!registration.enabled || registration.owner_pid != process_.pid ||
+            registration.callback_sequence >= registration.receiver_sequence ||
             !registration.last_callback_processor) {
             continue;
         }
@@ -185,27 +186,19 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
     std::optional<std::size_t> delivered_receiver;
     std::optional<std::size_t> unread_receiver;
     bool preferred_callback = false;
-    // Discover callback ownership before resolving queues. A settled display
-    // needs no callback receiver lookup; its previous callback remains merely
-    // historical metadata.
     for (const auto& [connection_object, registration] :
         shared_state_->iokit_display_vsync) {
-        static_cast<void>(connection_object);
         if (!registration.enabled || registration.owner_pid != process_.pid)
             continue;
-        snapshot.callback_pending = snapshot.callback_pending ||
+        const auto callback_pending =
             registration.callback_sequence < registration.receiver_sequence;
+        snapshot.callback_pending = snapshot.callback_pending || callback_pending;
         if (!snapshot.inflight_callback && registration.last_callback_processor &&
             registration.swap_sequence < registration.callback_sequence) {
             snapshot.inflight_callback = std::pair {
                 static_cast<std::size_t>(*registration.last_callback_processor),
                 registration.callback_sequence };
         }
-    }
-    for (const auto& [connection_object, registration] :
-        shared_state_->iokit_display_vsync) {
-        if (!registration.enabled || registration.owner_pid != process_.pid)
-            continue;
         const auto awaiting_callback =
             registration.callback_sequence < registration.sequence;
         // Each receiver lookup walks the compound Mach wait queue. Resolve it
@@ -213,12 +206,12 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
         // independent first-match and fallback ordering.
         const auto receiver =
             (awaiting_callback && !blocked_dependency) ||
-                    (snapshot.callback_pending &&
+                    (callback_pending &&
                         registration.last_callback_processor && !preferred_callback)
                 ? preferred_pending_mach_receiver_locked(
                       registration.notification_port)
                 : std::nullopt;
-        if (snapshot.callback_pending && registration.last_callback_processor) {
+        if (callback_pending && registration.last_callback_processor) {
             if (!snapshot.callback || (receiver && !preferred_callback))
                 snapshot.callback = *registration.last_callback_processor;
             if (receiver)
