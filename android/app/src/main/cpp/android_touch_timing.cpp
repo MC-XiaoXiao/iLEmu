@@ -58,7 +58,8 @@ int SDLCALL watch(void*, SDL_Event* event)
             (event->tfinger.x == sample->x && event->tfinger.y == sample->y))) {
         if (sample->timestamp)
             event->tfinger.timestamp = *sample->timestamp;
-        if (event->type == SDL_FINGERUP) {
+        // A cancellation keeps SDL's last coordinates for the contact.
+        if (event->type == SDL_FINGERUP && event->tfinger.pressure != cancelled_pressure) {
             event->tfinger.x = sample->x;
             event->tfinger.y = sample->y;
         }
