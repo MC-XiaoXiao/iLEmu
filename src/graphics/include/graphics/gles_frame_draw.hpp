@@ -7,12 +7,14 @@
 
 #include <cstddef>
 #include <memory>
-#include <span>
+#include <optional>
+#include <vector>
 
 namespace ilemu {
 struct DisplayFrame;
 struct HostSurfaceKey;
 struct GlesWorkResult;
+class GlesWorkCompletion;
 class GlesRenderer;
 class SurfaceStore;
 
@@ -22,17 +24,21 @@ class SurfaceStore;
 // read dependencies before the core yields.
 class GlesFrameDraw final {
 public:
+    GlesFrameDraw(GlesFrameDraw&&) noexcept = default;
+    GlesFrameDraw& operator=(GlesFrameDraw&&) noexcept = default;
+
     [[nodiscard]] static bool can_snapshot(const DisplayFrame& frame);
-    [[nodiscard]] static std::shared_ptr<GlesFrameDraw> prepare(
+    [[nodiscard]] static std::optional<GlesFrameDraw> prepare(
         const DisplayFrame& frame, HostSurfaceKey target,
-        std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
+        std::vector<GlesRasterVertex>&& vertices, std::uint32_t mode,
         const GlesRasterState& raster, const SurfaceStore& surfaces,
         std::size_t& bytes, bool native_target,
         std::shared_ptr<void> native_lifetime = { });
     [[nodiscard]] bool capacity() const;
     // Retry returns the accepted ticket, never another draw submission.
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue(
-        std::shared_ptr<GlesRenderer> renderer);
+        std::shared_ptr<GlesRenderer> renderer,
+        std::shared_ptr<const GlesWorkCompletion> predecessor);
     // Core-only completion releases the temporary native owner reference
     // before a later writable-target lookup decides whether fork needs COW.
     [[nodiscard]] bool complete();

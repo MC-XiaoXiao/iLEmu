@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -335,7 +336,7 @@ OpenGlesHle::~OpenGlesHle() { release_renderer_resources(); }
 
 void OpenGlesHle::reset()
 {
-    pending_frame_draw_.reset();
+    pending_frame_draws_ = { };
     sync_lease_.reset();
     release_renderer_resources();
     threads_.clear();
@@ -367,7 +368,7 @@ void OpenGlesHle::inherit_state(const OpenGlesHle& parent,
     std::uint32_t parent_pid, std::uint32_t child_pid,
     std::size_t parent_processor)
 {
-    pending_frame_draw_.reset();
+    pending_frame_draws_ = { };
     sync_lease_.reset();
     release_renderer_resources();
     // Runtime fork preserves only its calling uthread, rebased to child slot
@@ -521,7 +522,8 @@ void OpenGlesHle::set_gl_error(UserlandHleCall& call, std::uint32_t error)
     auto& value = thread(call).gl_error;
     if (value != gles_abi::no_error)
         return;
-    value = error;
+    if (!defer_frame_draw_error(call.cpu().processor_id(), error))
+        value = error;
 }
 
 GlesMatrix* OpenGlesHle::current_matrix(ContextState& context)
@@ -646,40 +648,44 @@ bool OpenGlesHle::read_array(UserlandHleCall& call,
         array.buffer == 0 ? nullptr : resources_.buffer(array.buffer);
     if (array.buffer != 0 && (!buffer || buffer->mapped_address != 0))
         return false;
-    if (buffer == nullptr && array.size != 0U) {
+    if (array.size == 0U)
+        return true;
+
+    const auto byte_count = array.size * component_size;
+    const auto native_float = std::endian::native == std::endian::little &&
+                              array.type == gles_abi::float_type;
+    std::span<const std::byte> source;
+    if (buffer) {
+        if (base_offset > buffer->bytes.size() ||
+            byte_count > buffer->bytes.size() - base_offset)
+            return false;
+        source = std::span { buffer->bytes }.subspan(
+            static_cast<std::size_t>(base_offset), byte_count);
+        if (native_float) {
+            std::memcpy(destination.data(), source.data(), byte_count);
+            return true;
+        }
+    } else {
         if (base_offset > std::numeric_limits<std::uint32_t>::max())
             return false;
-        if (!call.memory().copy_out(static_cast<std::uint32_t>(base_offset),
-                client_bytes.first(array.size * component_size))) {
-            return false;
+        const auto address = static_cast<std::uint32_t>(base_offset);
+        if (native_float) {
+            return call.memory().copy_out(address,
+                std::as_writable_bytes(destination.first(array.size)));
         }
+        const auto bytes = client_bytes.first(byte_count);
+        if (!call.memory().copy_out(address, bytes))
+            return false;
+        source = bytes;
     }
     for (std::uint32_t component = 0; component < array.size; ++component) {
-        const auto offset =
-            base_offset +
-            static_cast<std::uint64_t>(component) * component_size;
+        const auto offset = component * component_size;
         std::uint32_t raw { };
-        if (buffer != nullptr) {
-            if (offset > buffer->bytes.size() ||
-                component_size > buffer->bytes.size() - offset) {
-                return false;
-            }
 #pragma GCC unroll 4
-            for (std::uint32_t byte_index = 0; byte_index < component_size;
-                ++byte_index) {
-                raw |= std::to_integer<std::uint32_t>(
-                           buffer->bytes[static_cast<std::size_t>(offset) +
-                                         byte_index])
-                       << (byte_index * 8U);
-            }
-        } else {
-#pragma GCC unroll 4
-            for (std::uint32_t byte_index = 0; byte_index < component_size;
-                ++byte_index) {
-                raw |= std::to_integer<std::uint32_t>(
-                           client_bytes[component * component_size + byte_index])
-                       << (byte_index * 8U);
-            }
+        for (std::uint32_t byte_index = 0; byte_index < component_size;
+            ++byte_index) {
+            raw |= std::to_integer<std::uint32_t>(source[offset + byte_index])
+                   << (byte_index * 8U);
         }
         float value { };
         if (array.type == gles_abi::float_type) {
@@ -1237,7 +1243,8 @@ std::shared_ptr<HostSurface> OpenGlesHle::acquire_compatibility_surface(
     return surface;
 }
 
-void OpenGlesHle::draw(UserlandHleCall& call, bool indexed)
+void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
+    const FrameDrawPredecessor* predecessor)
 {
     auto* context = current_context(call);
     if (context == nullptr) {
@@ -1296,6 +1303,18 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed)
         program_draw ? std::nullopt : programmable_draw_state(*context);
     if (context->current_program != 0U && !programmable && !program_draw) {
         set_gl_error(call, gles_abi::invalid_operation);
+        return;
+    }
+    if (predecessor && programmable && programmable->framebuffer_fetch) {
+        // The draw implicitly samples its destination. Use the normal
+        // preparation boundary after the preceding writer has completed.
+        const auto completion = predecessor->completion;
+        call.suspend_for_host([completion] { return completion->ready(); },
+            [this, indexed](UserlandHleCall& resumed) {
+                await_graphics_call(resumed, [this, indexed](UserlandHleCall& ready) {
+                    draw(ready, indexed);
+                });
+            }, completion->sequence());
         return;
     }
     std::vector<GlesRasterVertex> vertices;
@@ -1387,7 +1406,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed)
     if ((program_draw ? static_cast<std::size_t>(count) : vertices.size()) <
         GlesPrimitiveAssembler::minimum_vertex_count(mode))
         return;
-    const auto binding = resolve_render_target(call, *context, true);
+    const auto binding = predecessor ? std::optional { predecessor->binding }
+                                     : resolve_render_target(call, *context, true);
     if (!binding) {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
@@ -1542,7 +1562,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed)
                                !renderer_->software_fallback_allowed();
     if ((!binding->host_surface || native_target) &&
         GlesFrameDraw::can_snapshot(*target)) {
-        draw_frame_async(call, *binding, *target, vertices, mode, state, indexed);
+        draw_frame_async(call, *context, *binding, *target, std::move(vertices),
+            mode, state, indexed, predecessor ? predecessor->completion : nullptr);
         return;
     }
     const auto target_key = binding->key;

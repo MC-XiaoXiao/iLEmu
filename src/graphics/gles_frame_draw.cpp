@@ -56,8 +56,8 @@ bool GlesFrameDraw::can_snapshot(const DisplayFrame& frame)
                          static_cast<std::uint64_t>(frame.width) * frame.height);
 }
 
-std::shared_ptr<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
-    HostSurfaceKey target, std::span<const GlesRasterVertex> vertices,
+std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
+    HostSurfaceKey target, std::vector<GlesRasterVertex>&& vertices,
     std::uint32_t mode, const GlesRasterState& raster,
     const SurfaceStore& surfaces, std::size_t& bytes, bool native_target,
     std::shared_ptr<void> native_lifetime)
@@ -81,7 +81,7 @@ std::shared_ptr<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
                                   frame.height
                             : frame.pixels.size();
     add(sizeof(std::uint32_t), pixels);
-    add(sizeof(GlesRasterVertex), vertices.size());
+    add(sizeof(GlesRasterVertex), vertices.capacity());
     const auto names = textures(raster);
     // Input image ownership and reader ordering are independent of whether
     // the destination is a native surface or an owned CPU result frame.
@@ -120,7 +120,7 @@ std::shared_ptr<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
         state->source_lease = frame.presentation_lease;
     }
     state->target = target;
-    state->vertices.assign(vertices.begin(), vertices.end());
+    state->vertices = std::move(vertices);
     if (raster.resources) {
         state->textures = raster.resources->snapshot_textures(names, content);
         for (const auto name : names) {
@@ -151,8 +151,7 @@ std::shared_ptr<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
     state->raster.resources = &state->textures;
     state->mode = mode;
     state->result_bytes = native_target ? 0U : pixels * sizeof(std::uint32_t);
-    return std::shared_ptr<GlesFrameDraw> { new GlesFrameDraw {
-        std::move(state) } };
+    return GlesFrameDraw { std::move(state) };
 }
 
 bool GlesFrameDraw::capacity() const
@@ -166,7 +165,8 @@ bool GlesFrameDraw::capacity() const
 }
 
 std::shared_ptr<GlesWorkResult> GlesFrameDraw::enqueue(
-    std::shared_ptr<GlesRenderer> renderer)
+    std::shared_ptr<GlesRenderer> renderer,
+    std::shared_ptr<const GlesWorkCompletion> predecessor)
 {
     if (result_)
         return result_;
@@ -199,7 +199,8 @@ std::shared_ptr<GlesWorkResult> GlesFrameDraw::enqueue(
         };
     result_ = state_->frame.host_surface
                   ? enqueue_gles_surface_write(
-                        state_->frame.host_surface, std::move(execute))
+                        state_->frame.host_surface, std::move(execute),
+                        std::move(predecessor))
                   : enqueue_gles_host_work(
                         state_->result_bytes, std::move(execute));
     if (result_) {

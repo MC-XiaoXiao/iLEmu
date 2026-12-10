@@ -232,56 +232,61 @@ try {
         pending->lease->result = pending->result;
     }
     const auto result = pending->result;
-    call.suspend_for_host([result] { return result->ready(); },
-        [this, pending](UserlandHleCall& resumed) {
-            try {
-                if (pending->owner != renderer_owner_ ||
-                    !binding_live(pending->binding))
-                    throw std::runtime_error { "native clear target replaced" };
-                const auto completed = pending->work;
-                if (!completed->target) {
-                    if (!pending->result->succeeded() ||
-                        !commit_render_target(resumed, pending->binding,
-                            std::move(pending->result->frame)))
-                        throw std::runtime_error { "CPU clear commit failed" };
-                } else if (!pending->result->succeeded()) {
-                    if (!completed->fallback_ready)
-                        throw std::runtime_error { "native clear failed" };
-                    if (pending->binding.backing_identifier) {
-                        const auto backing = surface_store_->find(
-                            *pending->binding.backing_identifier);
-                        if (!backing || backing->base != pending->base ||
-                            backing->allocation_size != pending->size ||
-                            !pending->mapping.valid())
-                            throw std::runtime_error { "clear output replaced" };
-                    }
-                    auto snapshot = completed->target->snapshot_cpu(
-                        PerfCpuMapReason::SoftwareFallback);
-                    if (snapshot.gpu_generation > snapshot.cpu_generation)
-                        throw std::runtime_error { "stale clear CPU shadow" };
-                    auto& frame = snapshot.frame;
-                    const auto rectangle = completed->rectangle;
-                    for (std::uint32_t row = 0; row < rectangle.height; ++row) {
-                        const auto begin = frame.pixels.begin() +
-                            (static_cast<std::size_t>(rectangle.y) + row) *
-                                frame.width + rectangle.x;
-                        std::fill_n(begin, rectangle.width, completed->color);
-                    }
-                    // The failed native write admits no successor writer.
-                    // Recover its valid CPU image in this one core boundary.
-                    completed->target->abandon_write(pending->result->completion(),
-                        std::move(pending->previous_writer));
-                    if (!commit_render_target(resumed, pending->binding,
-                            std::move(frame)))
-                        throw std::runtime_error { "clear CPU commit failed" };
+    auto complete = [this, pending](UserlandHleCall& resumed) {
+        try {
+            if (pending->owner != renderer_owner_ ||
+                !binding_live(pending->binding))
+                throw std::runtime_error { "native clear target replaced" };
+            const auto completed = pending->work;
+            if (!completed->target) {
+                if (!pending->result->succeeded() ||
+                    !commit_render_target(resumed, pending->binding,
+                        std::move(pending->result->frame)))
+                    throw std::runtime_error { "CPU clear commit failed" };
+            } else if (!pending->result->succeeded()) {
+                if (!completed->fallback_ready)
+                    throw std::runtime_error { "native clear failed" };
+                if (pending->binding.backing_identifier) {
+                    const auto backing = surface_store_->find(
+                        *pending->binding.backing_identifier);
+                    if (!backing || backing->base != pending->base ||
+                        backing->allocation_size != pending->size ||
+                        !pending->mapping.valid())
+                        throw std::runtime_error { "clear output replaced" };
                 }
-            } catch (const std::bad_alloc&) {
-                set_gl_error(resumed, gles_abi::out_of_memory);
-            } catch (...) {
-                set_gl_error(resumed, gles_abi::invalid_operation);
+                auto snapshot = completed->target->snapshot_cpu(
+                    PerfCpuMapReason::SoftwareFallback);
+                if (snapshot.gpu_generation > snapshot.cpu_generation)
+                    throw std::runtime_error { "stale clear CPU shadow" };
+                auto& frame = snapshot.frame;
+                const auto rectangle = completed->rectangle;
+                for (std::uint32_t row = 0; row < rectangle.height; ++row) {
+                    const auto begin = frame.pixels.begin() +
+                        (static_cast<std::size_t>(rectangle.y) + row) *
+                            frame.width + rectangle.x;
+                    std::fill_n(begin, rectangle.width, completed->color);
+                }
+                // The failed native write admits no successor writer.
+                // Recover its valid CPU image in this one core boundary.
+                completed->target->abandon_write(pending->result->completion(),
+                    std::move(pending->previous_writer));
+                if (!commit_render_target(resumed, pending->binding,
+                        std::move(frame)))
+                    throw std::runtime_error { "clear CPU commit failed" };
             }
-            pending->lease->consume();
-        }, result->sequence());
+        } catch (const std::bad_alloc&) {
+            set_gl_error(resumed, gles_abi::out_of_memory);
+        } catch (...) {
+            set_gl_error(resumed, gles_abi::invalid_operation);
+        }
+        pending->lease->consume();
+    };
+    if (result->ready()) {
+        complete(call);
+        return;
+    }
+    call.suspend_for_host([result] { return result->ready(); },
+        std::move(complete), result->sequence());
 } catch (const std::bad_alloc&) {
     pending->lease->cancelled = true;
     set_gl_error(call, gles_abi::out_of_memory);

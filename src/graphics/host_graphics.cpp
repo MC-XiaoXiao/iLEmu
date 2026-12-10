@@ -660,15 +660,21 @@ void HostSurface::record_read(
 
 bool HostSurface::begin_write(
     std::shared_ptr<const GlesWorkCompletion> completion,
-    std::shared_ptr<const GlesWorkCompletion>& previous)
+    std::shared_ptr<const GlesWorkCompletion>& previous,
+    const std::shared_ptr<const GlesWorkCompletion>& predecessor)
 {
     if (!completion || completion->sequence() == 0 || completion->ready())
         throw std::invalid_argument { "invalid surface write admission" };
     std::lock_guard lock { mutex_ };
+    if (predecessor && (writer_ != predecessor ||
+            predecessor->sequence() >= completion->sequence() ||
+            presentation_lease_count_ != 0 || (reader_ && !reader_->ready())))
+        return false;
     if (writer_) {
-        if (!writer_->ready())
+        const auto ready = writer_->ready();
+        if (!ready && !predecessor)
             return false;
-        if (!writer_->succeeded())
+        if (ready && !writer_->succeeded())
             throw std::runtime_error { "surface write dependency failed" };
     }
     previous = writer_;

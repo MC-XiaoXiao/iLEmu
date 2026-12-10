@@ -9,7 +9,7 @@ namespace ilemu {
 bool OpenGlesHle::fork_preparation_required() const
 {
     return pending_program_target_.has_value() || program_flush_failed_ ||
-           pending_frame_draw_ || (sync_lease_ && !sync_lease_->consumed);
+           pending_frame_draws_.front() || (sync_lease_ && !sync_lease_->consumed);
 }
 
 void OpenGlesHle::prepare_fork(UserlandHleCall& call,

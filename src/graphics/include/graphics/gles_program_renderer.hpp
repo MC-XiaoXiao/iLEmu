@@ -164,7 +164,8 @@ template <typename Value> struct GlesValueResult {
 // The callback owns native lifetimes and publishes actual pixel generations.
 [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_gles_surface_write(
     std::shared_ptr<HostSurface> surface,
-    std::function<bool(DisplayFrame&)> execute);
+    std::function<bool(DisplayFrame&)> execute,
+    std::shared_ptr<const GlesWorkCompletion> predecessor = { });
 // Zero outside host work. This is an execution identity, not GPU completion.
 [[nodiscard]] std::uint64_t gles_executing_work_sequence();
 [[nodiscard]] bool gles_host_work_capacity(

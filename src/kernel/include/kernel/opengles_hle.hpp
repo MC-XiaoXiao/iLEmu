@@ -40,7 +40,6 @@ class UserlandHleCall;
 class UserlandHleRegistry;
 class SceneCoordinator;
 class OpenGlesDispatchHle;
-class GlesFrameDraw;
 class SurfaceStore;
 struct KernelSharedState;
 
@@ -352,7 +351,7 @@ private:
     [[nodiscard]] bool attach_eagl_window_surface(UserlandHleCall& call,
         ContextState& context, std::uint32_t renderbuffer, std::uint32_t window,
         std::uint32_t surface);
-    [[nodiscard]] bool needs_target_allocation(UserlandHleCall& call);
+    [[nodiscard]] bool should_wait_for_target_allocation(UserlandHleCall& call);
     struct TextureTargetInput;
     [[nodiscard]] bool prepare_texture_target(UserlandHleCall& call,
         const UserlandHleRegistry::Handler& handler);
@@ -380,7 +379,16 @@ private:
         std::optional<DisplayViewport> drawable_viewport);
     [[nodiscard]] std::shared_ptr<HostSurface> acquire_compatibility_surface(
         HostSurfaceDescriptor descriptor);
-    void draw(UserlandHleCall& call, bool indexed);
+    struct FrameDrawPredecessor {
+        RenderTargetBinding binding;
+        std::shared_ptr<const GlesWorkCompletion> completion;
+    };
+    void draw(UserlandHleCall& call, bool indexed,
+        const FrameDrawPredecessor* predecessor = nullptr);
+    [[nodiscard]] std::optional<FrameDrawPredecessor> frame_draw_predecessor(
+        UserlandHleCall& call);
+    [[nodiscard]] bool defer_frame_draw_error(
+        std::size_t processor, std::uint32_t error);
     void clear_frame_async(UserlandHleCall& call,
         const RenderTargetBinding& binding, std::uint32_t color,
         std::array<bool, 4> color_mask,
@@ -392,11 +400,13 @@ private:
     void await_native_clear(
         UserlandHleCall& call, std::shared_ptr<NativeClear> pending);
     void draw_frame_async(UserlandHleCall& call,
-        const RenderTargetBinding& binding, const DisplayFrame& frame,
-        std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
-        const GlesRasterState& raster, bool indexed);
+        const ContextState& context, const RenderTargetBinding& binding,
+        const DisplayFrame& frame,
+        std::vector<GlesRasterVertex>&& vertices, std::uint32_t mode,
+        const GlesRasterState& raster, bool indexed,
+        std::shared_ptr<const GlesWorkCompletion> predecessor);
     struct FrameDraw;
-    std::shared_ptr<FrameDraw> pending_frame_draw_;
+    std::array<std::shared_ptr<FrameDraw>, 2> pending_frame_draws_;
     void service_frame_draw(bool process_live);
     void cancel_frame_draw(std::optional<std::size_t> processor);
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion>

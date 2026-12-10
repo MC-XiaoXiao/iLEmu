@@ -171,13 +171,15 @@ void OpenGlesHle::enter_graphics_call(
     await_graphics_call(call, std::move(handler));
 }
 
-bool OpenGlesHle::needs_target_allocation(UserlandHleCall& call)
+bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
 {
     const auto symbol = call.symbol();
     const auto present = symbol == "-[EAGLContext presentRenderbuffer:]";
     if (!present && symbol != "_glClear" && symbol != "_glDrawArrays" &&
         symbol != "_glDrawElements" && symbol != "_glReadPixels" &&
         symbol != "_glFinish" && symbol != "_glFlush")
+        return false;
+    if (GlesRendererOwner::capacity() || !GlesRendererOwner::retirement_pending())
         return false;
     const auto* context = present ? eagl_context(call) : current_context(call);
     if (!context)
@@ -245,29 +247,41 @@ void OpenGlesHle::await_graphics_call(
     // lifecycle boundary, or the issuing thread's error observation. In
     // particular this releases our temporary owner before COW allocation.
     const auto symbol = call.symbol();
-    const auto target_access = flush_boundary(symbol) ||
-                               symbol == "_glDrawArrays" ||
-                               symbol == "_glDrawElements" ||
-                               symbol == "_glTexImage2D" ||
-                               symbol == "_glCompressedTexImage2D" ||
-                               symbol == "_glTexSubImage2D" ||
-                               symbol == "_glTexImageCoreSurfaceAPPLE" ||
-                               !symbol.starts_with("_gl");
-    const auto dependency = target_access
-                                ? frame_draw_dependency()
-                                : symbol == "_glGetError"
-                                      ? frame_draw_dependency(
-                                            call.cpu().processor_id())
-                                      : nullptr;
-    if (dependency) {
-        call.suspend_for_host([dependency] { return dependency->ready(); },
-            [this, handler = std::move(handler)](UserlandHleCall& resumed) {
-                await_graphics_call(resumed, handler);
-            }, dependency->sequence());
-        return;
+    if (pending_frame_draws_.front()) {
+        const auto indexed_draw = symbol == "_glDrawElements";
+        if (indexed_draw || symbol == "_glDrawArrays") {
+            if (const auto predecessor = frame_draw_predecessor(call)) {
+                draw(call, indexed_draw, &*predecessor);
+                return;
+            }
+        }
+        const auto target_access = flush_boundary(symbol) ||
+                                   symbol == "_glDrawArrays" ||
+                                   symbol == "_glDrawElements" ||
+                                   symbol == "_glTexImage2D" ||
+                                   symbol == "_glCompressedTexImage2D" ||
+                                   symbol == "_glTexSubImage2D" ||
+                                   symbol == "_glTexImageCoreSurfaceAPPLE" ||
+                                   !symbol.starts_with("_gl");
+        const auto dependency = target_access
+                                    ? frame_draw_dependency()
+                                    : symbol == "_glGetError"
+                                          ? frame_draw_dependency(
+                                                call.cpu().processor_id())
+                                          : nullptr;
+        if (dependency && dependency->ready()) {
+            // The worker can publish between the initial completion poll and
+            // this dependency lookup. Consume it in this core turn.
+            service_frame_draw(true);
+        } else if (dependency) {
+            call.suspend_for_host([dependency] { return dependency->ready(); },
+                [this, handler = std::move(handler)](UserlandHleCall& resumed) {
+                    await_graphics_call(resumed, handler);
+                }, dependency->sequence());
+            return;
+        }
     }
-    if (!GlesRendererOwner::capacity() && GlesRendererOwner::retirement_pending() &&
-        needs_target_allocation(call)) {
+    if (should_wait_for_target_allocation(call)) {
         // No native target or handler effect has been accepted. Hold the
         // existing store gate while already retired GPU resources are reclaimed.
         // Deletion/binding/query calls do not need this creation credit.
@@ -283,7 +297,7 @@ void OpenGlesHle::await_graphics_call(
             });
         return;
     }
-    if (call.symbol() == "_glGetError" && program_renderer_ &&
+    if (symbol == "_glGetError" && program_renderer_ &&
         !program_renderer_->issuer_ready(call.cpu().processor_id())) {
         const auto issuer = call.cpu().processor_id();
         const auto boundary = program_renderer_->issuer_boundary(issuer);
@@ -297,7 +311,7 @@ void OpenGlesHle::await_graphics_call(
             boundary);
         return;
     }
-    if (pending_program_target_ && flush_boundary(call.symbol())) {
+    if (pending_program_target_ && flush_boundary(symbol)) {
         await_program_flush(call, std::move(handler));
         return;
     }

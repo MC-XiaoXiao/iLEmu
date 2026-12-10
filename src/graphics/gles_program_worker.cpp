@@ -45,11 +45,20 @@ namespace {
     };
 
     struct PayloadCredit {
-        std::function<void()> release;
+        std::shared_ptr<Credits> credits;
+        std::size_t bytes;
+        bool armed { };
+
         ~PayloadCredit()
         {
-            if (release)
-                release();
+            if (!armed)
+                return;
+            {
+                std::lock_guard lock { credits->mutex };
+                --credits->preparations;
+                credits->preparation_bytes -= bytes;
+            }
+            notify_completion();
         }
     };
 
@@ -120,32 +129,22 @@ namespace {
         {
             if (bytes > payload_limit)
                 throw std::length_error { "GLES preparation exceeds 64 MiB" };
-            auto credit = std::make_shared<PayloadCredit>();
-            auto armed = std::make_shared<bool>(false);
-            credit->release = [credits = credits_, bytes, armed] {
-                if (!*armed)
-                    return;
-                {
-                    std::lock_guard lock { credits->mutex };
-                    --credits->preparations;
-                    credits->preparation_bytes -= bytes;
-                }
-                notify_completion();
-            };
+            auto credit = std::make_shared<PayloadCredit>(credits_, bytes);
             std::lock_guard lock { credits_->mutex };
             if (stopping_ || credits_->preparations >= command_limit ||
                 bytes > payload_limit - credits_->preparation_bytes)
                 return { };
             ++credits_->preparations;
             credits_->preparation_bytes += bytes;
-            *armed = true;
+            credit->armed = true;
             return credit;
         }
         std::shared_ptr<GlesWorkResult> submit_host(std::size_t bytes,
             std::function<bool(DisplayFrame&)> execute,
             std::size_t command_bytes = 0,
             std::shared_ptr<HostSurface> write_target = { },
-            Scheduling scheduling = { })
+            Scheduling scheduling = { },
+            std::shared_ptr<const GlesWorkCompletion> predecessor = { })
         {
             if (bytes > payload_limit || command_bytes > payload_limit)
                 throw std::length_error { "GLES result exceeds 64 MiB" };
@@ -162,11 +161,13 @@ namespace {
                 notify_completion();
             };
             Command command { 0, command_bytes,
-                [result, bytes, write_target, execute = std::move(execute)] {
+                [result, bytes, write_target, predecessor,
+                    execute = std::move(execute)] {
                     static_cast<void>(write_target);
                     bool success = false;
                     try {
-                        success = execute(result->frame);
+                        success = (!predecessor || predecessor->succeeded()) &&
+                                  execute(result->frame);
                     } catch (...) {
                     }
                     if (result->frame.pixels.size() >
@@ -188,7 +189,8 @@ namespace {
             result->assign_sequence(sequence);
             std::shared_ptr<const GlesWorkCompletion> previous;
             if (write_target &&
-                !write_target->begin_write(result->completion(), previous))
+                !write_target->begin_write(
+                    result->completion(), previous, predecessor))
                 return { };
             command.sequence = sequence;
             try {
@@ -668,12 +670,13 @@ std::shared_ptr<GlesWorkResult> enqueue_gles_host_work(std::size_t bytes,
 
 std::shared_ptr<GlesWorkResult> enqueue_gles_surface_write(
     std::shared_ptr<HostSurface> surface,
-    std::function<bool(DisplayFrame&)> execute)
+    std::function<bool(DisplayFrame&)> execute,
+    std::shared_ptr<const GlesWorkCompletion> predecessor)
 {
     if (!surface)
         throw std::invalid_argument { "missing surface write target" };
     return shared_executor()->submit_host(
-        0, std::move(execute), 0, std::move(surface));
+        0, std::move(execute), 0, std::move(surface), { }, std::move(predecessor));
 }
 
 std::uint64_t gles_executing_work_sequence()

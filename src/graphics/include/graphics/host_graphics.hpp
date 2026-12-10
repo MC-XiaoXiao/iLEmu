@@ -151,10 +151,12 @@ public:
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion> reader() const;
     void record_read(std::shared_ptr<const GlesWorkCompletion> completion);
     // Queue admission only: no GPU/guest work while this short lock is held.
-    // A previous failed write quarantines the image; a pending write retries.
+    // A previous failed write quarantines the image. Only an exact FIFO
+    // successor can be admitted while its predecessor is pending.
     [[nodiscard]] bool begin_write(
         std::shared_ptr<const GlesWorkCompletion> completion,
-        std::shared_ptr<const GlesWorkCompletion>& previous);
+        std::shared_ptr<const GlesWorkCompletion>& previous,
+        const std::shared_ptr<const GlesWorkCompletion>& predecessor = { });
     void abandon_write(const std::shared_ptr<const GlesWorkCompletion>& completion,
         std::shared_ptr<const GlesWorkCompletion> previous);
     // A queued reader ignores writers admitted after its own FIFO position.
