@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -73,6 +74,12 @@ private:
         std::uint32_t sdl_timestamp;
     };
 
+    struct ActiveFinger {
+        std::int64_t device_id;
+        std::int64_t finger_id;
+        TouchInput input;
+    };
+
     DisplayGeometry geometry_;
     DisplayGeometry display_geometry_;
     DisplayOrientation orientation_ { DisplayOrientation::Portrait };
@@ -83,8 +90,9 @@ private:
     std::vector<RingerSwitchInput> ringer_switch_events_;
     bool redraw_requested_ { };
     bool surface_change_requested_ { };
-    bool mouse_active_ { };
-    std::unordered_set<std::int64_t> active_fingers_;
+    std::optional<TouchInput> active_mouse_;
+    std::vector<ActiveFinger> active_fingers_;
+    [[maybe_unused]] std::uint32_t next_contact_id_ { 1 };
     bool running_ { true };
 };
 

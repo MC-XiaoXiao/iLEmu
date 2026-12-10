@@ -10,6 +10,9 @@
 
 namespace ilemu::android_touch_timing {
 
+// TimedTouchSurface tags SDL2 finger-up events for cancelled Android contacts.
+inline constexpr float cancelled_pressure = -1.0F;
+
 bool begin_live_batch();
 void annotate(SDL_TouchID device, SDL_FingerID finger, Uint32 type,
     std::int64_t source_ns, float x, float y);

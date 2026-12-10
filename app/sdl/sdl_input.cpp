@@ -16,6 +16,9 @@
 
 #if defined(ILEMU_HAS_SDL2)
 #include <SDL.h>
+#if defined(__ANDROID__)
+#include "app/android_touch_timing.hpp"
+#endif
 #endif
 
 namespace ilemu {
@@ -189,9 +192,28 @@ void SdlInput::process_event(const SDL_Event& event, int window_width,
     const auto queue_touch = [this, &event](TouchInput input) {
         touch_events_.push_back({ input, event.common.timestamp });
     };
+    const auto cancel_touches = [this, &queue_touch] {
+        const auto cancel = [&queue_touch](TouchInput input) {
+            input.phase = TouchPhase::Cancel;
+            queue_touch(input);
+        };
+        if (active_mouse_) {
+            cancel(*active_mouse_);
+            active_mouse_.reset();
+        }
+        for (const auto& finger : active_fingers_)
+            cancel(finger.input);
+        active_fingers_.clear();
+    };
     switch (event.type) {
     case SDL_WINDOWEVENT:
         switch (event.window.event) {
+        case SDL_WINDOWEVENT_FOCUS_LOST:
+        case SDL_WINDOWEVENT_HIDDEN:
+        case SDL_WINDOWEVENT_MINIMIZED:
+        case SDL_WINDOWEVENT_CLOSE:
+            cancel_touches();
+            break;
         case SDL_WINDOWEVENT_EXPOSED:
         case SDL_WINDOWEVENT_SHOWN:
         case SDL_WINDOWEVENT_RESTORED:
@@ -207,7 +229,12 @@ void SdlInput::process_event(const SDL_Event& event, int window_width,
             break;
         }
         break;
+    case SDL_APP_WILLENTERBACKGROUND:
+    case SDL_APP_DIDENTERBACKGROUND:
+        cancel_touches();
+        break;
     case SDL_QUIT:
+        cancel_touches();
         running_ = false;
         break;
     case SDL_TEXTINPUT:
@@ -245,67 +272,88 @@ void SdlInput::process_event(const SDL_Event& event, int window_width,
         break;
     }
     case SDL_MOUSEBUTTONDOWN:
-        if (event.button.button == SDL_BUTTON_LEFT &&
+        if (!active_mouse_ && event.button.button == SDL_BUTTON_LEFT &&
             event.button.which != SDL_TOUCH_MOUSEID) {
             const auto mapped =
                 map_window_touch(static_cast<float>(event.button.x),
                     static_cast<float>(event.button.y), TouchPhase::Down,
                     viewport, geometry_, orientation_);
             if (mapped.inside) {
-                mouse_active_ = true;
+                active_mouse_ = mapped.input;
                 queue_touch(mapped.input);
             }
         }
         break;
     case SDL_MOUSEMOTION:
-        if (mouse_active_ && event.motion.which != SDL_TOUCH_MOUSEID) {
-            queue_touch(
+        if (active_mouse_ && event.motion.which != SDL_TOUCH_MOUSEID) {
+            active_mouse_ =
                 map_window_touch(static_cast<float>(event.motion.x),
                     static_cast<float>(event.motion.y), TouchPhase::Move,
                     viewport, geometry_, orientation_)
-                    .input);
+                    .input;
+            queue_touch(*active_mouse_);
         }
         break;
     case SDL_MOUSEBUTTONUP:
-        if (event.button.button == SDL_BUTTON_LEFT && mouse_active_ &&
+        if (event.button.button == SDL_BUTTON_LEFT && active_mouse_ &&
             event.button.which != SDL_TOUCH_MOUSEID) {
             queue_touch(
                 map_window_touch(static_cast<float>(event.button.x),
                     static_cast<float>(event.button.y), TouchPhase::Up,
                     viewport, geometry_, orientation_)
                     .input);
-            mouse_active_ = false;
+            active_mouse_.reset();
         }
         break;
-    case SDL_FINGERDOWN: {
-        const auto mapped =
-            map_finger(TouchPhase::Down, event.tfinger.x, event.tfinger.y,
-                window_width, window_height, viewport, geometry_, orientation_);
-        if (mapped.inside) {
-            active_fingers_.insert(
-                static_cast<std::int64_t>(event.tfinger.fingerId));
-            queue_touch(mapped.input);
+    case SDL_FINGERDOWN:
+    case SDL_FINGERMOTION:
+    case SDL_FINGERUP: {
+        const auto& touch = event.tfinger;
+        if (touch.touchId == SDL_MOUSE_TOUCHID)
+            break;
+        const auto active = std::ranges::find_if(active_fingers_,
+            [&touch](const ActiveFinger& finger) {
+                return finger.device_id == touch.touchId &&
+                       finger.finger_id == touch.fingerId;
+            });
+        auto phase = TouchPhase::Down;
+        if (event.type == SDL_FINGERMOTION)
+            phase = TouchPhase::Move;
+        else if (event.type == SDL_FINGERUP) {
+            phase = TouchPhase::Up;
+#if defined(__ANDROID__)
+            if (touch.pressure == android_touch_timing::cancelled_pressure)
+                phase = TouchPhase::Cancel;
+#endif
         }
+        auto mapped = map_finger(phase, touch.x, touch.y, window_width,
+            window_height, viewport, geometry_, orientation_);
+        if (phase == TouchPhase::Down) {
+            if (!mapped.inside || active != active_fingers_.end())
+                break;
+            // Reserve zero for the mouse and skip any live IDs after wraparound.
+            do {
+                mapped.input.contact_id = next_contact_id_++;
+            } while (mapped.input.contact_id == 0 ||
+                     std::ranges::any_of(active_fingers_,
+                         [&mapped](const ActiveFinger& finger) {
+                             return finger.input.contact_id ==
+                                    mapped.input.contact_id;
+                         }));
+            active_fingers_.push_back(
+                { touch.touchId, touch.fingerId, mapped.input });
+        } else {
+            if (active == active_fingers_.end())
+                break;
+            mapped.input.contact_id = active->input.contact_id;
+            if (phase == TouchPhase::Move)
+                active->input = mapped.input;
+            else
+                active_fingers_.erase(active);
+        }
+        queue_touch(mapped.input);
         break;
     }
-    case SDL_FINGERMOTION:
-        if (active_fingers_.contains(
-                static_cast<std::int64_t>(event.tfinger.fingerId))) {
-            queue_touch(map_finger(TouchPhase::Move,
-                event.tfinger.x, event.tfinger.y, window_width, window_height,
-                viewport, geometry_, orientation_)
-                    .input);
-        }
-        break;
-    case SDL_FINGERUP:
-        if (active_fingers_.erase(
-                static_cast<std::int64_t>(event.tfinger.fingerId)) != 0U) {
-            queue_touch(map_finger(TouchPhase::Up, event.tfinger.x,
-                event.tfinger.y, window_width, window_height, viewport,
-                geometry_, orientation_)
-                    .input);
-        }
-        break;
     default:
         break;
     }
