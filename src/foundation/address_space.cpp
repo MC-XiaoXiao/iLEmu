@@ -2435,7 +2435,7 @@ bool AddressSpace::compare_exchange_integer(
     std::uint32_t address, T expected, T value, ExclusiveAttempt* attempt)
 {
     static_assert(std::is_unsigned_v<T>);
-    auto lock = write_lock();
+    auto lock = scalar_access_lock(address, sizeof(T), true);
     account_vm_access_locked(address, sizeof(T), MemoryPermission::Read);
     if (!range_accessible_locked(address, sizeof(T),
             MemoryPermission::Read | MemoryPermission::Write)) {
@@ -2568,7 +2568,7 @@ template <typename T>
 std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value)
 {
     static_assert(std::is_unsigned_v<T>);
-    auto lock = write_lock();
+    auto lock = scalar_access_lock(address, sizeof(T), true);
     account_vm_access_locked(address, sizeof(T), MemoryPermission::Read | MemoryPermission::Write);
     if (!range_accessible_locked(address, sizeof(T),
             MemoryPermission::Read | MemoryPermission::Write)) {
