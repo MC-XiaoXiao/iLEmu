@@ -26,12 +26,14 @@ struct KernelSharedState;
 
 class HidEventSystemHle {
 public:
-    explicit HidEventSystemHle(UserlandHleRegistry& registry);
+    HidEventSystemHle(UserlandHleRegistry& registry,
+        std::function<bool()> ringer_switch_active);
     void set_shared_state(std::shared_ptr<KernelSharedState> state);
     void reset(std::uint32_t process);
     [[nodiscard]] bool enqueue_touch(const TouchInput& input,
         std::optional<std::uint64_t> timestamp,
         std::uint64_t* input_sequence = nullptr);
+    [[nodiscard]] bool enqueue_ringer_switch(bool active);
     [[nodiscard]] bool is_event_consumer(
         std::uint32_t process, std::size_t processor) const;
     [[nodiscard]] bool pending_event_ready(

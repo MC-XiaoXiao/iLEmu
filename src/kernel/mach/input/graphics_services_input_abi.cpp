@@ -31,7 +31,6 @@ namespace {
         .lock = {1010, 1011},
         .volume_up = {1006, 1007},
         .volume_down = {1008, 1009},
-        .ringer_switch = {1012, 1013},
     },
 };
 
@@ -49,7 +48,6 @@ namespace {
         .lock = {1010, 1011},
         .volume_up = {1006, 1007},
         .volume_down = {1008, 1009},
-        .ringer_switch = {1012, 1013},
     },
 };
 
@@ -67,7 +65,6 @@ constexpr GraphicsServicesInputAbi darwin9_4_abi{
         .lock = {1010, 1011},
         .volume_up = {1006, 1007},
         .volume_down = {1008, 1009},
-        .ringer_switch = {1012, 1013},
     },
 };
 
@@ -90,7 +87,6 @@ constexpr GraphicsServicesInputAbi darwin11_0_abi{
         .lock = {1010, 1011},
         .volume_up = {1006, 1007},
         .volume_down = {1008, 1009},
-        .ringer_switch = {1012, 1013},
     },
     .application_events = { .resume = 2000U, .background_complete = 2008U },
 };
@@ -441,12 +437,6 @@ std::uint32_t GraphicsServicesInputAbi::system_button_type(
         return system_events.volume_down[index];
     }
     return system_events.home[1];
-}
-
-std::uint32_t GraphicsServicesInputAbi::ringer_switch_type(
-    bool active) const
-{
-    return system_events.ringer_switch[active ? 1U : 0U];
 }
 
 const GraphicsServicesInputAbi& GraphicsServicesInputAbi::for_abi(

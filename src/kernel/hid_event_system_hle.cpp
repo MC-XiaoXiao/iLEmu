@@ -14,11 +14,13 @@
 #include "foundation/output.hpp"
 #include "foundation/userland_hle.hpp"
 #include "kernel/kernel_shared_state.hpp"
+#include "kernel/ringer_switch_state.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace ilemu {
 namespace {
@@ -51,10 +53,11 @@ namespace {
     }
 } // namespace
 
-HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry)
+HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
+    std::function<bool()> ringer_switch_active)
     : registry_ { registry }
 {
-    register_hid_switch_queries(registry_);
+    register_hid_switch_queries(registry_, std::move(ringer_switch_active));
     HidServiceDelivery::register_functions(registry_);
     registry_.register_function(
         "/IOKit", "_IOHIDEventSystemOpen", [this](UserlandHleCall& call) {
@@ -256,6 +259,17 @@ bool HidEventSystemHle::enqueue_touch(const TouchInput& input,
             state_->pending_application_launch_touch_sequence.reset();
     }
     return queued;
+}
+
+bool HidEventSystemHle::enqueue_ringer_switch(bool active)
+{
+    if (!state_)
+        return false;
+    const HidEventQueue::KeyboardInput input { ringer_switch_hid_usage_page,
+        ringer_switch_hid_usage, active };
+    std::lock_guard lock { state_->mach_mutex };
+    return state_->hid_event_queue.enqueue({ input, state_->clock.now(),
+        state_->allocate_physical_input_sequence_locked() });
 }
 
 void HidEventSystemHle::reset(std::uint32_t process)

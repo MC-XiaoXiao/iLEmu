@@ -666,6 +666,7 @@ private:
     // from which to wake the receiver, so notify each owning runtime after
     // publishing the queue entry.
     void wake_graphics_input_receivers();
+    void publish_ringer_switch_change(bool active);
 
     struct MachMessageRequest {
         std::uint32_t address { };

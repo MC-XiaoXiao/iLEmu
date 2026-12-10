@@ -401,7 +401,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     , ringer_switch_state_ { parent ? parent->ringer_switch_state_
                                     : std::make_shared<RingerSwitchState>() }
     , userland_hle_ { memory_, output_ }
-    , hid_event_system_hle_ { userland_hle_ }
+    , hid_event_system_hle_ { userland_hle_,
+          [this] { return ringer_switch_state_->active(); } }
     , iokit_method_hle_ { userland_hle_ }
     , system_configuration_hle_ { userland_hle_ }
     , darwin_notify_state_hle_ { userland_hle_ }
@@ -1038,37 +1039,25 @@ void CompatibilityKernel::wake_graphics_input_receivers()
 
 void CompatibilityKernel::set_ringer_switch_active(bool active)
 {
-    if (!ringer_switch_state_->set_active(active))
-        return;
-    performance_counters().discard_pending_vsync_callbacks();
-    darwin_notify_state_hle_.publish(ringer_switch_notification_name);
-    darwin_notify_state_hle_.publish(
-        springboard_ringer_switch_notification_name);
-    const auto result = graphics_services_input::enqueue_ringer_switch_change(
-        *shared_state_, active);
-    wake_graphics_input_receivers();
-    output_.write(
-        "[input] ringer-switch=" + std::string { active ? "ring" : "silent" } +
-        (result == graphics_services_input::EnqueueResult::Queued
-                ? " queued\n"
-                : " deferred\n"));
+    if (ringer_switch_state_->set_active(active))
+        publish_ringer_switch_change(active);
 }
 
 void CompatibilityKernel::toggle_ringer_switch()
 {
-    const auto active = ringer_switch_state_->toggle();
+    publish_ringer_switch_change(ringer_switch_state_->toggle());
+}
+
+void CompatibilityKernel::publish_ringer_switch_change(bool active)
+{
     performance_counters().discard_pending_vsync_callbacks();
     darwin_notify_state_hle_.publish(ringer_switch_notification_name);
     darwin_notify_state_hle_.publish(
         springboard_ringer_switch_notification_name);
-    const auto result = graphics_services_input::enqueue_ringer_switch_change(
-        *shared_state_, active);
-    wake_graphics_input_receivers();
+    const auto queued = hid_event_system_hle_.enqueue_ringer_switch(active);
     output_.write(
         "[input] ringer-switch=" + std::string { active ? "ring" : "silent" } +
-        (result == graphics_services_input::EnqueueResult::Queued
-                ? " queued\n"
-                : " deferred\n"));
+        (queued ? " queued\n" : " state saved (no HID receiver)\n"));
 }
 
 bool CompatibilityKernel::display_powered_on() const

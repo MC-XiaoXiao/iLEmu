@@ -113,11 +113,6 @@ void record_bootstrap_registration_locked(
 // input. Its service lookups are not foreground launch intents.
 void record_lock_wake_request(KernelSharedState& state);
 
-// Publishes the firmware event for the new physical ringer/silent switch
-// position. The switch value remains in the device-state provider.
-[[nodiscard]] EnqueueResult enqueue_ringer_switch_change(
-    KernelSharedState& state, bool active);
-
 // Re-evaluates the PID-bound foreground readiness rendezvous. Version adapters
 // can contribute a committed client scene, while flattened display stacks can
 // contribute live display timing; neither becomes an input owner without the

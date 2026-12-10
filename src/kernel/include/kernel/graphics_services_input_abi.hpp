@@ -29,8 +29,6 @@ struct GraphicsServicesInputAbi {
         std::array<std::uint32_t, 2> lock { };
         std::array<std::uint32_t, 2> volume_up { };
         std::array<std::uint32_t, 2> volume_down { };
-        // Indexed by the physical switch state: off, then on.
-        std::array<std::uint32_t, 2> ringer_switch { };
     };
 
     std::string_view name;
@@ -53,7 +51,6 @@ struct GraphicsServicesInputAbi {
 
     [[nodiscard]] std::uint32_t system_button_type(
         const SystemButtonInput& input) const;
-    [[nodiscard]] std::uint32_t ringer_switch_type(bool active) const;
 
     [[nodiscard]] static const GraphicsServicesInputAbi& for_abi(
         KernelSharedState::GraphicsInputAbi abi);

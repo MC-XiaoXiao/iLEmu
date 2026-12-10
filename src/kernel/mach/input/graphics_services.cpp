@@ -1816,31 +1816,6 @@ void record_lock_wake_request(KernelSharedState& state)
     state.springboard_unlock_touch_pending = true;
 }
 
-EnqueueResult enqueue_ringer_switch_change(
-    KernelSharedState& state, bool active)
-{
-    std::lock_guard lock { state.mach_mutex };
-    const auto input_sequence = state.allocate_physical_input_sequence_locked();
-    constexpr auto input_kind =
-        KernelSharedState::MachMessage::GraphicsInputKind::OtherSystem;
-    const auto service = state.bootstrap_service_objects.find(
-        std::string { system_event_service });
-    const auto destination =
-        service == state.bootstrap_service_objects.end() ? 0U : service->second;
-    const auto& profile = GraphicsServicesInputAbi::for_abi(
-        system_graphics_input_abi_locked(state, destination));
-    const auto event_type = profile.ringer_switch_type(active);
-    if (service == state.bootstrap_service_objects.end()) {
-        state.pending_graphics_system_events.push_back(
-            KernelSharedState::PendingGraphicsSystemEvent {
-                event_type, input_sequence, input_kind });
-        return EnqueueResult::Deferred;
-    }
-    queue_simple_event_locked(
-        state, service->second, event_type, input_sequence, input_kind);
-    return EnqueueResult::Queued;
-}
-
 namespace {
 
     void suspend_active_application_locked(KernelSharedState& state,
