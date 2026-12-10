@@ -33,6 +33,13 @@ namespace {
             0x77, 0xa9, 0x8e, 0x27, 0x93, 0x0c, 0x49, 0xf3, 0x79, 0x6c, 0x28,
             0xea, 0xef, 0xf4, 0xe5, 0x94, 0x71, 0x1d, 0x60, 0xdf, 0x4c } };
 
+    // The Swift memmove in the 11A465 ARMv7s cache ends at the next Mach-O
+    // function start, after both copy directions and their jump tables.
+    constexpr FirmwareRoutine swift_platform_memory_move { 0x60cU,
+        { 0x7f, 0xfe, 0xd6, 0x9f, 0xf1, 0x52, 0x99, 0x0e, 0x08, 0x73, 0x3c,
+            0xa7, 0xad, 0xf3, 0x1f, 0xb5, 0x9a, 0x4d, 0xcc, 0xdc, 0xef, 0xe1,
+            0xd1, 0x83, 0xf3, 0x01, 0x98, 0xae, 0x2f, 0x4d, 0xb8, 0xa7 } };
+
     // Older libsystem_c's Swift memcpy/memmove aliases share this complete
     // Thumb-2 implementation, including both directions and its jump tables.
     // Its wide same-address branch differs from libsystem_platform's prologue.
@@ -43,15 +50,16 @@ namespace {
 
     enum class MemoryRoutine {
         LegacyFill,
-        LegacyMove,
         PlatformFill,
-        PlatformMove
+        Move
     };
 
     class MemoryRoutineAccelerator {
     public:
-        explicit MemoryRoutineAccelerator(MemoryRoutine routine)
+        MemoryRoutineAccelerator(
+            MemoryRoutine routine, const FirmwareRoutine& fingerprint)
             : routine_ { routine }
+            , fingerprint_ { fingerprint }
         {
         }
 
@@ -66,20 +74,15 @@ namespace {
             const AddressSpace::ExclusiveAccess access { memory };
             const auto cpsr = call.cpu().cpsr();
             const auto thumb = (cpsr & (1U << 5U)) != 0U;
-            const bool move = routine_ == MemoryRoutine::PlatformMove ||
-                              routine_ == MemoryRoutine::LegacyMove;
+            const bool move = routine_ == MemoryRoutine::Move;
             const bool legacy_fill = routine_ == MemoryRoutine::LegacyFill;
-            const auto& fingerprint = routine_ == MemoryRoutine::LegacyMove
-                                          ? legacy_neon_memory_move
-                                      : move ? neon_memory_move
-                                             : neon_memory_fill;
             const auto minimum_host_size = move ? 32U * 1024U
                                            : legacy_fill
                                                ? AddressSpace::page_size
                                                : 64U * 1024U;
             if (thumb != move ||
                 !call.guard_unsigned_argument(
-                    2U, minimum_host_size, maximum_host_size, fingerprint)) {
+                    2U, minimum_host_size, maximum_host_size, fingerprint_)) {
                 call.resume_original();
                 return;
             }
@@ -151,6 +154,7 @@ namespace {
         }
 
         MemoryRoutine routine_;
+        const FirmwareRoutine& fingerprint_;
     };
 
 } // namespace
@@ -163,24 +167,33 @@ void register_memory_routine_hle(
     using Lookup = UserlandHleRegistry::SymbolLookup;
     constexpr auto overlay = UserlandHleRegistry::EntryPatch::InstructionFetch;
     const UserlandHleRegistry::Handler legacy_fill =
-        MemoryRoutineAccelerator { MemoryRoutine::LegacyFill };
+        MemoryRoutineAccelerator { MemoryRoutine::LegacyFill, neon_memory_fill };
     registry.register_prefix("/libsystem_c.dylib", "_memset$VARIANT$",
         legacy_fill, Lookup::ImageAndCacheLocals, overlay);
     registry.register_function(
         "/libsystem_c.dylib", "_memset", legacy_fill, Lookup::Image, overlay);
     const UserlandHleRegistry::Handler legacy_move =
-        MemoryRoutineAccelerator { MemoryRoutine::LegacyMove };
+        MemoryRoutineAccelerator { MemoryRoutine::Move, legacy_neon_memory_move };
     for (const auto* symbol : { "_memcpy$VARIANT$", "_memmove$VARIANT$" }) {
         registry.register_prefix("/libsystem_c.dylib", symbol, legacy_move,
             Lookup::ImageAndCacheLocals, overlay);
     }
-    registry.register_function("/libsystem_platform.dylib", "__platform_memset",
-        MemoryRoutineAccelerator { MemoryRoutine::PlatformFill }, Lookup::Image,
-        overlay);
-    registry.register_function("/libsystem_platform.dylib",
-        "__platform_memmove",
-        MemoryRoutineAccelerator { MemoryRoutine::PlatformMove }, Lookup::Image,
-        overlay);
+    constexpr auto platform_image = "/libsystem_platform.dylib";
+    const UserlandHleRegistry::Handler platform_fill = MemoryRoutineAccelerator {
+        MemoryRoutine::PlatformFill, neon_memory_fill };
+    registry.register_function(platform_image, "__platform_memset",
+        platform_fill, Lookup::Image, overlay);
+    registry.register_function(platform_image, "__platform_memmove",
+        MemoryRoutineAccelerator { MemoryRoutine::Move, neon_memory_move },
+        Lookup::Image, overlay);
+    registry.register_function(platform_image,
+        "__platform_memset$VARIANT$Swift", platform_fill,
+        Lookup::ImageAndCacheLocals, overlay);
+    registry.register_function(platform_image,
+        "__platform_memmove$VARIANT$Swift",
+        MemoryRoutineAccelerator { MemoryRoutine::Move,
+            swift_platform_memory_move },
+        Lookup::ImageAndCacheLocals, overlay);
 }
 
 } // namespace ilemu
