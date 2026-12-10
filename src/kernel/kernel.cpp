@@ -4497,20 +4497,15 @@ std::optional<hfs::Metadata> CompatibilityKernel::query_hfs_metadata(
 
 std::optional<std::vector<std::byte>>
 CompatibilityKernel::query_hfs_named_attribute(
-    const std::filesystem::path& path, bool follow_symlink,
-    std::string_view name, int host_descriptor) const
+    const hfs::Metadata& metadata, bool follow_symlink, std::string_view name) const
 {
-    const auto metadata =
-        hfs_metadata_.query(path, follow_symlink, false, host_descriptor);
-    if (!metadata)
-        return std::nullopt;
     {
         const std::lock_guard filesystem_lock {
             shared_state_->filesystem_mutex
         };
         if (const auto inode =
                 shared_state_->hfs_named_attribute_overrides.find(
-                    metadata->host_identity);
+                    metadata.host_identity);
             inode != shared_state_->hfs_named_attribute_overrides.end()) {
             if (const auto attribute = inode->second.find(std::string { name });
                 attribute != inode->second.end()) {
@@ -4519,20 +4514,15 @@ CompatibilityKernel::query_hfs_named_attribute(
         }
     }
     return hfs_metadata_.named_attribute(
-        path, name, follow_symlink, host_descriptor);
+        metadata.host_path, name, follow_symlink, metadata.host_descriptor);
 }
 
 std::vector<std::string> CompatibilityKernel::query_hfs_named_attributes(
-    const std::filesystem::path& path, bool follow_symlink,
-    int host_descriptor) const
+    const hfs::Metadata& metadata, bool follow_symlink) const
 {
-    const auto metadata =
-        hfs_metadata_.query(path, follow_symlink, false, host_descriptor);
-    if (!metadata)
-        return { };
     std::set<std::string> names;
     for (auto& name :
-        hfs_metadata_.named_attributes(path, follow_symlink, host_descriptor)) {
+        hfs_metadata_.named_attributes(metadata.host_path, follow_symlink, metadata.host_descriptor)) {
         names.emplace(std::move(name));
     }
     {
@@ -4541,7 +4531,7 @@ std::vector<std::string> CompatibilityKernel::query_hfs_named_attributes(
         };
         if (const auto inode =
                 shared_state_->hfs_named_attribute_overrides.find(
-                    metadata->host_identity);
+                    metadata.host_identity);
             inode != shared_state_->hfs_named_attribute_overrides.end()) {
             for (const auto& [name, value] : inode->second) {
                 if (value)

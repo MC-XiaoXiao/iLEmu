@@ -1716,16 +1716,20 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             }
             host = resolve_guest_path(cpu, *path, follow_symlink);
         }
-        const auto metadata =
-            query_hfs_metadata(host, follow_symlink, false, host_descriptor);
+        // Reads need the vnode identity for guest overrides. Mutation also needs
+        // ownership, fork allocation and timestamps for quota and persistence.
+        const hfs::AttributeRequest identity_only {};
+        const auto metadata = operation == 0U || operation == 3U
+            ? hfs_metadata_.query(host, follow_symlink, false, host_descriptor,
+                  hfs::MetadataQueryFields::Stat, &identity_only)
+            : query_hfs_metadata(host, follow_symlink, false, host_descriptor);
         if (!metadata) {
             bsd_error(cpu, darwin::error::no_entry);
             return;
         }
 
         if (operation == 3U) { // listxattr/flistxattr
-            const auto names = query_hfs_named_attributes(
-                host, follow_symlink, host_descriptor);
+            const auto names = query_hfs_named_attributes(*metadata, follow_symlink);
             std::vector<std::byte> packed;
             for (const auto& name : names) {
                 std::transform(name.begin(), name.end(),
@@ -1761,8 +1765,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::invalid_argument);
             return;
         }
-        const auto existing = query_hfs_named_attribute(
-            host, follow_symlink, *name, host_descriptor);
+        const auto existing = query_hfs_named_attribute(*metadata, follow_symlink, *name);
 
         if (operation == 0U) { // getxattr/fgetxattr
             if (!existing) {
@@ -1971,11 +1974,11 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         const auto stat_address = registers[number == 470 ? 2 : 1];
         output_.write("[vfs] stat64 " + *path + "\n");
         const auto finish_extended_security = [&, this](
-            const std::filesystem::path* host = nullptr,
+            const hfs::Metadata* metadata = nullptr,
             bool follow_symlink = true) -> bool {
             if (number == 341 || number == 342) {
-                if (host != nullptr && registers[2] != 0U) {
-                    const auto stored = query_hfs_named_attribute(*host,
+                if (metadata != nullptr && registers[2] != 0U) {
+                    const auto stored = query_hfs_named_attribute(*metadata,
                         follow_symlink, bsd::file_security::attribute_name);
                     const auto error = bsd::file_security::GuestFileSecurity::
                         copy_out(memory_, registers[2], registers[3], stored);
@@ -2042,7 +2045,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
-        if (!finish_extended_security(&host, follow_symlink)) {
+        if (!finish_extended_security(&*metadata, follow_symlink)) {
             return;
         }
         bsd_success(cpu, 0);
@@ -2121,7 +2124,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         if (number == 343 && registers[2] != 0U) {
-            const auto stored = query_hfs_named_attribute(found->second, true,
+            const auto stored = query_hfs_named_attribute(*metadata, true,
                 bsd::file_security::attribute_name);
             const auto error = bsd::file_security::GuestFileSecurity::copy_out(
                 memory_, registers[2], registers[3], stored);

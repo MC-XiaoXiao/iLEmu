@@ -912,12 +912,10 @@ private:
         int host_descriptor = -1,
         hfs::MetadataQueryFields fields = hfs::MetadataQueryFields::All) const;
     [[nodiscard]] std::optional<std::vector<std::byte>>
-    query_hfs_named_attribute(const std::filesystem::path& path,
-        bool follow_symlink, std::string_view name,
-        int host_descriptor = -1) const;
+    query_hfs_named_attribute(const hfs::Metadata& metadata,
+        bool follow_symlink, std::string_view name) const;
     [[nodiscard]] std::vector<std::string> query_hfs_named_attributes(
-        const std::filesystem::path& path, bool follow_symlink,
-        int host_descriptor = -1) const;
+        const hfs::Metadata& metadata, bool follow_symlink) const;
     [[nodiscard]] std::uint32_t file_descriptor_limit() const;
     [[nodiscard]] std::optional<std::uint32_t> allocate_file_descriptor() const;
     void copy_kqueue_descriptor_state(
