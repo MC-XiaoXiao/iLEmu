@@ -79,10 +79,11 @@ bool CompatibilityKernel::apply_workqueue_qos_policy(
     std::uint32_t processor, const DarwinWorkqueueItem& item)
 {
     const auto& contract = shared_state_->pthread_contract;
-    if (process_.execution_policy->type() == DarwinProcessType::LegacyAppleDaemon) {
-        // XNU 2050 workqueue_run_one saves the requested precedence while
-        // an Apple daemon worker remains self-backgrounded. On a worker that
-        // has explicitly restored itself, apply the legacy queue policy.
+    const auto legacy_daemon =
+        process_.execution_policy->type() == DarwinProcessType::LegacyAppleDaemon;
+    if (legacy_daemon || shared_state_->darwin_version == DarwinGeneration::Ios7) {
+        // Darwin 13 still requests the legacy high/default/low/background
+        // buckets. Apply their precedence before entering the worker upcall.
         static constexpr std::array<std::int32_t, 4> importance {
             2, 0, -2, INT32_MIN };
         if (item.priority >= importance.size())
@@ -90,21 +91,31 @@ bool CompatibilityKernel::apply_workqueue_qos_policy(
         const auto previous = pthread_runtime_.worker(processor);
         if (previous && previous->priority == item.priority)
             return true;
-        if (!legacy_daemon_thread_policy_handler_)
-            return false;
-        if (legacy_daemon_thread_policy_handler_(processor,
-                LegacyDaemonThreadAction::SaveImportance, importance[item.priority]))
-            return true;
-        if (item.priority == 3U &&
-            !legacy_daemon_thread_policy_handler_(processor,
-                LegacyDaemonThreadAction::Background, 0))
-            return false;
-        const std::array<std::uint32_t, 1> extended { 1U };
+        if (legacy_daemon) {
+            // A self-backgrounded Apple daemon saves the requested precedence
+            // until it restores itself.
+            if (!legacy_daemon_thread_policy_handler_)
+                return false;
+            if (legacy_daemon_thread_policy_handler_(processor,
+                    LegacyDaemonThreadAction::SaveImportance, importance[item.priority]))
+                return true;
+            if (item.priority == 3U &&
+                !legacy_daemon_thread_policy_handler_(processor,
+                    LegacyDaemonThreadAction::Background, 0))
+                return false;
+        }
+        // All four legacy buckets use timeshare. Darwin 13 caches the
+        // workqueue mode on first assignment, then updates only precedence.
+        if (legacy_daemon || !previous) {
+            const std::array<std::uint32_t, 1> extended { 1U };
+            if (!thread_policy_handler_ ||
+                !thread_policy_handler_(process_.pid, processor,
+                    darwin::mach::thread_policy::extended_policy, extended))
+                return false;
+        }
         const std::array<std::uint32_t, 1> precedence {
             static_cast<std::uint32_t>(importance[item.priority]) };
         return thread_policy_handler_ &&
-            thread_policy_handler_(process_.pid, processor,
-                darwin::mach::thread_policy::extended_policy, extended) &&
             thread_policy_handler_(process_.pid, processor,
                 darwin::mach::thread_policy::precedence_policy, precedence);
     }
