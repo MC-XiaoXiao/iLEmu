@@ -502,7 +502,10 @@ void AddressSpace::track_exclusive_access(
         return;
     const auto first = page_base(address);
     const auto end = page_range_end(address, size);
-    auto lock = write_lock();
+    // Private scalar reservations revoke only this page's native views. Reuse
+    // the checked-store conflict boundary; shared, COW and cross-page ranges
+    // still drain every native channel before inspecting aliases.
+    auto lock = scalar_access_lock(address, size, true);
     if (!jit_write_page_table_enabled_)
         return;
     for (std::uint64_t base = first; base < end; base += page_size) {
@@ -512,7 +515,7 @@ void AddressSpace::track_exclusive_access(
             exclusive_write_tracked_pages_.try_emplace(page_address, 0U);
         marker.value() |= mask;
         const auto* page = find_page_locked(page_address);
-        if (page != nullptr && page->backing)
+        if (page != nullptr && page->shared_writable && page->backing)
             track_exclusive_backing_locked(page->backing.get());
         if (inserted)
             guard_exclusive_jit_page_locked(page_address);
@@ -571,11 +574,6 @@ void AddressSpace::release_exclusive_write_tracking_locked(
     const auto end = page_range_end(address, size);
     if (end == static_cast<std::uint64_t>(first) + page_size) {
         const auto* written_page = find_page_locked(first);
-        if (written_page != nullptr && written_page->backing &&
-            !exclusive_write_backings_.contains(written_page->backing.get()) &&
-            !exclusive_write_tracked_pages_.contains(first)) {
-            return;
-        }
         if (written_page == nullptr || !written_page->shared_writable ||
             !written_page->backing) {
             // A private page cannot invalidate a writable shared alias. Most
@@ -596,6 +594,10 @@ void AddressSpace::release_exclusive_write_tracking_locked(
                         false, std::memory_order_release);
                 }
             }
+            return;
+        }
+        if (!exclusive_write_backings_.contains(written_page->backing.get()) &&
+            !exclusive_write_tracked_pages_.contains(first)) {
             return;
         }
     }
@@ -1980,13 +1982,17 @@ void AddressSpace::ensure_jit_page_tables_locked()
 void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
     JitPageRefresh refresh)
 {
-    invalidate_parallel_page_locked(address);
+    // Removing a reservation guard restores only write eligibility. Its old
+    // native write views were revoked on entry, and existing read views still
+    // name the same backing; keep them until a mapping/content change.
+    if (refresh == JitPageRefresh::All)
+        invalidate_parallel_page_locked(address);
     // Mapping publication and COW may replace the backing of a guarded page.
     // Record the new identity before exposing any updated JIT pointers.
     if (refresh == JitPageRefresh::All &&
         exclusive_write_tracked_pages_.contains(page_base(address))) {
         const auto* page = find_page_locked(address);
-        if (page != nullptr && page->backing)
+        if (page != nullptr && page->shared_writable && page->backing)
             track_exclusive_backing_locked(page->backing.get());
     }
     const auto base = page_base(address);

@@ -789,9 +789,10 @@ private:
     // Latest independent guard stamp per private granule. Retiring a stale
     // monitor must not remove a newer monitor's guard. Bounded by live slots.
     tsl::robin_pg_map<std::uint32_t, std::uint64_t> exclusive_guard_stamps_;
-    // Conservative membership: stale entries are harmless, but every backing
-    // of a guarded page must be present. Shared pixel stores can then reject
-    // unrelated reservations without scanning all virtual page markers.
+    // Conservative membership for guarded shared-writable backings. Private
+    // writes resolve their virtual page marker directly, without this index.
+    // Stale entries are harmless; shared stores use it to reject unrelated
+    // reservations without scanning all virtual page markers.
     struct BackingPointerHash {
         std::size_t operator()(const GuestPageBacking* backing) const noexcept;
     };
