@@ -1203,8 +1203,29 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             }
             bsd_success(cpu, 0);
             return;
+        case darwin::fcntl_command::get_protection_class_ios4:
         case darwin::fcntl_command::get_protection_class:
         case darwin::fcntl_command::set_protection_class: {
+            // Generation 8 spans both command layouts. Its coarse kernel
+            // identity reports Darwin 11 even for 4.2, so resolve this wire-ID
+            // collision from the retained firmware build (4.3 starts at 8F).
+            const auto& build =
+                shared_state_->darwin_kernel_identity.build_version;
+            const auto train = build.find_first_not_of("0123456789");
+            const auto legacy =
+                shared_state_->darwin_version == DarwinGeneration::Ios4 &&
+                train != std::string::npos && build[train] >= 'A' &&
+                build[train] < 'F';
+            const auto get_command = legacy
+                ? darwin::fcntl_command::get_protection_class_ios4
+                : darwin::fcntl_command::get_protection_class;
+            const auto set_command = legacy
+                ? darwin::fcntl_command::set_protection_class_ios4
+                : darwin::fcntl_command::set_protection_class;
+            if (registers[1] != get_command && registers[1] != set_command) {
+                bsd_error(cpu, bsd_support::invalid_argument);
+                return;
+            }
             const auto file = file_descriptors_.find(fd);
             if (file == file_descriptors_.end()) {
                 bsd_error(cpu, darwin::error::bad_file_descriptor);
@@ -1217,7 +1238,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, darwin::error::no_entry);
                 return;
             }
-            if (registers[1] == darwin::fcntl_command::set_protection_class) {
+            if (registers[1] == set_command) {
                 const auto requested = registers[2];
                 // The data volume stores the class as vnode metadata; its
                 // bytes remain unencrypted in the host-backed VFS.

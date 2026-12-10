@@ -121,9 +121,10 @@ namespace fcntl_command {
     // Same-file signature registration that writes the covered end offset
     // back to the caller's fsignatures_t record.
     inline constexpr std::uint32_t add_file_signatures_return = 97;
-    // F_GETPROTECTIONCLASS reports the data-protection class associated with a
-    // file descriptor. The emulated data volume has no protection metadata,
-    // so the descriptor layer reports the unprotected class.
+    // iOS 4.0-4.2 Foundation uses 62/63 for the data-protection commands.
+    // Darwin 11 (iOS 4.3+) inserts F_NODIRECT at 62 and uses 63/64 instead.
+    inline constexpr std::uint32_t get_protection_class_ios4 = 62;
+    inline constexpr std::uint32_t set_protection_class_ios4 = 63;
     inline constexpr std::uint32_t get_protection_class = 63;
     inline constexpr std::uint32_t set_protection_class = 64;
     inline constexpr std::uint32_t duplicate_descriptor_close_on_exec = 67;
