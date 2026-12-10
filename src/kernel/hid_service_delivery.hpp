@@ -16,10 +16,14 @@ class UserlandHleRegistry;
 // A native CFArray retains the service and event until dispatch invokes us.
 class HidServiceDelivery {
 public:
+    static constexpr auto legacy_callback = "___IOHIDServiceEventCallback";
+
     static void register_functions(UserlandHleRegistry& registry);
     [[nodiscard]] static bool available(const UserlandHleCall& call);
     [[nodiscard]] static std::optional<std::uint32_t> callback(
         UserlandHleCall& call);
+    static void prepare_legacy_callback(UserlandHleCall& call,
+        std::uint32_t service, std::uint32_t event);
 };
 
 } // namespace ilemu

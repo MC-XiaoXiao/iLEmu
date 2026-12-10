@@ -4,6 +4,7 @@
 
 #include "hid_service_delivery.hpp"
 
+#include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
 #include "foundation/userland_hle.hpp"
 
@@ -14,6 +15,7 @@ namespace {
 
     constexpr auto image = "/IOKit";
     constexpr auto callback_symbol = "_ilemu_HidServiceDelivery";
+    constexpr auto dispatch_event = "__IOHIDServiceDispatchEvent";
 
     class NativeServiceCallback
         : public std::enable_shared_from_this<NativeServiceCallback> {
@@ -31,6 +33,7 @@ namespace {
         void invoke(UserlandHleCall& call)
         {
             auto& r = call.cpu().registers();
+            const auto saved_stack = r[13];
             const char* symbol = nullptr;
             switch (step_) {
             case Step::Service:
@@ -40,19 +43,30 @@ namespace {
                 symbol = "_CFArrayGetValueAtIndex";
                 break;
             case Step::Dispatch:
-                r[0] = service_;
-                r[1] = event_;
-                symbol = "__IOHIDServiceDispatchEvent";
+                if (call.symbol_address(dispatch_event)) {
+                    r[0] = service_;
+                    r[1] = event_;
+                    symbol = dispatch_event;
+                } else {
+                    // Older IOKit exposes the callback directly. Its native
+                    // HID queue synchronization allows reentrant dispatch.
+                    HidServiceDelivery::prepare_legacy_callback(
+                        call, service_, event_);
+                    symbol = HidServiceDelivery::legacy_callback;
+                }
                 break;
             case Step::Release:
                 r[0] = context_;
                 symbol = "_CFRelease";
                 break;
             }
-            static_cast<void>(call.call_guest_function(symbol,
-                [self = shared_from_this()](UserlandHleCall& completed) {
+            if (!call.call_guest_function(symbol,
+                [self = shared_from_this(), saved_stack](UserlandHleCall& completed) {
+                    completed.cpu().registers()[13] = saved_stack;
                     self->complete(completed);
-                }));
+                })) {
+                r[13] = saved_stack;
+            }
         }
 
         void complete(UserlandHleCall& call)
@@ -92,7 +106,7 @@ void HidServiceDelivery::register_functions(UserlandHleRegistry& registry)
                 ->start(call);
         });
     registry.register_guest_function(image, "__IOHIDServiceCopyDispatchQueue");
-    registry.register_guest_function(image, "__IOHIDServiceDispatchEvent");
+    registry.register_guest_function(image, dispatch_event);
     registry.register_guest_function("/CoreFoundation", "_CFArrayCreate");
     registry.register_guest_function(
         "/CoreFoundation", "_CFArrayGetValueAtIndex");
@@ -105,7 +119,8 @@ void HidServiceDelivery::register_functions(UserlandHleRegistry& registry)
 bool HidServiceDelivery::available(const UserlandHleCall& call)
 {
     return call.symbol_address("__IOHIDServiceCopyDispatchQueue") &&
-           call.symbol_address("__IOHIDServiceDispatchEvent") &&
+           (call.symbol_address(dispatch_event) ||
+               call.symbol_address(legacy_callback)) &&
            call.symbol_address("_CFArrayCreate") &&
            call.symbol_address("_CFArrayGetValueAtIndex") &&
            call.symbol_address("_kCFTypeArrayCallBacks") &&
@@ -116,6 +131,18 @@ bool HidServiceDelivery::available(const UserlandHleCall& call)
 std::optional<std::uint32_t> HidServiceDelivery::callback(UserlandHleCall& call)
 {
     return call.callable_handler(image, callback_symbol, 0U);
+}
+
+void HidServiceDelivery::prepare_legacy_callback(UserlandHleCall& call,
+    std::uint32_t service, std::uint32_t event)
+{
+    auto& r = call.cpu().registers();
+    r[13] -= 16U;
+    r[0] = service;
+    r[1] = 0U;
+    r[2] = 0U;
+    r[3] = event;
+    static_cast<void>(call.memory().write32(r[13], 0U));
 }
 
 } // namespace ilemu

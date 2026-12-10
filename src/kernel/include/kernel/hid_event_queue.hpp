@@ -395,23 +395,22 @@ private:
             return;
         const auto& last = *last_native_touch_handoff_;
         const auto& origin = std::get<TouchInput>(last.input);
-        while (events_.size() >= 2) {
-            const auto* first = std::get_if<TouchInput>(&events_[0].input);
-            const auto* next = std::get_if<TouchInput>(&events_[1].input);
-            if (!first || !next || first->phase != TouchPhase::Move ||
-                next->phase != TouchPhase::Move ||
-                events_[0].contacts.size() != 1 || events_[1].contacts.size() != 1 ||
-                events_[0].contacts.front().identity != last.contacts.front().identity ||
-                events_[1].contacts.front().identity != last.contacts.front().identity)
+        while (events_.size() >= 3) {
+            const auto& first_event = events_[0];
+            if (first_event.contacts.size() != 1 ||
+                first_event.contacts.front().identity != last.contacts.front().identity ||
+                !compatible_moves(first_event, events_[1]) ||
+                !compatible_moves(first_event, events_[2]))
                 return;
 
-            // The latest point of the same segment supersedes interior
-            // moves. Keep turns, pauses and the final move before a
-            // terminal edge or a different event type.
-            const auto dx = static_cast<double>(first->x) - origin.x;
-            const auto dy = static_cast<double>(first->y) - origin.y;
-            const auto step_x = static_cast<double>(next->x) - first->x;
-            const auto step_y = static_cast<double>(next->y) - first->y;
+            // Keep two recent moves so a pan can continue after crossing its
+            // recognition threshold, even if Up is already queued.
+            const auto& first = std::get<TouchInput>(first_event.input);
+            const auto& next = std::get<TouchInput>(events_[1].input);
+            const auto dx = static_cast<double>(first.x) - origin.x;
+            const auto dy = static_cast<double>(first.y) - origin.y;
+            const auto step_x = static_cast<double>(next.x) - first.x;
+            const auto step_y = static_cast<double>(next.y) - first.y;
             const auto dot = dx * step_x + dy * step_y;
             const auto cross = dx * step_y - dy * step_x;
             if (dot <= 0 || cross * cross > dot * dot / 16.0)

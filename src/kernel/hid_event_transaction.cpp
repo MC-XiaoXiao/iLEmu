@@ -66,7 +66,7 @@ namespace {
     constexpr auto create_legacy_ambient_light =
         "_IOHIDEventCreateAmbientLightSensorEvent";
     constexpr auto set_float = "_IOHIDEventSetFloatValue";
-    constexpr auto dispatch_service = "___IOHIDServiceEventCallback";
+    constexpr auto dispatch_service = HidServiceDelivery::legacy_callback;
     constexpr auto copy_service = "_IOHIDEventSystemCopyService";
     constexpr auto create_number = "_CFNumberCreate";
 
@@ -434,7 +434,7 @@ namespace {
                 record_handoff(call);
                 r[0] = dispatch_queue_;
                 r[1] = delivery_context_;
-                r[2] = *HidServiceDelivery::callback(call);
+                r[2] = delivery_callback_;
                 break;
             case Step::ReleaseDispatchQueue:
                 r[0] = dispatch_queue_;
@@ -443,12 +443,8 @@ namespace {
                 record_handoff(call);
                 // Enter the firmware's hardware service callback. It owns
                 // device metadata, service filters and session routing.
-                r[13] -= 16U;
-                r[0] = service_;
-                r[1] = 0U;
-                r[2] = 0U;
-                r[3] = root_event_;
-                static_cast<void>(call.memory().write32(r[13], 0U));
+                HidServiceDelivery::prepare_legacy_callback(
+                    call, service_, root_event_);
                 break;
             case Step::ReleaseService:
                 r[0] = service_;
@@ -635,24 +631,39 @@ namespace {
             case Step::CopyDispatchQueue:
                 dispatch_queue_ = call.argument(0);
                 // Run-loop-only services retain their synchronous callback.
-                step_ = dispatch_queue_ ? Step::CreateDeliveryContext
-                                        : Step::DispatchService;
-                symbol = dispatch_queue_ ? "_CFArrayCreate" : dispatch_service;
+                if (!dispatch_queue_) {
+                    step_ = Step::DispatchService;
+                    symbol = dispatch_service;
+                    break;
+                }
+                delivery_callback_ =
+                    HidServiceDelivery::callback(call).value_or(0U);
+                step_ = delivery_callback_ ? Step::CreateDeliveryContext
+                                           : Step::ReleaseDispatchQueue;
+                symbol = delivery_callback_ ? "_CFArrayCreate"
+                                            : "_dispatch_release";
                 break;
             case Step::CreateDeliveryContext:
                 delivery_context_ = call.argument(0);
-                step_ = Step::EnqueueService;
-                symbol = "_dispatch_async_f";
+                step_ = delivery_context_ ? Step::EnqueueService
+                                          : Step::ReleaseDispatchQueue;
+                symbol = delivery_context_ ? "_dispatch_async_f"
+                                           : "_dispatch_release";
                 break;
             case Step::EnqueueService:
-                handed_off_ = delivery_context_ != 0U;
+                handed_off_ = true;
                 step_ = Step::ReleaseDispatchQueue;
                 symbol = "_dispatch_release";
                 break;
+            case Step::ReleaseDispatchQueue:
+                if (!handed_off_) {
+                    step_ = Step::DispatchService;
+                    symbol = dispatch_service;
+                    break;
+                }
+                [[fallthrough]];
             case Step::DispatchService:
                 handed_off_ = true;
-                [[fallthrough]];
-            case Step::ReleaseDispatchQueue:
                 step_ = Step::ReleaseService;
                 symbol = "_CFRelease";
                 break;
@@ -722,6 +733,7 @@ namespace {
         std::uint32_t sender_number_ { };
         std::uint32_t service_ { };
         std::uint32_t dispatch_queue_ { };
+        std::uint32_t delivery_callback_ { };
         std::uint32_t delivery_context_ { };
     };
 
