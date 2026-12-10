@@ -210,6 +210,8 @@ private:
         std::set<std::uint32_t> enabled_capabilities;
         std::uint32_t blend_source { gles_abi::one };
         std::uint32_t blend_destination { gles_abi::zero };
+        std::uint32_t blend_equation_rgb { gles_abi::func_add };
+        std::uint32_t blend_equation_alpha { gles_abi::func_add };
         std::size_t active_texture_unit { };
         std::size_t client_active_texture_unit { };
         std::uint32_t cull_mode { gles_abi::back };

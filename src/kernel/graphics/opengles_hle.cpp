@@ -53,6 +53,13 @@ namespace {
     constexpr std::uint32_t gl_constant_alpha = 0x8003U;
     constexpr std::uint32_t gl_one_minus_constant_alpha = 0x8004U;
 
+    bool valid_blend_equation(std::uint32_t equation)
+    {
+        return equation == gles_abi::func_add ||
+               equation == gles_abi::func_subtract ||
+               equation == gles_abi::func_reverse_subtract;
+    }
+
     bool valid_blend_factor(
         std::uint32_t factor, bool source, bool programmable)
     {
@@ -1433,6 +1440,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed)
     state.color_mask = context->color_mask;
     state.blend_source = context->blend_source;
     state.blend_destination = context->blend_destination;
+    state.blend_equation_rgb = context->blend_equation_rgb;
+    state.blend_equation_alpha = context->blend_equation_alpha;
     state.cull_mode = context->cull_mode;
     state.front_face = context->front_face;
     state.line_width = context->line_width;
@@ -2667,6 +2676,12 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             for (std::size_t index = 0; index < count; ++index) {
                 values[index] = context->color_mask[index] ? 1U : 0U;
             }
+            break;
+        case gles_abi::blend_equation_rgb:
+            values[0] = context->blend_equation_rgb;
+            break;
+        case gles_abi::blend_equation_alpha:
+            values[0] = context->blend_equation_alpha;
             break;
         case gles_abi::matrix_mode_query:
             values[0] = context->matrix_mode;
@@ -4123,6 +4138,27 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         context->blend_source = source;
         context->blend_destination = destination;
     });
+    const auto set_blend_equation = [this](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        if (context == nullptr) {
+            set_gl_error(call, gles_abi::invalid_operation);
+            return;
+        }
+        const auto rgb = call.argument(0);
+        const auto alpha = call.symbol().starts_with("_glBlendEquationSeparate")
+                               ? call.argument(1)
+                               : rgb;
+        if (!valid_blend_equation(rgb) || !valid_blend_equation(alpha)) {
+            set_gl_error(call, gles_abi::invalid_enum);
+            return;
+        }
+        context->blend_equation_rgb = rgb;
+        context->blend_equation_alpha = alpha;
+    };
+    add("_glBlendEquation", set_blend_equation);
+    add("_glBlendEquationOES", set_blend_equation);
+    add("_glBlendEquationSeparate", set_blend_equation);
+    add("_glBlendEquationSeparateOES", set_blend_equation);
     add("_glDrawArrays", [this](UserlandHleCall& call) { draw(call, false); });
     add("_glDrawElements", [this](UserlandHleCall& call) { draw(call, true); });
     add("_glReadPixels", [this](UserlandHleCall& call) { read_pixels(call); });

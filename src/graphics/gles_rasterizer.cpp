@@ -328,14 +328,29 @@ namespace {
         // Composited premultiplied targets retain coverage when drawing
         // straight-alpha source-over content into their backing image.
         if (state.render_target_premultiplied &&
+            state.blend_equation_rgb == gles_abi::func_add &&
+            state.blend_equation_alpha == gles_abi::func_add &&
             state.blend_source == gles_abi::source_alpha &&
             state.blend_destination == gles_abi::one_minus_source_alpha)
             (*source_factor)[3] = 1.0F;
         Color result;
         for (std::size_t channel = 0; channel < result.size(); ++channel) {
-            result[channel] =
-                source[channel] * (*source_factor)[channel] +
+            const auto equation = channel == 3U ? state.blend_equation_alpha
+                                                : state.blend_equation_rgb;
+            const auto src = source[channel] * (*source_factor)[channel];
+            const auto dst =
                 destination[channel] * (*destination_factor)[channel];
+            switch (equation) {
+            case gles_abi::func_subtract:
+                result[channel] = src - dst;
+                break;
+            case gles_abi::func_reverse_subtract:
+                result[channel] = dst - src;
+                break;
+            default:
+                result[channel] = src + dst;
+                break;
+            }
         }
         return pack_color(result);
     }

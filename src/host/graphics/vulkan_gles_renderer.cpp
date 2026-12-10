@@ -334,12 +334,26 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::uint32_t depth_function { };
         bool depth_write { };
         bool straight_source_over { };
+        VkBlendOp color_blend_op { VK_BLEND_OP_ADD };
+        VkBlendOp alpha_blend_op { VK_BLEND_OP_ADD };
 
         auto operator<=>(const PipelineKey&) const = default;
     };
 
     constexpr std::uint32_t constant_alpha_blend_factor = 0x8003U;
     constexpr std::uint32_t one_minus_constant_alpha_blend_factor = 0x8004U;
+
+    VkBlendOp blend_op(std::uint32_t equation)
+    {
+        switch (equation) {
+        case gles_abi::func_subtract:
+            return VK_BLEND_OP_SUBTRACT;
+        case gles_abi::func_reverse_subtract:
+            return VK_BLEND_OP_REVERSE_SUBTRACT;
+        default:
+            return VK_BLEND_OP_ADD;
+        }
+    }
 
     VkBlendFactor alpha_blend_factor(VkBlendFactor factor)
     {
@@ -2841,13 +2855,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             key.blend_enabled ? *source : VK_BLEND_FACTOR_ONE;
         blend.dstColorBlendFactor =
             key.blend_enabled ? *destination : VK_BLEND_FACTOR_ZERO;
-        blend.colorBlendOp = VK_BLEND_OP_ADD;
+        blend.colorBlendOp = key.color_blend_op;
         blend.srcAlphaBlendFactor = key.straight_source_over
             ? VK_BLEND_FACTOR_ONE
             : alpha_blend_factor(blend.srcColorBlendFactor);
         blend.dstAlphaBlendFactor =
             alpha_blend_factor(blend.dstColorBlendFactor);
-        blend.alphaBlendOp = VK_BLEND_OP_ADD;
+        blend.alphaBlendOp = key.alpha_blend_op;
         blend.colorWriteMask = 0;
         if ((key.color_mask & 0x01U) != 0) {
             blend.colorWriteMask |= VK_COLOR_COMPONENT_R_BIT;
@@ -5576,9 +5590,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         pipeline_key.blend_enabled = state.blend_enabled;
         pipeline_key.blend_source = state.blend_source;
         pipeline_key.blend_destination = state.blend_destination;
+        if (state.blend_enabled) {
+            pipeline_key.color_blend_op = blend_op(state.blend_equation_rgb);
+            pipeline_key.alpha_blend_op = blend_op(state.blend_equation_alpha);
+        }
         pipeline_key.straight_source_over =
             state.blend_enabled &&
             (blend_to_premultiplied || state.render_target_premultiplied) &&
+            pipeline_key.color_blend_op == VK_BLEND_OP_ADD &&
+            pipeline_key.alpha_blend_op == VK_BLEND_OP_ADD &&
             state.blend_source == gles_abi::source_alpha &&
             state.blend_destination == gles_abi::one_minus_source_alpha;
         if (state.depth.test && state.depth.attachment) {

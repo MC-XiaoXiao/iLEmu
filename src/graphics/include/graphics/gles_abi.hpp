@@ -138,6 +138,8 @@ inline constexpr std::uint32_t alpha_test = 0x0bc0U;
 inline constexpr std::uint32_t alpha_test_function = 0x0bc1U;
 inline constexpr std::uint32_t alpha_test_reference = 0x0bc2U;
 inline constexpr std::uint32_t blend = 0x0be2U;
+inline constexpr std::uint32_t blend_equation_rgb = 0x8009U;
+inline constexpr std::uint32_t blend_equation_alpha = 0x883dU;
 inline constexpr std::uint32_t cull_face = 0x0b44U;
 inline constexpr std::uint32_t scissor_test = 0x0c11U;
 
@@ -182,6 +184,9 @@ inline constexpr std::uint32_t one_minus_destination_alpha = 0x0305U;
 inline constexpr std::uint32_t destination_color = 0x0306U;
 inline constexpr std::uint32_t one_minus_destination_color = 0x0307U;
 inline constexpr std::uint32_t source_alpha_saturate = 0x0308U;
+inline constexpr std::uint32_t func_add = 0x8006U;
+inline constexpr std::uint32_t func_subtract = 0x800aU;
+inline constexpr std::uint32_t func_reverse_subtract = 0x800bU;
 
 inline constexpr std::uint32_t clockwise = 0x0900U;
 inline constexpr std::uint32_t counter_clockwise = 0x0901U;

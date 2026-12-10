@@ -577,6 +577,8 @@ namespace {
                 state.scissor_box[2], state.scissor_box[3]);
             set_enabled(GL_BLEND, state.blend_enabled);
             glBlendFunc(state.blend_source, state.blend_destination);
+            glBlendEquationSeparate(
+                state.blend_equation_rgb, state.blend_equation_alpha);
             set_enabled(GL_CULL_FACE, state.cull_enabled);
             glCullFace(state.cull_mode);
             glFrontFace(state.front_face);
