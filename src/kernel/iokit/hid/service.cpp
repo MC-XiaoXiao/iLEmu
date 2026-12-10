@@ -569,13 +569,22 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     if (!is_hid_connection_locked(state, process, connection_object))
         return std::nullopt;
 
-    const auto& service = state.iokit_services.at(
-        state.iokit_connections.at(connection_object).service_port);
+    const auto service_port =
+        state.iokit_connections.at(connection_object).service_port;
+    const auto& service = state.iokit_services.at(service_port);
     if (service.user_client_kind ==
         KernelSharedState::IOKitUserClientKind::HidEventService) {
         if (selector == 0U || selector == 1U) {
-            state.iokit_hid_connections[connection_object].started =
-                selector == 0U;
+            const bool started = selector == 0U;
+            state.iokit_hid_connections[connection_object].started = started;
+            if (state.darwin_version == DarwinGeneration::IphoneOs1 &&
+                service_port == state.ambient_light_hid_service) {
+                // The legacy HID session opens/closes the ALS user client
+                // and sets ReportInterval, without IOHIDALSContinuousMode.
+                state.ambient_light_input.set_continuous(
+                    started, state.clock.now());
+                state.note_kernel_event_transition();
+            }
             return MethodResult { iokit_abi::success, { }, { } };
         }
         return MethodResult { iokit_abi::unsupported, { }, { } };

@@ -63,6 +63,8 @@ namespace {
     };
 
     constexpr auto create_event = "_IOHIDEventCreate";
+    constexpr auto create_legacy_ambient_light =
+        "_IOHIDEventCreateAmbientLightSensorEvent";
     constexpr auto set_float = "_IOHIDEventSetFloatValue";
     constexpr auto dispatch_service = "___IOHIDServiceEventCallback";
     constexpr auto copy_service = "_IOHIDEventSystemCopyService";
@@ -163,7 +165,9 @@ namespace {
                           ? Step::Keyboard
                       : std::holds_alternative<HidEventQueue::AmbientLight>(
                             event.input)
-                          ? Step::AmbientLight
+                          ? (digitizer_abi == DarwinGeneration::IphoneOs1
+                                    ? Step::LegacyAmbientLight
+                                    : Step::AmbientLight)
                           : Step::Accelerometer }
         {
         }
@@ -183,10 +187,13 @@ namespace {
 
         bool start(UserlandHleRegistry& registry, std::size_t processor)
         {
+            const auto sensor_constructor = step_ == Step::LegacyAmbientLight
+                ? create_legacy_ambient_light
+                : create_event;
             return registry.queue_guest_function(
                 step_ == Step::Hand       ? create_digitizer
                 : step_ == Step::Keyboard ? create_keyboard
-                                          : create_event,
+                                          : sensor_constructor,
                 processor,
                 [self = shared_from_this()](
                     UserlandHleCall& call) { self->setup(call); },
@@ -204,6 +211,7 @@ namespace {
 
         enum class Step {
             AmbientLight,
+            LegacyAmbientLight,
             SerializeReport,
             ReportLength,
             ReportBytes,
@@ -237,6 +245,19 @@ namespace {
         {
             auto& r = call.cpu().registers();
             switch (step_) {
+            case Step::LegacyAmbientLight: {
+                // The 1.x constructor emits event type 11 with integer
+                // illuminance. Its ARM ABI packs time in r1/r2.
+                const auto lux =
+                    std::get<HidEventQueue::AmbientLight>(event_.input).lux;
+                r[13] -= 16U;
+                r[0] = 0U;
+                r[1] = static_cast<std::uint32_t>(event_.timestamp);
+                r[2] = static_cast<std::uint32_t>(event_.timestamp >> 32U);
+                r[3] = std::bit_cast<std::uint32_t>(static_cast<float>(lux));
+                static_cast<void>(call.memory().write32(r[13], 0U));
+                break;
+            }
             case Step::AmbientLight:
             case Step::Accelerometer:
                 // Let the firmware select its complete event data size. The
@@ -418,6 +439,7 @@ namespace {
         {
             const char* symbol = nullptr;
             switch (step_) {
+            case Step::LegacyAmbientLight:
             case Step::AmbientLight:
             case Step::Accelerometer:
                 root_event_ = call.argument(0);
@@ -425,8 +447,13 @@ namespace {
                     completion_(handed_off_);
                     return;
                 }
-                step_ = Step::AccelerationAxis;
-                symbol = set_float;
+                if (step_ == Step::LegacyAmbientLight) {
+                    step_ = Step::SerializeReport;
+                    symbol = "_IOHIDEventCreateData";
+                } else {
+                    step_ = Step::AccelerationAxis;
+                    symbol = set_float;
+                }
                 break;
             case Step::SerializeReport:
                 report_data_ = call.argument(0);

@@ -82,7 +82,11 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry)
                     completed.symbol_address("_IOHIDEventCreate") &&
                     completed.symbol_address("_IOHIDEventSetFloatValue"))
                     accelerometer_.start(state_->clock.now());
-                if (completed.symbol_address("_IOHIDEventCreate")) {
+                const auto ambient_light_constructor =
+                    state_->darwin_version == DarwinGeneration::IphoneOs1
+                    ? "_IOHIDEventCreateAmbientLightSensorEvent"
+                    : "_IOHIDEventCreate";
+                if (completed.symbol_address(ambient_light_constructor)) {
                     state_->ambient_light_input.open(state_->clock.now());
                 }
                 state_->note_kernel_event_transition();
@@ -178,7 +182,8 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry)
              "__IOHIDEventSystemDispatchEvent",
             "___IOHIDEventSystemEventCallback",
             "_IOHIDEventCreateAccelerometerEvent", "_IOHIDEventCreate",
-             "_IOHIDEventSetFloatValue", "_IOHIDEventCreateData",
+            "_IOHIDEventSetFloatValue", "_IOHIDEventCreateData",
+            "_IOHIDEventCreateAmbientLightSensorEvent",
              "_IOHIDEventSetSenderID", "_IOHIDEventCreateTranslationEvent",
             "_IOHIDEventSystemCopyService", "___IOHIDServiceEventCallback",
             "_IOHIDEventSystemConnectionDispatchEvent" }) {
