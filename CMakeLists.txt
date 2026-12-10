@@ -4,7 +4,7 @@
 
 cmake_minimum_required(VERSION 3.24)
 
-project(iLEmu VERSION 0.2.0 LANGUAGES C CXX)
+project(iLEmu VERSION 0.3.0 LANGUAGES C CXX)
 
 set(_ilemu_build_user "$ENV{USER}")
 if(_ilemu_build_user STREQUAL "")
