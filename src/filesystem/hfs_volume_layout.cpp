@@ -8,9 +8,12 @@
 #include "filesystem/hfs_volume_layout.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <openssl/evp.h>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -24,6 +27,34 @@ namespace {
     constexpr std::uint32_t mount_no_devices = 0x00000010U;
     constexpr std::uint32_t mount_local = 0x00001000U;
     constexpr std::uint32_t mount_rootfs = 0x00004000U;
+
+    std::string_view device_name(std::string_view device)
+    {
+        if (device.starts_with("/dev/"))
+            device.remove_prefix(5);
+        if (device.starts_with("rdisk"))
+            device.remove_prefix(1);
+        return device;
+    }
+
+    std::optional<std::uint32_t> existing_disk_minor(std::string_view device)
+    {
+        device = device_name(device);
+        constexpr std::string_view prefix { "disk0s" };
+        if (!device.starts_with(prefix))
+            return std::nullopt;
+        device.remove_prefix(prefix.size());
+        if (device.empty())
+            return std::nullopt;
+        std::uint32_t minor = 0;
+        const auto parsed = std::from_chars(device.data(),
+            device.data() + device.size(), minor);
+        if (parsed.ec != std::errc { } ||
+            parsed.ptr != device.data() + device.size() || minor == 0U ||
+            minor > 0x00ff'ffffU)
+            return std::nullopt;
+        return minor;
+    }
 
     std::array<std::byte, 16> volume_uuid(std::span<const std::byte> identifier)
     {
@@ -225,7 +256,30 @@ VolumeLayout::VolumeLayout(
             data_volume(std::move(source), std::move(mount_point), options,
                 rootfs, storage_bytes, volumes_->front().total_blocks));
     }
+    // Reserve the existing virtual disk minors before assigning additional
+    // device names. Composite names must not collide with a later disk0sN,
+    // and raw/block aliases of one device must retain the same identity.
+    std::map<std::string, std::uint32_t> device_minors;
+    std::set<std::uint32_t> used_minors;
+    for (const auto& volume : *volumes_) {
+        if (const auto minor = existing_disk_minor(volume.mounted_device)) {
+            device_minors.emplace(device_name(volume.mounted_device), *minor);
+            used_minors.emplace(*minor);
+        }
+    }
+    std::uint32_t next_minor = 1;
     for (auto& volume : *volumes_) {
+        auto key = std::string { device_name(volume.mounted_device) };
+        if (key.empty())
+            key = volume.mount_point;
+        auto found = device_minors.find(key);
+        if (found == device_minors.end()) {
+            while (used_minors.contains(next_minor))
+                ++next_minor;
+            found = device_minors.emplace(key, next_minor).first;
+            used_minors.emplace(next_minor++);
+        }
+        volume.device_number = (disk_device_major << 24U) | found->second;
         if (volume.mount_point != "/" || !has_header) {
             const auto identity = rootfs.generic_string() + volume.mount_point;
             const auto hash = volume_uuid(std::as_bytes(std::span { identity }));
@@ -317,9 +371,28 @@ const VolumeMetadata& VolumeLayout::for_guest_path(std::string_view path) const
 const VolumeMetadata& VolumeLayout::for_mounted_device(
     std::string_view device) const
 {
-    const auto found = std::ranges::find_if(*volumes_,
-        [&](const auto& volume) { return volume.mounted_device == device; });
-    return for_guest_path(found == volumes_->end() ? "/" : found->mount_point);
+    const auto* found = find_device(device);
+    return for_guest_path(found ? found->mount_point : "/");
+}
+
+const VolumeMetadata* VolumeLayout::find_device(std::string_view device) const
+{
+    if (!device.starts_with("/dev/"))
+        return nullptr;
+    const auto name = device_name(device);
+    const auto found = std::ranges::find_if(*volumes_, [&](const auto& volume) {
+        return device_name(volume.mounted_device) == name;
+    });
+    return found == volumes_->end() ? nullptr : &*found;
+}
+
+const VolumeMetadata* VolumeLayout::find_filesystem(
+    std::uint32_t device, std::uint32_t type) const
+{
+    const auto found = std::ranges::find_if(*volumes_, [&](const auto& volume) {
+        return volume.device_number == device && volume.filesystem_type == type;
+    });
+    return found == volumes_->end() ? nullptr : &*found;
 }
 
 bool VolumeLayout::is_mount_root(std::string_view path) const

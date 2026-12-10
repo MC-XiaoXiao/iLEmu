@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "../support.hpp"
 #include "kernel/kernel.hpp"
+#include "mounted_volume.hpp"
 #include "foundation/performance.hpp"
 #include <algorithm>
 #include <chrono>
@@ -87,8 +88,6 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
         }
         const auto options = registers[4];
         const auto follow = (options & 1U) == 0U;
-        const auto volume = hfs_volumes_.for_guest_path(*path);
-        const auto mount_root = hfs_volumes_.is_mount_root(*path);
         operation->host_call = [work, root, directory, path = *path, provider,
                                   follow, request] {
             work->started_ns = steady_nanoseconds();
@@ -99,31 +98,47 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
             work->error = work->metadata ? 0U : 2U;
             work->elapsed_ns = steady_nanoseconds() - work->started_ns;
         };
-        operation->host_complete = [work, state, root, request, options, volume,
-                                      mount_root, address = registers[2], capacity = registers[3], report](
+        operation->host_complete = [work, state, root, request, options,
+                                      volumes = hfs_volumes_.snapshot(),
+                                      address = registers[2], capacity = registers[3], report](
                                       FileIoOperation& result, AddressSpace* memory) {
             report();
             result.error = work->error;
             if (result.error || !memory)
                 return true;
             auto metadata = *work->metadata;
+            const hfs::VolumeMetadata* selected_volume = nullptr;
             {
                 const std::lock_guard lock { state->filesystem_mutex };
+                selected_volume = &kernel_bsd::mounted_volume_for_host_path(
+                    volumes, root, state->mounts, work->path);
+                kernel_bsd::set_volume_identity(metadata, *selected_volume);
                 const auto update = state->hfs_metadata_overrides.find(metadata.host_identity);
                 if (update != state->hfs_metadata_overrides.end())
                     hfs::MetadataProvider::apply_override(metadata, update->second);
             }
-            if (request.volume != 0U && !mount_root) {
+            const auto& volume = *selected_volume;
+            const auto guest = (std::filesystem::path { "/" } /
+                work->path.lexically_relative(root)).lexically_normal().generic_string();
+            const auto mount_root = std::ranges::find_if(state->mounts,
+                [&](const auto& mount) { return mount.path == guest; });
+            if (request.volume != 0U && mount_root == state->mounts.end()) {
                 result.error = bsd_support::invalid_argument;
                 return true;
             }
-            const auto guest = (std::filesystem::path { "/" } /
-                work->path.lexically_relative(root)).lexically_normal().generic_string();
-            auto bytes = request.volume != 0U
-                ? hfs::MetadataProvider::pack_volume_attributes(metadata, volume, request)
-                : (request.common & hfs::attribute::common_returned_attributes) != 0U
+            std::vector<std::byte> bytes;
+            if (request.volume != 0U) {
+                auto mounted_volume = volumes.for_guest_path(volume.mount_point);
+                mounted_volume.mount_point = mount_root->path;
+                if (!mount_root->source.empty())
+                    mounted_volume.mounted_device = mount_root->source;
+                bytes = hfs::MetadataProvider::pack_volume_attributes(
+                    metadata, mounted_volume, request);
+            } else {
+                bytes = (request.common & hfs::attribute::common_returned_attributes) != 0U
                     ? hfs::MetadataProvider::pack_returned_attributes(metadata, request, guest, (options & 8U) != 0U)
                     : hfs::MetadataProvider::pack_attributes(metadata, request, guest);
+            }
             const auto full_size = static_cast<std::uint32_t>(bytes.size());
             if (bytes.size() > capacity)
                 bytes.resize(capacity);

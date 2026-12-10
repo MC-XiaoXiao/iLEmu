@@ -25,7 +25,11 @@ namespace ilemu::hfs {
 
 inline constexpr std::string_view resource_sidecar_suffix { ".ilemu-rsrc" };
 inline constexpr std::uint32_t allocation_block_size = 4096;
-inline constexpr std::uint32_t filesystem_identifier = 1;
+// dev_t uses the same virtual disk major as /dev/disk0sN. A mounted HFS
+// filesystem's fsid is { device_number, filesystem_type } on both ARM ABIs.
+inline constexpr std::uint32_t disk_device_major = 14;
+inline constexpr std::uint32_t filesystem_identifier =
+    (disk_device_major << 24U) | 1U;
 
 namespace attribute {
     inline constexpr std::uint32_t common_name = 0x00000001U;
@@ -118,6 +122,8 @@ struct Metadata {
     // external atomic save may copy a CNID xattr onto a different host inode.
     HostIdentity host_identity { };
     std::filesystem::path host_path;
+    std::uint32_t device_number { filesystem_identifier };
+    std::uint32_t filesystem_type { 17 };
     int host_descriptor { -1 }; // Borrowed for the duration of a VFS operation.
     Timestamp host_modification_time;
     Timestamp host_change_time;
@@ -191,6 +197,7 @@ struct VolumeMetadata {
     std::string name { "Heavenly1A543a.UserBundle" };
     std::string mount_point { "/" };
     std::string mounted_device { "/dev/disk0s1" };
+    std::uint32_t device_number { filesystem_identifier };
     std::uint32_t filesystem_type { 17 };
     std::uint32_t signature { 0x4858 }; // kHFSXSigWord, "HX"
     std::uint32_t version { 5 };

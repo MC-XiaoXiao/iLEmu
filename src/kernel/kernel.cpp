@@ -20,6 +20,7 @@
 #include "device_state/darwin_kernel_identity.hpp"
 #include "foundation/rootfs_path_resolver.hpp"
 #include "bsd/support.hpp"
+#include "bsd/filesystem/mounted_volume.hpp"
 
 #include "storage/app_support_hle.hpp"
 #include "bluetooth/bluetooth_manager_hle.hpp"
@@ -104,9 +105,6 @@ namespace {
     constexpr std::uint32_t ebadf = 9;
     constexpr std::uint32_t efault = 14;
     constexpr std::uint32_t virtual_disk_major = 14;
-    constexpr std::uint32_t root_disk_minor = 1;
-    constexpr std::uint32_t root_disk_device =
-        (virtual_disk_major << 24U) | root_disk_minor;
     // 32-bit ARM XNU's VM_MAX_ADDRESS is 0x80000000. Cache fast traps validate
     // the exclusive end of the range against that user/kernel boundary before
     // touching the cache; keep the check in 64-bit arithmetic so host-side
@@ -4225,7 +4223,7 @@ bool CompatibilityKernel::write_guest_stat(std::uint32_t address,
         }
     };
 
-    put32(0, root_disk_device); // st_dev
+    put32(0, metadata.device_number); // st_dev
     put32(4, metadata.permanent_id); // st_ino
     put16(8, static_cast<std::uint16_t>(metadata.mode)); // st_mode
     put16(10, static_cast<std::uint16_t>(std::min(metadata.link_count,
@@ -4338,7 +4336,7 @@ bool CompatibilityKernel::write_guest_stat64(std::uint32_t address,
     };
 
 
-    put32(0, root_disk_device); // st_dev
+    put32(0, metadata.device_number); // st_dev
     put16(4, static_cast<std::uint16_t>(metadata.mode)); // st_mode
     put16(6, static_cast<std::uint16_t>(std::min(metadata.link_count,
                  static_cast<std::uint32_t>(
@@ -4416,7 +4414,8 @@ bool CompatibilityKernel::write_guest_statfs(
     put32(20, volume.free_blocks);
     put32(24, 0xffff'ffffU); // HFS reports no practical inode ceiling
     put32(28, 0xffff'ffffU - volume.next_catalog_id);
-    put32(32, 1); // fsid[0]
+    put32(32, volume.device_number); // fsid[0]
+    put32(36, volume.filesystem_type); // fsid[1]
     put32(48, volume.mount_flags);
     put_string(60, 15, "hfs");
     put_string(75, 90, volume.mount_point);
@@ -4458,7 +4457,8 @@ bool CompatibilityKernel::write_guest_statfs64(
     put64(24, volume.free_blocks);
     put64(32, 0xffff'ffffULL); // HFS reports no practical inode ceiling
     put64(40, 0xffff'ffffULL - volume.next_catalog_id);
-    put32(48, 1); // fsid[0]
+    put32(48, volume.device_number); // fsid[0]
+    put32(52, volume.filesystem_type); // fsid[1]
     put32(56, 0); // owner
     put32(60, volume.filesystem_type);
     put32(64, volume.mount_flags);
@@ -4487,6 +4487,9 @@ std::optional<hfs::Metadata> CompatibilityKernel::query_hfs_metadata(
     if (!metadata)
         return std::nullopt;
     const std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
+    kernel_bsd::set_volume_identity(*metadata,
+        kernel_bsd::mounted_volume_for_host_path(
+            hfs_volumes_, rootfs_, shared_state_->mounts, metadata->host_path));
     if (const auto override =
             shared_state_->hfs_metadata_overrides.find(metadata->host_identity);
         override != shared_state_->hfs_metadata_overrides.end()) {

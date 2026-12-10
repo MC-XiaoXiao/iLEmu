@@ -38,6 +38,9 @@ public:
         const std::filesystem::path& path) const;
     [[nodiscard]] const VolumeMetadata& for_mounted_device(
         std::string_view device) const;
+    [[nodiscard]] const VolumeMetadata* find_device(std::string_view device) const;
+    [[nodiscard]] const VolumeMetadata* find_filesystem(
+        std::uint32_t device, std::uint32_t type) const;
     [[nodiscard]] bool is_mount_root(std::string_view path) const;
     // Host namespace work keeps its own volume records while sharing the
     // quota ledger, whose updates are serialized internally.

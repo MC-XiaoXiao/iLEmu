@@ -9,6 +9,7 @@
 
 #include "kernel/kernel.hpp"
 #include "filesystem/hfs_path_configuration.hpp"
+#include "filesystem/mounted_volume.hpp"
 
 #include "kernel/baseband_device.hpp"
 #include "kernel/darwin_abi.hpp"
@@ -178,8 +179,22 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             host_path.lexically_normal() != rootfs_.lexically_normal()) {
             return hfs_volumes_.for_guest_path("/");
         }
-        return hfs_volumes_.for_guest_path(
-            (std::filesystem::path { "/" } / relative).generic_string());
+        const auto& volume = kernel_bsd::mounted_volume_for_host_path(
+            hfs_volumes_, rootfs_, shared_state_->mounts, host_path);
+        return hfs_volumes_.for_guest_path(volume.mount_point);
+    };
+    const auto volume_for_open_descriptor = [&](std::uint32_t descriptor)
+        -> const hfs::VolumeMetadata& {
+        const auto opened = regular_file_open_descriptions_.find(descriptor);
+        if (opened != regular_file_open_descriptions_.end()) {
+            if (const auto* volume = hfs_volumes_.find_filesystem(
+                    opened->second->device_number(),
+                    opened->second->filesystem_type()))
+                return hfs_volumes_.for_guest_path(volume->mount_point);
+        }
+        const auto file = file_descriptors_.find(descriptor);
+        return file == file_descriptors_.end() ? hfs_volumes_.for_guest_path("/")
+            : volume_for_descriptor_path(file->second);
     };
     const auto reject_unavailable_baseband = [&](std::string_view path) {
         if (!bsd::baseband_device::is_path(path) ||
@@ -221,14 +236,16 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, darwin::error::invalid_argument);
             return;
         }
-        if (*fsid != hfs::filesystem_identifier) {
+        if (!kernel_bsd::mounted_volume_for_filesystem_id(
+                hfs_volumes_, shared_state_->mounts, *fsid, *fsid_type)) {
             bsd_error(cpu, 45U); // ENOTSUP: no matching mounted filesystem
             return;
         }
         const auto object_id = static_cast<std::uint64_t>(registers[3]) |
             (static_cast<std::uint64_t>(registers[4]) << 32U);
         const auto host = hfs_metadata_.path_for_catalog_id(object_id);
-        if (!host) {
+        if (!host || !kernel_bsd::matches_filesystem_id(
+                volume_for_descriptor_path(*host), *fsid, *fsid_type)) {
             bsd_error(cpu, 2U);
             return;
         }
@@ -403,9 +420,11 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 bsd_error(cpu, darwin::error::bad_address);
                 return;
             }
-            const auto host = *fsid == hfs::filesystem_identifier
+            const auto host = kernel_bsd::mounted_volume_for_filesystem_id(
+                hfs_volumes_, shared_state_->mounts, *fsid, *fsid_type)
                 ? hfs_metadata_.path_for_catalog_id(*object) : std::nullopt;
-            if (!host) {
+            if (!host || !kernel_bsd::matches_filesystem_id(
+                    volume_for_descriptor_path(*host), *fsid, *fsid_type)) {
                 bsd_error(cpu, darwin::error::no_entry);
                 return;
             }
@@ -557,10 +576,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_success(cpu, *fd);
             return;
         }
-        if (*path == "/dev/disk0s1" || *path == "/dev/disk0s2" ||
-            *path == "/dev/rdisk0s1" || *path == "/dev/rdisk0s2") {
-            const auto device = std::string { "/dev/disk0s" } + path->back();
-            const auto& volume = hfs_volumes_.for_mounted_device(device);
+        if (const auto* device = hfs_volumes_.find_device(*path)) {
+            const auto& volume = *device;
             const auto backing = rootfs_ /
                 std::filesystem::path { volume.mount_point }.relative_path();
             std::error_code backing_error;
@@ -577,7 +594,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             file_offsets_.emplace(*fd, 0);
             file_status_flags_[*fd] = file_flags.status(flags, true);
             descriptor_flags_[*fd] = file_flags.descriptor(flags);
-            const auto minor = path->ends_with("s1") ? 1U : 2U;
+            const auto minor = volume.device_number & 0x00ff'ffffU;
             virtual_block_descriptors_.emplace(
                 *fd, std::pair { minor, path->starts_with("/dev/rdisk") });
             bsd_success(cpu, *fd);
@@ -726,8 +743,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         const auto capacity = registers[1] / guest_statfs_size;
         const auto count = std::min(capacity, mount_count);
         for (std::uint32_t index = 0; index < count; ++index) {
-            const auto& volume =
-                hfs_volumes_.for_guest_path(shared_state_->mounts[index].path);
+            const auto& mount = shared_state_->mounts[index];
+            const auto* source = hfs_volumes_.find_device(mount.source);
+            auto volume = hfs_volumes_.for_guest_path(
+                source ? source->mount_point : mount.path);
+            volume.mount_point = mount.path;
+            if (!mount.source.empty())
+                volume.mounted_device = mount.source;
             if (!write_guest_statfs(
                     registers[0] + index * guest_statfs_size, volume)) {
                 bsd_error(cpu, bsd_support::bad_address);
@@ -755,9 +777,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         if (*path == "/dev/console" || *path == "/dev/random" ||
             *path == "/dev/urandom" || *path == "/dev/srandom" ||
-            bsd::null_device::is_path(*path) || *path == "/dev/disk0s1" ||
-            *path == "/dev/disk0s2" || *path == "/dev/rdisk0s1" ||
-            *path == "/dev/rdisk0s2" ||
+            bsd::null_device::is_path(*path) || hfs_volumes_.find_device(*path) ||
             *path == darwin::network::apple80211_driver::event_device_path ||
             darwin::packet_filter::minor_for_path(*path) ||
             (bsd::baseband_device::is_path(*path) &&
@@ -1013,11 +1033,12 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         std::error_code error;
-        if (!std::filesystem::exists(resolve_guest_path(cpu, *path), error)) {
+        const auto host = resolve_guest_path(cpu, *path);
+        if (!std::filesystem::exists(host, error)) {
             bsd_error(cpu, 2); // ENOENT
             return;
         }
-        const auto& volume = hfs_volumes_.for_guest_path(*path);
+        const auto& volume = volume_for_descriptor_path(host);
         if (!write_guest_statfs(registers[1], volume)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
@@ -1031,7 +1052,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
-        const auto& volume = hfs_volumes_.for_guest_path(*path);
+        const auto host = resolve_guest_path(cpu, *path);
+        const auto& volume = volume_for_descriptor_path(host);
         output_.write(
             "[vfs] statfs64 " + *path + " volume=" + volume.mount_point +
             " free-blocks=" + std::to_string(volume.free_blocks) + "\n");
@@ -1039,11 +1061,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         const auto virtual_path =
             virtual_character_path_minor(*path, shared_state_->sensors &&
                 shared_state_->sensors->available(MotionSensor::MagneticField)) ||
-            darwin::bpf::device_minor(*path) || *path == "/dev/disk0s1" ||
-            *path == "/dev/disk0s2" || *path == "/dev/rdisk0s1" ||
-            *path == "/dev/rdisk0s2";
+            darwin::bpf::device_minor(*path) || hfs_volumes_.find_device(*path);
         if (!virtual_path &&
-            !std::filesystem::exists(resolve_guest_path(cpu, *path), error)) {
+            !std::filesystem::exists(host, error)) {
             bsd_error(cpu, darwin::error::no_entry);
             return;
         }
@@ -1125,10 +1145,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
+        const auto resolved_path = (std::filesystem::path { "/" } /
+            resolve_guest_path(cpu, *path).lexically_relative(rootfs_))
+            .lexically_normal().generic_string();
         const auto found = std::find_if(shared_state_->mounts.begin(),
             shared_state_->mounts.end(),
             [&](const KernelSharedState::MountEntry& mount) {
-                return mount.path == *path;
+                return mount.path == resolved_path;
             });
         if (found == shared_state_->mounts.end() || found->path == "/") {
             bsd_error(cpu, found == shared_state_->mounts.end() ? 22U : 16U);
@@ -1145,9 +1168,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::bad_address);
             return;
         }
+        const auto host = resolve_guest_path(cpu, *path);
         std::error_code path_error;
-        if (!std::filesystem::is_directory(
-                resolve_guest_path(cpu, *path), path_error)) {
+        if (!std::filesystem::is_directory(host, path_error)) {
             bsd_error(cpu, path_error ? 2U : 20U);
             return;
         }
@@ -1158,12 +1181,14 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 source = memory_.read_c_string(*source_pointer).value_or("");
             }
         }
+        const auto resolved_path = (std::filesystem::path { "/" } /
+            host.lexically_relative(rootfs_)).lexically_normal().generic_string();
         const auto existing = std::find_if(shared_state_->mounts.begin(),
             shared_state_->mounts.end(),
             [&](const KernelSharedState::MountEntry& mount) {
-                return mount.path == *path;
+                return mount.path == resolved_path;
             });
-        const KernelSharedState::MountEntry entry { *type, *path, source,
+        const KernelSharedState::MountEntry entry { *type, resolved_path, source,
             registers[2] };
         if (existing == shared_state_->mounts.end())
             shared_state_->mounts.push_back(entry);
@@ -1178,11 +1203,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         if (!file_descriptors_.contains(registers[0]) &&
             !virtual_descriptors_.contains(registers[0]) && registers[0] > 2) {
             bsd_error(cpu, bsd_support::bad_file_descriptor);
-        } else if (const auto descriptor = file_descriptors_.find(registers[0]);
-            !write_guest_statfs(registers[1],
-                descriptor == file_descriptors_.end()
-                    ? hfs_volumes_.for_guest_path("/")
-                    : volume_for_descriptor_path(descriptor->second))) {
+        } else if (!write_guest_statfs(registers[1],
+                volume_for_open_descriptor(registers[0]))) {
             bsd_error(cpu, bsd_support::bad_address);
         } else {
             bsd_success(cpu, 0);
@@ -1201,10 +1223,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, bsd_support::bad_file_descriptor);
             return;
         }
-        const auto file = file_descriptors_.find(descriptor);
-        const auto& volume = file == file_descriptors_.end()
-                                 ? hfs_volumes_.for_guest_path("/")
-                                 : volume_for_descriptor_path(file->second);
+        const auto& volume = volume_for_open_descriptor(descriptor);
         if (!write_guest_statfs64(registers[1], volume)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
@@ -1223,8 +1242,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         const auto capacity = registers[1] / guest_statfs64_size;
         const auto count = std::min(capacity, mount_count);
         for (std::uint32_t index = 0; index < count; ++index) {
-            const auto& volume =
-                hfs_volumes_.for_guest_path(shared_state_->mounts[index].path);
+            const auto& mount = shared_state_->mounts[index];
+            const auto* source = hfs_volumes_.find_device(mount.source);
+            auto volume = hfs_volumes_.for_guest_path(
+                source ? source->mount_point : mount.path);
+            volume.mount_point = mount.path;
+            if (!mount.source.empty())
+                volume.mounted_device = mount.source;
             if (!write_guest_statfs64(
                     registers[0] + index * guest_statfs64_size, volume)) {
                 bsd_error(cpu, bsd_support::bad_address);
@@ -2020,9 +2044,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             }
             return;
         }
-        if (*path == "/dev/disk0s1" || *path == "/dev/disk0s2" ||
-            *path == "/dev/rdisk0s1" || *path == "/dev/rdisk0s2") {
-            const auto minor = path->ends_with("s1") ? 1U : 2U;
+        if (const auto* device = hfs_volumes_.find_device(*path)) {
+            const auto minor = device->device_number & 0x00ff'ffffU;
             if (!write_guest_device_stat64(
                 stat_address, minor, path->starts_with("/dev/rdisk"))) {
                 bsd_error(cpu, bsd_support::bad_address);
@@ -2116,9 +2139,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         const auto description =
             ensure_regular_file_open_description(descriptor);
-        const auto metadata = query_hfs_metadata(found->second, true, false,
+        auto metadata = query_hfs_metadata(found->second, true, false,
             description ? description->host_descriptor() : -1,
             hfs::MetadataQueryFields::Stat);
+        if (metadata && description && description->device_number() != 0U) {
+            metadata->device_number = description->device_number();
+            metadata->filesystem_type = description->filesystem_type();
+        }
         if (!metadata || !write_guest_stat64(registers[1], *metadata)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;
@@ -2172,9 +2199,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             }
             return;
         }
-        if (*path == "/dev/disk0s1" || *path == "/dev/disk0s2" ||
-            *path == "/dev/rdisk0s1" || *path == "/dev/rdisk0s2") {
-            const auto minor = path->ends_with("s1") ? 1U : 2U;
+        if (const auto* device = hfs_volumes_.find_device(*path)) {
+            const auto minor = device->device_number & 0x00ff'ffffU;
             if (!write_guest_device_stat(
                     registers[1], minor, path->starts_with("/dev/rdisk"))) {
                 bsd_error(cpu, bsd_support::bad_address);
@@ -2254,9 +2280,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         const auto description =
             ensure_regular_file_open_description(descriptor);
-        const auto metadata = query_hfs_metadata(found->second, true, false,
+        auto metadata = query_hfs_metadata(found->second, true, false,
             description ? description->host_descriptor() : -1,
             hfs::MetadataQueryFields::Stat);
+        if (metadata && description && description->device_number() != 0U) {
+            metadata->device_number = description->device_number();
+            metadata->filesystem_type = description->filesystem_type();
+        }
         if (!metadata || !write_guest_stat(registers[1], *metadata)) {
             bsd_error(cpu, bsd_support::bad_address);
             return;

@@ -35,7 +35,6 @@ namespace {
     constexpr std::uint32_t hfs_root_parent_id = 1;
     constexpr std::uint32_t first_user_catalog_id = 16;
     constexpr std::uint32_t hfs_vnode_tag = 16;
-    constexpr std::uint32_t hfs_device = filesystem_identifier;
     constexpr std::uint32_t hfs_block_size = allocation_block_size;
 
     std::optional<std::vector<std::byte>> read_xattr(
@@ -636,10 +635,10 @@ std::vector<std::byte> MetadataProvider::pack_attributes(
         word(static_cast<std::uint32_t>(metadata.name.size() + 1U));
     }
     if (request.common & common_device)
-        word(hfs_device);
+        word(metadata.device_number);
     if (request.common & common_fsid) {
-        word(hfs_device);
-        word(0);
+        word(metadata.device_number);
+        word(metadata.filesystem_type);
     }
     if (request.common & common_object_type)
         word(metadata.object_type);
@@ -793,9 +792,9 @@ std::vector<std::byte> MetadataProvider::pack_volume_attributes(
     if (request.common & common_name)
         string(volume.name);
     if (request.common & common_device)
-        word(hfs_device);
+        word(volume.device_number);
     if (request.common & common_fsid) {
-        word(hfs_device);
+        word(volume.device_number);
         word(volume.filesystem_type);
     }
     if (request.common & common_object_type)

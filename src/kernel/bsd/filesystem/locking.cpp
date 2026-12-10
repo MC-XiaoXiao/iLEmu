@@ -288,6 +288,7 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
         return { };
     auto description = shared_state_->advisory_file_locks->open(
         metadata->permanent_id, host_descriptor);
+    description->set_volume_identity(metadata->device_number, metadata->filesystem_type);
     regular_file_open_descriptions_[fd] = description;
     return description;
 }

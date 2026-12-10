@@ -81,12 +81,21 @@ public:
     }
     [[nodiscard]] int host_descriptor() const { return host_descriptor_; }
     [[nodiscard]] bool is_regular_file() const { return regular_file_; }
+    [[nodiscard]] std::uint32_t device_number() const { return device_number_; }
+    [[nodiscard]] std::uint32_t filesystem_type() const { return filesystem_type_; }
+    void set_volume_identity(std::uint32_t device, std::uint32_t type)
+    {
+        device_number_ = device;
+        filesystem_type_ = type;
+    }
 
 private:
     std::uint64_t identifier_ { };
     std::uint32_t permanent_file_id_ { };
     int host_descriptor_ { -1 };
     bool regular_file_ { false };
+    std::uint32_t device_number_ {};
+    std::uint32_t filesystem_type_ {};
     std::weak_ptr<AdvisoryFileLockRegistry> lock_registry_;
 };
 
