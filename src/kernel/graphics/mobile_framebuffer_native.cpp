@@ -62,9 +62,11 @@ struct MobileFramebufferHle::NativeSubmission {
     std::shared_ptr<Work> work;
     std::shared_ptr<GraphicsCallLease> lease;
     std::shared_ptr<GlesWorkResult> result;
+    std::shared_ptr<GlesWorkResult> boot_readback;
     std::shared_ptr<DisplayState> display;
     std::map<std::uint32_t, SubmittedLayer> layers;
     std::uint64_t owner { };
+    bool has_visible_scanout { };
 };
 
 MobileFramebufferHle::SubmissionResult
@@ -396,11 +398,18 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         for (const auto& layer : prepared_layers)
             submitted_layers_.emplace(layer.order,
                 SubmittedLayer { layer.state, layer.source->key(), layer.generation });
+        if (display_->showing_boot_logo())
+            return SubmissionResult::Retained;
         publish_native_scanout(call);
         return SubmissionResult::Submitted;
     }
     const auto copy_capacity = prepared_layers.size() * damage.size();
+    const auto check_boot_handoff = display_->showing_boot_logo();
+    const auto scanout_bytes = check_boot_handoff
+        ? display_->geometry().pixel_count() * sizeof(std::uint32_t)
+        : 0U;
     const auto bytes = sizeof(NativeSubmission) + sizeof(NativeSubmission::Work) +
+                       scanout_bytes +
                        copy_capacity * sizeof(NativeSubmission::Work::Copy) +
                        damage.capacity() * sizeof(HostRectangle) +
                        prepared_layers.size() *
@@ -471,15 +480,16 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
 void MobileFramebufferHle::await_native_layers(
     UserlandHleCall& call, std::shared_ptr<NativeSubmission> pending)
 {
-    const auto result = pending->result;
+    const auto result =
+        pending->boot_readback ? pending->boot_readback : pending->result;
     call.suspend_for_host([result] { return result->ready(); },
-        [this, pending](UserlandHleCall& resumed) {
+        [this, pending, result](UserlandHleCall& resumed) {
             try {
                 bool live = pending->lease == sync_lease_ &&
                             !pending->lease->cancelled && !pending->lease->consumed &&
                             pending->owner == composition_owner_ &&
                             pending->display == display_ &&
-                            pending->result->succeeded() && display_write_allowed(resumed);
+                            result->succeeded() && display_write_allowed(resumed);
                 for (const auto& [order, layer] : pending->layers) {
                     static_cast<void>(order);
                     const auto backing = surface_store_->find(layer.state.surface_id);
@@ -490,7 +500,37 @@ void MobileFramebufferHle::await_native_layers(
                                backing->provenance.publication_sequence);
                 }
                 if (!live) {
-                    finish_swap(resumed, pending->lease, false);
+                    finish_swap(
+                        resumed, pending->lease, SubmissionResult::Failed);
+                    return;
+                }
+                // BackBoard's setup swaps can have layers and still be entirely
+                // black. Inspect the finished composition while the logo owns
+                // the panel. Normal scanout stays on the GPU.
+                const auto boot_handoff = display_->showing_boot_logo();
+                if (boot_handoff && !pending->boot_readback) {
+                    pending->boot_readback = enqueue_gles_host_work(0,
+                        [pending](DisplayFrame&) {
+                            DisplayFrame scanout;
+                            auto& work = *pending->work;
+                            if (!work.renderer->read_surface(*work.target,
+                                    scanout,
+                                    PerfCpuMapReason::DeferredDisplayRead))
+                                return false;
+                            pending->has_visible_scanout =
+                                has_visible_content(scanout.pixels);
+                            return true;
+                        });
+                    if (pending->boot_readback) {
+                        pending->lease->result = pending->boot_readback;
+                        await_native_layers(resumed, pending);
+                    } else {
+                        resumed.suspend_for_host(
+                            [] { return gles_host_work_capacity(0); },
+                            [this, pending](UserlandHleCall& retry) {
+                                await_native_layers(retry, pending);
+                            });
+                    }
                     return;
                 }
                 scanout_surface_ = pending->work->target;
@@ -498,10 +538,15 @@ void MobileFramebufferHle::await_native_layers(
                 submitted_layers_ = std::move(pending->layers);
                 submitted_background_argb_ = pending->work->background;
                 scanout_contents_valid_ = true;
-                publish_native_scanout(resumed);
-                finish_swap(resumed, pending->lease, true);
+                const auto publish =
+                    !boot_handoff || pending->has_visible_scanout;
+                if (publish)
+                    publish_native_scanout(resumed);
+                finish_swap(resumed, pending->lease,
+                    publish ? SubmissionResult::Submitted
+                            : SubmissionResult::Retained);
             } catch (...) {
-                finish_swap(resumed, pending->lease, false);
+                finish_swap(resumed, pending->lease, SubmissionResult::Failed);
             }
         }, result->sequence());
 }

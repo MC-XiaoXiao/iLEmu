@@ -53,6 +53,20 @@ DisplayState::DisplayState(
 {
 }
 
+void DisplayState::set_boot_logo(std::vector<std::uint32_t> pixels)
+{
+    std::lock_guard lock { mutex_ };
+    pixels_ = std::move(pixels);
+    showing_boot_logo_ = true;
+    ++content_revision_;
+}
+
+bool DisplayState::showing_boot_logo() const
+{
+    std::lock_guard lock { mutex_ };
+    return showing_boot_logo_;
+}
+
 void DisplayState::set_presenter(Presenter presenter)
 {
     std::lock_guard lock { mutex_ };
@@ -263,6 +277,7 @@ void DisplayState::present(std::uint32_t owner_process_id)
     DisplayFrame frame;
     {
         std::lock_guard lock { mutex_ };
+        showing_boot_logo_ = false;
         ++sequence_;
         if (owner_process_id != 0) {
             content_owner_process_id_ = owner_process_id;

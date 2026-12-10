@@ -61,6 +61,7 @@ public:
 private:
     enum class SubmissionResult : std::uint8_t {
         Failed,
+        Retained,
         Submitted,
         Pending,
     };
@@ -80,7 +81,9 @@ private:
     void await_software_layers(UserlandHleCall& call,
         std::shared_ptr<SoftwareSubmission> pending);
     void finish_swap(UserlandHleCall& call,
-        const std::shared_ptr<GraphicsCallLease>& lease, bool succeeded);
+        const std::shared_ptr<GraphicsCallLease>& lease, SubmissionResult result);
+    [[nodiscard]] static bool has_visible_content(
+        const std::vector<std::uint32_t>& pixels);
     [[nodiscard]] std::optional<std::uint32_t> record_presentation(
         UserlandHleCall& call);
     [[nodiscard]] bool display_write_allowed(UserlandHleCall& call) const;

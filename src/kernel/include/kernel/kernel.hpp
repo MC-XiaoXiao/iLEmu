@@ -187,7 +187,8 @@ public:
         DeviceModel device = DeviceModel::default_model(),
         std::optional<bool> activated = std::nullopt,
         LockdownCapabilities lockdown_capabilities = { },
-        std::optional<DarwinConfiguration> configuration = std::nullopt);
+        std::optional<DarwinConfiguration> configuration = std::nullopt,
+        std::shared_ptr<DisplayState> display = { });
 
     // A child joins the existing boot's device namespace; it does not boot
     // another filesystem, display or audio service before inheriting it.
@@ -386,14 +387,6 @@ public:
     void set_display_presenter(DisplayState::Presenter presenter)
     {
         display_state_->set_presenter(std::move(presenter));
-    }
-    void initialize_boot_display(std::vector<std::uint32_t> pixels)
-    {
-        // Only the initial session, before any guest frame, seeds the panel.
-        if (display_state_->presented_frames() != 0)
-            return;
-        display_state_->replace_pixels(std::move(pixels));
-        display_state_->present();
     }
     void set_audio_sink(std::shared_ptr<AudioSink> sink)
     {
@@ -656,6 +649,7 @@ private:
         std::filesystem::path rootfs, DeviceModel device,
         std::optional<bool> activated, LockdownCapabilities lockdown_capabilities,
         std::optional<DarwinConfiguration> configuration,
+        std::shared_ptr<DisplayState> display,
         const CompatibilityKernel* parent);
 
     friend class BsdDispatchTable;

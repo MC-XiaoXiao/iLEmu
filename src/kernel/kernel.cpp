@@ -359,10 +359,11 @@ namespace {
 CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     std::filesystem::path rootfs, DeviceModel device,
     std::optional<bool> activated, LockdownCapabilities lockdown_capabilities,
-    std::optional<DarwinConfiguration> configuration)
+    std::optional<DarwinConfiguration> configuration,
+    std::shared_ptr<DisplayState> display)
     : CompatibilityKernel { memory, output, std::move(rootfs),
         std::move(device), activated, lockdown_capabilities,
-        std::move(configuration), nullptr }
+        std::move(configuration), std::move(display), nullptr }
 {
 }
 
@@ -371,7 +372,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory,
     LockdownCapabilities lockdown_capabilities)
     : CompatibilityKernel { memory, parent.output_, parent.rootfs_,
         parent.device_model_, activated, lockdown_capabilities, std::nullopt,
-        &parent }
+        parent.display_state_, &parent }
 {
 }
 
@@ -379,6 +380,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     std::filesystem::path rootfs, DeviceModel device,
     std::optional<bool> activated, LockdownCapabilities lockdown_capabilities,
     std::optional<DarwinConfiguration> configuration,
+    std::shared_ptr<DisplayState> display,
     const CompatibilityKernel* parent)
     : memory_ { memory }
     , output_ { output }
@@ -388,7 +390,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                             : hfs::VolumeLayout { rootfs_,
                                   device_model_.memory.storage_bytes } }
     , hfs_metadata_ { rootfs_ }
-    , display_state_ { parent ? parent->display_state_
+    , display_state_ { display ? std::move(display)
                               : std::make_shared<DisplayState>(
                                     device_model_.screen.panel,
                                     std::chrono::nanoseconds {
@@ -598,6 +600,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         [this](std::uint32_t process_id) {
             {
                 std::lock_guard lock { shared_state_->mach_mutex };
+                shared_state_->display_console.frame_presented();
                 shared_state_->mark_foreground_transition_locked(
                     KernelSharedState::ForegroundTransitionMilestone::
                         DestinationFirstFrame,

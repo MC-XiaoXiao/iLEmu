@@ -99,6 +99,8 @@ public:
     explicit DisplayState(DisplayGeometry geometry,
         std::chrono::nanoseconds nominal_period = { });
 
+    void set_boot_logo(std::vector<std::uint32_t> pixels);
+    [[nodiscard]] bool showing_boot_logo() const;
     void set_presenter(Presenter presenter);
     void set_orientation_resolver(OrientationResolver resolver);
     void clear(std::uint32_t argb);
@@ -148,6 +150,7 @@ private:
     OrientationResolver orientation_resolver_;
     std::uint64_t sequence_ { };
     std::uint64_t content_revision_ { };
+    bool showing_boot_logo_ { };
     bool powered_on_ { true };
     std::uint8_t backlight_level_ { 255 };
     DisplayOrientation content_orientation_ { DisplayOrientation::Portrait };

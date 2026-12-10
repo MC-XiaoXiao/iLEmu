@@ -51,25 +51,24 @@ void DisplayConsole::configure(DarwinVersion version)
                                                  : &scaled_alpha_gear;
 }
 
-void DisplayConsole::acquire(std::uint64_t now)
-{
-    if (!clients_.empty() || deadline_)
-        return;
-    started_at_ = now;
-    deadline_ = now;
-}
-
 void DisplayConsole::open(std::uint32_t connection)
 {
     clients_.insert(connection);
     deadline_.reset(); // kPEReleaseScreen cancels the progress callout.
 }
 
+void DisplayConsole::frame_presented()
+{
+    guest_has_presented_ = true;
+}
+
 void DisplayConsole::close(std::uint32_t connection, std::uint64_t now)
 {
-    if (clients_.erase(connection) == 0 || !clients_.empty())
+    if (clients_.erase(connection) == 0 || !clients_.empty() ||
+        !guest_has_presented_)
         return;
-    acquire(now); // kPEAcquireScreen uses a zero-delay callout on ARM.
+    started_at_ = now;
+    deadline_ = now; // kPEAcquireScreen uses a zero-delay callout on ARM.
 }
 
 std::optional<std::uint64_t> DisplayConsole::next_deadline() const

@@ -604,10 +604,6 @@ namespace {
         if (!external)
             kernel_iokit::BacklightControl::publish(service);
         shared_state.iokit_services.emplace(port, std::move(service));
-        if (!external) {
-            shared_state.display_console.acquire(shared_state.clock.now());
-            shared_state.note_kernel_event_transition();
-        }
         return port;
     }
 

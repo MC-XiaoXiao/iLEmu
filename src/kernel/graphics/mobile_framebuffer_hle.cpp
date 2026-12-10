@@ -159,7 +159,8 @@ MobileFramebufferHle::MobileFramebufferHle(UserlandHleRegistry& registry,
         call.set_return(iokit_abi::success);
     });
     add("_IOMobileFramebufferSwapSurface", [this](UserlandHleCall& call) {
-        if (display_ && display_write_allowed(call))
+        if (display_ && !display_->showing_boot_logo() &&
+            display_write_allowed(call))
             display_->present(call.process_id());
         call.set_return(iokit_abi::success);
     });

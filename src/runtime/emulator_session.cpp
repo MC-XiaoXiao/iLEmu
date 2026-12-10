@@ -562,6 +562,43 @@ void EmulatorSession::run()
     if (const auto path = options.frame_output) {
         frame_file_presenter = std::make_unique<FrameFilePresenter>(*path);
     }
+    auto display_state = std::make_shared<DisplayState>(device.screen.panel,
+        std::chrono::nanoseconds {
+            iokit_abi::display_vsync::period_absolute_time });
+    std::vector<std::uint32_t> boot_pixels;
+    const std::filesystem::path boot_logo_paths[] {
+        options.boot_logo.value_or(std::filesystem::path { }),
+        host_cache / "boot-logos" / device.identity.product_type /
+            (darwin_configuration.identity.build_version + ".png"),
+    };
+    for (const auto& path : boot_logo_paths) {
+        if (path.empty())
+            continue;
+        try {
+            if (!std::filesystem::exists(path))
+                continue;
+            boot_pixels = BootLogo::load(path, device.screen.panel);
+            output.marker("[boot] logo-loaded " + path.string());
+            break;
+        } catch (const std::exception& error) {
+            output.marker("[boot] logo-unavailable " + path.string() + ": " +
+                          error.what());
+        }
+    }
+    if (boot_pixels.empty()) {
+        boot_pixels = BootLogo::placeholder(device.screen.panel);
+        output.marker("[boot] logo-source=built-in-placeholder");
+    }
+    // The bootloader's panel contents are already live when the kernel starts.
+    display_state->set_boot_logo(std::move(boot_pixels));
+    if (display_presenter) {
+        auto frame = display_state->capture_frame();
+        frame.panel_refresh = true;
+        display_presenter->present(std::move(frame));
+        display_presenter->flush_presentation();
+    } else if (frame_file_presenter) {
+        frame_file_presenter->present(display_state->capture_frame());
+    }
     if (const auto path = options.touch_replay) {
         touch_replay = std::make_unique<TouchReplay>(*path);
     }
@@ -1385,7 +1422,7 @@ void EmulatorSession::run()
         *initial, process, JitPrecompilePhase::Bootstrap);
     initial->kernel = std::make_unique<CompatibilityKernel>(*initial->memory,
         output, rootfs, device, activation_override, lockdown_capabilities,
-        darwin_configuration);
+        darwin_configuration, std::move(display_state));
     if (device.keybag.apple_key_store_available) {
         const auto canonical_rootfs = std::filesystem::canonical(rootfs);
         const auto device_state = canonical_rootfs.parent_path() /
@@ -1542,33 +1579,6 @@ void EmulatorSession::run()
                 }
             });
     }
-    std::vector<std::uint32_t> boot_pixels;
-    const std::filesystem::path boot_logo_paths[] {
-        options.boot_logo.value_or(std::filesystem::path { }),
-        host_cache / "boot-logos" / device.identity.product_type /
-            (darwin_configuration.identity.build_version + ".png"),
-    };
-    for (const auto& path : boot_logo_paths) {
-        if (path.empty())
-            continue;
-        try {
-            if (!std::filesystem::exists(path))
-                continue;
-            boot_pixels = BootLogo::load(path, device.screen.panel);
-            output.marker("[boot] logo-loaded " + path.string());
-            break;
-        } catch (const std::exception& error) {
-            output.marker("[boot] logo-unavailable " + path.string() + ": " +
-                          error.what());
-        }
-    }
-    if (boot_pixels.empty()) {
-        boot_pixels = BootLogo::placeholder(device.screen.panel);
-        output.marker("[boot] logo-source=built-in-placeholder");
-    }
-    initial->kernel->initialize_boot_display(std::move(boot_pixels));
-    if (display_presenter)
-        display_presenter->flush_presentation();
     initial->allocated.assign(initial_guest_thread_slots, false);
     Runtime* initial_runtime = initial.get();
     CatalogMaintenance catalog_maintenance {

@@ -208,15 +208,19 @@ void MobileFramebufferHle::enter_swap_call(
 }
 
 void MobileFramebufferHle::finish_swap(UserlandHleCall& call,
-    const std::shared_ptr<GraphicsCallLease>& lease, bool succeeded)
+    const std::shared_ptr<GraphicsCallLease>& lease, SubmissionResult result)
 {
     if (lease != sync_lease_ || lease->cancelled || lease->consumed) {
         fail_swap(call, lease);
         return;
     }
     lease->consume();
-    if (!succeeded) {
+    if (result == SubmissionResult::Failed) {
         call.set_return(iokit_abi::aborted);
+        return;
+    }
+    if (result == SubmissionResult::Retained) {
+        call.set_return(iokit_abi::success);
         return;
     }
     const auto semantic_process_id = record_presentation(call);
@@ -232,6 +236,13 @@ void MobileFramebufferHle::finish_swap(UserlandHleCall& call,
     call.set_return(iokit_abi::success);
 }
 
+bool MobileFramebufferHle::has_visible_content(
+    const std::vector<std::uint32_t>& pixels)
+{
+    return std::any_of(pixels.begin(), pixels.end(),
+        [](std::uint32_t pixel) { return (pixel & 0x00ffffffU) != 0; });
+}
+
 void MobileFramebufferHle::submit_layers(UserlandHleCall& call)
 {
     auto lease = std::make_shared<GraphicsCallLease>();
@@ -239,14 +250,14 @@ void MobileFramebufferHle::submit_layers(UserlandHleCall& call)
     sync_lease_ = lease;
     try {
         if (!display_ || !display_write_allowed(call)) {
-            finish_swap(call, lease, false);
+            finish_swap(call, lease, SubmissionResult::Failed);
             return;
         }
         const auto native = submit_host_layers(call);
         if (native == SubmissionResult::Pending)
             return;
-        if (native == SubmissionResult::Submitted) {
-            finish_swap(call, lease, true);
+        if (native != SubmissionResult::Failed) {
+            finish_swap(call, lease, native);
             return;
         }
         auto pending = std::make_shared<SoftwareSubmission>();
@@ -341,8 +352,13 @@ try {
     if (pending->next == pending->entries.size()) {
         scanout_contents_valid_ = false;
         submitted_layers_.clear();
-        display_->replace_pixels(std::move(pending->pixels), call.process_id());
-        finish_swap(call, pending->lease, true);
+        const auto publish = !display_->showing_boot_logo() ||
+                             has_visible_content(pending->pixels);
+        if (publish)
+            display_->replace_pixels(
+                std::move(pending->pixels), call.process_id());
+        finish_swap(call, pending->lease,
+            publish ? SubmissionResult::Submitted : SubmissionResult::Retained);
         return;
     }
     const auto& entry = pending->entries[pending->next];
