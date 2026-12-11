@@ -143,10 +143,23 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     if (setsockopt(channel.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
         system_error("set runner receive timeout", errno);
 
+    int alias_fds[2] { -1, -1 };
+    static_cast<void>(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, alias_fds));
+    Descriptor alias_channel { alias_fds[0] };
+    Descriptor alias_peer { alias_fds[1] };
+    // Move both sources away from the two destination descriptors before
+    // constructing spawn actions. The other socket ends remain CLOEXEC.
+    if (alias_peer.get() >= 0) {
+        const auto copy = fcntl(alias_peer.get(), F_DUPFD_CLOEXEC, ILEMU_A32_ALIAS_CHANNEL_FD + 1);
+        if (copy < 0)
+            alias_channel.reset(-1);
+        alias_peer.reset(copy);
+    }
+
     // dup2 onto a different descriptor clears FD_CLOEXEC during spawn.
-    if (peer.get() == ILEMU_A32_SOCKET_FD) {
+    if (peer.get() == ILEMU_A32_SOCKET_FD || peer.get() == ILEMU_A32_ALIAS_CHANNEL_FD) {
         const auto copy = fcntl(peer.get(), F_DUPFD_CLOEXEC,
-            ILEMU_A32_SOCKET_FD + 1);
+            ILEMU_A32_ALIAS_CHANNEL_FD + 1);
         if (copy < 0)
             system_error("duplicate runner socket", errno);
         peer.reset(copy);
@@ -158,11 +171,15 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             &spawn.actions, peer.get(), ILEMU_A32_SOCKET_FD);
     if (error == 0)
         error = posix_spawn_file_actions_addclose(&spawn.actions, peer.get());
+    if (error == 0 && alias_channel.get() >= 0)
+        error = posix_spawn_file_actions_adddup2(&spawn.actions, alias_peer.get(),
+            ILEMU_A32_ALIAS_CHANNEL_FD);
     if (error != 0)
         system_error("configure runner socket", error);
     auto executable = path.native();
     char* args[] = { executable.data(), nullptr };
-    char* environment[] = { nullptr };
+    char alias_environment[] = "ILEMU_DATA_ALIAS_CHANNEL=1";
+    char* environment[] = { alias_channel.get() >= 0 ? alias_environment : nullptr, nullptr };
     pid_t child = -1;
     error = posix_spawn(&child, executable.c_str(), &spawn.actions, nullptr,
         args, environment);
@@ -193,6 +210,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             else if (hello.capabilities & ILEMU_A32_CAP_INLINE_DIRTY_BATCH)
                 inline_batch_limit_ = ILEMU_A32_MAX_INLINE_PAGES;
         }
+        if ((hello.capabilities & ILEMU_A32_CAP_DATA_ALIAS) != 0)
+            alias_channel_ = alias_channel.release();
     } catch (...) {
         stop();
         throw;
@@ -232,6 +251,47 @@ void RunnerClient::revoke_read_shadow(std::uint32_t base)
 {
     const IlemuA32ReadShadow request { base };
     command(ILEMU_A32_READ_SHADOW_REVOKE, bytes_of(request), {}, {});
+}
+
+void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
+{
+    if (!supports_data_alias() || alias_backing < 0 ||
+        base < ILEMU_A32_ALIAS_MIN_ADDRESS || base % ILEMU_A32_PAGE_SIZE)
+        throw std::invalid_argument("invalid native-a32 data alias mapping");
+    if (++alias_token_ == 0)
+        ++alias_token_;
+    IlemuA32DataAlias request { base, alias_token_ };
+    iovec token { &request.token, sizeof(request.token) };
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control {};
+    msghdr message {};
+    message.msg_iov = &token;
+    message.msg_iovlen = 1;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    auto* rights = CMSG_FIRSTHDR(&message);
+    rights->cmsg_level = SOL_SOCKET;
+    rights->cmsg_type = SCM_RIGHTS;
+    rights->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(rights), &alias_backing, sizeof(alias_backing));
+
+    // Only called while the guest is stopped. Keep descriptor enqueue and
+    // the one consuming exchange serialized with every subsequent RUN.
+    ssize_t count;
+    do {
+        count = sendmsg(alias_channel_, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
+    } while (count < 0 && errno == EINTR);
+    if (count != sizeof(request.token))
+        system_error("send native-a32 alias backing", count < 0 ? errno : EIO);
+    try {
+        command(ILEMU_A32_MAP_DATA_ALIAS, bytes_of(request), {}, {});
+    } catch (const RunnerResponseError&) {
+        // The runner consumed and closed the descriptor before its reply.
+        throw;
+    } catch (...) {
+        // An ambiguous exchange can leave an unconsumed capability queued.
+        stop();
+        throw;
+    }
 }
 
 void RunnerClient::map(std::uint32_t base, unsigned permissions)
@@ -562,6 +622,8 @@ void RunnerClient::range_command(std::uint32_t opcode, std::uint32_t base, unsig
 
 void RunnerClient::stop() noexcept
 {
+    if (alias_channel_ != -1)
+        close(std::exchange(alias_channel_, -1));
     if (channel_ != -1)
         close(std::exchange(channel_, -1));
     const auto pid = std::exchange(pid_, -1);

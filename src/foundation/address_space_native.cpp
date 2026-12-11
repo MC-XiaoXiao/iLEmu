@@ -225,6 +225,45 @@ public:
         return true;
     }
 
+    bool commit_dirty_aliases(std::span<const std::uint32_t> writers,
+        const execution::NativePageBytes& original,
+        const execution::NativePageBytes& incoming) override
+    {
+        if (writers.empty())
+            return false;
+        if (writers.size() == 1)
+            return commit_dirty_page(writers.front(), original, incoming);
+
+        constexpr auto rw = unsigned(MemoryPermission::Read | MemoryPermission::Write);
+        std::uint64_t storage = 0;
+        for (std::size_t i = 0; i < writers.size(); ++i) {
+            const auto base = writers[i];
+            if (base != native_page_base(base) || (i && base <= writers[i - 1]))
+                return false;
+            const auto* page = memory_.find_page_locked(base);
+            if (!page || !page->backing || page->instructions || !has_writable_aliases(*page) ||
+                translated_permissions(base, page) != rw)
+                return false;
+            const auto current = page->backing->storage_identity();
+            if (i == 0)
+                storage = current;
+            else if (current != storage)
+                return false;
+        }
+
+        if (!commit_dirty_page(writers.front(), original, incoming))
+            return false;
+
+        // Other writing VAs have independent write observations. The physical
+        // reservation and shared generation advanced once in commit_dirty_page.
+        TaskVmEvents::Scope actor { memory_.task_vm_events() };
+        for (const auto base : writers.subspan(1)) {
+            memory_.release_exclusive_write_tracking_locked(base, page_size);
+            memory_.mark_written_locked(base, page_size);
+        }
+        return true;
+    }
+
 private:
     bool private_read_safe(const Page& page, std::uint32_t base, unsigned permissions) const
     {

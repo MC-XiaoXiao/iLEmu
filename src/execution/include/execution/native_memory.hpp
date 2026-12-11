@@ -136,6 +136,13 @@ public:
     // Call this only for a page the child actually dirtied.
     virtual bool commit_dirty_page(std::uint32_t base,
         const NativePageBytes& original, const NativePageBytes& incoming) = 0;
+    // Publish the bytes of one shared physical page, recording the writes of
+    // each distinct, sorted guest VA that actually hit its write guard.
+    virtual bool commit_dirty_aliases(std::span<const std::uint32_t> writers,
+        const NativePageBytes& original, const NativePageBytes& incoming)
+    {
+        return writers.size() == 1 && commit_dirty_page(writers.front(), original, incoming);
+    }
 };
 
 // Serializes a software step with native alias access without retaining or

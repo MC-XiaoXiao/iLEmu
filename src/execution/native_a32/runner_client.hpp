@@ -89,6 +89,8 @@ public:
     void revoke_read_shadow(std::uint32_t base);
     [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
 
+    [[nodiscard]] bool supports_data_alias() const noexcept { return alias_channel_ >= 0; }
+    void map_data_alias(std::uint32_t base, int alias_backing);
     void map(std::uint32_t base, unsigned permissions);
     void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes&);
     void protect(std::uint32_t base, unsigned permissions);
@@ -131,6 +133,8 @@ private:
         std::span<const std::byte> data, std::span<std::byte> reply);
 
     int channel_ = -1;
+    int alias_channel_ = -1;
+    std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;
     const std::atomic_bool* start_cancelled_ = nullptr;
     bool write_guards_ = false;

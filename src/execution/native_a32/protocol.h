@@ -9,6 +9,9 @@
 #define ILEMU_A32_MAGIC UINT32_C(0x41323349)
 #define ILEMU_A32_VERSION UINT32_C(1)
 #define ILEMU_A32_SOCKET_FD 3
+#define ILEMU_A32_ALIAS_CHANNEL_FD 4
+#define ILEMU_A32_ALIAS_MAP_FD 0
+#define ILEMU_A32_ALIAS_MIN_ADDRESS UINT32_C(0x10000)
 #define ILEMU_A32_PAGE_SIZE UINT32_C(4096)
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
@@ -32,6 +35,7 @@ enum {
     ILEMU_A32_READ_SHADOW_INSTALL = 13,
     ILEMU_A32_READ_SHADOW_REVOKE = 14,
     ILEMU_A32_RUN_AFTER_REPAIR = 15,
+    ILEMU_A32_MAP_DATA_ALIAS = 17,
     ILEMU_A32_RUN_INLINE_BATCH_V2 = 16,
 };
 
@@ -54,6 +58,7 @@ enum {
     ILEMU_A32_CAP_INLINE_DIRTY_BATCH = 128,
     ILEMU_A32_CAP_READ_SHADOW = 256,
     ILEMU_A32_CAP_RUN_AFTER_REPAIR = 512,
+    ILEMU_A32_CAP_DATA_ALIAS = 2048,
     ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 = 1024,
 };
 
@@ -131,6 +136,13 @@ typedef struct {
     uint32_t base;
     uint32_t protection;
 } IlemuA32RunRepair;
+
+/* Queue one descriptor+token on the stopped runner's datagram channel
+ * before sending this exact-address read-only MAP command. */
+typedef struct {
+    uint32_t base;
+    uint32_t token;
+} IlemuA32DataAlias;
 
 /* INSTALL uses a denied, page-aligned low guest base followed by exactly
  * one page of bytes. REVOKE uses only the base. Neither maps a guest VMA. */

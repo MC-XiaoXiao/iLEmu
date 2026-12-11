@@ -3,10 +3,13 @@
 
 #include "runner_client.hpp"
 #include "guarded_exclusive.hpp"
+#include "mirror_page_map.hpp"
+#include "data_alias_backing.hpp"
 #include "runner/read_shadow.h"
 #include "execution/run.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -67,6 +70,7 @@ public:
         }
         shared_pages_.clear();
         pages_.clear();
+        has_mapped_data_alias_ = false;
         blocked_pages_.clear();
         exclusive_hint_.reset();
         read_shadows_.clear();
@@ -90,7 +94,7 @@ public:
             for (const auto base : changed_pages()) {
                 if (const auto reason = checkpoint(); reason != StopReason::None)
                     return reason;
-                if (const auto page = pages_.find(base); page != pages_.end())
+                if (const auto page = pages_.find_uncached(base); page != pages_.end())
                     refresh_page(memory, page);
             }
             // Local changes were checked above. Unchanged physical stamps
@@ -198,7 +202,7 @@ public:
         return true;
     }
 
-    bool permits(std::uint32_t address, NativeAccess access) const
+    bool permits(std::uint32_t address, NativeAccess access)
     {
         const auto page = pages_.find(page_base(address));
         return page != pages_.end() && (page->second.permissions & unsigned(access)) != 0;
@@ -206,17 +210,19 @@ public:
 
     std::optional<std::uint32_t> arm_instruction_at(std::uint32_t pc)
     {
-        if ((pc & 3U) != 0 || !permits(pc, NativeAccess::Execute))
+        if ((pc & 3U) != 0)
             return {};
         const auto base = page_base(pc);
+        const auto page = pages_.find(base);
+        if (page == pages_.end() || (page->second.permissions & ILEMU_A32_EXEC) == 0)
+            return {};
         const auto read = [offset = pc - base](const NativePageBytes& bytes) {
             std::uint32_t word = 0;
             for (unsigned i = 0; i < 4; ++i)
                 word |= std::to_integer<std::uint32_t>(bytes[offset + i]) << (8U * i);
             return word;
         };
-        const auto& page = pages_.at(base);
-        return page.dirty ? read(runner.pull(base)) : read(page.bytes);
+        return page->second.dirty ? read(runner.pull(base)) : read(page->second.bytes);
     }
 
     std::optional<MemoryFault> load(NativeMemoryLease& memory,
@@ -226,9 +232,13 @@ public:
         // Publish any stores before reloading this page for a new access.
         const auto existing = pages_.find(base);
         if (existing != pages_.end() && existing->second.dirty) {
-            std::erase(dirty_pages_, base);
-            if (auto error = publish_page(memory, base))
-                std::rethrow_exception(error);
+            if (existing->second.alias) {
+                publish_writes(memory);
+            } else {
+                std::erase(dirty_pages_, base);
+                if (auto error = publish_page(memory, base))
+                    std::rethrow_exception(error);
+            }
         }
         auto result = memory.snapshot_page(address, access);
         if (result.incompatibility)
@@ -242,15 +252,17 @@ public:
             throw std::runtime_error("native-a32 memory source returned a page without the requested access");
 
         if (existing != pages_.end()) {
-            replace(existing, std::move(*result.page));
+            replace(memory, existing, std::move(*result.page));
             acknowledge_page(base);
             return {};
         }
-        check_alias(base, *result.page);
+        auto alias = ensure_data_alias(memory, base, *result.page);
         // Acknowledging a hardware write must not have to allocate. Reserve
         // enough journal slots before presenting another page to the helper.
         if (dirty_pages_.capacity() == pages_.size())
             dirty_pages_.reserve(std::max(std::size_t { 16 }, pages_.size() * 2));
+        if (alias && alias_writers_.capacity() < pages_.size() + 1)
+            alias_writers_.reserve(std::max(std::size_t { 16 }, (pages_.size() + 1) * 2));
         // Fresh anonymous runner pages already contain zeros.
         static constexpr NativePageBytes zero_page {};
         // An actual store has already faulted. For a new RW mirror the
@@ -269,7 +281,11 @@ public:
             repair->mapping = std::move(*result.page);
             return {};
         }
-        if (needs_data && base >= low_address_limit) {
+        if (alias) {
+            runner.map_data_alias(base, alias->fd);
+            if (grant_write)
+                runner.protect(base, permissions);
+        } else if (needs_data && base >= low_address_limit) {
             runner.map_and_push(base, permissions, result.page->bytes);
         } else {
             // A low mapping can be refused while its address space continues
@@ -279,7 +295,8 @@ public:
             if (needs_data)
                 runner.push(base, result.page->bytes);
         }
-        const auto page = pages_.emplace(base, MirrorPage { std::move(*result.page) }).first;
+        const auto page = pages_.emplace(base,
+            MirrorPage { std::move(*result.page), std::move(alias) }).first;
         update_shared_page(page);
         if (grant_write)
             record_dirty(base, page->second);
@@ -392,7 +409,7 @@ public:
                     : std::nullopt;
     }
 
-    [[nodiscard]] std::optional<RunnerClient::InlineRequest> inline_request() const
+    [[nodiscard]] std::optional<RunnerClient::InlineRequest> inline_request()
     {
         const auto limit = std::max(runner.inline_batch_limit(), std::size_t { 1 });
         if (dirty_pages_.size() > limit)
@@ -449,16 +466,24 @@ public:
     {
         if (dirty_pages_.empty())
             return;
+        std::exception_ptr first_error;
+        if (has_mapped_data_alias_) {
+            for (const auto base : dirty_pages_) {
+                auto& page = pages_.at(base);
+                if (page.dirty && page.alias) {
+                    if (auto error = publish_data_alias(memory, page); error && !first_error)
+                        first_error = std::move(error);
+                }
+            }
+            std::erase_if(dirty_pages_, [this](auto base) { return !pages_.at(base).dirty; });
+        }
         if (dirty_pages_.size() == 1) {
-            const auto error = publish_page(memory, dirty_pages_.front());
+            if (auto error = publish_page(memory, dirty_pages_.front()); error && !first_error)
+                first_error = std::move(error);
             dirty_pages_.clear();
-            if (error)
-                std::rethrow_exception(error);
-            return;
         }
 
         std::sort(dirty_pages_.begin(), dirty_pages_.end());
-        std::exception_ptr first_error;
         const RunnerClient::PageCommit commit =
             [this, &memory](std::uint32_t base, const NativePageBytes& bytes) {
                 commit_page(memory, base, bytes);
@@ -484,15 +509,9 @@ public:
     RunnerClient runner;
 
 private:
-    struct MirrorPage : NativePage {
-        bool dirty = false;
-    };
-
-    using PageMap = std::map<std::uint32_t, MirrorPage>;
-
     struct SharedPage {
         std::pair<std::uint64_t, std::uint32_t> key;
-        PageMap::iterator page;
+        MirrorPageMap::iterator page;
         const std::atomic<std::uint64_t>* write_token;
         std::uint64_t write_generation;
     };
@@ -508,7 +527,7 @@ private:
     // Only inspect readable, executable, non-writable code mirrors whose
     // canonical identities are still current under the address space lease.
     std::optional<GuardedExclusiveWindow::Signature> inspect_exclusive_code(NativeMemoryLease& memory,
-        std::uint32_t first) const
+        std::uint32_t first)
     {
         GuardedExclusiveWindow::Signature code {};
         const NativePage* page = nullptr;
@@ -539,9 +558,11 @@ private:
     {
         dirty_pages_.push_back(base);
         page.dirty = true;
+        if (page.alias)
+            ++page.alias->writers;
     }
 
-    void refresh_page(NativeMemoryLease& memory, PageMap::iterator page)
+    void refresh_page(NativeMemoryLease& memory, MirrorPageMap::iterator page)
     {
         const auto base = page->first;
         if (!memory.is_page_current(base, page->second)) {
@@ -552,21 +573,26 @@ private:
                 pages_.erase(page);
                 return;
             }
-            replace(page, std::move(*updated));
+            replace(memory, page, std::move(*updated));
         }
     }
 
     std::exception_ptr publish_page(NativeMemoryLease& memory, std::uint32_t base)
     {
-        const auto permissions = mirrored_permissions(pages_.at(base));
-        auto update = runner.pull_and_protect(base, permissions);
-        commit_page(memory, base, update.bytes);
+        auto& page = pages_.at(base);
+        auto update = runner.pull_and_protect(base, mirrored_permissions(page));
+        commit_page(memory, base, page, update.bytes);
         return update.protection_error;
     }
 
     void commit_page(NativeMemoryLease& memory, std::uint32_t base, const NativePageBytes& bytes)
     {
-        auto& page = pages_.at(base);
+        commit_page(memory, base, pages_.at(base), bytes);
+    }
+
+    void commit_page(NativeMemoryLease& memory, std::uint32_t base, MirrorPage& page,
+        const NativePageBytes& bytes)
+    {
         if (!memory.commit_dirty_page(base, page.bytes, bytes))
             throw std::runtime_error("native-a32 could not publish guest memory writes");
         page.bytes = bytes;
@@ -608,16 +634,94 @@ private:
         return page.permissions & ~unsigned(ILEMU_A32_WRITE);
     }
 
-    void check_alias(std::uint32_t base, const NativePage& page)
+    static bool data_alias_eligible(std::uint32_t base, const NativePage& page)
     {
-        if (page.shared_storage == 0)
-            return;
-        for (auto other = find_shared_page(page.shared_storage, 0);
-            other != shared_pages_.end() && other->key.first == page.shared_storage; ++other) {
-            if (base != other->key.second &&
-                ((page.permissions | other->page->second.permissions) & ILEMU_A32_WRITE) != 0)
-                throw std::runtime_error("native-a32 cannot mirror writable guest aliases");
+        return base >= ILEMU_A32_ALIAS_MIN_ADDRESS &&
+            (page.permissions & (ILEMU_A32_READ | ILEMU_A32_EXEC)) == ILEMU_A32_READ;
+    }
+
+    std::shared_ptr<DataAliasBacking> ensure_data_alias(NativeMemoryLease& memory,
+        std::uint32_t base, NativePage& snapshot)
+    {
+        const auto storage = snapshot.shared_storage;
+        if (!storage)
+            return {};
+        const auto first = find_shared_page(storage, 0);
+        auto last = first;
+        const auto existing = pages_.find(base);
+        bool writable = (snapshot.permissions & ILEMU_A32_WRITE) != 0;
+        bool has_peer = false;
+        bool eligible = runner.supports_data_alias() && data_alias_eligible(base, snapshot);
+        std::shared_ptr<DataAliasBacking> alias;
+        for (; last != shared_pages_.end() && last->key.first == storage; ++last) {
+            if (last->page == existing)
+                continue;
+            has_peer = true;
+            const auto& peer = last->page->second;
+            writable |= (peer.permissions & ILEMU_A32_WRITE) != 0;
+            eligible &= data_alias_eligible(last->key.second, peer);
+            if (peer.alias)
+                alias = peer.alias;
         }
+        if (!has_peer)
+            return {};
+        if (!eligible) {
+            if (writable || alias)
+                throw std::runtime_error("native-a32 cannot mirror these writable guest aliases");
+            return {};
+        }
+        if (alias)
+            return alias;
+
+        // Promotion happens after an actual helper stop. Publish completed
+        // writes before changing the old mapping, including if MAP later fails.
+        const bool dirty = std::any_of(first, last,
+            [](const auto& entry) { return entry.page->second.dirty; });
+        if (dirty)
+            publish_writes(memory);
+        auto current = memory.refresh_page(base);
+        if (!current || current->shared_storage != storage)
+            throw std::runtime_error("native-a32 alias changed during promotion");
+        snapshot = std::move(*current);
+        alias = std::make_shared<DataAliasBacking>(snapshot.bytes);
+        for (auto entry = first; entry != last; ++entry) {
+            if (entry->page == existing)
+                continue;
+            const auto peer_base = entry->key.second;
+            runner.unmap(peer_base);
+            runner.map_data_alias(peer_base, alias->fd);
+            entry->page->second.alias = alias;
+        }
+        has_mapped_data_alias_ = true;
+        return alias;
+    }
+
+    std::exception_ptr publish_data_alias(NativeMemoryLease& memory, MirrorPage& mirror)
+    {
+        auto& backing = *mirror.alias;
+        alias_writers_.clear();
+        for (auto entry = find_shared_page(mirror.shared_storage, 0);
+            entry != shared_pages_.end() && entry->key.first == mirror.shared_storage; ++entry) {
+            if (entry->page->second.dirty)
+                alias_writers_.push_back(entry->key.second);
+        }
+        const auto base = alias_writers_.front();
+        auto update = runner.pull_and_protect(base, mirrored_permissions(pages_.at(base)));
+        if (!memory.commit_dirty_aliases(alias_writers_, backing.image, update.bytes))
+            throw std::runtime_error("native-a32 could not publish guest alias writes");
+        backing.image = update.bytes;
+        backing.writers = 0;
+        for (const auto writer : std::span(alias_writers_).subspan(1)) {
+            try {
+                runner.protect(writer, mirrored_permissions(pages_.at(writer)));
+            } catch (...) {
+                if (!update.protection_error)
+                    update.protection_error = std::current_exception();
+            }
+        }
+        for (const auto writer : alias_writers_)
+            pages_.at(writer).dirty = false;
+        return update.protection_error;
     }
 
     std::vector<SharedPage>::iterator find_shared_page(std::uint64_t storage, std::uint32_t base)
@@ -625,13 +729,13 @@ private:
         return std::ranges::lower_bound(shared_pages_, std::pair { storage, base }, {}, &SharedPage::key);
     }
 
-    void erase_shared_page(PageMap::iterator page)
+    void erase_shared_page(MirrorPageMap::iterator page)
     {
         if (page->second.shared_storage != 0)
             shared_pages_.erase(find_shared_page(page->second.shared_storage, page->first));
     }
 
-    void update_shared_page(PageMap::iterator page)
+    void update_shared_page(MirrorPageMap::iterator page)
     {
         const auto& snapshot = page->second;
         if (snapshot.shared_storage == 0)
@@ -646,30 +750,53 @@ private:
             shared_pages_.insert(index, shared);
     }
 
-    void replace(PageMap::iterator page, NativePage updated)
+    void replace(NativeMemoryLease& memory, MirrorPageMap::iterator page, NativePage updated)
     {
         const auto base = page->first;
         auto& old = page->second;
-        // Existing mirrors already passed the alias check for this backing
-        // and write eligibility. New aliases are checked when they arrive.
+        auto alias = old.alias;
         if (old.shared_storage != updated.shared_storage ||
-            ((old.permissions ^ updated.permissions) & ILEMU_A32_WRITE) != 0)
-            check_alias(base, updated);
-        if (mirrored_permissions(updated) != mirrored_permissions(old))
+            old.permissions != updated.permissions) {
+            if (!alias || old.shared_storage != updated.shared_storage ||
+                !data_alias_eligible(base, updated))
+                alias = ensure_data_alias(memory, base, updated);
+        }
+        if (alias != old.alias) {
+            runner.unmap(base);
+            if (alias) {
+                runner.map_data_alias(base, alias->fd);
+                if (alias_writers_.capacity() < pages_.size())
+                    alias_writers_.reserve(std::max(std::size_t {16}, pages_.size() * 2));
+            } else {
+                runner.map_and_push(base, mirrored_permissions(updated), updated.bytes);
+            }
+        } else if (mirrored_permissions(updated) != mirrored_permissions(old)) {
             runner.protect(base, mirrored_permissions(updated));
-        if (updated.bytes != old.bytes)
+        }
+        // An attach via a guest fault can occur while a sibling is dirty.
+        // Never replace that in-flight physical image with a canonical snapshot.
+        if (alias) {
+            if (!alias->writers && updated.bytes != alias->image) {
+                runner.push(base, updated.bytes);
+                alias->image = updated.bytes;
+            }
+        } else if (!old.alias && updated.bytes != old.bytes) {
             runner.push(base, updated.bytes);
+        }
         if (old.shared_storage != updated.shared_storage)
             erase_shared_page(page);
+        old.alias = std::move(alias);
         static_cast<NativePage&>(old) = std::move(updated);
         update_shared_page(page);
     }
 
     bool read_shadow_enabled_ = runner.supports_read_shadow();
     std::map<std::uint32_t, NativePage> read_shadows_;
-    PageMap pages_;
+    MirrorPageMap pages_;
     std::vector<SharedPage> shared_pages_;
     std::vector<std::uint32_t> dirty_pages_;
+    std::vector<std::uint32_t> alias_writers_;
+    bool has_mapped_data_alias_ = false;
     std::set<std::uint32_t> blocked_pages_;
     std::optional<std::uint32_t> probed_image_;
     std::optional<std::uint64_t> descriptor_generation_;
