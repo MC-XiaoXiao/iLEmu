@@ -65,6 +65,16 @@ public:
                        : std::nullopt;
     }
 
+    bool supports_anywhere_probe() const noexcept override
+    {
+        return runner.supports_anywhere_probe();
+    }
+
+    bool permits_anywhere_range(std::uint32_t base, std::uint32_t size) override
+    {
+        return runner.permits_anywhere_range(base, size);
+    }
+
     bool reset_for_exec() noexcept override
     {
         try {

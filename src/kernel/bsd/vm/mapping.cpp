@@ -9,6 +9,7 @@
 #include "foundation/host_file_mapping.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
+#include "../../mach/support.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -200,7 +201,39 @@ void CompatibilityKernel::complete_bsd_mapping(
         const auto region = memory_.mapping_region_at_or_after(candidate);
         return region && static_cast<std::uint64_t>(region->address) < end;
     };
-    if ((flags & darwin::map_flag::fixed) == 0) {
+    const bool probe_anywhere = flags == (darwin::map_flag::anonymous |
+            darwin::map_flag::private_copy) &&
+        permissions == (MemoryPermission::Read | MemoryPermission::Write) &&
+        memory_.supports_native_anywhere_probe();
+    if (probe_anywhere) {
+        constexpr unsigned max_attempts = 16;
+        unsigned attempts = 0;
+        const auto try_map = [&](std::uint32_t base) {
+            ++attempts;
+            return memory_.map_anonymous(base, mapped_size, permissions,
+                AddressSpace::AnonymousMappingMode::Anywhere, mapping.attributes);
+        };
+        bool mapped = address != 0 && !overlaps(address) && try_map(address);
+        std::uint64_t start = mach_support::default_dynamic_base;
+        // Skip the failed extent when choosing another ordinary guest VA.
+        // The hint counts against the same budget and is never tried twice.
+        while (!mapped && attempts < max_attempts &&
+                start + mapped_size <= address_space_end) {
+            const auto candidate = mach_support::find_free_guest_region(
+                memory_, static_cast<std::uint32_t>(start), mapped_size);
+            if (!candidate)
+                break;
+            mapped = *candidate != address && try_map(*candidate);
+            if (mapped)
+                address = *candidate;
+            else
+                start = std::uint64_t { *candidate } + mapped_size;
+        }
+        if (!mapped) {
+            bsd_error(cpu, darwin::error::no_memory);
+            return;
+        }
+    } else if ((flags & darwin::map_flag::fixed) == 0) {
         if (address == 0 || overlaps(address)) {
             std::uint64_t candidate = 0x10000000U;
             bool found = false;
@@ -251,7 +284,8 @@ void CompatibilityKernel::complete_bsd_mapping(
             ++mapping_trace_count_;
         }
     } else {
-        if (!memory_.map(address, mapped_size, permissions, mapping.attributes)) {
+        if (!probe_anywhere &&
+            !memory_.map(address, mapped_size, permissions, mapping.attributes)) {
             bsd_error(cpu, darwin::error::no_memory);
             return;
         }

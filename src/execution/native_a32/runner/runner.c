@@ -669,6 +669,40 @@ static int map_range(const IlemuA32Range *range)
     return 0;
 }
 
+static void handle_anywhere_probe(const IlemuA32Header *header)
+{
+    IlemuA32Range range;
+    if (header->payload_size != sizeof(range) || !read_all(&range, sizeof(range)))
+        finish(1);
+    int error = EINVAL;
+    if (range.address >= ILEMU_A32_ALIAS_MIN_ADDRESS && range.size &&
+        !range.protection && !((range.address | range.size) & (ILEMU_A32_PAGE_SIZE - 1U)) &&
+        (uint64_t)range.address + range.size <= UINT32_MAX) {
+        error = 0;
+        for (uint32_t offset = 0; offset < range.size; offset += ILEMU_A32_PAGE_SIZE) {
+            if (page_flags(range.address + offset) != 0) {
+                error = EALREADY;
+                break;
+            }
+        }
+        if (!error) {
+            // The stopped helper only creates exact guest mappings after
+            // startup. Test the whole range without modifying its page table.
+            const long mapped = runner_syscall(__NR_mmap2, range.address, range.size,
+                PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                (uintptr_t)-1, 0);
+            error = syscall_error(mapped);
+            if (!error) {
+                if (CALL(__NR_munmap, mapped, range.size, 0) < 0)
+                    finish(1);
+                if ((uint32_t)mapped != range.address)
+                    error = EADDRNOTAVAIL;
+            }
+        }
+    }
+    reply(header->opcode, error, NULL, 0);
+}
+
 static void handle_data_alias(const IlemuA32Header *header)
 {
     IlemuA32DataAlias request;
@@ -706,7 +740,7 @@ static void handle_data_alias(const IlemuA32Header *header)
     if (base >= ILEMU_A32_ALIAS_MIN_ADDRESS &&
         !(base & (ILEMU_A32_PAGE_SIZE - 1)) && base <= UINT32_MAX - ILEMU_A32_PAGE_SIZE) {
         if (page_flags(base) != 0) {
-            error = EEXIST;
+            error = EALREADY;
         } else {
             const long mapped = runner_syscall(__NR_mmap2, base, ILEMU_A32_PAGE_SIZE,
                 PROT_READ, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
@@ -804,7 +838,7 @@ static void handle_range(const IlemuA32Header *header)
         for (uint32_t offset = 0; offset < range.size; offset += ILEMU_A32_PAGE_SIZE) {
             const bool mapped = (page_flags(range.address + offset) & GUEST_MAPPED) != 0;
             if (mapped == (opcode == ILEMU_A32_MAP)) {
-                error = mapped ? EEXIST : ENOENT;
+                error = mapped ? EALREADY : ENOENT;
                 break;
             }
         }
@@ -931,7 +965,7 @@ static int repair_run_page(const IlemuA32RunRepair *repair)
     }
 
     if (flags & GUEST_MAPPED)
-        return EEXIST;
+        return EALREADY;
     if (range.protection != ILEMU_A32_READ && range.protection != ILEMU_A32_EXEC &&
         range.protection != (ILEMU_A32_READ | ILEMU_A32_EXEC) &&
         range.protection != (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD))
@@ -1210,7 +1244,7 @@ int main(void)
             ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS |
             ILEMU_A32_CAP_INLINE_DIRTY_PAGE | ILEMU_A32_CAP_RESET_IMAGE |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
-            ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 |
+            ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 | ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
             (alias_channel_available ? ILEMU_A32_CAP_DATA_ALIAS : 0),
     };
@@ -1248,6 +1282,9 @@ int main(void)
             break;
         case ILEMU_A32_MAP_DATA_ALIAS:
             handle_data_alias(&header);
+            break;
+        case ILEMU_A32_PROBE_ANYWHERE_RANGE:
+            handle_anywhere_probe(&header);
             break;
         case ILEMU_A32_RESET_IMAGE:
             if (header.payload_size)

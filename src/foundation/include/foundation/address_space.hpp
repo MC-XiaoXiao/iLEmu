@@ -248,9 +248,11 @@ public:
 
     bool map(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, VmMappingAttributes attributes = {});
-    enum class AnonymousMappingMode { Exclusive, Replace };
+    enum class AnonymousMappingMode { Exclusive, Replace, Anywhere };
+    [[nodiscard]] bool supports_native_anywhere_probe() const;
     // Publish a fresh zero-fill mapping under one address-space lock. Replace
-    // retires old backing/JIT state; Exclusive rejects any existing mapping.
+    // retires old backing/JIT state. Anywhere also checks an existing runner
+    // before committing a free address chosen by the guest VM allocator.
     bool map_anonymous(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, AnonymousMappingMode mode,
         VmMappingAttributes attributes = {});

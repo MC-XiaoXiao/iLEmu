@@ -105,6 +105,8 @@ public:
     void protect(std::uint32_t base, unsigned permissions);
     void unmap(std::uint32_t base);
     bool reset_image();
+    [[nodiscard]] bool supports_anywhere_probe() const noexcept { return anywhere_probe_supported_; }
+    bool permits_anywhere_range(std::uint32_t base, std::uint32_t size);
     void push(std::uint32_t base, const NativePageBytes&);
     NativePageBytes pull(std::uint32_t base);
     PulledPage pull_and_protect(std::uint32_t base, unsigned permissions);
@@ -152,6 +154,7 @@ private:
     bool write_guards_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;
+    bool anywhere_probe_supported_ = false;
     bool run_repair_supported_ = false;
     bool inline_page_supported_ = false;
     std::size_t inline_batch_limit_ = 0;

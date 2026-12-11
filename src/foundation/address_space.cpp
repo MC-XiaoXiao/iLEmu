@@ -743,6 +743,12 @@ void AddressSpace::map_range_locked(std::uint32_t first, std::uint64_t end,
     bump_executable_content_generation_locked();
 }
 
+bool AddressSpace::supports_native_anywhere_probe() const
+{
+    const auto lock = read_lock();
+    return native_memory_session_ && native_memory_session_->supports_anywhere_probe();
+}
+
 bool AddressSpace::map_anonymous(std::uint32_t address, std::uint32_t size,
     MemoryPermission permissions, AnonymousMappingMode mode,
     VmMappingAttributes attributes)
@@ -752,12 +758,19 @@ bool AddressSpace::map_anonymous(std::uint32_t address, std::uint32_t size,
     const auto first = page_base(address);
     const auto end = page_range_end(address, size);
     auto lock = write_lock();
-    if (mode == AnonymousMappingMode::Exclusive) {
-        if (vm_map_.overlaps(first, end))
-            return false;
-    } else {
+    if (mode == AnonymousMappingMode::Replace) {
         invalidate_mapping_leases_locked(first, end);
         unmap_range_locked(first, end);
+    } else {
+        if (vm_map_.overlaps(first, end))
+            return false;
+        if (mode == AnonymousMappingMode::Anywhere && native_memory_session_ &&
+            native_memory_session_->supports_anywhere_probe()) {
+            const auto extent = end - first;
+            if (extent > UINT32_MAX || !native_memory_session_->permits_anywhere_range(
+                    first, static_cast<std::uint32_t>(extent)))
+                return false;
+        }
     }
     map_range_locked(first, end, permissions, attributes);
     return true;

@@ -199,6 +199,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
+        anywhere_probe_supported_ =
+            (hello.capabilities & ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE) != 0;
         run_repair_supported_ = write_guards_ &&
             (hello.capabilities & ILEMU_A32_CAP_RUN_AFTER_REPAIR) != 0;
         inline_page_supported_ = write_guards_ &&
@@ -231,6 +233,31 @@ bool RunnerClient::reset_image()
         return false;
     command(ILEMU_A32_RESET_IMAGE, {}, {}, {});
     return true;
+}
+
+bool RunnerClient::permits_anywhere_range(std::uint32_t base, std::uint32_t size)
+{
+    if (!anywhere_probe_supported_)
+        return true;
+    // Retain the existing low-page software assistance policy.
+    if (base < ILEMU_A32_ALIAS_MIN_ADDRESS) {
+        const auto skip = ILEMU_A32_ALIAS_MIN_ADDRESS - base;
+        if (size <= skip)
+            return true;
+        base += skip;
+        size -= skip;
+    }
+    const IlemuA32Range range { base, size, 0 };
+    try {
+        command(ILEMU_A32_PROBE_ANYWHERE_RANGE, bytes_of(range), {}, {});
+        return true;
+    } catch (const RunnerResponseError& error) {
+        const auto code = error.code().value();
+        if (code == EEXIST || code == EALREADY || code == EADDRNOTAVAIL ||
+            code == ENOMEM || code == EACCES || code == EPERM || code == EINVAL)
+            return false;
+        throw;
+    }
 }
 
 bool RunnerClient::install_read_shadow(std::uint32_t base, const NativePageBytes& bytes)
