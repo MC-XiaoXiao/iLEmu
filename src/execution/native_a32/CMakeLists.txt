@@ -1,3 +1,5 @@
+find_package(Threads REQUIRED)
+
 add_library(ilemu_native_a32 STATIC executor.cpp runner_client.cpp)
 add_library(iLEmu::native_a32 ALIAS ilemu_native_a32)
 target_compile_features(ilemu_native_a32 PUBLIC cxx_std_20)
