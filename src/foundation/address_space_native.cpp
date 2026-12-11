@@ -153,7 +153,7 @@ public:
                 memory_.finish_shared_write_tracking_locked(epoch, changed ? 1U : 0U, true);
             }
             auto lock = backing.lock_instruction_read();
-            if (shares_writes && !backing.file_backed()) {
+            if (shares_writes && can_track_external_writes(backing)) {
                 result.external_write_token = backing.pin_shared_write_generation();
                 result.external_write_generation = result.external_write_token->load(
                     std::memory_order_acquire);
@@ -348,6 +348,17 @@ public:
     }
 
 private:
+    static bool can_track_external_writes(const GuestPageBacking& backing)
+    {
+        const auto& file = backing.file_writeback_;
+        // A resident shared vnode page owns its bytes. FilePageCache
+        // publishes descriptor updates on the same physical token as
+        // checked guest/alias writes. Prepared reads can populate the bytes
+        // only before materialization, and writeback only persists them.
+        return !file || (backing.shared_vnode_ && backing.owned_bytes_ &&
+            file->object_identity && !file->immutable_snapshot && !file->immutable_file_view);
+    }
+
     // The common eligibility check has already excluded borrowed/cache bytes,
     // file writeback backing and all shared or COW storage. The retained VM
     // interval only describes demand faults of pages that have not detached.
