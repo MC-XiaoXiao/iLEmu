@@ -111,6 +111,13 @@ private:
 // Guest mappings remain stable and copyout cannot race that publication.
 class NativeMemoryLease {
 public:
+    struct CanonicalPage {
+        std::shared_ptr<void> pin;
+        std::uint64_t storage;
+        int descriptor;
+        std::size_t offset;
+    };
+
     virtual ~NativeMemoryLease() = default;
     virtual std::unique_ptr<NativeMemorySession>& session() noexcept = 0;
     // Preflight the executable image's fixed address without faulting it in.
@@ -129,6 +136,17 @@ public:
     // Refresh a cached mapping without preparing a speculative access.
     // Empty tells the runner to discard the mapping.
     virtual std::optional<NativePage> refresh_page(std::uint32_t base) = 0;
+    // Migrate a proven private data page to canonical physical storage.
+    // The runner retains its own pin through UNMAP or reap.
+    virtual std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t)
+    {
+        return {};
+    }
+    // Check every retained unguarded alias before RUN under the same lease.
+    // A false result requires dropping the alias and refreshing canonical
+    // bytes into the ordinary mirror before allowing guest execution.
+    virtual bool permits_unobserved_canonical_write(
+        std::uint32_t, std::uint64_t) const { return false; }
     virtual bool is_page_current(std::uint32_t, const NativePage&) const
     {
         return false;

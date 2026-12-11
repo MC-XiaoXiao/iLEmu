@@ -100,6 +100,14 @@ public:
 
     [[nodiscard]] bool supports_data_alias() const noexcept { return alias_channel_ >= 0; }
     void map_data_alias(std::uint32_t base, int alias_backing);
+    [[nodiscard]] bool supports_canonical_pages() const noexcept
+    {
+        return canonical_page_supported_ && alias_channel_ >= 0;
+    }
+    // Stopped runner, under the lease that pins the authorized canonical slot.
+    void map_canonical_page(std::uint32_t base, int backing_fd, std::size_t byte_offset);
+    // Synchronously retire, including when a protocol exchange is ambiguous.
+    void retire() noexcept { stop(); }
     void map(std::uint32_t base, unsigned permissions);
     void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes&);
     void protect(std::uint32_t base, unsigned permissions);
@@ -121,6 +129,8 @@ private:
     using Clock = std::chrono::steady_clock;
 
     void stop() noexcept;
+    std::uint32_t next_alias_token() noexcept;
+    void send_alias_fd(std::uint32_t token, int backing_fd);
     void check_startup() const;
     [[nodiscard]] Clock::time_point transport_deadline() const;
     void range_command(std::uint32_t opcode, std::uint32_t base, unsigned permissions);
@@ -147,6 +157,7 @@ private:
 
     int channel_ = -1;
     int alias_channel_ = -1;
+    bool canonical_page_supported_ = false;
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;
     const std::atomic_bool* start_cancelled_ = nullptr;

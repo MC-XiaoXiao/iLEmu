@@ -6,6 +6,7 @@
 // and writeback identity.
 
 #include "foundation/file_page_cache.hpp"
+#include "foundation/native_canonical_storage.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/prepared_file_pages.hpp"
 #include "../native_file_visibility.hpp"
@@ -1541,6 +1542,15 @@ bool GuestFileIoState::synchronize()
 GuestPageBacking::GuestPageBacking()
     : owned_bytes_ { std::make_unique<OwnedBytes>() }
     , bytes_ { owned_bytes_->bytes.data() }
+    , reservation_identity_ { next_reservation_identity.fetch_add(
+          1, std::memory_order_relaxed) }
+{
+}
+
+GuestPageBacking::GuestPageBacking(std::shared_ptr<NativeCanonicalSlot> slot)
+    : native_slot_ { std::move(slot) }
+    , native_bytes_ { &native_slot_->bytes() }
+    , bytes_ { native_bytes_->data() }
     , reservation_identity_ { next_reservation_identity.fetch_add(
           1, std::memory_order_relaxed) }
 {

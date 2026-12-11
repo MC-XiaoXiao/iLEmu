@@ -8,6 +8,7 @@
 #include <asm/unistd.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -19,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/ucontext.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -41,6 +43,7 @@ enum {
     VFP_MAGIC = 0x56465001,
     GUEST_MAPPED = 32,
     GUEST_DATA_ALIAS = 64,
+    GUEST_CANONICAL_PAGE = 128,
     PRIVATE_RW_PAGE = GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE | ILEMU_A32_PRIVATE_WRITE_GRANTED,
     SECCOMP_GUEST_SVC = 0x494c,
 };
@@ -111,6 +114,10 @@ extern long runner_syscall(long number, uintptr_t a, uintptr_t b, uintptr_t c,
                            uintptr_t d, uintptr_t e, uintptr_t f);
 extern void runner_sigreturn(void);
 extern const unsigned char runner_syscall_return[];
+extern long runner_canonical_syscall(long number, uintptr_t a, uintptr_t b, uintptr_t c,
+                                    uintptr_t d, uintptr_t e, uintptr_t f);
+extern const unsigned char runner_canonical_syscall_return[];
+static struct stat64 canonical_stat;
 extern const unsigned char runner_sigreturn_return[];
 
 #define CALL(number, a, b, c) \
@@ -578,6 +585,33 @@ static const unsigned alias_receive_flags = MSG_DONTWAIT | MSG_CMSG_CLOEXEC;
 
 static int install_svc_filter(void)
 {
+    /* Do not extend the old shared-alias or generic syscall site. This site
+     * accepts only metadata queries for FD 0 and the exact canonical mmap2
+     * tuple. The dispatcher closes FD 0 before returning to any guest RUN. */
+#define REQUIRE_WORD(field, value) LOAD_WORD(field), MATCH(value, 1, 0), TRAP
+#define CANONICAL_FILTER \
+    LOAD_WORD(nr), \
+    MATCH(__NR_fstat64, 0, 7), \
+    REQUIRE_WORD(args[0], ILEMU_A32_ALIAS_MAP_FD), \
+    REQUIRE_WORD(args[1], (uintptr_t)&canonical_stat), \
+    ACCEPT, \
+    MATCH(__NR_fcntl64, 0, 11), \
+    REQUIRE_WORD(args[0], ILEMU_A32_ALIAS_MAP_FD), \
+    REQUIRE_WORD(args[2], 0), \
+    LOAD_WORD(args[1]), MATCH(F_GETFL, 1, 0), MATCH(F_GET_SEALS, 0, 1), \
+    ACCEPT, TRAP, \
+    MATCH(__NR_mmap2, 1, 0), TRAP, \
+    LOAD_WORD(args[0]), \
+    BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, ILEMU_A32_ALIAS_MIN_ADDRESS, 1, 0), TRAP, \
+    BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, ILEMU_A32_PAGE_SIZE - 1U, 0, 1), TRAP, \
+    BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, UINT32_MAX - ILEMU_A32_PAGE_SIZE + 1U, 0, 1), TRAP, \
+    REQUIRE_WORD(args[1], ILEMU_A32_PAGE_SIZE), \
+    REQUIRE_WORD(args[2], PROT_READ | PROT_WRITE), \
+    REQUIRE_WORD(args[3], MAP_SHARED | MAP_FIXED_NOREPLACE), \
+    REQUIRE_WORD(args[4], ILEMU_A32_ALIAS_MAP_FD), \
+    LOAD_WORD(args[5]), BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, ILEMU_A32_CANONICAL_SLOTS, 0, 1), TRAP, \
+    ACCEPT
+    enum { canonical_rules = sizeof((struct sock_filter[]){ CANONICAL_FILTER }) / sizeof(struct sock_filter) };
     const uintptr_t syscall_pc = (uintptr_t)runner_syscall_return;
     const uintptr_t sigreturn_pc = (uintptr_t)runner_sigreturn_return;
     // The ARM32 seccomp PC points after SVC. Syscalls are restricted even if
@@ -587,6 +621,8 @@ static int install_svc_filter(void)
         MATCH(AUDIT_ARCH_ARM, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_THREAD),
         LOAD_WORD(instruction_pointer),
+        MATCH((uintptr_t)runner_canonical_syscall_return, 0, canonical_rules),
+        CANONICAL_FILTER,
         MATCH(sigreturn_pc, 0, 4),
         LOAD_WORD(nr), MATCH(__NR_rt_sigreturn, 0, 1), ACCEPT, TRAP,
         MATCH(syscall_pc, 1, 0), TRAP,
@@ -629,6 +665,8 @@ static int install_svc_filter(void)
         LOAD_WORD(args[5]), MATCH(0, 0, 1),
         ACCEPT, TRAP,
     };
+#undef CANONICAL_FILTER
+#undef REQUIRE_WORD
     const struct sock_fprog program = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };
     if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) < 0 ||
         prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0L, 0L) < 0)
@@ -703,13 +741,8 @@ static void handle_anywhere_probe(const IlemuA32Header *header)
     reply(header->opcode, error, NULL, 0);
 }
 
-static void handle_data_alias(const IlemuA32Header *header)
+static int receive_alias_fd(uint32_t expected_token)
 {
-    IlemuA32DataAlias request;
-    if (!alias_channel_available || header->payload_size != sizeof(request) ||
-        !read_all(&request, sizeof(request)))
-        finish(1);
-
     uint32_t token = 0;
     struct iovec payload = { &token, sizeof(token) };
     union {
@@ -724,7 +757,7 @@ static void handle_data_alias(const IlemuA32Header *header)
     };
     // Do not resume guest execution if a queued descriptor cannot be matched.
     if (CALL(__NR_recvmsg, ILEMU_A32_ALIAS_CHANNEL_FD, &message, alias_receive_flags) != sizeof(token) ||
-        !token || token != request.token || (message.msg_flags & (MSG_CTRUNC | MSG_TRUNC)))
+        !token || token != expected_token || (message.msg_flags & (MSG_CTRUNC | MSG_TRUNC)))
         finish(1);
     struct cmsghdr *rights = CMSG_FIRSTHDR(&message);
     if (!rights || rights->cmsg_level != SOL_SOCKET || rights->cmsg_type != SCM_RIGHTS ||
@@ -734,7 +767,16 @@ static void handle_data_alias(const IlemuA32Header *header)
     memcpy(&fd, CMSG_DATA(rights), sizeof(fd));
     if (fd != ILEMU_A32_ALIAS_MAP_FD)
         finish(1);
+    return fd;
+}
 
+static void handle_data_alias(const IlemuA32Header *header)
+{
+    IlemuA32DataAlias request;
+    if (!alias_channel_available || header->payload_size != sizeof(request) ||
+        !read_all(&request, sizeof(request)))
+        finish(1);
+    const int fd = receive_alias_fd(request.token);
     int error = EINVAL;
     const uint32_t base = request.base;
     if (base >= ILEMU_A32_ALIAS_MIN_ADDRESS &&
@@ -759,14 +801,77 @@ static void handle_data_alias(const IlemuA32Header *header)
     reply(header->opcode, error, NULL, 0);
 }
 
+static int map_canonical_page(const IlemuA32CanonicalPage *request, int fd)
+{
+    const uint32_t base = request->base;
+    if (request->reserved || base < ILEMU_A32_ALIAS_MIN_ADDRESS ||
+        (base & (ILEMU_A32_PAGE_SIZE - 1U)) || base > UINT32_MAX - ILEMU_A32_PAGE_SIZE ||
+        (request->byte_offset & (ILEMU_A32_PAGE_SIZE - 1U)) ||
+        request->byte_offset >= ILEMU_A32_CANONICAL_BYTES)
+        return EINVAL;
+    if (page_flags(base) != 0)
+        return EEXIST;
+
+    const long flags = runner_canonical_syscall(__NR_fcntl64, fd, F_GETFL, 0, 0, 0, 0);
+    if (flags < 0)
+        return syscall_error(flags);
+    if ((flags & O_ACCMODE) != O_RDWR)
+        return EACCES;
+    const long seals = runner_canonical_syscall(__NR_fcntl64, fd, F_GET_SEALS, 0, 0, 0, 0);
+    if (seals < 0)
+        return syscall_error(seals);
+    if ((seals & (F_SEAL_GROW | F_SEAL_SHRINK)) != (F_SEAL_GROW | F_SEAL_SHRINK))
+        return EPERM;
+    // Check size after reading irreversible seals so another holder cannot
+    // truncate the arena after validation or induce an out-of-bounds SIGBUS.
+    const long stat_result = runner_canonical_syscall(__NR_fstat64, fd,
+        (uintptr_t)&canonical_stat, 0, 0, 0, 0);
+    if (stat_result < 0)
+        return syscall_error(stat_result);
+    if (!S_ISREG(canonical_stat.st_mode) ||
+        canonical_stat.st_size != ILEMU_A32_CANONICAL_BYTES)
+        return EINVAL;
+
+    const long mapped = runner_canonical_syscall(__NR_mmap2, base, ILEMU_A32_PAGE_SIZE,
+        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd,
+        request->byte_offset / ILEMU_A32_PAGE_SIZE);
+    const int error = syscall_error(mapped);
+    if (error)
+        return error;
+    if ((uint32_t)mapped != base) {
+        if (CALL(__NR_munmap, mapped, ILEMU_A32_PAGE_SIZE, 0) < 0)
+            finish(1);
+        return EADDRNOTAVAIL;
+    }
+    pages[base / ILEMU_A32_PAGE_SIZE] =
+        GUEST_MAPPED | GUEST_CANONICAL_PAGE | ILEMU_A32_READ | ILEMU_A32_WRITE;
+    return 0;
+}
+
+static void handle_canonical_page(const IlemuA32Header *header)
+{
+    IlemuA32CanonicalPage request;
+    if (phase != IDLE || !alias_channel_available || header->payload_size != sizeof(request) ||
+        !read_all(&request, sizeof(request)))
+        finish(1);
+    const int fd = receive_alias_fd(request.token);
+    const int error = map_canonical_page(&request, fd);
+    if (CALL(__NR_close, fd, 0, 0) < 0)
+        finish(1);
+    reply(header->opcode, error, NULL, 0);
+}
+
 static int change_range(const IlemuA32Range *range, uint32_t opcode)
 {
     const bool unmap = opcode == ILEMU_A32_UNMAP;
     uint8_t *flags = &pages[range->address / ILEMU_A32_PAGE_SIZE];
     const size_t count = range->size / ILEMU_A32_PAGE_SIZE;
-    if (!unmap && (range->protection & ~(ILEMU_A32_READ | ILEMU_A32_WRITE))) {
+    if (!unmap) {
         for (size_t i = 0; i < count; ++i) {
-            if (flags[i] & GUEST_DATA_ALIAS)
+            if (flags[i] & GUEST_CANONICAL_PAGE)
+                return EPERM;
+            if ((flags[i] & GUEST_DATA_ALIAS) &&
+                (range->protection & ~(ILEMU_A32_READ | ILEMU_A32_WRITE)))
                 return EINVAL;
         }
     }
@@ -791,6 +896,8 @@ static int change_range(const IlemuA32Range *range, uint32_t opcode)
 static int transfer_page(uint32_t address, uint8_t *buffer, bool push)
 {
     const uint8_t flags = page_flags(address);
+    if (flags & GUEST_CANONICAL_PAGE)
+        return EPERM;
     const int before = native_protection(flags);
     const int required = push ? PROT_READ | PROT_WRITE : PROT_READ;
     const bool change = (before & required) != required;
@@ -836,7 +943,13 @@ static void handle_range(const IlemuA32Header *header)
     if (valid_range(&range) && (!changes_permissions || valid_permissions)) {
         error = 0;
         for (uint32_t offset = 0; offset < range.size; offset += ILEMU_A32_PAGE_SIZE) {
-            const bool mapped = (page_flags(range.address + offset) & GUEST_MAPPED) != 0;
+            const uint8_t flags = page_flags(range.address + offset);
+            if ((opcode == ILEMU_A32_PUSH || opcode == ILEMU_A32_PULL) &&
+                (flags & GUEST_CANONICAL_PAGE)) {
+                error = EPERM;
+                break;
+            }
+            const bool mapped = (flags & GUEST_MAPPED) != 0;
             if (mapped == (opcode == ILEMU_A32_MAP)) {
                 error = mapped ? EALREADY : ENOENT;
                 break;
@@ -1246,7 +1359,8 @@ int main(void)
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 | ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
-            (alias_channel_available ? ILEMU_A32_CAP_DATA_ALIAS : 0),
+            (alias_channel_available ?
+                ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE : 0),
     };
     reply(ILEMU_A32_HELLO, error, &hello, sizeof(hello));
     if (error)
@@ -1285,6 +1399,9 @@ int main(void)
             break;
         case ILEMU_A32_PROBE_ANYWHERE_RANGE:
             handle_anywhere_probe(&header);
+            break;
+        case ILEMU_A32_MAP_CANONICAL_PAGE:
+            handle_canonical_page(&header);
             break;
         case ILEMU_A32_RESET_IMAGE:
             if (header.payload_size)

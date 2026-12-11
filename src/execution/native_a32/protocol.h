@@ -13,6 +13,8 @@
 #define ILEMU_A32_ALIAS_MAP_FD 0
 #define ILEMU_A32_ALIAS_MIN_ADDRESS UINT32_C(0x10000)
 #define ILEMU_A32_PAGE_SIZE UINT32_C(4096)
+#define ILEMU_A32_CANONICAL_SLOTS UINT32_C(128)
+#define ILEMU_A32_CANONICAL_BYTES (ILEMU_A32_CANONICAL_SLOTS * ILEMU_A32_PAGE_SIZE)
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
@@ -36,6 +38,7 @@ enum {
     ILEMU_A32_READ_SHADOW_REVOKE = 14,
     ILEMU_A32_RUN_AFTER_REPAIR = 15,
     ILEMU_A32_MAP_DATA_ALIAS = 17,
+    ILEMU_A32_MAP_CANONICAL_PAGE = 21,
     ILEMU_A32_RUN_INLINE_BATCH_V2 = 16,
     ILEMU_A32_PROBE_ANYWHERE_RANGE = 18,
 };
@@ -60,6 +63,7 @@ enum {
     ILEMU_A32_CAP_READ_SHADOW = 256,
     ILEMU_A32_CAP_RUN_AFTER_REPAIR = 512,
     ILEMU_A32_CAP_DATA_ALIAS = 2048,
+    ILEMU_A32_CAP_CANONICAL_PAGE = 16384,
     ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 = 1024,
     ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE = 4096,
 };
@@ -146,6 +150,16 @@ typedef struct {
     uint32_t token;
 } IlemuA32DataAlias;
 
+/* One fixed RW/NX page from a sealed canonical arena. Transfer its FD and
+ * matching nonzero token before the command. Only UNMAP or image retirement
+ * ends this mapping. Slot allocation and lifetime belong to the parent. */
+typedef struct {
+    uint32_t base;
+    uint32_t token;
+    uint32_t byte_offset;
+    uint32_t reserved;
+} IlemuA32CanonicalPage;
+
 /* INSTALL uses a denied, page-aligned low guest base followed by exactly
  * one page of bytes. REVOKE uses only the base. Neither maps a guest VMA. */
 typedef struct {
@@ -222,6 +236,7 @@ typedef struct {
 #endif
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Header) == 20, "wire header size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Hello) == 8, "wire hello size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32CanonicalPage) == 16, "wire canonical page size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Range) == 12, "wire range size");
 ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32State, d) == 72, "wire VFP offset");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32State) == 336, "wire state size");

@@ -213,6 +213,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         }
         if ((hello.capabilities & ILEMU_A32_CAP_DATA_ALIAS) != 0)
             alias_channel_ = alias_channel.release();
+        canonical_page_supported_ =
+            (hello.capabilities & ILEMU_A32_CAP_CANONICAL_PAGE) != 0;
     } catch (...) {
         stop();
         throw;
@@ -279,15 +281,16 @@ void RunnerClient::revoke_read_shadow(std::uint32_t base)
     command(ILEMU_A32_READ_SHADOW_REVOKE, bytes_of(request), {}, {});
 }
 
-void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
+std::uint32_t RunnerClient::next_alias_token() noexcept
 {
-    if (!supports_data_alias() || alias_backing < 0 ||
-        base < ILEMU_A32_ALIAS_MIN_ADDRESS || base % ILEMU_A32_PAGE_SIZE)
-        throw std::invalid_argument("invalid native-a32 data alias mapping");
     if (++alias_token_ == 0)
         ++alias_token_;
-    IlemuA32DataAlias request { base, alias_token_ };
-    iovec token { &request.token, sizeof(request.token) };
+    return alias_token_;
+}
+
+void RunnerClient::send_alias_fd(std::uint32_t value, int backing_fd)
+{
+    iovec token { &value, sizeof(value) };
     alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control {};
     msghdr message {};
     message.msg_iov = &token;
@@ -298,7 +301,7 @@ void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
     rights->cmsg_level = SOL_SOCKET;
     rights->cmsg_type = SCM_RIGHTS;
     rights->cmsg_len = CMSG_LEN(sizeof(int));
-    std::memcpy(CMSG_DATA(rights), &alias_backing, sizeof(alias_backing));
+    std::memcpy(CMSG_DATA(rights), &backing_fd, sizeof(backing_fd));
 
     // Only called while the guest is stopped. Keep descriptor enqueue and
     // the one consuming exchange serialized with every subsequent RUN.
@@ -306,8 +309,17 @@ void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
     do {
         count = sendmsg(alias_channel_, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
     } while (count < 0 && errno == EINTR);
-    if (count != sizeof(request.token))
+    if (count != sizeof(value))
         system_error("send native-a32 alias backing", count < 0 ? errno : EIO);
+}
+
+void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
+{
+    if (!supports_data_alias() || alias_backing < 0 ||
+        base < ILEMU_A32_ALIAS_MIN_ADDRESS || base % ILEMU_A32_PAGE_SIZE)
+        throw std::invalid_argument("invalid native-a32 data alias mapping");
+    const IlemuA32DataAlias request { base, next_alias_token() };
+    send_alias_fd(request.token, alias_backing);
     try {
         command(ILEMU_A32_MAP_DATA_ALIAS, bytes_of(request), {}, {});
     } catch (const RunnerResponseError&) {
@@ -315,6 +327,30 @@ void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
         throw;
     } catch (...) {
         // An ambiguous exchange can leave an unconsumed capability queued.
+        stop();
+        throw;
+    }
+}
+
+void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd, std::size_t byte_offset)
+{
+    if (!supports_canonical_pages() || backing_fd < 0 ||
+        base < ILEMU_A32_ALIAS_MIN_ADDRESS || base % ILEMU_A32_PAGE_SIZE ||
+        base > UINT32_MAX - ILEMU_A32_PAGE_SIZE ||
+        byte_offset >= ILEMU_A32_CANONICAL_BYTES || byte_offset % ILEMU_A32_PAGE_SIZE)
+        throw std::invalid_argument("invalid native-a32 canonical page mapping");
+
+    const IlemuA32CanonicalPage request { base, next_alias_token(),
+        static_cast<std::uint32_t>(byte_offset), 0 };
+    try {
+        send_alias_fd(request.token, backing_fd);
+        command(ILEMU_A32_MAP_CANONICAL_PAGE, bytes_of(request), {}, {});
+    } catch (const RunnerResponseError&) {
+        // A matched helper reply proves that the transfer FD was closed.
+        throw;
+    } catch (...) {
+        // The helper must not keep a queued descriptor or a mapping of the
+        // borrowed canonical slot after a transport error.
         stop();
         throw;
     }

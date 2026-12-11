@@ -37,6 +37,7 @@ inline constexpr std::uint32_t guest_memory_page_size = 4096;
 inline constexpr std::uint32_t guest_exclusive_granule_size = 64;
 inline constexpr std::size_t guest_file_read_batch_pages = 32;
 using GuestPageBytes = std::array<std::byte, guest_memory_page_size>;
+class NativeCanonicalSlot;
 
 // Runtime-only identity of the host file object and metadata generation
 // observed while its descriptor was opened. ContentIdentity alone is
@@ -346,6 +347,7 @@ private:
 
 public:
     GuestPageBacking();
+    explicit GuestPageBacking(std::shared_ptr<NativeCanonicalSlot>);
     explicit GuestPageBacking(BorrowedBytes source);
     ~GuestPageBacking();
     GuestPageBacking(const GuestPageBacking& other);
@@ -356,6 +358,10 @@ public:
         return ByteView { bytes_, guest_memory_page_size };
     }
     [[nodiscard]] GuestPageBytes copy_bytes() const;
+    [[nodiscard]] const std::shared_ptr<NativeCanonicalSlot>& native_slot() const noexcept
+    {
+        return native_slot_;
+    }
 
     // The initial reservation seed uniquely names this physical storage and
     // stays fixed when individual exclusive granules are invalidated. Reading
@@ -425,15 +431,19 @@ private:
 
     [[nodiscard]] bool has_immutable_bytes() const noexcept
     {
-        return !owned_bytes_;
+        return !owned_bytes_ && !native_slot_;
     }
     [[nodiscard]] GuestPageBytes& writable_bytes() const noexcept
     {
-        assert(owned_bytes_);
-        return owned_bytes_->bytes;
+        assert(!has_immutable_bytes());
+        if (owned_bytes_)
+            return owned_bytes_->bytes;
+        return *native_bytes_;
     }
 
     std::unique_ptr<OwnedBytes> owned_bytes_;
+    std::shared_ptr<NativeCanonicalSlot> native_slot_;
+    GuestPageBytes* native_bytes_ = nullptr;
     // Direct JIT reads use a stable address. file_writeback_ pins any mapped
     // bytes for the backing's lifetime.
     const std::byte* const bytes_;

@@ -911,6 +911,7 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
         !native_memory_session_->reset_for_exec())
         native_memory_session_.reset();
     native_image_probe_address_.reset();
+    native_canonical_arena_.reset();
     invalidate_native_mirrors_locked();
     native_write_tracked_pages_.clear();
     native_has_writable_aliases_.store(false, std::memory_order_release);
@@ -1438,7 +1439,7 @@ bool AddressSpace::share_pages_locked(std::uint32_t address, std::uint64_t end,
         if (!page.backing) {
             page.backing = std::make_shared<GuestPageBacking>();
             record_resident_page_locked();
-        } else if (page.file_cached ||
+        } else if (page.backing->native_slot() || page.file_cached ||
                    (page.copy_on_write_possible && !page.shared_writable &&
                        page.backing.use_count() != 1)) {
             page.backing = std::make_shared<GuestPageBacking>(*page.backing);
@@ -2085,30 +2086,33 @@ void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
         read_table->set_entry(index, pointer);
     }
 
-    constexpr auto write_required = static_cast<std::uint8_t>(
-        mapped_page_flag | permission_bits(MemoryPermission::Read) |
-        permission_bits(MemoryPermission::Write));
     if (!jit_write_page_table_enabled_ || !write_entry ||
-        (translation & permission_bits(MemoryPermission::Write)) == 0U ||
-        (parallel_access_ && page != nullptr && page->shared_writable) ||
-        (flags & write_required) != write_required ||
-        (flags & permission_bits(MemoryPermission::Execute)) != 0U ||
-        tracks_write_locked(base, page_size) ||
-        (page != nullptr && page->backing &&
-            page->backing->shared_write_tracking_enabled())) {
+        !allows_direct_write_locked(base, page, static_cast<std::uint8_t>(translation), true)) {
         return;
     }
-    if (page == nullptr || !page->backing || page->file_cached ||
-        page->instructions ||
-        (page->copy_on_write_possible && !page->shared_writable)) {
-        return;
-    }
-    if (exclusive_write_tracked_pages_.contains(base))
-        return;
     *write_entry = jit_page_pointer(page->backing->writable_bytes().data(), base);
     direct_jit_write_pages_.insert(base);
     if (page->shared_writable)
         direct_shared_jit_write_pages_.insert(base);
+}
+
+bool AddressSpace::allows_direct_write_locked(std::uint32_t base,
+    const Page* page, std::uint8_t translation, bool observes_native_mirror) const
+{
+    constexpr auto write_required = static_cast<std::uint8_t>(
+        mapped_page_flag | permission_bits(MemoryPermission::Read) |
+        permission_bits(MemoryPermission::Write));
+    const auto flags = page_permission_locked(base / page_size);
+    return (translation & permission_bits(MemoryPermission::Write)) != 0U &&
+           (flags & write_required) == write_required &&
+           (flags & permission_bits(MemoryPermission::Execute)) == 0U &&
+           page && page->backing && !page->file_cached && !page->instructions &&
+           (!page->copy_on_write_possible || page->shared_writable) &&
+           (!parallel_access_ || !page->shared_writable) &&
+           !page->backing->shared_write_tracking_enabled() &&
+           !write_tracked_pages_.contains(base) &&
+           (!observes_native_mirror || !native_write_tracked_pages_.contains(base)) &&
+           !exclusive_write_tracked_pages_.contains(base);
 }
 
 void AddressSpace::refresh_jit_page_range_locked(
@@ -3280,6 +3284,16 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
 
     // Fork can change the write eligibility of every parent-private backing.
     invalidate_native_mirrors_locked();
+    // Copy direct storage before either address space can inherit it. A
+    // stopped helper may retain the old slot until its next mapping refresh;
+    // its slot pin is independent of these guest backing references.
+    auto* source = const_cast<AddressSpace*>(this);
+    for (auto& [base, page] : *source->pages_) {
+        if (page.backing && page.backing->native_slot()) {
+            page.backing = std::make_shared<GuestPageBacking>(*page.backing);
+            source->refresh_jit_page_locked(base);
+        }
+    }
     result->vm_map_ = vm_map_;
     result->translation_profile_map_ = translation_profile_map_;
     std::size_t non_copy_index = 0;

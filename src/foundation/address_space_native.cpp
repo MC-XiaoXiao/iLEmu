@@ -2,6 +2,8 @@
 
 #include "execution/native_memory.hpp"
 #include "foundation/address_space.hpp"
+#include "foundation/native_canonical_storage.hpp"
+#include "jit_backend_capabilities.hpp"
 #include "native_file_visibility.hpp"
 
 #include <algorithm>
@@ -199,6 +201,42 @@ public:
         return native_descriptor_write_generation();
     }
 
+    std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t base) override
+    {
+        auto* page = memory_.find_page_locked(base);
+        if (!canonical_eligible_page(base, page))
+            return {};
+        if (!page->backing->native_slot()) {
+            if (!memory_.native_canonical_arena_)
+                memory_.native_canonical_arena_ = NativeCanonicalArena::create();
+            if (!memory_.native_canonical_arena_)
+                return {};
+            auto slot = memory_.native_canonical_arena_->allocate();
+            if (!slot)
+                return {};
+            std::ranges::copy(page->backing->bytes(), slot->bytes().begin());
+            auto backing = std::make_shared<GuestPageBacking>(std::move(slot));
+            memory_.native_write_tracked_pages_.insert(base);
+            page->backing = std::move(backing);
+            memory_.note_native_page_change_locked(base);
+            memory_.refresh_jit_page_locked(base);
+        }
+        const auto& slot = page->backing->native_slot();
+        return CanonicalPage { slot, page->backing->storage_identity(),
+            slot->descriptor(), slot->offset() };
+    }
+
+    bool permits_unobserved_canonical_write(
+        std::uint32_t base, std::uint64_t storage) const override
+    {
+        // The ordinary JIT would grant the same checked private writable
+        // pointer under this lease. The native mirror's self-observation is
+        // unnecessary because both views share these physical bytes.
+        const auto* page = memory_.find_page_locked(base);
+        return canonical_eligible_page(base, page) && page->backing->native_slot() &&
+               page->backing->storage_identity() == storage;
+    }
+
     bool commit_dirty_page(std::uint32_t base,
         const execution::NativePageBytes& original,
         const execution::NativePageBytes& incoming) override
@@ -274,6 +312,28 @@ public:
     }
 
 private:
+    bool canonical_eligible_page(std::uint32_t base, const Page* page) const
+    {
+        constexpr auto rw = unsigned(MemoryPermission::Read | MemoryPermission::Write);
+        constexpr auto rwx = rw | unsigned(MemoryPermission::Execute);
+        if (!JitBackendCapabilities::runtime_memory_table_links ||
+            !memory_.jit_page_table_enabled_ || !memory_.jit_write_page_table_enabled_ ||
+            memory_.exclusive_write_observer_ ||
+            base < 0x10000U || base != native_page_base(base) ||
+            !memory_.parallel_access_ || memory_.pages_.use_count() != 1 ||
+            (memory_.page_permission_locked(base / page_size) & rwx) != rw ||
+            memory_.find_file_mapping_locked(base))
+            return false;
+        const auto translation = static_cast<std::uint8_t>(translated_permissions(base, page));
+        if (!memory_.allows_direct_write_locked(base, page, translation, false) ||
+            !private_write_safe(*page, translation) ||
+            page->backing.use_count() != 1 || page->backing->has_immutable_bytes())
+            return false;
+        // Physical reservations can escape through a checked exclusive view.
+        // This page must stay on the observed write path in that case.
+        return page->backing->reservation_granules_.load(std::memory_order_acquire) == nullptr;
+    }
+
     bool private_read_safe(const Page& page, std::uint32_t base, unsigned permissions) const
     {
         if ((permissions & unsigned(MemoryPermission::Read)) == 0 || !page.backing ||
