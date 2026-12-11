@@ -744,6 +744,9 @@ private:
         std::uint32_t address, std::size_t size, Page& page);
     void mark_written_locked(std::uint32_t address, std::size_t size);
     void mark_written_batch_locked(std::span<const WrittenRange> ranges);
+    void note_canonical_page_change_locked(std::uint32_t base) const noexcept;
+    void note_canonical_range_change_locked(std::uint32_t first, std::uint64_t end) const noexcept;
+    void advance_canonical_epoch_locked() const noexcept;
     void note_native_page_change_locked(std::uint32_t base) noexcept;
     void note_native_range_change_locked(std::uint32_t first, std::uint64_t end) noexcept;
     void invalidate_native_mirrors_locked() const noexcept;
@@ -856,6 +859,9 @@ private:
     std::shared_ptr<HostSharedFileWriter> shared_file_writer_;
     std::function<void()> exclusive_write_observer_;
     NativeTrackedPages<page_size> native_write_tracked_pages_;
+    NativeTrackedPages<page_size> native_canonical_tracked_pages_;
+    // Physical reservation lookup can publish under a shared memory lock.
+    mutable std::atomic<std::uint64_t> native_canonical_epoch_ { 1 };
     std::optional<std::uint32_t> native_image_probe_address_;
     bool native_exec_after_worker_ = false;
     std::atomic<bool> native_has_writable_aliases_ { };

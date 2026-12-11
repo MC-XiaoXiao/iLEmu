@@ -115,6 +115,8 @@ private:
 // Guest mappings remain stable and copyout cannot race that publication.
 class NativeMemoryLease {
 public:
+    using CanonicalObserverStamp = std::array<std::uint64_t, 2>;
+
     struct CanonicalPage {
         std::shared_ptr<void> pin;
         std::uint64_t storage;
@@ -148,6 +150,12 @@ public:
     // Migrate a proven private data page to canonical physical storage.
     // The runner retains its own pin through UNMAP or reap.
     virtual std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t)
+    {
+        return {};
+    }
+    // Opt in when an equal stamp certifies previously validated aliases.
+    // An unknown stamp requires exact validation under the current lease.
+    virtual std::optional<CanonicalObserverStamp> canonical_observer_stamp() const noexcept
     {
         return {};
     }

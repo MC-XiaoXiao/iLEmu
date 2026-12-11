@@ -104,6 +104,7 @@ public:
         shared_pages_.clear();
         pages_.clear();
         canonical_pages_.clear();
+        canonical_observer_stamp_.reset();
         hot_page_count_ = 0;
         has_mapped_data_alias_ = false;
         blocked_pages_.clear();
@@ -120,19 +121,24 @@ public:
         if (!canonical_pages_.empty()) {
             if (const auto reason = checkpoint(); reason != StopReason::None)
                 return reason;
-            memory.validate_unobserved_canonical_pages(canonical_pages_);
-        }
-        for (auto page = canonical_pages_.begin(); page != canonical_pages_.end();) {
-            if (page->permitted) {
-                ++page;
-                continue;
+            const auto stamp = memory.canonical_observer_stamp();
+            if (!stamp || stamp != canonical_observer_stamp_) {
+                canonical_observer_stamp_.reset();
+                memory.validate_unobserved_canonical_pages(canonical_pages_);
+                for (auto page = canonical_pages_.begin(); page != canonical_pages_.end();) {
+                    if (page->permitted) {
+                        ++page;
+                        continue;
+                    }
+                    if (const auto reason = checkpoint(); reason != StopReason::None)
+                        return reason;
+                    runner.unmap(page->base);
+                    rebuild_canonical_mirror(memory, page->base);
+                    // Keep the pin until the old mapping is definitely gone.
+                    page = canonical_pages_.erase(page);
+                }
+                canonical_observer_stamp_ = stamp;
             }
-            if (const auto reason = checkpoint(); reason != StopReason::None)
-                return reason;
-            runner.unmap(page->base);
-            rebuild_canonical_mirror(memory, page->base);
-            // Keep the pin until the old mapping is definitely gone.
-            page = canonical_pages_.erase(page);
         }
         const auto descriptor_generation = memory.descriptor_write_generation();
         if (!descriptor_generation || descriptor_generation != descriptor_generation_ ||
@@ -735,6 +741,7 @@ private:
         }
         page->second.storage = pending.storage;
         page->second.canonical = true;
+        canonical_observer_stamp_.reset();
         acknowledge_page(base);
     }
 
@@ -934,6 +941,7 @@ private:
     std::vector<std::uint32_t> dirty_pages_;
     std::vector<std::uint32_t> alias_writers_;
     std::vector<NativeMemoryLease::CanonicalPage> canonical_pages_;
+    std::optional<NativeMemoryLease::CanonicalObserverStamp> canonical_observer_stamp_;
     std::array<std::uint32_t, canonical_page_limit> hot_pages_;
     std::size_t hot_page_count_ = 0;
     bool has_mapped_data_alias_ = false;

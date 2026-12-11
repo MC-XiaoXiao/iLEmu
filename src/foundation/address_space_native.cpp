@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
 #include <shared_mutex>
 #include <variant>
 
@@ -222,10 +223,25 @@ public:
             memory_.note_native_page_change_locked(base);
             memory_.refresh_jit_page_locked(base);
         }
+        try {
+            memory_.native_canonical_tracked_pages_.insert(base);
+        } catch (const std::bad_alloc&) {
+            // Losing the sparse index only disables the fast validation.
+            memory_.native_canonical_epoch_.store(UINT64_MAX, std::memory_order_relaxed);
+        }
         const auto& slot = page->backing->native_slot();
         return CanonicalPage { slot, page->backing->storage_identity(),
             slot->descriptor(), static_cast<std::uint32_t>(slot->offset()), base, true,
             file ? memory_.native_file_copy_revision_ : 0 };
+    }
+
+    std::optional<CanonicalObserverStamp> canonical_observer_stamp() const noexcept override
+    {
+        const auto epoch = memory_.native_canonical_epoch_.load(std::memory_order_relaxed);
+        const auto file_revision = memory_.native_file_copy_revision_;
+        if (!canonical_enabled() || epoch == UINT64_MAX || file_revision == UINT64_MAX)
+            return {};
+        return CanonicalObserverStamp { epoch, file_revision };
     }
 
     void validate_unobserved_canonical_pages(std::span<CanonicalPage> pages) const override
