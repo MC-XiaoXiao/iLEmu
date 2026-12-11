@@ -4,6 +4,7 @@
 #include "runner_pool.hpp"
 
 #include <chrono>
+#include <sstream>
 #include <string>
 
 namespace ilemu::execution::native_a32 {
@@ -22,7 +23,8 @@ struct InitialRunner {
 
 inline InitialRunner open_initial_runner(const std::filesystem::path& path,
     std::optional<std::uint32_t> primary_image, bool retry_image_collision,
-    const RunnerStartupControl& startup, RunnerPool* pool = nullptr)
+    const RunnerStartupControl& startup, RunnerPool* pool = nullptr,
+    const NativeMemoryLease* memory = nullptr)
 {
     const bool retry = retry_image_collision && primary_image &&
         *primary_image != 0 && page_base(*primary_image) == *primary_image;
@@ -37,6 +39,15 @@ inline InitialRunner open_initial_runner(const std::filesystem::path& path,
         ++workers;
         candidate->runner.set_startup_control(&startup);
         try {
+            if (memory) {
+                candidate->load_private_layout();
+                if (const auto conflict = memory->host_image_overlap(candidate->host_image_loads())) {
+                    std::ostringstream message;
+                    message << "native-a32 initial worker private image overlaps live guest VM at 0x"
+                            << std::hex << *conflict;
+                    throw InitialImageCollision(message.str());
+                }
+            }
             candidate->probe_image(primary_image, retry);
         } catch (const InitialImageCollision& error) {
             startup.checkpoint();

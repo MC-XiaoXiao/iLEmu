@@ -43,9 +43,15 @@ struct NativePageResult {
     const char* incompatibility = nullptr;
 };
 
+struct NativeHostLoad {
+    std::uint32_t base;
+    std::uint64_t end;
+};
+
 class NativeMemorySession {
 public:
     virtual ~NativeMemorySession() = default;
+    virtual std::span<const NativeHostLoad> host_image_loads() const noexcept { return {}; }
     [[nodiscard]] virtual bool supports_anywhere_probe() const noexcept { return false; }
     // Check only a proposed ordinary anywhere allocation. No guest bytes or
     // host mappings are retained by a successful availability check.
@@ -139,6 +145,8 @@ public:
     // A fresh task may replace an unpublished worker only at a validated
     // main-image page. An exec with a previously published worker cannot.
     virtual bool allows_initial_image_retry() const noexcept { return false; }
+    virtual std::optional<std::uint32_t> host_image_overlap(
+        std::span<const NativeHostLoad>) const { return {}; }
     // An executed access can install a VM translation, materialize file bytes,
     // and charge the task. A result may instead identify a fault or a native
     // mapping incompatibility.

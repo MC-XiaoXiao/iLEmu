@@ -250,6 +250,9 @@ public:
     bool map(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, VmMappingAttributes attributes = {});
     enum class AnonymousMappingMode { Exclusive, Replace, Anywhere };
+    // Private host reservations are never made visible as guest VM mappings.
+    [[nodiscard]] std::optional<std::uint64_t> native_host_load_end(
+        std::uint32_t address, std::uint32_t size) const;
     [[nodiscard]] bool supports_native_anywhere_probe() const;
     [[nodiscard]] bool supports_native_anywhere_search() const;
     [[nodiscard]] std::optional<std::uint32_t> map_native_anonymous_anywhere(
@@ -689,6 +692,9 @@ private:
     void unmap_file_mappings_locked(std::uint32_t address, std::uint64_t end);
     std::shared_ptr<FileWritebackRequest> flush_shared_file_pages_locked(
         std::uint32_t address, std::uint64_t end, bool synchronous = false);
+    [[nodiscard]] std::optional<std::uint64_t> native_host_load_end_locked(
+        std::uint32_t first, std::uint64_t end) const;
+    bool admit_native_mapping_locked(std::uint32_t first, std::uint64_t end);
     void map_range_locked(std::uint32_t address, std::uint64_t end,
         MemoryPermission permissions, VmMappingAttributes attributes);
     void unmap_range_locked(std::uint32_t address, std::uint64_t end,
@@ -864,6 +870,7 @@ private:
     mutable std::atomic<std::uint64_t> native_canonical_epoch_ { 1 };
     std::optional<std::uint32_t> native_image_probe_address_;
     bool native_exec_after_worker_ = false;
+    bool native_layout_staging_exec_ = false;
     std::atomic<bool> native_has_writable_aliases_ { };
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
     std::array<std::shared_ptr<NativeCanonicalArena>, 3> native_canonical_arenas_;

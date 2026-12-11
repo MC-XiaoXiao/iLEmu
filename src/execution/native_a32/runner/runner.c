@@ -8,6 +8,7 @@
 #include <asm/unistd.h>
 #include <dirent.h>
 #include <errno.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/audit.h>
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1407,6 +1409,55 @@ static int close_inherited_files(void)
     return error;
 }
 
+/* Use the kernel-provided main executable's program-header table. No
+ * guest address, file path, or non-loader pointer is used. */
+static IlemuA32HostLoadLayout host_load_layout;
+
+static bool capture_host_load_layout(void)
+{
+    const uintptr_t address = getauxval(AT_PHDR);
+    const unsigned long count = getauxval(AT_PHNUM);
+    if (!address || !count || count > 64U ||
+        getauxval(AT_PHENT) != sizeof(Elf32_Phdr))
+        return false;
+    const Elf32_Phdr *headers = (const Elf32_Phdr *)address;
+    uint64_t bias = UINT64_MAX;
+    unsigned found = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const Elf32_Phdr *head = &headers[i];
+        if (head->p_type != PT_PHDR)
+            continue;
+        if (++found != 1 || head->p_filesz < count * sizeof(*head) ||
+            head->p_memsz < head->p_filesz || address < head->p_vaddr)
+            return false;
+        bias = address - head->p_vaddr;
+    }
+    if (bias == UINT64_MAX || (bias & (ILEMU_A32_PAGE_SIZE - 1U)))
+        return false;
+
+    IlemuA32HostLoadLayout layout = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        const Elf32_Phdr *head = &headers[i];
+        if (head->p_type != PT_LOAD || !head->p_memsz)
+            continue;
+        const uint64_t begin = bias + head->p_vaddr;
+        const uint64_t end = begin + head->p_memsz;
+        if (end > (UINT64_C(1) << 32) || head->p_filesz > head->p_memsz ||
+            layout.count == ILEMU_A32_MAX_HOST_LOADS)
+            return false;
+        const uint32_t first = (uint32_t)(begin / ILEMU_A32_PAGE_SIZE);
+        const uint32_t after = (uint32_t)((end + ILEMU_A32_PAGE_SIZE - 1U) /
+            ILEMU_A32_PAGE_SIZE);
+        if (layout.count && first < layout.loads[layout.count - 1U].end_page)
+            return false;
+        layout.loads[layout.count++] = (IlemuA32HostLoad) {
+            first, after, head->p_flags & (PF_R | PF_W | PF_X),
+        };
+    }
+    host_load_layout = layout;
+    return layout.count != 0;
+}
+
 int main(void)
 {
     struct sockaddr address;
@@ -1445,6 +1496,7 @@ int main(void)
         if (!error)
             error = phase != IDLE ? EIO : run_error;
     }
+    const bool have_host_load_layout = !error && capture_host_load_layout();
     if (!error) {
         read_shadow_available =
             CALL(__NR_mprotect, read_shadows, sizeof(read_shadows), PROT_NONE) == 0;
@@ -1459,6 +1511,7 @@ int main(void)
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 | ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE |
             ILEMU_A32_CAP_FIND_ANYWHERE_RANGE |
+            (have_host_load_layout ? ILEMU_A32_CAP_HOST_LOAD_LAYOUT : 0) |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
             (alias_channel_available ?
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE : 0),
@@ -1506,6 +1559,14 @@ int main(void)
             break;
         case ILEMU_A32_MAP_CANONICAL_PAGE:
             handle_canonical_page(&header);
+            break;
+        case ILEMU_A32_HOST_LOAD_LAYOUT:
+            if (header.payload_size)
+                finish(1);
+            if (have_host_load_layout)
+                reply(header.opcode, 0, &host_load_layout, sizeof(host_load_layout));
+            else
+                reply(header.opcode, ENOTSUP, NULL, 0);
             break;
         case ILEMU_A32_RESET_IMAGE:
             if (header.payload_size)

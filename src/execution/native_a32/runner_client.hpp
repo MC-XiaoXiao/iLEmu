@@ -113,6 +113,8 @@ public:
     void protect(std::uint32_t base, unsigned permissions);
     void unmap(std::uint32_t base);
     bool reset_image();
+    [[nodiscard]] bool has_host_load_layout() const noexcept { return host_load_layout_supported_; }
+    IlemuA32HostLoadLayout query_host_load_layout();
     [[nodiscard]] bool supports_anywhere_probe() const noexcept { return anywhere_probe_supported_; }
     bool permits_anywhere_range(std::uint32_t base, std::uint32_t size);
     [[nodiscard]] bool supports_anywhere_search() const noexcept { return anywhere_search_supported_; }
@@ -168,6 +170,7 @@ private:
     bool write_guards_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;
+    bool host_load_layout_supported_ {};
     bool anywhere_probe_supported_ = false;
     bool anywhere_search_supported_ = false;
     bool run_repair_supported_ = false;

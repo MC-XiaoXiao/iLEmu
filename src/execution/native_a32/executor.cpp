@@ -393,7 +393,7 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
                 };
                 try {
                     session = native_a32::open_initial_runner(runner_, memory->image_probe_address(),
-                        memory->allows_initial_image_retry(), startup, runner_pool_.get()).session;
+                        memory->allows_initial_image_retry(), startup, runner_pool_.get(), memory.get()).session;
                 } catch (const native_a32::InitialRunnerInterrupted& stopped_startup) {
                     return stopped(stopped_startup.reason, thread.registers[15]);
                 }

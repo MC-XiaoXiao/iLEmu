@@ -199,7 +199,8 @@ void CompatibilityKernel::complete_bsd_mapping(
             return true;
         }
         const auto region = memory_.mapping_region_at_or_after(candidate);
-        return region && static_cast<std::uint64_t>(region->address) < end;
+        return (region && static_cast<std::uint64_t>(region->address) < end) ||
+            memory_.native_host_load_end(candidate, mapped_size).has_value();
     };
     const bool probe_anywhere = flags == (darwin::map_flag::anonymous |
             darwin::map_flag::private_copy) &&
@@ -253,6 +254,11 @@ void CompatibilityKernel::complete_bsd_mapping(
                 const auto end = candidate + mapped_size;
                 if (!region ||
                     static_cast<std::uint64_t>(region->address) >= end) {
+                    if (const auto blocked = memory_.native_host_load_end(
+                            static_cast<std::uint32_t>(candidate), mapped_size)) {
+                        candidate = *blocked;
+                        continue;
+                    }
                     address = static_cast<std::uint32_t>(candidate);
                     found = true;
                     break;
@@ -270,6 +276,10 @@ void CompatibilityKernel::complete_bsd_mapping(
         if (static_cast<std::uint64_t>(address) + mapped_size >
             address_space_end) {
             bsd_error(cpu, bsd_support::invalid_argument);
+            return;
+        }
+        if (memory_.native_host_load_end(address, mapped_size)) {
+            bsd_error(cpu, darwin::error::no_memory);
             return;
         }
         static_cast<void>(unmap_memory(cpu, address, mapped_size));

@@ -13,6 +13,7 @@
 #define ILEMU_A32_ALIAS_MAP_FD 0
 #define ILEMU_A32_ALIAS_MIN_ADDRESS UINT32_C(0x10000)
 #define ILEMU_A32_PAGE_SIZE UINT32_C(4096)
+#define ILEMU_A32_MAX_HOST_LOADS 8U
 #define ILEMU_A32_CANONICAL_SLOTS UINT32_C(128)
 #define ILEMU_A32_CANONICAL_BYTES (ILEMU_A32_CANONICAL_SLOTS * ILEMU_A32_PAGE_SIZE)
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
@@ -42,6 +43,7 @@ enum {
     ILEMU_A32_RUN_INLINE_BATCH_V2 = 16,
     ILEMU_A32_PROBE_ANYWHERE_RANGE = 18,
     ILEMU_A32_FIND_ANYWHERE_RANGE = 22,
+    ILEMU_A32_HOST_LOAD_LAYOUT = 23,
 };
 
 enum {
@@ -68,6 +70,7 @@ enum {
     ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 = 1024,
     ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE = 4096,
     ILEMU_A32_CAP_FIND_ANYWHERE_RANGE = 32768,
+    ILEMU_A32_CAP_HOST_LOAD_LAYOUT = 65536,
 };
 
 enum {
@@ -82,6 +85,19 @@ enum {
     ILEMU_A32_ACCESS_WRITE = 2,
     ILEMU_A32_ACCESS_EXEC = 3,
 };
+
+/* Half-open page indices, including the zero-fill tail of each main ELF
+ * segment. flags are the original PF_R/PF_W/PF_X bits, not MAP permissions. */
+typedef struct {
+    uint32_t first_page;
+    uint32_t end_page;
+    uint32_t flags;
+} IlemuA32HostLoad;
+
+typedef struct {
+    uint32_t count;
+    IlemuA32HostLoad loads[ILEMU_A32_MAX_HOST_LOADS];
+} IlemuA32HostLoadLayout;
 
 /* Search only within this guest-free interval. An address reply of zero
  * means no exact host mapping was available in the interval. */

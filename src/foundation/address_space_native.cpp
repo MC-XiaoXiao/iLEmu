@@ -2,6 +2,7 @@
 
 #include "execution/native_memory.hpp"
 #include "foundation/address_space.hpp"
+#include "foundation/native_host_load_guard.hpp"
 #include "foundation/native_canonical_storage.hpp"
 #include "jit_backend_capabilities.hpp"
 #include "native_file_visibility.hpp"
@@ -88,6 +89,12 @@ public:
             *address == native_page_base(*address) &&
             memory_.range_accessible_locked(*address, page_size,
                 MemoryPermission::Read | MemoryPermission::Execute);
+    }
+
+    std::optional<std::uint32_t> host_image_overlap(
+        std::span<const execution::NativeHostLoad> loads) const override
+    {
+        return native_load_conflict(memory_.vm_map_, loads);
     }
 
     execution::NativePageResult snapshot_page(
@@ -478,6 +485,7 @@ void AddressSpace::set_native_image_probe_address(std::uint32_t address)
 {
     auto lock = write_lock();
     native_image_probe_address_ = address;
+    native_layout_staging_exec_ = false;
 }
 
 std::unique_ptr<execution::NativeMemoryLease> AddressSpace::acquire_native_memory(

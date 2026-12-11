@@ -17,6 +17,15 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
     const auto first = address & ~static_cast<std::uint32_t>(mask);
     const auto end = (std::uint64_t { address } + size + mask) & ~mask;
     auto lock = write_lock();
+    // Reducing a maximum cannot add current permissions. A protection
+    // upgrade (including VM_PROT_COPY) must not expose a host reservation.
+    if (!set_maximum && permissions != MemoryPermission::None &&
+        native_host_load_end_locked(first, end)) {
+        if (!vm_map_.accessible(first, end, MemoryPermission::None))
+            return {};
+        if (!admit_native_mapping_locked(first, end))
+            return { .protection_failure = true };
+    }
     const auto result = vm_map_.protect(first, end, permissions, set_maximum, copy);
     if (result.error != VmMap::ProtectionError::None)
         return { .protection_failure =

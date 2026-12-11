@@ -199,6 +199,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
+        host_load_layout_supported_ = (hello.capabilities & ILEMU_A32_CAP_HOST_LOAD_LAYOUT) != 0;
         anywhere_probe_supported_ =
             (hello.capabilities & ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE) != 0;
         anywhere_search_supported_ = anywhere_probe_supported_ &&
@@ -237,6 +238,29 @@ bool RunnerClient::reset_image()
         return false;
     command(ILEMU_A32_RESET_IMAGE, {}, {}, {});
     return true;
+}
+
+IlemuA32HostLoadLayout RunnerClient::query_host_load_layout()
+{
+    if (!has_host_load_layout())
+        throw std::runtime_error("native-a32 runner cannot report its private load layout; install a matching runner");
+    IlemuA32HostLoadLayout layout {};
+    command(ILEMU_A32_HOST_LOAD_LAYOUT, {}, {}, writable_bytes_of(layout));
+    if (!layout.count || layout.count > ILEMU_A32_MAX_HOST_LOADS)
+        protocol_error("returned an invalid private load layout count");
+    std::uint32_t end = 0;
+    bool executable = false;
+    for (std::size_t i = 0; i < layout.count; ++i) {
+        const auto& load = layout.loads[i];
+        if (load.first_page < end || load.first_page >= load.end_page ||
+            load.end_page > (UINT32_C(1) << 20U) || (load.flags & ~7U))
+            protocol_error("returned invalid private load bounds");
+        executable |= (load.flags & 1U) != 0; // ELF PF_X.
+        end = load.end_page;
+    }
+    if (!executable)
+        protocol_error("returned no executable private load");
+    return layout;
 }
 
 bool RunnerClient::permits_anywhere_range(std::uint32_t base, std::uint32_t size)

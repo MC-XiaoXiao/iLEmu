@@ -71,6 +71,20 @@ public:
                        : std::nullopt;
     }
 
+    void load_private_layout()
+    {
+        const auto layout = runner.query_host_load_layout();
+        for (std::size_t i = 0; i < layout.count; ++i)
+            private_loads_[i] = { layout.loads[i].first_page * ILEMU_A32_PAGE_SIZE,
+                std::uint64_t {layout.loads[i].end_page} * ILEMU_A32_PAGE_SIZE };
+        private_load_count_ = layout.count;
+    }
+
+    std::span<const NativeHostLoad> host_image_loads() const noexcept override
+    {
+        return {private_loads_.data(), private_load_count_};
+    }
+
     bool supports_anywhere_probe() const noexcept override
     {
         return runner.supports_anywhere_probe();
@@ -946,6 +960,8 @@ private:
     std::size_t hot_page_count_ = 0;
     bool has_mapped_data_alias_ = false;
     std::set<std::uint32_t> blocked_pages_;
+    std::array<NativeHostLoad, ILEMU_A32_MAX_HOST_LOADS> private_loads_ {};
+    std::size_t private_load_count_ {};
     std::optional<std::uint32_t> probed_image_;
     std::optional<std::uint64_t> descriptor_generation_;
     std::optional<ExclusiveHint> exclusive_hint_;

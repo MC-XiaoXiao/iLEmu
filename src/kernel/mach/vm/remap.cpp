@@ -191,6 +191,11 @@ bool CompatibilityKernel::dispatch_mach_vm_remap_message(
     }
 
     if (result == kern_success &&
+        (static_cast<std::uint64_t>(target_address) + *size > (UINT64_C(1) << 32U) ||
+            memory_.native_host_load_end(target_address, *size))) {
+        result = kern_no_space;
+    }
+    if (result == kern_success &&
         guest_region_overlaps(memory_, target_address, *size)) {
         if ((*flags & darwin::mach::vm_flags_overwrite) == 0U ||
             !unmap_memory(cpu, target_address, *size)) {

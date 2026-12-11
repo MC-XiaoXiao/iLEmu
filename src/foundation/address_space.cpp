@@ -6,6 +6,7 @@
 // executable backing identities.
 
 #include "foundation/address_space.hpp"
+#include "foundation/native_host_load_guard.hpp"
 #include "execution/native_memory.hpp"
 #include "foundation/file_page_transform.hpp"
 #include "foundation/shared_file_writeback.hpp"
@@ -730,7 +731,41 @@ bool AddressSpace::map(
     const auto first = page_base(address);
     const auto end = page_range_end(address, size);
     auto lock = write_lock();
+    if (!admit_native_mapping_locked(first, end))
+        return false;
     map_range_locked(first, end, permissions, attributes);
+    return true;
+}
+
+std::optional<std::uint64_t> AddressSpace::native_host_load_end_locked(
+    std::uint32_t first, std::uint64_t end) const
+{
+    return native_memory_session_ ? native_load_end(
+        native_memory_session_->host_image_loads(), first, end) : std::nullopt;
+}
+
+std::optional<std::uint64_t> AddressSpace::native_host_load_end(
+    std::uint32_t address, std::uint32_t size) const
+{
+    if (size == 0 || range_overflows(address, size))
+        return {};
+    const auto lock = read_lock();
+    if (native_layout_staging_exec_)
+        return {}; // New image construction can retire the stopped worker.
+    return native_host_load_end_locked(page_base(address), page_range_end(address, size));
+}
+
+bool AddressSpace::admit_native_mapping_locked(
+    std::uint32_t first, std::uint64_t end)
+{
+    if (!native_host_load_end_locked(first, end))
+        return true;
+    if (!native_layout_staging_exec_)
+        return false;
+    // The old image was stopped and RESET_IMAGE completed. The new image is
+    // not runnable until its fixed mappings and entry point are published.
+    native_memory_session_.reset();
+    native_layout_staging_exec_ = false;
     return true;
 }
 
@@ -786,7 +821,8 @@ std::optional<std::uint32_t> AddressSpace::map_native_anonymous_anywhere(
             const auto selected = native_memory_session_->find_anywhere_range(base, size, gap_end);
             if (selected) {
                 const auto end = std::uint64_t { *selected } + size;
-                if (*selected < cursor || end > gap_end || *selected % page_size)
+                if (*selected < cursor || end > gap_end || *selected % page_size ||
+                    !admit_native_mapping_locked(*selected, end))
                     return {};
                 map_range_locked(*selected, end, permissions, attributes);
                 return selected;
@@ -808,6 +844,8 @@ bool AddressSpace::map_anonymous(std::uint32_t address, std::uint32_t size,
     const auto first = page_base(address);
     const auto end = page_range_end(address, size);
     auto lock = write_lock();
+    if (!admit_native_mapping_locked(first, end))
+        return false;
     if (mode == AnonymousMappingMode::Replace) {
         invalidate_mapping_leases_locked(first, end);
         unmap_range_locked(first, end);
@@ -961,6 +999,8 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
     if (reason != Retirement::Exec || !native_memory_session_ ||
         !native_memory_session_->reset_for_exec())
         native_memory_session_.reset();
+    native_layout_staging_exec_ = reason == Retirement::Exec &&
+        native_memory_session_ != nullptr;
     native_image_probe_address_.reset();
     native_canonical_arenas_.fill({});
     invalidate_native_mirrors_locked();
@@ -1416,7 +1456,8 @@ bool AddressSpace::map_file_backing(std::uint32_t address, std::uint32_t size,
         return false;
     auto lock = write_lock();
     const auto end = page_range_end(address, size);
-    if (vm_map_.overlaps(address, end))
+    if (vm_map_.overlaps(address, end) ||
+        !admit_native_mapping_locked(address, end))
         return false;
     invalidate_mapping_leases_locked(address, end);
     const auto file_offset = backing->first_offset;
@@ -1567,7 +1608,7 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
 
     auto lock = write_lock();
     const auto end = page_range_end(address, size);
-    if (vm_map_.overlaps(address, end))
+    if (vm_map_.overlaps(address, end) || !admit_native_mapping_locked(address, end))
         return false;
     invalidate_mapping_leases_locked(address, end);
     const auto shared_writable = mode != PageMappingMode::CopyOnWrite;
@@ -1660,6 +1701,8 @@ std::uint64_t AddressSpace::map_anonymous_with_lease(
         return 0;
 
     constexpr auto permissions = MemoryPermission::Read | MemoryPermission::Write;
+    if (!admit_native_mapping_locked(address, end))
+        return 0;
     try {
         map_range_locked(address, end, permissions, { permissions });
         const CopyInOperation operation { address, initial_data };
