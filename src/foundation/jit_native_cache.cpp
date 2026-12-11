@@ -241,6 +241,12 @@ struct JitNativeCache::Impl {
     // Loaded metadata never moves after initialization. Hash collisions are
     // resolved against the full key in the authenticated, expanded record.
     std::vector<IndexedRecord> records;
+    static constexpr unsigned bucket_bits = 14;
+    static constexpr std::size_t bucket_count = 1U << bucket_bits;
+    std::array<std::uint32_t, bucket_count + 1> bucket_offsets{};
+    static std::size_t hash_bucket(std::size_t hash) {
+        return hash >> (std::numeric_limits<std::size_t>::digits - bucket_bits);
+    }
     std::unordered_set<JitArtifactKey, JitArtifactKeyHash> produced_keys;
     std::unordered_set<JitArtifactKey, JitArtifactKeyHash> pending_keys;
     std::unordered_set<JitArtifactKey, JitArtifactKeyHash> unsupported_keys;
@@ -311,7 +317,7 @@ struct JitNativeCache::Impl {
         std::fprintf(stderr, "[jit-native-cache] loaded=%zu authenticated-bytes=%zu logical-bytes=%zu quota-bytes=%zu group-budget=%zu auth-rejected=%llu incompatible=%llu index-bytes=%zu write=%u\n",
             records.size(), authenticated_bytes.size(), logical_bytes, quota, group_budget,
             static_cast<unsigned long long>(authentication_failures), static_cast<unsigned long long>(incompatible_packs),
-            records.capacity() * sizeof(IndexedRecord), writable ? 1U : 0U);
+            records.capacity() * sizeof(IndexedRecord) + sizeof(bucket_offsets), writable ? 1U : 0U);
         worker = std::thread{[this] { run(); }};
     }
     ~Impl() {
@@ -436,6 +442,14 @@ struct JitNativeCache::Impl {
             return left.record.offset > right.record.offset;
         });
         records.shrink_to_fit();
+        // The hash prefix bounds the search without changing collision order.
+        std::size_t record = 0;
+        for (std::size_t bucket = 0; bucket < bucket_count; ++bucket) {
+            bucket_offsets[bucket] = static_cast<std::uint32_t>(record);
+            while (record < records.size() && hash_bucket(records[record].hash) == bucket)
+                ++record;
+        }
+        bucket_offsets.back() = static_cast<std::uint32_t>(record);
         authenticated_bytes = std::move(exact);
         return true;
     }
@@ -626,8 +640,10 @@ JitNativeCache::~JitNativeCache() = default;
 std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey& key) noexcept {
     try {
         const auto hash = JitArtifactKeyHash{}(key);
-        const auto end = impl_->records.end();
-        auto candidate = std::lower_bound(impl_->records.begin(), end, hash,
+        const auto bucket = Impl::hash_bucket(hash);
+        const auto begin = impl_->records.begin() + impl_->bucket_offsets[bucket];
+        const auto end = impl_->records.begin() + impl_->bucket_offsets[bucket + 1];
+        auto candidate = std::lower_bound(begin, end, hash,
             [](const Impl::IndexedRecord& record, std::size_t value) { return record.hash < value; });
         for (; candidate != end && candidate->hash == hash; ++candidate) {
             Impl::Record source;
