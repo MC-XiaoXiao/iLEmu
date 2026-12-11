@@ -75,9 +75,12 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
     };
     split(address);
     split(end);
-    for (auto entry = file_mappings_.lower_bound(address);
-        entry != file_mappings_.end() && entry->first < end; ++entry)
-        entry->second.needs_copy = true;
+    auto file = file_mappings_.lower_bound(address);
+    if (file != file_mappings_.end() && file->first < end &&
+        native_file_copy_revision_ != std::numeric_limits<std::uint64_t>::max())
+        ++native_file_copy_revision_;
+    for (; file != file_mappings_.end() && file->first < end; ++file)
+        file->second.needs_copy = true;
 
     ensure_unique_page_map_locked();
     // Publish previous shared writes before removing their writeback owner.

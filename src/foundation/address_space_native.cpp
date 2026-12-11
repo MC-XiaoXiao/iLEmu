@@ -7,6 +7,7 @@
 #include "native_file_visibility.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <shared_mutex>
 #include <variant>
 
@@ -205,7 +206,10 @@ public:
     {
         auto* page = memory_.find_page_locked(base);
         if (!canonical_enabled() || base < 0x10000U || base != native_page_base(base) ||
-            !canonical_eligible_page(base, page) || memory_.find_file_mapping_locked(base))
+            !canonical_eligible_page(base, page))
+            return {};
+        const auto* file = memory_.find_file_mapping_locked(base);
+        if (file && !detached_private_file(*file, *page))
             return {};
         if (!page->backing->native_slot()) {
             auto slot = allocate_canonical_slot();
@@ -220,25 +224,36 @@ public:
         }
         const auto& slot = page->backing->native_slot();
         return CanonicalPage { slot, page->backing->storage_identity(),
-            slot->descriptor(), static_cast<std::uint32_t>(slot->offset()), base, true };
+            slot->descriptor(), static_cast<std::uint32_t>(slot->offset()), base, true,
+            file ? memory_.native_file_copy_revision_ : 0 };
     }
 
     void validate_unobserved_canonical_pages(std::span<CanonicalPage> pages) const override
     {
         const bool enabled = canonical_enabled();
+        const auto file_copy_revision = memory_.native_file_copy_revision_;
         for (auto& mapping : pages) {
             mapping.permitted = false;
             if (!enabled)
                 continue;
             const auto* page = memory_.find_page_locked(mapping.base);
             if (!page || !page->backing || !page->backing->native_slot() ||
-                page->backing->storage_identity() != mapping.storage)
+                page->backing->storage_identity() != mapping.storage ||
+                !canonical_eligible_page(mapping.base, page))
                 continue;
-            // A certified anonymous backing cannot gain a FileMapping in
-            // place. map_file_backing rejects a VM overlap; unmap removes
-            // the resident Page, and splits only copy an existing file
-            // interval. A clone detaches canonical storage before copying.
-            mapping.permitted = canonical_eligible_page(mapping.base, page);
+            // New file intervals cannot overlap the canonical resident page.
+            // A remap or fork changes the backing identity. A VM_PROT_COPY
+            // split can retain that identity even after the next private
+            // store clears the page's COW bit, so recheck its file policy.
+            if (mapping.file_copy_revision != 0 &&
+                (mapping.file_copy_revision != file_copy_revision ||
+                    file_copy_revision == std::numeric_limits<std::uint64_t>::max())) {
+                const auto* file = memory_.find_file_mapping_locked(mapping.base);
+                if (!file || !detached_private_file(*file, *page))
+                    continue;
+                mapping.file_copy_revision = file_copy_revision;
+            }
+            mapping.permitted = true;
         }
     }
 
@@ -317,6 +332,18 @@ public:
     }
 
 private:
+    // The common eligibility check has already excluded borrowed/cache bytes,
+    // file writeback backing and all shared or COW storage. The retained VM
+    // interval only describes demand faults of pages that have not detached.
+    static bool detached_private_file(const AddressSpace::FileMapping& file,
+        const Page& page)
+    {
+        return file.mode == AddressSpace::PageMappingMode::CopyOnWrite &&
+               !file.needs_copy && !file.transform && !page.file_writeback &&
+               !page.file_writeback_capable && !page.backing->has_file_source_ &&
+               !page.backing->shared_vnode_;
+    }
+
     std::shared_ptr<NativeCanonicalSlot> allocate_canonical_slot()
     {
         static_assert(std::tuple_size_v<decltype(memory_.native_canonical_arenas_)> ==
@@ -350,7 +377,8 @@ private:
         const auto translation = static_cast<std::uint8_t>(flags & memory_.vm_translation_locked(base / page_size));
         if (!memory_.allows_direct_write_locked(base, page, flags, translation, false) ||
             !private_write_safe(*page, translation) ||
-            page->backing.use_count() != 1 || page->backing->has_immutable_bytes())
+            page->backing.use_count() != 1 || page->backing->has_immutable_bytes() ||
+            page->backing->shared_identity_published_.load(std::memory_order_relaxed))
             return false;
         // Physical reservations can escape through a checked exclusive view.
         // This page must stay on the observed write path in that case.

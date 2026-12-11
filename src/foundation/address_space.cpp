@@ -294,6 +294,13 @@ std::optional<SharedMemoryIdentity> AddressSpace::shared_memory_identity(
     if (!page.shared_writable) {
         bool changed = false;
         static_cast<void>(writable_backing_locked(page, &changed));
+        if (page.backing->native_slot()) {
+            // A native helper holds the address-space lease while running.
+            // Publish a stable ordinary backing before exporting its owner
+            // token. Active mirrors will drop the old slot by identity.
+            page.backing = std::make_shared<GuestPageBacking>(*page.backing);
+            changed = true;
+        }
         if (changed) {
             refresh_jit_page_locked(page_base(address));
             note_native_page_change_locked(page_base(address));
@@ -303,6 +310,7 @@ std::optional<SharedMemoryIdentity> AddressSpace::shared_memory_identity(
     const auto offset = address & (page_size - 1U);
     if (auto file = page.backing->shared_file_identity(offset))
         return file;
+    page.backing->shared_identity_published_.store(true, std::memory_order_relaxed);
     return SharedMemoryIdentity { page.backing, offset };
 }
 

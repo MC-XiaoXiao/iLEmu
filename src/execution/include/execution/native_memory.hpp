@@ -122,6 +122,9 @@ public:
         std::uint32_t offset;
         std::uint32_t base;
         bool permitted = false;
+        // Zero for anonymous mappings. A detached file page must recheck the
+        // file interval if the address space has since applied VM_PROT_COPY.
+        std::uint64_t file_copy_revision = 0;
     };
 
     virtual ~NativeMemoryLease() = default;

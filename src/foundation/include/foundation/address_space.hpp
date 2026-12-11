@@ -861,6 +861,9 @@ private:
     std::atomic<bool> native_has_writable_aliases_ { };
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
     std::array<std::shared_ptr<NativeCanonicalArena>, 3> native_canonical_arenas_;
+    // Only in-place changes of FileMapping::needs_copy can change a file
+    // interval's canonical eligibility without replacing its resident page.
+    std::uint64_t native_file_copy_revision_ = 1;
 };
 
 } // namespace ilemu

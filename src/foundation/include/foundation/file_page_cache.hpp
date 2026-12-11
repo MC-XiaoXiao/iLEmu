@@ -465,6 +465,8 @@ private:
     // avoids taking the page lock for anonymous and already-private pages.
     bool has_file_source_ { };
     bool shared_vnode_ { };
+    // A published weak owner token must survive the next private write.
+    std::atomic<bool> shared_identity_published_ { };
     std::atomic<bool> shared_write_tracking_ { };
     std::atomic<std::uint64_t> shared_write_generation_ { };
     // The observer owns only the token; it cannot make a COW backing look
