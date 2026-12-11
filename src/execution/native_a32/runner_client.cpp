@@ -201,6 +201,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
         anywhere_probe_supported_ =
             (hello.capabilities & ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE) != 0;
+        anywhere_search_supported_ = anywhere_probe_supported_ &&
+            (hello.capabilities & ILEMU_A32_CAP_FIND_ANYWHERE_RANGE) != 0;
         run_repair_supported_ = write_guards_ &&
             (hello.capabilities & ILEMU_A32_CAP_RUN_AFTER_REPAIR) != 0;
         inline_page_supported_ = write_guards_ &&
@@ -260,6 +262,20 @@ bool RunnerClient::permits_anywhere_range(std::uint32_t base, std::uint32_t size
             return false;
         throw;
     }
+}
+
+std::optional<std::uint32_t> RunnerClient::find_anywhere_range(
+    std::uint32_t base, std::uint32_t size, std::uint32_t limit)
+{
+    const IlemuA32FindRange request { base, size, limit };
+    std::uint32_t address;
+    command(ILEMU_A32_FIND_ANYWHERE_RANGE, bytes_of(request), {}, writable_bytes_of(address));
+    if (!address)
+        return {};
+    if (address < base || address % ILEMU_A32_PAGE_SIZE ||
+        std::uint64_t { address } + size > limit)
+        protocol_error("returned a guest address outside the free search range");
+    return address;
 }
 
 bool RunnerClient::install_read_shadow(std::uint32_t base, const NativePageBytes& bytes)

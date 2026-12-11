@@ -81,6 +81,17 @@ public:
         return runner.permits_anywhere_range(base, size);
     }
 
+    bool supports_anywhere_search() const noexcept override
+    {
+        return runner.supports_anywhere_search();
+    }
+
+    std::optional<std::uint32_t> find_anywhere_range(
+        std::uint32_t base, std::uint32_t size, std::uint32_t limit) override
+    {
+        return runner.find_anywhere_range(base, size, limit);
+    }
+
     bool reset_for_exec() noexcept override
     {
         try {

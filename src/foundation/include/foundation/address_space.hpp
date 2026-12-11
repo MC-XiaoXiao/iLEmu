@@ -251,6 +251,10 @@ public:
         MemoryPermission permissions, VmMappingAttributes attributes = {});
     enum class AnonymousMappingMode { Exclusive, Replace, Anywhere };
     [[nodiscard]] bool supports_native_anywhere_probe() const;
+    [[nodiscard]] bool supports_native_anywhere_search() const;
+    [[nodiscard]] std::optional<std::uint32_t> map_native_anonymous_anywhere(
+        std::uint32_t start, std::uint32_t size, MemoryPermission permissions,
+        VmMappingAttributes attributes = {});
     // Publish a fresh zero-fill mapping under one address-space lock. Replace
     // retires old backing/JIT state. Anywhere also checks an existing runner
     // before committing a free address chosen by the guest VM allocator.

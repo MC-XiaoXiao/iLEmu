@@ -41,6 +41,7 @@ enum {
     ILEMU_A32_MAP_CANONICAL_PAGE = 21,
     ILEMU_A32_RUN_INLINE_BATCH_V2 = 16,
     ILEMU_A32_PROBE_ANYWHERE_RANGE = 18,
+    ILEMU_A32_FIND_ANYWHERE_RANGE = 22,
 };
 
 enum {
@@ -66,6 +67,7 @@ enum {
     ILEMU_A32_CAP_CANONICAL_PAGE = 16384,
     ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 = 1024,
     ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE = 4096,
+    ILEMU_A32_CAP_FIND_ANYWHERE_RANGE = 32768,
 };
 
 enum {
@@ -80,6 +82,14 @@ enum {
     ILEMU_A32_ACCESS_WRITE = 2,
     ILEMU_A32_ACCESS_EXEC = 3,
 };
+
+/* Search only within this guest-free interval. An address reply of zero
+ * means no exact host mapping was available in the interval. */
+typedef struct {
+    uint32_t address;
+    uint32_t size;
+    uint32_t limit;
+} IlemuA32FindRange;
 
 /* The child sends HELLO on startup. Replies echo the request opcode and carry
  * either success data or a positive Linux errno with an empty payload. */

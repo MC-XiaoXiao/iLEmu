@@ -741,6 +741,106 @@ static void handle_anywhere_probe(const IlemuA32Header *header)
     reply(header->opcode, error, NULL, 0);
 }
 
+static bool mapped_prefix(uint32_t base, uint32_t page_count)
+{
+    // mincore returns ENOMEM across a hole. Residency bits are irrelevant.
+    // One byte per 4 KiB page fits in transfer for the whole ARM32 range.
+    return CALL(__NR_mincore, base, page_count * ILEMU_A32_PAGE_SIZE, transfer) == 0;
+}
+
+static uint32_t blocking_run_end(uint32_t base, uint32_t limit)
+{
+    const uint32_t max_pages = (limit - base) / ILEMU_A32_PAGE_SIZE;
+    uint32_t mapped = 1; // The first blocking page is already known.
+    uint32_t candidate = 2;
+    while (candidate <= max_pages && mapped_prefix(base, candidate)) {
+        mapped = candidate;
+        candidate *= 2;
+    }
+    uint32_t upper = candidate <= max_pages ? candidate - 1U : max_pages;
+    while (mapped < upper) {
+        const uint32_t middle = mapped + (upper - mapped + 1U) / 2U;
+        if (mapped_prefix(base, middle))
+            mapped = middle;
+        else
+            upper = middle - 1U;
+    }
+    return base + mapped * ILEMU_A32_PAGE_SIZE;
+}
+
+static int probe_exact_range(uint32_t base, uint32_t size)
+{
+    const long mapped = runner_syscall(__NR_mmap2, base, size,
+        PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, (uintptr_t)-1, 0);
+    const int error = syscall_error(mapped);
+    if (error)
+        return error;
+    if (CALL(__NR_munmap, mapped, size, 0) < 0)
+        finish(1);
+    return (uint32_t)mapped == base ? 0 : EADDRNOTAVAIL;
+}
+
+static uint32_t find_host_blocker(uint32_t base, uint32_t size, int error)
+{
+    // Bisect the failed interval. An exact refusal of either half retains
+    // a known obstruction; a successful lower half leaves only the upper.
+    while (size > ILEMU_A32_PAGE_SIZE) {
+        const uint32_t lower = (size / ILEMU_A32_PAGE_SIZE / 2U) * ILEMU_A32_PAGE_SIZE;
+        error = probe_exact_range(base, lower);
+        if (error == EEXIST || error == EADDRNOTAVAIL) {
+            size = lower;
+        } else if (!error) {
+            base += lower;
+            size -= lower;
+            error = EADDRNOTAVAIL; // No exact status for the upper half yet.
+        } else {
+            return 0;
+        }
+    }
+    if (error == EEXIST || mapped_prefix(base, 1))
+        return base;
+    // Exceptional VMAs without a mincore result can still report EEXIST.
+    return probe_exact_range(base, ILEMU_A32_PAGE_SIZE) == EEXIST ? base : 0;
+}
+
+static uint32_t find_anywhere_range(const IlemuA32FindRange *range)
+{
+    uint32_t base = range->address;
+    while ((uint64_t)base + range->size <= range->limit) {
+        const uint32_t end = base + range->size;
+        uint32_t blocked = base;
+        while (blocked != end && !page_flags(blocked))
+            blocked += ILEMU_A32_PAGE_SIZE;
+        if (blocked == end) {
+            const int error = probe_exact_range(base, range->size);
+            if (!error)
+                return base;
+            if (error != EEXIST && error != EADDRNOTAVAIL)
+                return 0;
+            blocked = find_host_blocker(base, range->size, error);
+            if (!blocked)
+                return 0;
+        }
+        base = blocking_run_end(blocked, range->limit);
+    }
+    return 0;
+}
+
+static void handle_anywhere_search(const IlemuA32Header *header)
+{
+    IlemuA32FindRange range;
+    if (header->payload_size != sizeof(range) || !read_all(&range, sizeof(range)))
+        finish(1);
+    if (range.address < ILEMU_A32_ALIAS_MIN_ADDRESS || !range.size ||
+        ((range.address | range.size | range.limit) & (ILEMU_A32_PAGE_SIZE - 1U)) ||
+        (uint64_t)range.address + range.size > range.limit) {
+        reply(header->opcode, EINVAL, NULL, 0);
+        return;
+    }
+    const uint32_t found = find_anywhere_range(&range);
+    reply(header->opcode, 0, &found, sizeof(found));
+}
+
 static int receive_alias_fd(uint32_t expected_token)
 {
     uint32_t token = 0;
@@ -1358,6 +1458,7 @@ int main(void)
             ILEMU_A32_CAP_INLINE_DIRTY_PAGE | ILEMU_A32_CAP_RESET_IMAGE |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 | ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE |
+            ILEMU_A32_CAP_FIND_ANYWHERE_RANGE |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
             (alias_channel_available ?
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE : 0),
@@ -1399,6 +1500,9 @@ int main(void)
             break;
         case ILEMU_A32_PROBE_ANYWHERE_RANGE:
             handle_anywhere_probe(&header);
+            break;
+        case ILEMU_A32_FIND_ANYWHERE_RANGE:
+            handle_anywhere_search(&header);
             break;
         case ILEMU_A32_MAP_CANONICAL_PAGE:
             handle_canonical_page(&header);

@@ -49,6 +49,9 @@ public:
     // Check only a proposed ordinary anywhere allocation. No guest bytes or
     // host mappings are retained by a successful availability check.
     virtual bool permits_anywhere_range(std::uint32_t, std::uint32_t) { return true; }
+    [[nodiscard]] virtual bool supports_anywhere_search() const noexcept { return false; }
+    virtual std::optional<std::uint32_t>
+    find_anywhere_range(std::uint32_t, std::uint32_t, std::uint32_t) { return {}; }
     // Exec can retain the owned host process after revoking its old mappings.
     virtual bool reset_for_exec() noexcept { return false; }
 

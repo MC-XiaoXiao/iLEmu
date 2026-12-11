@@ -214,20 +214,30 @@ void CompatibilityKernel::complete_bsd_mapping(
                 AddressSpace::AnonymousMappingMode::Anywhere, mapping.attributes);
         };
         bool mapped = address != 0 && !overlaps(address) && try_map(address);
-        std::uint64_t start = mach_support::default_dynamic_base;
-        // Skip the failed extent when choosing another ordinary guest VA.
-        // The hint counts against the same budget and is never tried twice.
-        while (!mapped && attempts < max_attempts &&
-                start + mapped_size <= address_space_end) {
-            const auto candidate = mach_support::find_free_guest_region(
-                memory_, static_cast<std::uint32_t>(start), mapped_size);
-            if (!candidate)
-                break;
-            mapped = *candidate != address && try_map(*candidate);
-            if (mapped)
+        if (!mapped && memory_.supports_native_anywhere_search()) {
+            const auto start = attempts != 0 && address == mach_support::default_dynamic_base
+                ? address + AddressSpace::page_size : mach_support::default_dynamic_base;
+            const auto candidate = memory_.map_native_anonymous_anywhere(
+                start, mapped_size, permissions, mapping.attributes);
+            if (candidate) {
                 address = *candidate;
-            else
-                start = std::uint64_t { *candidate } + mapped_size;
+                mapped = true;
+            }
+        } else if (!mapped) {
+            std::uint64_t start = mach_support::default_dynamic_base;
+            // Workers with only the original probe still use bounded retries.
+            while (!mapped && attempts < max_attempts &&
+                    start + mapped_size <= address_space_end) {
+                const auto candidate = mach_support::find_free_guest_region(
+                    memory_, static_cast<std::uint32_t>(start), mapped_size);
+                if (!candidate)
+                    break;
+                mapped = *candidate != address && try_map(*candidate);
+                if (mapped)
+                    address = *candidate;
+                else
+                    start = std::uint64_t { *candidate } + mapped_size;
+            }
         }
         if (!mapped) {
             bsd_error(cpu, darwin::error::no_memory);

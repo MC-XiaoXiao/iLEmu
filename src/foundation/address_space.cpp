@@ -749,6 +749,45 @@ bool AddressSpace::supports_native_anywhere_probe() const
     return native_memory_session_ && native_memory_session_->supports_anywhere_probe();
 }
 
+bool AddressSpace::supports_native_anywhere_search() const
+{
+    const auto lock = read_lock();
+    return native_memory_session_ && native_memory_session_->supports_anywhere_search();
+}
+
+std::optional<std::uint32_t> AddressSpace::map_native_anonymous_anywhere(
+    std::uint32_t start, std::uint32_t size, MemoryPermission permissions,
+    VmMappingAttributes attributes)
+{
+    if (!size || (start | size) % page_size)
+        return {};
+    auto lock = write_lock();
+    if (!native_memory_session_ || !native_memory_session_->supports_anywhere_search())
+        return {};
+
+    // The native MAP protocol uses representable exclusive page ends.
+    constexpr auto limit = UINT32_MAX & ~(page_size - 1U);
+    for (std::uint64_t cursor = start; cursor + size <= limit;) {
+        const auto base = static_cast<std::uint32_t>(cursor);
+        const auto region = vm_map_.region_at_or_after(base);
+        const auto gap_end = region ? std::min(region->address, limit) : limit;
+        if (cursor + size <= gap_end) {
+            const auto selected = native_memory_session_->find_anywhere_range(base, size, gap_end);
+            if (selected) {
+                const auto end = std::uint64_t { *selected } + size;
+                if (*selected < cursor || end > gap_end || *selected % page_size)
+                    return {};
+                map_range_locked(*selected, end, permissions, attributes);
+                return selected;
+            }
+        }
+        if (!region || region->end <= cursor)
+            break;
+        cursor = region->end;
+    }
+    return {};
+}
+
 bool AddressSpace::map_anonymous(std::uint32_t address, std::uint32_t size,
     MemoryPermission permissions, AnonymousMappingMode mode,
     VmMappingAttributes attributes)
