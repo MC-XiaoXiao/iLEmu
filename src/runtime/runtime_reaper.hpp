@@ -38,12 +38,12 @@ public:
         work_available_.notify_one();
     }
 
-    void clear_address_space(AddressSpace& memory)
+    void retire_exec_image(AddressSpace& memory)
     {
         {
             std::lock_guard lock { mutex_ };
             if (mapping_count_ < 2U) {
-                mappings_.push_back(memory.retire_mappings());
+                mappings_.push_back(memory.retire_mappings(AddressSpace::Retirement::Exec));
                 ++mapping_count_;
                 ++statistics_.mappings;
                 work_available_.notify_one();
@@ -51,7 +51,7 @@ public:
             }
         }
         ++statistics_.synchronous_clears;
-        memory.clear();
+        static_cast<void>(memory.retire_mappings(AddressSpace::Retirement::Exec));
     }
 
     [[nodiscard]] std::optional<std::uint64_t> pending_jit_code_bytes()

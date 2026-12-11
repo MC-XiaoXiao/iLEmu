@@ -44,6 +44,8 @@ class EmulatorActivity : SDLActivity() {
 
     override fun getArguments(): Array<String> {
         val arguments = intent.getStringArrayExtra("arguments") ?: arrayOf("help")
+        if (SessionExecutor.fromArguments(arguments) == SessionExecutor.NATIVE_A32)
+            nativeSetenv("ILEMU_NATIVE_A32_RUNNER", SessionExecutor.nativeRunner(this).path)
         val delimiter = if (arguments.firstOrNull() == "boot") arguments.indexOf("--") else -1
         val hostEnd = if (delimiter >= 0) delimiter else arguments.size
         val log = SessionLogs.file(this, containerId).also { it.parentFile?.mkdirs() }
@@ -132,10 +134,17 @@ class EmulatorActivity : SDLActivity() {
                     0 -> showLog()
                     1 -> {
                         val entry = containerId?.let { runCatching { ContainerRepository(this).get(it) }.getOrNull() }
-                        MaterialAlertDialogBuilder(this).setTitle("运行配置").setMessage(
-                            "${entry?.device ?: "诊断会话"}\n" +
-                                (entry?.let { "iOS ${it.version} (${it.build})\n${it.cores} 核 · JIT ${it.jitCacheMiB} MiB\n\n关闭后可在容器设置中修改。" } ?: "")
-                        ).setPositiveButton("关闭", null).show()
+                        val executor = SessionExecutor.fromArguments(intent.getStringArrayExtra("arguments").orEmpty())
+                        val configuration = buildList {
+                            add(entry?.device ?: "诊断会话")
+                            entry?.let {
+                                add("iOS ${it.version} (${it.build})")
+                                add(if (executor == SessionExecutor.JIT) "${it.cores} 核 · JIT ${it.jitCacheMiB} MiB" else "${it.cores} 核")
+                            }
+                            add(getString(R.string.session_executor_active, getString(executor.label)))
+                        }.joinToString("\n")
+                        MaterialAlertDialogBuilder(this).setTitle("运行配置").setMessage(configuration)
+                            .setPositiveButton("关闭", null).show()
                     }
                     2 -> confirmStop()
                 }

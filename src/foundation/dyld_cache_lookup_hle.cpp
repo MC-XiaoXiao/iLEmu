@@ -224,6 +224,6 @@ void register_dyld_cache_lookup_hle(UserlandHleRegistry& registry,
         [state = std::move(state), cache = std::move(cache)](UserlandHleCall& call) {
             lookup(call, *state, cache);
         }, UserlandHleRegistry::SymbolLookup::Image,
-        UserlandHleRegistry::EntryPatch::InstructionFetch);
+        UserlandHleRegistry::EntryPatch::InstructionFetchOptimization);
 }
 } // namespace ilemu

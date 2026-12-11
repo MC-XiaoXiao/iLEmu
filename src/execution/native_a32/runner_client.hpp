@@ -1,0 +1,147 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include "execution/arm_state.hpp"
+#include "execution/native_memory.hpp"
+#include "protocol.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <span>
+#include <system_error>
+#include <sys/types.h>
+
+struct iovec;
+
+namespace ilemu::execution::native_a32 {
+
+// A matched protocol reply from the runner. Transport errors are ordinary
+// system errors and cannot authorize low-address software assistance.
+class RunnerResponseError final : public std::system_error {
+public:
+    using std::system_error::system_error;
+};
+
+class RunnerClient {
+public:
+    struct PulledPage {
+        NativePageBytes bytes;
+        std::exception_ptr protection_error;
+    };
+
+    struct PageRearm {
+        std::uint32_t base;
+        unsigned permissions;
+    };
+
+    static constexpr std::size_t writeback_batch_size = 32;
+    using PageCommit = std::function<void(std::uint32_t, const NativePageBytes&)>;
+
+    struct InlineRequest {
+        std::array<std::uint32_t, ILEMU_A32_MAX_INLINE_PAGES> previous_pages {};
+        std::size_t previous_count = 0;
+        bool all_eligible = false;
+    };
+
+    struct Repair {
+        std::uint32_t operation;
+        std::uint32_t base;
+        unsigned permissions;
+        const NativePageBytes* data = nullptr;
+        bool applied = false;
+    };
+
+    struct InlinePage {
+        std::uint32_t address;
+        std::uint32_t rearm_status;
+        NativePageBytes bytes;
+    };
+
+    struct RunOutcome {
+        IlemuA32RunResult result;
+        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES> dirty_pages;
+        std::size_t dirty_count = 0;
+        std::span<const InlinePage> inline_pages; // Valid until the next run.
+
+        [[nodiscard]] std::span<const std::uint32_t> promoted_pages() const noexcept
+        {
+            return { dirty_pages.data(), dirty_count };
+        }
+    };
+
+    explicit RunnerClient(const std::filesystem::path&,
+        const std::atomic_bool* start_cancelled = nullptr);
+    ~RunnerClient();
+    RunnerClient(const RunnerClient&) = delete;
+    RunnerClient& operator=(const RunnerClient&) = delete;
+
+    [[nodiscard]] pid_t process_id() const noexcept { return pid_; }
+    [[nodiscard]] bool waiting_for_first_command() const noexcept;
+    [[nodiscard]] bool has_write_guards() const noexcept { return write_guards_; }
+    [[nodiscard]] bool supports_read_shadow() const noexcept { return read_shadow_supported_; }
+    [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
+    bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
+    void revoke_read_shadow(std::uint32_t base);
+    [[nodiscard]] bool has_inline_batch() const noexcept { return inline_batch_supported_; }
+
+    void map(std::uint32_t base, unsigned permissions);
+    void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes&);
+    void protect(std::uint32_t base, unsigned permissions);
+    void unmap(std::uint32_t base);
+    bool reset_image();
+    void push(std::uint32_t base, const NativePageBytes&);
+    NativePageBytes pull(std::uint32_t base);
+    PulledPage pull_and_protect(std::uint32_t base, unsigned permissions);
+    // Return the first matched error after draining the batch. Commit every
+    // complete pull, including when its protection reply has a transport error.
+    std::exception_ptr pull_and_protect_pages(std::span<const PageRearm> pages,
+        const PageCommit& commit);
+    RunOutcome run(const CpuThreadState&, std::uint32_t timeout_ms,
+        std::optional<InlineRequest> = std::nullopt, Repair* = nullptr);
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    void stop() noexcept;
+    void range_command(std::uint32_t opcode, std::uint32_t base, unsigned permissions);
+    void wait_ready(short events, Clock::time_point deadline);
+    void send_frames(std::span<iovec>, Clock::time_point deadline);
+    void receive_bytes(std::span<std::byte>, Clock::time_point deadline);
+    void receive_stream(std::span<std::byte>& remaining, Clock::time_point deadline);
+    IlemuA32Header receive_header(std::uint32_t opcode, Clock::time_point deadline,
+        bool* repair_applied = nullptr);
+    void receive_reply(std::uint32_t opcode, std::span<std::byte>,
+        Clock::time_point deadline);
+    void receive_range_reply(std::uint32_t opcode, std::uint32_t base,
+        Clock::time_point deadline);
+    PulledPage pull_and_protect_before(std::uint32_t base, unsigned permissions,
+        Clock::time_point deadline);
+    void receive_pulled_page(std::uint32_t base, PulledPage&, Clock::time_point deadline);
+    // Returns true if a matched range PULL failure requires a per-page retry.
+    bool receive_writeback_range(std::span<const PageRearm>, const PageCommit& publish,
+        std::exception_ptr& first_error, Clock::time_point deadline);
+    Clock::time_point send_command(std::uint32_t opcode, std::span<const std::byte> body,
+        std::span<const std::byte> data);
+    void command(std::uint32_t opcode, std::span<const std::byte> body,
+        std::span<const std::byte> data, std::span<std::byte> reply);
+
+    int channel_ = -1;
+    pid_t pid_ = -1;
+    const std::atomic_bool* start_cancelled_ = nullptr;
+    bool write_guards_ = false;
+    bool read_shadow_supported_ = false;
+    bool reset_image_supported_ = false;
+    bool run_repair_supported_ = false;
+    bool inline_page_supported_ = false;
+    bool inline_batch_supported_ = false;
+    std::array<InlinePage, ILEMU_A32_MAX_INLINE_PAGES> inline_pages_;
+    std::array<std::byte, ILEMU_A32_PAGE_SIZE + 2 * sizeof(IlemuA32Header)> receive_buffer_;
+    std::span<const std::byte> received_;
+};
+
+}

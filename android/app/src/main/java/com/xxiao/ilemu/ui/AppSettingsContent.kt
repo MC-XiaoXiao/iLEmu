@@ -15,6 +15,7 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import com.xxiao.ilemu.AppSettings
 import com.xxiao.ilemu.BuildConfig
 import com.xxiao.ilemu.R
+import com.xxiao.ilemu.SessionExecutor
 
 /** Preference content shared with the main settings destination. */
 internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayout, onDiagnostics: () -> Unit) {
@@ -43,6 +44,23 @@ internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayou
         }
         toggle("运行时保持屏幕常亮", "模拟器运行时保持屏幕点亮", prefs.keepAwake) { prefs.keepAwake = it }
         toggle("硬件按钮触觉反馈", "模拟实体按键时提供振动反馈", prefs.haptics) { prefs.haptics = it }
+        val execution = ui.section(body, activity.getString(R.string.session_execution_settings))
+        val unavailable = SessionExecutor.nativeUnavailableReason(activity)
+        val executors = SessionExecutor.entries.filter { it == SessionExecutor.JIT || unavailable == null }
+        val executorLabels = executors.map { activity.getString(it.label) }.toTypedArray()
+        fun executorSummary(executor: SessionExecutor) = activity.getString(when (executor) {
+            SessionExecutor.JIT -> R.string.session_executor_jit_default
+            SessionExecutor.NATIVE_A32 -> R.string.session_executor_native_a32_description
+        })
+        unavailable?.let { execution.addView(ui.text(it, ScreenUi.Type.BODY, true)) }
+        ui.preference(execution, activity.getString(R.string.session_executor), executorSummary(prefs.sessionExecutor)) { summary ->
+            MaterialAlertDialogBuilder(activity).setTitle(R.string.session_executor)
+                .setSingleChoiceItems(executorLabels, executors.indexOf(prefs.sessionExecutor)) { dialog, which ->
+                    prefs.sessionExecutor = executors[which]
+                    summary.text = executorSummary(executors[which])
+                    dialog.dismiss()
+                }.setNegativeButton("取消", null).show()
+        }
         val defaults = ui.section(body, "新容器默认值")
         defaults.addView(ui.text("仅用于之后创建的容器。", ScreenUi.Type.BODY, true))
         fun options(parent: LinearLayout, label: String, items: List<Int>, current: Int, save: (Int) -> Unit) {

@@ -88,11 +88,12 @@ void GuestExecutionCoordinator::stop() noexcept
 void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
 {
     std::lock_guard lock { impl_->mutex };
-    if (!request.cpu || request.execution_slot >= impl_->channels.size())
+    const auto channel_index = request.channel();
+    if (!request.cpu || channel_index >= impl_->channels.size())
         throw std::invalid_argument { "guest request requires a CPU and valid channel" };
     if (impl_->stopping)
         throw std::logic_error { "guest execution channels are stopping" };
-    auto& channel = impl_->channels[request.execution_slot];
+    auto& channel = impl_->channels[channel_index];
     if (channel.state != Impl::State::Idle)
         throw std::logic_error { "guest execution channel is occupied" };
     for (const auto& other : impl_->channels)
@@ -105,7 +106,7 @@ void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request,
     execution::GuestCooperationSignal* commit_signal,
     std::uint64_t commit_generation, bool control_owner)
 {
-    auto& channel = impl_->channels[request.execution_slot];
+    auto& channel = impl_->channels[request.channel()];
     request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
     request.completion_generation = polled_completion_generation_;
     request.commit_signal = commit_signal;
@@ -179,12 +180,14 @@ void GuestExecutionCoordinator::run_window(
         throw std::logic_error { "guest execution channels are stopping" };
     // Validate before dispatch so a malformed window cannot partially execute.
     for (std::size_t i = 0; i < requests.size(); ++i) {
-        if (!requests[i] || !requests[i]->cpu ||
-            requests[i]->execution_slot >= impl_->channels.size())
+        if (!requests[i] || !requests[i]->cpu)
             throw std::invalid_argument { "invalid guest execution request" };
+        const auto channel = requests[i]->channel();
+        if (channel >= impl_->channels.size())
+            throw std::invalid_argument { "invalid guest execution channel" };
         for (std::size_t j = 0; j < i; ++j)
             if (requests[i]->cpu == requests[j]->cpu ||
-                requests[i]->execution_slot == requests[j]->execution_slot)
+                channel == requests[j]->channel())
                 throw std::invalid_argument { "duplicate guest execution channel or CPU" };
     }
     if (requests.empty())
@@ -213,7 +216,7 @@ void GuestExecutionCoordinator::run_window(
                 execution_error = std::current_exception();
             }
             lock.lock();
-            impl_->channels[control_request->execution_slot].state =
+            impl_->channels[control_request->channel()].state =
                 Impl::State::Completed;
             if (execution_error)
                 std::rethrow_exception(execution_error);
@@ -261,9 +264,9 @@ void GuestExecutionCoordinator::run_on_control_owner(GuestExecutionRequest& requ
     {
         std::lock_guard lock { impl_->mutex };
         if (impl_->outstanding != 0U || impl_->stopping ||
-            !request.cpu || request.execution_slot >= impl_->channels.size())
+            !request.cpu || request.channel() >= impl_->channels.size())
             throw std::logic_error { "invalid control-owner execution window" };
-        auto& channel = impl_->channels[request.execution_slot];
+        auto& channel = impl_->channels[request.channel()];
         if (channel.state != Impl::State::Idle)
             throw std::logic_error { "control-owner execution channel is occupied" };
         request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
@@ -276,7 +279,7 @@ void GuestExecutionCoordinator::run_on_control_owner(GuestExecutionRequest& requ
     }
     const auto release = [&] {
         std::lock_guard lock { impl_->mutex };
-        auto& channel = impl_->channels[request.execution_slot];
+        auto& channel = impl_->channels[request.channel()];
         channel.request = nullptr;
         channel.state = Impl::State::Idle;
         --impl_->outstanding;

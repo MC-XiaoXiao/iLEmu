@@ -1,0 +1,216 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#ifndef ILEMU_NATIVE_A32_PROTOCOL_H
+#define ILEMU_NATIVE_A32_PROTOCOL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Local little-endian wire format shared by the emulator and the ARM32 runner. */
+#define ILEMU_A32_MAGIC UINT32_C(0x41323349)
+#define ILEMU_A32_VERSION UINT32_C(1)
+#define ILEMU_A32_SOCKET_FD 3
+#define ILEMU_A32_PAGE_SIZE UINT32_C(4096)
+#define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
+#define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
+#define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
+#define ILEMU_A32_MAX_INLINE_PAGES UINT32_C(8)
+
+enum {
+    ILEMU_A32_HELLO = 1,
+    ILEMU_A32_MAP = 2,
+    ILEMU_A32_UNMAP = 3,
+    ILEMU_A32_PUSH = 4,
+    ILEMU_A32_PULL = 5,
+    ILEMU_A32_RUN = 6,
+    ILEMU_A32_SHUTDOWN = 7,
+    ILEMU_A32_PROTECT = 8,
+    ILEMU_A32_RUN_GUARDED = 9,
+    ILEMU_A32_RUN_INLINE = 10,
+    ILEMU_A32_RESET_IMAGE = 11,
+    ILEMU_A32_RUN_INLINE_BATCH = 12,
+    ILEMU_A32_READ_SHADOW_INSTALL = 13,
+    ILEMU_A32_READ_SHADOW_REVOKE = 14,
+    ILEMU_A32_RUN_AFTER_REPAIR = 15,
+};
+
+enum {
+    ILEMU_A32_READ = 1,
+    ILEMU_A32_WRITE = 2,
+    ILEMU_A32_EXEC = 4,
+    ILEMU_A32_WRITE_GUARD = 8,
+    ILEMU_A32_PRIVATE_WRITE_GRANTED = 16,
+};
+
+enum {
+    ILEMU_A32_CAP_VFP = 1,
+    ILEMU_A32_CAP_TLS = 2,
+    ILEMU_A32_CAP_SVC = 4,
+    ILEMU_A32_CAP_TIMEOUT = 8,
+    ILEMU_A32_CAP_WRITE_GUARDS = 16,
+    ILEMU_A32_CAP_INLINE_DIRTY_PAGE = 32,
+    ILEMU_A32_CAP_RESET_IMAGE = 64,
+    ILEMU_A32_CAP_INLINE_DIRTY_BATCH = 128,
+    ILEMU_A32_CAP_READ_SHADOW = 256,
+    ILEMU_A32_CAP_RUN_AFTER_REPAIR = 512,
+};
+
+enum {
+    ILEMU_A32_SVC = 1,
+    ILEMU_A32_FAULT = 2,
+    ILEMU_A32_TIMEOUT = 3,
+};
+
+enum {
+    ILEMU_A32_ACCESS_UNKNOWN = 0,
+    ILEMU_A32_ACCESS_READ = 1,
+    ILEMU_A32_ACCESS_WRITE = 2,
+    ILEMU_A32_ACCESS_EXEC = 3,
+};
+
+/* The child sends HELLO on startup. Replies echo the request opcode and carry
+ * either success data or a positive Linux errno with an empty payload. */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t opcode;
+    uint32_t payload_size;
+    uint32_t status;
+} IlemuA32Header;
+
+typedef struct {
+    uint32_t page_size;
+    uint32_t capabilities;
+} IlemuA32Hello;
+
+/* Address and size are page-aligned. PUSH appends size bytes to the request.
+ * PULL returns size bytes in the reply. MAP and PROTECT use protection bits.
+ * READ | WRITE_GUARD maps an authorized private writable page read-only
+ * until the first write in a guarded run. No other WRITE_GUARD combination
+ * is valid. READ | WRITE | PRIVATE_WRITE_GRANTED authorizes publication of a
+ * page already known to be an eligible private RW page in RUN_INLINE_BATCH.
+ * MAP requires the requested address and reports EEXIST for occupied pages
+ * or EADDRNOTAVAIL when the kernel only offers a different address. */
+typedef struct {
+    uint32_t address;
+    uint32_t size;
+    uint32_t protection;
+} IlemuA32Range;
+
+typedef struct {
+    uint32_t regs[16];
+    uint32_t cpsr;
+    uint32_t fpscr;
+    uint64_t d[32];
+    uint32_t thread_pointer_read_only;
+    uint32_t thread_pointer_user_rw;
+} IlemuA32State;
+
+typedef struct {
+    IlemuA32State state;
+    uint32_t timeout_ms;
+    uint32_t reserved;
+} IlemuA32RunRequest;
+
+/* RUN_AFTER_REPAIR contains this prefix, an ordinary guarded/inline RUN
+ * body and, for MAP_DATA, one page of bytes. An error with the outer opcode
+ * means the repair left no changes and no RUN began. A reply with the inner
+ * opcode (including a RUN error) confirms the applied repair. A transport or
+ * framing error leaves the transaction unconfirmed. */
+enum {
+    ILEMU_A32_REPAIR_MAP_ZERO = 1,
+    ILEMU_A32_REPAIR_MAP_DATA = 2,
+    ILEMU_A32_REPAIR_PROTECT = 3,
+};
+
+typedef struct {
+    uint32_t run_opcode;
+    uint32_t operation;
+    uint32_t base;
+    uint32_t protection;
+} IlemuA32RunRepair;
+
+/* INSTALL uses a denied, page-aligned low guest base followed by exactly
+ * one page of bytes. REVOKE uses only the base. Neither maps a guest VMA. */
+typedef struct {
+    uint32_t base;
+} IlemuA32ReadShadow;
+
+/* Inline publication is allowed only when the entire dirty set is one
+ * eligible page. The requester either has no prior dirties, or supplies the
+ * one it has already acknowledged from this lease. */
+enum {
+    ILEMU_A32_INLINE_NEW_DIRTY_PAGE = 1,
+    ILEMU_A32_INLINE_PREVIOUS_DIRTY_PAGE = 2,
+};
+
+typedef struct {
+    IlemuA32RunRequest run;
+    uint32_t policy;
+    uint32_t previous_page;
+} IlemuA32InlineRunRequest;
+
+/* Only the supplied prefix of previous_pages is put on the wire. */
+typedef struct {
+    IlemuA32RunRequest run;
+    uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES];
+} IlemuA32InlineBatchRequest;
+
+typedef struct {
+    uint32_t address;
+    uint32_t rearm_status;
+    uint8_t bytes[ILEMU_A32_PAGE_SIZE];
+} IlemuA32InlineDirtyPage;
+
+typedef struct {
+    IlemuA32State state;
+    uint32_t reason;
+    uint32_t exception_pc;
+    uint32_t fault_address;
+    uint32_t signal_number;
+    uint32_t svc_immediate;
+    uint32_t fault_access;
+} IlemuA32RunResult;
+
+/* RUN_GUARDED uses IlemuA32RunRequest. Its successful reply starts with
+ * IlemuA32RunResult, followed by up to MAX_DIRTY_PAGES aligned uint32_t
+ * addresses. These are newly promoted pages, which stay writable until
+ * PROTECT or UNMAP. The payload size determines the number of addresses.
+ *
+ * RUN_INLINE uses IlemuA32InlineRunRequest and the same result layout. A
+ * successful SVC or TIMEOUT may append one IlemuA32InlineDirtyPage after the
+ * promoted addresses. Its size exceeds the largest address-only trailer.
+ * The bytes must be published even when rearm_status reports a Linux errno.
+ *
+ * RUN_INLINE_BATCH uses IlemuA32InlineBatchRequest, shortened to the run
+ * request plus the supplied previously acknowledged private pages. On a
+ * terminal stop the reply may append up to MAX_INLINE_PAGES dirty page
+ * records after the promoted addresses. The remainder after dividing the
+ * tail length by the page record size is the promoted-address byte count.
+ * A batch may omit dirty pages that lack private publication authorization. */
+
+/* PCs are canonical, with Thumb mode represented by CPSR.T. On SVC, regs[15]
+ * is the next PC; on a fault or timeout it is the faulting or interrupted PC. */
+#if defined(__cplusplus)
+#define ILEMU_A32_STATIC_ASSERT static_assert
+#else
+#define ILEMU_A32_STATIC_ASSERT _Static_assert
+#endif
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Header) == 20, "wire header size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Hello) == 8, "wire hello size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32Range) == 12, "wire range size");
+ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32State, d) == 72, "wire VFP offset");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32State) == 336, "wire state size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunRepair) == 16, "wire run repair size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunRequest) == 344, "wire run request size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunResult) == 360, "wire run result size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineRunRequest) == 352, "wire inline run request size");
+ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32InlineBatchRequest, previous_pages) == sizeof(IlemuA32RunRequest),
+                        "wire inline batch addresses");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineBatchRequest) == 376, "wire inline batch request size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineDirtyPage) == ILEMU_A32_PAGE_SIZE + 8,
+                        "wire inline dirty page size");
+ILEMU_A32_STATIC_ASSERT(ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) < sizeof(IlemuA32InlineDirtyPage),
+                        "inline tail cannot overlap address-only tail size");
+#undef ILEMU_A32_STATIC_ASSERT
+
+#endif

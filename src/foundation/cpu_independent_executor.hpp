@@ -27,6 +27,7 @@ public:
     void halt(Dynarmic::HaltReason) noexcept;
     void clear_halt() noexcept;
     void request_guest_preemption() noexcept;
+    void request_host_checkpoint() noexcept { host_checkpoint_requested_ = true; }
     void raise_memory_fault(std::uint32_t, std::size_t, MemoryPermission);
 
 private:
@@ -40,6 +41,7 @@ private:
     // boundary.
     std::recursive_mutex mutex_;
     Cpu* owner_ = nullptr;
+    bool host_checkpoint_requested_ { };
     std::optional<MemoryFault> callback_fault_;
     std::optional<std::chrono::steady_clock::time_point> preemption_started_;
 };

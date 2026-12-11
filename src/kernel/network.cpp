@@ -582,7 +582,7 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
     if (const auto descriptor = virtual_descriptors_.find(fd);
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == bsd::offline_serial_device::descriptor_kind) {
-        const auto bytes = offline_serial_state_.read(size);
+        const auto bytes = shared_state_->offline_serial->read(size);
         if (bytes.empty())
             return false;
         if (!GuestReadBuffer {address, vectors}.copy(memory_, bytes)) {
@@ -1390,7 +1390,7 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
     }
     if (descriptor != virtual_descriptors_.end() &&
         descriptor->second == bsd::offline_serial_device::descriptor_kind &&
-        offline_serial_state_.pending_bytes() != 0) {
+        shared_state_->offline_serial->pending_bytes() != 0) {
         return true;
     }
     // These backends own the descriptor's complete receive state. A negative
@@ -1759,7 +1759,7 @@ std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
         descriptor != virtual_descriptors_.end() &&
         descriptor->second == bsd::offline_serial_device::descriptor_kind) {
         return static_cast<std::uint32_t>(
-            std::min<std::size_t>(offline_serial_state_.pending_bytes(),
+            std::min<std::size_t>(shared_state_->offline_serial->pending_bytes(),
                 std::numeric_limits<std::uint32_t>::max()));
     }
     if (const auto endpoint = socket_pair_endpoints_.find(fd);

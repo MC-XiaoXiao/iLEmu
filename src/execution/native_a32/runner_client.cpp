@@ -1,0 +1,733 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#if defined(__linux__)
+#include "runner_client.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sstream>
+#include <string>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <utility>
+
+namespace ilemu::execution::native_a32 {
+namespace {
+
+using namespace std::chrono_literals;
+constexpr auto transport_timeout = 2s;
+constexpr auto receive_wait = 20ms;
+constexpr unsigned required_capabilities = ILEMU_A32_CAP_VFP |
+    ILEMU_A32_CAP_TLS | ILEMU_A32_CAP_SVC | ILEMU_A32_CAP_TIMEOUT;
+
+[[noreturn]] void system_error(std::string operation, int error)
+{
+    throw std::system_error(error, std::generic_category(),
+        "native-a32 " + operation);
+}
+
+[[noreturn]] void protocol_error(const char* operation)
+{
+    throw std::runtime_error(std::string("native-a32 runner ") + operation);
+}
+
+void check_deadline(std::chrono::steady_clock::time_point deadline)
+{
+    if (std::chrono::steady_clock::now() >= deadline)
+        protocol_error("did not respond within the transport timeout");
+}
+
+struct RangeFrame {
+    IlemuA32Header header;
+    IlemuA32Range range;
+};
+static_assert(sizeof(RangeFrame) == sizeof(IlemuA32Header) + sizeof(IlemuA32Range));
+
+RangeFrame range_frame(std::uint32_t opcode, std::uint32_t base,
+    unsigned permissions, std::uint32_t extra = 0)
+{
+    return { { ILEMU_A32_MAGIC, ILEMU_A32_VERSION, opcode,
+                 static_cast<std::uint32_t>(sizeof(IlemuA32Range)) + extra, 0 },
+        { base, ILEMU_A32_PAGE_SIZE, permissions } };
+}
+
+[[noreturn]] void range_error(std::uint32_t opcode, std::uint32_t base,
+    const RunnerResponseError& error)
+{
+    std::ostringstream where;
+    where << "native-a32 runner "
+          << (opcode == ILEMU_A32_MAP ? "map" :
+                 opcode == ILEMU_A32_PROTECT ? "protect" : "unmap")
+          << " guest page 0x" << std::hex << base;
+    throw RunnerResponseError(error.code(), where.str());
+}
+
+void retain_matched_error(std::exception_ptr error, std::exception_ptr& first_error)
+{
+    if (!error)
+        return;
+    try {
+        std::rethrow_exception(error);
+    } catch (const RunnerResponseError&) {
+        if (!first_error)
+            first_error = std::move(error);
+    }
+}
+
+class Descriptor {
+public:
+    explicit Descriptor(int fd = -1) noexcept : fd_(fd) {}
+    ~Descriptor() { reset(); }
+    Descriptor(const Descriptor&) = delete;
+    Descriptor& operator=(const Descriptor&) = delete;
+    int get() const noexcept { return fd_; }
+    int release() noexcept { return std::exchange(fd_, -1); }
+    void reset(int fd = -1) noexcept
+    {
+        if (fd_ != -1)
+            close(fd_);
+        fd_ = fd;
+    }
+
+private:
+    int fd_;
+};
+
+struct SpawnActions {
+    posix_spawn_file_actions_t actions;
+
+    SpawnActions()
+    {
+        const auto error = posix_spawn_file_actions_init(&actions);
+        if (error != 0)
+            system_error("create runner spawn actions", error);
+    }
+    ~SpawnActions() { posix_spawn_file_actions_destroy(&actions); }
+};
+
+template<typename T>
+auto bytes_of(const T& value)
+{
+    return std::as_bytes(std::span { &value, 1 });
+}
+
+template<typename T>
+auto writable_bytes_of(T& value)
+{
+    return std::as_writable_bytes(std::span { &value, 1 });
+}
+
+} // namespace
+
+RunnerClient::RunnerClient(const std::filesystem::path& path,
+    const std::atomic_bool* start_cancelled)
+    : start_cancelled_(start_cancelled)
+{
+    if (start_cancelled_ && start_cancelled_->load(std::memory_order_relaxed))
+        system_error("cancelled runner startup", ECANCELED);
+
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) < 0)
+        system_error("create runner socket", errno);
+    Descriptor peer { fds[1] };
+    Descriptor channel { fds[0] };
+    const timeval timeout { 0, std::chrono::duration_cast<std::chrono::microseconds>(
+                                   receive_wait).count() };
+    if (setsockopt(channel.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
+        system_error("set runner receive timeout", errno);
+
+    // dup2 onto a different descriptor clears FD_CLOEXEC during spawn.
+    if (peer.get() == ILEMU_A32_SOCKET_FD) {
+        const auto copy = fcntl(peer.get(), F_DUPFD_CLOEXEC,
+            ILEMU_A32_SOCKET_FD + 1);
+        if (copy < 0)
+            system_error("duplicate runner socket", errno);
+        peer.reset(copy);
+    }
+    SpawnActions spawn;
+    auto error = posix_spawn_file_actions_addclose(&spawn.actions, channel.get());
+    if (error == 0)
+        error = posix_spawn_file_actions_adddup2(
+            &spawn.actions, peer.get(), ILEMU_A32_SOCKET_FD);
+    if (error == 0)
+        error = posix_spawn_file_actions_addclose(&spawn.actions, peer.get());
+    if (error != 0)
+        system_error("configure runner socket", error);
+    auto executable = path.native();
+    char* args[] = { executable.data(), nullptr };
+    char* environment[] = { nullptr };
+    pid_t child = -1;
+    error = posix_spawn(&child, executable.c_str(), &spawn.actions, nullptr,
+        args, environment);
+    if (error != 0)
+        system_error("launch runner " + executable, error);
+    channel_ = channel.release();
+    pid_ = child;
+    peer.reset();
+
+    try {
+        IlemuA32Hello hello {};
+        receive_reply(ILEMU_A32_HELLO, writable_bytes_of(hello),
+            Clock::now() + transport_timeout);
+        start_cancelled_ = nullptr;
+        if (hello.page_size != ILEMU_A32_PAGE_SIZE ||
+            (hello.capabilities & required_capabilities) != required_capabilities)
+            protocol_error("does not provide the required AArch32 host capabilities");
+        write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
+        read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
+        reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
+        run_repair_supported_ = write_guards_ &&
+            (hello.capabilities & ILEMU_A32_CAP_RUN_AFTER_REPAIR) != 0;
+        inline_page_supported_ = write_guards_ &&
+            (hello.capabilities & ILEMU_A32_CAP_INLINE_DIRTY_PAGE) != 0;
+        inline_batch_supported_ = write_guards_ &&
+            (hello.capabilities & ILEMU_A32_CAP_INLINE_DIRTY_BATCH) != 0;
+    } catch (...) {
+        stop();
+        throw;
+    }
+}
+
+RunnerClient::~RunnerClient() { stop(); }
+
+bool RunnerClient::waiting_for_first_command() const noexcept
+{
+    pollfd descriptor { channel_, POLLIN, 0 };
+    return received_.empty() && poll(&descriptor, 1, 0) == 0;
+}
+
+bool RunnerClient::reset_image()
+{
+    if (!reset_image_supported_)
+        return false;
+    command(ILEMU_A32_RESET_IMAGE, {}, {}, {});
+    return true;
+}
+
+bool RunnerClient::install_read_shadow(std::uint32_t base, const NativePageBytes& bytes)
+{
+    const IlemuA32ReadShadow request { base };
+    try {
+        command(ILEMU_A32_READ_SHADOW_INSTALL, bytes_of(request), bytes, {});
+        return true;
+    } catch (const RunnerResponseError&) {
+        // A matched refusal leaves the worker synchronized. The regular
+        // interpreter can handle the instruction without a shadow.
+        return false;
+    }
+}
+
+void RunnerClient::revoke_read_shadow(std::uint32_t base)
+{
+    const IlemuA32ReadShadow request { base };
+    command(ILEMU_A32_READ_SHADOW_REVOKE, bytes_of(request), {}, {});
+}
+
+void RunnerClient::map(std::uint32_t base, unsigned permissions)
+{
+    range_command(ILEMU_A32_MAP, base, permissions);
+}
+
+void RunnerClient::map_and_push(std::uint32_t base, unsigned permissions,
+    const NativePageBytes& bytes)
+{
+    std::array frames {
+        range_frame(ILEMU_A32_MAP, base, permissions),
+        range_frame(ILEMU_A32_PUSH, base, 0, ILEMU_A32_PAGE_SIZE)
+    };
+    iovec segments[] {
+        { frames.data(), sizeof(frames) },
+        { const_cast<std::byte*>(bytes.data()), bytes.size() }
+    };
+    const auto deadline = Clock::now() + transport_timeout;
+    send_frames(segments, deadline);
+    try {
+        receive_range_reply(ILEMU_A32_MAP, base, deadline);
+    } catch (const RunnerResponseError&) {
+        // Both commands have already been queued. Consume the second reply
+        // before reporting the first command's failure.
+        try {
+            receive_reply(ILEMU_A32_PUSH, {}, deadline);
+        } catch (const RunnerResponseError&) {
+        }
+        throw;
+    }
+    receive_reply(ILEMU_A32_PUSH, {}, deadline);
+}
+
+void RunnerClient::protect(std::uint32_t base, unsigned permissions)
+{
+    range_command(ILEMU_A32_PROTECT, base, permissions);
+}
+
+void RunnerClient::unmap(std::uint32_t base)
+{
+    range_command(ILEMU_A32_UNMAP, base, 0);
+}
+
+void RunnerClient::push(std::uint32_t base, const NativePageBytes& bytes)
+{
+    const IlemuA32Range range { base, ILEMU_A32_PAGE_SIZE, 0 };
+    command(ILEMU_A32_PUSH, bytes_of(range), bytes, {});
+}
+
+NativePageBytes RunnerClient::pull(std::uint32_t base)
+{
+    const IlemuA32Range range { base, ILEMU_A32_PAGE_SIZE, 0 };
+    NativePageBytes bytes;
+    command(ILEMU_A32_PULL, bytes_of(range), {}, bytes);
+    return bytes;
+}
+
+RunnerClient::PulledPage RunnerClient::pull_and_protect(std::uint32_t base,
+    unsigned permissions)
+{
+    return pull_and_protect_before(base, permissions, Clock::now() + transport_timeout);
+}
+
+RunnerClient::PulledPage RunnerClient::pull_and_protect_before(
+    std::uint32_t base, unsigned permissions, Clock::time_point deadline)
+{
+    std::array frames {
+        range_frame(ILEMU_A32_PULL, base, 0),
+        range_frame(ILEMU_A32_PROTECT, base, permissions)
+    };
+    iovec segments[] { { frames.data(), sizeof(frames) } };
+    send_frames(segments, deadline);
+    PulledPage page;
+    receive_pulled_page(base, page, deadline);
+    return page;
+}
+
+std::exception_ptr RunnerClient::pull_and_protect_pages(std::span<const PageRearm> pages,
+    const PageCommit& commit)
+{
+    if (pages.empty())
+        return {};
+    if (pages.size() > writeback_batch_size)
+        throw std::length_error("native-a32 dirty writeback batch exceeds capacity");
+
+    // Queue at most 2 KiB of requests before reading any page data, so the
+    // helper can send large responses while the parent finishes the request.
+    struct WritebackRange {
+        std::span<const PageRearm> pages;
+        bool retry = false;
+    };
+    std::array<WritebackRange, writeback_batch_size> ranges;
+    std::array<RangeFrame, 2 * writeback_batch_size> frames;
+    static_assert(sizeof(frames) <= 2048);
+    static_assert(writeback_batch_size * ILEMU_A32_PAGE_SIZE <= ILEMU_A32_MAX_RANGE);
+    std::size_t range_count = 0;
+    for (std::size_t first = 0; first < pages.size();) {
+        const auto& page = pages[first];
+        std::size_t end = first + 1;
+        while (end < pages.size() && pages[end].permissions == page.permissions &&
+            pages[end].base == std::uint64_t { pages[end - 1].base } + ILEMU_A32_PAGE_SIZE)
+            ++end;
+        const auto range = pages.subspan(first, end - first);
+        const auto size = static_cast<std::uint32_t>(range.size() * ILEMU_A32_PAGE_SIZE);
+        auto& pull = frames[2 * range_count];
+        auto& rearm = frames[2 * range_count + 1];
+        pull = range_frame(ILEMU_A32_PULL, page.base, 0);
+        rearm = range_frame(ILEMU_A32_PROTECT, page.base, page.permissions);
+        pull.range.size = rearm.range.size = size;
+        ranges[range_count++].pages = range;
+        first = end;
+    }
+
+    std::exception_ptr first_error;
+    const PageCommit publish = [&](std::uint32_t base, const NativePageBytes& bytes) {
+        try {
+            commit(base, bytes);
+        } catch (...) {
+            // A failed canonical write does not desynchronize the channel.
+            // Drain queued replies and salvage other complete pages.
+            if (!first_error)
+                first_error = std::current_exception();
+        }
+    };
+    iovec segments[] { { frames.data(), 2 * range_count * sizeof(RangeFrame) } };
+    const auto deadline = Clock::now() + transport_timeout;
+    send_frames(segments, deadline);
+    auto queued = std::span(ranges).first(range_count);
+    for (auto& range : queued)
+        range.retry = receive_writeback_range(range.pages, publish, first_error, deadline);
+
+    // A matched range failure has no payload. Retry each page only after all
+    // original replies are drained, so incoming frames still match requests.
+    for (const auto& range : queued) {
+        if (!range.retry)
+            continue;
+        for (const auto& request : range.pages) {
+            try {
+                auto page = pull_and_protect_before(request.base, request.permissions, deadline);
+                publish(request.base, page.bytes);
+                retain_matched_error(std::move(page.protection_error), first_error);
+            } catch (const RunnerResponseError&) {
+                if (!first_error)
+                    first_error = std::current_exception();
+            }
+        }
+    }
+    return first_error;
+}
+
+bool RunnerClient::receive_writeback_range(std::span<const PageRearm> pages,
+    const PageCommit& publish, std::exception_ptr& first_error, Clock::time_point deadline)
+{
+    std::array<NativePageBytes, writeback_batch_size> buffer;
+    const auto bytes = std::as_writable_bytes(std::span(buffer).first(pages.size()));
+    auto remaining = bytes;
+    const auto publish_complete = [&] {
+        const auto complete = (bytes.size() - remaining.size()) / ILEMU_A32_PAGE_SIZE;
+        for (std::size_t index = 0; index < complete; ++index)
+            publish(pages[index].base, buffer[index]);
+    };
+    try {
+        if (receive_header(ILEMU_A32_PULL, deadline).payload_size != bytes.size())
+            protocol_error("returned an invalid dirty writeback range size");
+        receive_stream(remaining, deadline);
+    } catch (const RunnerResponseError&) {
+        if (pages.size() == 1 && !first_error)
+            first_error = std::current_exception();
+        try {
+            receive_range_reply(ILEMU_A32_PROTECT, pages.front().base, deadline);
+        } catch (...) {
+            retain_matched_error(std::current_exception(), first_error);
+        }
+        return pages.size() > 1;
+    } catch (...) {
+        publish_complete();
+        throw;
+    }
+
+    std::exception_ptr protection_error;
+    try {
+        receive_range_reply(ILEMU_A32_PROTECT, pages.front().base, deadline);
+    } catch (...) {
+        protection_error = std::current_exception();
+    }
+    // Byte publication is independent of rearm. If a range protection failed
+    // after changing a prefix, its error prevents the session from running.
+    publish_complete();
+    retain_matched_error(std::move(protection_error), first_error);
+    return false;
+}
+
+void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
+    Clock::time_point deadline)
+{
+    try {
+        receive_reply(ILEMU_A32_PULL, page.bytes, deadline);
+    } catch (const RunnerResponseError&) {
+        try {
+            receive_reply(ILEMU_A32_PROTECT, {}, deadline);
+        } catch (const RunnerResponseError&) {
+        }
+        throw;
+    }
+    try {
+        receive_range_reply(ILEMU_A32_PROTECT, base, deadline);
+    } catch (...) {
+        // The bytes were already pulled. Publish them before retiring a
+        // helper whose write guard could not be restored.
+        page.protection_error = std::current_exception();
+    }
+}
+
+RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::uint32_t timeout_ms,
+    std::optional<InlineRequest> inline_request, Repair* repair)
+{
+    if (repair && !run_repair_supported_)
+        throw std::logic_error("native-a32 runner repair capability was not negotiated");
+
+    IlemuA32InlineBatchRequest command_body {};
+    auto& request = command_body.run;
+    std::ranges::copy(thread.registers, request.state.regs);
+    request.state.cpsr = thread.cpsr;
+    request.state.fpscr = thread.fpscr;
+    for (std::size_t i = 0; i < std::size(request.state.d); ++i) {
+        request.state.d[i] = std::uint64_t(thread.extension_registers[2 * i]) |
+            (std::uint64_t(thread.extension_registers[2 * i + 1]) << 32U);
+    }
+    request.state.thread_pointer_read_only = thread.cthread_self.value_or(0);
+    request.state.thread_pointer_user_rw = thread.thread_pointer_user_rw;
+    request.timeout_ms = timeout_ms;
+    RunOutcome outcome {};
+    if (!write_guards_) {
+        command(ILEMU_A32_RUN, bytes_of(request), {}, writable_bytes_of(outcome.result));
+        return outcome;
+    }
+
+    const std::size_t previous_count = inline_request ? inline_request->previous_count : 0;
+    if (previous_count > ILEMU_A32_MAX_INLINE_PAGES)
+        throw std::length_error("native-a32 inline pending pages exceed capacity");
+
+    const bool batch_inline = inline_batch_supported_ && inline_request.has_value();
+    const bool single_inline = !batch_inline && inline_page_supported_ && inline_request &&
+        inline_request->all_eligible && previous_count <= 1;
+    std::uint32_t opcode = ILEMU_A32_RUN_GUARDED;
+    auto body = bytes_of(request);
+    IlemuA32InlineRunRequest single_request;
+    if (batch_inline) {
+        opcode = ILEMU_A32_RUN_INLINE_BATCH;
+        std::copy_n(inline_request->previous_pages.begin(), previous_count, command_body.previous_pages);
+        body = bytes_of(command_body).first(sizeof(request) + previous_count * sizeof(std::uint32_t));
+    } else if (single_inline) {
+        opcode = ILEMU_A32_RUN_INLINE;
+        single_request = { request, previous_count == 0 ? ILEMU_A32_INLINE_NEW_DIRTY_PAGE
+                                                        : ILEMU_A32_INLINE_PREVIOUS_DIRTY_PAGE,
+            inline_request->previous_pages[0] };
+        body = bytes_of(single_request);
+    }
+
+    const auto deadline = [&] {
+        if (!repair)
+            return send_command(opcode, body, {});
+        IlemuA32RunRepair prefix {
+            opcode, repair->operation, repair->base, repair->permissions
+        };
+        const auto data_size = repair->data ? repair->data->size() : 0;
+        IlemuA32Header header { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
+            ILEMU_A32_RUN_AFTER_REPAIR,
+            static_cast<std::uint32_t>(sizeof(prefix) + body.size() + data_size), 0 };
+        iovec segments[] {
+            { &header, sizeof(header) },
+            { &prefix, sizeof(prefix) },
+            { const_cast<std::byte*>(body.data()), body.size() },
+            { repair->data ? const_cast<std::byte*>(repair->data->data()) : nullptr, data_size },
+        };
+        const auto end = Clock::now() + transport_timeout;
+        send_frames(segments, end);
+        return end;
+    }();
+    const auto header = receive_header(opcode, deadline, repair ? &repair->applied : nullptr);
+    constexpr auto result_size = sizeof(outcome.result);
+    static_assert(offsetof(RunOutcome, dirty_pages) == result_size);
+    static_assert(sizeof(InlinePage) == sizeof(IlemuA32InlineDirtyPage));
+    static_assert(offsetof(InlinePage, bytes) == offsetof(IlemuA32InlineDirtyPage, bytes));
+    if (header.payload_size < result_size)
+        protocol_error("returned an invalid guarded run reply size");
+    const auto tail_size = header.payload_size - result_size;
+    const std::size_t inline_count = (single_inline || batch_inline) ? tail_size / sizeof(InlinePage) : 0;
+    const auto address_bytes = tail_size - inline_count * sizeof(InlinePage);
+    if (inline_count > (batch_inline ? ILEMU_A32_MAX_INLINE_PAGES : 1) ||
+        address_bytes > sizeof(outcome.dirty_pages) || address_bytes % sizeof(std::uint32_t) != 0)
+        protocol_error("returned an invalid guarded run reply size");
+
+    receive_bytes(writable_bytes_of(outcome).first(result_size + address_bytes), deadline);
+    outcome.dirty_count = address_bytes / sizeof(std::uint32_t);
+    if (inline_count) {
+        if (outcome.result.reason != ILEMU_A32_SVC && outcome.result.reason != ILEMU_A32_TIMEOUT)
+            protocol_error("returned inline dirty pages on a nonterminal stop");
+        if (inline_count != previous_count + outcome.dirty_count)
+            protocol_error("returned an invalid inline dirty page count");
+
+        auto pages = std::span(inline_pages_).first(inline_count);
+        receive_bytes(std::as_writable_bytes(pages), deadline);
+        for (std::size_t i = 0; i < inline_count; ++i) {
+            const auto expected = i < previous_count ? inline_request->previous_pages[i]
+                                                     : outcome.dirty_pages[i - previous_count];
+            if (pages[i].rearm_status > 4095 || pages[i].address != expected ||
+                (pages[i].address & (ILEMU_A32_PAGE_SIZE - 1U)) != 0)
+                protocol_error("returned invalid inline dirty page metadata");
+        }
+        outcome.inline_pages = pages;
+    }
+    return outcome;
+}
+
+void RunnerClient::range_command(std::uint32_t opcode, std::uint32_t base, unsigned permissions)
+{
+    const IlemuA32Range range { base, ILEMU_A32_PAGE_SIZE, permissions };
+    try {
+        command(opcode, bytes_of(range), {}, {});
+    } catch (const RunnerResponseError& error) {
+        range_error(opcode, base, error);
+    }
+}
+
+void RunnerClient::stop() noexcept
+{
+    if (channel_ != -1)
+        close(std::exchange(channel_, -1));
+    const auto pid = std::exchange(pid_, -1);
+    if (pid <= 0)
+        return;
+    pid_t exited;
+    do {
+        exited = waitpid(pid, nullptr, WNOHANG);
+    } while (exited < 0 && errno == EINTR);
+    if (exited == 0) {
+        kill(pid, SIGKILL);
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    }
+}
+
+void RunnerClient::wait_ready(short events, Clock::time_point deadline)
+{
+    pollfd descriptor { channel_, events, 0 };
+    for (;;) {
+        if (start_cancelled_ && start_cancelled_->load(std::memory_order_relaxed))
+            system_error("cancelled runner startup", ECANCELED);
+        const auto remaining = deadline - Clock::now();
+        if (remaining <= Clock::duration::zero())
+            protocol_error("did not respond within the transport timeout");
+        auto timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+        if (start_cancelled_)
+            timeout = std::min(timeout, receive_wait);
+        const auto status = poll(&descriptor, 1, static_cast<int>(timeout.count()));
+        if (status > 0)
+            return;
+        if (status < 0 && errno != EINTR)
+            system_error("wait for runner", errno);
+    }
+}
+
+void RunnerClient::receive_bytes(std::span<std::byte> bytes, Clock::time_point deadline)
+{
+    receive_stream(bytes, deadline);
+}
+
+void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point deadline)
+{
+    while (!bytes.empty()) {
+        if (!received_.empty()) {
+            const auto count = std::min(bytes.size(), received_.size());
+            std::memcpy(bytes.data(), received_.data(), count);
+            bytes = bytes.subspan(count);
+            received_ = received_.subspan(count);
+            continue;
+        }
+        if (start_cancelled_ && start_cancelled_->load(std::memory_order_relaxed))
+            system_error("cancelled runner startup", ECANCELED);
+        const auto remaining = deadline - Clock::now();
+        if (remaining <= Clock::duration::zero())
+            protocol_error("did not respond within the transport timeout");
+        // Most replies arrive in one writev while the host waits. Read the
+        // header and payload together and retain any pipelined reply.
+        // Once the frame length is known, read larger remaining bodies
+        // straight into the caller's buffer. Keep read-ahead for short
+        // headers/bodies and for multiple small pipelined replies.
+        const bool direct = bytes.size() >= receive_buffer_.size();
+        const auto destination = direct ? bytes : std::span(receive_buffer_);
+        const auto count = recv(channel_, destination.data(), destination.size(),
+            remaining < receive_wait ? MSG_DONTWAIT : 0);
+        if (count > 0) {
+            const auto received = static_cast<std::size_t>(count);
+            if (direct)
+                bytes = bytes.subspan(received);
+            else
+                received_ = destination.first(received);
+        } else if (count == 0)
+            protocol_error("exited or closed its socket");
+        else if (errno == EAGAIN || errno == EWOULDBLOCK)
+            wait_ready(POLLIN, deadline);
+        else if (errno != EINTR)
+            system_error("receive response from runner", errno);
+    }
+}
+
+IlemuA32Header RunnerClient::receive_header(std::uint32_t opcode, Clock::time_point deadline,
+    bool* repair_applied)
+{
+    IlemuA32Header header {};
+    receive_bytes(writable_bytes_of(header), deadline);
+    const bool repair_failed = repair_applied &&
+        header.opcode == ILEMU_A32_RUN_AFTER_REPAIR && header.status != 0;
+    if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
+        (header.opcode != opcode && !repair_failed) ||
+        (header.status != 0 && header.payload_size != 0) ||
+        header.status > 4095)
+        protocol_error("returned an invalid protocol reply");
+    if (repair_applied)
+        *repair_applied = !repair_failed;
+    if (header.status != 0) {
+        const auto operation = opcode == ILEMU_A32_HELLO
+            ? std::string("initialize runner")
+            : "runner command " + std::to_string(header.opcode);
+        throw RunnerResponseError(static_cast<int>(header.status),
+            std::generic_category(), "native-a32 " + operation);
+    }
+    return header;
+}
+
+void RunnerClient::receive_reply(std::uint32_t opcode, std::span<std::byte> reply,
+    Clock::time_point deadline)
+{
+    if (receive_header(opcode, deadline).payload_size != reply.size())
+        protocol_error("returned an invalid protocol reply size");
+    receive_bytes(reply, deadline);
+}
+
+void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
+    Clock::time_point deadline)
+{
+    try {
+        receive_reply(opcode, {}, deadline);
+    } catch (const RunnerResponseError& error) {
+        range_error(opcode, base, error);
+    }
+}
+
+void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline)
+{
+    while (!pending.empty()) {
+        check_deadline(deadline);
+        msghdr message {};
+        message.msg_iov = pending.data();
+        message.msg_iovlen = pending.size();
+        const auto count = sendmsg(channel_, &message, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (count > 0) {
+            auto sent = static_cast<std::size_t>(count);
+            while (!pending.empty() && sent >= pending.front().iov_len) {
+                sent -= pending.front().iov_len;
+                pending = pending.subspan(1);
+            }
+            if (!pending.empty()) {
+                auto& first = pending.front();
+                first.iov_base = static_cast<std::byte*>(first.iov_base) + sent;
+                first.iov_len -= sent;
+            }
+        } else if (count == 0) {
+            protocol_error("closed its command socket");
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            wait_ready(POLLOUT, deadline);
+        } else if (errno != EINTR) {
+            system_error("send command to runner", errno);
+        }
+    }
+}
+
+RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,
+    std::span<const std::byte> body, std::span<const std::byte> data)
+{
+    const auto size = static_cast<std::uint32_t>(body.size() + data.size());
+    IlemuA32Header header { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
+        opcode, size, 0 };
+    iovec segments[] {
+        { &header, sizeof(header) },
+        { const_cast<std::byte*>(body.data()), body.size() },
+        { const_cast<std::byte*>(data.data()), data.size() }
+    };
+    const auto deadline = Clock::now() + transport_timeout;
+    send_frames(segments, deadline);
+    return deadline;
+}
+
+void RunnerClient::command(std::uint32_t opcode, std::span<const std::byte> body,
+    std::span<const std::byte> data, std::span<std::byte> reply)
+{
+    const auto deadline = send_command(opcode, body, data);
+    receive_reply(opcode, reply, deadline);
+}
+
+}
+#endif

@@ -182,10 +182,16 @@ class UserlandHleRegistry {
 public:
     using Handler = std::function<void(UserlandHleCall&)>;
 
-    UserlandHleRegistry(AddressSpace& memory, Output& output);
-
     enum class SymbolLookup { Image, ImageAndCacheLocals };
-    enum class EntryPatch { Memory, InstructionFetch };
+    enum class EntryPatch { Memory, InstructionFetch, InstructionFetchOptimization };
+    enum class InstructionFetchPolicy { Overlay, OriginalForOptimizations };
+
+    UserlandHleRegistry(AddressSpace& memory, Output& output,
+        InstructionFetchPolicy instruction_fetch_policy = InstructionFetchPolicy::Overlay);
+    [[nodiscard]] InstructionFetchPolicy instruction_fetch_policy() const noexcept
+    {
+        return instruction_fetch_policy_;
+    }
 
     // Cache-local routines require explicit opt-in: discovering more symbols
     // must not silently patch additional firmware code (e.g. integrity-checked
@@ -198,7 +204,7 @@ public:
     // verify it again before installing its instruction-fetch overlay.
     void register_thumb_instructions(std::string image_suffix,
         std::string symbol, std::vector<FirmwareRoutine> sites,
-        Handler handler);
+        Handler handler, EntryPatch patch = EntryPatch::InstructionFetch);
     void register_call_gate(std::string image_suffix,
         std::function<void(UserlandHleCall&, Handler)> gate);
     void register_prefix(std::string image_suffix, std::string symbol_prefix,
@@ -345,6 +351,11 @@ private:
         std::vector<FirmwareRoutine> thumb_instructions { };
         std::function<bool(const MachOImage&)> matches_image { };
     };
+    [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
+    {
+        return patch != EntryPatch::Memory;
+    }
+    [[nodiscard]] bool installs_registration(const Registration&) const noexcept;
     [[nodiscard]] static std::optional<std::uint32_t> thumb_instruction_offset(
         const FirmwareRoutine& site, const MachOImage& image,
         const MachSymbol& symbol, ArmArchitectureVersion architecture);
@@ -551,6 +562,7 @@ private:
 
     AddressSpace& memory_;
     Output& output_;
+    const InstructionFetchPolicy instruction_fetch_policy_;
     std::vector<Registration> registrations_;
     std::vector<std::pair<std::string, std::string>> guest_functions_;
     std::vector<std::pair<std::string, std::string>> guest_data_symbols_;

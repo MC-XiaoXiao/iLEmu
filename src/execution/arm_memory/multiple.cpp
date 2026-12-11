@@ -23,7 +23,7 @@ MultipleTransfer prepare_multiple(const CpuThreadState& state,
         state.registers[15] + pc_store_offset, multiple_control(inst) };
 }
 Completion complete_multiple(CpuThreadState& state, MemoryAccess& memory,
-    const MultipleTransfer& transfer)
+    const MultipleTransfer& transfer, MultipleAlignment alignment)
 {
     const auto registers = transfer.control & 0xffffU;
     const auto rn = (transfer.control >> 20U) & 15U;
@@ -37,7 +37,7 @@ Completion complete_multiple(CpuThreadState& state, MemoryAccess& memory,
         state.abort_state = { fault.status, fault.address };
         return Completion { StopReason::DataFault, fault };
     };
-    if ((transfer.address & 3U) != 0)
+    if (alignment == MultipleAlignment::RequireWord && (transfer.address & 3U) != 0)
         return abort({ transfer.address, 1U | (load ? 0U : 1U << 11U) });
     auto address = transfer.address;
     std::uint32_t target = pc;

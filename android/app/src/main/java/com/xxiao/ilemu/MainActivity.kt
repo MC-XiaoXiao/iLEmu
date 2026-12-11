@@ -54,7 +54,7 @@ class MainActivity : AppCompatActivity() {
         fun loadSettings() {
             if (settingsLoaded) return
             AppSettingsContent(this, navigation.settingsContent) {
-                DiagnosticsDialog.show(this) { launcher.launch(SessionSettings.smokeArguments()) }
+                DiagnosticsDialog.show(this) { launcher.launch(SessionSettings.smokeArguments(this)) }
             }
             settingsLoaded = true
         }

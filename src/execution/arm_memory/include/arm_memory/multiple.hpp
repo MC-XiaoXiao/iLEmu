@@ -20,6 +20,8 @@ constexpr std::uint32_t multiple_control(const arm::Instruction& inst)
 }
 MultipleTransfer prepare_multiple(const CpuThreadState&,
     const arm::Instruction&, std::uint32_t pc_store_offset);
+enum class MultipleAlignment { RequireWord, CheckedMemory };
 Completion complete_multiple(
-    CpuThreadState&, MemoryAccess&, const MultipleTransfer&);
+    CpuThreadState&, MemoryAccess&, const MultipleTransfer&,
+    MultipleAlignment = MultipleAlignment::RequireWord);
 }

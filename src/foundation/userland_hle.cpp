@@ -961,10 +961,19 @@ void UserlandHleCall::resume_original_persistently(Continuation continuation)
     original_continuation_ = std::move(continuation);
 }
 
-UserlandHleRegistry::UserlandHleRegistry(AddressSpace& memory, Output& output)
+UserlandHleRegistry::UserlandHleRegistry(AddressSpace& memory, Output& output,
+    InstructionFetchPolicy instruction_fetch_policy)
     : memory_ { memory }
     , output_ { output }
+    , instruction_fetch_policy_ { instruction_fetch_policy }
 {
+}
+
+bool UserlandHleRegistry::installs_registration(
+    const Registration& registration) const noexcept
+{
+    return instruction_fetch_policy_ == InstructionFetchPolicy::Overlay ||
+           registration.patch != EntryPatch::InstructionFetchOptimization;
 }
 
 void UserlandHleRegistry::register_function(std::string image_suffix,
@@ -993,8 +1002,11 @@ void UserlandHleRegistry::register_function(std::string image_suffix,
 }
 
 void UserlandHleRegistry::register_thumb_instructions(std::string image_suffix,
-    std::string symbol, std::vector<FirmwareRoutine> sites, Handler handler)
+    std::string symbol, std::vector<FirmwareRoutine> sites, Handler handler,
+    EntryPatch patch)
 {
+    if (!uses_instruction_overlay(patch))
+        throw std::invalid_argument { "Thumb instruction sites require an instruction overlay" };
     std::ranges::sort(sites, [](const auto& left, const auto& right) {
         return left.size == right.size ? left.digest < right.digest
                                        : left.size < right.size;
@@ -1011,8 +1023,7 @@ void UserlandHleRegistry::register_thumb_instructions(std::string image_suffix,
             }) != sites.end())
         throw std::invalid_argument { "invalid Thumb instruction site" };
     register_function(std::move(image_suffix), std::move(symbol),
-        std::move(handler), SymbolLookup::ImageAndCacheLocals,
-        EntryPatch::InstructionFetch);
+        std::move(handler), SymbolLookup::ImageAndCacheLocals, patch);
     registrations_.back().thumb_instructions = std::move(sites);
 }
 
@@ -1620,6 +1631,8 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
     plan_key.push_back('\n');
     plan_key += std::to_string(hle_plan_builder_version);
     plan_key.push_back('\n');
+    if (instruction_fetch_policy_ == InstructionFetchPolicy::OriginalForOptimizations)
+        plan_key += "original-instruction-optimizations\n";
     for (const auto& registration : registrations_) {
         // Predicates inspect standalone executable metadata and cannot be
         // represented in a shared-cache plan or its serialized rule key.
@@ -1628,9 +1641,12 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
         plan_key += rule_key_text(rule_key(registration));
         plan_key += registration.lookup == SymbolLookup::ImageAndCacheLocals
                         ? "locals1|" : "locals0|";
-        plan_key += registration.patch == EntryPatch::InstructionFetch
-                        ? "fetch1|"
-                        : "fetch0|";
+        if (!installs_registration(registration))
+            plan_key += "original|";
+        else
+            plan_key += uses_instruction_overlay(registration.patch)
+                            ? "fetch1|"
+                            : "fetch0|";
         for (const auto& site : registration.thumb_instructions) {
             plan_key += "thumb-scan-v1|" + std::to_string(site.size) + "|";
             plan_key.append(reinterpret_cast<const char*>(site.digest.data()),
@@ -1742,11 +1758,16 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
             if (symbol.cache_local && registration &&
                 registration->lookup != SymbolLookup::ImageAndCacheLocals)
                 registration = nullptr;
-            const auto guest_function = std::any_of(guest_functions_.begin(),
+            auto guest_function = std::any_of(guest_functions_.begin(),
                 guest_functions_.end(), [&](const auto& dependency) {
                     return path_has_suffix(image.path, dependency.first) &&
                            dependency.second == symbol.name;
                 });
+            if (registration && !installs_registration(*registration)) {
+                // Keep callable symbols available to other HLE handlers.
+                guest_function |= registration->thumb_instructions.empty();
+                registration = nullptr;
+            }
             if (registration && !registration->thumb_instructions.empty()) {
                 for (const auto& site : registration->thumb_instructions) {
                     const auto offset = thumb_instruction_offset(
@@ -1990,8 +2011,12 @@ UserlandHleRegistry::ParsedImageCacheEntry& UserlandHleRegistry::cached_image(
         if (symbol.cache_local && registration &&
             registration->lookup != SymbolLookup::ImageAndCacheLocals)
             registration = nullptr;
-        const auto guest_function = bindings.guest_function(symbol.name);
+        auto guest_function = bindings.guest_function(symbol.name);
         const auto guest_data_symbol = bindings.guest_data_symbol(symbol.name);
+        if (registration && !installs_registration(*registration)) {
+            guest_function |= registration->thumb_instructions.empty();
+            registration = nullptr;
+        }
         if (registration && !registration->thumb_instructions.empty()) {
             for (const auto& site : registration->thumb_instructions) {
                 const auto offset = thumb_instruction_offset(
@@ -2500,8 +2525,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                                                      : nullptr;
             const auto* registration =
                 installed ? find_registration(installed->id) : nullptr;
-            auto& target = registration && registration->patch ==
-                                               EntryPatch::InstructionFetch
+            auto& target = registration && uses_instruction_overlay(registration->patch)
                                ? instruction_writes
                                : writes;
             target.push_back(AddressSpace::CopyInOperation { pending.address,
@@ -2910,7 +2934,7 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
     if (call.resume_original_) {
         if (installed == installed_calls_.end())
             return false;
-        if (registration && registration->patch == EntryPatch::InstructionFetch) {
+        if (registration && uses_instruction_overlay(registration->patch)) {
             // A new mapping can occupy this address. Instruction overlays
             // always expose its current data-visible bytes when removed.
             const auto bytes =
@@ -3307,6 +3331,8 @@ void UserlandHleRegistry::reset_mappings()
 
 void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
 {
+    if (instruction_fetch_policy_ != parent.instruction_fetch_policy_)
+        throw std::logic_error { "cannot inherit mappings across HLE instruction fetch policies" };
     // A fork inherits mapped HLE code, never another thread's in-flight call.
     cancel_pending_calls();
     installed_calls_ = parent.installed_calls_;

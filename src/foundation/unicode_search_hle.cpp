@@ -100,7 +100,7 @@ void register_unicode_search_hle(
     for (const auto* image : { "/libicucore.A.dylib", "/libicucore.dylib" }) {
         registry.register_function(image, "_u_memchr", search_unicode,
             UserlandHleRegistry::SymbolLookup::Image,
-            UserlandHleRegistry::EntryPatch::InstructionFetch);
+            UserlandHleRegistry::EntryPatch::InstructionFetchOptimization);
     }
 }
 

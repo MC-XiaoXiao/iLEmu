@@ -358,10 +358,11 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     std::filesystem::path rootfs, DeviceModel device,
     std::optional<bool> activated, LockdownCapabilities lockdown_capabilities,
     std::optional<DarwinConfiguration> configuration,
-    std::shared_ptr<DisplayState> display)
+    std::shared_ptr<DisplayState> display,
+    UserlandHleRegistry::InstructionFetchPolicy instruction_fetch_policy)
     : CompatibilityKernel { memory, output, std::move(rootfs),
         std::move(device), activated, lockdown_capabilities,
-        std::move(configuration), std::move(display), nullptr }
+        std::move(configuration), std::move(display), nullptr, instruction_fetch_policy }
 {
 }
 
@@ -370,7 +371,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory,
     LockdownCapabilities lockdown_capabilities)
     : CompatibilityKernel { memory, parent.output_, parent.rootfs_,
         parent.device_model_, activated, lockdown_capabilities, std::nullopt,
-        parent.display_state_, &parent }
+        parent.display_state_, &parent, parent.userland_hle_.instruction_fetch_policy() }
 {
 }
 
@@ -379,7 +380,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     std::optional<bool> activated, LockdownCapabilities lockdown_capabilities,
     std::optional<DarwinConfiguration> configuration,
     std::shared_ptr<DisplayState> display,
-    const CompatibilityKernel* parent)
+    const CompatibilityKernel* parent,
+    UserlandHleRegistry::InstructionFetchPolicy instruction_fetch_policy)
     : memory_ { memory }
     , output_ { output }
     , rootfs_ { std::move(rootfs) }
@@ -400,7 +402,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                               : std::make_shared<AudioService>(rootfs_) }
     , ringer_switch_state_ { parent ? parent->ringer_switch_state_
                                     : std::make_shared<RingerSwitchState>() }
-    , userland_hle_ { memory_, output_ }
+    , userland_hle_ { memory_, output_, instruction_fetch_policy }
     , hid_event_system_hle_ { userland_hle_,
           [this] { return ringer_switch_state_->active(); } }
     , iokit_method_hle_ { userland_hle_ }
@@ -1711,6 +1713,9 @@ CompatibilityKernel::export_descriptor(std::uint32_t fd) const
         transfer.file_status_flags = darwin::open_flag::read_write;
     if (const auto baseband = baseband_open_description(fd))
         transfer.baseband_open_description = baseband;
+    if (const auto reset = bluetooth_reset_open_descriptions_.find(fd);
+        reset != bluetooth_reset_open_descriptions_.end())
+        transfer.bluetooth_reset_open_description = reset->second;
     if (const auto endpoint = socket_pair_endpoints_.find(fd);
         endpoint != socket_pair_endpoints_.end()) {
         transfer.socket_endpoint = endpoint->second;
@@ -1786,6 +1791,9 @@ std::optional<std::uint32_t> CompatibilityKernel::import_descriptor(
             baseband_open_descriptions_[*fd] =
                 transfer.baseband_open_description;
         }
+        if (transfer.bluetooth_reset_open_description)
+            bluetooth_reset_open_descriptions_[*fd] =
+                transfer.bluetooth_reset_open_description;
         if (transfer.virtual_type == "route-socket") {
             std::lock_guard route_lock { shared_state_->route_socket_mutex };
             route_socket_states_[*fd] =
@@ -1912,7 +1920,7 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
         delivered = true;
     } else if (pending_mach_receives_.contains(processor) &&
         hid_event_system_hle_.prepare_pending_event(
-            cpu, process_.pid, 0x80U) &&
+            memory_, cpu, process_.pid, 0x80U) &&
         userland_hle_.dispatch(cpu, process_.pid, 0x80U)) {
         // The firmware callback returns through a continuation that retries
         // this receive boundary. Retire the old blocked receive before making
@@ -3187,7 +3195,7 @@ bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
                 virtual_descriptors_.find(pending->second.fd);
             descriptor != virtual_descriptors_.end() &&
             descriptor->second == bsd::offline_serial_device::descriptor_kind) {
-            if (auto bytes = offline_serial_state_.read(pending->second.size);
+            if (auto bytes = shared_state_->offline_serial->read(pending->second.size);
                 !bytes.empty()) {
                 if (!GuestReadBuffer {pending->second.address, pending->second.vectors}.copy(memory_, bytes)) {
                     bsd_error(cpu, efault);
@@ -3975,7 +3983,7 @@ void CompatibilityKernel::inherit_process_state(
     posix_semaphore_descriptors_ = parent.posix_semaphore_descriptors_;
     baseband_open_descriptions_ = parent.baseband_open_descriptions_;
     wifi_driver_event_streams_ = parent.wifi_driver_event_streams_;
-    offline_serial_state_.inherit_configuration(parent.offline_serial_state_);
+    bluetooth_reset_open_descriptions_ = parent.bluetooth_reset_open_descriptions_;
     bpf_descriptors_ = parent.bpf_descriptors_;
     host_sockets_ = parent.host_sockets_;
     virtual_udp_sockets_ = parent.virtual_udp_sockets_;
@@ -4093,7 +4101,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
             shared_state_->processes.at(process_.pid).incarnation);
     }
     static_cast<void>(hid_event_system_hle_.prepare_pending_event(
-        cpu, process_.pid, svc_immediate));
+        memory_, cpu, process_.pid, svc_immediate));
     if (apple80211_hle_.deliver_pending_event(
             cpu, process_.pid, svc_immediate)) {
         output_.write(

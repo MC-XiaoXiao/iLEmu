@@ -267,6 +267,8 @@ void State::set_h5_transport_mode(bool enabled)
 {
     const std::lock_guard lock { mutex_ };
     h5_transport_mode_ = enabled;
+    if (!enabled && offline_control_enabled_)
+        offline_control_.reset();
 }
 
 std::size_t State::minimum_receive_bytes() const

@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "cpu_independent_executor.hpp"
+#include "execution/cooperation.hpp"
 #include "foundation/performance.hpp"
 #include <algorithm>
+#include <atomic>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -126,6 +128,11 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
     if (owner_)
         throw std::logic_error("recursive CPU execution is not supported");
     ensure_executor();
+    if (cpu.independent_thread_incarnation_ == 0) {
+        static std::atomic_uint64_t next_incarnation { 1 };
+        cpu.independent_thread_incarnation_ =
+            next_incarnation.fetch_add(1, std::memory_order_relaxed);
+    }
     owner_ = &cpu;
     cpu.active_independent_executor_ = this;
     struct Detach {
@@ -138,6 +145,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
         }
     } detach { cpu, owner_ };
     executor_->clear_stop();
+    host_checkpoint_requested_ = false;
     callback_fault_.reset();
     static_cast<void>(source_.take_fault());
     source_.set_write_observer(
@@ -182,10 +190,12 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
         }
         const auto execution_started = std::chrono::steady_clock::now();
         const auto run = executor_->run(cpu.state_, source_,
-            { ticks - std::min(ticks, result.ticks_consumed),
-                single_step ? execution::ExecutionMode::SingleStep
-                            : execution::ExecutionMode::Run,
-                deadline, observer });
+            { .tick_budget = ticks - std::min(ticks, result.ticks_consumed),
+                .mode = single_step ? execution::ExecutionMode::SingleStep
+                                    : execution::ExecutionMode::Run,
+                .deadline = deadline, .translation_observer = observer,
+                .block_end_pc = std::nullopt,
+                .guest_thread_incarnation = cpu.independent_thread_incarnation_ });
         execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)
@@ -193,6 +203,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
         if (run.ticks_consumed > UINT64_MAX - result.ticks_consumed)
             throw std::overflow_error("CPU execution tick count overflow");
         result.ticks_consumed += run.ticks_consumed;
+        result.low_address_assisted_instructions += run.low_address_assisted_instructions;
         const auto has = [&](StopReason reason) {
             return execution::has_reason(run.reason, reason);
         };
@@ -202,14 +213,17 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
             result.reason = result.reason | Dynarmic::HaltReason::Step;
         if (has(StopReason::FetchFault) || has(StopReason::DataFault)) {
             result.fault = source_.take_fault();
-            if (!result.fault)
-                result.fault =
-                    MemoryFault { run.memory_fault ? run.memory_fault->address
-                                                   : run.pc,
-                        (cpu.state_.cpsr & 0x20U) != 0 ? 2U : 4U,
-                        has(StopReason::FetchFault) ? MemoryPermission::Execute
-                                                    : MemoryPermission::Read,
-                        "instruction or memory access fault" };
+            if (!result.fault) {
+                auto access = MemoryPermission::Read;
+                if (has(StopReason::FetchFault))
+                    access = MemoryPermission::Execute;
+                else if (run.memory_fault && (run.memory_fault->status & (1U << 11U)))
+                    access = MemoryPermission::Write;
+                result.fault = MemoryFault {
+                    run.memory_fault ? run.memory_fault->address : run.pc,
+                    (cpu.state_.cpsr & 0x20U) != 0 ? 2U : 4U, access,
+                    "instruction or memory access fault" };
+            }
             result.reason = result.reason | Dynarmic::HaltReason::MemoryAbort;
             performance_counters().record_page_fault();
         }
@@ -261,8 +275,12 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 break;
             }
             cpu.svc_handler_(cpu, *run.svc);
-            if (cooperative && !single_step &&
-                std::chrono::steady_clock::now() >= deadline) {
+            if (!result.host_yielded && cooperative && !single_step &&
+                cpu.requested_halt_reason_ == Dynarmic::HaltReason { } &&
+                !callback_fault_ &&
+                (host_checkpoint_requested_ ||
+                    execution::GuestCooperationScope::requested() ||
+                    std::chrono::steady_clock::now() >= deadline)) {
                 result.host_yielded = true;
                 ++result.host_yield_checks;
             }

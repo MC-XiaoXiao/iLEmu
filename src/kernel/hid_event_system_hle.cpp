@@ -361,7 +361,7 @@ void HidEventSystemHle::visit_interactive_processors(std::uint32_t process,
     }
 }
 
-bool HidEventSystemHle::prepare_pending_event(
+bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
     Cpu& cpu, std::uint32_t process, std::uint32_t svc_immediate)
 {
     const auto processor = cpu.processor_id();
@@ -418,8 +418,18 @@ bool HidEventSystemHle::prepare_pending_event(
     if (consumer && !event) {
         event = state_->ambient_light_input.sample(
             state_->clock.now(), state_->sensors->ambient_light());
-        if (event)
+        if (event) {
             state_->note_kernel_event_transition();
+            if (state_->darwin_version == DarwinGeneration::IphoneOs1 &&
+                state_->darwin_kernel_identity.build_version == "1A543a") {
+                kernel_iokit::hid::enqueue_legacy_ambient_light_report(memory,
+                    *state_, process, event->timestamp,
+                    std::get<HidEventQueue::AmbientLight>(event->input).lux);
+                // Keep the current mach_msg receive in place. The HID queue's
+                // notification already wakes its native consumer.
+                return false;
+            }
+        }
     }
     if (consumer && !event) {
         event =

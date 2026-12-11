@@ -8,6 +8,7 @@
 #include "foundation/file_page_cache.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/prepared_file_pages.hpp"
+#include "../native_file_visibility.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -37,6 +38,7 @@ namespace ilemu {
 namespace {
 
     std::atomic<std::uint64_t> global_shared_write_tracking_epoch { };
+    std::atomic<std::uint64_t> descriptor_write_generation { };
     std::atomic<std::uint64_t> next_reservation_identity { 1 };
 
     [[nodiscard]] int open_file_descriptor(const std::filesystem::path& path)
@@ -2499,7 +2501,14 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
         page->publish_shared_write();
         ++updated_pages;
     }
+    if (updated_pages != 0)
+        descriptor_write_generation.fetch_add(1, std::memory_order_release);
     return updated_pages;
+}
+
+std::uint64_t native_descriptor_write_generation() noexcept
+{
+    return descriptor_write_generation.load(std::memory_order_acquire);
 }
 
 std::size_t FilePageCache::page_count() const

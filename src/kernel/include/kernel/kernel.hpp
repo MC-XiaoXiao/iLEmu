@@ -188,7 +188,9 @@ public:
         std::optional<bool> activated = std::nullopt,
         LockdownCapabilities lockdown_capabilities = { },
         std::optional<DarwinConfiguration> configuration = std::nullopt,
-        std::shared_ptr<DisplayState> display = { });
+        std::shared_ptr<DisplayState> display = { },
+        UserlandHleRegistry::InstructionFetchPolicy instruction_fetch_policy =
+            UserlandHleRegistry::InstructionFetchPolicy::Overlay);
 
     // A child joins the existing boot's device namespace; it does not boot
     // another filesystem, display or audio service before inheriting it.
@@ -654,7 +656,8 @@ private:
         std::optional<bool> activated, LockdownCapabilities lockdown_capabilities,
         std::optional<DarwinConfiguration> configuration,
         std::shared_ptr<DisplayState> display,
-        const CompatibilityKernel* parent);
+        const CompatibilityKernel* parent,
+        UserlandHleRegistry::InstructionFetchPolicy instruction_fetch_policy);
 
     friend class BsdDispatchTable;
     friend class MachDispatchTable;
@@ -1329,7 +1332,9 @@ private:
     std::map<std::uint32_t,
         std::shared_ptr<bsd::baseband_device::OpenDescription>>
         baseband_open_descriptions_;
-    bsd::offline_serial_device::State offline_serial_state_;
+    std::map<std::uint32_t,
+        std::shared_ptr<bsd::offline_serial_device::ResetOpenDescription>>
+        bluetooth_reset_open_descriptions_;
     std::map<std::uint32_t, std::shared_ptr<darwin::bpf::DescriptorState>>
         bpf_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<HostSocket>> host_sockets_;

@@ -21,6 +21,7 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
     if (result.error != VmMap::ProtectionError::None)
         return { .protection_failure =
             result.error == VmMap::ProtectionError::ProtectionFailure };
+    note_native_range_change_locked(first, end);
     if (copy)
         privatize_range_locked(first, end);
     // Maximum changes intersect current permissions separately for each entry.
@@ -85,6 +86,7 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
     for (auto entry = pages_->lower_bound(address);
         entry != pages_->end() && entry->first < end; ++entry) {
         auto& page = entry->second;
+        page.copy_may_observe_shared |= page.shared_writable;
         page.shared_writable = false;
         page.copy_on_write_possible = true;
         page.file_cached |= page.backing && page.backing->file_backed();

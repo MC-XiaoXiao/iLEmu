@@ -65,6 +65,8 @@ namespace {
     constexpr auto create_event = "_IOHIDEventCreate";
     constexpr auto create_legacy_ambient_light =
         "_IOHIDEventCreateAmbientLightSensorEvent";
+    constexpr auto create_legacy_acceleration =
+        "_IOHIDEventCreateAccelerometerEvent";
     constexpr auto set_float = "_IOHIDEventSetFloatValue";
     constexpr auto dispatch_service = HidServiceDelivery::legacy_callback;
     constexpr auto copy_service = "_IOHIDEventSystemCopyService";
@@ -164,8 +166,13 @@ namespace {
         if (finger) {
             // The native finger factory supplies the same quality orientation
             // and contact radius defaults as IOHIDFamily's finger reports.
+            // iPhone OS 1 SpringBoard indexes its finger table by identity.
+            // Use the reusable slot on the wire for this firmware.
+            const auto identity = digitizer_abi == DarwinGeneration::IphoneOs1
+                ? finger->index
+                : finger->identity;
             const std::array<std::uint32_t, 10> arguments {
-                finger->identity, mask, x, y, 0U, pressure, 0U,
+                identity, mask, x, y, 0U, pressure, 0U,
                 active ? 1U : 0U, active ? 1U : 0U,
                 Profile::display_integrated };
             static_cast<void>(call.memory().copy_in(
@@ -225,9 +232,16 @@ namespace {
 
         bool start(UserlandHleRegistry& registry, std::size_t processor)
         {
-            const auto sensor_constructor = step_ == Step::LegacyAmbientLight
-                ? create_legacy_ambient_light
-                : create_event;
+            if (step_ == Step::Accelerometer &&
+                digitizer_abi_ == DarwinGeneration::IphoneOs1 &&
+                registry.symbol_address(create_legacy_acceleration)) {
+                step_ = Step::LegacyAccelerometer;
+            }
+            const auto sensor_constructor =
+                step_ == Step::LegacyAmbientLight ? create_legacy_ambient_light
+                : step_ == Step::LegacyAccelerometer
+                    ? create_legacy_acceleration
+                    : create_event;
             return registry.queue_guest_function(
                 step_ == Step::Hand       ? create_digitizer
                 : step_ == Step::Keyboard ? create_keyboard
@@ -250,6 +264,7 @@ namespace {
         enum class Step {
             AmbientLight,
             LegacyAmbientLight,
+            LegacyAccelerometer,
             SerializeReport,
             ReportLength,
             ReportBytes,
@@ -295,6 +310,24 @@ namespace {
                 r[2] = static_cast<std::uint32_t>(event_.timestamp >> 32U);
                 r[3] = std::bit_cast<std::uint32_t>(static_cast<float>(lux));
                 static_cast<void>(call.memory().write32(r[13], 0U));
+                break;
+            }
+            case Step::LegacyAccelerometer: {
+                // The 1.x constructor uses event type 12 and writes the three
+                // axes as 16.16 values. Its ARM ABI packs time in r1/r2.
+                const auto& acceleration =
+                    std::get<HidEventQueue::Acceleration>(event_.input);
+                r[13] -= 16U;
+                r[0] = 0U;
+                r[1] = static_cast<std::uint32_t>(event_.timestamp);
+                r[2] = static_cast<std::uint32_t>(event_.timestamp >> 32U);
+                r[3] = std::bit_cast<std::uint32_t>(acceleration.x);
+                const std::array arguments {
+                    std::bit_cast<std::uint32_t>(acceleration.y),
+                    std::bit_cast<std::uint32_t>(acceleration.z), 0U
+                };
+                static_cast<void>(call.memory().copy_in(
+                    r[13], std::as_bytes(std::span { arguments })));
                 break;
             }
             case Step::AmbientLight:
@@ -478,6 +511,7 @@ namespace {
             const char* symbol = nullptr;
             switch (step_) {
             case Step::LegacyAmbientLight:
+            case Step::LegacyAccelerometer:
             case Step::AmbientLight:
             case Step::Accelerometer:
                 root_event_ = call.argument(0);
@@ -488,6 +522,9 @@ namespace {
                 if (step_ == Step::LegacyAmbientLight) {
                     step_ = Step::SerializeReport;
                     symbol = "_IOHIDEventCreateData";
+                } else if (step_ == Step::LegacyAccelerometer) {
+                    step_ = Step::Dispatch;
+                    symbol = "__IOHIDEventSystemDispatchEvent";
                 } else {
                     step_ = Step::AccelerationAxis;
                     symbol = set_float;

@@ -19,6 +19,7 @@
 
 namespace ilemu {
 
+class AddressSpace;
 class Cpu;
 class UserlandHleCall;
 class UserlandHleRegistry;
@@ -42,7 +43,8 @@ public:
         const std::function<void(std::size_t)>& visitor) const;
     [[nodiscard]] std::optional<std::uint64_t> next_sample_deadline() const;
     [[nodiscard]] bool prepare_pending_event(
-        Cpu& cpu, std::uint32_t process, std::uint32_t svc_immediate);
+        AddressSpace& memory, Cpu& cpu, std::uint32_t process,
+        std::uint32_t svc_immediate);
 
 private:
     struct EventSystemClient {

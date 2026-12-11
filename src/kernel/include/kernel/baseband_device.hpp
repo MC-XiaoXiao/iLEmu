@@ -40,10 +40,6 @@ inline constexpr std::string_view spi_mux_directory_name { "mux.spi-baseband" };
 inline constexpr std::string_view h5_mux_directory_name { "mux.h5.baseband" };
 inline constexpr std::string_view descriptor_kind { "baseband" };
 inline constexpr unsigned device_minor = 3;
-// Offline devices with a fixed endpoint retain the finite logical channel
-// table expected by stock CommCenter. These channels are not backed by a
-// modem and never synthesize receive data.
-inline constexpr std::uint32_t offline_mux_channel_capacity = 16;
 // Keep the firmware's modem setup asynchronous even when no physical or
 // replay peer is attached. A real multiplexed serial modem cannot complete an
 // arbitrary number of commands in the same scheduler turn.

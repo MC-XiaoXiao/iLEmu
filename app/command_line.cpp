@@ -44,6 +44,7 @@
 #include "foundation/device_model.hpp"
 #include "foundation/dyld_shared_cache.hpp"
 #include "foundation/executable_catalog.hpp"
+#include "foundation/execution_memory.hpp"
 #include "foundation/firmware_prepare.hpp"
 #include "foundation/jit_artifact.hpp"
 #include "foundation/jit_code_cache_governor.hpp"
@@ -121,7 +122,7 @@ std::string usage()
            "[--disable-scheduler-preemption] "
            "[--perf-summary] [--jit-observer-only] [--perf-frame-content] "
            "[--perf-cpu-phases] [--perf-native-map-output FILE] "
-           "[--perf-jit-native-lookups] [--executor dynarmic|interpreter|arm64] "
+           "[--perf-jit-native-lookups] [--executor dynarmic|interpreter|arm64|native-a32] "
            "[--jit-tiered] "
            "[--jit-compile-mode optimized|baseline] "
            "[--jit-profile-mode "
@@ -131,7 +132,7 @@ std::string usage()
            "[--jit-startup-profile-budget-us N] "
            "[--jit-catalog-warming no-enqueue] "
            "[--output FILE] [-- GUEST_ARG...]\n"
-           "  ilemu smoke [--cores N] [--jit-cache-mib 8..512] "
+           "  ilemu smoke [--executor dynarmic|native-a32] [--cores N] [--jit-cache-mib 8..512] "
            "[--jit-compile-mode optimized|baseline] "
            "[--perf-summary] [--output FILE]\n"
            "  ilemu benchmark arm [--iterations N] [--executor dynarmic|interpreter|arm64] "
@@ -862,15 +863,6 @@ void firmware_prepare(const std::vector<std::string>& args, Output& output)
         std::to_string(stats.artifact_stats.quota_evictions));
 }
 
-template <std::size_t Size>
-void append_word(
-    std::array<std::byte, Size>& code, std::size_t offset, std::uint32_t word)
-{
-    for (std::size_t i = 0; i < 4; ++i) {
-        code[offset + i] = static_cast<std::byte>((word >> (i * 8U)) & 0xffU);
-    }
-}
-
 void disasm(const std::vector<std::string>& args, Output& output)
 {
     const auto rootfs = option(args, "--rootfs");
@@ -953,6 +945,51 @@ void disasm(const std::vector<std::string>& args, Output& output)
     output.write(text.str());
 }
 
+void smoke_native_a32(std::size_t core_count, Output& output)
+{
+    const auto executor = make_executor_factory("native-a32")(0);
+    constexpr std::uint32_t code_address = 0x20000000;
+    constexpr std::array code {
+        std::byte { 0x01 }, std::byte { 0x00 }, std::byte { 0x80 }, std::byte { 0xe2 }, // add r0, r0, #1
+        std::byte { 0x11 }, std::byte { 0xff }, std::byte { 0x2f }, std::byte { 0xe1 }, // bx r1
+        std::byte { 0x01 }, std::byte { 0x30 }, // Thumb: adds r0, #1
+        std::byte { 0x80 }, std::byte { 0xdf }, // svc #0x80
+    };
+    AddressSpace memory;
+    if (!memory.map(code_address, AddressSpace::page_size,
+            MemoryPermission::Read | MemoryPermission::Execute) ||
+        !memory.copy_in(code_address, code)) {
+        throw std::runtime_error("Could not map the native ARM32 CPU check");
+    }
+    ExecutionMemory source { memory, default_arm_cpu_model() };
+    for (std::size_t index = 0; index < core_count; ++index) {
+        CpuThreadState state;
+        state.registers[0] = static_cast<std::uint32_t>(index);
+        state.registers[1] = (code_address + 8U) | 1U;
+        state.registers[15] = code_address;
+        state.cpsr = 0x10;
+
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(1);
+        execution::RunResult result;
+        do {
+            result = executor->run(state, source,
+                { .tick_budget = 16, .deadline = deadline, .block_end_pc = {} });
+        } while (result.reason == execution::StopReason::HostDeadline &&
+            std::chrono::steady_clock::now() < deadline);
+        if (result.reason != execution::StopReason::Svc || result.svc != 0x80U ||
+            result.pc != code_address + 10U || state.registers[15] != code_address + 12U ||
+            state.registers[0] != index + 2U || (state.cpsr & 0x20U) == 0) {
+            std::ostringstream error;
+            error << "Native ARM32 CPU check failed at 0x" << std::hex << result.pc
+                  << " with stop reason 0x" << static_cast<std::uint32_t>(result.reason);
+            throw std::runtime_error(error.str());
+        }
+    }
+    output.line("Native ARM32 CPU check passed ARM/Thumb execution and SVC on " +
+        std::to_string(core_count) + " virtual CPU context(s)\nstatus: ok");
+}
+
 void smoke(const std::vector<std::string>& args, Output& output)
 {
     const auto core_count_string = option(args, "--cores").value_or("2");
@@ -963,14 +1000,23 @@ void smoke(const std::vector<std::string>& args, Output& output)
                                    std::to_string(maximum_virtual_processors) };
     }
 
+    const auto backend = option(args, "--executor").value_or("dynarmic");
+    if (backend == "native-a32") {
+        smoke_native_a32(core_count, output);
+        return;
+    }
+    if (backend != "dynarmic")
+        throw std::runtime_error("smoke --executor must be dynarmic or native-a32");
+
     AddressSpace memory;
     constexpr std::uint32_t code_address = 0x1000;
     memory.map(code_address, AddressSpace::page_size,
         MemoryPermission::Read | MemoryPermission::Write |
             MemoryPermission::Execute);
-    std::array<std::byte, 8> code { };
-    append_word(code, 0, 0xe2800001U); // add r0, r0, #1
-    append_word(code, 4, 0xef000080U); // svc #0x80 (Darwin syscall gate)
+    constexpr std::array code {
+        std::byte { 0x01 }, std::byte { 0x00 }, std::byte { 0x80 }, std::byte { 0xe2 }, // add r0, r0, #1
+        std::byte { 0x80 }, std::byte { 0x00 }, std::byte { 0x00 }, std::byte { 0xef }, // svc #0x80
+    };
     memory.copy_in(code_address, code);
 
     Dynarmic::ExclusiveMonitor shared_exclusive_monitor { core_count };
@@ -1153,6 +1199,8 @@ void boot(const std::vector<std::string>& args,
 
 int ilemu::run_command_line(int argc, char** argv, SessionHost& host)
 {
+    std::unique_ptr<Output> output;
+    bool log_session_failure = false;
     try {
         if (argc < 2) {
             std::cerr << usage();
@@ -1173,7 +1221,9 @@ int ilemu::run_command_line(int argc, char** argv, SessionHost& host)
             std::cout << usage();
             return 0;
         }
-        auto output = make_output(args);
+        log_session_failure = (command == "boot" || command == "smoke") &&
+            option(args, "--output").has_value();
+        output = make_output(args);
         if (command == "--version" || command == "version") {
             const auto& build = BuildInfo::current();
             std::ostringstream text;
@@ -1273,7 +1323,10 @@ int ilemu::run_command_line(int argc, char** argv, SessionHost& host)
         }
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "ilemu: " << error.what() << '\n';
+        const auto text = std::string("ilemu: ") + error.what();
+        std::cerr << text << '\n';
+        if (log_session_failure && output)
+            output->marker(text);
         return 1;
     }
 }

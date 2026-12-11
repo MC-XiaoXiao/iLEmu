@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -35,6 +36,11 @@
 #include "foundation/shared_memory_identity.hpp"
 
 namespace ilemu {
+namespace execution {
+class NativeMemoryLease;
+class NativeMemorySession;
+class NativeSoftwareAssistLease;
+}
 class FilePageTransform;
 
 class HostFilePager;
@@ -84,6 +90,13 @@ public:
 
     AddressSpace();
     ~AddressSpace();
+    // The native runner checks this fixed image address on session startup.
+    void set_native_image_probe_address(std::uint32_t address);
+    // A task with a potentially writable alias takes a serial native lease.
+    [[nodiscard]] bool native_has_writable_aliases() const noexcept
+    {
+        return native_has_writable_aliases_.load(std::memory_order_acquire);
+    }
 
     // Bind before execution. The task owns history across address-space
     // replacement; current actor scopes may charge a different task.
@@ -257,7 +270,9 @@ public:
     class RetiredMappings;
     // Flush shared data and revoke live pointers/leases before detaching VM
     // ownership. The returned object only releases already-retired storage.
-    [[nodiscard]] std::shared_ptr<RetiredMappings> retire_mappings();
+    enum class Retirement { Clear, Exec };
+    [[nodiscard]] std::shared_ptr<RetiredMappings> retire_mappings(
+        Retirement reason = Retirement::Clear);
     struct ProtectResult {
         bool succeeded { };
         bool protection_failure { };
@@ -551,6 +566,12 @@ public:
     [[nodiscard]] std::unique_ptr<AddressSpace> clone() const;
 
 private:
+    friend class ExecutionMemory;
+    class NativeLease;
+    [[nodiscard]] std::unique_ptr<execution::NativeMemoryLease>
+    acquire_native_memory(std::optional<MemoryFault>& fault);
+    [[nodiscard]] std::unique_ptr<execution::NativeSoftwareAssistLease>
+    acquire_native_software_assist();
     bool copy_in_batch_locked(std::span<const CopyInOperation> operations,
         bool guest_write);
     void copy_resident_bytes_locked(
@@ -587,6 +608,9 @@ private:
         // detach.
         mutable bool copy_on_write_possible { };
         std::shared_ptr<const std::array<std::byte, page_size>> instructions;
+        // Imported COW views can observe writes through an existing shared
+        // mapping until the first private store detaches their backing.
+        bool copy_may_observe_shared { };
     };
     struct FileMapping {
         std::uint64_t end { };
@@ -709,6 +733,9 @@ private:
         std::uint32_t address, std::size_t size, Page& page);
     void mark_written_locked(std::uint32_t address, std::size_t size);
     void mark_written_batch_locked(std::span<const WrittenRange> ranges);
+    void note_native_page_change_locked(std::uint32_t base) noexcept;
+    void note_native_range_change_locked(std::uint32_t first, std::uint64_t end) noexcept;
+    void invalidate_native_mirrors_locked() const noexcept;
     void bump_executable_content_generation_locked() noexcept;
     void stamp_instruction_pages_locked(std::uint32_t, std::uint64_t end);
     void add_page_permissions_locked(
@@ -817,6 +844,10 @@ private:
     std::shared_ptr<HostFilePager> file_pager_;
     std::shared_ptr<HostSharedFileWriter> shared_file_writer_;
     std::function<void()> exclusive_write_observer_;
+    std::set<std::uint32_t> native_write_tracked_pages_;
+    std::optional<std::uint32_t> native_image_probe_address_;
+    std::atomic<bool> native_has_writable_aliases_ { };
+    std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
 };
 
 } // namespace ilemu

@@ -13,6 +13,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 
 #include "foundation/cpu.hpp"
@@ -49,6 +50,14 @@ struct GuestExecutionRequest {
         std::chrono::steady_clock::time_point::max() };
     // CPU time on the execution owner; host waits and descheduling are excluded.
     std::uint64_t cpu_time_ns { };
+    // Native carriers can outnumber the configured guest processors.
+    // Ordinary execution binds its channel to execution_slot.
+    std::optional<std::size_t> host_channel { };
+
+    [[nodiscard]] std::size_t channel() const noexcept
+    {
+        return host_channel.value_or(execution_slot);
+    }
 };
 
 // Owns host execution lanes for a batch selected by the Guest scheduler. The
@@ -80,9 +89,9 @@ public:
     // kernel state or the requests. Completion wakes the coordinator directly.
     void run(std::span<GuestExecutionRequest*> requests,
         const std::function<void()>& service_host = {});
-    // Only for a control owner whose frontend collects events independently.
-    // Uses the identical slot, execution scope and CPU-time accounting without
-    // submitting a singleton to a worker. Multi-lane run() remains unchanged.
+    // The caller must be able to service host events after the window.
+    // Uses the identical slot, execution scope and CPU-time accounting
+    // without submitting a singleton to a worker.
     void run_on_control_owner(GuestExecutionRequest& request,
         const std::function<void()>& service_host = {});
     // An independently serviced frontend permits the first lane of a parallel

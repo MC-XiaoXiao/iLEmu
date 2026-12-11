@@ -123,6 +123,8 @@ CompatibilityKernel::cached_directory_entries(
             }
             add_virtual(
                 std::string { bsd::offline_serial_device::directory_name }, 2);
+            add_virtual(
+                std::string { bsd::offline_serial_device::reset_path.substr(5) }, 2);
             if (shared_state_->sensors &&
                 shared_state_->sensors->available(MotionSensor::MagneticField))
                 add_virtual(std::string { CompassDevice::path.substr(5) }, 2);

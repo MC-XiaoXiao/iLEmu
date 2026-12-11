@@ -16,6 +16,8 @@
 
 namespace ilemu::execution {
 
+class NativeMemory;
+
 enum class StopReason : std::uint32_t {
     None = 0,
     TickBudget = 1U << 0,
@@ -60,6 +62,8 @@ struct RunRequest {
     TranslationObserver* translation_observer = nullptr;
     std::optional<std::uint32_t> block_end_pc;
     bool stop_at_control_flow = false;
+    // Owner metadata. Never transferred to Guest state or runner protocol.
+    std::uint64_t guest_thread_incarnation = 0;
 };
 struct RunResult {
     StopReason reason = StopReason::None;
@@ -70,6 +74,7 @@ struct RunResult {
     std::uint32_t pc = 0;
     std::optional<std::uint32_t> instruction;
     std::optional<MemoryFault> memory_fault;
+    std::uint64_t low_address_assisted_instructions = 0;
 };
 
 // Opaque instruction-view identity. Tokens must not own guest backing or source
@@ -202,6 +207,7 @@ public:
         return FloatingExceptionProfile::Untrapped;
     }
     virtual MemoryAccess* data_memory() noexcept { return nullptr; }
+    virtual NativeMemory* native_memory() noexcept { return nullptr; }
     // Executed fetches install/validate runtime translations and charge guest
     // VM events. Inspection below must not charge them. Thumb-wide fetches
     // prepare each halfword separately, including a second-page fault. Empty

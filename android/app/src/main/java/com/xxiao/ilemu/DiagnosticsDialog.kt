@@ -29,6 +29,6 @@ internal object DiagnosticsDialog {
         }
         MaterialAlertDialogBuilder(activity).setTitle("诊断与运行日志")
             .setView(ScrollView(activity).apply { addView(view) })
-            .setPositiveButton("关闭", null).setNeutralButton("检查 CPU") { _, _ -> smoke() }.show()
+            .setPositiveButton("关闭", null).setNeutralButton(R.string.smoke) { _, _ -> smoke() }.show()
     }
 }

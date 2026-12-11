@@ -339,7 +339,7 @@ void register_core_graphics_resample_hle(UserlandHleRegistry& registry)
         "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
         "_resample_byte_h_4cpp_armv7", resample,
         UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals,
-        UserlandHleRegistry::EntryPatch::InstructionFetch);
+        UserlandHleRegistry::EntryPatch::InstructionFetchOptimization);
 }
 
 } // namespace ilemu

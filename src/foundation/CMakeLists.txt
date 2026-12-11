@@ -36,6 +36,7 @@ add_library(ilemu_foundation STATIC
     address_space_exclusive.cpp
     address_space_instructions.cpp
     address_space_instruction_view.cpp
+    address_space_native.cpp
     execution_memory.cpp
     execution_memory_exclusive.cpp
     execution_memory_exchange.cpp

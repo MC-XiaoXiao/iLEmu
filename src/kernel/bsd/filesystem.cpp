@@ -83,6 +83,8 @@ namespace {
         if (descriptor_kind == bsd::offline_serial_device::descriptor_kind) {
             return bsd::offline_serial_device::device_minor;
         }
+        if (descriptor_kind == bsd::offline_serial_device::reset_descriptor_kind)
+            return bsd::offline_serial_device::reset_device_minor;
         if (const auto minor =
                 darwin::packet_filter::minor_for_descriptor(descriptor_kind)) {
             return *minor;
@@ -116,6 +118,8 @@ namespace {
         if (bsd::offline_serial_device::is_path(path)) {
             return bsd::offline_serial_device::device_minor;
         }
+        if (path == bsd::offline_serial_device::reset_path)
+            return bsd::offline_serial_device::reset_device_minor;
         if (const auto minor = darwin::packet_filter::minor_for_path(path)) {
             return *minor;
         }
@@ -577,6 +581,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             (bsd::baseband_device::is_path(*path) &&
                 shared_state_->baseband_device_state.available()) ||
             bsd::offline_serial_device::is_path(*path) ||
+            *path == bsd::offline_serial_device::reset_path ||
             (*path == CompassDevice::path && shared_state_->sensors &&
                 shared_state_->sensors->available(MotionSensor::MagneticField))) {
             const auto fd = allocate_file_descriptor();
@@ -594,8 +599,14 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                                   ? bsd::baseband_device::descriptor_kind
                               : bsd::offline_serial_device::is_path(*path)
                                   ? bsd::offline_serial_device::descriptor_kind
+                              : *path == bsd::offline_serial_device::reset_path
+                                  ? bsd::offline_serial_device::reset_descriptor_kind
                                   : std::string_view { "random" };
             virtual_descriptors_.emplace(*fd, kind);
+            if (kind == bsd::offline_serial_device::reset_descriptor_kind)
+                bluetooth_reset_open_descriptions_[*fd] =
+                    std::make_shared<bsd::offline_serial_device::ResetOpenDescription>(
+                        shared_state_->offline_serial);
             if (baseband_description)
                 baseband_open_descriptions_[*fd] =
                     std::move(baseband_description);
@@ -826,6 +837,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             (bsd::baseband_device::is_path(*path) &&
                 shared_state_->baseband_device_state.available()) ||
             bsd::offline_serial_device::is_path(*path) ||
+            *path == bsd::offline_serial_device::reset_path ||
             (*path == CompassDevice::path && shared_state_->sensors &&
                 shared_state_->sensors->available(MotionSensor::MagneticField))) {
             bsd_success(cpu, 0);

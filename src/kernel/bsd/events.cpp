@@ -393,10 +393,10 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 attributes.output_speed = static_cast<std::int32_t>(*speed);
                 shared_state_->baseband_device_state.set_attributes(attributes);
             } else {
-                auto attributes = offline_serial_state_.attributes();
+                auto attributes = shared_state_->offline_serial->attributes();
                 attributes.input_speed = static_cast<std::int32_t>(*speed);
                 attributes.output_speed = static_cast<std::int32_t>(*speed);
-                offline_serial_state_.set_attributes(attributes);
+                shared_state_->offline_serial->set_attributes(attributes);
             }
             bsd_success(cpu, 0);
             return;
@@ -410,7 +410,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             const auto request = registers[1];
             const auto argument = registers[2];
             if (request == darwin::tty::get_attributes) {
-                const auto attributes = offline_serial_state_.attributes();
+                const auto attributes = shared_state_->offline_serial->attributes();
                 const auto control_characters =
                     std::as_bytes(std::span { attributes.control_characters });
                 if (!memory_.write32(
@@ -491,7 +491,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                     attributes.control_characters.begin(), [](std::byte value) {
                         return std::to_integer<std::uint8_t>(value);
                     });
-                offline_serial_state_.set_attributes(attributes);
+                shared_state_->offline_serial->set_attributes(attributes);
                 bsd_success(cpu, 0);
                 return;
             }

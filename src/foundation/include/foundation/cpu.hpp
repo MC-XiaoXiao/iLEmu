@@ -185,6 +185,7 @@ struct CpuRunResult {
     std::optional<CpuException> architectural_exception;
     bool backend_switch { };
     std::optional<FilePageFault> file_page_fault;
+    std::uint64_t low_address_assisted_instructions { };
 };
 
 enum class SvcDispatchMode : std::uint8_t {
@@ -241,6 +242,9 @@ public:
     // Record and request an XNU AST/preemption boundary. This remains
     // separate from host cooperative yielding and deferred SVC halts.
     void request_guest_preemption();
+    // An immediate SVC on an independent backend can end its host execution
+    // window without changing the Guest thread's halt or wait state.
+    void request_host_checkpoint() noexcept;
     [[nodiscard]] Dynarmic::HaltReason consume_requested_halt_reason();
 
     [[nodiscard]] std::size_t processor_id() const { return processor_id_; }
@@ -288,6 +292,7 @@ private:
     std::size_t processor_id_ { };
     std::shared_ptr<CpuExecutionPool> execution_pool_;
     CpuThreadState state_;
+    std::uint64_t independent_thread_incarnation_ { };
     // Execution binding only: ARM local exclusive state is not saved in the
     // thread register context and cannot follow a thread between native slots.
     std::optional<std::size_t> last_native_execution_slot_;

@@ -165,7 +165,7 @@ void register_memory_routine_hle(
     if (architecture != ArmArchitectureVersion::Armv7)
         return;
     using Lookup = UserlandHleRegistry::SymbolLookup;
-    constexpr auto overlay = UserlandHleRegistry::EntryPatch::InstructionFetch;
+    constexpr auto overlay = UserlandHleRegistry::EntryPatch::InstructionFetchOptimization;
     const UserlandHleRegistry::Handler legacy_fill =
         MemoryRoutineAccelerator { MemoryRoutine::LegacyFill, neon_memory_fill };
     registry.register_prefix("/libsystem_c.dylib", "_memset$VARIANT$",

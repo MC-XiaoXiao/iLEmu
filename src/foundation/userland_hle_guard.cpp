@@ -273,8 +273,7 @@ bool UserlandHleCall::guard_unsigned_argument(
     const auto instruction_size = thumb ? 2U : 4U;
     const auto patch_size = thumb ? 10U : 12U;
     if (!registration ||
-        registration->patch !=
-            UserlandHleRegistry::EntryPatch::InstructionFetch ||
+        !UserlandHleRegistry::uses_instruction_overlay(registration->patch) ||
         installed->second.original.size() != instruction_size)
         return false;
     for (auto offset = instruction_size; offset < patch_size;

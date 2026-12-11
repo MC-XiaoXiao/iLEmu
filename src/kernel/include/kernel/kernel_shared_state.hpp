@@ -87,6 +87,7 @@
 #include "foundation/virtual_clock.hpp"
 #include "graphics/core_animation_remote_abi.hpp"
 #include "kernel/baseband_device.hpp"
+#include "kernel/offline_serial_device.hpp"
 #include "kernel/darwin_memorystatus_abi.hpp"
 #include "kernel/darwin_packet_filter_device.hpp"
 #include "kernel/darwin_psynch_runtime.hpp"
@@ -775,6 +776,8 @@ struct KernelSharedState {
         std::shared_ptr<FseventSubscription> fsevent_subscription;
         std::shared_ptr<bsd::baseband_device::OpenDescription>
             baseband_open_description;
+        std::shared_ptr<bsd::offline_serial_device::ResetOpenDescription>
+            bluetooth_reset_open_description;
         std::optional<SocketPairEndpoint> socket_endpoint;
         std::shared_ptr<UnixListener> unix_listener_state;
         std::shared_ptr<RouteSocketState> route_socket_state;
@@ -1977,6 +1980,8 @@ struct KernelSharedState {
     std::uint64_t system_keybag_handle { };
     std::shared_ptr<KeyStore> key_store;
     bsd::baseband_device::State baseband_device_state;
+    const std::shared_ptr<bsd::offline_serial_device::State> offline_serial =
+        std::make_shared<bsd::offline_serial_device::State>();
     darwin::packet_filter::State packet_filter_device_state;
     std::uint32_t mobile_framebuffer_service { };
     std::uint32_t external_framebuffer_service { };
