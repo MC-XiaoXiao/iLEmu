@@ -43,7 +43,7 @@ public:
     using PageCommit = std::function<void(std::uint32_t, const NativePageBytes&)>;
 
     struct InlineRequest {
-        std::array<std::uint32_t, ILEMU_A32_MAX_INLINE_PAGES> previous_pages {};
+        std::array<std::uint32_t, ILEMU_A32_MAX_INLINE_PAGES_V2> previous_pages {};
         std::size_t previous_count = 0;
         bool all_eligible = false;
     };
@@ -87,7 +87,7 @@ public:
     [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
     bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
     void revoke_read_shadow(std::uint32_t base);
-    [[nodiscard]] bool has_inline_batch() const noexcept { return inline_batch_supported_; }
+    [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
 
     void map(std::uint32_t base, unsigned permissions);
     void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes&);
@@ -102,7 +102,7 @@ public:
     std::exception_ptr pull_and_protect_pages(std::span<const PageRearm> pages,
         const PageCommit& commit);
     RunOutcome run(const CpuThreadState&, std::uint32_t timeout_ms,
-        std::optional<InlineRequest> = std::nullopt, Repair* = nullptr);
+        const std::optional<InlineRequest>& = std::nullopt, Repair* = nullptr);
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -138,8 +138,8 @@ private:
     bool reset_image_supported_ = false;
     bool run_repair_supported_ = false;
     bool inline_page_supported_ = false;
-    bool inline_batch_supported_ = false;
-    std::array<InlinePage, ILEMU_A32_MAX_INLINE_PAGES> inline_pages_;
+    std::size_t inline_batch_limit_ = 0;
+    std::array<InlinePage, ILEMU_A32_MAX_INLINE_PAGES_V2> inline_pages_;
     std::array<std::byte, ILEMU_A32_PAGE_SIZE + 2 * sizeof(IlemuA32Header)> receive_buffer_;
     std::span<const std::byte> received_;
 };

@@ -403,6 +403,8 @@ public:
     [[nodiscard]] bool shared_write_tracking_enabled() const;
     [[nodiscard]] static std::uint64_t shared_write_tracking_epoch();
     [[nodiscard]] std::uint64_t shared_write_generation() const;
+    [[nodiscard]] std::shared_ptr<const std::atomic<std::uint64_t>>
+    pin_shared_write_generation();
     void mark_shared_write();
     // A firmware synchronization boundary can publish a completed range of
     // direct Guest writes once, without keeping every individual store on the
@@ -455,6 +457,10 @@ private:
     bool shared_vnode_ { };
     std::atomic<bool> shared_write_tracking_ { };
     std::atomic<std::uint64_t> shared_write_generation_ { };
+    // The observer owns only the token; it cannot make a COW backing look
+    // shared. The backing owns its token for the whole publication lifetime.
+    std::shared_ptr<std::atomic<std::uint64_t>> shared_write_token_;
+    std::atomic<std::atomic<std::uint64_t>*> shared_write_token_ptr_ { };
 };
 
 // Process-family cache for immutable firmware file pages. AddressSpace keeps a

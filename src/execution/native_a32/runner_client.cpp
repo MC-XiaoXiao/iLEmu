@@ -187,8 +187,12 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             (hello.capabilities & ILEMU_A32_CAP_RUN_AFTER_REPAIR) != 0;
         inline_page_supported_ = write_guards_ &&
             (hello.capabilities & ILEMU_A32_CAP_INLINE_DIRTY_PAGE) != 0;
-        inline_batch_supported_ = write_guards_ &&
-            (hello.capabilities & ILEMU_A32_CAP_INLINE_DIRTY_BATCH) != 0;
+        if (write_guards_) {
+            if (hello.capabilities & ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2)
+                inline_batch_limit_ = ILEMU_A32_MAX_INLINE_PAGES_V2;
+            else if (hello.capabilities & ILEMU_A32_CAP_INLINE_DIRTY_BATCH)
+                inline_batch_limit_ = ILEMU_A32_MAX_INLINE_PAGES;
+        }
     } catch (...) {
         stop();
         throw;
@@ -443,12 +447,12 @@ void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
 }
 
 RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::uint32_t timeout_ms,
-    std::optional<InlineRequest> inline_request, Repair* repair)
+    const std::optional<InlineRequest>& inline_request, Repair* repair)
 {
     if (repair && !run_repair_supported_)
         throw std::logic_error("native-a32 runner repair capability was not negotiated");
 
-    IlemuA32InlineBatchRequest command_body {};
+    IlemuA32InlineBatchRequestV2 command_body;
     auto& request = command_body.run;
     std::ranges::copy(thread.registers, request.state.regs);
     request.state.cpsr = thread.cpsr;
@@ -460,6 +464,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     request.state.thread_pointer_read_only = thread.cthread_self.value_or(0);
     request.state.thread_pointer_user_rw = thread.thread_pointer_user_rw;
     request.timeout_ms = timeout_ms;
+    request.reserved = 0;
     RunOutcome outcome {};
     if (!write_guards_) {
         command(ILEMU_A32_RUN, bytes_of(request), {}, writable_bytes_of(outcome.result));
@@ -467,17 +472,18 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     }
 
     const std::size_t previous_count = inline_request ? inline_request->previous_count : 0;
-    if (previous_count > ILEMU_A32_MAX_INLINE_PAGES)
+    const bool batch_inline = inline_batch_limit_ != 0 && inline_request.has_value();
+    if (previous_count > ILEMU_A32_MAX_INLINE_PAGES_V2 ||
+        (batch_inline && previous_count > inline_batch_limit_))
         throw std::length_error("native-a32 inline pending pages exceed capacity");
-
-    const bool batch_inline = inline_batch_supported_ && inline_request.has_value();
     const bool single_inline = !batch_inline && inline_page_supported_ && inline_request &&
         inline_request->all_eligible && previous_count <= 1;
     std::uint32_t opcode = ILEMU_A32_RUN_GUARDED;
     auto body = bytes_of(request);
     IlemuA32InlineRunRequest single_request;
     if (batch_inline) {
-        opcode = ILEMU_A32_RUN_INLINE_BATCH;
+        opcode = inline_batch_limit_ == ILEMU_A32_MAX_INLINE_PAGES_V2
+            ? ILEMU_A32_RUN_INLINE_BATCH_V2 : ILEMU_A32_RUN_INLINE_BATCH;
         std::copy_n(inline_request->previous_pages.begin(), previous_count, command_body.previous_pages);
         body = bytes_of(command_body).first(sizeof(request) + previous_count * sizeof(std::uint32_t));
     } else if (single_inline) {
@@ -518,7 +524,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     const auto tail_size = header.payload_size - result_size;
     const std::size_t inline_count = (single_inline || batch_inline) ? tail_size / sizeof(InlinePage) : 0;
     const auto address_bytes = tail_size - inline_count * sizeof(InlinePage);
-    if (inline_count > (batch_inline ? ILEMU_A32_MAX_INLINE_PAGES : 1) ||
+    if (inline_count > (batch_inline ? inline_batch_limit_ : 1U) ||
         address_bytes > sizeof(outcome.dirty_pages) || address_bytes % sizeof(std::uint32_t) != 0)
         protocol_error("returned an invalid guarded run reply size");
 

@@ -14,6 +14,7 @@
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
 #define ILEMU_A32_MAX_INLINE_PAGES UINT32_C(8)
+#define ILEMU_A32_MAX_INLINE_PAGES_V2 UINT32_C(32)
 
 enum {
     ILEMU_A32_HELLO = 1,
@@ -31,6 +32,7 @@ enum {
     ILEMU_A32_READ_SHADOW_INSTALL = 13,
     ILEMU_A32_READ_SHADOW_REVOKE = 14,
     ILEMU_A32_RUN_AFTER_REPAIR = 15,
+    ILEMU_A32_RUN_INLINE_BATCH_V2 = 16,
 };
 
 enum {
@@ -52,6 +54,7 @@ enum {
     ILEMU_A32_CAP_INLINE_DIRTY_BATCH = 128,
     ILEMU_A32_CAP_READ_SHADOW = 256,
     ILEMU_A32_CAP_RUN_AFTER_REPAIR = 512,
+    ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 = 1024,
 };
 
 enum {
@@ -156,6 +159,11 @@ typedef struct {
 } IlemuA32InlineBatchRequest;
 
 typedef struct {
+    IlemuA32RunRequest run;
+    uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES_V2];
+} IlemuA32InlineBatchRequestV2;
+
+typedef struct {
     uint32_t address;
     uint32_t rearm_status;
     uint8_t bytes[ILEMU_A32_PAGE_SIZE];
@@ -186,7 +194,10 @@ typedef struct {
  * terminal stop the reply may append up to MAX_INLINE_PAGES dirty page
  * records after the promoted addresses. The remainder after dividing the
  * tail length by the page record size is the promoted-address byte count.
- * A batch may omit dirty pages that lack private publication authorization. */
+ * A batch may omit dirty pages that lack private publication authorization.
+ * RUN_INLINE_BATCH_V2 is available only with CAP_INLINE_DIRTY_BATCH_V2 and
+ * uses the same request prefix and reply layout with MAX_INLINE_PAGES_V2.
+ * The original opcode always retains the eight-page limit. */
 
 /* PCs are canonical, with Thumb mode represented by CPSR.T. On SVC, regs[15]
  * is the next PC; on a fault or timeout it is the faulting or interrupted PC. */
@@ -207,10 +218,16 @@ ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineRunRequest) == 352, "wire inline ru
 ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32InlineBatchRequest, previous_pages) == sizeof(IlemuA32RunRequest),
                         "wire inline batch addresses");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineBatchRequest) == 376, "wire inline batch request size");
+ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32InlineBatchRequestV2, previous_pages) == sizeof(IlemuA32RunRequest),
+                        "wire inline batch v2 addresses");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineBatchRequestV2) == 472, "wire inline batch v2 request size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineDirtyPage) == ILEMU_A32_PAGE_SIZE + 8,
                         "wire inline dirty page size");
 ILEMU_A32_STATIC_ASSERT(ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) < sizeof(IlemuA32InlineDirtyPage),
                         "inline tail cannot overlap address-only tail size");
+ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunResult) + ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) +
+                        ILEMU_A32_MAX_INLINE_PAGES_V2 * sizeof(IlemuA32InlineDirtyPage) <= ILEMU_A32_MAX_RANGE,
+                        "largest inline reply fits runner transfer buffer");
 #undef ILEMU_A32_STATIC_ASSERT
 
 #endif

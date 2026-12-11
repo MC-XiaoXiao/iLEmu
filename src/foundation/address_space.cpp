@@ -787,13 +787,7 @@ void AddressSpace::unmap_range_locked(
     clear_page_permissions_locked(address, end);
     // Pending mirrors can outlive the mapping and its write-tracking entry.
     note_native_range_change_locked(address, end);
-    if (!native_write_tracked_pages_.empty()) {
-        const auto after = end <= UINT32_MAX
-            ? native_write_tracked_pages_.lower_bound(static_cast<std::uint32_t>(end))
-            : native_write_tracked_pages_.end();
-        native_write_tracked_pages_.erase(
-            native_write_tracked_pages_.lower_bound(address), after);
-    }
+    native_write_tracked_pages_.erase_range(address, end);
     auto page = pages_->lower_bound(address);
     if (pages_.use_count() != 1 && page != pages_->end() && page->first < end) {
         ensure_unique_page_map_locked();
@@ -2326,9 +2320,9 @@ void AddressSpace::note_native_range_change_locked(
     auto* session = native_memory_session_.get();
     if (!session || session->needs_full_refresh())
         return;
-    for (auto page = native_write_tracked_pages_.lower_bound(first);
-         page != native_write_tracked_pages_.end() && *page < end; ++page) {
-        session->record_changed_page(*page);
+    for (auto page = native_write_tracked_pages_.next(first, end); page < end;
+         page = native_write_tracked_pages_.next(page + page_size, end)) {
+        session->record_changed_page(static_cast<std::uint32_t>(page));
         if (session->needs_full_refresh())
             break;
     }

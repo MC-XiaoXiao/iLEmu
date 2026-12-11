@@ -140,6 +140,11 @@ public:
                 memory_.finish_shared_write_tracking_locked(epoch, changed ? 1U : 0U, true);
             }
             auto lock = backing.lock_instruction_read();
+            if (shares_writes && !backing.file_backed()) {
+                result.external_write_token = backing.pin_shared_write_generation();
+                result.external_write_generation = result.external_write_token->load(
+                    std::memory_order_acquire);
+            }
             std::ranges::copy(backing.bytes(), result.bytes.begin());
             result.storage = backing.storage_identity();
             result.write_generation = page->write_generation;
@@ -151,7 +156,7 @@ public:
         } else if (memory_.find_file_mapping_locked(base)) {
             return {};
         }
-        if (memory_.native_write_tracked_pages_.insert(base).second)
+        if (memory_.native_write_tracked_pages_.insert(base))
             memory_.refresh_jit_page_locked(base);
         return result;
     }

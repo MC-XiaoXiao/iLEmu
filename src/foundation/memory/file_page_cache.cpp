@@ -1714,6 +1714,16 @@ std::uint64_t GuestPageBacking::shared_write_generation() const
     return shared_write_generation_.load(std::memory_order_acquire);
 }
 
+std::shared_ptr<const std::atomic<std::uint64_t>> GuestPageBacking::pin_shared_write_generation()
+{
+    const std::scoped_lock lock { mutex_ };
+    if (!shared_write_token_) {
+        shared_write_token_ = std::make_shared<std::atomic<std::uint64_t>>(0);
+        shared_write_token_ptr_.store(shared_write_token_.get(), std::memory_order_release);
+    }
+    return shared_write_token_;
+}
+
 void GuestPageBacking::mark_shared_write()
 {
     if (!shared_write_tracking_enabled())
@@ -1725,6 +1735,8 @@ void GuestPageBacking::publish_shared_write() noexcept
 {
     static_cast<void>(
         shared_write_generation_.fetch_add(1, std::memory_order_release));
+    if (auto* token = shared_write_token_ptr_.load(std::memory_order_acquire))
+        token->fetch_add(1, std::memory_order_release);
 }
 
 bool GuestPageBacking::file_backed() const

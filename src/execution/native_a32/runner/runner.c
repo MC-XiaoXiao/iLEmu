@@ -63,10 +63,10 @@ static struct {
             uint32_t policy;
             uint32_t previous_page;
         } single;
-        uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES];
+        uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES_V2];
     } inline_data;
 } run_request;
-_Static_assert(sizeof(run_request) == sizeof(IlemuA32InlineBatchRequest), "inline batch request layout");
+_Static_assert(sizeof(run_request) == sizeof(IlemuA32InlineBatchRequestV2), "inline batch request layout");
 struct RunOutput {
     IlemuA32RunResult result;
     uint32_t dirty_pages[ILEMU_A32_MAX_DIRTY_PAGES];
@@ -783,13 +783,8 @@ static bool inline_page_to_publish(uint32_t policy, uint32_t previous_page, uint
     return true;
 }
 
-static void capture_inline_page(uint8_t *dirty_page, uint32_t base)
+static void record_inline_rearm(uint8_t *dirty_page, uint32_t base, int error)
 {
-    // Capture actual data before trying to rearm protection on this page.
-    // Even when rearm fails, the caller receives this page and the others.
-    memcpy(dirty_page + offsetof(IlemuA32InlineDirtyPage, bytes),
-           (const void *)(uintptr_t)base, ILEMU_A32_PAGE_SIZE);
-    const int error = syscall_error(CALL(__NR_mprotect, base, ILEMU_A32_PAGE_SIZE, PROT_READ));
     if (!error)
         pages[base / ILEMU_A32_PAGE_SIZE] = GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD;
     const uint32_t fields[] = { base, (uint32_t)error };
@@ -800,15 +795,34 @@ static void reply_inline_pages(uint32_t opcode, uint32_t result_size, const uint
 {
     memcpy(transfer, &run_output, result_size);
     const size_t stride = sizeof(IlemuA32InlineDirtyPage);
+    uint8_t *records = transfer + result_size;
+    // Snapshot every page before changing any of its protections. A failed
+    // guard rearm still returns all bytes and an individual result per page.
     for (size_t i = 0; i < count; ++i)
-        capture_inline_page(transfer + result_size + i * stride, bases[i]);
+        memcpy(records + i * stride + offsetof(IlemuA32InlineDirtyPage, bytes),
+               (const void *)(uintptr_t)bases[i], ILEMU_A32_PAGE_SIZE);
+    for (size_t first = 0; first < count;) {
+        size_t end = first + 1;
+        while (end < count && bases[end] == (uint64_t)bases[end - 1] + ILEMU_A32_PAGE_SIZE)
+            ++end;
+        const bool protected_range = end - first > 1 &&
+            CALL(__NR_mprotect, bases[first], (end - first) * ILEMU_A32_PAGE_SIZE, PROT_READ) == 0;
+        // A failed multi-page mprotect may have partially succeeded. Rearm
+        // each page explicitly to establish its final state and status.
+        for (size_t i = first; i < end; ++i) {
+            const int error = protected_range ? 0 :
+                syscall_error(CALL(__NR_mprotect, bases[i], ILEMU_A32_PAGE_SIZE, PROT_READ));
+            record_inline_rearm(records + i * stride, bases[i], error);
+        }
+        first = end;
+    }
     reply(opcode, 0, transfer, result_size + (uint32_t)(count * stride));
 }
 
-static size_t inline_batch_to_publish(uint32_t bases[ILEMU_A32_MAX_INLINE_PAGES], size_t previous_count)
+static size_t inline_batch_to_publish(uint32_t *bases, size_t previous_count, size_t limit)
 {
     const size_t count = previous_count + (size_t)dirty_count;
-    if (!terminal_guest_stop() || count == 0 || count > ILEMU_A32_MAX_INLINE_PAGES)
+    if (!terminal_guest_stop() || count == 0 || count > limit)
         return 0;
     memcpy(bases, run_request.inline_data.previous_pages, previous_count * sizeof(*bases));
     memcpy(bases + previous_count, run_output.dirty_pages, (size_t)dirty_count * sizeof(*bases));
@@ -851,11 +865,14 @@ static int repair_run_page(const IlemuA32RunRepair *repair)
 static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *repair)
 {
     const bool single_inline = header->opcode == ILEMU_A32_RUN_INLINE;
-    const bool batch_inline = header->opcode == ILEMU_A32_RUN_INLINE_BATCH;
+    const size_t batch_limit = header->opcode == ILEMU_A32_RUN_INLINE_BATCH_V2
+        ? ILEMU_A32_MAX_INLINE_PAGES_V2
+        : header->opcode == ILEMU_A32_RUN_INLINE_BATCH ? ILEMU_A32_MAX_INLINE_PAGES : 0;
     const size_t request_size = header->payload_size;
     const size_t previous_bytes = request_size - sizeof(run_request.run);
-    if (batch_inline) {
-        if (request_size < sizeof(run_request.run) || request_size > sizeof(run_request) ||
+    if (batch_limit) {
+        if (request_size < sizeof(run_request.run) ||
+            previous_bytes / sizeof(uint32_t) > batch_limit ||
             previous_bytes % sizeof(uint32_t) != 0)
             finish(1);
     } else if (request_size != (single_inline ? sizeof(IlemuA32InlineRunRequest) : sizeof(run_request.run))) {
@@ -875,11 +892,11 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
         }
     }
 
-    const size_t previous_count = batch_inline ? previous_bytes / sizeof(uint32_t) : 0;
+    const size_t previous_count = batch_limit ? previous_bytes / sizeof(uint32_t) : 0;
     const uint32_t policy = single_inline ? run_request.inline_data.single.policy : 0;
     const uint32_t previous_page = single_inline ? run_request.inline_data.single.previous_page : 0;
     if ((single_inline && !valid_inline_request(policy, previous_page)) ||
-        (batch_inline && !valid_inline_batch_request(previous_count))) {
+        (batch_limit && !valid_inline_batch_request(previous_count))) {
         reply(header->opcode, EINVAL, NULL, 0);
         return;
     }
@@ -916,9 +933,9 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
     phase = IDLE;
 
     const uint32_t size = sizeof(run_output.result) + (uint32_t)dirty_count * sizeof(uint32_t);
-    if (!error && batch_inline) {
-        uint32_t bases[ILEMU_A32_MAX_INLINE_PAGES];
-        const size_t count = inline_batch_to_publish(bases, previous_count);
+    if (!error && batch_limit) {
+        uint32_t bases[ILEMU_A32_MAX_INLINE_PAGES_V2];
+        const size_t count = inline_batch_to_publish(bases, previous_count, batch_limit);
         if (count != 0) {
             reply_inline_pages(header->opcode, size, bases, count);
             return;
@@ -940,7 +957,8 @@ static void handle_run_after_repair(const IlemuA32Header *header)
         finish(1);
     if ((repair.run_opcode != ILEMU_A32_RUN_GUARDED &&
          repair.run_opcode != ILEMU_A32_RUN_INLINE &&
-         repair.run_opcode != ILEMU_A32_RUN_INLINE_BATCH) ||
+         repair.run_opcode != ILEMU_A32_RUN_INLINE_BATCH &&
+         repair.run_opcode != ILEMU_A32_RUN_INLINE_BATCH_V2) ||
         repair.operation < ILEMU_A32_REPAIR_MAP_ZERO ||
         repair.operation > ILEMU_A32_REPAIR_PROTECT)
         finish(1);
@@ -1098,6 +1116,7 @@ int main(void)
             ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS |
             ILEMU_A32_CAP_INLINE_DIRTY_PAGE | ILEMU_A32_CAP_RESET_IMAGE |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
+            ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0),
     };
     reply(ILEMU_A32_HELLO, error, &hello, sizeof(hello));
@@ -1122,6 +1141,7 @@ int main(void)
         case ILEMU_A32_RUN_GUARDED:
         case ILEMU_A32_RUN_INLINE:
         case ILEMU_A32_RUN_INLINE_BATCH:
+        case ILEMU_A32_RUN_INLINE_BATCH_V2:
             handle_run(&header, NULL);
             break;
         case ILEMU_A32_RUN_AFTER_REPAIR:

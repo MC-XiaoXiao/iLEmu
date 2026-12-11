@@ -4,6 +4,7 @@
 #include "execution/memory.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -25,6 +26,10 @@ struct NativePage {
     std::uint64_t write_generation = 0;
     // Physical generation includes writes through aliases and file descriptors.
     std::uint64_t shared_write_generation = 0;
+    // A sparse refresh can check external writes without revisiting the
+    // mapping after its local change journal has been drained.
+    std::shared_ptr<const std::atomic<std::uint64_t>> external_write_token {};
+    std::uint64_t external_write_generation = 0;
     bool private_write_safe = false;
     // The canonical page may be copied into a read-only shadow during a
     // native lease. Shared writers and mutable file aliases are excluded.

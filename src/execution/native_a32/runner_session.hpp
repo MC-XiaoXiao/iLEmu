@@ -65,8 +65,8 @@ public:
             // A partial reset retires this helper before the new image loads.
             return false;
         }
-        pages_.clear();
         shared_pages_.clear();
+        pages_.clear();
         blocked_pages_.clear();
         exclusive_hint_.reset();
         read_shadows_.clear();
@@ -84,7 +84,7 @@ public:
             for (auto page = pages_.begin(); page != pages_.end();) {
                 if (const auto reason = checkpoint(); reason != StopReason::None)
                     return reason;
-                page = refresh_page(memory, page);
+                refresh_page(memory, page++);
             }
         } else {
             for (const auto base : changed_pages()) {
@@ -93,13 +93,21 @@ public:
                 if (const auto page = pages_.find(base); page != pages_.end())
                     refresh_page(memory, page);
             }
-            // A different address space can update these physical pages
-            // without touching this task's local change list.
-            for (auto shared = shared_pages_.begin(); shared != shared_pages_.end();) {
+            // Local changes were checked above. Unchanged physical stamps
+            // now suffice for certified backings shared with another task.
+            for (std::size_t index = 0; index < shared_pages_.size();) {
                 if (const auto reason = checkpoint(); reason != StopReason::None)
                     return reason;
-                const auto base = *shared++;
-                refresh_page(memory, pages_.find(base));
+                const auto& shared = shared_pages_[index];
+                if (shared.write_token &&
+                    shared.write_token->load(std::memory_order_acquire) == shared.write_generation) {
+                    ++index;
+                    continue;
+                }
+                const auto key = shared.key;
+                refresh_page(memory, shared.page);
+                if (index < shared_pages_.size() && shared_pages_[index].key == key)
+                    ++index;
             }
         }
         // Keep the sample taken before inspecting the pages. A concurrent
@@ -234,7 +242,7 @@ public:
             throw std::runtime_error("native-a32 memory source returned a page without the requested access");
 
         if (existing != pages_.end()) {
-            replace(base, existing->second, std::move(*result.page));
+            replace(existing, std::move(*result.page));
             acknowledge_page(base);
             return {};
         }
@@ -271,9 +279,8 @@ public:
             if (needs_data)
                 runner.push(base, result.page->bytes);
         }
-        if (result.page->shared_storage != 0)
-            shared_pages_.insert(base);
         const auto page = pages_.emplace(base, MirrorPage { std::move(*result.page) }).first;
+        update_shared_page(page);
         if (grant_write)
             record_dirty(base, page->second);
         acknowledge_page(base);
@@ -387,7 +394,7 @@ public:
 
     [[nodiscard]] std::optional<RunnerClient::InlineRequest> inline_request() const
     {
-        const auto limit = runner.has_inline_batch() ? ILEMU_A32_MAX_INLINE_PAGES : 1U;
+        const auto limit = std::max(runner.inline_batch_limit(), std::size_t { 1 });
         if (dirty_pages_.size() > limit)
             return std::nullopt;
 
@@ -483,6 +490,13 @@ private:
 
     using PageMap = std::map<std::uint32_t, MirrorPage>;
 
+    struct SharedPage {
+        std::pair<std::uint64_t, std::uint32_t> key;
+        PageMap::iterator page;
+        const std::atomic<std::uint64_t>* write_token;
+        std::uint64_t write_generation;
+    };
+
     struct ExclusiveHint {
         GuardedExclusiveWindow window;
         std::uint32_t data;
@@ -527,19 +541,19 @@ private:
         page.dirty = true;
     }
 
-    PageMap::iterator refresh_page(NativeMemoryLease& memory, PageMap::iterator page)
+    void refresh_page(NativeMemoryLease& memory, PageMap::iterator page)
     {
         const auto base = page->first;
         if (!memory.is_page_current(base, page->second)) {
             auto updated = memory.refresh_page(base);
             if (!updated) {
                 runner.unmap(base);
-                shared_pages_.erase(base);
-                return pages_.erase(page);
+                erase_shared_page(page);
+                pages_.erase(page);
+                return;
             }
-            replace(base, page->second, std::move(*updated));
+            replace(page, std::move(*updated));
         }
-        return ++page;
     }
 
     std::exception_ptr publish_page(NativeMemoryLease& memory, std::uint32_t base)
@@ -580,7 +594,7 @@ private:
 
     unsigned write_permissions(const NativePage& page) const
     {
-        if (runner.has_inline_batch() &&
+        if (runner.inline_batch_limit() != 0 &&
             mirrored_permissions(page) == (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD))
             return page.permissions | ILEMU_A32_PRIVATE_WRITE_GRANTED;
         return page.permissions;
@@ -598,15 +612,44 @@ private:
     {
         if (page.shared_storage == 0)
             return;
-        for (const auto& [other_base, other] : pages_) {
-            if (base != other_base && page.shared_storage == other.shared_storage &&
-                ((page.permissions | other.permissions) & ILEMU_A32_WRITE) != 0)
+        for (auto other = find_shared_page(page.shared_storage, 0);
+            other != shared_pages_.end() && other->key.first == page.shared_storage; ++other) {
+            if (base != other->key.second &&
+                ((page.permissions | other->page->second.permissions) & ILEMU_A32_WRITE) != 0)
                 throw std::runtime_error("native-a32 cannot mirror writable guest aliases");
         }
     }
 
-    void replace(std::uint32_t base, NativePage& old, NativePage updated)
+    std::vector<SharedPage>::iterator find_shared_page(std::uint64_t storage, std::uint32_t base)
     {
+        return std::ranges::lower_bound(shared_pages_, std::pair { storage, base }, {}, &SharedPage::key);
+    }
+
+    void erase_shared_page(PageMap::iterator page)
+    {
+        if (page->second.shared_storage != 0)
+            shared_pages_.erase(find_shared_page(page->second.shared_storage, page->first));
+    }
+
+    void update_shared_page(PageMap::iterator page)
+    {
+        const auto& snapshot = page->second;
+        if (snapshot.shared_storage == 0)
+            return;
+        const auto key = std::pair { snapshot.shared_storage, page->first };
+        const auto index = find_shared_page(key.first, key.second);
+        const SharedPage shared { key, page, snapshot.external_write_token.get(),
+            snapshot.external_write_generation };
+        if (index != shared_pages_.end() && index->key == key)
+            *index = shared;
+        else
+            shared_pages_.insert(index, shared);
+    }
+
+    void replace(PageMap::iterator page, NativePage updated)
+    {
+        const auto base = page->first;
+        auto& old = page->second;
         // Existing mirrors already passed the alias check for this backing
         // and write eligibility. New aliases are checked when they arrive.
         if (old.shared_storage != updated.shared_storage ||
@@ -616,17 +659,16 @@ private:
             runner.protect(base, mirrored_permissions(updated));
         if (updated.bytes != old.bytes)
             runner.push(base, updated.bytes);
-        if (old.shared_storage == 0 && updated.shared_storage != 0)
-            shared_pages_.insert(base);
-        else if (old.shared_storage != 0 && updated.shared_storage == 0)
-            shared_pages_.erase(base);
-        old = std::move(updated);
+        if (old.shared_storage != updated.shared_storage)
+            erase_shared_page(page);
+        static_cast<NativePage&>(old) = std::move(updated);
+        update_shared_page(page);
     }
 
     bool read_shadow_enabled_ = runner.supports_read_shadow();
     std::map<std::uint32_t, NativePage> read_shadows_;
     PageMap pages_;
-    std::set<std::uint32_t> shared_pages_;
+    std::vector<SharedPage> shared_pages_;
     std::vector<std::uint32_t> dirty_pages_;
     std::set<std::uint32_t> blocked_pages_;
     std::optional<std::uint32_t> probed_image_;

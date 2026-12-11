@@ -32,6 +32,7 @@
 #include "foundation/guest_memory_gate.hpp"
 #include "foundation/jit_page_table.hpp"
 #include "foundation/memory_permission.hpp"
+#include "foundation/native_tracked_pages.hpp"
 #include "foundation/vm_map.hpp"
 #include "foundation/shared_memory_identity.hpp"
 
@@ -844,7 +845,7 @@ private:
     std::shared_ptr<HostFilePager> file_pager_;
     std::shared_ptr<HostSharedFileWriter> shared_file_writer_;
     std::function<void()> exclusive_write_observer_;
-    std::set<std::uint32_t> native_write_tracked_pages_;
+    NativeTrackedPages<page_size> native_write_tracked_pages_;
     std::optional<std::uint32_t> native_image_probe_address_;
     std::atomic<bool> native_has_writable_aliases_ { };
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
