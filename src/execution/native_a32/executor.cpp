@@ -11,7 +11,7 @@
 #include <utility>
 
 #if defined(__linux__)
-#include "runner_pool.hpp"
+#include "runner_startup.hpp"
 #include "arm/a32_decode.hpp"
 #include "arm/integer_semantics.hpp"
 #include "arm_memory/exclusive.hpp"
@@ -382,10 +382,22 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
             return stopped(reason, thread.registers[15]);
         auto& session = memory->session();
         try {
-            if (!session && runner_pool_)
-                session = runner_pool_->take();
-            if (!session)
-                session = std::make_unique<RunnerSession>(runner_);
+            if (!session) {
+                const native_a32::RunnerStartupControl startup {
+                    Clock::now() + native_a32::initial_runner_timeout,
+                    [&] {
+                        if (const auto reason = checkpoint(allow_setup_overrun);
+                            reason != StopReason::None)
+                            throw native_a32::InitialRunnerInterrupted { reason };
+                    },
+                };
+                try {
+                    session = native_a32::open_initial_runner(runner_, memory->image_probe_address(),
+                        memory->allows_initial_image_retry(), startup, runner_pool_.get()).session;
+                } catch (const native_a32::InitialRunnerInterrupted& stopped_startup) {
+                    return stopped(stopped_startup.reason, thread.registers[15]);
+                }
+            }
             auto* active = dynamic_cast<RunnerSession*>(session.get());
             if (!active || active->path != runner_)
                 throw std::runtime_error("native-a32 runner changed for an active address space");

@@ -847,6 +847,7 @@ private:
     std::function<void()> exclusive_write_observer_;
     NativeTrackedPages<page_size> native_write_tracked_pages_;
     std::optional<std::uint32_t> native_image_probe_address_;
+    bool native_exec_after_worker_ = false;
     std::atomic<bool> native_has_writable_aliases_ { };
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
 };

@@ -114,6 +114,9 @@ public:
     {
         return {};
     }
+    // A fresh task may replace an unpublished worker only at a validated
+    // main-image page. An exec with a previously published worker cannot.
+    virtual bool allows_initial_image_retry() const noexcept { return false; }
     // An executed access can install a VM translation, materialize file bytes,
     // and charge the task. A result may instead identify a fault or a native
     // mapping incompatibility.

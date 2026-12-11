@@ -127,11 +127,11 @@ auto writable_bytes_of(T& value)
 } // namespace
 
 RunnerClient::RunnerClient(const std::filesystem::path& path,
-    const std::atomic_bool* start_cancelled)
+    const std::atomic_bool* start_cancelled, const RunnerStartupControl* startup)
     : start_cancelled_(start_cancelled)
+    , startup_(startup)
 {
-    if (start_cancelled_ && start_cancelled_->load(std::memory_order_relaxed))
-        system_error("cancelled runner startup", ECANCELED);
+    check_startup();
 
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) < 0)
@@ -191,8 +191,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
 
     try {
         IlemuA32Hello hello {};
-        receive_reply(ILEMU_A32_HELLO, writable_bytes_of(hello),
-            Clock::now() + transport_timeout);
+        receive_reply(ILEMU_A32_HELLO, writable_bytes_of(hello), transport_deadline());
         start_cancelled_ = nullptr;
         if (hello.page_size != ILEMU_A32_PAGE_SIZE ||
             (hello.capabilities & required_capabilities) != required_capabilities)
@@ -639,17 +638,30 @@ void RunnerClient::stop() noexcept
     }
 }
 
+void RunnerClient::check_startup() const
+{
+    if (start_cancelled_ && start_cancelled_->load(std::memory_order_relaxed))
+        system_error("cancelled runner startup", ECANCELED);
+    if (startup_)
+        startup_->checkpoint();
+}
+
+RunnerClient::Clock::time_point RunnerClient::transport_deadline() const
+{
+    auto deadline = Clock::now() + transport_timeout;
+    return startup_ ? std::min(deadline, startup_->deadline) : deadline;
+}
+
 void RunnerClient::wait_ready(short events, Clock::time_point deadline)
 {
     pollfd descriptor { channel_, events, 0 };
     for (;;) {
-        if (start_cancelled_ && start_cancelled_->load(std::memory_order_relaxed))
-            system_error("cancelled runner startup", ECANCELED);
+        check_startup();
         const auto remaining = deadline - Clock::now();
         if (remaining <= Clock::duration::zero())
             protocol_error("did not respond within the transport timeout");
         auto timeout = std::chrono::ceil<std::chrono::milliseconds>(remaining);
-        if (start_cancelled_)
+        if (start_cancelled_ || startup_)
             timeout = std::min(timeout, receive_wait);
         const auto status = poll(&descriptor, 1, static_cast<int>(timeout.count()));
         if (status > 0)
@@ -674,8 +686,7 @@ void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point
             received_ = received_.subspan(count);
             continue;
         }
-        if (start_cancelled_ && start_cancelled_->load(std::memory_order_relaxed))
-            system_error("cancelled runner startup", ECANCELED);
+        check_startup();
         const auto remaining = deadline - Clock::now();
         if (remaining <= Clock::duration::zero())
             protocol_error("did not respond within the transport timeout");
@@ -748,6 +759,7 @@ void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
 void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline)
 {
     while (!pending.empty()) {
+        check_startup();
         check_deadline(deadline);
         msghdr message {};
         message.msg_iov = pending.data();
@@ -785,7 +797,7 @@ RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,
         { const_cast<std::byte*>(body.data()), body.size() },
         { const_cast<std::byte*>(data.data()), data.size() }
     };
-    const auto deadline = Clock::now() + transport_timeout;
+    const auto deadline = transport_deadline();
     send_frames(segments, deadline);
     return deadline;
 }

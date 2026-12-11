@@ -39,6 +39,11 @@ inline constexpr std::uint32_t page_base(std::uint32_t address)
 
 enum class WriteGuard { Writable, PrivateSwap };
 
+class InitialImageCollision final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class RunnerSession final : public NativeMemorySession {
 public:
     struct FaultRepair {
@@ -47,8 +52,9 @@ public:
     };
 
     explicit RunnerSession(const std::filesystem::path& executable,
-        const std::atomic_bool* start_cancelled = nullptr)
-        : path(executable), runner(executable, start_cancelled)
+        const std::atomic_bool* start_cancelled = nullptr,
+        const RunnerStartupControl* startup = nullptr)
+        : path(executable), runner(executable, start_cancelled, startup)
     {
     }
 
@@ -121,7 +127,7 @@ public:
         return StopReason::None;
     }
 
-    void probe_image(std::optional<std::uint32_t> address)
+    void probe_image(std::optional<std::uint32_t> address, bool retry_initial_collision = false)
     {
         if (!address)
             return;
@@ -129,9 +135,17 @@ public:
         if (probed_image_ == base)
             return;
         if (!pages_.contains(base) && !requires_assist(base)) {
+            bool mapping_probe = true;
             try {
-                if (map(base, ILEMU_A32_READ | ILEMU_A32_EXEC))
+                const bool mapped = map(base, ILEMU_A32_READ | ILEMU_A32_EXEC);
+                mapping_probe = false;
+                if (mapped)
                     runner.unmap(base);
+            } catch (const RunnerResponseError& error) {
+                auto message = std::string("native-a32 main image preflight: ") + error.what();
+                if (mapping_probe && retry_initial_collision && error.code().value() == EEXIST)
+                    throw InitialImageCollision(std::move(message));
+                throw std::runtime_error(std::move(message));
             } catch (const std::exception& error) {
                 throw std::runtime_error(
                     std::string("native-a32 main image preflight: ") + error.what());

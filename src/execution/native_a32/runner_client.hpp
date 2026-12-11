@@ -11,6 +11,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <functional>
 #include <optional>
 #include <span>
 #include <system_error>
@@ -25,6 +26,11 @@ namespace ilemu::execution::native_a32 {
 class RunnerResponseError final : public std::system_error {
 public:
     using std::system_error::system_error;
+};
+
+struct RunnerStartupControl {
+    std::chrono::steady_clock::time_point deadline;
+    std::function<void()> checkpoint;
 };
 
 class RunnerClient {
@@ -75,13 +81,16 @@ public:
     };
 
     explicit RunnerClient(const std::filesystem::path&,
-        const std::atomic_bool* start_cancelled = nullptr);
+        const std::atomic_bool* start_cancelled = nullptr,
+        const RunnerStartupControl* startup = nullptr);
     ~RunnerClient();
     RunnerClient(const RunnerClient&) = delete;
     RunnerClient& operator=(const RunnerClient&) = delete;
 
     [[nodiscard]] pid_t process_id() const noexcept { return pid_; }
     [[nodiscard]] bool waiting_for_first_command() const noexcept;
+    // Only used on an unpublished worker. The owner clears it before publish.
+    void set_startup_control(const RunnerStartupControl* startup) noexcept { startup_ = startup; }
     [[nodiscard]] bool has_write_guards() const noexcept { return write_guards_; }
     [[nodiscard]] bool supports_read_shadow() const noexcept { return read_shadow_supported_; }
     [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
@@ -110,6 +119,8 @@ private:
     using Clock = std::chrono::steady_clock;
 
     void stop() noexcept;
+    void check_startup() const;
+    [[nodiscard]] Clock::time_point transport_deadline() const;
     void range_command(std::uint32_t opcode, std::uint32_t base, unsigned permissions);
     void wait_ready(short events, Clock::time_point deadline);
     void send_frames(std::span<iovec>, Clock::time_point deadline);
@@ -137,6 +148,7 @@ private:
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;
     const std::atomic_bool* start_cancelled_ = nullptr;
+    const RunnerStartupControl* startup_ = nullptr;
     bool write_guards_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;

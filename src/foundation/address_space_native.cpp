@@ -77,6 +77,15 @@ public:
         return memory_.native_image_probe_address_;
     }
 
+    bool allows_initial_image_retry() const noexcept override
+    {
+        const auto address = image_probe_address();
+        return !memory_.native_exec_after_worker_ && address && *address != 0 &&
+            *address == native_page_base(*address) &&
+            memory_.range_accessible_locked(*address, page_size,
+                MemoryPermission::Read | MemoryPermission::Execute);
+    }
+
     execution::NativePageResult snapshot_page(
         std::uint32_t address, execution::NativeAccess access) override
     {

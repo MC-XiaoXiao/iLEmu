@@ -892,6 +892,8 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
     auto retired = std::make_shared<RetiredMappings>();
     auto lock = write_lock();
     flush_shared_file_pages_locked(0, std::uint64_t { 1 } << 32U);
+    native_exec_after_worker_ = reason == Retirement::Exec &&
+        (native_exec_after_worker_ || native_memory_session_ != nullptr);
     if (reason != Retirement::Exec || !native_memory_session_ ||
         !native_memory_session_->reset_for_exec())
         native_memory_session_.reset();
