@@ -714,7 +714,8 @@ private:
     void ensure_jit_page_tables_locked();
     enum class JitPageRefresh { All, Write };
     [[nodiscard]] bool allows_direct_write_locked(std::uint32_t base,
-        const Page* page, std::uint8_t translation, bool observes_native_mirror) const;
+        const Page* page, std::uint8_t permissions, std::uint8_t translation,
+        bool observes_native_mirror) const;
     void refresh_jit_page_locked(std::uint32_t address,
         JitPageRefresh refresh = JitPageRefresh::All);
     void refresh_jit_page_range_locked(
@@ -859,7 +860,7 @@ private:
     bool native_exec_after_worker_ = false;
     std::atomic<bool> native_has_writable_aliases_ { };
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
-    std::shared_ptr<NativeCanonicalArena> native_canonical_arena_;
+    std::array<std::shared_ptr<NativeCanonicalArena>, 3> native_canonical_arenas_;
 };
 
 } // namespace ilemu

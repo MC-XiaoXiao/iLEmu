@@ -950,7 +950,7 @@ std::shared_ptr<AddressSpace::RetiredMappings> AddressSpace::retire_mappings(Ret
         !native_memory_session_->reset_for_exec())
         native_memory_session_.reset();
     native_image_probe_address_.reset();
-    native_canonical_arena_.reset();
+    native_canonical_arenas_.fill({});
     invalidate_native_mirrors_locked();
     native_write_tracked_pages_.clear();
     native_has_writable_aliases_.store(false, std::memory_order_release);
@@ -2126,7 +2126,7 @@ void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
     }
 
     if (!jit_write_page_table_enabled_ || !write_entry ||
-        !allows_direct_write_locked(base, page, static_cast<std::uint8_t>(translation), true)) {
+        !allows_direct_write_locked(base, page, flags, static_cast<std::uint8_t>(translation), true)) {
         return;
     }
     *write_entry = jit_page_pointer(page->backing->writable_bytes().data(), base);
@@ -2136,12 +2136,11 @@ void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
 }
 
 bool AddressSpace::allows_direct_write_locked(std::uint32_t base,
-    const Page* page, std::uint8_t translation, bool observes_native_mirror) const
+    const Page* page, std::uint8_t flags, std::uint8_t translation, bool observes_native_mirror) const
 {
     constexpr auto write_required = static_cast<std::uint8_t>(
         mapped_page_flag | permission_bits(MemoryPermission::Read) |
         permission_bits(MemoryPermission::Write));
-    const auto flags = page_permission_locked(base / page_size);
     return (translation & permission_bits(MemoryPermission::Write)) != 0U &&
            (flags & write_required) == write_required &&
            (flags & permission_bits(MemoryPermission::Execute)) == 0U &&

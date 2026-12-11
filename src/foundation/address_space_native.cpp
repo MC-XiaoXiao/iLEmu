@@ -204,14 +204,11 @@ public:
     std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t base) override
     {
         auto* page = memory_.find_page_locked(base);
-        if (!canonical_eligible_page(base, page))
+        if (!canonical_enabled() || base < 0x10000U || base != native_page_base(base) ||
+            !canonical_eligible_page(base, page) || memory_.find_file_mapping_locked(base))
             return {};
         if (!page->backing->native_slot()) {
-            if (!memory_.native_canonical_arena_)
-                memory_.native_canonical_arena_ = NativeCanonicalArena::create();
-            if (!memory_.native_canonical_arena_)
-                return {};
-            auto slot = memory_.native_canonical_arena_->allocate();
+            auto slot = allocate_canonical_slot();
             if (!slot)
                 return {};
             std::ranges::copy(page->backing->bytes(), slot->bytes().begin());
@@ -223,18 +220,26 @@ public:
         }
         const auto& slot = page->backing->native_slot();
         return CanonicalPage { slot, page->backing->storage_identity(),
-            slot->descriptor(), slot->offset() };
+            slot->descriptor(), static_cast<std::uint32_t>(slot->offset()), base, true };
     }
 
-    bool permits_unobserved_canonical_write(
-        std::uint32_t base, std::uint64_t storage) const override
+    void validate_unobserved_canonical_pages(std::span<CanonicalPage> pages) const override
     {
-        // The ordinary JIT would grant the same checked private writable
-        // pointer under this lease. The native mirror's self-observation is
-        // unnecessary because both views share these physical bytes.
-        const auto* page = memory_.find_page_locked(base);
-        return canonical_eligible_page(base, page) && page->backing->native_slot() &&
-               page->backing->storage_identity() == storage;
+        const bool enabled = canonical_enabled();
+        for (auto& mapping : pages) {
+            mapping.permitted = false;
+            if (!enabled)
+                continue;
+            const auto* page = memory_.find_page_locked(mapping.base);
+            if (!page || !page->backing || !page->backing->native_slot() ||
+                page->backing->storage_identity() != mapping.storage)
+                continue;
+            // A certified anonymous backing cannot gain a FileMapping in
+            // place. map_file_backing rejects a VM overlap; unmap removes
+            // the resident Page, and splits only copy an existing file
+            // interval. A clone detaches canonical storage before copying.
+            mapping.permitted = canonical_eligible_page(mapping.base, page);
+        }
     }
 
     bool commit_dirty_page(std::uint32_t base,
@@ -312,20 +317,38 @@ public:
     }
 
 private:
+    std::shared_ptr<NativeCanonicalSlot> allocate_canonical_slot()
+    {
+        static_assert(std::tuple_size_v<decltype(memory_.native_canonical_arenas_)> ==
+            execution::native_canonical_arena_count);
+        for (auto& arena : memory_.native_canonical_arenas_) {
+            if (!arena)
+                arena = NativeCanonicalArena::create();
+            if (!arena)
+                break;
+            if (auto slot = arena->allocate())
+                return slot;
+        }
+        return {};
+    }
+
+    bool canonical_enabled() const noexcept
+    {
+        return JitBackendCapabilities::runtime_memory_table_links &&
+               memory_.jit_page_table_enabled_ && memory_.jit_write_page_table_enabled_ &&
+               !memory_.exclusive_write_observer_ &&
+               memory_.parallel_access_ && memory_.pages_.use_count() == 1;
+    }
+
     bool canonical_eligible_page(std::uint32_t base, const Page* page) const
     {
         constexpr auto rw = unsigned(MemoryPermission::Read | MemoryPermission::Write);
         constexpr auto rwx = rw | unsigned(MemoryPermission::Execute);
-        if (!JitBackendCapabilities::runtime_memory_table_links ||
-            !memory_.jit_page_table_enabled_ || !memory_.jit_write_page_table_enabled_ ||
-            memory_.exclusive_write_observer_ ||
-            base < 0x10000U || base != native_page_base(base) ||
-            !memory_.parallel_access_ || memory_.pages_.use_count() != 1 ||
-            (memory_.page_permission_locked(base / page_size) & rwx) != rw ||
-            memory_.find_file_mapping_locked(base))
+        const auto flags = memory_.page_permission_locked(base / page_size);
+        if ((flags & rwx) != rw)
             return false;
-        const auto translation = static_cast<std::uint8_t>(translated_permissions(base, page));
-        if (!memory_.allows_direct_write_locked(base, page, translation, false) ||
+        const auto translation = static_cast<std::uint8_t>(flags & memory_.vm_translation_locked(base / page_size));
+        if (!memory_.allows_direct_write_locked(base, page, flags, translation, false) ||
             !private_write_safe(*page, translation) ||
             page->backing.use_count() != 1 || page->backing->has_immutable_bytes())
             return false;

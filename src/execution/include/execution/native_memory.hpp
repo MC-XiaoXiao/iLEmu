@@ -14,6 +14,7 @@
 namespace ilemu::execution {
 
 constexpr std::size_t native_page_size = 4096;
+constexpr std::size_t native_canonical_arena_count = 3;
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
 
@@ -118,7 +119,9 @@ public:
         std::shared_ptr<void> pin;
         std::uint64_t storage;
         int descriptor;
-        std::size_t offset;
+        std::uint32_t offset;
+        std::uint32_t base;
+        bool permitted = false;
     };
 
     virtual ~NativeMemoryLease() = default;
@@ -148,8 +151,11 @@ public:
     // Check every retained unguarded alias before RUN under the same lease.
     // A false result requires dropping the alias and refreshing canonical
     // bytes into the ordinary mirror before allowing guest execution.
-    virtual bool permits_unobserved_canonical_write(
-        std::uint32_t, std::uint64_t) const { return false; }
+    virtual void validate_unobserved_canonical_pages(std::span<CanonicalPage> pages) const
+    {
+        for (auto& page : pages)
+            page.permitted = false;
+    }
     virtual bool is_page_current(std::uint32_t, const NativePage&) const
     {
         return false;

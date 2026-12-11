@@ -117,13 +117,18 @@ public:
 
     StopReason refresh(NativeMemoryLease& memory, const auto& checkpoint)
     {
-        for (auto page = canonical_pages_.begin(); page != canonical_pages_.end();) {
+        if (!canonical_pages_.empty()) {
             if (const auto reason = checkpoint(); reason != StopReason::None)
                 return reason;
-            if (memory.permits_unobserved_canonical_write(page->base, page->mapping.storage)) {
+            memory.validate_unobserved_canonical_pages(canonical_pages_);
+        }
+        for (auto page = canonical_pages_.begin(); page != canonical_pages_.end();) {
+            if (page->permitted) {
                 ++page;
                 continue;
             }
+            if (const auto reason = checkpoint(); reason != StopReason::None)
+                return reason;
             runner.unmap(page->base);
             rebuild_canonical_mirror(memory, page->base);
             // Keep the pin until the old mapping is definitely gone.
@@ -167,7 +172,8 @@ public:
         validate_mirrors();
         // Promotion is optional. Bound its work independently of how many
         // dirty pages were published during the preceding execution window.
-        for (unsigned attempts = 0; attempts < 2 && hot_page_count_; ++attempts) {
+        for (unsigned attempts = 0; attempts < 2 && hot_page_count_ &&
+             canonical_pages_.size() < canonical_page_limit; ++attempts) {
             if (const auto reason = checkpoint(); reason != StopReason::None)
                 return reason;
             promote_canonical_page(memory, hot_pages_[--hot_page_count_]);
@@ -574,11 +580,7 @@ public:
     RunnerClient runner;
 
 private:
-    struct CanonicalPage {
-        std::uint32_t base;
-        NativeMemoryLease::CanonicalPage mapping;
-    };
-    static constexpr auto canonical_page_limit = ILEMU_A32_CANONICAL_SLOTS;
+    static constexpr auto canonical_page_limit = native_canonical_arena_count * ILEMU_A32_CANONICAL_SLOTS;
     static constexpr std::uint8_t required_writebacks = 3;
 
     struct SharedPage {
@@ -679,8 +681,8 @@ private:
             acknowledge_page(base);
         if (runner.supports_canonical_pages() && page.private_write_safe &&
             !page.alias && base >= low_address_limit &&
-            page.writebacks < required_writebacks && ++page.writebacks == required_writebacks &&
-            hot_page_count_ < hot_pages_.size())
+            page.writebacks < required_writebacks && hot_page_count_ < hot_pages_.size() &&
+            ++page.writebacks == required_writebacks)
             hot_pages_[hot_page_count_++] = base;
     }
 
@@ -713,25 +715,25 @@ private:
     void promote_canonical_page(NativeMemoryLease& memory, std::uint32_t base)
     {
         const auto page = pages_.find_uncached(base);
-        if (canonical_pages_.size() == canonical_page_limit || page == pages_.end() ||
+        if (page == pages_.end() ||
             page->second.canonical || page->second.dirty || page->second.alias ||
             !page->second.private_write_safe || page->second.writebacks != required_writebacks)
             return;
         auto mapping = memory.offer_unobserved_canonical_page(base);
-        if (!mapping || !mapping->pin || !mapping->storage)
+        if (!mapping || !mapping->pin || !mapping->storage || mapping->base != base)
             return;
         // Retain the slot even when MAP loses its reply. Retiring the session
         // kills and reaps the runner before the vector releases any pin.
-        auto& pending = canonical_pages_.emplace_back(CanonicalPage { base, std::move(*mapping) });
+        auto& pending = canonical_pages_.emplace_back(std::move(*mapping));
         runner.unmap(base);
         try {
-            runner.map_canonical_page(base, pending.mapping.descriptor, pending.mapping.offset);
+            runner.map_canonical_page(base, pending.descriptor, pending.offset);
         } catch (const RunnerResponseError&) {
             rebuild_canonical_mirror(memory, base);
             canonical_pages_.pop_back();
             return;
         }
-        page->second.storage = pending.mapping.storage;
+        page->second.storage = pending.storage;
         page->second.canonical = true;
         acknowledge_page(base);
     }
@@ -931,7 +933,7 @@ private:
     std::vector<SharedPage> shared_pages_;
     std::vector<std::uint32_t> dirty_pages_;
     std::vector<std::uint32_t> alias_writers_;
-    std::vector<CanonicalPage> canonical_pages_;
+    std::vector<NativeMemoryLease::CanonicalPage> canonical_pages_;
     std::array<std::uint32_t, canonical_page_limit> hot_pages_;
     std::size_t hot_page_count_ = 0;
     bool has_mapped_data_alias_ = false;

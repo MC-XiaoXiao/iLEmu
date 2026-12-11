@@ -52,10 +52,10 @@ std::shared_ptr<NativeCanonicalSlot> NativeCanonicalArena::allocate()
     std::size_t index = 0;
     {
         std::lock_guard lock(mutex_);
+        if (occupied_.all())
+            return {};
         while (index < slot_count && occupied_.test(index))
             ++index;
-        if (index == slot_count)
-            return {};
         occupied_.set(index);
     }
     std::unique_ptr<NativeCanonicalSlot> slot;
