@@ -66,8 +66,12 @@ public:
             ++singles_;
         count_ += pulses;
         if (count_ >= 16) {
-            const auto period = (frame_ns - first_ + count_ / 2) / count_;
+            const auto span = frame_ns - first_;
+            const auto edges = count_;
+            const auto period = (span + edges / 2) / edges;
             const auto singles = singles_;
+            if (first_ != sample_.frame_ns)
+                drift_ns_ = drift_edges_ = 0;
             restart(frame_ns);
             if (singles < 2 || period < 16'000'000 || period > 17'200'000) {
                 sample_ = {};
@@ -77,7 +81,21 @@ public:
             const auto prior = sample_.period_ns;
             const bool nominal = period >= 16'625'000 && period <= 16'710'000;
             const bool stable = prior && prior < ns + 50'000 && ns < prior + 50'000;
-            sample_ = { frame_ns, nominal ? 0 : (stable ? prior : ns) };
+            auto accepted = nominal ? 0 : ns;
+            if (stable && !nominal) {
+                // Average complete, contiguous windows. A quiet panel can
+                // still drift by a full frame if small errors are ignored.
+                drift_ns_ += span - static_cast<std::int64_t>(prior) * edges;
+                drift_edges_ += edges;
+                accepted = prior;
+                if (drift_ns_ >= 1'000'000 || drift_ns_ <= -1'000'000) {
+                    accepted = static_cast<std::uint64_t>(
+                        static_cast<std::int64_t>(prior) + drift_ns_ / drift_edges_);
+                }
+            }
+            if (accepted != prior || !accepted)
+                drift_ns_ = drift_edges_ = 0;
+            sample_ = { frame_ns, accepted };
         }
         // Measure three consecutive edges per window, then allow the UI
         // looper to sleep. No delayed callback generates a guest pulse.
@@ -107,6 +125,7 @@ private:
     }
     std::mutex mutex_;
     std::int64_t first_ {}, previous_ {}, count_ {}, singles_ {}, pending_ {};
+    std::int64_t drift_ns_ {}, drift_edges_ {};
     AndroidPanelSample sample_ {};
 };
 
