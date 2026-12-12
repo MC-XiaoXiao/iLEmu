@@ -110,6 +110,24 @@ struct SpawnActions {
             system_error("create runner spawn actions", error);
     }
     ~SpawnActions() { posix_spawn_file_actions_destroy(&actions); }
+
+    int launch(pid_t& child, const char* path, char* const args[], char* const environment[])
+    {
+#if defined(__ANDROID__) && defined(POSIX_SPAWN_USEVFORK)
+        // With file actions Bionic otherwise forks the entire emulator,
+        // including the page tables of every resident guest. Keep all
+        // child-side work inside posix_spawn's file actions and exec.
+        posix_spawnattr_t attributes;
+        if (posix_spawnattr_init(&attributes) == 0) {
+            const auto configured = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_USEVFORK);
+            const auto error = posix_spawn(&child, path, &actions,
+                configured == 0 ? &attributes : nullptr, args, environment);
+            posix_spawnattr_destroy(&attributes);
+            return error;
+        }
+#endif
+        return posix_spawn(&child, path, &actions, nullptr, args, environment);
+    }
 };
 
 template<typename T>
@@ -181,8 +199,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     char alias_environment[] = "ILEMU_DATA_ALIAS_CHANNEL=1";
     char* environment[] = { alias_channel.get() >= 0 ? alias_environment : nullptr, nullptr };
     pid_t child = -1;
-    error = posix_spawn(&child, executable.c_str(), &spawn.actions, nullptr,
-        args, environment);
+    error = spawn.launch(child, executable.c_str(), args, environment);
     if (error != 0)
         system_error("launch runner " + executable, error);
     channel_ = channel.release();
