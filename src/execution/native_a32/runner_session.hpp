@@ -122,6 +122,7 @@ public:
         canonical_pages_.clear();
         canonical_observer_stamp_.reset();
         hot_page_count_ = 0;
+        recent_canonical_.fill(0);
         has_mapped_data_alias_ = false;
         blocked_pages_.clear();
         exclusive_hint_.reset();
@@ -149,6 +150,7 @@ public:
                     if (const auto reason = checkpoint(); reason != StopReason::None)
                         return reason;
                     runner.unmap(page->base);
+                    recent_canonical(page->base) = page->base;
                     rebuild_canonical_mirror(memory, page->base);
                     // Keep the pin until the old mapping is definitely gone.
                     page = canonical_pages_.erase(page);
@@ -357,6 +359,14 @@ public:
         // otherwise request immediately after MAP. Journal it either way.
         const bool grant_write = access == NativeAccess::Write &&
             result.page->permissions == (ILEMU_A32_READ | ILEMU_A32_WRITE);
+        // Recycled addresses often become hot again. The hint carries no
+        // backing or permissions. Take a fresh offer under this lease before
+        // installing a direct mapping in the empty runner range.
+        if (grant_write && result.page->private_write_safe && !alias &&
+            !result.page->shared_storage && base >= low_address_limit &&
+            runner.supports_canonical_pages() && canonical_pages_.size() < canonical_page_limit &&
+            recent_canonical(base) == base && promote_canonical_page(memory, base, &*result.page))
+            return {};
         const auto permissions = grant_write ? write_permissions(*result.page)
                                              : mirrored_permissions(*result.page);
         const bool needs_data = result.page->bytes != zero_page;
@@ -754,26 +764,36 @@ private:
         acknowledge_page(base);
     }
 
-    void promote_canonical_page(NativeMemoryLease& memory, std::uint32_t base)
+    std::uint32_t& recent_canonical(std::uint32_t base)
     {
-        const auto page = pages_.find_uncached(base);
-        if (page == pages_.end() ||
-            page->second.canonical || page->second.dirty || page->second.alias ||
-            !page->second.private_write_safe || page->second.writebacks != required_writebacks)
-            return;
+        return recent_canonical_[(base / ILEMU_A32_PAGE_SIZE) % recent_canonical_.size()];
+    }
+
+    bool promote_canonical_page(NativeMemoryLease& memory, std::uint32_t base,
+        NativePage* initial = nullptr)
+    {
+        auto page = pages_.find_uncached(base);
+        if (!initial &&
+            (page == pages_.end() || page->second.canonical || page->second.dirty ||
+             page->second.alias || !page->second.private_write_safe ||
+             page->second.writebacks != required_writebacks))
+            return false;
         auto mapping = memory.offer_unobserved_canonical_page(base);
         if (!mapping || !mapping->pin || !mapping->storage || mapping->base != base)
-            return;
+            return false;
+        if (initial)
+            page = pages_.emplace(base, MirrorPage { std::move(*initial) }).first;
         // Retain the slot even when MAP loses its reply. Retiring the session
         // kills and reaps the runner before the vector releases any pin.
         auto& pending = canonical_pages_.emplace_back(std::move(*mapping));
         try {
             runner.map_canonical_page(base, pending.descriptor, pending.offset,
-                RunnerClient::CanonicalTarget::PrivateMirror);
+                initial ? RunnerClient::CanonicalTarget::Empty
+                        : RunnerClient::CanonicalTarget::PrivateMirror);
         } catch (const RunnerResponseError&) {
             rebuild_canonical_mirror(memory, base);
             canonical_pages_.pop_back();
-            return;
+            return true;
         }
         page->second.storage = pending.storage;
         page->second.canonical = true;
@@ -783,6 +803,7 @@ private:
         if (!pending.permitted)
             canonical_observer_stamp_.reset();
         acknowledge_page(base);
+        return true;
     }
 
     bool map(std::uint32_t base, unsigned permissions)
@@ -992,6 +1013,9 @@ private:
     std::vector<std::uint32_t> alias_writers_;
     std::vector<NativeMemoryLease::CanonicalPage> canonical_pages_;
     std::optional<NativeMemoryLease::CanonicalObserverStamp> canonical_observer_stamp_;
+    // Direct-mapped history. A collision only delays promotion until the
+    // normal writeback threshold. Zero cannot name an eligible page.
+    std::array<std::uint32_t, 128> recent_canonical_ {};
     std::array<std::uint32_t, canonical_page_limit> hot_pages_;
     std::size_t hot_page_count_ = 0;
     bool has_mapped_data_alias_ = false;
