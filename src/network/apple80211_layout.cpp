@@ -45,6 +45,11 @@ namespace {
         {
             record_address_ = address;
             record_size_ = size;
+            // Some consumers build the record and spill the conversion
+            // results in the same stack frame. Keep actual SP addresses
+            // for matching the record, but forward local stores to loads.
+            if (registers[13].kind == Kind::Constant)
+                registers[13].kind = Kind::Stack;
             for (auto& value : registers)
                 value = normalize(value);
         }
@@ -195,7 +200,8 @@ namespace {
         }
         Value normalize(Value value) const
         {
-            if (record_size_ != 0 && value.kind == Kind::Constant &&
+            if (record_size_ != 0 &&
+                (value.kind == Kind::Constant || value.kind == Kind::Stack) &&
                 value.value >= record_address_ &&
                 value.value - record_address_ < record_size_)
                 return { Kind::Record, value.value - record_address_ };
@@ -221,7 +227,13 @@ namespace {
             }
             if (address.kind == Kind::Stack) {
                 const auto found = stack.find(address.value);
-                return found == stack.end() ? Value { } : found->second;
+                if (found != stack.end())
+                    return found->second;
+                // The network converter uses an abstract stack. Only a
+                // consumer with a concrete record carries a real SP.
+                if (!record_size_)
+                    return { };
+                address.kind = Kind::Constant;
             }
             if (address.kind != Kind::Constant)
                 return { };
@@ -385,7 +397,8 @@ namespace {
         std::uint32_t pc;
         Registers registers;
     };
-    std::vector<Consumer> consumers(AddressSpace& memory, Cpu& cpu)
+    std::vector<Consumer> consumers(AddressSpace& memory, Cpu& cpu,
+        const auto& layouts, std::uint32_t size)
     {
         Registers registers;
         for (unsigned r = 0; r < 16; ++r)
@@ -395,14 +408,19 @@ namespace {
         std::vector<Consumer> result { { cpu.registers()[14], registers } };
         // Trace only a bounded syscall veneer epilogue to restore the saved
         // registers/SP. Cancellation-aware libc ioctl has an extra frame.
-        std::set<std::uint32_t> visited { result.front().pc };
         for (std::size_t index = 0; index < result.size() && index < 3;
             ++index) {
+            // No later return site can take precedence over a known
+            // consumer on this prefix of the call chain.
+            if (layouts.contains({ result[index].pc, size }))
+                break;
             ConversionReader veneer { memory };
             veneer.registers = result[index].registers;
             veneer.on_return = [&](std::uint32_t pc,
                                    const Registers& restored) {
-                if (result.size() < 8 && visited.insert(pc).second)
+                if (result.size() < 8 &&
+                    std::ranges::none_of(result,
+                        [pc](const Consumer& item) { return item.pc == pc; }))
                     result.push_back({ pc, restored });
             };
             veneer.read(
@@ -471,7 +489,7 @@ Apple80211LayoutResolver::network_record(AddressSpace& memory, Cpu& cpu,
     std::pair<std::uint32_t, std::uint32_t> identity { cpu.registers()[14],
         size };
     std::optional<Fields> fields;
-    const auto callers = consumers(memory, cpu);
+    const auto callers = consumers(memory, cpu, networks_, size);
     for (const auto& consumer : callers) {
         const auto cached = networks_.find({ consumer.pc, size });
         if (cached != networks_.end())
@@ -570,13 +588,12 @@ bool Apple80211LayoutResolver::write_signal(AddressSpace& memory, Cpu& cpu,
     if (address == 0 || size < 16 || size > 4096 || address > UINT32_MAX - size)
         return false;
     std::lock_guard lock { mutex_ };
-    std::optional<SignalLayout> layout;
-    std::uint32_t consumer_pc = 0;
-    const auto callers = consumers(memory, cpu);
+    const SignalLayout* layout = nullptr;
+    const auto callers = consumers(memory, cpu, signals_, size);
     for (const auto& consumer : callers) {
         if (const auto found = signals_.find({ consumer.pc, size });
             found != signals_.end()) {
-            layout = found->second;
+            layout = &found->second;
             break;
         }
     }
@@ -626,11 +643,9 @@ bool Apple80211LayoutResolver::write_signal(AddressSpace& memory, Cpu& cpu,
             discovered.values.end());
         if (discovered.values.empty())
             continue;
-        consumer_pc = consumer.pc;
-        layout = discovered;
-        signals_.emplace(identity, std::move(discovered));
+        layout = &signals_.emplace(identity, std::move(discovered)).first->second;
         output.write(
-            "[wifi-layout] signal consumer=" + std::to_string(consumer_pc) +
+            "[wifi-layout] signal consumer=" + std::to_string(consumer.pc) +
             " size=" + std::to_string(size) +
             " count=" + std::to_string(layout->count) +
             " unit=" + std::to_string(layout->unit) +
