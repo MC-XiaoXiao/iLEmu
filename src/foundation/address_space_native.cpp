@@ -8,6 +8,7 @@
 #include "native_file_visibility.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <shared_mutex>
@@ -320,11 +321,25 @@ public:
         if (private_page) {
             std::ranges::copy(incoming, bytes.begin());
         } else {
-            // A descriptor or another alias can update bytes independently.
-            // Keep those updates where the runner still has its original data.
-            for (std::size_t offset = 0; offset < page_size; ++offset) {
-                if (incoming[offset] != original[offset])
-                    bytes[offset] = incoming[offset];
+            // Merge into the live backing under its write lock. Most
+            // cache lines were either untouched by the runner or have no
+            // competing writes. Only overlapping changes need a byte merge.
+            constexpr std::size_t block = 64;
+            static_assert(page_size % block == 0);
+            for (std::size_t offset = 0; offset < page_size; offset += block) {
+                const auto* before = original.data() + offset;
+                const auto* after = incoming.data() + offset;
+                if (std::memcmp(before, after, block) == 0)
+                    continue;
+                auto* current = bytes.data() + offset;
+                if (std::memcmp(before, current, block) == 0) {
+                    std::memcpy(current, after, block);
+                    continue;
+                }
+                for (std::size_t i = 0; i < block; ++i) {
+                    if (after[i] != before[i])
+                        current[i] = after[i];
+                }
             }
         }
         // The write guard identifies a page. A store can write the original
