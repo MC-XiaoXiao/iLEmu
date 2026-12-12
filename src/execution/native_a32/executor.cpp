@@ -62,12 +62,11 @@ bool NativeA32Executor::available() noexcept
 namespace {
 
 using Clock = std::chrono::steady_clock;
-using namespace std::chrono_literals;
 using native_a32::RunnerSession;
 using native_a32::WriteGuard;
 using native_a32::low_address_limit;
+using native_a32::native_quantum;
 using native_a32::page_base;
-constexpr auto native_quantum = 1ms;
 // Allow one retry for a straddling instruction fetch and two for its data
 // pages. The page containing the entry PC is prepared before the first RUN.
 constexpr unsigned initial_instruction_attempts = 4;

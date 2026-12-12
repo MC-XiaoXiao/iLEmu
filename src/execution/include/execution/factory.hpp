@@ -37,16 +37,17 @@ public:
         // the control thread sleeps for the next host event or timer.
         virtual void on_idle() noexcept { }
     };
-    using EnterControl = std::unique_ptr<ControlScope> (*)(std::size_t channels);
+    enum class ControlMode { Interactive, Headless };
+    using EnterControl = std::unique_ptr<ControlScope> (*)(std::size_t channels, ControlMode mode);
     using Create = std::function<std::unique_ptr<Executor>(std::size_t)>;
     ExecutorFactory() = default;
     ExecutorFactory(Create create, NativeCacheLayout layout,
         std::shared_ptr<SharedCacheResource> shared_cache = {}, EnterControl enter = nullptr)
         : create_(std::move(create)), layout_(layout),
           shared_cache_(std::move(shared_cache)), enter_(enter) { }
-    std::unique_ptr<ControlScope> enter_control(std::size_t channels) const
+    std::unique_ptr<ControlScope> enter_control(std::size_t channels, ControlMode mode) const
     {
-        return enter_ ? enter_(channels) : nullptr;
+        return enter_ ? enter_(channels, mode) : nullptr;
     }
     explicit operator bool() const noexcept { return bool(create_); }
     std::unique_ptr<Executor> operator()(std::size_t bytes) const

@@ -3229,10 +3229,14 @@ void EmulatorSession::run()
     };
 
     host.run_guest_control([&](bool independent_event_owner) {
-        // Only a dedicated control thread may opt into interactive placement.
-        // A headless session can run on the caller's shared application thread.
-        const auto execution_scope = independent_event_owner
-            ? options.executor_factory.enter_control(execution_channel_count) : nullptr;
+        // With no frontend to service, a native boot owns the caller for
+        // this loop. The control scope restores its affinity on return.
+        using ControlMode = execution::ExecutorFactory::ControlMode;
+        const bool headless = native_a32 && !display_presenter && !live_control;
+        const auto execution_scope = independent_event_owner || headless
+            ? options.executor_factory.enter_control(execution_channel_count,
+                  headless ? ControlMode::Headless : ControlMode::Interactive)
+            : nullptr;
         if (native_a32) {
             output.marker("[native-a32] host-channels=" +
                 std::to_string(execution_channel_count) +

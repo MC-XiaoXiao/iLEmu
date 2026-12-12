@@ -21,6 +21,8 @@ struct iovec;
 
 namespace ilemu::execution::native_a32 {
 
+inline constexpr std::chrono::milliseconds native_quantum { 1 };
+
 // A matched protocol reply from the runner. Transport errors are ordinary
 // system errors and cannot authorize low-address software assistance.
 class RunnerResponseError final : public std::system_error {

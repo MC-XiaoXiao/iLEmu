@@ -213,12 +213,14 @@ public:
     void offer_reply() noexcept { offer_frame(&frames_->reply); }
 
     void receive_batch(std::span<std::byte> buffer, std::span<const std::byte>& received,
-        Clock::time_point deadline, std::size_t expected_replies)
+        Clock::time_point deadline, std::size_t expected_replies, bool wait_for_slice)
     {
         auto& reply = frames_->reply;
-        // The request is committed. A missed reply window only changes
-        // where the existing receive path obtains the result.
-        const auto until = std::min(deadline, Clock::now() + 140us);
+        // Only the dedicated headless loop can wait out a full quantum.
+        // Keep the shorter window when host events need to be serviced.
+        // A missed window only changes where we receive the same reply.
+        const auto window = wait_for_slice ? native_quantum + 50us : 140us;
+        const auto until = std::min(deadline, Clock::now() + window);
         while (frame_state(&reply) == ILEMU_A32_LISTENING && Clock::now() < until) {
         }
         const auto length = take_frame(&reply);
@@ -786,13 +788,10 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     const std::optional<InlineRequest>& inline_request, Repair* repair)
 {
 #if defined(__ANDROID__)
-    if (exchange_) {
-        if (auto* placement = DispatchPlacement::current()) {
-            placement->refresh();
-            if (!exchange_active_ && placement->place_runner(pid_)) {
-                command(ILEMU_A32_BEGIN_EXCHANGE, {}, {}, {});
-                exchange_active_ = true;
-            }
+    if (exchange_ && !exchange_active_) {
+        if (auto* placement = DispatchPlacement::current(); placement && placement->place_runner(pid_)) {
+            command(ILEMU_A32_BEGIN_EXCHANGE, {}, {}, {});
+            exchange_active_ = true;
         }
     }
 #endif
@@ -1067,27 +1066,36 @@ void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
     std::size_t expected_replies)
 {
     bool offered_reply = false;
-    if (exchange_active_ && !pending.empty() && received_.empty()) {
+    bool headless = false;
+    bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
 #if defined(__ANDROID__)
-        if (auto* placement = DispatchPlacement::current())
-            placement->track(pid_, { exchange_, exchange_->request_slot() });
+    if (auto* placement = DispatchPlacement::current(); use_exchange && placement) {
+        headless = placement->headless();
+        auto* slot = exchange_->request_slot();
+        use_exchange = placement->track(pid_, { exchange_, slot });
+        if (!use_exchange)
+            publish_frame(slot, ILEMU_A32_STREAM);
+    }
 #endif
+    if (use_exchange) {
         check_startup();
         check_deadline(deadline);
+        bool run = false;
+        if (expected_replies == 1 && pending.front().iov_len == sizeof(IlemuA32Header)) {
+            IlemuA32Header header;
+            std::memcpy(&header, pending.front().iov_base, sizeof(header));
+            run = is_run_frame(header.opcode);
+        }
         if (exchange_->try_send(pending)) {
-            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies);
+            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies,
+                headless && run);
             return;
         }
         // A sleeping runner needs a socket wakeup. It can still return a
         // single RUN through the slot without waking this thread in turn.
-        if (stream_run_reply_supported_ && expected_replies == 1 &&
-            pending.front().iov_len == sizeof(IlemuA32Header)) {
-            IlemuA32Header header;
-            std::memcpy(&header, pending.front().iov_base, sizeof(header));
-            if (is_run_frame(header.opcode)) {
-                exchange_->offer_reply();
-                offered_reply = true;
-            }
+        if (stream_run_reply_supported_ && run) {
+            exchange_->offer_reply();
+            offered_reply = true;
         }
     }
     while (!pending.empty()) {
@@ -1117,7 +1125,7 @@ void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         }
     }
     if (offered_reply)
-        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies);
+        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, headless);
 }
 
 RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,

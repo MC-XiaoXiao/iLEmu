@@ -19,13 +19,17 @@ namespace ilemu::execution::native_a32 {
 // stream transport on small, restricted or unrecognised CPU topologies.
 class DispatchPlacement final : public ExecutorFactory::ControlScope {
 public:
-    static std::unique_ptr<ControlScope> enter(std::size_t channels)
+    using ControlMode = ExecutorFactory::ControlMode;
+
+    static std::unique_ptr<ControlScope> enter(std::size_t channels,
+        ControlMode mode = ControlMode::Interactive)
     {
         if (channels != 1 || active_)
             return {};
         auto scope = std::make_unique<DispatchPlacement>();
         if (!scope->choose())
             return {};
+        scope->mode_ = mode;
         active_ = scope.get();
         return scope;
     }
@@ -42,27 +46,36 @@ public:
 
     static DispatchPlacement* current() noexcept { return active_; }
 
+    bool headless() const noexcept { return mode_ == ControlMode::Headless; }
+
     // Keep the last two helpers available across a synchronous IPC handoff
     // when they can wait on separate CPUs. The weak pointers follow the
     // shared mappings, and a third helper displaces the oldest offer.
-    void track(pid_t child, const std::shared_ptr<IlemuA32FrameSlot>& slot) noexcept
+    bool track(pid_t child, const std::shared_ptr<IlemuA32FrameSlot>& slot) noexcept
     {
+        if (backoff_ && --backoff_)
+            return false;
         const auto latest = latest_.lock();
-        if (latest == slot)
-            return;
+        const bool sample = (++frames_ & 127U) == 0;
+        if (latest == slot && !sample)
+            return true;
+
+        // Reuse the handoff check to catch helpers still on the old CPUs
+        // after another process triggered a repartition.
+        const auto workers = group_size(child, runners_);
+        if (!placed_ || !workers || (sample && !group_size(0, owner_))) {
+            if (!repartition(child))
+                return false;
+        } else if (latest == slot) {
+            return true;
+        }
         if (auto older = previous_.lock(); older && older != slot)
             publish_frame(older.get(), ILEMU_A32_STREAM);
-        if (latest) {
-            cpu_set_t available {};
-            if (sched_getaffinity(child, sizeof(available), &available) == 0)
-                CPU_AND(&available, &available, &runners_);
-            else
-                CPU_ZERO(&available);
-            if (CPU_COUNT(&available) < 2)
-                publish_frame(latest.get(), ILEMU_A32_STREAM);
-        }
+        if (latest && workers < 2)
+            publish_frame(latest.get(), ILEMU_A32_STREAM);
         previous_ = std::move(latest_);
         latest_ = slot;
+        return true;
     }
 
     void on_idle() noexcept override
@@ -76,21 +89,45 @@ public:
         }
     }
 
-    bool place_runner(pid_t child) const noexcept
+    bool place_runner(pid_t child) noexcept
     {
-        return placed_ && sched_setaffinity(child, sizeof(runners_), &runners_) == 0;
-    }
-
-    void refresh() noexcept
-    {
-        // Android may change a thread's effective cpuset while it is live.
-        // Only request CPUs from the original set. The kernel still applies
-        // the current cpuset and online-CPU restrictions.
-        if ((runs_++ & 255U) == 0 && sched_setaffinity(0, sizeof(owner_), &owner_) == 0)
-            placed_ = true;
+        if (backoff_ && --backoff_)
+            return false;
+        return (placed_ && sched_setaffinity(child, sizeof(runners_), &runners_) == 0) ||
+            repartition(child);
     }
 
 private:
+    static int group_size(pid_t pid, const cpu_set_t& group) noexcept
+    {
+        cpu_set_t current {}, members {};
+        if (sched_getaffinity(pid, sizeof(current), &current) != 0)
+            return 0;
+        CPU_AND(&members, &current, &group);
+        return CPU_EQUAL(&current, &members) ? CPU_COUNT(&members) : 0;
+    }
+
+    // Android can park a whole group and silently widen a thread's mask.
+    // Rebuild from the original allowed set, never from a single role's
+    // restricted mask. Stay on the stream while no split is possible.
+    bool repartition(pid_t child) noexcept
+    {
+        on_idle();
+        backoff_ = 128;
+        if (placed_ && sched_setaffinity(0, sizeof(original_), &original_) != 0)
+            return false;
+        placed_ = false;
+        cpu_set_t available {};
+        if (sched_getaffinity(0, sizeof(available), &available) != 0 || !assign(available) ||
+            sched_setaffinity(0, sizeof(owner_), &owner_) != 0)
+            return false;
+        placed_ = true;
+        if (sched_setaffinity(child, sizeof(runners_), &runners_) != 0)
+            return false;
+        backoff_ = 0;
+        return true;
+    }
+
     // On mobile kernels sched_getaffinity can transiently omit parked
     // cores. Preserve the thread's configured mask, including those CPUs,
     // both for selection and for restoring it on exit.
@@ -171,29 +208,45 @@ private:
             --count;
         if (count < 4)
             return false;
-        // The configured set may include parked CPUs. Give the first
-        // two usable candidates to opposite roles, keeping parked cores
-        // as alternatives for when the system brings them back online.
-        cpu_set_t available {};
-        if (sched_getaffinity(0, sizeof(available), &available) != 0)
-            available = original_;
+        for (unsigned i = 0; i < count; ++i)
+            preferred_[i] = cores[i].id;
+        count_ = count;
+        return true;
+    }
+
+    // Split the two fastest usable CPUs between runner and owner. Keep
+    // parked CPUs as alternatives for when the system brings them back.
+    bool assign(const cpu_set_t& available) noexcept
+    {
+        CPU_ZERO(&owner_);
+        CPU_ZERO(&runners_);
         unsigned assigned = 0;
         for (const bool usable : { true, false }) {
-            for (unsigned i = 0; i < count; ++i) {
-                if (static_cast<bool>(CPU_ISSET(cores[i].id, &available)) != usable)
+            for (unsigned i = 0; i < count_; ++i) {
+                const auto cpu = preferred_[i];
+                if (static_cast<bool>(CPU_ISSET(cpu, &available)) != usable)
                     continue;
-                auto* group = (assigned % 4 == 0 || assigned % 4 == 3) ? &owner_ : &runners_;
-                CPU_SET(cores[i].id, group);
+                // Prioritize the event owner for interactive sessions and
+                // the guest on a dedicated headless loop.
+                const bool first = assigned % 4 == 0 || assigned % 4 == 3;
+                auto* group = first == headless() ? &runners_ : &owner_;
                 ++assigned;
+                CPU_SET(cpu, group);
             }
+            if (usable && assigned < 2)
+                return false;
         }
         return true;
     }
 
+    ControlMode mode_ = ControlMode::Interactive;
+    std::array<unsigned, CPU_SETSIZE> preferred_ {};
+    unsigned count_ = 0;
     static inline thread_local DispatchPlacement* active_ = nullptr;
     std::weak_ptr<IlemuA32FrameSlot> latest_, previous_;
     cpu_set_t original_ {}, owner_ {}, runners_ {};
-    unsigned runs_ = 0;
+    unsigned frames_ = 0;
+    unsigned backoff_ = 0;
     bool placed_ = false;
 };
 
