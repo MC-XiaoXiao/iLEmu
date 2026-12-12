@@ -586,7 +586,8 @@ void EmulatorSession::run()
         }
     }
     if (boot_pixels.empty()) {
-        boot_pixels = BootLogo::placeholder(device.screen.panel);
+        boot_pixels = BootLogo::placeholder(
+            device.screen.panel, device.screen.user_interface);
         output.marker("[boot] logo-source=built-in-placeholder");
     }
     // The bootloader's panel contents are already live when the kernel starts.

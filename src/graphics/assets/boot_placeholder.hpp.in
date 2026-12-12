@@ -2,9 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Generated from the replaceable default PNG; no runtime asset path required.
+// Generated from the replaceable default PNGs; no runtime asset path required.
 #pragma once
 
 namespace ilemu {
-inline constexpr unsigned char boot_placeholder_png[] { @BOOT_PLACEHOLDER_BYTES@ };
+inline constexpr unsigned char boot_placeholder_1x_png[] { @BOOT_PLACEHOLDER_1X_BYTES@ };
+inline constexpr unsigned char boot_placeholder_2x_png[] { @BOOT_PLACEHOLDER_2X_BYTES@ };
 }
