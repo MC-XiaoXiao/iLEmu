@@ -1519,6 +1519,7 @@ AddressSpace::share_pages(std::uint32_t address, std::uint32_t size)
 bool AddressSpace::share_pages_locked(std::uint32_t address, std::uint64_t end,
     std::vector<std::shared_ptr<GuestPageBacking>>* output)
 {
+    const bool shared_page_map = pages_.use_count() != 1;
     for (std::uint64_t base = address; base < end; base += page_size) {
         if (!ensure_page_locked(static_cast<std::uint32_t>(base)))
             return false;
@@ -1571,9 +1572,11 @@ bool AddressSpace::share_pages_locked(std::uint32_t address, std::uint64_t end,
             initial_tracking_epoch + tracking_transitions) {
         invalidate_native_mirrors_locked();
     } else {
-        // Sharing may change a backing's owner count. Recheck all direct
-        // mappings, but only journal the ordinary mirrors being exported.
-        invalidate_canonical_validation_locked();
+        // A canonical backing is detached before export. Its old address
+        // was marked above. Only a page-map split can acquire backing
+        // references outside this range on the local tracking path.
+        if (shared_page_map)
+            invalidate_canonical_validation_locked();
         note_native_range_change_locked(address, end);
     }
     bump_executable_content_generation_locked();
@@ -1629,6 +1632,7 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
     const auto initial_tracking_epoch =
         GuestPageBacking::shared_write_tracking_epoch();
     std::size_t tracking_transitions = 0;
+    bool check_all_canonical = pages_.use_count() != 1;
     ensure_unique_page_map_locked();
     for (std::size_t index = 0; index < backings.size(); ++index) {
         const auto base =
@@ -1650,6 +1654,7 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
             ++region;
         const auto permissions = region->permissions;
         const auto base = address + offset;
+        check_all_canonical |= static_cast<bool>(backings[index]->native_slot());
         const auto file_writeback_capable =
             mode == PageMappingMode::SharedFile &&
             backings[index]->file_backed();
@@ -1684,14 +1689,15 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
             initial_tracking_epoch, tracking_transitions, true);
     }
     refresh_jit_page_range_locked(address, end);
-    // This interval was vacant on entry. Existing aliases still undergo
-    // shared write validation. Changes to backing ownership also require
-    // rechecking every direct mapping, even outside the imported range.
+    // A vacant interval cannot replace a direct mapping. Importing an
+    // ordinary backing cannot add an owner to a canonical backing outside
+    // it. Retain full validation for page-map splits and slot imports.
     if (tracking_transitions ||
         GuestPageBacking::shared_write_tracking_epoch() != initial_tracking_epoch) {
         invalidate_native_mirrors_locked();
     } else {
-        invalidate_canonical_validation_locked();
+        if (check_all_canonical)
+            invalidate_canonical_validation_locked();
         note_native_range_change_locked(address, end);
     }
     bump_executable_content_generation_locked();
