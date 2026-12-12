@@ -3113,6 +3113,10 @@ bool UserlandHleRegistry::deliver_deferred_guest_function(
     UserlandHleCall setup { *this, cpu, memory_, output_, process_id,
         "__deferred_guest_setup" };
     deferred.setup(setup);
+    if (setup.deferred_arm_entry_) {
+        deferred.address = setup.deferred_arm_entry_;
+        deferred.thumb = false;
+    }
     auto& registers = cpu.registers();
     registers[14] = *return_gate;
     registers[15] = deferred.address;
@@ -3316,6 +3320,7 @@ void UserlandHleRegistry::reset_mappings()
     callable_aliases_.clear();
     installed_symbols_.clear();
     installed_symbol_thumb_.clear();
+    deferred_arm_images_.clear();
     loaded_images_.clear();
     parsed_image_cache_.clear();
     interned_strings_.clear();
@@ -3344,6 +3349,7 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     callable_aliases_ = parent.callable_aliases_;
     installed_symbols_ = parent.installed_symbols_;
     installed_symbol_thumb_ = parent.installed_symbol_thumb_;
+    deferred_arm_images_ = parent.deferred_arm_images_;
     loaded_images_ = parent.loaded_images_;
     registration_generation_ = parent.registration_generation_;
     parsed_image_cache_ = parent.parsed_image_cache_;

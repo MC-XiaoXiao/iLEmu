@@ -7,11 +7,13 @@
 #include "hid_event_transaction.hpp"
 #include "hid_service_delivery.hpp"
 
+#include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
 #include "foundation/darwin_version.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/userland_hle.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <memory>
@@ -77,7 +79,26 @@ namespace {
         return input.phase == TouchPhase::Down || input.phase == TouchPhase::Move;
     }
 
-    void prepare_digitizer(UserlandHleCall& call,
+    // The ordinary deferred path and hid_digitizer.S use identical Darwin
+    // arguments. Only the guest batch needs the final interworking pointer.
+    struct FactoryFrame {
+        std::array<std::uint32_t, 12> stack {};
+        std::array<std::uint32_t, 4> registers {};
+        std::uint32_t target {};
+    };
+    static_assert(sizeof(FactoryFrame) == 17 * sizeof(std::uint32_t));
+
+    void prepare_factory(UserlandHleCall& call, const FactoryFrame& frame,
+        std::uint32_t scratch_bytes, std::size_t stack_words)
+    {
+        auto& r = call.cpu().registers();
+        std::copy(frame.registers.begin(), frame.registers.end(), r.begin());
+        r[13] -= scratch_bytes;
+        static_cast<void>(call.memory().copy_in(r[13],
+            std::as_bytes(std::span { frame.stack }.first(stack_words))));
+    }
+
+    FactoryFrame digitizer_frame(
         const HidEventQueue::Event& event, float width, float height,
         const HidEventQueue::Contact* finger, bool collection_contact_changes,
         DarwinVersion digitizer_abi, DigitizerReport report)
@@ -149,8 +170,8 @@ namespace {
                 mask &= ~Profile::cancelled;
             }
         }
-        auto& r = call.cpu().registers();
-        r[13] -= Profile::stack_scratch_bytes;
+        FactoryFrame frame;
+        auto& r = frame.registers;
         r[0] = 0U;
         r[1] = static_cast<std::uint32_t>(event.timestamp);
         r[2] = static_cast<std::uint32_t>(event.timestamp >> 32U);
@@ -171,19 +192,27 @@ namespace {
             const auto identity = digitizer_abi == DarwinGeneration::IphoneOs1
                 ? finger->index
                 : finger->identity;
-            const std::array<std::uint32_t, 10> arguments {
+            frame.stack = {
                 identity, mask, x, y, 0U, pressure, 0U,
                 active ? 1U : 0U, active ? 1U : 0U,
                 Profile::display_integrated };
-            static_cast<void>(call.memory().copy_in(
-                r[13], std::as_bytes(std::span { arguments })));
-            return;
+            return frame;
         }
-        const std::array<std::uint32_t, 12> arguments { 1U, 1U, mask, 0U, x, y,
+        frame.stack = { 1U, 1U, mask, 0U, x, y,
             0U, pressure, 0U, active ? 1U : 0U, active ? 1U : 0U,
             Profile::display_integrated | Profile::collection_option };
-        static_cast<void>(call.memory().copy_in(
-            r[13], std::as_bytes(std::span { arguments })));
+        return frame;
+    }
+
+    FactoryFrame translation_frame(std::uint64_t timestamp,
+        const std::array<float, 2>& translation)
+    {
+        FactoryFrame frame;
+        frame.registers = { 0U, static_cast<std::uint32_t>(timestamp),
+            static_cast<std::uint32_t>(timestamp >> 32U),
+            std::bit_cast<std::uint32_t>(translation[0]) };
+        frame.stack = { std::bit_cast<std::uint32_t>(translation[1]), 0U, 0U };
+        return frame;
     }
 
     class NativeEventTransaction
@@ -295,6 +324,61 @@ namespace {
             AbortChild,
             ReleaseEvent
         };
+        FactoryFrame digitizer(const HidEventQueue::Contact* finger) const
+        {
+            return digitizer_frame(event_, static_cast<float>(geometry_.width),
+                static_cast<float>(geometry_.height), finger,
+                observer_.has_value(), digitizer_abi_, report_);
+        }
+
+#ifdef __ANDROID__
+        bool setup_collection(UserlandHleCall& call) const
+        {
+            // Keep the guest stack bounded. Larger collections use the
+            // original one-factory-at-a-time transaction.
+            constexpr std::size_t max_contacts = 10;
+            if (event_.contacts.empty() || event_.contacts.size() > max_contacts ||
+                !call.memory().supports_native_anywhere_search())
+                return false;
+
+            const auto hand = call.guest_function_pointer(create_digitizer);
+            const auto finger = call.guest_function_pointer(create_finger);
+            const auto append = call.guest_function_pointer("_IOHIDEventAppendEvent");
+            const auto release = call.guest_function_pointer("_CFRelease");
+            if (!hand || !finger || !append || !release)
+                return false;
+
+            std::array<FactoryFrame, max_contacts + 2> frames;
+            frames[0] = digitizer(nullptr);
+            frames[0].target = *hand;
+            std::size_t count = 1;
+            for (const auto& contact : event_.contacts) {
+                frames[count] = digitizer(&contact);
+                frames[count++].target = *finger;
+            }
+            if (report_ == DigitizerReport::DisplayWithTranslation) {
+                const auto translation = call.guest_function_pointer(create_translation);
+                if (!translation)
+                    return false;
+                frames[count] = translation_frame(event_.timestamp, translation_);
+                frames[count++].target = *translation;
+            }
+            static constexpr std::uint8_t code[] {
+#include "hid_digitizer.inc"
+            };
+            // The ARM frame saves eight registers and copies twelve stack words.
+            constexpr std::uint32_t frame_bytes = (8U + 12U) * 4U;
+            if (!call.setup_deferred_arm_frontend(code,
+                    std::as_bytes(std::span { frames }.first(count)), frame_bytes))
+                return false;
+            auto& r = call.cpu().registers();
+            r[0] = *append;
+            r[1] = *release;
+            r[2] = static_cast<std::uint32_t>(count - 1);
+            return true;
+        }
+#endif
+
         void setup(UserlandHleCall& call)
         {
             auto& r = call.cpu().registers();
@@ -394,27 +478,23 @@ namespace {
                 if (!observer_ && !call.symbol_address(
                         "__IOHIDEventSystemDispatchEvent"))
                     report_ = DigitizerReport::DisplayWithTranslation;
-                [[fallthrough]];
+#ifdef __ANDROID__
+                if (setup_collection(call)) {
+                    collection_batched_ = true;
+                    break;
+                }
+#endif
+                prepare_factory(call, digitizer(nullptr),
+                    Arm32DigitizerEventProfile::stack_scratch_bytes, 12U);
+                break;
             case Step::Finger:
-                prepare_digitizer(call, event_,
-                    static_cast<float>(geometry_.width),
-                    static_cast<float>(geometry_.height),
-                    step_ == Step::Hand ? nullptr
-                                        : &event_.contacts[finger_index_],
-                    observer_.has_value(), digitizer_abi_, report_);
+                prepare_factory(call, digitizer(&event_.contacts[finger_index_]),
+                    Arm32DigitizerEventProfile::stack_scratch_bytes, 10U);
                 break;
-            case Step::Translation: {
-                r[13] -= 16U;
-                r[0] = 0U;
-                r[1] = static_cast<std::uint32_t>(event_.timestamp);
-                r[2] = static_cast<std::uint32_t>(event_.timestamp >> 32U);
-                r[3] = std::bit_cast<std::uint32_t>(translation_[0]);
-                const std::array<std::uint32_t, 3> arguments {
-                    std::bit_cast<std::uint32_t>(translation_[1]), 0U, 0U };
-                static_cast<void>(call.memory().copy_in(
-                    r[13], std::as_bytes(std::span { arguments })));
+            case Step::Translation:
+                prepare_factory(call, translation_frame(event_.timestamp, translation_),
+                    16U, 3U);
                 break;
-            }
             case Step::Append:
             case Step::AppendTranslation:
                 r[0] = root_event_;
@@ -573,6 +653,13 @@ namespace {
                 root_event_ = call.argument(0);
                 if (!root_event_) {
                     completion_(handed_off_);
+                    return;
+                }
+                if (collection_batched_) {
+                    // All children are now owned by the hand. Rejoin the
+                    // ordinary sender, callback and dispatch selection.
+                    step_ = Step::ReleaseTranslation;
+                    complete(call);
                     return;
                 }
                 step_ = Step::Finger;
@@ -763,6 +850,7 @@ namespace {
         std::uint32_t report_data_ { }, report_length_ { };
         Step step_;
         bool handed_off_ { };
+        bool collection_batched_ { };
         std::uint32_t acceleration_axis_ { };
         std::uint32_t root_event_ { };
         std::uint32_t child_event_ { };

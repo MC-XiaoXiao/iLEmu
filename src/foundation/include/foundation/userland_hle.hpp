@@ -122,6 +122,13 @@ public:
     // zero, just like native Darwin callback registrations.
     [[nodiscard]] bool continue_deferred_guest_callback(std::uint32_t address,
         Continuation setup, Continuation completion = { });
+    // A deferred setup can combine firmware calls on the consumer thread.
+    // Function pointers retain the ARM/Thumb selector for guest BLX.
+    [[nodiscard]] std::optional<std::uint32_t> guest_function_pointer(
+        std::string_view symbol) const;
+    [[nodiscard]] bool setup_deferred_arm_frontend(
+        std::span<const std::uint8_t> image, std::span<const std::byte> arguments,
+        std::uint32_t frame_bytes);
     // Redirect exact ARM bridge entries to a position-independent guest
     // image. Each export starts with an (entry, fallback SVC) offset pair
     // in the image directory. Returns the adjacent private data page.
@@ -173,6 +180,7 @@ private:
     bool resume_original_ { };
     bool resume_original_persistently_ { };
     std::optional<std::uint32_t> tail_call_address_;
+    std::uint32_t deferred_arm_entry_ { };
     std::uint32_t entry_address_ { };
     std::uint16_t registration_id_ { };
     Continuation original_continuation_;
@@ -603,6 +611,7 @@ private:
     std::uint32_t persistent_trampoline_cursor_ { 0x60000000U };
     std::map<std::uint32_t, PendingContinuation> pending_continuations_;
     std::deque<DeferredGuestCall> deferred_guest_calls_;
+    std::map<std::string, std::uint32_t, std::less<>> deferred_arm_images_;
     std::vector<std::uint32_t> available_continuation_trampolines_;
     std::uint32_t continuation_trampoline_cursor_ { 0x61000000U };
     std::uint32_t thread_callback_return_address_ { };

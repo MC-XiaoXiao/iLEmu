@@ -122,17 +122,22 @@ ilemu_configure_module(ilemu_kernel_graphics)
 if(ANDROID)
     # Build the guest text separately from the Android host target. The
     # assembler resolves all local offsets, so no guest linker is required.
-    set(mbx_guest "${CMAKE_CURRENT_BINARY_DIR}/mbx_guest")
-    add_custom_command(OUTPUT "${mbx_guest}.inc"
-        BYPRODUCTS "${mbx_guest}.o" "${mbx_guest}.bin"
-        COMMAND "${CMAKE_C_COMPILER}" --target=armv6-none-eabi -c
-            "${CMAKE_CURRENT_SOURCE_DIR}/graphics/mbx_guest.S" -o "${mbx_guest}.o"
-        COMMAND "${CMAKE_OBJCOPY}" -O binary --only-section=.text
-            "${mbx_guest}.o" "${mbx_guest}.bin"
-        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${mbx_guest}.bin"
-            "-DOUTPUT=${mbx_guest}.inc" -P "${CMAKE_CURRENT_SOURCE_DIR}/graphics/embed_guest.cmake"
-        DEPENDS graphics/mbx_guest.S graphics/embed_guest.cmake VERBATIM)
-    target_sources(ilemu_kernel_graphics PRIVATE "${mbx_guest}.inc")
+    function(ilemu_embed_arm_guest target source)
+        get_filename_component(name "${source}" NAME_WE)
+        set(guest "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+        add_custom_command(OUTPUT "${guest}.inc"
+            BYPRODUCTS "${guest}.o" "${guest}.bin"
+            COMMAND "${CMAKE_C_COMPILER}" --target=armv6-none-eabi -c
+                "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${guest}.o"
+            COMMAND "${CMAKE_OBJCOPY}" -O binary --only-section=.text
+                "${guest}.o" "${guest}.bin"
+            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin"
+                "-DOUTPUT=${guest}.inc" -P "${CMAKE_CURRENT_SOURCE_DIR}/graphics/embed_guest.cmake"
+            DEPENDS "${source}" graphics/embed_guest.cmake VERBATIM)
+        target_sources(${target} PRIVATE "${guest}.inc")
+    endfunction()
+    ilemu_embed_arm_guest(ilemu_kernel hid_digitizer.S)
+    ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/mbx_guest.S)
     target_include_directories(ilemu_kernel_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
