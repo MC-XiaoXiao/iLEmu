@@ -9,7 +9,9 @@
 #include "foundation/display_geometry.hpp"
 #include "kernel/hid_event_queue.hpp"
 
+#include <array>
 #include <functional>
+#include <optional>
 #include <span>
 
 namespace ilemu {
@@ -20,6 +22,15 @@ class DarwinVersion;
 
 class HidEventTransaction {
 public:
+    struct HandMotion {
+        struct Polar {
+            std::array<float, 2> position;
+            std::array<float, 2> delta;
+        };
+        std::array<float, 2> translation { };
+        std::optional<Polar> polar;
+    };
+
     using Completion = std::function<void(bool, HidEventQueue::Event&)>;
     using ReportDelivery =
         std::function<void(UserlandHleCall&, std::span<const std::byte>)>;
@@ -28,7 +39,7 @@ public:
     [[nodiscard]] static bool enqueue(UserlandHleRegistry& registry,
         const HidEventQueue::Consumer& consumer, HidEventQueue::Event& event,
         DisplayGeometry geometry, DarwinVersion version,
-        std::uint64_t sender_id, std::array<float, 2> translation,
+        std::uint64_t sender_id, HandMotion motion,
         Completion completion, ReportDelivery report_delivery);
     [[nodiscard]] static bool enqueue(UserlandHleRegistry& registry,
         const HidEventQueue::Observer& observer, HidEventQueue::Event event,

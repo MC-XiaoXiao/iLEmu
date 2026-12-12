@@ -24,14 +24,15 @@
 
 namespace ilemu {
 namespace {
-    // The legacy session callback consumes one translation for the hand.
+    // The legacy session callback consumes motion axes for the whole hand.
     // Compare common fingers so adding or lifting one cannot move the hand
     // by the distance between two unrelated fingers.
-    std::array<float, 2> hand_translation(
+    HidEventTransaction::HandMotion hand_motion(
         const std::vector<HidEventQueue::Contact>& previous,
         const std::vector<HidEventQueue::Contact>& current)
     {
-        std::array<float, 2> delta { };
+        HidEventTransaction::HandMotion motion;
+        auto& delta = motion.translation;
         unsigned count = 0;
         for (const auto& contact : current) {
             if (contact.changed && contact.input.phase == TouchPhase::Down)
@@ -49,7 +50,34 @@ namespace {
             delta[0] /= static_cast<float>(count);
             delta[1] /= static_cast<float>(count);
         }
-        return delta;
+
+        // Only a continuing pair can establish separation and rotation.
+        // A new or lifted finger changes the centroid without a pinch.
+        if (count != 2 || previous.size() != 2 || current.size() != 2 ||
+            current[0].identity != previous[0].identity ||
+            current[1].identity != previous[1].identity ||
+            current[0].input.phase != TouchPhase::Move ||
+            current[1].input.phase != TouchPhase::Move)
+            return motion;
+
+        const auto x = current[1].input.x - current[0].input.x;
+        const auto y = current[1].input.y - current[0].input.y;
+        const auto old_x = previous[1].input.x - previous[0].input.x;
+        const auto old_y = previous[1].input.y - previous[0].input.y;
+        const auto distance = std::hypot(x, y);
+        const auto prior = std::hypot(old_x, old_y);
+        if (!(distance > 0 && prior > 0))
+            return motion;
+        // MultitouchHID reports display points and radians. Its relative
+        // rotation is the tangential displacement divided by the new span.
+        const auto separation = distance - prior;
+        const auto rotation = (old_x * y - old_y * x) / (distance * distance);
+        if ((separation != 0 || rotation != 0) &&
+            std::isfinite(separation) && std::isfinite(rotation)) {
+            motion.polar = HidEventTransaction::HandMotion::Polar {
+                { distance, std::atan2(y, x) }, { separation, rotation } };
+        }
+        return motion;
     }
 } // namespace
 
@@ -217,7 +245,8 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
             "_IOHIDEventCreateAccelerometerEvent", "_IOHIDEventCreate",
             "_IOHIDEventSetFloatValue", "_IOHIDEventCreateData",
             "_IOHIDEventCreateAmbientLightSensorEvent",
-             "_IOHIDEventSetSenderID", "_IOHIDEventCreateTranslationEvent",
+            "_IOHIDEventSetSenderID", "_IOHIDEventCreateTranslationEvent",
+            "_IOHIDEventCreatePolarOrientationEvent",
             "_IOHIDEventSystemCopyService", "___IOHIDServiceEventCallback",
             "_IOHIDEventSystemConnectionDispatchEvent" }) {
         registry_.register_guest_function("/IOKit", symbol);
@@ -469,8 +498,8 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
     const bool track_touch_handoff =
         consumer->client_delivery == HidEventQueue::ClientDelivery::NativeQueues &&
         std::holds_alternative<TouchInput>(event->input);
-    const auto translation = track_touch_handoff ? std::array<float, 2> { }
-        : hand_translation(previous_contacts_, event->contacts);
+    const auto motion = track_touch_handoff ? HidEventTransaction::HandMotion { }
+        : hand_motion(previous_contacts_, event->contacts);
     delivering_processors_.insert(processor);
     const bool ambient =
         std::holds_alternative<HidEventQueue::AmbientLight>(event->input);
@@ -497,7 +526,7 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
     const auto queued = HidEventTransaction::enqueue(
         registry_, *consumer, *event, state_->user_interface_geometry,
         state_->darwin_version, sender_for(*event),
-        translation,
+        motion,
         [this, processor, process, track_touch_handoff](
             bool delivered, HidEventQueue::Event& completed) {
             delivering_processors_.erase(processor);

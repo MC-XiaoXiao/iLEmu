@@ -49,11 +49,12 @@ namespace {
     constexpr auto create_digitizer = "_IOHIDEventCreateDigitizerEvent";
     constexpr auto create_finger = "_IOHIDEventCreateDigitizerFingerEvent";
     constexpr auto create_keyboard = "_IOHIDEventCreateKeyboardEvent";
+    constexpr auto create_polar = "_IOHIDEventCreatePolarOrientationEvent";
     constexpr auto create_translation = "_IOHIDEventCreateTranslationEvent";
     // Native dispatch consumes normalized contacts. The session callback
-    // consumes display coordinates and a translation child, then performs its
+    // consumes display coordinates and motion children, then performs its
     // own hit testing and GraphicsServices record construction.
-    enum class DigitizerReport { Normalized, DisplayWithTranslation };
+    enum class DigitizerReport { Normalized, DisplayWithMotion };
     struct Arm32AccelerationEventAbi {
         static constexpr std::uint32_t type = 13U;
         static constexpr std::uint32_t first_axis = type << 16U;
@@ -180,7 +181,7 @@ namespace {
         r[2] = static_cast<std::uint32_t>(event.timestamp >> 32U);
         r[3] = finger ? finger->index : Profile::hand;
         const auto display_coordinates =
-            report == DigitizerReport::DisplayWithTranslation;
+            report == DigitizerReport::DisplayWithMotion;
         const auto x = std::bit_cast<std::uint32_t>(
             display_coordinates ? position_x : position_x / width);
         const auto y = std::bit_cast<std::uint32_t>(
@@ -207,14 +208,14 @@ namespace {
         return frame;
     }
 
-    FactoryFrame translation_frame(std::uint64_t timestamp,
-        const std::array<float, 2>& translation)
+    FactoryFrame axis_frame(std::uint64_t timestamp,
+        const std::array<float, 2>& values, std::uint32_t options)
     {
         FactoryFrame frame;
         frame.registers = { 0U, static_cast<std::uint32_t>(timestamp),
             static_cast<std::uint32_t>(timestamp >> 32U),
-            std::bit_cast<std::uint32_t>(translation[0]) };
-        frame.stack = { std::bit_cast<std::uint32_t>(translation[1]), 0U, 0U };
+            std::bit_cast<std::uint32_t>(values[0]) };
+        frame.stack = { std::bit_cast<std::uint32_t>(values[1]), 0U, options };
         return frame;
     }
 
@@ -224,7 +225,7 @@ namespace {
         using Completion = HidEventTransaction::Completion;
         NativeEventTransaction(HidEventQueue::Event event, std::uint32_t system,
             DisplayGeometry geometry, DarwinVersion digitizer_abi,
-            std::uint64_t sender_id, std::array<float, 2> translation,
+            std::uint64_t sender_id, HidEventTransaction::HandMotion motion,
             Completion completion,
             HidEventTransaction::ReportDelivery report_delivery)
             : event_ { std::move(event) }
@@ -232,7 +233,7 @@ namespace {
             , geometry_ { geometry }
             , digitizer_abi_ { digitizer_abi }
             , sender_id_ { sender_id }
-            , translation_ { translation }
+            , motion_ { motion }
             , completion_ { std::move(completion) }
             , report_delivery_ { std::move(report_delivery) }
             , step_ { std::holds_alternative<TouchInput>(event_.input)
@@ -312,9 +313,9 @@ namespace {
             Finger,
             Append,
             ReleaseFinger,
-            Translation,
-            AppendTranslation,
-            ReleaseTranslation,
+            Motion,
+            AppendMotion,
+            ReleaseMotion,
             SetSender,
             CreateSenderNumber,
             CopyService,
@@ -336,6 +337,19 @@ namespace {
             return digitizer_frame(event_, static_cast<float>(geometry_.width),
                 static_cast<float>(geometry_.height), finger,
                 observer_.has_value(), digitizer_abi_, report_);
+        }
+
+        std::size_t axis_count() const { return motion_.polar ? 3U : 1U; }
+
+        FactoryFrame motion_axis(std::size_t index) const
+        {
+            if (index == 0)
+                return axis_frame(event_.timestamp, motion_.translation, 0U);
+            // Legacy polar reports carry absolute position first, then
+            // relative motion. The options select absolute and relative axes.
+            return index == 1
+                ? axis_frame(event_.timestamp, motion_.polar->position, 5U)
+                : axis_frame(event_.timestamp, motion_.polar->delta, 4U);
         }
 
 #ifdef __ANDROID__
@@ -420,7 +434,7 @@ namespace {
             if (!hand || !finger || !append || !release)
                 return false;
 
-            std::array<FactoryFrame, max_contacts + 2> frames;
+            std::array<FactoryFrame, max_contacts + 4> frames;
             frames[0] = digitizer(nullptr);
             frames[0].target = *hand;
             std::size_t count = 1;
@@ -428,12 +442,15 @@ namespace {
                 frames[count] = digitizer(&contact);
                 frames[count++].target = *finger;
             }
-            if (report_ == DigitizerReport::DisplayWithTranslation) {
-                const auto translation = call.guest_function_pointer(create_translation);
-                if (!translation)
-                    return false;
-                frames[count] = translation_frame(event_.timestamp, translation_);
-                frames[count++].target = *translation;
+            if (report_ == DigitizerReport::DisplayWithMotion) {
+                for (std::size_t i = 0; i < axis_count(); ++i) {
+                    const auto target = call.guest_function_pointer(
+                        i == 0 ? create_translation : create_polar);
+                    if (!target)
+                        return false;
+                    frames[count] = motion_axis(i);
+                    frames[count++].target = *target;
+                }
             }
             static constexpr std::uint8_t code[] {
 #include "hid_digitizer.inc"
@@ -566,8 +583,11 @@ namespace {
                 break;
             }
             case Step::Hand:
-                if (!observer_ && !call.symbol_address(dispatch_event))
-                    report_ = DigitizerReport::DisplayWithTranslation;
+                if (!observer_ && !call.symbol_address(dispatch_event)) {
+                    report_ = DigitizerReport::DisplayWithMotion;
+                    if (motion_.polar && !call.symbol_address(create_polar))
+                        motion_.polar.reset();
+                }
 #ifdef __ANDROID__
                 if (setup_collection(call)) {
                     collection_batched_ = true;
@@ -581,18 +601,17 @@ namespace {
                 prepare_factory(call, digitizer(&event_.contacts[finger_index_]),
                     Arm32DigitizerEventProfile::stack_scratch_bytes, 10U);
                 break;
-            case Step::Translation:
-                prepare_factory(call, translation_frame(event_.timestamp, translation_),
-                    16U, 3U);
+            case Step::Motion:
+                prepare_factory(call, motion_axis(axis_index_), 16U, 3U);
                 break;
             case Step::Append:
-            case Step::AppendTranslation:
+            case Step::AppendMotion:
                 r[0] = root_event_;
                 r[1] = child_event_;
                 r[2] = 0U;
                 break;
             case Step::ReleaseFinger:
-            case Step::ReleaseTranslation:
+            case Step::ReleaseMotion:
             case Step::AbortChild:
                 r[0] = child_event_;
                 break;
@@ -761,7 +780,7 @@ namespace {
             case Step::AccelerationAxis:
                 if (std::holds_alternative<HidEventQueue::AmbientLight>(
                         event_.input)) {
-                    step_ = Step::ReleaseTranslation;
+                    step_ = Step::ReleaseMotion;
                     complete(call);
                     return;
                 }
@@ -783,7 +802,7 @@ namespace {
                 if (collection_batched_) {
                     // All children are now owned by the hand. Rejoin the
                     // ordinary sender, callback and dispatch selection.
-                    step_ = Step::ReleaseTranslation;
+                    step_ = Step::ReleaseMotion;
                     complete(call);
                     return;
                 }
@@ -815,14 +834,21 @@ namespace {
                     symbol = create_finger;
                     break;
                 }
-                if (report_ == DigitizerReport::DisplayWithTranslation) {
-                    step_ = Step::Translation;
+                if (report_ == DigitizerReport::DisplayWithMotion) {
+                    step_ = Step::Motion;
                     symbol = create_translation;
                     break;
                 }
                 [[fallthrough]];
-            case Step::ReleaseTranslation:
+            case Step::ReleaseMotion:
                 child_event_ = 0U;
+                if (step_ == Step::ReleaseMotion && !collection_batched_ &&
+                    axis_index_ + 1U < axis_count()) {
+                    ++axis_index_;
+                    step_ = Step::Motion;
+                    symbol = create_polar;
+                    break;
+                }
                 if (sender_id_ && call.symbol_address("_IOHIDEventSetSenderID")) {
                     step_ = Step::SetSender;
                     symbol = "_IOHIDEventSetSenderID";
@@ -847,13 +873,13 @@ namespace {
                     symbol = dispatch_event;
                 }
                 break;
-            case Step::Translation:
+            case Step::Motion:
                 child_event_ = call.argument(0);
-                step_ = child_event_ ? Step::AppendTranslation : Step::ReleaseEvent;
+                step_ = child_event_ ? Step::AppendMotion : Step::ReleaseEvent;
                 symbol = child_event_ ? "_IOHIDEventAppendEvent" : "_CFRelease";
                 break;
-            case Step::AppendTranslation:
-                step_ = Step::ReleaseTranslation;
+            case Step::AppendMotion:
+                step_ = Step::ReleaseMotion;
                 symbol = "_CFRelease";
                 break;
             case Step::CreateSenderNumber:
@@ -968,7 +994,8 @@ namespace {
         DisplayGeometry geometry_;
         DarwinVersion digitizer_abi_;
         std::uint64_t sender_id_ { };
-        std::array<float, 2> translation_ { };
+        HidEventTransaction::HandMotion motion_ { };
+        std::size_t axis_index_ { };
         DigitizerReport report_ { DigitizerReport::Normalized };
         Completion completion_;
         HidEventTransaction::ReportDelivery report_delivery_;
@@ -994,11 +1021,11 @@ namespace {
 bool HidEventTransaction::enqueue(UserlandHleRegistry& registry,
     const HidEventQueue::Consumer& consumer, HidEventQueue::Event& event,
     DisplayGeometry geometry, DarwinVersion digitizer_abi,
-    std::uint64_t sender_id, std::array<float, 2> translation,
+    std::uint64_t sender_id, HandMotion motion,
     Completion completion, ReportDelivery report_delivery)
 {
     return std::make_shared<NativeEventTransaction>(std::move(event),
-        consumer.system, geometry, digitizer_abi, sender_id, translation,
+        consumer.system, geometry, digitizer_abi, sender_id, motion,
         std::move(completion), std::move(report_delivery))
         ->start(registry, consumer.processor, &event);
 }
