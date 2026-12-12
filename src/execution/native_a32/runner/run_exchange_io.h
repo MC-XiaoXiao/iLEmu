@@ -73,7 +73,9 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
     const bool complete = shared_request ? request_offset == request_end :
         header->opcode != ILEMU_A32_MAP && header->opcode != ILEMU_A32_PULL &&
         header->opcode != ILEMU_A32_PROTECT && header->opcode != ILEMU_A32_HELLO;
-    if (complete) {
+    // A withdrawn reply may fall back from the signal handler to the
+    // command loop. Keep the original request offer across that handoff.
+    if (complete && !offered_request) {
         offer_frame(&exchange->request);
         offered_request = true;
     }

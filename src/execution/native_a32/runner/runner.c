@@ -52,7 +52,7 @@ enum {
 
 static const uint32_t user_psr_mask = UINT32_C(0xfe0ffe20); // NZCVQ, IT, GE, E and T
 
-enum ExecutionPhase { IDLE, PROBE, ENTERING, GUEST };
+enum ExecutionPhase { IDLE, PROBE, ENTERING, GUEST, REPLIED };
 static volatile sig_atomic_t phase;
 static volatile sig_atomic_t run_error;
 static volatile sig_atomic_t guarded_run;
@@ -83,8 +83,8 @@ _Static_assert(offsetof(struct RunOutput, dirty_pages) == sizeof(IlemuA32RunResu
                "RUN_GUARDED trailer layout");
 static mcontext_t host_context;
 static uint64_t host_signal_mask;
-static uint64_t host_d[32];
-static uint32_t host_fpscr;
+static unsigned char host_regspace[sizeof(((ucontext_t *)0)->uc_regspace)];
+static volatile sig_atomic_t short_run_opcode;
 static _Alignas(16) unsigned char signal_stack[64 * 1024];
 static uint8_t pages[UINT32_MAX / ILEMU_A32_PAGE_SIZE + 1];
 static uint8_t transfer[ILEMU_A32_MAX_RANGE];
@@ -287,13 +287,22 @@ static bool timer_armed(void)
     return remaining.it_value.tv_sec || remaining.it_value.tv_nsec;
 }
 
-static void enter_guest(ucontext_t *context, struct VfpContext *vfp)
+static void save_host(const ucontext_t *context)
 {
-    memcpy(&host_context, &context->uc_mcontext, sizeof(host_context));
+    host_context = context->uc_mcontext;
     memcpy(&host_signal_mask, &context->uc_sigmask64, sizeof(host_signal_mask));
-    memcpy(host_d, vfp->d, sizeof(host_d));
-    host_fpscr = vfp->fpscr;
+    memcpy(host_regspace, context->uc_regspace, sizeof(host_regspace));
+}
 
+static void restore_host(ucontext_t *context)
+{
+    context->uc_mcontext = host_context;
+    memcpy(&context->uc_sigmask64, &host_signal_mask, sizeof(host_signal_mask));
+    memcpy(context->uc_regspace, host_regspace, sizeof(host_regspace));
+}
+
+static bool enter_guest(ucontext_t *context, struct VfpContext *vfp)
+{
     set_registers(&context->uc_mcontext, &run_request.run.state);
     memcpy(vfp->d, run_request.run.state.d, sizeof(vfp->d));
     vfp->fpscr = run_request.run.state.fpscr;
@@ -305,14 +314,11 @@ static void enter_guest(ucontext_t *context, struct VfpContext *vfp)
         run_error = set_tls(run_request.run.state.thread_pointer_read_only,
                             run_request.run.state.thread_pointer_user_rw);
     if (run_error) {
-        memcpy(&context->uc_mcontext, &host_context, sizeof(host_context));
-        memcpy(&context->uc_sigmask64, &host_signal_mask, sizeof(host_signal_mask));
-        memcpy(vfp->d, host_d, sizeof(host_d));
-        vfp->fpscr = host_fpscr;
         phase = IDLE;
-        return;
+        return false;
     }
     phase = GUEST;
+    return true;
 }
 
 static bool read_instruction(uint32_t pc, void *destination, size_t size)
@@ -400,12 +406,47 @@ static void stop_guest(int signal_number, const siginfo_t *info, ucontext_t *con
     memcpy(run_output.result.state.d, vfp->d, sizeof(vfp->d));
     run_output.result.state.fpscr = vfp->fpscr;
     classify_stop(signal_number, info, &context->uc_mcontext);
-
-    memcpy(&context->uc_mcontext, &host_context, sizeof(host_context));
-    memcpy(&context->uc_sigmask64, &host_signal_mask, sizeof(host_signal_mask));
-    memcpy(vfp->d, host_d, sizeof(host_d));
-    vfp->fpscr = host_fpscr;
     phase = IDLE;
+}
+
+static bool valid_run_state(void)
+{
+    const uint32_t alignment = (run_request.run.state.cpsr & THUMB) ? 1 : 3;
+    return run_request.run.timeout_ms && run_request.run.timeout_ms <= ILEMU_A32_MAX_TIMEOUT_MS &&
+        !run_request.run.reserved && !(run_request.run.state.regs[15] & alignment);
+}
+
+// Chain only identical, fixed-size RUNs with no page trailers. The suspended
+// command loop can then finish the last RUN using its original reply policy.
+// Leave every other request intact for the normal parser on the host stack.
+static bool next_shared_run(void)
+{
+    if (!short_run_opcode || dirty_count || reply_bytes ||
+        (shared_request && request_offset != request_end) ||
+        frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
+        return false;
+    const IlemuA32Header response = {
+        ILEMU_A32_MAGIC, ILEMU_A32_VERSION, (uint32_t)short_run_opcode, sizeof(run_output.result), 0,
+    };
+    if (!exchange_reply(&response, &run_output.result))
+        return false;
+
+    phase = REPLIED;
+    receive_next_frame();
+    IlemuA32Header header;
+    if (!shared_request || request_end != sizeof(header) + sizeof(run_request.run))
+        return false;
+    memcpy(&header, exchange->request.bytes, sizeof(header));
+    if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
+        header.opcode != response.opcode || header.status || header.payload_size != sizeof(run_request.run))
+        return false;
+    memcpy(&run_request.run, exchange->request.bytes + sizeof(header), sizeof(run_request.run));
+    if (!valid_run_state() || !(page_flags(run_request.run.state.regs[15]) & ILEMU_A32_EXEC))
+        return false;
+
+    request_offset = request_end;
+    memset(&run_output.result, 0, sizeof(run_output.result));
+    return true;
 }
 
 static bool guarded_swap_operand(const mcontext_t *context, uint32_t instruction,
@@ -542,13 +583,28 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         } else if (phase == PROBE) {
             phase = IDLE;
         } else {
-            enter_guest(context, vfp);
+            save_host(context);
+            if (!enter_guest(context, vfp))
+                restore_host(context);
         }
         return;
     }
     if (phase != GUEST || !vfp)
         finish(1);
     stop_guest(signal_number, info, context, vfp, guest_rw);
+    protect_exchange(PROT_READ | PROT_WRITE);
+    if (next_shared_run()) {
+        // Return through this kernel frame directly. Restore the original
+        // coprocessor records before installing another thread's VFP state.
+        memcpy(context->uc_regspace, host_regspace, sizeof(host_regspace));
+        vfp = vfp_context(context);
+        if (!vfp)
+            finish(1);
+        protect_exchange(PROT_NONE);
+        if (enter_guest(context, vfp))
+            return;
+    }
+    restore_host(context);
 }
 
 static int prepare_signals(void)
@@ -1254,9 +1310,7 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
     }
 
     const uint32_t pc = run_request.run.state.regs[15];
-    const uint32_t alignment = (run_request.run.state.cpsr & THUMB) ? 1 : 3;
-    if (!run_request.run.timeout_ms || run_request.run.timeout_ms > ILEMU_A32_MAX_TIMEOUT_MS ||
-        run_request.run.reserved || (pc & alignment)) {
+    if (!valid_run_state()) {
         reply(header->opcode, EINVAL, NULL, 0);
         return;
     }
@@ -1276,12 +1330,19 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
     }
 
     run_error = 0;
+    short_run_opcode = exchange_active && request_size == sizeof(run_request.run)
+        ? (sig_atomic_t)header->opcode : 0;
     phase = ENTERING;
     protect_exchange(PROT_NONE);
     int error = request_entry();
-    protect_exchange(PROT_READ | PROT_WRITE);
     if (!error)
         error = run_error;
+    if (phase == REPLIED) {
+        phase = IDLE;
+        return;
+    }
+    if (error || phase != IDLE)
+        protect_exchange(PROT_READ | PROT_WRITE);
     if (!error && (phase != IDLE || !run_output.result.reason))
         error = EIO;
     phase = IDLE;
