@@ -692,36 +692,27 @@ public:
     bool PreCodeReadHook(bool thumb, Dynarmic::A32::VAddr address,
         Dynarmic::A32::IREmitter& ir) override
     {
-        const auto start = Dynarmic::A32::LocationDescriptor { ir.block.Location() }.PC();
-        if (ir.block.CycleCount() != 0 &&
-            ((start / AddressSpace::page_size != address / AddressSpace::page_size) ||
-                (thumb && address % AddressSpace::page_size == AddressSpace::page_size - 2))) {
+        const auto page = address & ~(AddressSpace::page_size - 1U);
+        if (ir.block.CycleCount() != 0) {
+            if (page == translation_code_page_ &&
+                !(thumb && address % AddressSpace::page_size == AddressSpace::page_size - 2))
+                return true;
             // Do not fault a following page before earlier instructions run.
             ir.SetTerm(Dynarmic::IR::Term::LinkBlockFast { ir.current_location });
             return false;
         }
-        if (ir.block.CycleCount() == 0) {
-            performance_counters().record_translation_block();
-            translation_block_ = &ir.block;
-            translation_code_pages_.clear();
-            translation_constant_dependencies_.clear();
-            constant_dependency_failed_ = false;
-            produced_native_template_.reset();
-        }
-        if (translation_block_ == &ir.block &&
-            (portable_generation_location_ || explicit_artifact_publication_ ||
-                native_template_reuse_enabled())) {
-            const auto page = address & ~(AddressSpace::page_size - 1U);
-            if (std::find(translation_code_pages_.begin(),
-                    translation_code_pages_.end(),
-                    page) == translation_code_pages_.end()) {
-                try {
-                    translation_code_pages_.push_back(page);
-                } catch (...) {
-                    constant_dependency_failed_ = true;
-                }
-            }
-        }
+
+        // Only the first instruction can establish a new block page. Later
+        // instructions on another page terminate the block above.
+        performance_counters().record_translation_block();
+        translation_code_page_ = page;
+        translation_block_ = (portable_generation_location_ ||
+            explicit_artifact_publication_ || native_template_reuse_enabled())
+            ? &ir.block
+            : nullptr;
+        translation_constant_dependencies_.clear();
+        constant_dependency_failed_ = false;
+        produced_native_template_.reset();
         // This fork's translator continues normal decoding when the hook
         // returns true. Returning false is reserved for a hook that already
         // emitted an IR terminal. (The comment in UserCallbacks currently says
@@ -1322,10 +1313,7 @@ private:
     void record_constant_dependency(
         std::uint32_t address, std::uint32_t size, std::uint64_t value)
     {
-        if ((!portable_generation_location_ &&
-                !explicit_artifact_publication_ &&
-                !native_template_reuse_enabled()) ||
-            translation_block_ == nullptr || constant_dependency_failed_) {
+        if (translation_block_ == nullptr || constant_dependency_failed_) {
             return;
         }
         const auto identity =
@@ -2123,7 +2111,7 @@ private:
         try {
             const auto* translation_block = translation_block_;
             translation_block_ = nullptr;
-            if (translation_code_pages_.empty())
+            if (!translation_block)
                 return false;
             if (constant_dependency_failed_)
                 return false;
@@ -2132,9 +2120,8 @@ private:
                 !explicit_artifact_publication_ && produced_native_template_ &&
                 produced_native_template_->LocationDescriptor() == location_descriptor;
             const bool compact_primary_page = native_capture &&
-                translation_code_pages_.size() == 1U &&
                 translation_constant_dependencies_.empty() &&
-                translation_code_pages_.front() ==
+                translation_code_page_ ==
                     (static_cast<std::uint32_t>(location_descriptor) &
                         ~(AddressSpace::page_size - 1U));
             // A single-page identity has the same digest for the aligned PC
@@ -2147,16 +2134,13 @@ private:
             if (compact_primary_page) {
                 data.implicit_native_page_dependency = true;
             } else {
-                data.code_dependencies.reserve(translation_code_pages_.size());
-                for (const auto page : translation_code_pages_) {
-                    const auto dependency = executable_backing_identity(
-                        page, AddressSpace::page_size);
-                    if (!dependency)
-                        return false;
-                    data.code_dependencies.push_back(
-                        JitCodeDependency { page, AddressSpace::page_size,
-                            dependency->content, dependency->layout });
-                }
+                const auto dependency = executable_backing_identity(
+                    translation_code_page_, AddressSpace::page_size);
+                if (!dependency)
+                    return false;
+                data.code_dependencies.push_back(
+                    JitCodeDependency { translation_code_page_, AddressSpace::page_size,
+                        dependency->content, dependency->layout });
             }
             data.constant_dependencies = translation_constant_dependencies_;
             if (native_capture) {
@@ -2173,7 +2157,7 @@ private:
                     }
                 }
                 data.normalized_ir = *serialized;
-            } else if (translation_block != nullptr) {
+            } else {
                 // Retain a readable fallback for legacy callback users, but
                 // it is intentionally not importable as portable IR.
                 data.normalized_ir = normalized_ir(*translation_block);
@@ -2360,7 +2344,7 @@ private:
     std::optional<std::uint64_t> portable_generation_location_;
     bool portable_generation_published_ { };
     Dynarmic::IR::Block* translation_block_ { };
-    std::vector<std::uint32_t> translation_code_pages_;
+    std::uint32_t translation_code_page_ { };
     std::vector<JitConstantDependency> translation_constant_dependencies_;
     bool constant_dependency_failed_ { };
     std::optional<Dynarmic::IR::Block> demand_artifact_;
