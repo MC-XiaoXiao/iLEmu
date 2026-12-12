@@ -268,8 +268,18 @@ try {
                 }, dependency->sequence());
             return;
         }
+        std::function<bool()> can_assist;
+        const bool clear_rectangle = !work->source && !work->positions &&
+                                     work->mode == HostCompositeMode::Copy;
+        if (guest_ && guest_->data && !pending->context_api &&
+            (work->source || clear_rectangle) && GlesCopyAssist::available()) {
+            can_assist = [work] {
+                return work->encoder->can_assist_draw(work->source.get(), *work->target,
+                    work->mode, work->vertices.has_value());
+            };
+        }
         gate->result = enqueue_gles_surface_write(work->target,
-            [work](DisplayFrame&) { return work->execute(); });
+            [work](DisplayFrame&) { return work->execute(); }, {}, std::move(can_assist));
         if (!gate->result) {
             call.suspend_for_host([] { return gles_host_work_capacity(0); },
                 [this, pending](UserlandHleCall& resumed) {
@@ -283,6 +293,14 @@ try {
             work->source->record_read(gate->result->completion());
     }
     const auto result = gate->result;
+    // A completed encode needs no scheduler round trip. Never wait here,
+    // and leave failure recovery on the normal continuation path.
+    if (guest_ && guest_->data && result->succeeded()) {
+        const auto live = native_draw_live(call, *pending);
+        gate->consume();
+        call.set_return(live ? mbx2d_abi::success : mbx2d_abi::failure);
+        return;
+    }
     call.suspend_for_host([result] { return result->ready(); },
         [this, pending](UserlandHleCall& resumed) {
             const auto live = native_draw_live(resumed, *pending);

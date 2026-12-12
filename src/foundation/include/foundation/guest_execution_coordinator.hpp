@@ -50,6 +50,9 @@ struct GuestExecutionRequest {
         std::chrono::steady_clock::time_point::max() };
     // CPU time on the execution owner; host waits and descheduling are excluded.
     std::uint64_t cpu_time_ns { };
+    // A serial scanout can span several short host tickets. Only a real
+    // continuation may use the longer absolute deadline.
+    bool continue_until_host_deadline { };
     // Native carriers can outnumber the configured guest processors.
     // Ordinary execution binds its channel to execution_slot.
     std::optional<std::size_t> host_channel { };

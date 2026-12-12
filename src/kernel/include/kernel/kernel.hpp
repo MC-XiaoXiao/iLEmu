@@ -297,6 +297,10 @@ public:
     {
         return userland_hle_.pending_host_continuation(processor);
     }
+    [[nodiscard]] std::uint64_t host_wait_sequence(std::size_t processor) const
+    {
+        return userland_hle_.pending_call_sequence(processor).value_or(0);
+    }
     void set_mach_message_wake_handler(MachMessageWakeHandler handler)
     {
         mach_message_wake_handler_ = std::move(handler);

@@ -327,7 +327,7 @@ void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
             request.result = request.cpu->step(request.execution_slot);
             return;
         }
-        const auto deadline = std::min(request.host_deadline,
+        auto deadline = std::min(request.host_deadline,
             std::chrono::steady_clock::now() + request.host_slice_budget);
         for (;;) {
             const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -338,7 +338,7 @@ void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
             }
             auto part = request.cpu->run_cooperatively(
                 request.tick_budget - request.result.ticks_consumed,
-                remaining, request.execution_slot);
+                std::min(remaining, request.host_slice_budget), request.execution_slot);
             const auto backend_switch = part.backend_switch;
             accumulate_cpu_run(request.result, std::move(part));
             request.result.backend_switch = backend_switch;
@@ -349,8 +349,11 @@ void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
                 request.result.host_yielded || request.result.fault ||
                 request.result.architectural_exception ||
                 !request.result.exception.empty() || request.result.debug_breakpoint ||
-                request.result.ticks_consumed >= request.tick_budget ||
-                !request.continuation->resume(*request.cpu, request.result, deadline))
+                request.result.ticks_consumed >= request.tick_budget)
+                break;
+            if (request.continue_until_host_deadline && !request.result.file_page_fault)
+                deadline = request.host_deadline;
+            if (!request.continuation->resume(*request.cpu, request.result, deadline))
                 break;
             // The core consumed this implementation boundary. Its Guest
             // ticks remain in result, while the next run supplies the stop.

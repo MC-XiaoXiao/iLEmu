@@ -165,7 +165,23 @@ template <typename Value> struct GlesValueResult {
 [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_gles_surface_write(
     std::shared_ptr<HostSurface> surface,
     std::function<bool(DisplayFrame&)> execute,
-    std::shared_ptr<const GlesWorkCompletion> predecessor = { });
+    std::shared_ptr<const GlesWorkCompletion> predecessor = { },
+    std::function<bool()> can_assist = { });
+
+// A serial execution owner may help an idle render worker with its own
+// queued copy. Leaving the turn always returns outstanding work to the FIFO.
+class GlesCopyAssist {
+public:
+    explicit GlesCopyAssist(bool enable);
+    ~GlesCopyAssist();
+    GlesCopyAssist(const GlesCopyAssist&) = delete;
+    GlesCopyAssist& operator=(const GlesCopyAssist&) = delete;
+    static bool available();
+    static bool pending();
+    static void run(std::uint64_t sequence);
+private:
+    bool enabled_;
+};
 // Zero outside host work. This is an execution identity, not GPU completion.
 [[nodiscard]] std::uint64_t gles_executing_work_sequence();
 [[nodiscard]] bool gles_host_work_capacity(

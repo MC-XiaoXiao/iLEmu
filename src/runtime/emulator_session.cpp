@@ -4679,18 +4679,30 @@ void EmulatorSession::run()
                     prepared.execution.cpu->clear_exclusive_state(
                         prepared.scheduled.processor);
                 const auto now = std::chrono::steady_clock::now();
-                prepared.execution.host_deadline = now + NativeProcessRuntime::checkpoint_interval;
+                const auto panel = realtime_pacer && display_vsync_deadline
+                    ? realtime_pacer->host_deadline_for(*display_vsync_deadline)
+                    : std::chrono::steady_clock::time_point {};
+                // Keep related GPU waits in the same serial turn for at most
+                // half a refresh. An overdue event retains the normal CPU
+                // checkpoint so that servicing it cannot slip another turn.
+                const bool serial_scanout = guest_processor_count == 1 &&
+                    prepared.runtime == display_scanout_owner && !gdb_server &&
+                    panel > now &&
+                    (!host_control_deadline || *host_control_deadline > now);
+                prepared.execution.continue_until_host_deadline = serial_scanout;
+                const auto host_limit = serial_scanout
+                    ? std::chrono::nanoseconds {
+                          iokit_abi::display_vsync::period_absolute_time / 2 }
+                    : std::chrono::nanoseconds { NativeProcessRuntime::checkpoint_interval };
+                prepared.execution.host_deadline = now + host_limit;
                 if (host_control_deadline && *host_control_deadline > now)
                     prepared.execution.host_deadline = std::min(
                         prepared.execution.host_deadline, *host_control_deadline);
                 // Hardware execution uses a wall-clock checkpoint. Give the
                 // control owner the same upcoming panel deadline as the JIT.
-                if (realtime_pacer && display_vsync_deadline) {
-                    const auto panel = realtime_pacer->host_deadline_for(*display_vsync_deadline);
-                    if (panel > now)
-                        prepared.execution.host_deadline = std::min(
-                            prepared.execution.host_deadline, panel);
-                }
+                if (panel > now)
+                    prepared.execution.host_deadline = std::min(
+                        prepared.execution.host_deadline, panel);
             } else {
                 prepared.execution.host_deadline =
                     guest_execution_policy.deadline(prepared.scheduled.thread);
@@ -4698,7 +4710,8 @@ void EmulatorSession::run()
             if (!parallel_guest_batch && prepared_slices.size() == 1 &&
                 !gdb_server && scheduler.host_await_count() == 0) {
                 prepared.host_continuation.emplace(*prepared.runtime->kernel,
-                    scheduler, prepared.scheduled.thread);
+                    scheduler, prepared.scheduled.thread,
+                    prepared.execution.continue_until_host_deadline);
                 prepared.execution.continuation = &*prepared.host_continuation;
             }
         }
@@ -4731,6 +4744,7 @@ void EmulatorSession::run()
                 // state. Install its guest context before entering the CPU.
                 if (!scheduler.activate_native_slice(prepared.scheduled))
                     throw std::logic_error { "native singleton admission is no longer pending" };
+                GlesCopyAssist assist { prepared.execution.continuation != nullptr };
                 guest_execution_coordinator->run_on_control_owner(
                     prepared.execution, service_host);
             }
