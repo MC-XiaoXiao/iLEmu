@@ -4,11 +4,14 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.addCallback
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.ViewModelProvider
 import androidx.documentfile.provider.DocumentFile
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.xxiao.ilemu.containers.*
 import com.xxiao.ilemu.ui.ContainerEditor
 import com.xxiao.ilemu.firmware.*
@@ -40,17 +43,12 @@ class ContainerActivity : AppCompatActivity() {
         }
     }
     private val storagePicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
-            try {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                storageTree = uri.toString()
-                showStorage()
-            } catch (error: Exception) { binding.status.text = error.message }
-        }
+        if (uri != null && uri.toString() != storageTree) confirmStorage(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         AppSettings(this).applyAppearance()
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         binding = ContainerEditor(this, intent.hasExtra("id"))
         repository = ContainerRepository(this)
@@ -59,32 +57,30 @@ class ContainerActivity : AppCompatActivity() {
             original = intent.getStringExtra("id")?.let(repository::get)
             original?.let { check(!ContainerTasks.isBusy(it.id) || operation.state.value?.working == true) { "容器正在使用中" } }
             models = FirmwareMetadata.models()
-        } catch (error: Exception) { binding.status.text = error.message; binding.save.isEnabled = false; return }
-        storageTree = savedInstanceState?.getString("storage") ?: original?.storageTree ?: ""
+        } catch (error: Exception) { binding.status.text = error.message; binding.prepare.isEnabled = false; return }
+        storageTree = original?.storageTree ?: savedInstanceState?.getString("storage") ?: ""
         sourceUri = savedInstanceState?.getString("source")?.let(Uri::parse)
         savedFirmwareBuild = savedInstanceState?.getString("releaseBuild")
         binding.device.setOptions(models)
-        binding.cores.setOptions((1..8).toList())
-        binding.jit.setOptions(jitSizes)
         val entry = original
-        binding.name.setText(savedInstanceState?.getString("name") ?: entry?.name ?: "")
+        if (entry == null) binding.name.setText(savedInstanceState?.getString("name"))
         binding.device.select(models.indexOfFirst { it.identifier == entry?.device }.coerceAtLeast(0))
         val defaults = AppSettings(this)
-        binding.cores.select((entry?.cores ?: defaults.defaultCores) - 1)
-        binding.jit.select(jitSizes.indexOf(entry?.jitCacheMiB ?: defaults.defaultJit).coerceAtLeast(0))
-        binding.decryptionKey.setText(savedInstanceState?.getString("key") ?: entry?.decryptionKey ?: "")
+        val cores = savedInstanceState?.getInt("coreCount") ?: entry?.cores ?: defaults.defaultCores
+        val jit = savedInstanceState?.getInt("jitCacheMiB") ?: entry?.jitCacheMiB ?: defaults.defaultJit
+        binding.setRuntimeOptions(cores.coerceIn(1, 8), jit.takeIf { it in jitSizes } ?: jitSizes.first(), jitSizes)
+        if (entry?.ready != true) {
+            binding.showDecryptionKey(savedInstanceState?.getString("key") ?: entry?.decryptionKey.orEmpty())
+        }
         binding.headless.isChecked = savedInstanceState?.getBoolean("headless") ?: entry?.headless ?: false
-        binding.device.isEnabled = entry?.ready != true && entry?.firmware == null
+        binding.setAdvancedExpanded(savedInstanceState?.getBoolean("advancedExpanded") == true)
         if (entry != null) {
-            binding.title.text = "基本信息"
-            binding.save.text = "保存设置"
-            binding.source.text = "iOS ${entry.version} (${entry.build})" + if (entry.ready) " · 运行固件已就绪" else " · 等待导入运行固件"
+            binding.source.text = "iOS ${entry.version} (${entry.build})" + if (entry.ready) " · 已就绪" else " · 等待导入运行固件"
         }
-        if (entry?.ready == true || entry?.firmware != null) {
-            binding.firmware.visibility = View.GONE
-            binding.reload.visibility = View.GONE
+        val fixedModel = entry?.takeIf { it.ready || it.firmware != null }?.let { current ->
+            models.firstOrNull { it.identifier == current.device }?.toString() ?: current.device
         }
-        binding.importDirectory.visibility = if (entry?.ready == true) View.GONE else View.VISIBLE
+        binding.showFirmware(fixedModel, entry?.ready == true)
         binding.device.onSelection = {
             if (entry?.ready != true && entry?.firmware == null && sourceUri == null) loadCatalog()
         }
@@ -92,42 +88,125 @@ class ContainerActivity : AppCompatActivity() {
         binding.useOnline.setOnClickListener {
             sourceUri = null; identity = null
             binding.source.text = "在线固件下载后自动校验与解包。"
-            showSourceMode(); binding.status.text = ""; loadCatalog()
+            showSourceMode()
+            binding.status.text = ""
+            if (entry?.firmware == null) loadCatalog()
         }
         binding.importDirectory.setOnClickListener { sourcePicker.launch(sourceUri) }
-        binding.chooseStorage.setOnClickListener { storagePicker.launch(storageTree.takeIf { it.isNotEmpty() }?.let(Uri::parse)) }
-        binding.privateStorage.setOnClickListener { storageTree = ""; showStorage() }
+        binding.onStorage = { if (!working) chooseStorage() }
+        binding.onChange = ::update
+        binding.onRename = {
+            if (!working) original?.let { current ->
+                binding.editValue("容器名称", current.name, validate = ::nameError) { name ->
+                    update { it.copy(name = name) }
+                }
+            }
+        }
+        binding.onKey = {
+            if (!working) original?.let { current ->
+                binding.editValue("RootFS 解密密钥", current.decryptionKey, true, ::keyError) { key ->
+                    update { it.copy(decryptionKey = key) }
+                }
+            }
+        }
         savedInstanceState?.let {
-            binding.cores.select(it.getInt("cores", binding.cores.selectedIndex))
-            binding.jit.select(it.getInt("jit", binding.jit.selectedIndex))
             binding.device.select(it.getInt("device", binding.device.selectedIndex))
         }
-        binding.save.setOnClickListener { save() }
-        binding.cancel.setOnClickListener { finish() }
+        binding.prepare.setOnClickListener { prepareFirmware() }
         showStorage()
         showSourceMode()
-        if (sourceUri != null) inspectSource(sourceUri!!)
+        if (sourceUri != null && entry?.ready != true) inspectSource(sourceUri!!)
         else if (entry?.ready != true && entry?.firmware == null) loadCatalog()
         onBackPressedDispatcher.addCallback(this) {
-            if (working) android.widget.Toast.makeText(this@ContainerActivity, "正在保存，请稍候", android.widget.Toast.LENGTH_SHORT).show()
+            if (working) Toast.makeText(this@ContainerActivity, "正在保存，请稍候", Toast.LENGTH_SHORT).show()
             else finish()
         }
         operation.state.observe(this) { state ->
             working = state.working
-            binding.save.isEnabled = !working
-            binding.cancel.isEnabled = !working
-            if (working) binding.status.text = "正在保存固件与容器，请稍候…"
-            state.error?.let { binding.status.text = "保存失败：${it.message}" }
+            binding.prepare.isEnabled = !working
             if (state.completed) {
                 finish()
+                return@observe
+            }
+            if (!working) {
+                original?.let {
+                    val current = try {
+                        repository.get(it.id)
+                    } catch (error: Exception) {
+                        showError("无法读取容器：${error.message}")
+                        finish()
+                        return@observe
+                    }
+                    original = current
+                    binding.render(current)
+                    if (storageTree != current.storageTree) {
+                        storageTree = current.storageTree
+                        showStorage()
+                        binding.status.text = ""
+                    }
+                }
+                state.error?.let { showError("保存失败：${it.message}") }
             }
         }
     }
 
-    private fun showStorage() {
-        binding.storage.text = if (storageTree.isEmpty()) "运行目录：App 私有数据。卸载 App 会删除私有容器。"
-        else "存储文件夹：${folderName(Uri.parse(storageTree))}\n所选目录持久保存固件与数据；App 内维护支持符号链接的运行副本，停止后自动同步。所选目录和运行副本都会占用空间。"
+    private fun showError(message: String) {
+        binding.status.text = message
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
+
+    private fun update(change: (Container) -> Container) {
+        val current = original ?: return
+        if (working) {
+            binding.render(current)
+            Toast.makeText(this, "正在保存，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
+        binding.status.text = ""
+        val store = repository
+        operation.start(current.id, { store.update(current.id, change) })
+    }
+
+    private fun showStorage() {
+        binding.storage.text = if (storageTree.isEmpty()) "App 存储" else folderName(Uri.parse(storageTree))
+    }
+
+    private fun chooseStorage() {
+        MaterialAlertDialogBuilder(this).setTitle("存储位置")
+            .setSingleChoiceItems(arrayOf("App 存储", "选择文件夹…"), if (storageTree.isEmpty()) 0 else 1) { dialog, which ->
+                dialog.dismiss()
+                if (which == 1) storagePicker.launch(storageTree.takeIf { it.isNotEmpty() }?.let(Uri::parse))
+                else if (storageTree.isNotEmpty()) confirmStorage(null)
+            }.setNegativeButton("取消", null).show()
+    }
+
+    private fun confirmStorage(uri: Uri?) {
+        val message = if (uri == null) "切换后将停止同步到原文件夹。卸载 App 会同时删除 App 内的容器。"
+        else "将固件和数据同步到「${folderName(uri)}」。停止运行后会自动同步，文件夹和 App 内的运行副本都会占用空间。"
+        MaterialAlertDialogBuilder(this).setTitle("更改存储位置？").setMessage(message)
+            .setNegativeButton("取消", null).setPositiveButton("确定") { _, _ ->
+                try {
+                    if (uri != null) contentResolver.takePersistableUriPermission(uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    val tree = uri?.toString().orEmpty()
+                    val entry = original
+                    if (entry == null) {
+                        storageTree = tree
+                        showStorage()
+                    } else {
+                        val app = applicationContext
+                        val store = repository
+                        if (entry.ready && tree.isNotEmpty()) binding.status.text = "正在同步到所选文件夹…"
+                        operation.start(entry.id, {
+                            val latest = store.get(entry.id)
+                            if (latest.ready && tree.isNotEmpty()) ContainerStorage(app).checkpoint(latest.copy(storageTree = tree))
+                            store.update(entry.id) { it.copy(storageTree = tree) }
+                        })
+                    }
+                } catch (error: Exception) { showError("无法更改存储位置：${error.message}") }
+            }.show()
+    }
+
     private fun folderName(uri: Uri): String = runCatching {
         DocumentFile.fromTreeUri(this, uri)?.name
     }.getOrNull() ?: "所选文件夹"
@@ -168,7 +247,7 @@ class ContainerActivity : AppCompatActivity() {
                 if (isDestroyed || sourceUri != uri) return@runOnUiThread
                 identity = result.getOrNull()
                 binding.source.text = identity?.let { "iOS ${it.version} (${it.build})\n文件夹：${folderName(uri)}" } ?: "目录识别失败"
-                if (!working) binding.status.text = result.exceptionOrNull()?.message ?: "已识别固件版本，创建时导入完整目录。"
+                if (!working) binding.status.text = result.exceptionOrNull()?.message ?: "已识别固件版本。确认后将导入完整目录。"
                 identity?.devices?.firstOrNull()?.let { device ->
                     val index = models.indexOfFirst { it.identifier == device }
                     if (index >= 0 && binding.device.isEnabled) binding.device.select(index)
@@ -176,50 +255,47 @@ class ContainerActivity : AppCompatActivity() {
             }
         }
     }
-    private fun save() {
-        if (working) return
+    private fun nameError(name: String) = if (name.length in 1..80) null else "请输入容器名称（1–80 个字符）"
+    private fun keyError(key: String) = if (key.isEmpty() || key.matches(Regex("[a-fA-F0-9]{72}"))) null
+        else "RootFS 密钥应为 72 位十六进制字符串"
+
+    private fun prepareFirmware() {
+        if (working || original?.ready == true) return
         try {
-            val name = binding.name.text.toString().trim()
-            require(name.length in 1..80) { "请输入容器名称（1–80 个字符）" }
-            val device = models[binding.device.selectedIndex].identifier
-            val key = binding.decryptionKey.text.toString().trim()
-            require(key.isEmpty() || key.matches(Regex("[a-fA-F0-9]{72}"))) { "RootFS Key 应为 72 位十六进制字符串" }
+            val name = original?.name ?: binding.name.text.toString().trim()
+            nameError(name)?.let { error(it) }
+            val device = original?.device?.takeUnless { binding.device.isEnabled } ?: models[binding.device.selectedIndex].identifier
+            val key = binding.decryptionKey?.text?.toString()?.trim()
+            keyError(key ?: original?.decryptionKey.orEmpty())?.let { error(it) }
             if (sourceUri != null) require(identity != null && identity!!.accepts(device)) { "请先完成目录识别，并选择匹配的设备" }
             val selected = if (sourceUri == null && original?.firmware == null && original?.ready != true)
                 releases.getOrNull(binding.firmware.selectedIndex) else null
-            require(original != null || sourceUri != null || selected != null) { "请选择固件版本或导入目录" }
+            require(original?.firmware != null || sourceUri != null || selected != null) { "请选择固件版本或导入目录" }
             val entry = (original ?: Container(name = name, device = device)).copy(name = name, device = device,
-                storageTree = storageTree, decryptionKey = key, headless = binding.headless.isChecked,
-                cores = binding.cores.selectedIndex + 1, jitCacheMiB = jitSizes[binding.jit.selectedIndex],
+                storageTree = storageTree, decryptionKey = key ?: original?.decryptionKey.orEmpty(), headless = binding.headless.isChecked,
+                cores = binding.cores, jitCacheMiB = binding.jitCacheMiB,
                 version = selected?.version ?: original?.version ?: "",
                 build = selected?.build ?: original?.build ?: "",
                 firmware = original?.firmware ?: selected?.json())
             val source = sourceUri
-            working = true
-            binding.save.isEnabled = false
-            binding.cancel.isEnabled = false
             binding.status.text = if (source != null) "正在导入固件，请保持此页面打开…" else "正在保存容器…"
             val app = applicationContext
-            val previousStorage = original?.storageTree
             val store = repository
             operation.start(entry.id, {
                 if (source != null) FirmwareImporter(app).importTree(entry, source)
-                else {
-                    if (entry.ready && entry.storageTree.isNotEmpty() && entry.storageTree != previousStorage)
-                        ContainerStorage(app).checkpoint(entry)
-                    store.save(entry)
-                }
+                else store.save(entry)
             }, {
                 if (source == null && !entry.ready && entry.firmware != null) FirmwareDownloadService.start(app, entry.id)
             })
-        } catch (error: Exception) { working = false; binding.save.isEnabled = true; binding.cancel.isEnabled = true; binding.status.text = error.message }
+        } catch (error: Exception) { showError(error.message ?: "无法准备固件") }
     }
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString("name", binding.name.text.toString())
-        outState.putString("key", binding.decryptionKey.text.toString())
+        if (original == null) outState.putString("name", binding.name.text.toString())
+        binding.decryptionKey?.let { outState.putString("key", it.text.toString()) }
         outState.putBoolean("headless", binding.headless.isChecked)
-        outState.putInt("cores", binding.cores.selectedIndex)
-        outState.putInt("jit", binding.jit.selectedIndex)
+        outState.putInt("coreCount", binding.cores)
+        outState.putInt("jitCacheMiB", binding.jitCacheMiB)
+        outState.putBoolean("advancedExpanded", binding.advancedExpanded)
         outState.putInt("device", binding.device.selectedIndex)
         releases.getOrNull(binding.firmware.selectedIndex)?.let { outState.putString("releaseBuild", it.build) }
         outState.putString("storage", storageTree)
