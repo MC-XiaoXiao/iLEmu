@@ -360,7 +360,6 @@ struct SdlDisplay::Impl {
     // window changes, repaint work, and CPU fallback from the ordered queue.
     bool direct_native_admission_open { };
     bool native_presenter_warmed { };
-    bool direct_native_frame_pending { };
 #endif
     bool cpu_presentation_stopping { };
     bool cpu_presentation_active { };
@@ -500,9 +499,6 @@ struct SdlDisplay::Impl {
         pending_frames.clear();
         overflow_frame.reset();
         pending_native_frames.clear();
-#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
-        direct_native_frame_pending = false;
-#endif
         native_fallback_frames.clear();
         native_fallback_active = false;
         pending_cpu_frames.clear();
@@ -1094,17 +1090,6 @@ struct SdlDisplay::Impl {
                     // owns the error boundary and preserves sequence order.
                     prepared = false;
                 }
-                if (prepared) {
-                    // The repaint cache is published only after a host-ready
-                    // surface exists. Its potentially large pixel vector is
-                    // copied on this worker, never on the Guest scheduler
-                    // thread.
-                    auto worker_last_presented_frame = frame;
-                    lock.lock();
-                    set_last_presented_frame_locked(
-                        std::move(worker_last_presented_frame));
-                    lock.unlock();
-                }
                 const auto result =
                     prepared && graphics && frame.host_surface
                         ? present_native_frame(graphics, frame)
@@ -1120,12 +1105,12 @@ struct SdlDisplay::Impl {
                 lock.lock();
                 presentation_active = false;
 #if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
-                direct_native_frame_pending = false;
                 native_presenter_warmed =
                     result == HostGraphicsDevice::PresentResult::Queued;
 #endif
                 if (result == HostGraphicsDevice::PresentResult::Queued) {
                     release_frame_surface_in_use_locked(frame);
+                    set_last_presented_frame_locked(std::move(frame));
                     if (queued_frame_count != 0) {
                         --queued_frame_count;
                         released_depth = queued_frame_count;
@@ -1425,7 +1410,6 @@ void SdlDisplay::present(DisplayFrame frame)
                 }
             }
             impl_->pending_native_frames.push_back(std::move(frame));
-            impl_->direct_native_frame_pending = true;
             ++impl_->queued_frame_count;
             performance.record_display_queue_depth(impl_->queued_frame_count);
             queued_directly = true;
@@ -1606,13 +1590,10 @@ bool SdlDisplay::poll_events()
             impl_->overflow_frame.reset();
             queued_frame = true;
         }
-        if (!frame && redraw_requested && impl_->last_presented_frame
-#if defined(__ANDROID__)
-            // A direct frame already waiting for the worker provides the
-            // repaint. Never enqueue an older cached frame behind it.
-            && !impl_->direct_native_frame_pending
-#endif
-        ) {
+        // An admitted frame already supplies the redraw. Do not replay the
+        // previous cache entry behind an in-flight presentation or fallback.
+        if (!frame && redraw_requested && impl_->last_presented_frame &&
+            impl_->queued_frame_count == 0) {
             frame = *impl_->last_presented_frame;
             repainting = true;
         }
