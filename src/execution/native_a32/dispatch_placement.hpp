@@ -42,15 +42,25 @@ public:
 
     static DispatchPlacement* current() noexcept { return active_; }
 
-    // Keep the last two helpers available across a synchronous IPC handoff.
-    // The aliasing pointer shares the mapping's lifetime without keeping a
-    // retired process alive. A third helper displaces the oldest offer.
-    void track(const std::shared_ptr<IlemuA32FrameSlot>& slot) noexcept
+    // Keep the last two helpers available across a synchronous IPC handoff
+    // when they can wait on separate CPUs. The weak pointers follow the
+    // shared mappings, and a third helper displaces the oldest offer.
+    void track(pid_t child, const std::shared_ptr<IlemuA32FrameSlot>& slot) noexcept
     {
-        if (latest_.lock() == slot)
+        const auto latest = latest_.lock();
+        if (latest == slot)
             return;
         if (auto older = previous_.lock(); older && older != slot)
             publish_frame(older.get(), ILEMU_A32_STREAM);
+        if (latest) {
+            cpu_set_t available {};
+            if (sched_getaffinity(child, sizeof(available), &available) == 0)
+                CPU_AND(&available, &available, &runners_);
+            else
+                CPU_ZERO(&available);
+            if (CPU_COUNT(&available) < 2)
+                publish_frame(latest.get(), ILEMU_A32_STREAM);
+        }
         previous_ = std::move(latest_);
         latest_ = slot;
     }
@@ -161,12 +171,21 @@ private:
             --count;
         if (count < 4)
             return false;
-        for (unsigned i = 0; i < count; ++i) {
-            // Distribute the preferred CPUs across both groups. A system
-            // that parks its highest capacity cluster can still run both
-            // sides of the exchange on the remaining cluster.
-            auto* group = (i % 4 == 0 || i % 4 == 3) ? &owner_ : &runners_;
-            CPU_SET(cores[i].id, group);
+        // The configured set may include parked CPUs. Give the first
+        // two usable candidates to opposite roles, keeping parked cores
+        // as alternatives for when the system brings them back online.
+        cpu_set_t available {};
+        if (sched_getaffinity(0, sizeof(available), &available) != 0)
+            available = original_;
+        unsigned assigned = 0;
+        for (const bool usable : { true, false }) {
+            for (unsigned i = 0; i < count; ++i) {
+                if (static_cast<bool>(CPU_ISSET(cores[i].id, &available)) != usable)
+                    continue;
+                auto* group = (assigned % 4 == 0 || assigned % 4 == 3) ? &owner_ : &runners_;
+                CPU_SET(cores[i].id, group);
+                ++assigned;
+            }
         }
         return true;
     }

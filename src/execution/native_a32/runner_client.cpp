@@ -150,7 +150,8 @@ auto writable_bytes_of(T& value)
 } // namespace
 
 // Both sides retain the original stream parser, including repair receipts.
-// Only a complete request batch can depart from the socket path.
+// A complete batch can use the shared slots, and a streamed RUN can use
+// an offered reply slot after waking the helper.
 class RunnerClient::RunExchange {
 public:
     static std::shared_ptr<RunExchange> prepare(Descriptor& inherited)
@@ -184,9 +185,7 @@ public:
 
     IlemuA32FrameSlot* request_slot() noexcept { return &frames_->request; }
 
-    bool try_batch(std::span<const iovec> segments, std::span<std::byte> buffer,
-        std::span<const std::byte>& received, Clock::time_point deadline,
-        std::size_t expected_replies)
+    bool try_send(std::span<const iovec> segments)
     {
         auto& request = frames_->request;
         if (frame_state(&request) != ILEMU_A32_LISTENING)
@@ -208,6 +207,15 @@ public:
             return false;
         }
 
+        return true;
+    }
+
+    void offer_reply() noexcept { offer_frame(&frames_->reply); }
+
+    void receive_batch(std::span<std::byte> buffer, std::span<const std::byte>& received,
+        Clock::time_point deadline, std::size_t expected_replies)
+    {
+        auto& reply = frames_->reply;
         // The request is committed. A missed reply window only changes
         // where the existing receive path obtains the result.
         const auto until = std::min(deadline, Clock::now() + 140us);
@@ -215,7 +223,7 @@ public:
         }
         const auto length = take_frame(&reply);
         if (!length)
-            return true;
+            return;
         if (length < sizeof(IlemuA32Header) ||
             length > sizeof(reply.bytes) || length > buffer.size())
             protocol_error("returned an invalid shared batch length");
@@ -236,7 +244,6 @@ public:
         if (expected_replies)
             protocol_error("returned an incomplete shared batch");
         received = buffer.first(length);
-        return true;
     }
 
 private:
@@ -357,6 +364,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             protocol_error("does not provide the required AArch32 host capabilities");
         if (!(hello.capabilities & ILEMU_A32_CAP_RUN_EXCHANGE))
             exchange_.reset();
+        stream_run_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_RUN_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
@@ -1053,15 +1061,29 @@ void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
 void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline,
     std::size_t expected_replies)
 {
+    bool offered_reply = false;
     if (exchange_active_ && !pending.empty() && received_.empty()) {
 #if defined(__ANDROID__)
         if (auto* placement = DispatchPlacement::current())
-            placement->track({ exchange_, exchange_->request_slot() });
+            placement->track(pid_, { exchange_, exchange_->request_slot() });
 #endif
         check_startup();
         check_deadline(deadline);
-        if (exchange_->try_batch(pending, receive_buffer_, received_, deadline, expected_replies))
+        if (exchange_->try_send(pending)) {
+            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies);
             return;
+        }
+        // A sleeping runner needs a socket wakeup. It can still return a
+        // single RUN through the slot without waking this thread in turn.
+        if (stream_run_reply_supported_ && expected_replies == 1 &&
+            pending.front().iov_len == sizeof(IlemuA32Header)) {
+            IlemuA32Header header;
+            std::memcpy(&header, pending.front().iov_base, sizeof(header));
+            if (is_run_frame(header.opcode)) {
+                exchange_->offer_reply();
+                offered_reply = true;
+            }
+        }
     }
     while (!pending.empty()) {
         check_startup();
@@ -1089,6 +1111,8 @@ void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
             system_error("send command to runner", errno);
         }
     }
+    if (offered_reply)
+        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies);
 }
 
 RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,

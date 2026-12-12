@@ -77,7 +77,7 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
         offer_frame(&exchange->request);
         offered_request = true;
     }
-    if (!shared_request || streaming_reply)
+    if ((!shared_request && !is_run_frame(header->opcode)) || streaming_reply)
         return false;
 
     IlemuA32FrameSlot *slot = &exchange->reply;
