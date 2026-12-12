@@ -1768,6 +1768,12 @@ public:
         ticks_remaining_ = std::min(ticks_remaining_, ticks);
     }
 
+    [[nodiscard]] bool can_resume_after_memory_pause(
+        std::uint64_t ticks) const noexcept
+    {
+        return svc_calls_ == 0U && !host_yield_requested_ && consumed_ < ticks;
+    }
+
     CpuRunResult result(Dynarmic::HaltReason reason) const
     {
         return CpuRunResult { reason, consumed_, svc_, svc_calls_, fault_,
@@ -2638,7 +2644,8 @@ public:
             if (!single_step && demand_artifact_enabled_ &&
                 !jit_demand_disabled() && !jit_portable_handoff_disabled() &&
                 !jit_sync_preload_disabled()) {
-                portable_demand_provider_enabled = preload_current_artifact();
+                portable_demand_provider_enabled =
+                    preload_current_artifact(entry_location);
                 set_portable_demand_provider(portable_demand_provider_enabled);
             }
             diagnostics.checkpoint(PerfLatencyKind::CpuRunArtifactPreload);
@@ -2668,13 +2675,11 @@ public:
             for (;;) {
                 memory_yield_requested_.store(false, std::memory_order_relaxed);
                 reason = single_step ? jit_->Step() : jit_->Run();
-                const auto partial = callbacks_->result(reason);
                 if (!memory_yield_requested_.load(std::memory_order_relaxed) ||
                     reason != Dynarmic::HaltReason::UserDefined2 ||
-                    partial.svc_calls != 0U || partial.host_yielded ||
+                    !callbacks_->can_resume_after_memory_pause(native_ticks) ||
                     guest_preemption_requested_ ||
                     cpu.requested_halt_reason_ != Dynarmic::HaltReason { } ||
-                    partial.ticks_consumed >= native_ticks ||
                     execution_context_->cache_invalidation_epoch() !=
                         observed_invalidation_epoch_ ||
                     std::chrono::steady_clock::now() - jit_started >=
@@ -3309,7 +3314,7 @@ private:
             .Value();
     }
 
-    [[nodiscard]] bool preload_current_artifact()
+    [[nodiscard]] bool preload_current_artifact(std::uint64_t location)
     {
         if constexpr (!JitBackendCapabilities::portable_ir)
             return false;
@@ -3319,7 +3324,6 @@ private:
             std::numeric_limits<std::uint64_t>::max()) {
             ++demand_artifact_attempt_generation_;
         }
-        const auto location = current_location_descriptor();
         // Retire requested native changes before choosing an IR handoff stamp.
         // A live native block needs no optional artifact preparation; Run will
         // still revalidate any invalidation arriving after this stopped probe.
@@ -3643,14 +3647,12 @@ private:
         // emitted code; the memory gate protects view revocation and backing
         // lifetime while a parallel native slice is executing.
         if (auto** read_table = callbacks_->jit_read_page_table()) {
-            execution_context_->link(read_page_table_link_cell_,
-                static_cast<std::uint64_t>(
-                    reinterpret_cast<std::uintptr_t>(read_table)));
+            read_page_table_link_cell_address_->store(
+                reinterpret_cast<std::uintptr_t>(read_table), std::memory_order_release);
         }
         if (auto** write_table = callbacks_->jit_write_page_table()) {
-            execution_context_->link(page_table_link_cell_,
-                static_cast<std::uint64_t>(
-                    reinterpret_cast<std::uintptr_t>(write_table)));
+            page_table_link_cell_address_->store(
+                reinterpret_cast<std::uintptr_t>(write_table), std::memory_order_release);
         }
     }
 
