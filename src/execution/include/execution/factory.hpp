@@ -33,6 +33,9 @@ public:
     // Optional backend state confined to the session's control thread.
     struct ControlScope {
         virtual ~ControlScope() = default;
+        // No guest work is in flight. Release any speculative waits before
+        // the control thread sleeps for the next host event or timer.
+        virtual void on_idle() noexcept { }
     };
     using EnterControl = std::unique_ptr<ControlScope> (*)(std::size_t channels);
     using Create = std::function<std::unique_ptr<Executor>(std::size_t)>;

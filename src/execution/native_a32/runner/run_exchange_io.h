@@ -48,7 +48,7 @@ static void receive_next_frame(void)
     IlemuA32FrameSlot *slot = &exchange->request;
     // A bounded probe uses no guest timer or host syscall. Once the window
     // closes, idle helpers block on the same socket as older clients.
-    enum { max_request_probes = 131072 };
+    enum { max_request_probes = 524288 };
     for (unsigned i = 0; i < max_request_probes; ++i) {
         if (frame_state(slot) != ILEMU_A32_LISTENING)
             break;

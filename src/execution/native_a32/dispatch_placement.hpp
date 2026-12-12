@@ -3,6 +3,7 @@
 
 #if defined(__ANDROID__)
 #include "execution/factory.hpp"
+#include "runner/run_exchange.h"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +33,7 @@ public:
     ~DispatchPlacement() override
     {
         if (active_ == this) {
+            on_idle();
             if (placed_)
                 sched_setaffinity(0, sizeof(original_), &original_);
             active_ = nullptr;
@@ -39,6 +41,30 @@ public:
     }
 
     static DispatchPlacement* current() noexcept { return active_; }
+
+    // Keep the last two helpers available across a synchronous IPC handoff.
+    // The aliasing pointer shares the mapping's lifetime without keeping a
+    // retired process alive. A third helper displaces the oldest offer.
+    void track(const std::shared_ptr<IlemuA32FrameSlot>& slot) noexcept
+    {
+        if (latest_.lock() == slot)
+            return;
+        if (auto older = previous_.lock(); older && older != slot)
+            publish_frame(older.get(), ILEMU_A32_STREAM);
+        previous_ = std::move(latest_);
+        latest_ = slot;
+    }
+
+    void on_idle() noexcept override
+    {
+        // Only a listening offer can be withdrawn. A published request
+        // remains owned by the runner until it has returned its reply.
+        for (auto* offer : { &latest_, &previous_ }) {
+            if (auto slot = offer->lock())
+                publish_frame(slot.get(), ILEMU_A32_STREAM);
+            offer->reset();
+        }
+    }
 
     bool place_runner(pid_t child) const noexcept
     {
@@ -136,13 +162,17 @@ private:
         if (count < 4)
             return false;
         for (unsigned i = 0; i < count; ++i) {
-            auto* group = i < count / 2 ? &owner_ : &runners_;
+            // Distribute the preferred CPUs across both groups. A system
+            // that parks its highest capacity cluster can still run both
+            // sides of the exchange on the remaining cluster.
+            auto* group = (i % 4 == 0 || i % 4 == 3) ? &owner_ : &runners_;
             CPU_SET(cores[i].id, group);
         }
         return true;
     }
 
     static inline thread_local DispatchPlacement* active_ = nullptr;
+    std::weak_ptr<IlemuA32FrameSlot> latest_, previous_;
     cpu_set_t original_ {}, owner_ {}, runners_ {};
     unsigned runs_ = 0;
     bool placed_ = false;

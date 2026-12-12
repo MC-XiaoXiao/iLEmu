@@ -5398,6 +5398,15 @@ void EmulatorSession::run()
             guest_idle_since.reset();
         } else if (!guest_idle_since) {
             guest_idle_since = std::chrono::steady_clock::now();
+            // A blocked display client can resume as soon as its compositor
+            // replies. Keep the bounded handoff window across short gaps in
+            // input and animation, but withdraw it during sustained idle.
+            constexpr auto interactive_gap = std::chrono::nanoseconds {
+                3 * iokit_abi::display_vsync::period_absolute_time };
+            if (execution_scope && *guest_idle_since -
+                    std::max(last_display_submission, last_interactive_host_activity) >=
+                    interactive_gap)
+                execution_scope->on_idle();
         }
         if (ran_thread && profile_background_warming_enabled) {
             const auto now = std::chrono::steady_clock::now();

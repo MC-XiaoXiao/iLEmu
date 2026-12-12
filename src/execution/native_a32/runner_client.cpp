@@ -182,10 +182,7 @@ public:
     RunExchange(const RunExchange&) = delete;
     RunExchange& operator=(const RunExchange&) = delete;
 
-    void dismiss() noexcept
-    {
-        publish_frame(&frames_->request, ILEMU_A32_STREAM);
-    }
+    IlemuA32FrameSlot* request_slot() noexcept { return &frames_->request; }
 
     bool try_batch(std::span<const iovec> segments, std::span<std::byte> buffer,
         std::span<const std::byte>& received, Clock::time_point deadline,
@@ -1056,15 +1053,11 @@ void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
 void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline,
     std::size_t expected_replies)
 {
-    // Give up the previous helper's offer when this lane changes processes.
-    // A committed batch cannot be withdrawn by dismiss().
     if (exchange_active_ && !pending.empty() && received_.empty()) {
-        static thread_local std::weak_ptr<RunExchange> last;
-        if (auto previous = last.lock(); previous != exchange_) {
-            if (previous)
-                previous->dismiss();
-            last = exchange_;
-        }
+#if defined(__ANDROID__)
+        if (auto* placement = DispatchPlacement::current())
+            placement->track({ exchange_, exchange_->request_slot() });
+#endif
         check_startup();
         check_deadline(deadline);
         if (exchange_->try_batch(pending, receive_buffer_, received_, deadline, expected_replies))
