@@ -46,7 +46,7 @@ public:
     ~Mbx2dHle();
 
     void reset();
-    void inherit_state(const Mbx2dHle& parent);
+    void inherit_state(const Mbx2dHle& parent, AddressSpace& memory);
     void service_graphics_completions();
     void cancel_pending_work();
     void retire_thread(std::size_t processor);
@@ -56,8 +56,9 @@ public:
     void set_shared_state(std::shared_ptr<KernelSharedState> shared_state);
 
 private:
-    void enter_graphics_call(
-        UserlandHleCall& call, UserlandHleRegistry::Handler handler);
+    void reset_renderer();
+    void enter_graphics_call(UserlandHleCall& call,
+        UserlandHleRegistry::Handler handler, bool captured = false);
     enum class SubmissionKind { Flush, Swap, Finish, Terminate };
     struct SubmissionPlan {
         // Credit dies after retained payload storage.
@@ -111,6 +112,7 @@ private:
         std::uint32_t operation { };
         std::uint8_t global_alpha { 0xffU };
         bool complex { };
+        [[nodiscard]] bool valid() const;
     };
     struct RenderState {
         std::optional<Binding> source;
@@ -121,6 +123,18 @@ private:
         std::uint32_t scale_y_bits { mbx2d_abi::float_one_bits };
         std::uint32_t rotation { };
         std::set<std::uint32_t> enabled_features;
+    };
+    struct GuestFrontend {
+        enum class Field { Blend, BlendFeature, Source };
+        std::uint32_t data {};
+        std::size_t owner_processor {};
+        bool attempted {};
+        AddressSpace::MappingObservation mapping;
+        void install(UserlandHleCall&);
+        bool clear(UserlandHleCall&);
+        bool snapshot(AddressSpace&, Mbx2dHle&);
+        bool host_override(UserlandHleCall&, Field);
+        void cache_source(AddressSpace&, std::uint32_t handle, bool available);
     };
     struct ResolvedSurface {
         std::uint32_t core_surface_id { };
@@ -297,6 +311,7 @@ private:
     std::uint32_t next_surface_ { first_surface_handle };
     std::uint32_t framebuffer_surface_ { };
     RenderState state_;
+    std::optional<GuestFrontend> guest_;
     bool initialized_ { };
     std::size_t deferred_trace_count_ { };
     std::shared_ptr<DisplayState> display_;

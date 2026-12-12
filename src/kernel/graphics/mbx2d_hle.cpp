@@ -65,6 +65,8 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
         std::make_shared<GlesRendererOwner>(host_graphics_, renderer_owner_) }
     , command_encoder_ { host_graphics_->create_command_encoder() }
 {
+    if (registry.routine_policy() == UserlandHleRegistry::RoutinePolicy::PreferFirmware)
+        guest_.emplace();
     registry.register_call_gate(std::string { mbx2d_image },
         [this](UserlandHleCall& call, UserlandHleRegistry::Handler handler) {
             enter_graphics_call(call, std::move(handler));
@@ -124,6 +126,8 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
         const auto surface = call.argument(0);
         if (const auto found = surfaces_.find(surface);
             found != surfaces_.end()) {
+            if (guest_ && guest_->data)
+                guest_->cache_source(call.memory(), surface, false);
             retire_client_host_source(found->second);
             release_core_surface_reference(found->second);
         }
@@ -232,8 +236,8 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
         [this](UserlandHleCall& call) { deferred(call); });
 }
 
-void Mbx2dHle::enter_graphics_call(
-    UserlandHleCall& call, UserlandHleRegistry::Handler handler)
+void Mbx2dHle::enter_graphics_call(UserlandHleCall& call,
+    UserlandHleRegistry::Handler handler, bool captured)
 {
     if (!renderer_lifetime_->activate()) {
         call.suspend_for_host(
@@ -241,8 +245,8 @@ void Mbx2dHle::enter_graphics_call(
                 return renderer_lifetime_->active() ||
                        GlesRendererOwner::capacity();
             },
-            [this, handler = std::move(handler)](UserlandHleCall& resumed) {
-                enter_graphics_call(resumed, handler);
+            [this, captured, handler = std::move(handler)](UserlandHleCall& resumed) {
+                enter_graphics_call(resumed, handler, captured);
             });
         return;
     }
@@ -250,8 +254,8 @@ void Mbx2dHle::enter_graphics_call(
     if (sync_lease_ && !sync_lease_->consumed) {
         const auto lease = sync_lease_;
         call.suspend_for_host([lease] { return lease->ready(); },
-            [this, handler = std::move(handler)](UserlandHleCall& resumed) {
-                enter_graphics_call(resumed, handler);
+            [this, captured, handler = std::move(handler)](UserlandHleCall& resumed) {
+                enter_graphics_call(resumed, handler, captured);
             }, lease->result ? lease->result->sequence() : 0);
         return;
     }
@@ -265,6 +269,13 @@ void Mbx2dHle::enter_graphics_call(
     if (drawing) {
         const auto context_api = symbol.starts_with("_mbx2DCtx") ||
                                  symbol.starts_with("_mbx3DCtx");
+        // A suspended draw retains its first snapshot under the lease.
+        // Later guest setters belong to the next draw.
+        if (!captured && !context_api && guest_ && guest_->data &&
+            !guest_->snapshot(call.memory(), *this)) {
+            call.set_return(mbx_failure);
+            return;
+        }
         const auto* state = select_state(call, context_api);
         const auto destination = state ? resolve(state->destination)
                                        : std::nullopt;
@@ -284,7 +295,7 @@ void Mbx2dHle::enter_graphics_call(
                 [this, lease, handler = std::move(handler)](
                     UserlandHleCall& resumed) {
                     lease->consume();
-                    enter_graphics_call(resumed, handler);
+                    enter_graphics_call(resumed, handler, true);
                 }, dependency->sequence());
             return;
         }
@@ -299,6 +310,13 @@ Mbx2dHle::~Mbx2dHle()
 }
 
 void Mbx2dHle::reset()
+{
+    reset_renderer();
+    if (guest_)
+        guest_.emplace();
+}
+
+void Mbx2dHle::reset_renderer()
 {
     cancel_pending_work();
     sync_lease_.reset();
@@ -318,7 +336,7 @@ void Mbx2dHle::reset()
     deferred_trace_count_ = 0;
 }
 
-void Mbx2dHle::inherit_state(const Mbx2dHle& parent)
+void Mbx2dHle::inherit_state(const Mbx2dHle& parent, AddressSpace& memory)
 {
     cancel_pending_work();
     sync_lease_.reset();
@@ -334,6 +352,11 @@ void Mbx2dHle::inherit_state(const Mbx2dHle& parent)
     next_surface_ = parent.next_surface_;
     framebuffer_surface_ = parent.framebuffer_surface_;
     state_ = parent.state_;
+    guest_ = parent.guest_;
+    // Observe the inherited mapping before the child may replace its
+    // address. An already invalid parent mapping stays invalid.
+    if (guest_ && guest_->mapping.valid())
+        guest_->mapping = memory.observe_mapping(guest_->data, AddressSpace::page_size);
     initialized_ = parent.initialized_;
     deferred_trace_count_ = parent.deferred_trace_count_;
     for (auto& [handle, surface] : surfaces_) {
@@ -418,17 +441,23 @@ void Mbx2dHle::bind_surface(
     const auto first = context_api ? 1U : 0U;
     const auto handle = call.argument(first);
     auto& binding = source ? state->source : state->destination;
-    if (handle == 0) {
-        binding.reset();
-        call.set_return(mbx_success);
-        return;
-    }
-    if (!surfaces_.contains(handle)) {
+    if (handle && !surfaces_.contains(handle)) {
         call.set_return(mbx_failure);
         return;
     }
-    binding = Binding { handle, call.argument(first + 1U),
-        call.argument(first + 2U), call.argument(first + 3U) };
+    if (!context_api && source && guest_ && guest_->data) {
+        if (!guest_->host_override(call, GuestFrontend::Field::Source)) {
+            call.set_return(mbx_failure);
+            return;
+        }
+        if (handle)
+            guest_->cache_source(call.memory(), handle, true);
+    }
+    if (handle)
+        binding = Binding { handle, call.argument(first + 1U),
+            call.argument(first + 2U), call.argument(first + 3U) };
+    else
+        binding.reset();
     call.set_return(mbx_success);
 }
 
@@ -456,35 +485,16 @@ void Mbx2dHle::set_blend_equation(
         return;
     }
     const auto first = context_api ? 1U : 0U;
-    const auto source = call.argument(first);
-    const auto destination = call.argument(first + 1U);
-    if (complex) {
-        const auto operation = call.argument(first + 2U);
-        const auto alpha = static_cast<std::uint8_t>(call.argument(first + 3U));
-        if ((source & mbx2d_abi::complex_source_factor_mask) == 0 ||
-            (destination & mbx2d_abi::complex_destination_factor_mask) == 0 ||
-            (operation & mbx2d_abi::complex_operation_mask) == 0) {
-            call.set_return(mbx_failure);
-            return;
-        }
-        state->blend =
-            BlendState { source, destination, operation, alpha, true };
-        call.set_return(mbx_success);
-        return;
-    }
-
-    const auto source_is_extended =
-        (source & mbx2d_abi::simple_source_factor_mask) ==
-        mbx2d_abi::simple_source_factor_mask;
-    const auto destination_is_extended =
-        (destination & mbx2d_abi::simple_destination_factor_mask) ==
-        mbx2d_abi::simple_destination_factor_mask;
-    if (source_is_extended != destination_is_extended) {
+    const BlendState blend { call.argument(first), call.argument(first + 1U),
+        complex ? call.argument(first + 2U) : 0U,
+        static_cast<std::uint8_t>(call.argument(first + (complex ? 3U : 2U))),
+        complex };
+    if (!blend.valid() || (!context_api && guest_ &&
+            !guest_->host_override(call, GuestFrontend::Field::Blend))) {
         call.set_return(mbx_failure);
         return;
     }
-    state->blend = BlendState { source, destination, 0,
-        static_cast<std::uint8_t>(call.argument(first + 2U)), false };
+    state->blend = blend;
     call.set_return(mbx_success);
 }
 
@@ -523,6 +533,11 @@ void Mbx2dHle::set_feature(
     const auto feature = call.argument(context_api ? 1U : 0U);
     if (feature != mbx2d_abi::feature_blend &&
         feature != mbx2d_abi::feature_rotation) {
+        call.set_return(mbx_failure);
+        return;
+    }
+    if (!context_api && guest_ && feature == mbx2d_abi::feature_blend &&
+        !guest_->host_override(call, GuestFrontend::Field::BlendFeature)) {
         call.set_return(mbx_failure);
         return;
     }

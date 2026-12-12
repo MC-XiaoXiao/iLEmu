@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -121,6 +122,12 @@ public:
     // zero, just like native Darwin callback registrations.
     [[nodiscard]] bool continue_deferred_guest_callback(std::uint32_t address,
         Continuation setup, Continuation completion = { });
+    // Redirect exact ARM bridge entries to a position-independent guest
+    // image. Each export starts with an (entry, fallback SVC) offset pair
+    // in the image directory. Returns the adjacent private data page.
+    [[nodiscard]] std::optional<std::uint32_t> install_arm_frontend(
+        std::span<const std::string_view> symbols,
+        std::span<const std::uint8_t> image, std::span<const std::byte> initial);
     // Verify the firmware at the intercepted entry before installing an ARMv7
     // argument gate. Calls outside the inclusive range stay in the guest.
     [[nodiscard]] bool guard_unsigned_argument(

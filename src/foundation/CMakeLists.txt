@@ -96,6 +96,7 @@ add_library(ilemu_foundation STATIC
     userland_hle_pending.cpp
     userland_hle.cpp
     userland_hle_guard.cpp
+    userland_hle_frontend.cpp
     virtual_clock.cpp)
 add_library(iLEmu::foundation ALIAS ilemu_foundation)
 add_dependencies(ilemu_foundation ilemu_build_info)

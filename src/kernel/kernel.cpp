@@ -3932,7 +3932,7 @@ void CompatibilityKernel::inherit_process_state(
         opengles_hle_.inherit_state(
             parent.opengles_hle_, parent.process_.pid, child_pid,
             parent_processor);
-        mbx2d_hle_.inherit_state(parent.mbx2d_hle_);
+        mbx2d_hle_.inherit_state(parent.mbx2d_hle_, memory_);
         mobile_framebuffer_hle_.inherit_state(parent.mobile_framebuffer_hle_);
     }
     guest_working_directory_ = parent.working_directory(parent_processor);

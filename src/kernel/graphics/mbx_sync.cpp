@@ -183,13 +183,17 @@ void Mbx2dHle::await_submission(UserlandHleCall& call,
         [this, result, lease, plan](UserlandHleCall& resumed) {
             const auto terminate = plan->kind == SubmissionKind::Terminate;
             const auto same_owner = plan->owner == renderer_owner_;
-            const auto success = result->succeeded() && same_owner &&
-                                 (terminate ||
-                                     submission_destination_live(resumed, *plan));
+            bool success = result->succeeded() && same_owner &&
+                           (terminate || submission_destination_live(resumed, *plan));
             lease->consume();
-            if (same_owner && terminate)
-                reset();
-            else if (success) {
+            if (same_owner && terminate) {
+                // Terminate releases the renderer, not the guest image.
+                // Keep installed branches and retire cached handles before
+                // the next Initialize can reuse their numeric values.
+                if (guest_ && guest_->data && !guest_->clear(resumed))
+                    success = false;
+                reset_renderer();
+            } else if (success) {
                 submit_destination(resumed, plan->context_api);
                 if (plan->kind == SubmissionKind::Swap && display_ &&
                     (!presentation_tracker_ ||
