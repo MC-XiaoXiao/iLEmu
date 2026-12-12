@@ -164,8 +164,14 @@ namespace {
         if (finger) {
             // The native finger factory supplies the same quality orientation
             // and contact radius defaults as IOHIDFamily's finger reports.
+            // Legacy GraphicsServices uses the finger identity as a reusable
+            // path slot. Keep the monotonic contact lifetime inside the HID
+            // queue and expose the slot for the duration of this contact.
+            const auto identity = digitizer_abi <= DarwinGeneration::Ios4
+                ? finger->index
+                : finger->identity;
             const std::array<std::uint32_t, 10> arguments {
-                finger->identity, mask, x, y, 0U, pressure, 0U,
+                identity, mask, x, y, 0U, pressure, 0U,
                 active ? 1U : 0U, active ? 1U : 0U,
                 Profile::display_integrated };
             static_cast<void>(call.memory().copy_in(
