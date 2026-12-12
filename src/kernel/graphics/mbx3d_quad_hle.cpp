@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "foundation/address_space.hpp"
@@ -61,16 +62,27 @@ namespace {
                           7U * sizeof(std::uint32_t)) {
             return std::nullopt;
         }
+        // Preserve the original per-vertex read order across a page boundary.
+        std::array<std::uint32_t, 8> words;
+        const auto packed = std::endian::native == std::endian::little &&
+            address % AddressSpace::page_size <=
+                AddressSpace::page_size - sizeof(words) &&
+            memory.accessible(address, sizeof(words), MemoryPermission::Read) &&
+            memory.copy_out(address, std::as_writable_bytes(std::span { words }));
         std::array<Point, 4> result { };
         for (std::size_t vertex = 0; vertex < result.size(); ++vertex) {
-            const auto x = memory.read32(
-                address + static_cast<std::uint32_t>(vertex * 8U));
-            const auto y = memory.read32(
-                address + static_cast<std::uint32_t>(vertex * 8U + 4U));
-            if (!x || !y)
-                return std::nullopt;
-            result[vertex] = { std::bit_cast<float>(*x),
-                std::bit_cast<float>(*y) };
+            if (!packed) {
+                const auto x = memory.read32(
+                    address + static_cast<std::uint32_t>(vertex * 8U));
+                const auto y = memory.read32(
+                    address + static_cast<std::uint32_t>(vertex * 8U + 4U));
+                if (!x || !y)
+                    return std::nullopt;
+                words[vertex * 2U] = *x;
+                words[vertex * 2U + 1U] = *y;
+            }
+            result[vertex] = { std::bit_cast<float>(words[vertex * 2U]),
+                std::bit_cast<float>(words[vertex * 2U + 1U]) };
             if (!std::isfinite(result[vertex].x) ||
                 !std::isfinite(result[vertex].y)) {
                 return std::nullopt;
