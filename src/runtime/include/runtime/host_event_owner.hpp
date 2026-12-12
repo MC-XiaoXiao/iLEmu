@@ -360,6 +360,9 @@ class HostEventOwner {
 
 public:
     bool stop_requested() const noexcept { return state_->stopping.load(); }
+    // The control pipe and window are independent wait sources. Wake the
+    // owner to collect newly queued input before notifying the guest.
+    void notify_display_input() { state_->wake_owner(); }
     std::unique_ptr<DisplayPresenter> wrap_display(std::unique_ptr<DisplayPresenter> real)
     {
         return std::make_unique<Display>(state_, std::move(real));
