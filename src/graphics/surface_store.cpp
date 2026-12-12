@@ -10,7 +10,6 @@
 #include "graphics/gles_work_completion.hpp"
 
 #include <algorithm>
-
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -19,6 +18,10 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+#include <arm_neon.h>
+#endif
 
 #include "foundation/address_space.hpp"
 #include "graphics/core_surface_abi.hpp"
@@ -64,6 +67,48 @@ namespace {
                (static_cast<std::uint32_t>(green) << 8U) | blue;
     }
 
+    void decode_yuv_row(
+        const std::byte* source, std::span<std::uint32_t> pixels, bool uyvy)
+    {
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+        // Split each coefficient into a multiple of 256 and a remainder.
+        // This keeps the residuals in signed 16-bit lanes and preserves
+        // the single rounding step in decode_yuv.
+        while (pixels.size() >= 8) {
+            const auto data =
+                vld2_u8(reinterpret_cast<const std::uint8_t*>(source));
+            const auto y = vreinterpretq_s16_u16(
+                vmovl_u8(vqsub_u8(data.val[uyvy ? 1 : 0], vdup_n_u8(16))));
+            const auto uv = data.val[uyvy ? 0 : 1];
+            const auto u = vreinterpretq_s16_u16(
+                vsubl_u8(vtrn1_u8(uv, uv), vdup_n_u8(128)));
+            const auto v = vreinterpretq_s16_u16(
+                vsubl_u8(vtrn2_u8(uv, uv), vdup_n_u8(128)));
+            const auto luma = vmulq_n_s16(y, 42);
+            const auto red =
+                vrsraq_n_s16(vaddq_s16(y, v), vmlaq_n_s16(luma, v, 153), 8);
+            const auto green = vrsraq_n_s16(vsubq_s16(y, v),
+                vmlaq_n_s16(vmlsq_n_s16(luma, u, 100), v, 48), 8);
+            const auto blue = vrsraq_n_s16(
+                vaddq_s16(y, vaddq_s16(u, u)), vmlaq_n_s16(luma, u, 4), 8);
+            const uint8x8x4_t colors { { vqmovun_s16(blue), vqmovun_s16(green),
+                vqmovun_s16(red), vdup_n_u8(255) } };
+            vst4_u8(reinterpret_cast<std::uint8_t*>(pixels.data()), colors);
+            source += 16;
+            pixels = pixels.subspan(8);
+        }
+#endif
+        for (std::size_t x = 0; x < pixels.size(); x += 2U) {
+            const auto* pair = source + x * 2U;
+            const auto y0 = std::to_integer<std::uint8_t>(pair[uyvy ? 1 : 0]);
+            const auto y1 = std::to_integer<std::uint8_t>(pair[uyvy ? 3 : 2]);
+            const auto u = std::to_integer<std::uint8_t>(pair[uyvy ? 0 : 1]);
+            const auto v = std::to_integer<std::uint8_t>(pair[uyvy ? 2 : 3]);
+            pixels[x] = decode_yuv(y0, u, v);
+            pixels[x + 1U] = decode_yuv(y1, u, v);
+        }
+    }
+
     std::uint32_t decode_32bit_pixel(
         std::uint32_t pixel_format, const std::byte* source)
     {
@@ -106,6 +151,56 @@ namespace {
             clamp_channel(
                 ((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128),
         };
+    }
+
+    void encode_yuv_row(std::span<const std::uint32_t> source,
+        std::span<std::byte> row, bool uyvy)
+    {
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+        // Limited-range BT.601. Bias chroma before subtracting so all lanes
+        // stay unsigned. Round each U/V before averaging adjacent pixels.
+        while (source.size() >= 8) {
+            const auto bgra =
+                vld4_u8(reinterpret_cast<const std::uint8_t*>(source.data()));
+            const auto blue = bgra.val[0];
+            const auto green = bgra.val[1];
+            const auto red = bgra.val[2];
+            auto y = vmlal_u8(vdupq_n_u16(16 * 256 + 128), red, vdup_n_u8(66));
+            y = vmlal_u8(y, green, vdup_n_u8(129));
+            y = vmlal_u8(y, blue, vdup_n_u8(25));
+            auto u =
+                vmlal_u8(vdupq_n_u16(128 * 256 + 128), blue, vdup_n_u8(112));
+            u = vmlsl_u8(u, red, vdup_n_u8(38));
+            u = vmlsl_u8(u, green, vdup_n_u8(74));
+            auto v =
+                vmlal_u8(vdupq_n_u16(128 * 256 + 128), red, vdup_n_u8(112));
+            v = vmlsl_u8(v, green, vdup_n_u8(94));
+            v = vmlsl_u8(v, blue, vdup_n_u8(18));
+            const auto chroma =
+                vcombine_u8(vshrn_n_u16(u, 8), vshrn_n_u16(v, 8));
+            const auto pairs = vrshrn_n_u16(vpaddlq_u8(chroma), 1);
+            uint8x8x2_t packed;
+            packed.val[uyvy ? 1 : 0] = vshrn_n_u16(y, 8);
+            packed.val[uyvy ? 0 : 1] =
+                vzip1_u8(pairs, vext_u8(pairs, pairs, 4));
+            vst2_u8(reinterpret_cast<std::uint8_t*>(row.data()), packed);
+            source = source.subspan(8);
+            row = row.subspan(16);
+        }
+#endif
+        for (std::size_t x = 0; x < source.size(); x += 2U) {
+            const auto first = encode_yuv(source[x]);
+            const auto second = encode_yuv(source[x + 1U]);
+            const auto u = static_cast<std::uint8_t>(
+                (static_cast<std::uint32_t>(first.u) + second.u + 1U) / 2U);
+            const auto v = static_cast<std::uint8_t>(
+                (static_cast<std::uint32_t>(first.v) + second.v + 1U) / 2U);
+            auto* pair = row.data() + x * 2U;
+            pair[uyvy ? 1 : 0] = static_cast<std::byte>(first.y);
+            pair[uyvy ? 3 : 2] = static_cast<std::byte>(second.y);
+            pair[uyvy ? 0 : 1] = static_cast<std::byte>(u);
+            pair[uyvy ? 2 : 3] = static_cast<std::byte>(v);
+        }
     }
 
     void normalize_written_ranges(
@@ -537,12 +632,14 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
             // Preserve those pixels unless the guest changed them since its
             // last import; the guest baseline records guest bytes, not the
             // merged host image.
+            auto& current = mapping->frame().pixels;
             for (std::size_t index = 0; index < pixels->size(); ++index) {
                 const auto guest = (*pixels)[index];
-                if (guest == baseline[index])
-                    (*pixels)[index] = mapping->frame().pixels[index];
+                const auto merged =
+                    guest == baseline[index] ? current[index] : guest;
                 baseline[index] = guest;
-                mapping->frame().pixels[index] = (*pixels)[index];
+                current[index] = merged;
+                (*pixels)[index] = merged;
             }
         } else {
             std::copy(pixels->begin(), pixels->end(),
@@ -594,28 +691,10 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
         if (surface_is_yuv422(backing.pixel_format)) {
             const auto row_offset =
                 static_cast<std::size_t>(y) * backing.bytes_per_row;
-            for (std::uint32_t x = 0; x < backing.width; x += 2U) {
-                const auto offset =
-                    row_offset + static_cast<std::size_t>(x) * 2U;
-                const auto first =
-                    std::to_integer<std::uint8_t>((*source)[offset]);
-                const auto second =
-                    std::to_integer<std::uint8_t>((*source)[offset + 1U]);
-                const auto third =
-                    std::to_integer<std::uint8_t>((*source)[offset + 2U]);
-                const auto fourth =
-                    std::to_integer<std::uint8_t>((*source)[offset + 3U]);
-                const auto packed_uyvy =
-                    backing.pixel_format == surface_pixel_format_2vuy;
-                const auto y0 = packed_uyvy ? second : first;
-                const auto u = packed_uyvy ? first : second;
-                const auto y1 = packed_uyvy ? fourth : third;
-                const auto v = packed_uyvy ? third : fourth;
-                const auto destination =
-                    static_cast<std::size_t>(y) * backing.width + x;
-                pixels[destination] = decode_yuv(y0, u, v);
-                pixels[destination + 1U] = decode_yuv(y1, u, v);
-            }
+            auto destination = std::span { pixels }.subspan(
+                static_cast<std::size_t>(y) * backing.width, backing.width);
+            decode_yuv_row(source->data() + row_offset, destination,
+                backing.pixel_format == surface_pixel_format_2vuy);
             continue;
         }
         if (packed_555) {
@@ -1160,26 +1239,8 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
         for (std::uint32_t y = 0; y < backing->height; ++y) {
             const auto source = pixels.subspan(
                 static_cast<std::size_t>(y) * backing->width, backing->width);
-            for (std::uint32_t x = 0; x < backing->width; x += 2U) {
-                const auto first = encode_yuv(source[x]);
-                const auto second = encode_yuv(source[x + 1U]);
-                const auto u = static_cast<std::uint8_t>(
-                    (static_cast<std::uint32_t>(first.u) + second.u + 1U) / 2U);
-                const auto v = static_cast<std::uint8_t>(
-                    (static_cast<std::uint32_t>(first.v) + second.v + 1U) / 2U);
-                const auto offset = static_cast<std::size_t>(x) * 2U;
-                if (backing->pixel_format == surface_pixel_format_2vuy) {
-                    row[offset] = static_cast<std::byte>(u);
-                    row[offset + 1U] = static_cast<std::byte>(first.y);
-                    row[offset + 2U] = static_cast<std::byte>(v);
-                    row[offset + 3U] = static_cast<std::byte>(second.y);
-                } else {
-                    row[offset] = static_cast<std::byte>(first.y);
-                    row[offset + 1U] = static_cast<std::byte>(u);
-                    row[offset + 2U] = static_cast<std::byte>(second.y);
-                    row[offset + 3U] = static_cast<std::byte>(v);
-                }
-            }
+            encode_yuv_row(source, row,
+                backing->pixel_format == surface_pixel_format_2vuy);
             const auto destination = backing->base + y * backing->bytes_per_row;
             if (!memory.copy_in(destination, row))
                 return false;
@@ -1233,27 +1294,36 @@ bool SurfaceStore::transfer_scaled(AddressSpace& memory,
     const auto source_pixels = read_argb(memory, source_id);
     if (!source_pixels)
         return false;
+    if (source->width == destination->width &&
+        source->height == destination->height)
+        return write_argb(memory, destination_id, *source_pixels);
     const auto destination_count =
         static_cast<std::uint64_t>(destination->width) * destination->height;
     if (destination_count > std::numeric_limits<std::size_t>::max())
         return false;
     std::vector<std::uint32_t> scaled(
         static_cast<std::size_t>(destination_count));
+
+    const auto sample = [](std::uint32_t pixel, std::uint32_t input,
+                            std::uint32_t output) {
+        const auto center =
+            (static_cast<std::uint64_t>(pixel) * 2U + 1U) * input;
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            center / (static_cast<std::uint64_t>(output) * 2U), input - 1U));
+    };
+    // Each row uses the same horizontal samples. Store the indices in the
+    // last row, where each index is overwritten only after its final use.
+    auto columns = std::span { scaled }.last(destination->width);
+    for (std::uint32_t x = 0; x < destination->width; ++x)
+        columns[x] = sample(x, source->width, destination->width);
     for (std::uint32_t y = 0; y < destination->height; ++y) {
-        const auto source_y = std::min<std::uint64_t>(
-            (static_cast<std::uint64_t>(y) * 2U + 1U) * source->height /
-                (static_cast<std::uint64_t>(destination->height) * 2U),
-            source->height - 1U);
-        for (std::uint32_t x = 0; x < destination->width; ++x) {
-            const auto source_x = std::min<std::uint64_t>(
-                (static_cast<std::uint64_t>(x) * 2U + 1U) * source->width /
-                    (static_cast<std::uint64_t>(destination->width) * 2U),
-                source->width - 1U);
-            scaled[static_cast<std::size_t>(y) * destination->width + x] =
-                (*source_pixels)[static_cast<std::size_t>(source_y) *
-                                     source->width +
-                                 static_cast<std::size_t>(source_x)];
-        }
+        const auto source_y = sample(y, source->height, destination->height);
+        const auto* row = source_pixels->data() +
+                          static_cast<std::size_t>(source_y) * source->width;
+        auto* target =
+            scaled.data() + static_cast<std::size_t>(y) * destination->width;
+        for (std::uint32_t x = 0; x < destination->width; ++x)
+            target[x] = row[columns[x]];
     }
     return write_argb(memory, destination_id, scaled);
 }
@@ -1303,6 +1373,12 @@ bool SurfaceStore::update_guest_snapshot(const Backing& backing,
         return false;
     std::lock_guard sync_lock { sync_state->mutex };
     auto& snapshot = sync_state->guest_pixel_snapshot;
+    const bool packed =
+        encode_pixels && surface_is_packed_555(backing.pixel_format);
+    if (!packed && pixels.size() == pixel_count) {
+        snapshot.assign(pixels.begin(), pixels.end());
+        return true;
+    }
     if (snapshot.size() != pixel_count) {
         if (pixels.size() != pixel_count)
             return false;
@@ -1315,7 +1391,7 @@ bool SurfaceStore::update_guest_snapshot(const Backing& backing,
                 backing.width) +
             static_cast<std::uint32_t>(rectangle.x);
         const auto source = static_cast<std::size_t>(row) * rectangle.width;
-        if (encode_pixels && surface_is_packed_555(backing.pixel_format)) {
+        if (packed) {
             for (std::size_t x = 0; x < rectangle.width; ++x)
                 snapshot[offset + x] = surface_decode_packed_555(
                     backing.pixel_format, surface_encode_packed_555(
