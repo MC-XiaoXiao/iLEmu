@@ -359,10 +359,10 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     std::optional<bool> activated, LockdownCapabilities lockdown_capabilities,
     std::optional<DarwinConfiguration> configuration,
     std::shared_ptr<DisplayState> display,
-    UserlandHleRegistry::InstructionFetchPolicy instruction_fetch_policy)
+    UserlandHleRegistry::RoutinePolicy routine_policy)
     : CompatibilityKernel { memory, output, std::move(rootfs),
         std::move(device), activated, lockdown_capabilities,
-        std::move(configuration), std::move(display), nullptr, instruction_fetch_policy }
+        std::move(configuration), std::move(display), nullptr, routine_policy }
 {
 }
 
@@ -371,7 +371,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory,
     LockdownCapabilities lockdown_capabilities)
     : CompatibilityKernel { memory, parent.output_, parent.rootfs_,
         parent.device_model_, activated, lockdown_capabilities, std::nullopt,
-        parent.display_state_, &parent, parent.userland_hle_.instruction_fetch_policy() }
+        parent.display_state_, &parent, parent.userland_hle_.routine_policy() }
 {
 }
 
@@ -381,7 +381,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     std::optional<DarwinConfiguration> configuration,
     std::shared_ptr<DisplayState> display,
     const CompatibilityKernel* parent,
-    UserlandHleRegistry::InstructionFetchPolicy instruction_fetch_policy)
+    UserlandHleRegistry::RoutinePolicy routine_policy)
     : memory_ { memory }
     , output_ { output }
     , rootfs_ { std::move(rootfs) }
@@ -402,7 +402,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                               : std::make_shared<AudioService>(rootfs_) }
     , ringer_switch_state_ { parent ? parent->ringer_switch_state_
                                     : std::make_shared<RingerSwitchState>() }
-    , userland_hle_ { memory_, output_, instruction_fetch_policy }
+    , userland_hle_ { memory_, output_, routine_policy }
     , hid_event_system_hle_ { userland_hle_,
           [this] { return ringer_switch_state_->active(); } }
     , iokit_method_hle_ { userland_hle_ }

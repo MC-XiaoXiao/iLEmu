@@ -189,8 +189,8 @@ public:
         LockdownCapabilities lockdown_capabilities = { },
         std::optional<DarwinConfiguration> configuration = std::nullopt,
         std::shared_ptr<DisplayState> display = { },
-        UserlandHleRegistry::InstructionFetchPolicy instruction_fetch_policy =
-            UserlandHleRegistry::InstructionFetchPolicy::Overlay);
+        UserlandHleRegistry::RoutinePolicy routine_policy =
+            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration);
 
     // A child joins the existing boot's device namespace; it does not boot
     // another filesystem, display or audio service before inheriting it.
@@ -657,7 +657,7 @@ private:
         std::optional<DarwinConfiguration> configuration,
         std::shared_ptr<DisplayState> display,
         const CompatibilityKernel* parent,
-        UserlandHleRegistry::InstructionFetchPolicy instruction_fetch_policy);
+        UserlandHleRegistry::RoutinePolicy routine_policy);
 
     friend class BsdDispatchTable;
     friend class MachDispatchTable;

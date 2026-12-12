@@ -1472,8 +1472,8 @@ void EmulatorSession::run()
     initial->kernel = std::make_unique<CompatibilityKernel>(*initial->memory,
         output, rootfs, device, activation_override, lockdown_capabilities,
         darwin_configuration, std::move(display_state),
-        native_a32 ? UserlandHleRegistry::InstructionFetchPolicy::OriginalForOptimizations
-                   : UserlandHleRegistry::InstructionFetchPolicy::Overlay);
+        native_a32 ? UserlandHleRegistry::RoutinePolicy::PreferFirmware
+                   : UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration);
     if (device.keybag.apple_key_store_available) {
         const auto canonical_rootfs = std::filesystem::canonical(rootfs);
         const auto device_state = canonical_rootfs.parent_path() /

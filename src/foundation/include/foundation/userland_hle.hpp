@@ -183,14 +183,17 @@ public:
     using Handler = std::function<void(UserlandHleCall&)>;
 
     enum class SymbolLookup { Image, ImageAndCacheLocals };
-    enum class EntryPatch { Memory, InstructionFetch, InstructionFetchOptimization };
-    enum class InstructionFetchPolicy { Overlay, OriginalForOptimizations };
+    enum class EntryPatch { Memory, InstructionFetch };
+    // A device bridge remains active on either backend. Acceleration is
+    // optional regardless of how the entry point would be patched.
+    enum class RoutineKind { Bridge, Acceleration };
+    enum class RoutinePolicy { AllowHostAcceleration, PreferFirmware };
 
     UserlandHleRegistry(AddressSpace& memory, Output& output,
-        InstructionFetchPolicy instruction_fetch_policy = InstructionFetchPolicy::Overlay);
-    [[nodiscard]] InstructionFetchPolicy instruction_fetch_policy() const noexcept
+        RoutinePolicy routine_policy = RoutinePolicy::AllowHostAcceleration);
+    [[nodiscard]] RoutinePolicy routine_policy() const noexcept
     {
-        return instruction_fetch_policy_;
+        return routine_policy_;
     }
 
     // Cache-local routines require explicit opt-in: discovering more symbols
@@ -198,18 +201,20 @@ public:
     // modules). Exact registrations take precedence over prefix registrations.
     void register_function(std::string image_suffix, std::string symbol,
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
-        EntryPatch patch = EntryPatch::Memory);
+        EntryPatch patch = EntryPatch::Memory,
+        RoutineKind kind = RoutineKind::Bridge);
     // Sites in one routine share a handler and a stable symbol-based rule key.
     // Locate each implementation within the symbol's Thumb instructions, then
     // verify it again before installing its instruction-fetch overlay.
     void register_thumb_instructions(std::string image_suffix,
         std::string symbol, std::vector<FirmwareRoutine> sites,
-        Handler handler, EntryPatch patch = EntryPatch::InstructionFetch);
+        Handler handler, RoutineKind kind = RoutineKind::Bridge);
     void register_call_gate(std::string image_suffix,
         std::function<void(UserlandHleCall&, Handler)> gate);
     void register_prefix(std::string image_suffix, std::string symbol_prefix,
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
-        EntryPatch patch = EntryPatch::Memory);
+        EntryPatch patch = EntryPatch::Memory,
+        RoutineKind kind = RoutineKind::Bridge);
     // Resolve a defined guest function for call_guest_function without patching
     // its entry point. This is for adapters that compose existing firmware
     // logic.
@@ -348,6 +353,7 @@ private:
         Handler handler;
         SymbolLookup lookup { SymbolLookup::Image };
         EntryPatch patch { EntryPatch::Memory };
+        RoutineKind kind { RoutineKind::Bridge };
         std::vector<FirmwareRoutine> thumb_instructions { };
         std::function<bool(const MachOImage&)> matches_image { };
     };
@@ -562,7 +568,7 @@ private:
 
     AddressSpace& memory_;
     Output& output_;
-    const InstructionFetchPolicy instruction_fetch_policy_;
+    const RoutinePolicy routine_policy_;
     std::vector<Registration> registrations_;
     std::vector<std::pair<std::string, std::string>> guest_functions_;
     std::vector<std::pair<std::string, std::string>> guest_data_symbols_;

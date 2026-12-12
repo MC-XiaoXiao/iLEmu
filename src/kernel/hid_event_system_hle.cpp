@@ -421,8 +421,12 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
     if (consumer && !event) {
         event = state_->ambient_light_input.sample(
             state_->clock.now(), state_->sensors->ambient_light());
-        if (event) {
+        if (event)
             state_->note_kernel_event_transition();
+        // Native sessions run the guest constructor and serializer on every
+        // sample, including repeated values. Only the JIT can reuse a report.
+        if (event && registry_.routine_policy() ==
+                UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration) {
             sampled_lux = std::get<HidEventQueue::AmbientLight>(event->input).lux;
             // Let the firmware serialize each new reading first. Only reuse
             // the wire format it demonstrated for this open event system.
