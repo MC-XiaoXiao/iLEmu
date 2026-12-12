@@ -405,7 +405,10 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
                 }
             }
             auto* active = dynamic_cast<RunnerSession*>(session.get());
-            if (!active || active->path != runner_)
+            // Most resumptions use the identical spelling. Only parse path
+            // components for other spellings (e.g. repeated separators).
+            if (!active || (active->path.native() != runner_.native() &&
+                               active->path != runner_))
                 throw std::runtime_error("native-a32 runner changed for an active address space");
             if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
                 return stopped(reason, thread.registers[15]);
