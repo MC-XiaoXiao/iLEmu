@@ -1067,9 +1067,19 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
         });
     registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionCopyMobileSubscriberCountryCode",
-        [offline_transport](UserlandHleCall& call) {
+        [offline_transport, version](UserlandHleCall& call) {
             if (!offline_transport || !call.argument(1) || !call.argument(2)) {
                 call.resume_original();
+                return;
+            }
+            // SpringBoard on 3.x and 4.x treats a failed locale lookup as a lost
+            // CommCenter connection. Each recovery refreshes the call UI,
+            // wakes the display and repeats the same lookup. An offline
+            // subscriber has no country code, but the query succeeded.
+            if ((version == DarwinGeneration::IphoneOs3 ||
+                    version == DarwinGeneration::Ios4) &&
+                call.image_loaded(springboard_image)) {
+                return_empty_server_string(call, offline_transport);
                 return;
             }
             return_server_failure(call, call.argument(0), call.argument(2),
