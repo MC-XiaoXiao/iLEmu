@@ -3832,14 +3832,15 @@ void CompatibilityKernel::service_shared_devices(std::uint64_t deadline)
     if (shared_state_->fsevents.service(deadline))
         shared_state_->note_kernel_event_transition();
     std::optional<std::vector<std::uint32_t>> console_pixels;
-    std::optional<std::uint8_t> backlight_level;
+    std::optional<PanelBacklight::Update> backlight;
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         const auto backlight_deadline =
             shared_state_->panel_backlight.next_deadline();
         if (backlight_deadline && *backlight_deadline <= deadline) {
-            backlight_level = shared_state_->panel_backlight.advance(deadline,
-                iokit_abi::display_vsync::period_absolute_time);
+            backlight = shared_state_->panel_backlight.advance(deadline,
+                shared_state_->display_period_ns,
+                display_state_->submitted_backlight_level());
             shared_state_->note_kernel_event_transition();
         }
         const auto console_deadline = shared_state_->display_console.next_deadline();
@@ -3850,8 +3851,8 @@ void CompatibilityKernel::service_shared_devices(std::uint64_t deadline)
         if (console_deadline != shared_state_->display_console.next_deadline())
             shared_state_->note_kernel_event_transition();
     }
-    if (backlight_level)
-        display_state_->set_backlight_level(*backlight_level);
+    if (backlight)
+        display_state_->set_backlight_level(backlight->level, backlight->defer_refresh);
     if (console_pixels) {
         // Console pixels have kernel ownership. Retire an exited client's
         // scanout identity before presenting through the usual host boundary.

@@ -184,25 +184,46 @@ void apply_display_backlight(
     }
 }
 
-void DisplayState::set_backlight_level(std::uint8_t level)
+DisplayFrame DisplayState::presentation_frame_locked()
+{
+    DisplayFrame frame;
+    if (powered_on_ && host_surface_) {
+        frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
+            { }, host_surface_, surface_reader_,
+            content_owner_process_id_ };
+    } else {
+        frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
+            visible_pixels(pixels_, powered_on_), { }, { },
+            content_owner_process_id_ };
+    }
+    frame.orientation = content_orientation_;
+    frame.backlight_level = backlight_level_;
+    if (frame.host_surface)
+        frame.presentation_lease = surface_presentation_lease_;
+    submitted_backlight_level_.store(backlight_level_, std::memory_order_relaxed);
+    return frame;
+}
+
+void DisplayState::set_backlight_level(std::uint8_t level, bool defer_refresh)
 {
     Presenter presenter;
+    DisplayFrame frame;
     {
         std::lock_guard lock { mutex_ };
-        if (backlight_level_ == level)
-            return;
         backlight_level_ = level;
-        if (!powered_on_)
+        if (defer_refresh || !powered_on_ || !presenter_ ||
+            level == submitted_backlight_level())
             return;
+        // A scanout that already carried this level needs no second draw.
+        // Otherwise retain the same source and CPU fallback as present(),
+        // without submitting a new Guest frame or changing its revision.
         presenter = presenter_;
-    }
-    // A panel update redraws retained content, without retiring a Guest frame
-    // or changing its content revision and submission statistics.
-    if (presenter) {
-        auto frame = capture_frame();
+        frame = presentation_frame_locked();
+        frame.nominal_period = nominal_period_;
         frame.panel_refresh = true;
-        presenter(std::move(frame));
     }
+    attach_presentation_leases(frame);
+    presenter(std::move(frame));
 }
 
 std::uint8_t DisplayState::backlight_level() const
@@ -225,19 +246,7 @@ void DisplayState::set_powered_on(bool powered_on)
         presenter = presenter_;
         if (!presenter)
             return;
-        if (powered_on_ && host_surface_) {
-            frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
-                { }, host_surface_, surface_reader_,
-                content_owner_process_id_ };
-        } else {
-            frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
-                visible_pixels(pixels_, powered_on_), { }, { },
-                content_owner_process_id_ };
-        }
-        frame.orientation = content_orientation_;
-        frame.backlight_level = backlight_level_;
-        if (frame.host_surface)
-            frame.presentation_lease = surface_presentation_lease_;
+        frame = presentation_frame_locked();
     }
     attach_presentation_leases(frame);
     const PerformanceLatencyScope latency { PerfLatencyKind::DisplayPresent };
@@ -287,19 +296,7 @@ void DisplayState::present(std::uint32_t owner_process_id)
         presenter = presenter_;
         if (!presenter)
             return;
-        if (powered_on_ && host_surface_) {
-            frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
-                { }, host_surface_, surface_reader_,
-                content_owner_process_id_ };
-        } else {
-            frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
-                visible_pixels(pixels_, powered_on_), { }, { },
-                content_owner_process_id_ };
-        }
-        frame.orientation = content_orientation_;
-        frame.backlight_level = backlight_level_;
-        if (frame.host_surface)
-            frame.presentation_lease = surface_presentation_lease_;
+        frame = presentation_frame_locked();
         if (powered_on_)
             frame.nominal_period = nominal_period_;
     }
@@ -340,10 +337,7 @@ bool DisplayState::clear_if_owner(std::uint32_t owner_process_id)
         presenter = presenter_;
         if (!presenter)
             return true;
-        frame = DisplayFrame { geometry_.width, geometry_.height, sequence_,
-            pixels_ };
-        frame.orientation = DisplayOrientation::Portrait;
-        frame.backlight_level = backlight_level_;
+        frame = presentation_frame_locked();
     }
     attach_presentation_leases(frame);
     const PerformanceLatencyScope latency { PerfLatencyKind::DisplayPresent };

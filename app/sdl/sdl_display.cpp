@@ -920,7 +920,8 @@ struct SdlDisplay::Impl {
                 lock.lock();
                 cpu_presentation_active = false;
                 std::uint64_t depth { };
-                const auto frame_sequence = pending.frame.sequence;
+                const auto frame_sequence =
+                    pending.frame.panel_refresh ? 0U : pending.frame.sequence;
                 const auto frame_submitted_at = pending.frame.submitted_at;
                 if (pending.queued) {
                     release_frame_surface_in_use_locked(pending.frame);
