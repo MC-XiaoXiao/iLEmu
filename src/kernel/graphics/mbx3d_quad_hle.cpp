@@ -39,6 +39,34 @@ namespace {
         return std::abs(left - right) <= edge_tolerance;
     }
 
+    // An affine copy samples the entire clipped pixel box, even when both
+    // projected triangles are too small to rasterize. When every sample is
+    // clamped to a texture edge, a pixel-aligned quad can reproduce it without
+    // reading either full image back to the CPU.
+    std::optional<std::array<float, 2>> clamped_axis(float low, float high,
+        float from, float to, std::int64_t first, std::int64_t end, float size)
+    {
+        const auto extent = high - low;
+        if (end - first > 2 || !std::isfinite(extent))
+            return {};
+        const auto inverse = 1.0F / extent;
+        const auto sample = [&](std::int64_t pixel) {
+            const auto t = (static_cast<float>(pixel) + 0.5F - low) * inverse;
+            return from + t * (to - from);
+        };
+        const auto a = sample(first);
+        const auto b = sample(end - 1);
+        if (!std::isfinite(a) || !std::isfinite(b))
+            return {};
+        // Sample centers lie at 1/4 and 3/4 of a two-pixel interval.
+        // Extend past both edges so rasterizer rounding cannot move a
+        // nearest sample into the interior. A single pixel uses one edge.
+        if ((a > 0 && a < size) || (b > 0 && b < size))
+            return {};
+        return std::array {
+            a <= 0 ? -size : 2 * size, b <= 0 ? -size : 2 * size };
+    }
+
     bool triangles_share_only_diagonal(const std::array<Point, 4>& quad)
     {
         const auto side = [&](std::size_t vertex) {
@@ -627,8 +655,21 @@ try {
         source->backing->pixel_format == surface_pixel_format_bgra &&
         destination->backing->pixel_format == surface_pixel_format_bgra;
     const bool native_quad_attempted = stage == QuadStage::Software;
-    if (!cpu && stage != QuadStage::Software && ordered_geometry &&
-        host_ready && composite_mode &&
+    // Restrict the software replacement to exact nearest samples and
+    // full global alpha. Fractional blend factors can round differently.
+    std::optional<std::array<float, 2>> edge_u, edge_v;
+    if (!ordered_geometry && axis_aligned_affine && !cpu && !native_quad_attempted &&
+        host_ready && composite_mode && state.blend.global_alpha == 255 &&
+        *composite_mode != HostCompositeMode::ConstantAlphaCrossfade &&
+        source_width == source->width && source_height == source->height &&
+        (*texture)[3].x == (*texture)[0].x && (*texture)[1].y == (*texture)[0].y) {
+        edge_u = clamped_axis(left_value, right_value, (*texture)[0].x,
+            (*texture)[1].x, left, right, static_cast<float>(source->width));
+        edge_v = clamped_axis(top_value, bottom_value, (*texture)[0].y,
+            (*texture)[3].y, top, bottom, static_cast<float>(source->height));
+    }
+    if (!cpu && !native_quad_attempted && host_ready && composite_mode &&
+        (ordered_geometry || (edge_u && edge_v)) &&
         left <= std::numeric_limits<std::int32_t>::max() &&
         top <= std::numeric_limits<std::int32_t>::max() &&
         static_cast<std::uint64_t>(width) <=
@@ -636,10 +677,17 @@ try {
         static_cast<std::uint64_t>(height) <=
             std::numeric_limits<std::uint32_t>::max()) {
         std::array<HostTexturedVertex, 4> quad { };
-        for (std::size_t index = 0; index < quad.size(); ++index) {
-            quad[index] = { { (*positions)[index].x, (*positions)[index].y },
-                { (*texture)[index].x, (*texture)[index].y },
-                perspective[index] };
+        if (ordered_geometry) {
+            for (std::size_t i = 0; i < quad.size(); ++i)
+                quad[i] = { (*positions)[i], (*texture)[i], perspective[i] };
+        } else {
+            for (std::size_t i = 0; i < quad.size(); ++i) {
+                const auto x = i == 1 || i == 2;
+                const auto y = i >= 2;
+                quad[i] = { { static_cast<float>(x ? right : left),
+                                static_cast<float>(y ? bottom : top) },
+                    { (*edge_u)[x], (*edge_v)[y] }, 1.0F };
+            }
         }
         copy_quad_native(call, context_api, *source, *destination, quad,
             { static_cast<std::int32_t>(source_left),
