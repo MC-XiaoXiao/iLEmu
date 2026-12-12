@@ -355,8 +355,12 @@ void Mbx2dHle::inherit_state(const Mbx2dHle& parent, AddressSpace& memory)
     guest_ = parent.guest_;
     // Observe the inherited mapping before the child may replace its
     // address. An already invalid parent mapping stays invalid.
-    if (guest_ && guest_->mapping.valid())
-        guest_->mapping = memory.observe_mapping(guest_->data, AddressSpace::page_size);
+    if (guest_) {
+        guest_->target = {};
+        guest_->inputs = {};
+        if (guest_->mapping.valid())
+            guest_->mapping = memory.observe_mapping(guest_->data, AddressSpace::page_size);
+    }
     initialized_ = parent.initialized_;
     deferred_trace_count_ = parent.deferred_trace_count_;
     for (auto& [handle, surface] : surfaces_) {
@@ -445,8 +449,9 @@ void Mbx2dHle::bind_surface(
         call.set_return(mbx_failure);
         return;
     }
-    if (!context_api && source && guest_ && guest_->data) {
-        if (!guest_->host_override(call, GuestFrontend::Field::Source)) {
+    if (!context_api && guest_ && guest_->data && (source || guest_->extended)) {
+        if (!guest_->host_override(call, source ? GuestFrontend::Field::Source
+                                                : GuestFrontend::Field::Destination)) {
             call.set_return(mbx_failure);
             return;
         }
@@ -464,7 +469,8 @@ void Mbx2dHle::bind_surface(
 void Mbx2dHle::set_scissor(UserlandHleCall& call, bool context_api)
 {
     auto* state = select_state(call, context_api);
-    if (state == nullptr) {
+    if (!state || (!context_api && guest_ && guest_->data &&
+                      !guest_->host_override(call, GuestFrontend::Field::Scissor))) {
         call.set_return(mbx_failure);
         return;
     }
@@ -501,7 +507,8 @@ void Mbx2dHle::set_blend_equation(
 void Mbx2dHle::set_scale_factor(UserlandHleCall& call, bool context_api)
 {
     auto* state = select_state(call, context_api);
-    if (state == nullptr) {
+    if (!state || (!context_api && guest_ && guest_->extended &&
+                      !guest_->host_override(call, GuestFrontend::Field::Scale))) {
         call.set_return(mbx_failure);
         return;
     }
@@ -514,7 +521,8 @@ void Mbx2dHle::set_scale_factor(UserlandHleCall& call, bool context_api)
 void Mbx2dHle::set_rotation(UserlandHleCall& call, bool context_api)
 {
     auto* state = select_state(call, context_api);
-    if (state == nullptr) {
+    if (!state || (!context_api && guest_ && guest_->extended &&
+                      !guest_->host_override(call, GuestFrontend::Field::Rotation))) {
         call.set_return(mbx_failure);
         return;
     }
@@ -536,10 +544,15 @@ void Mbx2dHle::set_feature(
         call.set_return(mbx_failure);
         return;
     }
-    if (!context_api && guest_ && feature == mbx2d_abi::feature_blend &&
-        !guest_->host_override(call, GuestFrontend::Field::BlendFeature)) {
-        call.set_return(mbx_failure);
-        return;
+    if (!context_api && guest_) {
+        const auto field = feature == mbx2d_abi::feature_blend
+            ? GuestFrontend::Field::BlendFeature
+            : enabled ? GuestFrontend::Field::EnableRotation
+                      : GuestFrontend::Field::DisableRotation;
+        if (!guest_->host_override(call, field)) {
+            call.set_return(mbx_failure);
+            return;
+        }
     }
     if (enabled) {
         state->enabled_features.insert(feature);

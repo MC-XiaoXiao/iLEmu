@@ -17,7 +17,21 @@
 .equ active_source, 56
 .equ first_source, 60
 .equ second_source, 76
-.equ validated_handles, 92
+.equ active_destination, 92
+.equ first_destination, 96
+.equ second_destination, 112
+.equ active_scale, 128
+.equ first_scale, 132
+.equ second_scale, 140
+.equ active_rotation, 148
+.equ first_rotation, 152
+.equ second_rotation, 156
+.equ active_scissor, 160
+.equ rotation_feature, 161
+.equ first_scissor, 164
+.equ second_scissor, 180
+.equ publication_busy, 196
+.equ validated_handles, 200
 
 /* Keep these argument masks and the feature word in sync with mbx2d_abi.hpp. */
 .equ feature_blend, 0x10000000
@@ -33,11 +47,17 @@
     .word mbx_guest_blend_complex - .Lblob, .Lcomplex_fallback - .Lblob
     .word mbx_guest_enable - .Lblob, .Lenable_fallback - .Lblob
     .word mbx_guest_disable - .Lblob, .Ldisable_fallback - .Lblob
-    .word mbx_guest_set_source_surface - .Lblob, .Lsource_fallback - .Lblob
+    .word mbx_guest_source - .Lblob, .Lsource_fallback - .Lblob
+    .word mbx_guest_destination - .Lblob, .Ldestination_fallback - .Lblob
+    .word mbx_guest_scale - .Lblob, .Lscale_fallback - .Lblob
+    .word mbx_guest_rotation - .Lblob, .Lrotation_fallback - .Lblob
+    .word mbx_guest_scissor - .Lblob, .Lscissor_fallback - .Lblob
 
 .macro load_owned_data fallback
     push {r4, r5}
-    adr r4, .Lblob
+    /* The installer maps this blob at a 4 KiB page boundary. */
+    bic r4, pc, #0xff
+    bic r4, r4, #0xf00
     add r4, r4, #data_page_offset
     ldr r5, [r4, #owner_tls]
     mrc p15, 0, ip, c13, c0, 3
@@ -54,6 +74,25 @@
     cmp r5, ip, lsr #12
     bne \fallback
 .Lowned\@:
+.endm
+
+/* A nested setter must not overwrite an interrupted writer's private
+   slot. Never wait for the interrupted writer, even on a failed STREX.
+   Preserve argument registers until all fallback checks have passed. */
+.macro begin_publication fallback
+    add r5, r4, #publication_busy
+    ldrex ip, [r5]
+    cmp ip, #0
+    mov ip, #1
+    strexeq r4, ip, [r5]
+    cmpeq r4, #0
+    bne \fallback
+    sub r4, r5, #publication_busy
+.endm
+
+.macro end_publication
+    mov ip, #0
+    str ip, [r4, #publication_busy]
 .endm
 
 .macro select_inactive_slot active, first, second
@@ -86,6 +125,7 @@ mbx_guest_blend_simple:
     bne .Lsimple_fallback
 .Lsimple_arguments_valid:
     load_owned_data .Lsimple_restore_fallback
+    begin_publication .Lsimple_restore_fallback
     select_inactive_slot active_blend, first_blend, second_blend
 
     and r3, r2, #0xff
@@ -94,6 +134,7 @@ mbx_guest_blend_simple:
     str r2, [r5, #blend_complex]
     /* Publish only after the new slot has been completely written. */
     str ip, [r4, #active_blend]
+    end_publication
     return_success
 .Lsimple_restore_fallback:
     pop {r4, r5}
@@ -110,6 +151,7 @@ mbx_guest_blend_complex:
     tst r2, #complex_operation_mask
     beq .Lcomplex_fallback
     load_owned_data .Lcomplex_restore_fallback
+    begin_publication .Lcomplex_restore_fallback
     select_inactive_slot active_blend, first_blend, second_blend
 
     and r3, r3, #0xff
@@ -117,6 +159,7 @@ mbx_guest_blend_complex:
     mov r0, #1
     str r0, [r5, #blend_complex]
     str ip, [r4, #active_blend]
+    end_publication
     return_success
 .Lcomplex_restore_fallback:
     pop {r4, r5}
@@ -124,54 +167,91 @@ mbx_guest_blend_complex:
     svc #0
 .size mbx_guest_blend_complex, .-mbx_guest_blend_complex
 
-.type mbx_guest_enable, %function
-mbx_guest_enable:
+.macro set_feature name, value
+.type mbx_guest_\name, %function
+mbx_guest_\name:
+    /* Rotation is the next capability word following blend. */
+    sub ip, r0, #feature_blend
+    cmp ip, #1
+    bhi .L\name\()_fallback
+    load_owned_data .Lrestore\@
     cmp r0, #feature_blend
-    bne .Lenable_fallback
-    load_owned_data .Lenable_restore_fallback
-    mov r0, #2
-    str r0, [r4, #blend_feature]
+    mov ip, #\value
+    streq ip, [r4, #blend_feature]
+.if \value == 2
+    strbne ip, [r4, #rotation_feature]
+.else
+    /* Disabling rotation also ends clipping. Publish both bytes together. */
+    movne ip, #0x100
+    addne ip, ip, #3
+    strhne ip, [r4, #active_scissor]
+.endif
     return_success
-.Lenable_restore_fallback:
+.Lrestore\@:
     pop {r4, r5}
-.Lenable_fallback:
+.L\name\()_fallback:
     svc #0
-.size mbx_guest_enable, .-mbx_guest_enable
+.size mbx_guest_\name, .-mbx_guest_\name
+.endm
 
-.type mbx_guest_disable, %function
-mbx_guest_disable:
-    cmp r0, #feature_blend
-    bne .Ldisable_fallback
-    load_owned_data .Ldisable_restore_fallback
-    mov r0, #1
-    str r0, [r4, #blend_feature]
-    return_success
-.Ldisable_restore_fallback:
-    pop {r4, r5}
-.Ldisable_fallback:
-    svc #0
-.size mbx_guest_disable, .-mbx_guest_disable
+set_feature enable, 2
+set_feature disable, 1
 
-.type mbx_guest_set_source_surface, %function
-mbx_guest_set_source_surface:
-    load_owned_data .Lsource_restore_fallback
-    /* A zero handle unbinds the source. Match the full handle on a table hit. */
+.macro publish_state name, registers, binding=0
+.type mbx_guest_\name, %function
+mbx_guest_\name:
+    load_owned_data .Lrestore\@
+    begin_publication .Lrestore\@
+.if \binding
+    /* A zero handle unbinds either surface. Match all bits on a table hit. */
     cmp r0, #0
-    beq .Lsource_valid
+    beq .Lvalid\@
     and ip, r0, #0xff
     add r5, r4, #validated_handles
     ldr r5, [r5, ip, lsl #2]
     cmp r5, r0
-    bne .Lsource_restore_fallback
-.Lsource_valid:
-    select_inactive_slot active_source, first_source, second_source
-    stmia r5, {r0-r3}
-    str ip, [r4, #active_source]
+    bne .Linvalid\@
+.Lvalid\@:
+.endif
+    select_inactive_slot active_\name, first_\name, second_\name
+    stmia r5, {\registers}
+    str ip, [r4, #active_\name]
+    end_publication
     return_success
-.Lsource_restore_fallback:
+.if \binding
+.Linvalid\@:
+    end_publication
+.endif
+.Lrestore\@:
     pop {r4, r5}
-.Lsource_fallback:
+.L\name\()_fallback:
     svc #0
-.size mbx_guest_set_source_surface, .-mbx_guest_set_source_surface
+.size mbx_guest_\name, .-mbx_guest_\name
+.endm
+
+publish_state source, r0-r3, 1
+publish_state destination, r0-r3, 1
+publish_state scale, r0-r1
+publish_state rotation, r0
+
+.type mbx_guest_scissor, %function
+mbx_guest_scissor:
+    load_owned_data .Lscissor_restore
+    begin_publication .Lscissor_restore
+    ldrb ip, [r4, #active_scissor]
+    cmp ip, #1
+    addeq r5, r4, #second_scissor
+    addne r5, r4, #first_scissor
+    moveq ip, #2
+    movne ip, #1
+    stmia r5, {r0-r3}
+    strb ip, [r4, #active_scissor]
+    end_publication
+    return_success
+.Lscissor_restore:
+    pop {r4, r5}
+.Lscissor_fallback:
+    svc #0
+.size mbx_guest_scissor, .-mbx_guest_scissor
 
 .section .note.GNU-stack,"",%progbits

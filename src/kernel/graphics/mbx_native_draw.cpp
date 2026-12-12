@@ -65,6 +65,20 @@ struct Mbx2dHle::NativeDraw {
     bool context_api { };
 };
 
+AddressSpace::MappingObservation Mbx2dHle::GuestFrontend::DrawMapping::observe(
+    AddressSpace& memory, const SurfaceStore::Backing& backing)
+{
+    // Only reuse the invalidation token. Each draw still resolves the binding,
+    // imports guest writes and takes its own transport lease. Copies in pending
+    // draws remain tied to the original mapping even after slot replacement.
+    if (base != backing.base || size != backing.allocation_size || !observation.valid()) {
+        observation = memory.observe_mapping(backing.base, backing.allocation_size);
+        base = backing.base;
+        size = backing.allocation_size;
+    }
+    return observation;
+}
+
 std::shared_ptr<Mbx2dHle::NativeDraw> Mbx2dHle::prepare_native_draw(
     UserlandHleCall& call, bool context_api, ResolvedSurface destination,
     std::optional<ResolvedSurface> source)
@@ -72,8 +86,10 @@ std::shared_ptr<Mbx2dHle::NativeDraw> Mbx2dHle::prepare_native_draw(
     auto pending = std::make_shared<NativeDraw>();
     pending->destination = std::move(destination);
     const auto& target = pending->destination;
-    pending->mapping = call.memory().observe_mapping(
-        target.backing->base, target.backing->allocation_size);
+    auto* frontend = guest_ && guest_->data ? &*guest_ : nullptr;
+    pending->mapping = frontend
+        ? frontend->target.observe(call.memory(), *target.backing)
+        : call.memory().observe_mapping(target.backing->base, target.backing->allocation_size);
     pending->owner = renderer_owner_;
     pending->context_api = context_api;
     pending->work = std::make_shared<NativeDraw::Work>();
@@ -89,8 +105,10 @@ std::shared_ptr<Mbx2dHle::NativeDraw> Mbx2dHle::prepare_native_draw(
     if (source) {
         pending->source = std::move(source);
         const auto& input = *pending->source;
-        pending->source_mapping = call.memory().observe_mapping(
-            input.backing->base, input.backing->allocation_size);
+        pending->source_mapping = frontend
+            ? frontend->inputs[input.surface_handle % frontend->inputs.size()]
+                  .observe(call.memory(), *input.backing)
+            : call.memory().observe_mapping(input.backing->base, input.backing->allocation_size);
         work->source = input.host_surface;
         if (input.core_surface_id) {
             work->source_transport =

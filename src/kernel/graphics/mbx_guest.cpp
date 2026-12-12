@@ -11,19 +11,35 @@ namespace {
     struct GuestBlend {
         std::uint32_t source, destination, operation, alpha, complex;
     };
-    struct GuestSource {
+    struct GuestBinding {
         std::uint32_t handle, pitch, format, flags;
     };
     struct GuestState {
         std::uint32_t owner_tls, active_blend, blend_feature;
         GuestBlend blend[2];
         std::uint32_t owner_stack_page, active_source;
-        GuestSource source[2];
+        GuestBinding source[2];
+        std::uint32_t active_destination;
+        GuestBinding destination[2];
+        std::uint32_t active_scale, scale[2][2], active_rotation, rotation[2];
+        // A halfword store can disable rotation and clipping atomically.
+        // The scissor byte is 0 for host state, 1/2 for a slot, 3 for off.
+        std::uint8_t active_scissor, rotation_feature;
+        std::uint16_t reserved;
+        std::int32_t scissor[2][4];
+        std::uint32_t publication_busy;
     };
     static_assert(offsetof(GuestState, owner_stack_page) == 52 &&
                   offsetof(GuestState, blend) == 12);
     constexpr std::uint32_t cached_handles = 256;
-    static_assert(offsetof(GuestState, source) == 60 && sizeof(GuestState) == 92);
+    static_assert(offsetof(GuestState, source) == 60 &&
+                  offsetof(GuestState, destination) == 96 &&
+                  offsetof(GuestState, scale) == 132 &&
+                  offsetof(GuestState, rotation) == 152 &&
+                  offsetof(GuestState, active_scissor) == 160 &&
+                  offsetof(GuestState, rotation_feature) == 161 &&
+                  offsetof(GuestState, scissor) == 164 &&
+                  offsetof(GuestState, publication_busy) == 196 && sizeof(GuestState) == 200);
     static_assert(AddressSpace::page_size == 4096 &&
                   sizeof(GuestState) + cached_handles * 4 <= AddressSpace::page_size);
 
@@ -33,7 +49,9 @@ namespace {
     };
     constexpr std::string_view guest_symbols[] {
         "_mbx2DSetBlendEquation", "_mbx2DSetBlendEquationComplex",
-        "_mbx2DEnable", "_mbx2DDisable", "_mbx2DSetSourceSurface"
+        "_mbx2DEnable", "_mbx2DDisable", "_mbx2DSetSourceSurface",
+        "_mbx2DSetDestinationSurface", "_mbx2DSetScaleFactor", "_mbx2DSetRotation",
+        "_mbx2DSetScissor"
     };
 #endif
 } // namespace
@@ -66,6 +84,14 @@ void Mbx2dHle::GuestFrontend::install(UserlandHleCall& call)
     auto address = call.install_arm_frontend(guest_symbols, guest_code,
         std::as_bytes(std::span { &initial, 1 }));
     if (!address)
+        address = call.install_arm_frontend(std::span { guest_symbols }.first<8>(),
+            guest_code, std::as_bytes(std::span { &initial, 1 }));
+    extended = address.has_value();
+    // Older images may expose only the original subset of ARM entries.
+    if (!address)
+        address = call.install_arm_frontend(std::span { guest_symbols }.first<5>(),
+            guest_code, std::as_bytes(std::span { &initial, 1 }));
+    if (!address)
         return;
     data = *address;
     mapping = call.memory().observe_mapping(data, AddressSpace::page_size);
@@ -78,28 +104,64 @@ void Mbx2dHle::GuestFrontend::install(UserlandHleCall& call)
 
 bool Mbx2dHle::GuestFrontend::clear(UserlandHleCall& call)
 {
+    target = {};
+    inputs = {};
     struct Context {
         GuestState state;
         std::uint32_t handles[cached_handles];
     } empty {};
-    empty.state.owner_tls = call.cpu().cthread_self().value_or(0);
-    empty.state.owner_stack_page = call.cpu().registers()[13] / AddressSpace::page_size;
-    owner_processor = call.cpu().processor_id();
-    if (mapping.valid() && call.memory().copy_to_user(
-            data, std::as_bytes(std::span { &empty, 1 })))
+    if (!mapping.valid())
+        return false;
+    const bool interrupted = call.memory().read32(
+        data + offsetof(GuestState, publication_busy)).value_or(1) != 0;
+    if (!interrupted) {
+        empty.state.owner_tls = call.cpu().cthread_self().value_or(0);
+        empty.state.owner_stack_page = call.cpu().registers()[13] / AddressSpace::page_size;
+        owner_processor = call.cpu().processor_id();
+    }
+    if (call.memory().copy_to_user(data, std::as_bytes(std::span { &empty, 1 }))) {
+        // An older setter may still publish its slot after Terminate. Disarm
+        // both owner hints and use the installed SVC fallback for this image.
+        if (interrupted) {
+            data = 0;
+            extended = false;
+            mapping = {};
+        }
         return true;
+    }
     mapping = {};
     return false;
 }
 
-bool Mbx2dHle::GuestFrontend::snapshot(AddressSpace& memory, Mbx2dHle& host)
+bool Mbx2dHle::GuestFrontend::snapshot(
+    AddressSpace& memory, Mbx2dHle& host, bool destination_only)
 {
     GuestState guest;
     if (!mapping.valid() ||
         !memory.copy_out(data, std::as_writable_bytes(std::span { &guest, 1 })) ||
-        guest.active_blend > 2 || guest.blend_feature > 2 || guest.active_source > 2)
+        (extended && guest.active_destination > 2))
         return false;
     auto& state = host.state_;
+    // Handles in the guest table are hints. A release can invalidate either
+    // binding before consumption. Never retain a guest pointer across a yield.
+    const auto bind = [&](const GuestBinding& input, std::optional<Binding>& binding) {
+        if (input.handle && host.surfaces_.contains(input.handle))
+            binding = Binding { input.handle, input.pitch, input.format, input.flags };
+        else
+            binding.reset();
+    };
+    const auto bind_destination = [&] {
+        if (extended && guest.active_destination)
+            bind(guest.destination[guest.active_destination - 1], state.destination);
+    };
+    if (destination_only) {
+        bind_destination();
+        return true;
+    }
+    if (guest.active_blend > 2 || guest.blend_feature > 2 || guest.active_source > 2 ||
+        guest.active_scissor > 3 || guest.rotation_feature > 2 ||
+        (extended && (guest.active_scale > 2 || guest.active_rotation > 2)))
+        return false;
     if (guest.active_blend) {
         const auto& input = guest.blend[guest.active_blend - 1];
         const BlendState blend { input.source, input.destination, input.operation,
@@ -108,19 +170,29 @@ bool Mbx2dHle::GuestFrontend::snapshot(AddressSpace& memory, Mbx2dHle& host)
             return false;
         state.blend = blend;
     }
+    bind_destination();
     if (guest.blend_feature == 2)
         state.enabled_features.insert(mbx2d_abi::feature_blend);
     else if (guest.blend_feature == 1)
         state.enabled_features.erase(mbx2d_abi::feature_blend);
-    if (guest.active_source) {
-        const auto& source = guest.source[guest.active_source - 1];
-        // Guest cache entries are hints. A release can invalidate a handle
-        // between its selection and the draw, and no pointers cross the ABI.
-        if (source.handle && host.surfaces_.contains(source.handle))
-            state.source = Binding { source.handle, source.pitch, source.format, source.flags };
-        else
-            state.source.reset();
+    if (guest.rotation_feature == 2)
+        state.enabled_features.insert(mbx2d_abi::feature_rotation);
+    else if (guest.rotation_feature == 1)
+        state.enabled_features.erase(mbx2d_abi::feature_rotation);
+    if (guest.active_scissor == 3) {
+        state.scissor.enabled = false;
+    } else if (guest.active_scissor) {
+        const auto& rectangle = guest.scissor[guest.active_scissor - 1];
+        state.scissor = { rectangle[0], rectangle[1], rectangle[2], rectangle[3], true };
     }
+    if (guest.active_source)
+        bind(guest.source[guest.active_source - 1], state.source);
+    if (extended && guest.active_scale) {
+        state.scale_x_bits = guest.scale[guest.active_scale - 1][0];
+        state.scale_y_bits = guest.scale[guest.active_scale - 1][1];
+    }
+    if (extended && guest.active_rotation)
+        state.rotation = guest.rotation[guest.active_rotation - 1];
     return true;
 }
 
@@ -144,11 +216,27 @@ bool Mbx2dHle::GuestFrontend::host_override(UserlandHleCall& call, Field field)
         install(call);
         return true;
     }
-    const std::uint32_t offset = field == Field::Source ? offsetof(GuestState, active_source)
-        : field == Field::BlendFeature ? offsetof(GuestState, blend_feature)
-                                       : offsetof(GuestState, active_blend);
+    constexpr std::uint32_t offsets[] {
+        offsetof(GuestState, active_blend), offsetof(GuestState, blend_feature),
+        offsetof(GuestState, active_source), offsetof(GuestState, active_destination),
+        offsetof(GuestState, active_scale), offsetof(GuestState, active_rotation)
+    };
+    if (!mapping.valid())
+        return false;
     auto& memory = call.memory();
-    if (!mapping.valid() || !memory.write32(data + offset, 0))
+    const auto clear_field = [&] {
+        switch (field) {
+        case Field::Scissor:
+            return memory.write8(data + offsetof(GuestState, active_scissor), 0);
+        case Field::EnableRotation:
+            return memory.write8(data + offsetof(GuestState, rotation_feature), 0);
+        case Field::DisableRotation:
+            return memory.write16(data + offsetof(GuestState, active_scissor), 0);
+        default:
+            return memory.write32(data + offsets[static_cast<std::size_t>(field)], 0);
+        }
+    };
+    if (!clear_field())
         return false;
     // Only the original caller may move the TLS-less stack hint. A stack
     // page change first takes the ordinary synchronous HLE path.

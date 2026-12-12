@@ -83,6 +83,13 @@ bool Mbx2dHle::submission_destination_live(
 void Mbx2dHle::submit(
     UserlandHleCall& call, SubmissionKind kind, bool context_api)
 {
+    // Capture once before admission. A later guest setter belongs to the
+    // next command, including when this submission has to suspend.
+    if (!context_api && kind != SubmissionKind::Terminate && guest_ && guest_->extended &&
+        !guest_->snapshot(call.memory(), *this, true)) {
+        call.set_return(mbx2d_abi::failure);
+        return;
+    }
     auto lease = std::make_shared<GraphicsCallLease>();
     lease->owner = call.cpu().processor_id();
     auto plan = std::make_shared<SubmissionPlan>();

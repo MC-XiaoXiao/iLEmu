@@ -125,14 +125,26 @@ private:
         std::set<std::uint32_t> enabled_features;
     };
     struct GuestFrontend {
-        enum class Field { Blend, BlendFeature, Source };
+        enum class Field {
+            Blend, BlendFeature, Source, Destination, Scale, Rotation,
+            Scissor, EnableRotation, DisableRotation
+        };
         std::uint32_t data {};
         std::size_t owner_processor {};
-        bool attempted {};
+        bool attempted {}, extended {};
         AddressSpace::MappingObservation mapping;
+        struct DrawMapping {
+            std::uint32_t base {}, size {};
+            AddressSpace::MappingObservation observation;
+            AddressSpace::MappingObservation observe(
+                AddressSpace&, const SurfaceStore::Backing&);
+        };
+        // Bound the number of observers the VM must visit on each unmap.
+        DrawMapping target;
+        std::array<DrawMapping, 32> inputs;
         void install(UserlandHleCall&);
         bool clear(UserlandHleCall&);
-        bool snapshot(AddressSpace&, Mbx2dHle&);
+        bool snapshot(AddressSpace&, Mbx2dHle&, bool destination_only = false);
         bool host_override(UserlandHleCall&, Field);
         void cache_source(AddressSpace&, std::uint32_t handle, bool available);
     };
