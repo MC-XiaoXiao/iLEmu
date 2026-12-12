@@ -626,7 +626,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             apply_wifi_transition(before, after);
             apple80211_hle_.publish_state_change(before, after);
         },
-        device_model_.baseband.transport != BasebandTransport::Virtual);
+        device_model_.baseband.transport != BasebandTransport::Virtual,
+        shared_state_->darwin_version);
     register_dns_configuration_hle(userland_hle_);
     register_app_support_hle(userland_hle_);
     register_lockdown_hle(userland_hle_, activated, lockdown_capabilities);

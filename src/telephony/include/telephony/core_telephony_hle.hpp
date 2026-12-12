@@ -10,6 +10,8 @@
 #include <functional>
 #include <memory>
 
+#include "foundation/darwin_version.hpp"
+
 namespace ilemu {
 
 class UserlandHleRegistry;
@@ -29,6 +31,6 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
     WifiStateProvider wifi_state,
     std::function<void(const WifiSnapshot&, const WifiSnapshot&)>
         wifi_state_changed = { },
-    bool offline_transport = true);
+    bool offline_transport = true, DarwinVersion version = { });
 
 } // namespace ilemu

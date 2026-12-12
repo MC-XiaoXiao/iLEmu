@@ -576,7 +576,7 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
     WifiStateProvider wifi_state,
     std::function<void(const WifiSnapshot&, const WifiSnapshot&)>
         wifi_state_changed,
-    bool offline_transport)
+    bool offline_transport, DarwinVersion version)
 {
     for (const auto symbol : core_telephony_data_exports) {
         registry.register_guest_data_symbol(
@@ -618,6 +618,28 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             }
             call.resume_original_persistently();
         });
+
+    // On 1.x both notifications tear down and recreate the No Service view,
+    // even when the SIM and registration values are unchanged. Both values
+    // are fixed offline. Keep the initial controller check-in and direct
+    // refreshes (airplane mode passes nil) on their native paths.
+    if (offline_transport && version == DarwinGeneration::IphoneOs1) {
+        for (const auto selector :
+            { "_SIMStatusChanged:", "_serviceStatusChanged:" }) {
+            registry.register_objc_instance_method(
+                std::string { springboard_image }, "SBStatusBarController",
+                selector,
+                std::string { "-[SBStatusBarController " } + selector + "]",
+                [](UserlandHleCall& call) {
+                    if (call.argument(2) == 0) {
+                        call.resume_original_persistently();
+                        return;
+                    }
+                    call.set_return(0);
+                });
+        }
+    }
+
     // An offline modem needs no radio dormancy assertion. Skip this radio-only
     // policy so SpringBoard does not wait for CommCenter during launch or enter
     // connection recovery when an unavailable assertion is reported.
