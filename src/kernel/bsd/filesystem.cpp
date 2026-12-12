@@ -727,7 +727,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         if (created) {
             const auto timestamp =
                 bsd_support::guest_filesystem_timestamp(shared_state_->clock);
-            const auto metadata = hfs_metadata_.query(host, true);
+            const auto metadata = hfs_metadata_.query(host, true, false, -1,
+                hfs::MetadataQueryFields::Identity);
             if (!metadata) {
                 bsd_error(cpu, darwin::error::io);
                 return;
@@ -1814,10 +1815,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         }
         // Reads need the vnode identity for guest overrides. Mutation also needs
         // ownership, fork allocation and timestamps for quota and persistence.
-        const hfs::AttributeRequest identity_only {};
         const auto metadata = operation == 0U || operation == 3U
             ? hfs_metadata_.query(host, follow_symlink, false, host_descriptor,
-                  hfs::MetadataQueryFields::Stat, &identity_only)
+                  hfs::MetadataQueryFields::Identity)
             : query_hfs_metadata(host, follow_symlink, false, host_descriptor);
         if (!metadata) {
             bsd_error(cpu, darwin::error::no_entry);

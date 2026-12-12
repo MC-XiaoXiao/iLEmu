@@ -220,6 +220,8 @@ struct VolumeMetadata {
 enum class MetadataQueryFields : std::uint8_t {
     All,
     Stat,
+    // Host timestamps and vnode identity only. Keep catalog publication.
+    Identity,
 };
 
 class MetadataProvider {
@@ -263,6 +265,8 @@ public:
     // Persist only guest attributes, never host ownership or permission bits.
     [[nodiscard]] static bool persist_override(
         const Metadata& metadata, MetadataOverride& update);
+    void observe_persisted(
+        const Metadata& metadata, MetadataOverride& update) const;
     [[nodiscard]] static bool persist_named_attribute(const Metadata& metadata,
         std::string_view name,
         const std::optional<std::vector<std::byte>>& value);

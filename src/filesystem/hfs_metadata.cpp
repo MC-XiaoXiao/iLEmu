@@ -412,8 +412,9 @@ std::optional<Metadata> MetadataProvider::query(
     bool include_directory_entry_count, int host_descriptor,
     MetadataQueryFields fields, const AttributeRequest* attributes) const
 {
-    const auto needs_common = [attributes](std::uint32_t mask) {
-        return !attributes || (attributes->common & mask) != 0U;
+    const auto needs_common = [attributes, fields](std::uint32_t mask) {
+        return fields != MetadataQueryFields::Identity &&
+               (!attributes || (attributes->common & mask) != 0U);
     };
     struct stat status { };
     if ((host_descriptor >= 0 ? ::fstat(host_descriptor, &status)
@@ -495,7 +496,8 @@ std::optional<Metadata> MetadataProvider::query(
                 .value_or(result.change_time);
     // stat/stat64 consume only the fields above. Keep vnode index publication,
     // descriptor identity and host timestamps before skipping extended HFS data.
-    if (fields == MetadataQueryFields::Stat)
+    if (fields == MetadataQueryFields::Stat ||
+        fields == MetadataQueryFields::Identity)
         return result;
     if (!attributes)
         result.data_protection_class = numeric_xattr(path,

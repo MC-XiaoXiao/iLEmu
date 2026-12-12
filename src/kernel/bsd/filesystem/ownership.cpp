@@ -216,7 +216,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
             return true;
         std::error_code error;
         const auto host = resolve_guest_path(cpu, *path);
-        const auto metadata = query_hfs_metadata(host, true);
+        const auto metadata = query_hfs_metadata(host, true, false, -1,
+            hfs::MetadataQueryFields::Stat);
         if (!std::filesystem::exists(host, error) || !metadata) {
             bsd_error(cpu, darwin::error::no_entry);
             return true;
@@ -256,7 +257,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
             (std::filesystem::path { "/" } / relative).generic_string();
         operation->host_call = [work, provider, path, description] {
             work->metadata = provider.query(path, true, false,
-                description ? description->host_descriptor() : -1);
+                description ? description->host_descriptor() : -1,
+                hfs::MetadataQueryFields::Stat);
             work->error = work->metadata ? 0U : darwin::error::no_entry;
         };
         operation->host_complete = [work, state, provider, read_only, guest_path, fd,
@@ -306,13 +308,7 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_ownership(
                                 if (hfs::MetadataProvider::persist_named_attribute(
                                         metadata, name, value))
                                     work->persisted_attributes.push_back(name);
-                            if (const auto current = provider.query(
-                                    metadata.host_path, true, false,
-                                    metadata.host_descriptor)) {
-                                const auto change_time = work->update.change_time;
-                                work->update.observe(*current);
-                                work->update.change_time = change_time;
-                            }
+                            provider.observe_persisted(metadata, work->update);
                         }
                         work->finished = true;
                     };

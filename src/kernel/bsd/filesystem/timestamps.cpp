@@ -132,8 +132,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_timestamps(
             host_descriptor = description->host_descriptor();
         target = "fd=" + std::to_string(fd);
     }
-    const auto metadata =
-        query_hfs_metadata(host, true, false, host_descriptor);
+    const auto metadata = query_hfs_metadata(host, true, false,
+        host_descriptor, hfs::MetadataQueryFields::Stat);
     if (!metadata) {
         bsd_error(cpu, darwin::error::no_entry);
         return true;
@@ -159,7 +159,8 @@ bool CompatibilityKernel::dispatch_bsd_filesystem_timestamps(
         };
         auto& override =
             shared_state_->hfs_metadata_overrides[metadata->host_identity];
-        override.observe(hfs_metadata_.query(host, true, false, host_descriptor)
+        override.observe(hfs_metadata_.query(host, true, false,
+                host_descriptor, hfs::MetadataQueryFields::Identity)
                 .value_or(*metadata));
         override.access_time = access_time;
         override.modification_time = modification_time;

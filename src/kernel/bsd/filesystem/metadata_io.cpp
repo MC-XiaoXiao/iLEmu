@@ -216,7 +216,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
                     return;
                 }
                 work->created = true;
-                work->metadata = provider.query(work->path, true, false);
+                work->metadata = provider.query(work->path, true, false, -1,
+                    hfs::MetadataQueryFields::Stat);
                 if (!work->metadata)
                     return;
                 auto& update = work->update;
@@ -230,11 +231,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
                 update.change_time = timestamp;
                 if ((volume.mount_flags & 1U) == 0U &&
                     hfs::MetadataProvider::persist_override(*work->metadata, update)) {
-                    if (const auto current = provider.query(work->path, true, false)) {
-                        const auto change = update.change_time;
-                        update.observe(*current);
-                        update.change_time = change;
-                    }
+                    provider.observe_persisted(*work->metadata, update);
                 }
                 work->error = 0;
             };
