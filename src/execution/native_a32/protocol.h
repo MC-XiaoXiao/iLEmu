@@ -17,7 +17,10 @@
 #define ILEMU_A32_ALIAS_MAP_FD 0
 #define ILEMU_A32_ALIAS_MIN_ADDRESS UINT32_C(0x10000)
 #define ILEMU_A32_PAGE_SIZE UINT32_C(4096)
-#define ILEMU_A32_SLOT_BYTES (5U * ILEMU_A32_PAGE_SIZE)
+/* Both slots share three pages. Each holds a page plus RUN metadata.
+ * Larger batches use the stream so every guest entry and exit only has
+ * to change the protection of this small mapping. */
+#define ILEMU_A32_SLOT_BYTES (3U * ILEMU_A32_PAGE_SIZE / 2U)
 #define ILEMU_A32_MAX_HOST_LOADS 8U
 #define ILEMU_A32_CANONICAL_SLOTS UINT32_C(128)
 #define ILEMU_A32_CANONICAL_BYTES (ILEMU_A32_CANONICAL_SLOTS * ILEMU_A32_PAGE_SIZE)

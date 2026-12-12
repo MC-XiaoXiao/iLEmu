@@ -14,6 +14,15 @@ static size_t request_end;
 static size_t reply_bytes;
 static bool streaming_reply;
 
+_Static_assert(sizeof(*exchange) % ILEMU_A32_PAGE_SIZE == 0,
+               "host load layout covers the complete exchange");
+_Static_assert(sizeof(IlemuA32Header) + sizeof(IlemuA32RunRepair) +
+               sizeof(IlemuA32InlineBatchRequestV2) + ILEMU_A32_PAGE_SIZE <= sizeof(exchange->request.bytes),
+               "a data-bearing repair and RUN fit together");
+_Static_assert(sizeof(IlemuA32Header) + sizeof(IlemuA32RunResult) +
+               ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) + sizeof(IlemuA32InlineDirtyPage) <=
+               sizeof(exchange->reply.bytes), "a single-page reply fits with all promoted addresses");
+
 static void prepare_exchange(void)
 {
     if (!getenv(ILEMU_A32_EXCHANGE_ENV))
