@@ -81,10 +81,11 @@ void CompatibilityKernel::service_completed_file_renames()
         if (result->renamed)
             directory_entries_cache_.clear();
         if (result->renamed && !result->error) {
+            const auto source = operation.source.lexically_normal();
             for (auto& [descriptor, path] : file_descriptors_) {
                 static_cast<void>(descriptor);
                 const auto normalized = path.lexically_normal();
-                if (normalized == operation.source.lexically_normal()) {
+                if (normalized == source) {
                     path = operation.destination;
                     continue;
                 }
@@ -221,8 +222,10 @@ void CompatibilityKernel::dispatch_bsd_filesystem_rename(Cpu& cpu)
         operation->source_info = fsevent_file_info(source);
         operation->destination_info = fsevent_file_info(destination);
     }
+    // Publish readiness through the same I/O generation as file sync. The
+    // namespace lock can still be busy, so the host probe remains a fallback.
     auto request = renamer->rename(
-        rootfs_, source, destination);
+        source, destination, shared_state_->file_io.completion_wake());
     operation->source = std::move(source);
     operation->destination = std::move(destination);
     operation->owner = process_.pid;

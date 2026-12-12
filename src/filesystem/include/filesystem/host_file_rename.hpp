@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -34,8 +35,8 @@ class HostFileRenamer {
 public:
     ~HostFileRenamer();
     [[nodiscard]] std::shared_ptr<HostFileRenameRequest> rename(
-        std::filesystem::path root, std::filesystem::path source,
-        std::filesystem::path destination);
+        std::filesystem::path source, std::filesystem::path destination,
+        std::function<void()> completion_wake = { });
 
 private:
     HostResourceController worker_;
