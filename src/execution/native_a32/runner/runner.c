@@ -1649,7 +1649,8 @@ int main(void)
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 | ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE |
             ILEMU_A32_CAP_FIND_ANYWHERE_RANGE |
             (have_host_load_layout ? ILEMU_A32_CAP_HOST_LOAD_LAYOUT : 0) |
-            (exchange ? ILEMU_A32_CAP_RUN_EXCHANGE | ILEMU_A32_CAP_STREAM_RUN_REPLY : 0) |
+            (exchange ? ILEMU_A32_CAP_RUN_EXCHANGE | ILEMU_A32_CAP_STREAM_RUN_REPLY |
+                        ILEMU_A32_CAP_STREAM_PUSH_REPLY : 0) |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
             (alias_channel_available ?
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE : 0),

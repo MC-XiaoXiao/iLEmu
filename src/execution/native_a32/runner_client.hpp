@@ -169,6 +169,7 @@ private:
     std::shared_ptr<RunExchange> exchange_;
     bool exchange_active_ = false;
     bool stream_run_reply_supported_ = false;
+    bool stream_push_reply_supported_ = false;
     int channel_ = -1;
     int alias_channel_ = -1;
     int reply_pipe_ = -1;

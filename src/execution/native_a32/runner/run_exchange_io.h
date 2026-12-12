@@ -79,7 +79,10 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
         offer_frame(&exchange->request);
         offered_request = true;
     }
-    if ((!shared_request && !is_run_frame(header->opcode)) || streaming_reply)
+    // MAP+PUSH has no shared reply offer on the stream. An isolated
+    // refresh can acknowledge directly before the next RUN.
+    if (streaming_reply || (!shared_request && !is_run_frame(header->opcode) &&
+                            header->opcode != ILEMU_A32_PUSH))
         return false;
 
     IlemuA32FrameSlot *slot = &exchange->reply;

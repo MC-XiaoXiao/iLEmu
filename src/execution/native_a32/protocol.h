@@ -80,6 +80,8 @@ enum {
     ILEMU_A32_CAP_RUN_EXCHANGE = 131072,
     /* A streamed RUN may complete in an offered shared reply slot. */
     ILEMU_A32_CAP_STREAM_RUN_REPLY = 262144,
+    /* A standalone streamed PUSH may acknowledge through the reply slot. */
+    ILEMU_A32_CAP_STREAM_PUSH_REPLY = 524288,
 };
 
 enum {

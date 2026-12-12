@@ -367,6 +367,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         if (!(hello.capabilities & ILEMU_A32_CAP_RUN_EXCHANGE))
             exchange_.reset();
         stream_run_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_RUN_REPLY) != 0;
+        stream_push_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_PUSH_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
@@ -1081,19 +1082,21 @@ void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         check_startup();
         check_deadline(deadline);
         bool run = false;
+        bool push = false;
         if (expected_replies == 1 && pending.front().iov_len == sizeof(IlemuA32Header)) {
             IlemuA32Header header;
             std::memcpy(&header, pending.front().iov_base, sizeof(header));
             run = is_run_frame(header.opcode);
+            push = header.opcode == ILEMU_A32_PUSH;
         }
         if (exchange_->try_send(pending)) {
             exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies,
                 headless && run);
             return;
         }
-        // A sleeping runner needs a socket wakeup. It can still return a
-        // single RUN through the slot without waking this thread in turn.
-        if (stream_run_reply_supported_ && run) {
+        // A cold handoff can start with a page refresh. Keep pipelined
+        // stream replies together and offer the slot only for one command.
+        if ((stream_run_reply_supported_ && run) || (stream_push_reply_supported_ && push)) {
             exchange_->offer_reply();
             offered_reply = true;
         }
