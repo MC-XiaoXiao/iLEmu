@@ -37,4 +37,10 @@
         <item name="ilemuDropdownStyle">@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu</item>
         <item name="ilemuIconButtonStyle">@style/Widget.Material3.Button.IconButton</item>
     </style>
+
+    <style name="TextAppearance.ILEmu.Preference" parent="TextAppearance.Material3.BodyLarge">
+        <item name="android:textSize">20sp</item>
+        <item name="lineHeight">26sp</item>
+        <item name="android:letterSpacing">0</item>
+    </style>
 </resources>
