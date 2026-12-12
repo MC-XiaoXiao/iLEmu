@@ -42,6 +42,7 @@ public:
     void visit_interactive_processors(std::uint32_t process,
         const std::function<void(std::size_t)>& visitor) const;
     [[nodiscard]] std::optional<std::uint64_t> next_sample_deadline() const;
+    [[nodiscard]] static bool can_retry_receive(const Cpu& cpu);
     [[nodiscard]] bool prepare_pending_event(
         AddressSpace& memory, Cpu& cpu, std::uint32_t process,
         std::uint32_t svc_immediate);

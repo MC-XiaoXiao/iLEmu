@@ -274,6 +274,8 @@ struct PendingMachReceive {
     // waiter that started on a port set continues to use that set object after
     // its name is renamed.
     bool receive_is_port_set { };
+    // A firmware callback retries this trap, so only a plain receive is safe.
+    bool hid_callback_allowed { };
     // The object-scoped generation observed while this receive last found no
     // message. Enqueues to the object or its set members, rights loss and
     // topology changes invalidate this snapshot; unrelated queues need not.

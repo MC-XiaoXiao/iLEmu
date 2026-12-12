@@ -221,7 +221,7 @@ namespace {
     class NativeEventTransaction
         : public std::enable_shared_from_this<NativeEventTransaction> {
     public:
-        using Completion = std::function<void(bool)>;
+        using Completion = HidEventTransaction::Completion;
         NativeEventTransaction(HidEventQueue::Event event, std::uint32_t system,
             DisplayGeometry geometry, DarwinVersion digitizer_abi,
             std::uint64_t sender_id, std::array<float, 2> translation,
@@ -262,7 +262,8 @@ namespace {
         {
         }
 
-        bool start(UserlandHleRegistry& registry, std::size_t processor)
+        bool start(UserlandHleRegistry& registry, std::size_t processor,
+            HidEventQueue::Event* rejected = nullptr)
         {
             if (step_ == Step::Accelerometer &&
                 digitizer_abi_ == DarwinGeneration::IphoneOs1 &&
@@ -274,7 +275,7 @@ namespace {
                 : step_ == Step::LegacyAccelerometer
                     ? create_legacy_acceleration
                     : create_event;
-            return registry.queue_guest_function(
+            const auto queued = registry.queue_guest_function(
                 step_ == Step::Hand       ? create_digitizer
                 : step_ == Step::Keyboard ? create_keyboard
                                           : sensor_constructor,
@@ -283,6 +284,9 @@ namespace {
                     UserlandHleCall& call) { self->setup(call); },
                 [self = shared_from_this()](
                     UserlandHleCall& call) { self->complete(call); });
+            if (!queued && rejected)
+                *rejected = std::move(event_);
+            return queued;
         }
 
     private:
@@ -335,6 +339,32 @@ namespace {
         }
 
 #ifdef __ANDROID__
+        bool setup_acceleration(UserlandHleCall& call,
+            const HidEventQueue::Acceleration& sample) const
+        {
+            if (event_.input_sequence || !call.memory().supports_native_anywhere_search())
+                return false;
+            const bool use_callback = !call.symbol_address(dispatch_event);
+            const auto create = call.guest_function_pointer(create_legacy_acceleration);
+            const auto dispatch = call.guest_function_pointer(
+                use_callback ? session_callback : dispatch_event);
+            const auto release = call.guest_function_pointer("_CFRelease");
+            if (!create || !dispatch || !release)
+                return false;
+            const std::array arguments {
+                std::bit_cast<std::uint32_t>(sample.y),
+                std::bit_cast<std::uint32_t>(sample.z), 0U,
+                *create, *dispatch, *release, system_, static_cast<std::uint32_t>(use_callback)
+            };
+            static constexpr std::uint8_t code[] {
+#include "hid_acceleration.inc"
+            };
+            // Six saved registers and four stack argument words.
+            constexpr std::uint32_t frame_bytes = (6U + 4U) * 4U;
+            return call.setup_deferred_arm_frontend(
+                code, std::as_bytes(std::span { arguments }), frame_bytes);
+        }
+
         bool setup_sensor_report(UserlandHleCall& call) const
         {
             if (!call.memory().supports_native_anywhere_search())
@@ -450,11 +480,17 @@ namespace {
                 // axes as 16.16 values. Its ARM ABI packs time in r1/r2.
                 const auto& acceleration =
                     std::get<HidEventQueue::Acceleration>(event_.input);
-                r[13] -= 16U;
                 r[0] = 0U;
                 r[1] = static_cast<std::uint32_t>(event_.timestamp);
                 r[2] = static_cast<std::uint32_t>(event_.timestamp >> 32U);
                 r[3] = std::bit_cast<std::uint32_t>(acceleration.x);
+#ifdef __ANDROID__
+                if (setup_acceleration(call, acceleration)) {
+                    acceleration_batched_ = true;
+                    break;
+                }
+#endif
+                r[13] -= 16U;
                 const std::array arguments {
                     std::bit_cast<std::uint32_t>(acceleration.y),
                     std::bit_cast<std::uint32_t>(acceleration.z), 0U
@@ -658,9 +694,13 @@ namespace {
             case Step::LegacyAccelerometer:
             case Step::AmbientLight:
             case Step::Accelerometer:
+                if (acceleration_batched_) {
+                    completion_(call.argument(0) != 0, event_);
+                    return;
+                }
                 root_event_ = call.argument(0);
                 if (!root_event_) {
-                    completion_(handed_off_);
+                    completion_(handed_off_, event_);
                     return;
                 }
                 if (step_ == Step::LegacyAmbientLight) {
@@ -688,7 +728,7 @@ namespace {
                 if (report_batched_) {
                     root_event_ = call.argument(3);
                     if (!root_event_) {
-                        completion_(handed_off_);
+                        completion_(handed_off_, event_);
                         return;
                     }
                     report_data_ = call.argument(2);
@@ -737,7 +777,7 @@ namespace {
             case Step::Hand:
                 root_event_ = call.argument(0);
                 if (!root_event_) {
-                    completion_(handed_off_);
+                    completion_(handed_off_, event_);
                     return;
                 }
                 if (collection_batched_) {
@@ -762,7 +802,7 @@ namespace {
             case Step::Keyboard:
                 root_event_ = call.argument(0);
                 if (!root_event_) {
-                    completion_(handed_off_);
+                    completion_(handed_off_, event_);
                     return;
                 }
                 // Hardware keys use the registered service's native filters.
@@ -887,7 +927,7 @@ namespace {
                 symbol = "_CFRelease";
                 break;
             case Step::ReleaseEvent:
-                completion_(handed_off_);
+                completion_(handed_off_, event_);
                 return;
             }
             // All event kinds, including digitizers after service lookup,
@@ -920,7 +960,7 @@ namespace {
                         "_CFRelease", setup, completed))
                     return;
             }
-            completion_(handed_off_);
+            completion_(handed_off_, event_);
         }
         HidEventQueue::Event event_;
         std::uint32_t system_ { };
@@ -937,6 +977,7 @@ namespace {
         bool handed_off_ { };
         bool collection_batched_ { };
         bool report_batched_ { };
+        bool acceleration_batched_ { };
         std::uint32_t acceleration_axis_ { };
         std::uint32_t root_event_ { };
         std::uint32_t child_event_ { };
@@ -951,21 +992,21 @@ namespace {
 } // namespace
 
 bool HidEventTransaction::enqueue(UserlandHleRegistry& registry,
-    const HidEventQueue::Consumer& consumer, HidEventQueue::Event event,
+    const HidEventQueue::Consumer& consumer, HidEventQueue::Event& event,
     DisplayGeometry geometry, DarwinVersion digitizer_abi,
     std::uint64_t sender_id, std::array<float, 2> translation,
-    std::function<void(bool)> completion, ReportDelivery report_delivery)
+    Completion completion, ReportDelivery report_delivery)
 {
     return std::make_shared<NativeEventTransaction>(std::move(event),
         consumer.system, geometry, digitizer_abi, sender_id, translation,
         std::move(completion), std::move(report_delivery))
-        ->start(registry, consumer.processor);
+        ->start(registry, consumer.processor, &event);
 }
 
 bool HidEventTransaction::enqueue(UserlandHleRegistry& registry,
     const HidEventQueue::Observer& observer, HidEventQueue::Event event,
     DisplayGeometry geometry, DarwinVersion digitizer_abi,
-    std::uint64_t sender_id, std::function<void(bool)> completion)
+    std::uint64_t sender_id, Completion completion)
 {
     return std::make_shared<NativeEventTransaction>(std::move(event), observer,
         geometry, digitizer_abi, sender_id, std::move(completion))

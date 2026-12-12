@@ -111,7 +111,8 @@ void CompatibilityKernel::begin_mach_receive(
             PendingMachReceive { receive_address.value_or(message_address),
                 registers[3], registers[4], registers[1], cpu.processor_id(),
                 deadline, receive_object,
-                shared_state_->mach_port_sets.contains(*receive_object), 0,
+                shared_state_->mach_port_sets.contains(*receive_object),
+                HidEventSystemHle::can_retry_receive(cpu), 0,
                 shared_state_->allocate_mach_wait_queue_sequence_locked() };
         process_.waiting_for_events = true;
         if (deliver_pending_mach_locked(cpu, false))

@@ -1049,6 +1049,7 @@ private:
     };
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
         std::uint64_t io_generation) const;
+    [[nodiscard]] std::optional<std::uint64_t> pending_hid_sample_deadline() const;
     [[nodiscard]] bool pending_hid_poll_required_locked(
         std::uint64_t delivery_generation) const;
     [[nodiscard]] bool append_pending_io_mach_dependencies_locked(

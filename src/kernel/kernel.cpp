@@ -1905,7 +1905,14 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
         note_timer_deadline_transition();
     } else if (pending_mach_receives_.contains(processor) &&
         [&] {
-            const auto& receive = pending_mach_receives_.at(processor);
+            auto& receive = pending_mach_receives_.at(processor);
+            // A register-state replacement can make a parked trap unsafe
+            // to replay. Never promote a send/receive RPC into a retry.
+            if (receive.hid_callback_allowed &&
+                !HidEventSystemHle::can_retry_receive(cpu)) {
+                receive.hid_callback_allowed = false;
+                note_timer_deadline_transition();
+            }
             if (!mach_receive_poll_required_locked(receive, shared_state_->clock.now()))
                 return false;
             std::lock_guard mach_lock { shared_state_->mach_mutex };
@@ -1918,7 +1925,8 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
         // before a firmware callback can retire or retry its receive boundary.
         note_timer_deadline_transition();
         delivered = true;
-    } else if (pending_mach_receives_.contains(processor) &&
+    } else if (const auto parked = pending_mach_receives_.find(processor);
+        parked != pending_mach_receives_.end() && parked->second.hid_callback_allowed &&
         hid_event_system_hle_.prepare_pending_event(
             memory_, cpu, process_.pid, 0x80U) &&
         userland_hle_.dispatch(cpu, process_.pid, 0x80U)) {
@@ -2075,7 +2083,7 @@ void CompatibilityKernel::pending_event_poll_candidates(
         (mach_changed || io_changed) && !mach_snapshot_current;
     const auto deadline_due = pending_event_poll_deadline_ &&
                               guest_time() >= *pending_event_poll_deadline_;
-    const auto sample_deadline = hid_event_system_hle_.next_sample_deadline();
+    const auto sample_deadline = pending_hid_sample_deadline();
     const auto sample_due = sample_deadline && guest_time() >= *sample_deadline;
     using HostClock = std::chrono::steady_clock;
     constexpr auto no_host_probe = HostClock::time_point::max();
@@ -2136,6 +2144,7 @@ void CompatibilityKernel::pending_event_poll_candidates(
         // alone does not make a parked receiver ready. Queued reports and
         // periodic sensor deadlines are independent wake sources.
         const auto hid_ready = receive != pending_mach_receives_.end() &&
+            receive->second.hid_callback_allowed &&
             hid_event_system_hle_.pending_event_ready(
                 process_.pid, processor, guest_now);
         const auto exception_waiting = exception_delivery_.waiting(processor);
@@ -2198,6 +2207,26 @@ void CompatibilityKernel::pending_event_poll_candidates(
         pending_event_mach_candidates_ = processors;
         pending_event_mach_snapshot_valid_ = true;
     }
+}
+
+std::optional<std::uint64_t> CompatibilityKernel::pending_hid_sample_deadline() const
+{
+    const auto deadline = hid_event_system_hle_.next_sample_deadline();
+    if (!deadline)
+        return std::nullopt;
+    // A sensor can only interrupt a parked, retryable mach_msg receive.
+    // While the consumer is busy or blocked elsewhere a past deadline would
+    // spin the entire scheduler. Keep the sample due: the next eligible trap
+    // checks it directly before parking, including after a synchronous IPC.
+    const auto consumer = shared_state_->hid_event_queue.consumer();
+    if (!consumer || consumer->process != process_.pid)
+        return std::nullopt;
+    const auto receive = pending_mach_receives_.find(consumer->processor);
+    if (receive == pending_mach_receives_.end() ||
+        !receive->second.hid_callback_allowed ||
+        userland_hle_.pending_call(consumer->processor))
+        return std::nullopt;
+    return deadline;
 }
 
 bool CompatibilityKernel::pending_hid_poll_required_locked(
@@ -3590,7 +3619,7 @@ CompatibilityKernel::timer_deadline_snapshot(
 
     auto deadline = local_timer_deadline_cache_;
     consider(deadline, workqueue_kevent_deadline());
-    consider(deadline, hid_event_system_hle_.next_sample_deadline());
+    consider(deadline, pending_hid_sample_deadline());
     consider(deadline, shared.deadline);
     return TimerDeadlineSnapshot { shared.generation, deadline };
 }
