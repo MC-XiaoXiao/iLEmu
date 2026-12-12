@@ -156,32 +156,53 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         system_error("create runner socket", errno);
     Descriptor peer { fds[1] };
     Descriptor channel { fds[0] };
+    Descriptor reply_pipe;
+    Descriptor reply_peer;
+#if defined(__ANDROID__)
+    // Keep MSG_NOSIGNAL for commands. A dedicated reply pipe avoids the
+    // extra socket wakeups observed on Android during synchronous RUNs.
+    int reply_fds[2];
+    if (pipe2(reply_fds, O_CLOEXEC) == 0) {
+        reply_pipe.reset(reply_fds[0]);
+        reply_peer.reset(reply_fds[1]);
+        if (fcntl(reply_pipe.get(), F_SETFL, O_NONBLOCK) < 0)
+            system_error("set runner reply pipe nonblocking", errno);
+        if (shutdown(channel.get(), SHUT_RD) < 0)
+            system_error("disable reads from runner command socket", errno);
+    }
+#endif
+    const bool use_reply_pipe = reply_pipe.get() >= 0;
     const timeval timeout { 0, std::chrono::duration_cast<std::chrono::microseconds>(
                                    receive_wait).count() };
-    if (setsockopt(channel.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
+    if (!use_reply_pipe &&
+        setsockopt(channel.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
         system_error("set runner receive timeout", errno);
 
     int alias_fds[2] { -1, -1 };
     static_cast<void>(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, alias_fds));
     Descriptor alias_channel { alias_fds[0] };
     Descriptor alias_peer { alias_fds[1] };
-    // Move both sources away from the two destination descriptors before
-    // constructing spawn actions. The other socket ends remain CLOEXEC.
-    if (alias_peer.get() >= 0) {
-        const auto copy = fcntl(alias_peer.get(), F_DUPFD_CLOEXEC, ILEMU_A32_ALIAS_CHANNEL_FD + 1);
+    // Move child sources away from the fixed destinations before any dup2.
+    // Parent-only endpoints remain CLOEXEC.
+    const auto prepare_source = [](Descriptor& descriptor) {
+        const int fd = descriptor.get();
+        if (fd > ILEMU_A32_REPLY_PIPE_FD)
+            return true;
+        if (fd < 0)
+            return false;
+        const auto copy = fcntl(fd, F_DUPFD_CLOEXEC, ILEMU_A32_REPLY_PIPE_FD + 1);
         if (copy < 0)
-            alias_channel.reset(-1);
-        alias_peer.reset(copy);
-    }
+            return false;
+        descriptor.reset(copy);
+        return true;
+    };
+    if (!prepare_source(peer))
+        system_error("duplicate runner socket", errno);
+    if (use_reply_pipe && !prepare_source(reply_peer))
+        system_error("duplicate runner reply pipe", errno);
+    if (!prepare_source(alias_peer))
+        alias_channel.reset(-1);
 
-    // dup2 onto a different descriptor clears FD_CLOEXEC during spawn.
-    if (peer.get() == ILEMU_A32_SOCKET_FD || peer.get() == ILEMU_A32_ALIAS_CHANNEL_FD) {
-        const auto copy = fcntl(peer.get(), F_DUPFD_CLOEXEC,
-            ILEMU_A32_ALIAS_CHANNEL_FD + 1);
-        if (copy < 0)
-            system_error("duplicate runner socket", errno);
-        peer.reset(copy);
-    }
     SpawnActions spawn;
     auto error = posix_spawn_file_actions_addclose(&spawn.actions, channel.get());
     if (error == 0)
@@ -192,19 +213,30 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     if (error == 0 && alias_channel.get() >= 0)
         error = posix_spawn_file_actions_adddup2(&spawn.actions, alias_peer.get(),
             ILEMU_A32_ALIAS_CHANNEL_FD);
+    if (error == 0 && use_reply_pipe)
+        error = posix_spawn_file_actions_adddup2(&spawn.actions, reply_peer.get(),
+            ILEMU_A32_REPLY_PIPE_FD);
     if (error != 0)
         system_error("configure runner socket", error);
     auto executable = path.native();
     char* args[] = { executable.data(), nullptr };
     char alias_environment[] = "ILEMU_DATA_ALIAS_CHANNEL=1";
-    char* environment[] = { alias_channel.get() >= 0 ? alias_environment : nullptr, nullptr };
+    char reply_pipe_environment[] = ILEMU_A32_REPLY_PIPE_ENV "=1";
+    char* environment[3] {};
+    std::size_t environment_count = 0;
+    if (alias_channel.get() >= 0)
+        environment[environment_count++] = alias_environment;
+    if (use_reply_pipe)
+        environment[environment_count] = reply_pipe_environment;
     pid_t child = -1;
     error = spawn.launch(child, executable.c_str(), args, environment);
     if (error != 0)
         system_error("launch runner " + executable, error);
     channel_ = channel.release();
+    reply_pipe_ = reply_pipe.release();
     pid_ = child;
     peer.reset();
+    reply_peer.reset();
 
     try {
         IlemuA32Hello hello {};
@@ -245,7 +277,7 @@ RunnerClient::~RunnerClient() { stop(); }
 
 bool RunnerClient::waiting_for_first_command() const noexcept
 {
-    pollfd descriptor { channel_, POLLIN, 0 };
+    pollfd descriptor { receive_channel(), POLLIN, 0 };
     return received_.empty() && poll(&descriptor, 1, 0) == 0;
 }
 
@@ -745,6 +777,8 @@ void RunnerClient::stop() noexcept
         close(std::exchange(alias_channel_, -1));
     if (channel_ != -1)
         close(std::exchange(channel_, -1));
+    if (reply_pipe_ != -1)
+        close(std::exchange(reply_pipe_, -1));
     const auto pid = std::exchange(pid_, -1);
     if (pid <= 0)
         return;
@@ -772,9 +806,14 @@ RunnerClient::Clock::time_point RunnerClient::transport_deadline() const
     return startup_ ? std::min(deadline, startup_->deadline) : deadline;
 }
 
-void RunnerClient::wait_ready(short events, Clock::time_point deadline)
+int RunnerClient::receive_channel() const noexcept
 {
-    pollfd descriptor { channel_, events, 0 };
+    return reply_pipe_ >= 0 ? reply_pipe_ : channel_;
+}
+
+void RunnerClient::wait_ready(int fd, short events, Clock::time_point deadline)
+{
+    pollfd descriptor { fd, events, 0 };
     for (;;) {
         check_startup();
         const auto remaining = deadline - Clock::now();
@@ -796,6 +835,24 @@ void RunnerClient::receive_bytes(std::span<std::byte> bytes, Clock::time_point d
     receive_stream(bytes, deadline);
 }
 
+ssize_t RunnerClient::read_response(std::span<std::byte> buffer, Clock::time_point deadline)
+{
+    // A pipe has no SO_RCVTIMEO. Poll first and keep the read nonblocking
+    // so both startup cancellation and the absolute deadline stay effective.
+    if (reply_pipe_ >= 0) {
+        wait_ready(reply_pipe_, POLLIN, deadline);
+        return read(reply_pipe_, buffer.data(), buffer.size());
+    }
+    check_startup();
+    const auto remaining = deadline - Clock::now();
+    if (remaining <= Clock::duration::zero())
+        protocol_error("did not respond within the transport timeout");
+    if (remaining < receive_wait)
+        wait_ready(channel_, POLLIN, deadline);
+    return recv(channel_, buffer.data(), buffer.size(),
+        remaining < receive_wait ? MSG_DONTWAIT : 0);
+}
+
 void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point deadline)
 {
     while (!bytes.empty()) {
@@ -806,10 +863,6 @@ void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point
             received_ = received_.subspan(count);
             continue;
         }
-        check_startup();
-        const auto remaining = deadline - Clock::now();
-        if (remaining <= Clock::duration::zero())
-            protocol_error("did not respond within the transport timeout");
         // Most replies arrive in one writev while the host waits. Read the
         // header and payload together and retain any pipelined reply.
         // Once the frame length is known, read larger remaining bodies
@@ -817,20 +870,18 @@ void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point
         // headers/bodies and for multiple small pipelined replies.
         const bool direct = bytes.size() >= receive_buffer_.size();
         const auto destination = direct ? bytes : std::span(receive_buffer_);
-        const auto count = recv(channel_, destination.data(), destination.size(),
-            remaining < receive_wait ? MSG_DONTWAIT : 0);
+        const auto count = read_response(destination, deadline);
         if (count > 0) {
             const auto received = static_cast<std::size_t>(count);
             if (direct)
                 bytes = bytes.subspan(received);
             else
                 received_ = destination.first(received);
-        } else if (count == 0)
-            protocol_error("exited or closed its socket");
-        else if (errno == EAGAIN || errno == EWOULDBLOCK)
-            wait_ready(POLLIN, deadline);
-        else if (errno != EINTR)
+        } else if (count == 0) {
+            protocol_error("exited or closed its reply channel");
+        } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
             system_error("receive response from runner", errno);
+        }
     }
 }
 
@@ -899,7 +950,7 @@ void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         } else if (count == 0) {
             protocol_error("closed its command socket");
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            wait_ready(POLLOUT, deadline);
+            wait_ready(channel_, POLLOUT, deadline);
         } else if (errno != EINTR) {
             system_error("send command to runner", errno);
         }

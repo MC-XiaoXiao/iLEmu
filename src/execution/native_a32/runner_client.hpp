@@ -11,7 +11,6 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
-#include <functional>
 #include <optional>
 #include <span>
 #include <system_error>
@@ -139,8 +138,10 @@ private:
     void check_startup() const;
     [[nodiscard]] Clock::time_point transport_deadline() const;
     void range_command(std::uint32_t opcode, std::uint32_t base, unsigned permissions);
-    void wait_ready(short events, Clock::time_point deadline);
+    [[nodiscard]] int receive_channel() const noexcept;
+    void wait_ready(int fd, short events, Clock::time_point deadline);
     void send_frames(std::span<iovec>, Clock::time_point deadline);
+    ssize_t read_response(std::span<std::byte>, Clock::time_point deadline);
     void receive_bytes(std::span<std::byte>, Clock::time_point deadline);
     void receive_stream(std::span<std::byte>& remaining, Clock::time_point deadline);
     IlemuA32Header receive_header(std::uint32_t opcode, Clock::time_point deadline,
@@ -162,6 +163,7 @@ private:
 
     int channel_ = -1;
     int alias_channel_ = -1;
+    int reply_pipe_ = -1;
     bool canonical_page_supported_ = false;
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;

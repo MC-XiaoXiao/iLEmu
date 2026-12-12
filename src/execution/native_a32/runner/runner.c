@@ -59,6 +59,7 @@ static volatile sig_atomic_t guarded_run;
 static volatile sig_atomic_t dirty_count;
 static int timer_id;
 static int process_id;
+static int reply_fd = ILEMU_A32_SOCKET_FD;
 static uintptr_t host_tls_read_only;
 static uint32_t host_tls_user_rw;
 
@@ -162,7 +163,7 @@ static void reply(uint32_t opcode, int error, const void *payload, uint32_t size
     };
     const size_t count = header.payload_size ? 2 : 1;
     for (size_t first = 0; first < count;) {
-        const long bytes = CALL(__NR_writev, ILEMU_A32_SOCKET_FD, parts + first, count - first);
+        const long bytes = CALL(__NR_writev, reply_fd, parts + first, count - first);
         if (bytes == -EINTR)
             continue;
         if (bytes <= 0)
@@ -579,8 +580,8 @@ static int prepare_timer(void)
 #define ACCEPT BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
 #define TRAP BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | SECCOMP_GUEST_SVC)
 #define ALLOW_NUMBER(number) MATCH(number, 0, 1), ACCEPT
-#define ALLOW_CHANNEL(number) \
-    MATCH(number, 0, 4), LOAD_WORD(args[0]), MATCH(ILEMU_A32_SOCKET_FD, 0, 1), ACCEPT, TRAP
+#define ALLOW_CHANNEL(number, fd) \
+    MATCH(number, 0, 4), LOAD_WORD(args[0]), MATCH(fd, 0, 1), ACCEPT, TRAP
 
 static bool alias_channel_available;
 static const unsigned alias_receive_flags = MSG_DONTWAIT | MSG_CMSG_CLOEXEC;
@@ -629,8 +630,8 @@ static int install_svc_filter(void)
         LOAD_WORD(nr), MATCH(__NR_rt_sigreturn, 0, 1), ACCEPT, TRAP,
         MATCH(syscall_pc, 1, 0), TRAP,
         LOAD_WORD(nr),
-        ALLOW_CHANNEL(__NR_read),
-        ALLOW_CHANNEL(__NR_writev),
+        ALLOW_CHANNEL(__NR_read, ILEMU_A32_SOCKET_FD),
+        ALLOW_CHANNEL(__NR_writev, reply_fd),
         ALLOW_NUMBER(__NR_exit_group),
         ALLOW_NUMBER(__NR_munmap),
         ALLOW_NUMBER(__NR_mprotect),
@@ -1401,7 +1402,7 @@ static int close_inherited_files(void)
         const long fd = strtol(entry->d_name, &end, 10);
         if (end == entry->d_name || *end || fd < 0 || fd > INT_MAX)
             continue;
-        if (fd != directory_fd && fd != ILEMU_A32_SOCKET_FD &&
+        if (fd != directory_fd && fd != ILEMU_A32_SOCKET_FD && fd != reply_fd &&
             !(alias_channel_available && fd == ILEMU_A32_ALIAS_CHANNEL_FD))
             close((int)fd);
     }
@@ -1469,6 +1470,17 @@ int main(void)
         getsockname(ILEMU_A32_SOCKET_FD, &address, &address_size) < 0 ||
         address.sa_family != AF_UNIX)
         return 1;
+
+    const char *reply_pipe_setting = getenv(ILEMU_A32_REPLY_PIPE_ENV);
+    if (reply_pipe_setting && strcmp(reply_pipe_setting, "1") == 0) {
+        struct stat reply_stat;
+        const int flags = fcntl(ILEMU_A32_REPLY_PIPE_FD, F_GETFL);
+        if (flags < 0 || (flags & O_ACCMODE) != O_WRONLY || (flags & O_NONBLOCK) ||
+            fstat(ILEMU_A32_REPLY_PIPE_FD, &reply_stat) < 0 || !S_ISFIFO(reply_stat.st_mode) ||
+            shutdown(ILEMU_A32_SOCKET_FD, SHUT_WR) < 0)
+            return 1;
+        reply_fd = ILEMU_A32_REPLY_PIPE_FD;
+    }
 
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         return 1;
