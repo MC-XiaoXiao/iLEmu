@@ -345,6 +345,10 @@ public:
         const CopyInOperation& preceding_store);
     [[nodiscard]] bool copy_out(
         std::uint32_t address, std::span<std::byte> data) const;
+    // Only a positive answer certifies a match. Missing and nonresident
+    // pages stay on the caller's ordinary checked read path.
+    [[nodiscard]] bool matches_resident_bytes(
+        std::uint32_t address, std::span<const std::byte> expected) const;
     // Installs page-aligned immutable file backing. A guest write automatically
     // detaches that page, providing MAP_PRIVATE/shared-region COW semantics.
     bool map_file(std::uint32_t address, std::uint32_t size,

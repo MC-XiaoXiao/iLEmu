@@ -681,6 +681,22 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb_region(
     }
     std::vector<std::uint32_t> pixels(
         static_cast<std::size_t>(rectangle.width) * rectangle.height);
+    if constexpr (std::endian::native == std::endian::little) {
+        // A packed BGRA strip has the host pixel layout. Read it as a
+        // single checked range, retaining per-row bounds for padded views.
+        if (backing.pixel_format == surface_pixel_format_bgra &&
+            row_bytes == backing.bytes_per_row) {
+            const auto offset = static_cast<std::uint64_t>(rectangle.y) * row_bytes;
+            const auto end = offset + row_bytes * rectangle.height;
+            if (end > backing.allocation_size ||
+                end > std::numeric_limits<std::uint32_t>::max() - backing.base ||
+                !memory.copy_out(backing.base + static_cast<std::uint32_t>(offset),
+                    std::as_writable_bytes(std::span { pixels }))) {
+                return std::nullopt;
+            }
+            return pixels;
+        }
+    }
     for (std::uint32_t row = 0; row < rectangle.height; ++row) {
         const auto source_y = static_cast<std::uint32_t>(rectangle.y) + row;
         const auto offset =
@@ -931,6 +947,22 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         visible_row_bytes > backing->bytes_per_row) {
         return CpuImportResult::Failed;
     }
+    if constexpr (std::endian::native == std::endian::little) {
+        // A firmware publish can cover an unchanged surface. Compare its
+        // actual packed pixels against the last guest image in place. The
+        // GPU may have newer contents which must remain untouched.
+        const auto snapshot = std::as_bytes(std::span { sync_state->guest_pixel_snapshot });
+        if (backing->pixel_format == surface_pixel_format_bgra &&
+            backing->bytes_per_row == visible_row_bytes &&
+            visible_row_bytes * backing->height == snapshot.size() &&
+            written_ranges.size() == 1 && written_ranges.front().address == backing->base &&
+            written_ranges.front().size >= snapshot.size() &&
+            snapshot.size() <= std::numeric_limits<std::uint32_t>::max() - backing->base &&
+            memory.matches_resident_bytes(backing->base, snapshot)) {
+            sync_state->shared_page_generations = shared_changes->page_generations;
+            return CpuImportResult::Completed;
+        }
+    }
     std::vector<HostRectangle> rectangles;
     for (const auto& range : written_ranges) {
         const auto range_begin =
@@ -1014,6 +1046,13 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
                      static_cast<std::uint32_t>(region.rectangle.y) + row) *
                     backing->width) +
                 static_cast<std::uint32_t>(region.rectangle.x);
+            // Publication includes unchanged rows. Only changed rows need
+            // exact pixel runs to preserve unrelated GPU-owned pixels.
+            if (std::memcmp(region.pixels.data() + source_row,
+                    sync_state->guest_pixel_snapshot.data() + snapshot_row,
+                    region.rectangle.width * sizeof(std::uint32_t)) == 0) {
+                continue;
+            }
             std::uint32_t x = 0;
             while (x < region.rectangle.width) {
                 while (x < region.rectangle.width &&

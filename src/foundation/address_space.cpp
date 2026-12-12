@@ -1397,6 +1397,31 @@ bool AddressSpace::copy_out(
     }
 }
 
+bool AddressSpace::matches_resident_bytes(
+    std::uint32_t address, std::span<const std::byte> expected) const
+{
+    if (expected.empty() || range_overflows(address, expected.size()))
+        return false;
+    auto lock = read_lock();
+    if (!range_accessible_locked(address, expected.size(), MemoryPermission::Read) ||
+        range_needs_file_fault_locked(address, expected.size()))
+        return false;
+    const_cast<AddressSpace*>(this)->account_vm_access_locked(
+        address, expected.size(), MemoryPermission::Read);
+    while (!expected.empty()) {
+        const auto* page = find_page_locked(address);
+        if (!page || !page->backing)
+            return false;
+        const auto offset = address & (page_size - 1U);
+        const auto chunk = std::min<std::size_t>(page_size - offset, expected.size());
+        if (std::memcmp(page->backing->bytes().data() + offset, expected.data(), chunk) != 0)
+            return false;
+        expected = expected.subspan(chunk);
+        address += static_cast<std::uint32_t>(chunk);
+    }
+    return true;
+}
+
 void AddressSpace::copy_resident_bytes_locked(
     std::uint32_t address, std::span<std::byte> data) const
 {
