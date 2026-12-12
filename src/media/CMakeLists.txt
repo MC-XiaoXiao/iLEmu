@@ -14,6 +14,7 @@ add_library(ilemu_media STATIC
     core_media_hle.cpp
     video_decoder.cpp
     vxd390_video_hle.cpp
+    jpeg_decoder.cpp
     jpeg_encoder.cpp
     media_library_service.cpp)
 add_library(iLEmu::media ALIAS ilemu_media)
