@@ -755,7 +755,11 @@ private:
         }
         page->second.storage = pending.storage;
         page->second.canonical = true;
-        canonical_observer_stamp_.reset();
+        // A permitted offer already validated this pin under the current
+        // lease. Retain the previous stamp for the other pages so the next
+        // refresh can still check changes since their last validation.
+        if (!pending.permitted)
+            canonical_observer_stamp_.reset();
         acknowledge_page(base);
     }
 
