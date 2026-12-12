@@ -137,8 +137,8 @@ public:
                 return reason;
             const auto stamp = memory.canonical_observer_stamp();
             if (!stamp || stamp != canonical_observer_stamp_) {
-                canonical_observer_stamp_.reset();
-                memory.validate_unobserved_canonical_pages(canonical_pages_);
+                const auto previous = std::exchange(canonical_observer_stamp_, std::nullopt);
+                memory.refresh_unobserved_canonical_pages(canonical_pages_, previous);
                 for (auto page = canonical_pages_.begin(); page != canonical_pages_.end();) {
                     if (page->permitted) {
                         ++page;

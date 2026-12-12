@@ -352,6 +352,8 @@ void AddressSpace::set_parallel_access(bool enabled)
 void AddressSpace::set_exclusive_write_observer(std::function<void()> observer)
 {
     auto lock = write_lock();
+    if (static_cast<bool>(exclusive_write_observer_) != static_cast<bool>(observer))
+        invalidate_canonical_validation_locked();
     exclusive_write_observer_ = std::move(observer);
     clear_parallel_views_locked();
 }
@@ -2432,15 +2434,42 @@ void AddressSpace::advance_canonical_epoch_locked() const noexcept
 
 void AddressSpace::note_canonical_page_change_locked(std::uint32_t base) const noexcept
 {
-    if (native_canonical_tracked_pages_.contains(base))
+    if (native_canonical_tracked_pages_.contains(base)) {
+        mark_canonical_dirty_group_locked(base);
         advance_canonical_epoch_locked();
+    }
+}
+
+void AddressSpace::mark_canonical_dirty_group_locked(std::uint32_t base) const noexcept
+{
+    const auto group = canonical_dirty_group(base);
+    native_canonical_dirty_groups_[group / 64U].fetch_or(
+        std::uint64_t { 1 } << (group % 64U), std::memory_order_relaxed);
 }
 
 void AddressSpace::note_canonical_range_change_locked(
     std::uint32_t first, std::uint64_t end) const noexcept
 {
-    if (native_canonical_tracked_pages_.next(first, end) < end)
+    auto page = native_canonical_tracked_pages_.next(first, end);
+    if (page >= end)
+        return;
+    for (unsigned count = 0; page < end; ++count) {
+        if (count == 64U) {
+            native_canonical_dirty_all_.store(true, std::memory_order_relaxed);
+            break;
+        }
+        mark_canonical_dirty_group_locked(static_cast<std::uint32_t>(page));
+        page = native_canonical_tracked_pages_.next(page + page_size, end);
+    }
+    advance_canonical_epoch_locked();
+}
+
+void AddressSpace::invalidate_canonical_validation_locked() const noexcept
+{
+    if (!native_canonical_tracked_pages_.empty()) {
+        native_canonical_dirty_all_.store(true, std::memory_order_relaxed);
         advance_canonical_epoch_locked();
+    }
 }
 
 void AddressSpace::note_native_page_change_locked(std::uint32_t base) noexcept
@@ -2468,8 +2497,7 @@ void AddressSpace::note_native_range_change_locked(
 
 void AddressSpace::invalidate_native_mirrors_locked() const noexcept
 {
-    if (!native_canonical_tracked_pages_.empty())
-        advance_canonical_epoch_locked();
+    invalidate_canonical_validation_locked();
     if (auto* session = native_memory_session_.get())
         session->invalidate_mirrors();
 }
@@ -3122,7 +3150,7 @@ bool AddressSpace::track_write_generation(
     if (!range_accessible_locked(address, size, MemoryPermission::None)) {
         return false;
     }
-    note_canonical_range_change_locked(page_base(address), page_range_end(address, size));
+    invalidate_canonical_validation_locked();
     TrackedWriteRange tracked { address,
         static_cast<std::uint64_t>(address) + size };
     for (std::size_t index = 0; index < tracked_write_ranges_.size();) {

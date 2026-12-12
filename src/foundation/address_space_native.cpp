@@ -11,6 +11,7 @@
 #include <limits>
 #include <new>
 #include <shared_mutex>
+#include <utility>
 #include <variant>
 
 namespace ilemu {
@@ -255,28 +256,48 @@ public:
     {
         const bool enabled = canonical_enabled();
         const auto file_copy_revision = memory_.native_file_copy_revision_;
+        for (auto& mapping : pages)
+            mapping.permitted = enabled && validate_canonical_page(mapping, file_copy_revision);
+    }
+
+    void refresh_unobserved_canonical_pages(std::span<CanonicalPage> pages,
+        std::optional<CanonicalObserverStamp> previous) override
+    {
+        const auto current = canonical_observer_stamp();
+        if (!current) {
+            validate_unobserved_canonical_pages(pages);
+            return;
+        }
+
+        // Take the groups under the exclusive memory gate. Concurrent
+        // reservation lookups can set bits while sharing that gate, but no
+        // lookup can race this consumption or the actual RUN.
+        std::array<std::uint64_t, canonical_dirty_words> changed;
+        std::uint64_t any = 0;
+        for (std::size_t i = 0; i < changed.size(); ++i) {
+            auto& word = memory_.native_canonical_dirty_groups_[i];
+            changed[i] = word.load(std::memory_order_relaxed);
+            if (changed[i])
+                word.store(0, std::memory_order_relaxed);
+            any |= changed[i];
+        }
+        const auto all = memory_.native_canonical_dirty_all_.load(std::memory_order_relaxed);
+        if (all)
+            memory_.native_canonical_dirty_all_.store(false, std::memory_order_relaxed);
+        const auto checked = std::exchange(memory_.native_canonical_checked_epoch_, (*current)[0]);
+        if (all || !any || !previous || (*previous)[0] != checked ||
+            (*previous)[1] != (*current)[1]) {
+            validate_unobserved_canonical_pages(pages);
+            return;
+        }
+
+        // Colliding addresses cause extra validation; all other groups keep
+        // their previous results. The runner only reuses an exact stamp once
+        // every denied alias has been unmapped.
         for (auto& mapping : pages) {
-            mapping.permitted = false;
-            if (!enabled)
-                continue;
-            const auto* page = memory_.find_page_locked(mapping.base);
-            if (!page || !page->backing || !page->backing->native_slot() ||
-                page->backing->storage_identity() != mapping.storage ||
-                !canonical_eligible_page(mapping.base, page))
-                continue;
-            // New file intervals cannot overlap the canonical resident page.
-            // A remap or fork changes the backing identity. A VM_PROT_COPY
-            // split can retain that identity even after the next private
-            // store clears the page's COW bit, so recheck its file policy.
-            if (mapping.file_copy_revision != 0 &&
-                (mapping.file_copy_revision != file_copy_revision ||
-                    file_copy_revision == std::numeric_limits<std::uint64_t>::max())) {
-                const auto* file = memory_.find_file_mapping_locked(mapping.base);
-                if (!file || !detached_private_file(*file, *page))
-                    continue;
-                mapping.file_copy_revision = file_copy_revision;
-            }
-            mapping.permitted = true;
+            const auto group = canonical_dirty_group(mapping.base);
+            if (changed[group / 64U] & (std::uint64_t { 1 } << (group % 64U)))
+                mapping.permitted = validate_canonical_page(mapping, (*current)[1]);
         }
     }
 
@@ -399,6 +420,26 @@ private:
                memory_.jit_page_table_enabled_ && memory_.jit_write_page_table_enabled_ &&
                !memory_.exclusive_write_observer_ &&
                memory_.parallel_access_ && memory_.pages_.use_count() == 1;
+    }
+
+    bool validate_canonical_page(CanonicalPage& mapping, std::uint64_t file_copy_revision) const
+    {
+        const auto* page = memory_.find_page_locked(mapping.base);
+        if (!page || !page->backing || !page->backing->native_slot() ||
+            page->backing->storage_identity() != mapping.storage ||
+            !canonical_eligible_page(mapping.base, page))
+            return false;
+        // A VM_PROT_COPY split can retain the page identity even after the
+        // next private store clears its COW bit, so recheck its file policy.
+        if (mapping.file_copy_revision != 0 &&
+            (mapping.file_copy_revision != file_copy_revision ||
+                file_copy_revision == std::numeric_limits<std::uint64_t>::max())) {
+            const auto* file = memory_.find_file_mapping_locked(mapping.base);
+            if (!file || !detached_private_file(*file, *page))
+                return false;
+            mapping.file_copy_revision = file_copy_revision;
+        }
+        return true;
     }
 
     bool canonical_eligible_page(std::uint32_t base, const Page* page) const

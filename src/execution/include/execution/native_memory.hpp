@@ -175,6 +175,13 @@ public:
         for (auto& page : pages)
             page.permitted = false;
     }
+    // Recheck already validated aliases using their previous stamp when the
+    // implementation can prove which mappings could have changed.
+    virtual void refresh_unobserved_canonical_pages(std::span<CanonicalPage> pages,
+        std::optional<CanonicalObserverStamp>)
+    {
+        validate_unobserved_canonical_pages(pages);
+    }
     virtual bool is_page_current(std::uint32_t, const NativePage&) const
     {
         return false;
