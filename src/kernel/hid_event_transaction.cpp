@@ -17,6 +17,7 @@
 #include <array>
 #include <bit>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 namespace ilemu {
@@ -70,6 +71,8 @@ namespace {
     constexpr auto create_legacy_acceleration =
         "_IOHIDEventCreateAccelerometerEvent";
     constexpr auto set_float = "_IOHIDEventSetFloatValue";
+    constexpr auto dispatch_event = "__IOHIDEventSystemDispatchEvent";
+    constexpr auto session_callback = "___IOHIDEventSystemEventCallback";
     constexpr auto dispatch_service = HidServiceDelivery::legacy_callback;
     constexpr auto copy_service = "_IOHIDEventSystemCopyService";
     constexpr auto create_number = "_CFNumberCreate";
@@ -332,6 +335,45 @@ namespace {
         }
 
 #ifdef __ANDROID__
+        bool setup_sensor_report(UserlandHleCall& call) const
+        {
+            if (!call.memory().supports_native_anywhere_search())
+                return false;
+            const auto create =
+                call.guest_function_pointer(create_legacy_ambient_light);
+            const auto serialize =
+                call.guest_function_pointer("_IOHIDEventCreateData");
+            const auto length = call.guest_function_pointer("_CFDataGetLength");
+            const auto bytes = call.guest_function_pointer("_CFDataGetBytePtr");
+            if (!create || !serialize || !length || !bytes)
+                return false;
+            const std::array targets { *create, *serialize, *length, *bytes };
+            static constexpr std::uint8_t code[] {
+#include "hid_sensor_report.inc"
+            };
+            // Four saved registers and two words for the stacked options.
+            constexpr std::uint32_t frame_bytes = 6U * 4U;
+            return call.setup_deferred_arm_frontend(
+                code, std::as_bytes(std::span { targets }), frame_bytes);
+        }
+
+        bool setup_call_and_release(UserlandHleCall& call,
+            std::string_view symbol) const
+        {
+            if (!call.memory().supports_native_anywhere_search())
+                return false;
+            const auto target = call.guest_function_pointer(symbol);
+            const auto release = call.guest_function_pointer("_CFRelease");
+            if (!target || !release)
+                return false;
+            const std::array arguments { *target, *release, root_event_ };
+            static constexpr std::uint8_t code[] {
+#include "hid_call_and_release.inc"
+            };
+            return call.setup_deferred_arm_frontend(
+                code, std::as_bytes(std::span { arguments }), 16U);
+        }
+
         bool setup_collection(UserlandHleCall& call) const
         {
             // Keep the guest stack bounded. Larger collections use the
@@ -388,11 +430,18 @@ namespace {
                 // illuminance. Its ARM ABI packs time in r1/r2.
                 const auto lux =
                     std::get<HidEventQueue::AmbientLight>(event_.input).lux;
-                r[13] -= 16U;
                 r[0] = 0U;
                 r[1] = static_cast<std::uint32_t>(event_.timestamp);
                 r[2] = static_cast<std::uint32_t>(event_.timestamp >> 32U);
                 r[3] = std::bit_cast<std::uint32_t>(static_cast<float>(lux));
+#ifdef __ANDROID__
+                if (setup_sensor_report(call)) {
+                    step_ = Step::ReportBytes;
+                    report_batched_ = true;
+                    break;
+                }
+#endif
+                r[13] -= 16U;
                 static_cast<void>(call.memory().write32(r[13], 0U));
                 break;
             }
@@ -435,8 +484,14 @@ namespace {
                 break;
             case Step::ReportLength:
             case Step::ReportBytes:
+                r[0] = report_data_;
+                break;
             case Step::ReleaseReport:
                 r[0] = report_data_;
+#ifdef __ANDROID__
+                if (report_batched_ && setup_call_and_release(call, "_CFRelease"))
+                    step_ = Step::ReleaseEvent;
+#endif
                 break;
             case Step::AccelerationAxis: {
                 const auto* ambient =
@@ -475,8 +530,7 @@ namespace {
                 break;
             }
             case Step::Hand:
-                if (!observer_ && !call.symbol_address(
-                        "__IOHIDEventSystemDispatchEvent"))
+                if (!observer_ && !call.symbol_address(dispatch_event))
                     report_ = DigitizerReport::DisplayWithTranslation;
 #ifdef __ANDROID__
                 if (setup_collection(call)) {
@@ -563,16 +617,26 @@ namespace {
                 r[0] = service_;
                 break;
             case Step::Dispatch:
-                record_handoff(call);
-                r[0] = system_;
-                r[1] = root_event_;
-                break;
             case Step::SessionCallback:
-                record_handoff(call);
                 r[0] = system_;
-                r[1] = 0U;
-                r[2] = 0U;
-                r[3] = root_event_;
+                if (step_ == Step::Dispatch) {
+                    r[1] = root_event_;
+                } else {
+                    r[1] = 0U;
+                    r[2] = 0U;
+                    r[3] = root_event_;
+                }
+#ifdef __ANDROID__
+                // A direct firmware callback takes at most four arguments
+                // and returns no object. Queue delivery and service lookup
+                // have separate ownership rules and keep their own steps.
+                if (setup_call_and_release(call,
+                        step_ == Step::Dispatch ? dispatch_event : session_callback)) {
+                    handed_off_ = true;
+                    step_ = Step::ReleaseEvent;
+                }
+#endif
+                record_handoff(call);
                 break;
             case Step::Callback:
                 r[0] = observer_->target;
@@ -604,7 +668,7 @@ namespace {
                     symbol = "_IOHIDEventCreateData";
                 } else if (step_ == Step::LegacyAccelerometer) {
                     step_ = Step::Dispatch;
-                    symbol = "__IOHIDEventSystemDispatchEvent";
+                    symbol = dispatch_event;
                 } else {
                     step_ = Step::AccelerationAxis;
                     symbol = set_float;
@@ -621,10 +685,31 @@ namespace {
                 symbol = "_CFDataGetBytePtr";
                 break;
             case Step::ReportBytes: {
+                if (report_batched_) {
+                    root_event_ = call.argument(3);
+                    if (!root_event_) {
+                        completion_(handed_off_);
+                        return;
+                    }
+                    report_data_ = call.argument(2);
+                    if (!report_data_) {
+                        step_ = Step::ReleaseEvent;
+                        symbol = "_CFRelease";
+                        break;
+                    }
+                    report_length_ = call.argument(1);
+                    if (!report_length_ || !call.argument(0) ||
+                        !call.memory().accessible(call.argument(0),
+                            report_length_, MemoryPermission::Read)) {
+                        step_ = Step::ReleaseReport;
+                        symbol = "_CFRelease";
+                        break;
+                    }
+                }
                 std::vector<std::byte> data(report_length_);
-                static_cast<void>(
-                    call.memory().copy_out(call.argument(0), data));
-                report_delivery_(call, data);
+                const bool copied = call.memory().copy_out(call.argument(0), data);
+                if (!report_batched_ || copied)
+                    report_delivery_(call, data);
                 step_ = Step::ReleaseReport;
                 symbol = "_CFRelease";
                 break;
@@ -647,7 +732,7 @@ namespace {
                     break;
                 }
                 step_ = Step::Dispatch;
-                symbol = "__IOHIDEventSystemDispatchEvent";
+                symbol = dispatch_event;
                 break;
             case Step::Hand:
                 root_event_ = call.argument(0);
@@ -719,7 +804,7 @@ namespace {
                     symbol = create_number;
                 } else {
                     step_ = Step::Dispatch;
-                    symbol = "__IOHIDEventSystemDispatchEvent";
+                    symbol = dispatch_event;
                 }
                 break;
             case Step::Translation:
@@ -735,7 +820,7 @@ namespace {
                 sender_number_ = call.argument(0);
                 step_ = sender_number_ ? Step::CopyService : Step::Dispatch;
                 symbol = sender_number_ ? copy_service
-                                        : "__IOHIDEventSystemDispatchEvent";
+                                        : dispatch_event;
                 break;
             case Step::CopyService:
                 service_ = call.argument(0);
@@ -749,7 +834,7 @@ namespace {
                 } else {
                     step_ = service_ ? Step::DispatchService : Step::Dispatch;
                     symbol = service_ ? dispatch_service
-                                      : "__IOHIDEventSystemDispatchEvent";
+                                      : dispatch_event;
                 }
                 break;
             case Step::CopyDispatchQueue:
@@ -809,7 +894,7 @@ namespace {
             // share the session callback on firmware without native dispatch.
             if (step_ == Step::Dispatch && !call.symbol_address(symbol)) {
                 step_ = Step::SessionCallback;
-                symbol = "___IOHIDEventSystemEventCallback";
+                symbol = session_callback;
             }
             const auto setup = [self = shared_from_this()](
                                    UserlandHleCall& next) {
@@ -851,6 +936,7 @@ namespace {
         Step step_;
         bool handed_off_ { };
         bool collection_batched_ { };
+        bool report_batched_ { };
         std::uint32_t acceleration_axis_ { };
         std::uint32_t root_event_ { };
         std::uint32_t child_event_ { };

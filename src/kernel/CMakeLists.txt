@@ -125,6 +125,7 @@ if(ANDROID)
     function(ilemu_embed_arm_guest target source)
         get_filename_component(name "${source}" NAME_WE)
         set(guest "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+        set(embed "${PROJECT_SOURCE_DIR}/cmake/embed_arm_guest.cmake")
         add_custom_command(OUTPUT "${guest}.inc"
             BYPRODUCTS "${guest}.o" "${guest}.bin"
             COMMAND "${CMAKE_C_COMPILER}" --target=armv6-none-eabi -c
@@ -132,11 +133,13 @@ if(ANDROID)
             COMMAND "${CMAKE_OBJCOPY}" -O binary --only-section=.text
                 "${guest}.o" "${guest}.bin"
             COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin"
-                "-DOUTPUT=${guest}.inc" -P "${CMAKE_CURRENT_SOURCE_DIR}/graphics/embed_guest.cmake"
-            DEPENDS "${source}" graphics/embed_guest.cmake VERBATIM)
+                "-DOUTPUT=${guest}.inc" -P "${embed}"
+            DEPENDS "${source}" "${embed}" VERBATIM)
         target_sources(${target} PRIVATE "${guest}.inc")
     endfunction()
     ilemu_embed_arm_guest(ilemu_kernel hid_digitizer.S)
+    ilemu_embed_arm_guest(ilemu_kernel hid_sensor_report.S)
+    ilemu_embed_arm_guest(ilemu_kernel hid_call_and_release.S)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/mbx_guest.S)
     target_include_directories(ilemu_kernel_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
