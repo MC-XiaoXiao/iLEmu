@@ -137,18 +137,25 @@ void CompatibilityKernel::dispatch_mach_message(
         }
         return;
     }
-    auto bits =
-        memory_.read32(message_address + darwin::mig_wire::header_bits_offset);
-    const auto remote_port = memory_.read32(
-        message_address + darwin::mig_wire::header_remote_port_offset);
-    const auto local_port = memory_.read32(
-        message_address + darwin::mig_wire::header_local_port_offset);
-    const auto message_id = memory_.read32(
-        message_address + darwin::mig_wire::header_identifier_offset);
+    // Snapshot the fixed prefix under a single memory lock. Keep the
+    // original field-by-field fault order when a header straddles pages.
+    std::array<std::byte, darwin::mig_wire::message_header_size> header;
+    const bool have_header = message_address % AddressSpace::page_size <=
+                                 AddressSpace::page_size - header.size() &&
+                             memory_.copy_out(message_address, header);
+    const auto word = [&](std::uint32_t offset) -> std::optional<std::uint32_t> {
+        if (have_header)
+            return read_little_word(header, offset);
+        return memory_.read32(message_address + offset);
+    };
+    auto bits = word(darwin::mig_wire::header_bits_offset);
+    const auto remote_port = word(darwin::mig_wire::header_remote_port_offset);
+    const auto local_port = word(darwin::mig_wire::header_local_port_offset);
+    const auto message_id = word(darwin::mig_wire::header_identifier_offset);
     // A send-only mach_msg legitimately carries MACH_PORT_NULL in the local
     // header slot.  Keep the optional reply port distinct from a failed read.
     if (!bits || !remote_port || !local_port || !message_id) {
-        registers[0] = 0x1000000eU; // MACH_SEND_INVALID_MEMORY
+        registers[0] = darwin::mach_message::send_too_large;
         return;
     }
     if (wants_send) {
