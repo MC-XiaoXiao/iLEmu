@@ -116,6 +116,8 @@ public:
             return false;
         }
         shared_pages_.clear();
+        untracked_shared_pages_ = 0;
+        tracked_generation_.reset();
         pages_.clear();
         canonical_pages_.clear();
         canonical_observer_stamp_.reset();
@@ -155,6 +157,8 @@ public:
             }
         }
         const auto descriptor_generation = memory.descriptor_write_generation();
+        const auto tracked_generation = shared_pages_.empty()
+            ? std::nullopt : memory.tracked_write_generation();
         if (!descriptor_generation || descriptor_generation != descriptor_generation_ ||
             needs_full_refresh()) {
             for (auto page = pages_.begin(); page != pages_.end();) {
@@ -169,32 +173,19 @@ public:
                 if (const auto page = pages_.find_uncached(base); page != pages_.end())
                     refresh_page(memory, page);
             }
-            // Local changes were checked above. Unchanged physical stamps
-            // now suffice for certified backings shared with another task.
-            for (std::size_t index = 0; index < shared_pages_.size();) {
-                const auto& shared = shared_pages_[index];
-                const bool current = shared.write_token &&
-                    shared.write_token->load(std::memory_order_acquire) == shared.write_generation;
-                // Batch only the cheap generation comparisons. Check before
-                // every refresh that can issue a runner request. Guest entry
-                // has its own mandatory checkpoint after this scan.
-                if (!current || index % 32U == 0) {
-                    if (const auto reason = checkpoint(); reason != StopReason::None)
-                        return reason;
-                }
-                if (current) {
-                    ++index;
-                    continue;
-                }
-                const auto key = shared.key;
-                refresh_page(memory, shared.page);
-                if (index < shared_pages_.size() && shared_pages_[index].key == key)
-                    ++index;
+            // The aggregate covers physical writes only. Always process
+            // local mapping, permission and content changes first.
+            if (untracked_shared_pages_ || !tracked_generation ||
+                tracked_generation != tracked_generation_) {
+                if (const auto reason = refresh_shared_pages(memory, checkpoint);
+                    reason != StopReason::None)
+                    return reason;
             }
         }
-        // Keep the sample taken before inspecting the pages. A concurrent
-        // descriptor update during the scan will force another validation.
+        // Commit only pre-scan samples, and only after a complete pass.
+        // A concurrent publication must force another validation.
         descriptor_generation_ = descriptor_generation;
+        tracked_generation_ = tracked_generation;
         validate_mirrors();
         // Promotion is optional. Bound its work independently of how many
         // dirty pages were published during the preceding execution window.
@@ -662,6 +653,31 @@ private:
             ++page.alias->writers;
     }
 
+    StopReason refresh_shared_pages(NativeMemoryLease& memory, const auto& checkpoint)
+    {
+        for (std::size_t index = 0; index < shared_pages_.size();) {
+            const auto& shared = shared_pages_[index];
+            const bool current = shared.write_token &&
+                shared.write_token->load(std::memory_order_acquire) == shared.write_generation;
+            // Batch only the cheap generation comparisons. Check before
+            // every refresh that can issue a runner request. Guest entry
+            // has its own mandatory checkpoint after this scan.
+            if (!current || index % 32U == 0) {
+                if (const auto reason = checkpoint(); reason != StopReason::None)
+                    return reason;
+            }
+            if (current) {
+                ++index;
+                continue;
+            }
+            const auto key = shared.key;
+            refresh_page(memory, shared.page);
+            if (index < shared_pages_.size() && shared_pages_[index].key == key)
+                ++index;
+        }
+        return StopReason::None;
+    }
+
     void refresh_page(NativeMemoryLease& memory, MirrorPageMap::iterator page)
     {
         // The separate per-lease admission check covers live canonical data.
@@ -897,8 +913,11 @@ private:
 
     void erase_shared_page(MirrorPageMap::iterator page)
     {
-        if (page->second.shared_storage != 0)
-            shared_pages_.erase(find_shared_page(page->second.shared_storage, page->first));
+        if (page->second.shared_storage == 0)
+            return;
+        if (!page->second.external_write_token)
+            --untracked_shared_pages_;
+        shared_pages_.erase(find_shared_page(page->second.shared_storage, page->first));
     }
 
     void update_shared_page(MirrorPageMap::iterator page)
@@ -910,10 +929,15 @@ private:
         const auto index = find_shared_page(key.first, key.second);
         const SharedPage shared { key, page, snapshot.external_write_token.get(),
             snapshot.external_write_generation };
-        if (index != shared_pages_.end() && index->key == key)
+        if (index != shared_pages_.end() && index->key == key) {
+            if (!index->write_token)
+                --untracked_shared_pages_;
             *index = shared;
-        else
+        } else {
             shared_pages_.insert(index, shared);
+        }
+        if (!shared.write_token)
+            ++untracked_shared_pages_;
     }
 
     void replace(NativeMemoryLease& memory, MirrorPageMap::iterator page, NativePage updated)
@@ -962,6 +986,8 @@ private:
     std::map<std::uint32_t, NativePage> read_shadows_;
     MirrorPageMap pages_;
     std::vector<SharedPage> shared_pages_;
+    std::size_t untracked_shared_pages_ = 0;
+    std::optional<std::uint64_t> tracked_generation_;
     std::vector<std::uint32_t> dirty_pages_;
     std::vector<std::uint32_t> alias_writers_;
     std::vector<NativeMemoryLease::CanonicalPage> canonical_pages_;

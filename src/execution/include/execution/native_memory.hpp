@@ -192,6 +192,12 @@ public:
     {
         return {};
     }
+    // An unchanged sample certifies that no external write token advanced.
+    // Pages without a token still need individual validation on every entry.
+    virtual std::optional<std::uint64_t> tracked_write_generation() const noexcept
+    {
+        return {};
+    }
     // Apply bytes changed by a child write, using the snapshot as its baseline.
     // Call this only for a page the child actually dirtied.
     virtual bool commit_dirty_page(std::uint32_t base,

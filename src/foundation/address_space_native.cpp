@@ -212,6 +212,11 @@ public:
         return native_descriptor_write_generation();
     }
 
+    std::optional<std::uint64_t> tracked_write_generation() const noexcept override
+    {
+        return native_tracked_write_generation();
+    }
+
     std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t base) override
     {
         auto* page = memory_.find_page_locked(base);
