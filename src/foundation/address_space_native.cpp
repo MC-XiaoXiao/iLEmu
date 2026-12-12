@@ -125,11 +125,16 @@ public:
         const auto base = native_page_base(address);
         if (permission == MemoryPermission::Write) {
             const auto* page = memory_.find_page_locked(base);
-            if (page && page->copy_may_observe_shared) {
-                // Distinct child mappings cannot directly share writes. A
-                // requested COW store can proceed on a detached private page.
-                auto* copy = memory_.ensure_page_locked(base);
-                static_cast<void>(memory_.writable_backing_locked(*copy, nullptr, true));
+            constexpr auto rw = unsigned(MemoryPermission::Read | MemoryPermission::Write);
+            const bool demand_zero = (!page || (!page->backing && !page->instructions)) &&
+                translated_permissions(base, page) == rw && !memory_.find_file_mapping_locked(base);
+            if (demand_zero || (page && page->copy_may_observe_shared)) {
+                // Materialize an anonymous page on the actual store fault so
+                // its first snapshot can use private write guards. A COW page
+                // observing a shared writer must also detach before retrying.
+                // Only commit_dirty_page publishes the write.
+                auto* target = memory_.ensure_page_locked(base);
+                static_cast<void>(memory_.writable_backing_locked(*target, nullptr, true));
                 memory_.refresh_jit_page_locked(base);
             }
         }
