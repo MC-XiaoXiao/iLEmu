@@ -460,6 +460,11 @@ bool RunnerClient::permits_anywhere_range(std::uint32_t base, std::uint32_t size
 std::optional<std::uint32_t> RunnerClient::find_anywhere_range(
     std::uint32_t base, std::uint32_t size, std::uint32_t limit)
 {
+    // A search must return directly mappable pages. The low-address
+    // compatibility layer is reserved for fixed guest mappings.
+    base = std::max(base, ILEMU_A32_ALIAS_MIN_ADDRESS);
+    if (std::uint64_t { base } + size > limit)
+        return {};
     const IlemuA32FindRange request { base, size, limit };
     std::uint32_t address;
     command(ILEMU_A32_FIND_ANYWHERE_RANGE, bytes_of(request), {}, writable_bytes_of(address));
