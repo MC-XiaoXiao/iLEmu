@@ -23,7 +23,7 @@ namespace ilemu {
 class HostSurface;
 class HostSurfacePresentationLease;
 
-// CPU panel sinks use the same attenuation as the native black overlay pass.
+// CPU panel sinks use the same attenuation as the native fade to black.
 void apply_display_backlight(
     std::span<std::uint32_t> pixels, std::uint8_t level);
 
