@@ -14,7 +14,7 @@
 namespace ilemu::execution {
 
 constexpr std::size_t native_page_size = 4096;
-constexpr std::size_t native_canonical_arena_count = 3;
+constexpr std::size_t native_canonical_arena_count = 6;
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
 

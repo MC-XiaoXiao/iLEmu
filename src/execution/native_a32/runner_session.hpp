@@ -172,11 +172,17 @@ public:
             // Local changes were checked above. Unchanged physical stamps
             // now suffice for certified backings shared with another task.
             for (std::size_t index = 0; index < shared_pages_.size();) {
-                if (const auto reason = checkpoint(); reason != StopReason::None)
-                    return reason;
                 const auto& shared = shared_pages_[index];
-                if (shared.write_token &&
-                    shared.write_token->load(std::memory_order_acquire) == shared.write_generation) {
+                const bool current = shared.write_token &&
+                    shared.write_token->load(std::memory_order_acquire) == shared.write_generation;
+                // Batch only the cheap generation comparisons. Check before
+                // every refresh that can issue a runner request. Guest entry
+                // has its own mandatory checkpoint after this scan.
+                if (!current || index % 32U == 0) {
+                    if (const auto reason = checkpoint(); reason != StopReason::None)
+                        return reason;
+                }
+                if (current) {
                     ++index;
                     continue;
                 }

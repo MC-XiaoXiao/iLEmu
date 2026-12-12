@@ -1563,7 +1563,19 @@ bool AddressSpace::share_pages_locked(std::uint32_t address, std::uint64_t end,
         finish_shared_write_tracking_locked(initial_tracking_epoch,
             tracking_transitions, tracked_backing_may_have_aliases);
     }
-    invalidate_native_mirrors_locked();
+    // A tracking transition on an aliased backing can change the native
+    // eligibility of a view outside this interval. Keep the full fallback
+    // for that case and for a concurrent transition in another task.
+    if ((tracking_transitions && tracked_backing_may_have_aliases) ||
+        GuestPageBacking::shared_write_tracking_epoch() !=
+            initial_tracking_epoch + tracking_transitions) {
+        invalidate_native_mirrors_locked();
+    } else {
+        // Sharing may change a backing's owner count. Recheck all direct
+        // mappings, but only journal the ordinary mirrors being exported.
+        invalidate_canonical_validation_locked();
+        note_native_range_change_locked(address, end);
+    }
     bump_executable_content_generation_locked();
     return true;
 }
@@ -1672,7 +1684,16 @@ bool AddressSpace::map_page_ranges(std::uint32_t address, std::uint32_t size,
             initial_tracking_epoch, tracking_transitions, true);
     }
     refresh_jit_page_range_locked(address, end);
-    invalidate_native_mirrors_locked();
+    // This interval was vacant on entry. Existing aliases still undergo
+    // shared write validation. Changes to backing ownership also require
+    // rechecking every direct mapping, even outside the imported range.
+    if (tracking_transitions ||
+        GuestPageBacking::shared_write_tracking_epoch() != initial_tracking_epoch) {
+        invalidate_native_mirrors_locked();
+    } else {
+        invalidate_canonical_validation_locked();
+        note_native_range_change_locked(address, end);
+    }
     bump_executable_content_generation_locked();
     if (mapping_lease_token)
         *mapping_lease_token = create_mapping_lease_locked(address, end);
