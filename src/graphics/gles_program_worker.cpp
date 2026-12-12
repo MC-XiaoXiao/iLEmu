@@ -24,6 +24,7 @@ namespace {
 
     std::atomic_uint64_t completion_generation { 1 };
     thread_local std::uint64_t executing_work_sequence { };
+    thread_local std::weak_ptr<const GlesRenderer> submitted_compositor;
     std::mutex wake_mutex;
     std::condition_variable host_activity;
     std::function<void()> completion_wake;
@@ -220,6 +221,14 @@ namespace {
             return result;
         }
 
+        bool compositor_covers_flush(const GlesRenderer& renderer)
+        {
+            std::unique_lock lock { credits_->mutex, std::try_to_lock };
+            return lock && waiting_ && !assisting_ && !maintenance_ && !stopping_ &&
+                   owners_retiring_ == 0 && credits_->count == 0 &&
+                   last_compositor_.lock().get() == &renderer;
+        }
+
         void wake_worker() { available_.notify_one(); }
 
         bool assist_copy(std::uint64_t sequence)
@@ -371,6 +380,9 @@ namespace {
             bool wake = false;
             {
                 std::lock_guard lock { credits_->mutex };
+                // Replace the record even for unrelated commands. Only the
+                // last executed job can vouch for an empty Guest stream.
+                last_compositor_ = std::move(submitted_compositor);
                 completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
                     : std::min_element(commands_.begin(), commands_.end(),
                           [](const auto& left, const auto& right) {
@@ -446,6 +458,7 @@ namespace {
         std::shared_ptr<Credits> credits_ { std::make_shared<Credits>() };
         std::condition_variable available_;
         std::deque<Command> commands_;
+        std::weak_ptr<const GlesRenderer> last_compositor_;
         std::uint64_t next_sequence_ { 1 }, completed_sequence_ { };
         bool stopping_ { }, maintenance_ { };
         bool waiting_ { }, assisting_ { };
@@ -736,6 +749,17 @@ GlesCopyAssist::~GlesCopyAssist()
 bool GlesCopyAssist::available()
 {
     return assist_enabled && !pending_copy.executor;
+}
+
+void GlesCopyAssist::compositor_submitted(const GlesRenderer& renderer)
+{
+    if (executing_work_sequence)
+        submitted_compositor = renderer.weak_from_this();
+}
+
+bool GlesCopyAssist::compositor_covers_flush(const GlesRenderer& renderer)
+{
+    return available() && shared_executor()->compositor_covers_flush(renderer);
 }
 
 bool GlesCopyAssist::pending()

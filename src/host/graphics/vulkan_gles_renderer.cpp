@@ -1154,6 +1154,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::lock_guard lock { renderer_.mutex_ };
             try {
                 renderer_.submit_commands(false, reason);
+                // The presentation shortcut above does not certify that
+                // the command stream has already been submitted.
+                if (reason == PerfSubmitReason::Compositor)
+                    GlesCopyAssist::compositor_submitted(renderer_);
                 return true;
             } catch (...) {
                 renderer_.last_failure_reason_.store(

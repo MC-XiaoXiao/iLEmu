@@ -113,6 +113,16 @@ void Mbx2dHle::submit(
             plan->publication =
                 destination->backing->provenance.publication_sequence;
     }
+    // A flush only enqueues pending work. Finish and swap still need
+    // their own GPU wait or presentation, even after a compositor submit.
+    if (kind == SubmissionKind::Flush && command_encoder_ && host_graphics_ &&
+        GlesCopyAssist::compositor_covers_flush(*host_graphics_)) {
+        const auto live = submission_destination_live(call, *plan);
+        if (live)
+            submit_destination(call, context_api);
+        call.set_return(live ? mbx2d_abi::success : mbx2d_abi::failure);
+        return;
+    }
     // The private store stays gated while this plan is pending. Cancellation
     // before admission or failure before cleanup returns the owned snapshot.
     lease->complete_core = [this, plan] {

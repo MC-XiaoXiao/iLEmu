@@ -178,6 +178,11 @@ public:
     GlesCopyAssist& operator=(const GlesCopyAssist&) = delete;
     static bool available();
     static bool pending();
+    // The compositor ends its FIFO job by submitting the entire Vulkan
+    // stream. A serial owner can reuse that submission for an empty flush.
+    static void compositor_submitted(const GlesRenderer& renderer);
+    [[nodiscard]] static bool compositor_covers_flush(
+        const GlesRenderer& renderer);
     static void run(std::uint64_t sequence);
 private:
     bool enabled_;
