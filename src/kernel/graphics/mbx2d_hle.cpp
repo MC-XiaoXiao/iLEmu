@@ -66,7 +66,7 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
     , command_encoder_ { host_graphics_->create_command_encoder() }
 {
     if (registry.routine_policy() == UserlandHleRegistry::RoutinePolicy::PreferFirmware)
-        guest_.emplace();
+        guest_ = GuestFrontend { };
     registry.register_call_gate(std::string { mbx2d_image },
         [this](UserlandHleCall& call, UserlandHleRegistry::Handler handler) {
             enter_graphics_call(call, std::move(handler));
@@ -313,7 +313,7 @@ void Mbx2dHle::reset()
 {
     reset_renderer();
     if (guest_)
-        guest_.emplace();
+        guest_ = GuestFrontend { };
 }
 
 void Mbx2dHle::reset_renderer()
