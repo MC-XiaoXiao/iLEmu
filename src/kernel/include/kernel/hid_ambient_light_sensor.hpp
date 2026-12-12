@@ -21,6 +21,7 @@ public:
         std::lock_guard lock { mutex_ };
         open_ = false;
         next_sample_.reset();
+        last_sample_.reset();
     }
     void set_continuous(bool enabled, std::uint64_t now)
     {
@@ -45,6 +46,7 @@ public:
         std::lock_guard lock { mutex_ };
         if (!next_sample_ || now < *next_sample_)
             return std::nullopt;
+        last_sample_ = now;
         next_sample_ = now + period_;
         return HidEventQueue::Event { HidEventQueue::AmbientLight { lux },
             now };
@@ -53,14 +55,20 @@ public:
 private:
     void schedule(std::uint64_t now)
     {
-        next_sample_ = open_ && continuous_ && period_ != 0U
-                           ? std::optional { now }
-                           : std::nullopt;
+        if (!open_ || !continuous_ || period_ == 0U) {
+            last_sample_.reset();
+            next_sample_.reset();
+            return;
+        }
+        // Legacy HID sessions can reapply the interval from the report
+        // callback. Only the first sample of a stream is immediately due.
+        next_sample_ = last_sample_ ? *last_sample_ + period_ : now;
     }
     mutable std::mutex mutex_;
     bool open_ { };
     bool continuous_ { };
     std::uint64_t period_ { 100'000'000U };
+    std::optional<std::uint64_t> last_sample_;
     std::optional<std::uint64_t> next_sample_;
 };
 
