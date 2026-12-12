@@ -42,8 +42,16 @@ namespace {
             if (prior == previous.end() || prior->input.phase == TouchPhase::Up ||
                 prior->input.phase == TouchPhase::Cancel)
                 continue;
-            delta[0] += contact.input.x - prior->input.x;
-            delta[1] += contact.input.y - prior->input.y;
+            if (previous.size() == 1 && current.size() == 1) {
+                // The legacy session reports translation in whole display
+                // points. Quantize the endpoints so that fractions of a point
+                // accumulate across samples instead of vanishing on each move.
+                delta[0] = std::round(contact.input.x) - std::round(prior->input.x);
+                delta[1] = std::round(contact.input.y) - std::round(prior->input.y);
+            } else {
+                delta[0] += contact.input.x - prior->input.x;
+                delta[1] += contact.input.y - prior->input.y;
+            }
             ++count;
         }
         if (count != 0) {
