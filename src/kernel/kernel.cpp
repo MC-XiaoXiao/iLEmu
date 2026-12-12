@@ -3652,6 +3652,36 @@ CompatibilityKernel::next_display_vsync_deadline() const
     return kernel_iokit::display::next_vsync_deadline_locked(*shared_state_);
 }
 
+void CompatibilityKernel::set_panel_cadence(
+    std::uint64_t period, std::uint64_t anchor)
+{
+    if (period < 16'000'000 || period > 17'200'000)
+        return;
+    auto& state = *shared_state_;
+    {
+        std::lock_guard lock { state.mach_mutex };
+        const auto now = state.clock.now();
+        // A scheduled edge is immutable, even across a period change. All
+        // registrations share that edge. Only subsequent intervals change.
+        if (!state.iokit_display_vsync_deadlines.empty()) {
+            if (period == state.display_period_ns)
+                return;
+            kernel_iokit::display::deliver_due_vsync_locked(state, now);
+        }
+        // Selector-off can be transient. Keep even a disabled client's
+        // pending future edge, so rapid re-enable cannot get a second pulse.
+        state.display_anchor_ns = anchor % period;
+        for (const auto& [object, registration] : state.iokit_display_vsync) {
+            if (registration.next_deadline && *registration.next_deadline > now) {
+                state.display_anchor_ns = *registration.next_deadline;
+                break;
+            }
+        }
+        state.display_period_ns = period;
+    }
+    display_state_->set_nominal_period(std::chrono::nanoseconds { period });
+}
+
 void CompatibilityKernel::advance_absolute_time(std::uint64_t deadline)
 {
     shared_state_->clock.advance_to(deadline);

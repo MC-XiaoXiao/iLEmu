@@ -26,6 +26,9 @@
 #include "runtime/live_button_scheduler.hpp"
 #include "runtime/live_touch_scheduler.hpp"
 #include "runtime/realtime_pacer.hpp"
+#if defined(__ANDROID__)
+#include "foundation/android_display_clock.hpp"
+#endif
 #include "runtime/session_host.hpp"
 #include "sensor_control.hpp"
 #include "session_catalog.hpp"
@@ -2963,6 +2966,12 @@ void EmulatorSession::run()
     // device-service watermark separately so reads cannot skip due events.
     auto last_device_service_time =
         initial_runtime->kernel->current_absolute_time();
+#if defined(__ANDROID__)
+    std::uint64_t next_panel_check {};
+    std::int64_t last_panel_sample {};
+    std::uint64_t last_panel_period {};
+    unsigned panel_clock_reports {};
+#endif
     const auto synchronize_device_time_to_host = [&]() {
         const PerformanceLatencyScope latency { PerfLatencyKind::RuntimeDeviceService,
             performance_counters().cpu_source_diagnostics_enabled() };
@@ -2989,6 +2998,41 @@ void EmulatorSession::run()
         }
         initial_runtime->kernel->advance_absolute_time(host_time);
         last_device_service_time = host_time;
+#if defined(__ANDROID__)
+        if (native_a32 && options.time_dilation == 1 && host_time >= next_panel_check) {
+            next_panel_check = host_time + 40'000'000;
+            const auto now = std::chrono::steady_clock::now();
+            const auto observed = android_display_clock.read(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    now.time_since_epoch()).count());
+            if (observed.frame_ns != last_panel_sample) {
+                last_panel_sample = observed.frame_ns;
+                const auto period = observed.period_ns ? observed.period_ns
+                    : iokit_abi::display_vsync::period_absolute_time;
+                // Project an observed edge forward before mapping so a sample
+                // from before session start cannot clamp to the clock epoch.
+                auto edge = std::chrono::steady_clock::time_point {
+                    std::chrono::nanoseconds { observed.frame_ns } };
+                if (observed.period_ns) {
+                    const auto step = std::chrono::nanoseconds { period };
+                    if (edge < now)
+                        edge += step * (1 + (now - edge) / step);
+                }
+                if (observed.period_ns || last_panel_period)
+                    initial_runtime->kernel->set_panel_cadence(period,
+                        observed.period_ns ? realtime_pacer->device_time_at(edge) : 0);
+                if ((last_panel_period != observed.period_ns || !panel_clock_reports) &&
+                    panel_clock_reports < 6) {
+                    ++panel_clock_reports;
+                    output.line("[native-a32] display-clock=" +
+                        std::string(observed.period_ns ? "choreographer" :
+                            (observed.frame_ns ? "nominal" : "fallback")) +
+                        " period-ns=" + std::to_string(period));
+                }
+                last_panel_period = observed.period_ns;
+            }
+        }
+#endif
         for (auto& runtime : runtimes) {
             if (runtime.get() != initial_runtime &&
                 !runtime->kernel->process().exited) {

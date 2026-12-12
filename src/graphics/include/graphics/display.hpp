@@ -99,6 +99,11 @@ public:
     explicit DisplayState(DisplayGeometry geometry,
         std::chrono::nanoseconds nominal_period = { });
 
+    void set_nominal_period(std::chrono::nanoseconds period)
+    {
+        std::lock_guard lock { mutex_ };
+        nominal_period_ = period;
+    }
     void set_boot_logo(std::vector<std::uint32_t> pixels);
     [[nodiscard]] bool showing_boot_logo() const;
     void set_presenter(Presenter presenter);

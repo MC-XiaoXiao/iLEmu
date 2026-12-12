@@ -39,6 +39,7 @@ internal object NativeBridge {
         ContainerTasks.reclaimNativeSessionMemory()
     }
 
+    external fun observePanel(enabled: Boolean)
     external fun beginAndroidTouchBatch(): Boolean
     external fun annotateAndroidTouchSample(device: Int, finger: Int, action: Int,
         whenNs: Long, x: Float, y: Float)

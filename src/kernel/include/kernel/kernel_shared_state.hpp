@@ -1933,6 +1933,14 @@ struct KernelSharedState {
     // port is also a global ipc_port object, never a task-local Mach name.
     std::map<std::uint32_t, IOKitDisplayVSync> iokit_display_vsync;
     std::uint64_t iokit_display_vsync_registration_generation { };
+    std::uint64_t display_period_ns { iokit_abi::display_vsync::period_absolute_time };
+    std::uint64_t display_anchor_ns {};
+    [[nodiscard]] std::uint64_t next_panel_pulse(std::uint64_t now) const
+    {
+        if (now < display_anchor_ns)
+            return display_anchor_ns;
+        return now + display_period_ns - (now - display_anchor_ns) % display_period_ns;
+    }
     // Enabled registrations are indexed by their next timer deadline so the
     // kernel deadline path does not scan every display connection.
     std::set<std::pair<std::uint64_t, std::uint32_t>>
