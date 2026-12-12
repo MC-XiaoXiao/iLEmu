@@ -27,9 +27,9 @@ public:
         if (channels != 1 || active_)
             return {};
         auto scope = std::make_unique<DispatchPlacement>();
+        scope->mode_ = mode;
         if (!scope->choose())
             return {};
-        scope->mode_ = mode;
         active_ = scope.get();
         return scope;
     }
@@ -210,6 +210,13 @@ private:
             return false;
         for (unsigned i = 0; i < count; ++i)
             preferred_[i] = cores[i].id;
+        // On a split top tier the lone fastest CPU can clock down
+        // between short control bursts. Let a runner use it and keep
+        // the interactive owner in the tier shared with the other
+        // runner. Both roles retain alternatives if a CPU is parked.
+        if (!headless() && cores[0].capacity > cores[1].capacity &&
+            cores[1].capacity == cores[3].capacity)
+            std::swap(preferred_[0], preferred_[1]);
         count_ = count;
         return true;
     }
