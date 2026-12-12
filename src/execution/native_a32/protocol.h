@@ -12,14 +12,15 @@
 #define ILEMU_A32_ALIAS_CHANNEL_FD 4
 #define ILEMU_A32_REPLY_PIPE_FD 5
 #define ILEMU_A32_EXCHANGE_FD 6
-#define ILEMU_A32_EXCHANGE_ENV "ILEMU_A32_FRAME_EXCHANGE"
+/* The slot layout changed without changing the backing size. Older
+ * peers must stay on the version-independent stream transport. */
+#define ILEMU_A32_EXCHANGE_ENV "ILEMU_A32_FRAME_EXCHANGE_V2"
 #define ILEMU_A32_REPLY_PIPE_ENV "ILEMU_A32_REPLY_PIPE"
 #define ILEMU_A32_ALIAS_MAP_FD 0
 #define ILEMU_A32_ALIAS_MIN_ADDRESS UINT32_C(0x10000)
 #define ILEMU_A32_PAGE_SIZE UINT32_C(4096)
-/* Both slots share three pages. Each holds a page plus RUN metadata.
- * Larger batches use the stream so every guest entry and exit only has
- * to change the protection of this small mapping. */
+/* The two slots meet in the middle page. Each holds a page plus RUN
+ * metadata. Larger batches stay on the stream. */
 #define ILEMU_A32_SLOT_BYTES (3U * ILEMU_A32_PAGE_SIZE / 2U)
 #define ILEMU_A32_MAX_HOST_LOADS 8U
 #define ILEMU_A32_CANONICAL_SLOTS UINT32_C(128)

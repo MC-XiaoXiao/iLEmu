@@ -19,13 +19,23 @@ enum {
 
 typedef struct {
     uint32_t state;
-    uint8_t bytes[ILEMU_A32_SLOT_BYTES - sizeof(uint32_t)];
 } IlemuA32FrameSlot;
 
+/* Requests end at the request state. Replies start after the reply state.
+ * The fast RUN handoff needs only the middle page, including both atomics.
+ * The command loop can still use each slot's full independent capacity. */
 typedef struct {
+    uint8_t request_bytes[ILEMU_A32_SLOT_BYTES - sizeof(uint32_t)];
     IlemuA32FrameSlot request;
     IlemuA32FrameSlot reply;
+    uint8_t reply_bytes[ILEMU_A32_SLOT_BYTES - sizeof(uint32_t)];
 } IlemuA32RunExchange;
+
+/* Both sides validate the length before computing this offset. */
+static inline uint8_t *request_payload(IlemuA32RunExchange *frames, size_t size)
+{
+    return frames->request_bytes + (sizeof(frames->request_bytes) - size);
+}
 
 /* Slot states 0 and 1 are reserved. A committed size always includes at
  * least one header. A release publication makes the entire payload visible

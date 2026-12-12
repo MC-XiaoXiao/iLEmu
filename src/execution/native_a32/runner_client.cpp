@@ -192,13 +192,17 @@ public:
             return false;
         std::size_t size = 0;
         for (const auto& part : segments) {
-            if (part.iov_len > sizeof(request.bytes) - size) {
+            if (part.iov_len > sizeof(frames_->request_bytes) - size) {
                 publish_frame(&request, ILEMU_A32_STREAM);
                 return false;
             }
-            if (part.iov_len)
-                std::memcpy(request.bytes + size, part.iov_base, part.iov_len);
             size += part.iov_len;
+        }
+        auto* cursor = request_payload(frames_, size);
+        for (const auto& part : segments) {
+            if (part.iov_len)
+                std::memcpy(cursor, part.iov_base, part.iov_len);
+            cursor += part.iov_len;
         }
         auto& reply = frames_->reply;
         offer_frame(&reply);
@@ -227,9 +231,9 @@ public:
         if (!length)
             return;
         if (length < sizeof(IlemuA32Header) ||
-            length > sizeof(reply.bytes) || length > buffer.size())
+            length > sizeof(frames_->reply_bytes) || length > buffer.size())
             protocol_error("returned an invalid shared batch length");
-        std::memcpy(buffer.data(), reply.bytes, length);
+        std::memcpy(buffer.data(), frames_->reply_bytes, length);
         for (std::size_t offset = 0; offset != length;) {
             IlemuA32Header header;
             if (length - offset < sizeof(header))

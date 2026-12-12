@@ -145,7 +145,7 @@ static bool read_all(void *buffer, size_t size)
     if (shared_request) {
         if (size > request_end - request_offset)
             finish(1);
-        memcpy(buffer, exchange->request.bytes + request_offset, size);
+        memcpy(buffer, request_payload(exchange, request_end) + request_offset, size);
         request_offset += size;
         return true;
     }
@@ -432,8 +432,10 @@ static bool valid_run_state(void)
 static bool next_shared_run(void)
 {
     if (!short_run_opcode || dirty_count || reply_bytes || streaming_reply || offered_request ||
-        (shared_request && request_offset != request_end) ||
-        frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
+        (shared_request && request_offset != request_end))
+        return false;
+    protect_short_exchange(PROT_READ | PROT_WRITE);
+    if (frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
         return false;
     const IlemuA32Header response = {
         ILEMU_A32_MAGIC, ILEMU_A32_VERSION, (uint32_t)short_run_opcode, sizeof(run_output.result), 0,
@@ -442,12 +444,10 @@ static bool next_shared_run(void)
     // or libc while the interrupted guest's TLS is still installed. A late
     // withdrawal leaves the new request offer to the ordinary reply path.
     IlemuA32FrameSlot *slot = &exchange->reply;
-    _Static_assert(sizeof(response) + sizeof(run_output.result) <= sizeof(slot->bytes),
-                   "short RUN response fits in a shared slot");
     offer_frame(&exchange->request);
     offered_request = true;
-    __builtin_memcpy_inline(slot->bytes, &response, sizeof(response));
-    __builtin_memcpy_inline(slot->bytes + sizeof(response), &run_output.result,
+    __builtin_memcpy_inline(exchange->reply_bytes, &response, sizeof(response));
+    __builtin_memcpy_inline(exchange->reply_bytes + sizeof(response), &run_output.result,
                             sizeof(run_output.result));
     if (!publish_frame(slot, sizeof(response) + sizeof(run_output.result)))
         return false;
@@ -457,11 +457,12 @@ static bool next_shared_run(void)
     IlemuA32Header header;
     if (!shared_request || request_end != sizeof(header) + sizeof(run_request.run))
         return false;
-    __builtin_memcpy_inline(&header, exchange->request.bytes, sizeof(header));
+    const uint8_t *bytes = request_payload(exchange, request_end);
+    __builtin_memcpy_inline(&header, bytes, sizeof(header));
     if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
         header.opcode != response.opcode || header.status || header.payload_size != sizeof(run_request.run))
         return false;
-    __builtin_memcpy_inline(&run_request.run, exchange->request.bytes + sizeof(header),
+    __builtin_memcpy_inline(&run_request.run, bytes + sizeof(header),
                             sizeof(run_request.run));
     if (!valid_run_state() || !(page_flags(run_request.run.state.regs[15]) & ILEMU_A32_EXEC))
         return false;
@@ -620,7 +621,6 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
     // TLS on every exit to the command loop (including re-entry failure).
     _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0), "shared slot atomics");
     stop_guest(signal_number, info, context, vfp, guest_rw);
-    protect_exchange(PROT_READ | PROT_WRITE);
     if (next_shared_run()) {
         // Return through this kernel frame directly. Restore the original
         // coprocessor records before installing another thread's VFP state.
@@ -628,10 +628,13 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         vfp = vfp_context(context);
         if (!vfp)
             finish(1);
-        protect_exchange(PROT_NONE);
+        protect_short_exchange(PROT_NONE);
         if (enter_guest(context, vfp))
             return;
     }
+    // A queued batch can span either outer page. Resume the regular
+    // parser with the whole mapping accessible on every slow exit.
+    protect_exchange(PROT_READ | PROT_WRITE);
     if (set_tls(host_tls_read_only, host_tls_user_rw))
         finish(1);
     restore_host(context);

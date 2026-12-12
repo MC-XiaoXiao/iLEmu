@@ -14,14 +14,23 @@ static size_t request_end;
 static size_t reply_bytes;
 static bool streaming_reply;
 
-_Static_assert(sizeof(*exchange) % ILEMU_A32_PAGE_SIZE == 0,
-               "host load layout covers the complete exchange");
+_Static_assert(sizeof(*exchange) == 3U * ILEMU_A32_PAGE_SIZE,
+               "the exchange has one fast page and two outer pages");
 _Static_assert(sizeof(IlemuA32Header) + sizeof(IlemuA32RunRepair) +
-               sizeof(IlemuA32InlineBatchRequestV2) + ILEMU_A32_PAGE_SIZE <= sizeof(exchange->request.bytes),
+               sizeof(IlemuA32InlineBatchRequestV2) + ILEMU_A32_PAGE_SIZE <=
+               sizeof(exchange->request_bytes),
                "a data-bearing repair and RUN fit together");
 _Static_assert(sizeof(IlemuA32Header) + sizeof(IlemuA32RunResult) +
                ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) + sizeof(IlemuA32InlineDirtyPage) <=
-               sizeof(exchange->reply.bytes), "a single-page reply fits with all promoted addresses");
+               sizeof(exchange->reply_bytes), "a single-page reply fits with all promoted addresses");
+
+enum { short_exchange_offset = ILEMU_A32_PAGE_SIZE };
+_Static_assert(sizeof(exchange->request_bytes) >= short_exchange_offset +
+               sizeof(IlemuA32Header) + sizeof(IlemuA32RunRequest),
+               "short RUN request stays in the middle page");
+_Static_assert(offsetof(IlemuA32RunExchange, reply_bytes) + sizeof(IlemuA32Header) +
+               sizeof(IlemuA32RunResult) <= short_exchange_offset + ILEMU_A32_PAGE_SIZE,
+               "short RUN response stays in the middle page");
 
 static void prepare_exchange(void)
 {
@@ -34,13 +43,24 @@ static void prepare_exchange(void)
         info.st_size != sizeof(*exchange) || fcntl(fd, F_GET_SEALS) != required)
         return;
     void *mapped = mmap(NULL, sizeof(*exchange), PROT_NONE, MAP_SHARED, fd, 0);
-    if (mapped != MAP_FAILED)
+    if (mapped != MAP_FAILED) {
         exchange = mapped;
+        /* Give the frequently toggled page its own VMA where supported,
+         * avoiding repeated splits and merges. This hint is optional. */
+        (void)madvise((uint8_t *)mapped + short_exchange_offset, ILEMU_A32_PAGE_SIZE, MADV_RANDOM);
+    }
 }
 
 static void protect_exchange(int protection)
 {
     if (exchange_active && CALL(__NR_mprotect, exchange, sizeof(*exchange), protection) != 0)
+        finish(1);
+}
+
+static void protect_short_exchange(int protection)
+{
+    if (CALL(__NR_mprotect, (uint8_t *)exchange + short_exchange_offset,
+             ILEMU_A32_PAGE_SIZE, protection) != 0)
         finish(1);
 }
 
@@ -66,7 +86,7 @@ static void receive_next_frame(void)
     const uint32_t length = take_frame(slot);
     if (!length)
         return;
-    if (length < sizeof(IlemuA32Header) || length > sizeof(slot->bytes))
+    if (length < sizeof(IlemuA32Header) || length > sizeof(exchange->request_bytes))
         finish(1);
     shared_request = true;
     request_offset = 0;
@@ -96,11 +116,11 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
 
     IlemuA32FrameSlot *slot = &exchange->reply;
     const size_t size = sizeof(*header) + header->payload_size;
-    if (size <= sizeof(slot->bytes) - reply_bytes &&
+    if (size <= sizeof(exchange->reply_bytes) - reply_bytes &&
         frame_state(slot) == ILEMU_A32_LISTENING) {
-        memcpy(slot->bytes + reply_bytes, header, sizeof(*header));
+        memcpy(exchange->reply_bytes + reply_bytes, header, sizeof(*header));
         if (header->payload_size)
-            memcpy(slot->bytes + reply_bytes + sizeof(*header), payload, header->payload_size);
+            memcpy(exchange->reply_bytes + reply_bytes + sizeof(*header), payload, header->payload_size);
         if (!complete) {
             reply_bytes += size;
             return true;
@@ -113,7 +133,7 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
     streaming_reply = true;
     publish_frame(slot, ILEMU_A32_STREAM);
     if (reply_bytes) {
-        struct iovec prefix = { .iov_base = slot->bytes, .iov_len = reply_bytes };
+        struct iovec prefix = { .iov_base = exchange->reply_bytes, .iov_len = reply_bytes };
         write_stream(&prefix, 1);
     }
     return false;
