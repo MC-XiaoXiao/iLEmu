@@ -642,6 +642,9 @@ public:
         // Blocked receive, bounded unread continuation, or delivered receiver
         // awaiting the real firmware NotifyFunc boundary.
         std::optional<std::size_t> dependency;
+        // Earlier queued notification on the same edge. Fall back to
+        // dependency if its last receiver is no longer runnable.
+        std::optional<std::size_t> preceding_receiver;
         // Last processor observed at NotifyFunc, resolved when a callback is pending.
         std::optional<std::size_t> callback;
         // NotifyFunc has begun but SwapEnd has not retired its sequence.

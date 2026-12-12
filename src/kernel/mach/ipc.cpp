@@ -183,8 +183,8 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     DisplayVSyncSchedulingSnapshot snapshot;
     std::optional<std::size_t> blocked_dependency;
-    std::optional<std::size_t> delivered_receiver;
-    std::optional<std::size_t> unread_receiver;
+    const KernelSharedState::IOKitDisplayVSync* delivered = nullptr;
+    const KernelSharedState::IOKitDisplayVSync* unread = nullptr;
     bool preferred_callback = false;
     for (const auto& [connection_object, registration] :
         shared_state_->iokit_display_vsync) {
@@ -223,10 +223,10 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
             blocked_dependency = receiver;
             continue;
         }
-        if (!delivered_receiver && registration.last_receiver_processor &&
+        if (!delivered && registration.last_receiver_processor &&
             registration.receiver_sequence > registration.callback_sequence)
-            delivered_receiver = *registration.last_receiver_processor;
-        if (!unread_receiver && registration.last_receiver_processor &&
+            delivered = &registration;
+        if (!unread && registration.last_receiver_processor &&
             registration.last_receiver_thread_object != 0U &&
             registration.sequence > registration.receiver_sequence) {
             const auto task =
@@ -250,12 +250,25 @@ CompatibilityKernel::display_vsync_scheduling_snapshot()
                                message.display_vsync_sequence ==
                                    registration.sequence;
                     }))
-                unread_receiver = *registration.last_receiver_processor;
+                unread = &registration;
         }
     }
-    snapshot.dependency = blocked_dependency ? blocked_dependency
-                          : delivered_receiver ? delivered_receiver
-                                               : unread_receiver;
+    if (blocked_dependency) {
+        snapshot.dependency = blocked_dependency;
+    } else if (delivered) {
+        snapshot.dependency = delivered->last_receiver_processor;
+        // A receiver awakened by copyout can overtake an earlier queue
+        // entry on another connection. Compare only the current messages
+        // on the same panel edge. Sequence numbers are per registration.
+        if (unread && delivered->sequence == delivered->receiver_sequence &&
+            unread->callback_sequence == unread->receiver_sequence &&
+            delivered->next_deadline &&
+            delivered->next_deadline == unread->next_deadline &&
+            unread->notification_queued_at < delivered->notification_queued_at)
+            snapshot.preceding_receiver = unread->last_receiver_processor;
+    } else if (unread) {
+        snapshot.dependency = unread->last_receiver_processor;
+    }
     return snapshot;
 }
 

@@ -4210,7 +4210,10 @@ void EmulatorSession::run()
             const auto display = display_urgent_process == process
                 ? display_dispatch_snapshot
                 : runtime.kernel->display_vsync_scheduling_snapshot();
-            prefer_runnable(display.dependency);
+            if (native_a32)
+                prefer_runnable(display.preceding_receiver);
+            if (!frame_dependency_thread)
+                prefer_runnable(display.dependency);
             if (!frame_dependency_thread && display.callback_pending)
                 prefer_runnable(display.callback);
             if (!frame_dependency_thread && follow_inflight && display.inflight_callback)
