@@ -4646,7 +4646,7 @@ void EmulatorSession::run()
                 prepared.execution.host_deadline =
                     guest_execution_policy.deadline(prepared.scheduled.thread);
             }
-            if (!native_a32 && !parallel_guest_batch && prepared_slices.size() == 1 &&
+            if (!parallel_guest_batch && prepared_slices.size() == 1 &&
                 !gdb_server && scheduler.host_await_count() == 0) {
                 prepared.host_continuation.emplace(*prepared.runtime->kernel,
                     scheduler, prepared.scheduled.thread);
