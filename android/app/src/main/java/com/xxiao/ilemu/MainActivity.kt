@@ -43,7 +43,7 @@ class MainActivity : AppCompatActivity() {
         navigation = MainNavigation(this) { startActivity(Intent(this, ContainerActivity::class.java)) }
         val body = navigation.libraryContent
         count = ui.text("", ScreenUi.Type.BODY, true)
-        body.addView(count, LinearLayout.LayoutParams(-1, -2).apply { topMargin = ui.dp(16); bottomMargin = ui.dp(12) })
+        body.addView(count, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = ui.dp(12) })
         message = ui.notice(body)
         cards = ContainerList(ui, body, actions, repository)
         navigation.libraryList.adapter = cards
