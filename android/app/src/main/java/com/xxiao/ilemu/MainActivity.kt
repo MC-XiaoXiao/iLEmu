@@ -58,7 +58,7 @@ class MainActivity : AppCompatActivity() {
         }
         onBackPressedDispatcher.addCallback(this, backToLibrary)
         navigation.onTabChanged = {
-            if (!navigation.isLibraryVisible) loadSettings()
+            if (!navigation.isLibraryVisible) { cards.resetWarningTimers(); loadSettings() }
             backToLibrary.isEnabled = !navigation.isLibraryVisible
             handler.removeCallbacks(refresh)
             if (resumed && navigation.isLibraryVisible) handler.post(refresh)
@@ -86,6 +86,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
     override fun onResume() { super.onResume(); resumed = true; if (navigation.isLibraryVisible) handler.post(refresh) }
-    override fun onPause() { resumed = false; handler.removeCallbacks(refresh); super.onPause() }
+    override fun onPause() { resumed = false; cards.resetWarningTimers(); handler.removeCallbacks(refresh); super.onPause() }
     override fun onSaveInstanceState(outState: Bundle) { outState.putInt("mainTab", navigation.selectedTab); launcher.save(outState); super.onSaveInstanceState(outState) }
 }

@@ -12,9 +12,20 @@ internal data class FirmwareRelease(val device: String, val version: String, val
     override fun toString() = "iOS $version ($build) · ${size / (1024 * 1024)} MB"
     fun json() = JSONObject().put("device", device).put("version", version).put("build", build)
         .put("url", url).put("size", size).put("algorithm", algorithm).put("digest", digest)
+
+    // ipsw.me lists an incorrect SHA-1 for this restore image. Use the SHA-256
+    // of Apple's iPhone3,1_4.2.1_8C148_Restore.ipsw only for that exact record.
+    fun correctedDigest(): FirmwareRelease =
+        if (device == "iPhone3,1" && version == "4.2.1" && build == "8C148" &&
+            size == 654550096L && algorithm == "SHA-1" &&
+            digest.equals("b8b485c111fc25515487dbada0f2e630b66ccdb1", ignoreCase = true))
+            copy(algorithm = "SHA-256", digest = "76a796a246e8ed39b95dc6aefe92d82eada444d651fbe9af3180a773854d1195")
+        else this
+
     companion object {
         fun fromJson(j: JSONObject) = FirmwareRelease(j.getString("device"), j.getString("version"),
             j.getString("build"), j.getString("url"), j.getLong("size"), j.getString("algorithm"), j.getString("digest"))
+            .correctedDigest()
     }
 }
 
@@ -51,7 +62,7 @@ internal class FirmwareCatalog(context: Context) {
             val url = URL(j.getString("url").replaceFirst(Regex("^http:"), "https:"))
             if (url.protocol != "https") return@mapNotNull null
             FirmwareRelease(device, j.getString("version"), j.getString("buildid"), url.toString(),
-                j.getLong("filesize"), algorithm, digest)
+                j.getLong("filesize"), algorithm, digest).correctedDigest()
         }
     }
 }

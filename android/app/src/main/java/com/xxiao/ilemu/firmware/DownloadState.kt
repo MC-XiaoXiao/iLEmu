@@ -33,6 +33,11 @@ internal data class DownloadState(val phase: String = "等待下载", val bytes:
                 DownloadState(j.getString("phase"), j.getLong("bytes"), j.getLong("total"), j.getInt("connections"), j.getBoolean("resumed"), j.optString("error"), j.optString("warning"))
             }.getOrElse { DownloadState(total = container.firmware?.optLong("size") ?: 0) }
         }
+        @Synchronized fun clearWarning(repository: ContainerRepository, container: Container, expected: String) {
+            val current = read(repository, container)
+            if (current.phase == "固件已就绪" && current.warning == expected && expected.isNotEmpty())
+                write(repository, container, current.copy(warning = ""))
+        }
         @Synchronized fun write(repository: ContainerRepository, container: Container, state: DownloadState) {
             repository.home(container).mkdirs()
             val file = AtomicFile(File(repository.home(container), "download.json"))

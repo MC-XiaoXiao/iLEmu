@@ -49,7 +49,20 @@ internal class ContainerList(
         }
     }
 
+    private val attached = mutableSetOf<ContainerCard>()
+    override fun onViewAttachedToWindow(holder: Holder) {
+        if (holder is CardHolder) attached.add(holder.card)
+    }
+    override fun onViewDetachedFromWindow(holder: Holder) {
+        if (holder is CardHolder) {
+            attached.remove(holder.card)
+            holder.card.resetWarningTimer()
+        }
+    }
+    fun resetWarningTimers() = attached.forEach { it.resetWarningTimer() }
+
     fun update(entries: List<Container>) {
+        attached.forEach { it.checkWarning(repository) }
         val previous = rows
         val next = entries.map {
             Row(it, ContainerCard.presentation(it, repository), it.json().toString())
