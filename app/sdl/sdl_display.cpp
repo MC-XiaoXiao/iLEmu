@@ -818,11 +818,11 @@ struct SdlDisplay::Impl {
             const auto expected = raw_geometry.pixel_count();
             if (frame.pixels.size() != expected && frame.read_pixels)
                 frame.pixels = frame.read_pixels();
-            const auto oriented = orient_display_pixels(
+            auto oriented = orient_display_pixels(
                 raw_geometry, frame.pixels, requested_orientation);
             if (oriented.empty())
                 return false;
-            frame.pixels = oriented;
+            frame.pixels = std::move(oriented);
             if (is_landscape(requested_orientation))
                 std::swap(frame.width, frame.height);
             frame.orientation = DisplayOrientation::Portrait;
@@ -1716,7 +1716,7 @@ bool SdlDisplay::poll_events()
             const auto expected = raw_geometry.pixel_count();
             if (frame->pixels.size() != expected && frame->read_pixels)
                 frame->pixels = frame->read_pixels();
-            const auto oriented = orient_display_pixels(
+            auto oriented = orient_display_pixels(
                 raw_geometry, frame->pixels, requested_orientation);
             if (oriented.empty()) {
                 if (queued_frame) {
@@ -1730,7 +1730,7 @@ bool SdlDisplay::poll_events()
                 }
                 frame.reset();
             } else {
-                frame->pixels = oriented;
+                frame->pixels = std::move(oriented);
                 {
                     std::lock_guard lock { impl_->frame_mutex };
                     impl_->release_frame_surface_in_use_locked(*frame);
