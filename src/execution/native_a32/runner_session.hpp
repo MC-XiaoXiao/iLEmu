@@ -149,11 +149,27 @@ public:
                     }
                     if (const auto reason = checkpoint(); reason != StopReason::None)
                         return reason;
-                    runner.unmap(page->base);
+                    // Only fold consecutive revoked pages that no longer
+                    // need a mirror. Keep every pin until UNMAP succeeds.
+                    auto end = page + 1;
+                    auto size = ILEMU_A32_PAGE_SIZE;
+                    while (end != canonical_pages_.end() && !end->permitted &&
+                           size < ILEMU_A32_MAX_RANGE && end->base == page->base + size) {
+                        if (const auto reason = checkpoint(); reason != StopReason::None)
+                            return reason;
+                        if (memory.refresh_page(end->base))
+                            break;
+                        ++end;
+                        size += ILEMU_A32_PAGE_SIZE;
+                    }
+                    runner.unmap(page->base, size);
                     recent_canonical(page->base) = page->base;
                     rebuild_canonical_mirror(memory, page->base);
-                    // Keep the pin until the old mapping is definitely gone.
-                    page = canonical_pages_.erase(page);
+                    for (auto item = page + 1; item != end; ++item) {
+                        recent_canonical(item->base) = item->base;
+                        pages_.erase(item->base);
+                    }
+                    page = canonical_pages_.erase(page, end);
                 }
                 canonical_observer_stamp_ = stamp;
             }

@@ -115,7 +115,7 @@ public:
     void map(std::uint32_t base, unsigned permissions);
     void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes&);
     void protect(std::uint32_t base, unsigned permissions);
-    void unmap(std::uint32_t base);
+    void unmap(std::uint32_t base, std::uint32_t size = ILEMU_A32_PAGE_SIZE);
     bool reset_image();
     [[nodiscard]] bool has_host_load_layout() const noexcept { return host_load_layout_supported_; }
     IlemuA32HostLoadLayout query_host_load_layout();
@@ -142,7 +142,7 @@ private:
     void send_alias_fd(std::uint32_t token, int backing_fd);
     void check_startup() const;
     [[nodiscard]] Clock::time_point transport_deadline() const;
-    void range_command(std::uint32_t opcode, std::uint32_t base, unsigned permissions);
+    void range_command(std::uint32_t opcode, const IlemuA32Range& range);
     [[nodiscard]] int receive_channel() const noexcept;
     void wait_ready(int fd, short events, Clock::time_point deadline);
     enum class StreamFallback { Allow, Separate };

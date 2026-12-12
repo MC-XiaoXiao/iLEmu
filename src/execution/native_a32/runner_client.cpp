@@ -608,7 +608,7 @@ void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
 
 void RunnerClient::map(std::uint32_t base, unsigned permissions)
 {
-    range_command(ILEMU_A32_MAP, base, permissions);
+    range_command(ILEMU_A32_MAP, { base, ILEMU_A32_PAGE_SIZE, permissions });
 }
 
 void RunnerClient::map_and_push(std::uint32_t base, unsigned permissions,
@@ -640,12 +640,12 @@ void RunnerClient::map_and_push(std::uint32_t base, unsigned permissions,
 
 void RunnerClient::protect(std::uint32_t base, unsigned permissions)
 {
-    range_command(ILEMU_A32_PROTECT, base, permissions);
+    range_command(ILEMU_A32_PROTECT, { base, ILEMU_A32_PAGE_SIZE, permissions });
 }
 
-void RunnerClient::unmap(std::uint32_t base)
+void RunnerClient::unmap(std::uint32_t base, std::uint32_t size)
 {
-    range_command(ILEMU_A32_UNMAP, base, 0);
+    range_command(ILEMU_A32_UNMAP, { base, size, 0 });
 }
 
 void RunnerClient::push(std::uint32_t base, const NativePageBytes& bytes)
@@ -930,13 +930,12 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     return outcome;
 }
 
-void RunnerClient::range_command(std::uint32_t opcode, std::uint32_t base, unsigned permissions)
+void RunnerClient::range_command(std::uint32_t opcode, const IlemuA32Range& range)
 {
-    const IlemuA32Range range { base, ILEMU_A32_PAGE_SIZE, permissions };
     try {
         command(opcode, bytes_of(range), {}, {});
     } catch (const RunnerResponseError& error) {
-        range_error(opcode, base, error);
+        range_error(opcode, range.address, error);
     }
 }
 
