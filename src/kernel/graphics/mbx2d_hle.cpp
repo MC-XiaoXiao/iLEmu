@@ -759,17 +759,42 @@ std::optional<std::vector<std::uint32_t>> Mbx2dHle::read_guest_region(
         (surface.backing->pixel_format != surface_pixel_format_bgra &&
             !surface_is_packed_555(surface.backing->pixel_format)))
         return std::nullopt;
-    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width * height));
     const auto& backing = *surface.backing;
     const auto backing_bytes_per_pixel =
         surface_bytes_per_pixel(backing.pixel_format);
-    if (backing.bytes_per_row < surface.width * backing_bytes_per_pixel)
+    if (backing.bytes_per_row <
+        static_cast<std::uint64_t>(surface.width) * backing_bytes_per_pixel)
         return std::nullopt;
     const auto final_byte =
         static_cast<std::uint64_t>(y + height - 1) * backing.bytes_per_row +
         static_cast<std::uint64_t>(x + width) * backing_bytes_per_pixel;
-    if (final_byte > backing.allocation_size)
+    if (final_byte > backing.allocation_size ||
+        final_byte - 1U > std::numeric_limits<std::uint32_t>::max() - backing.base)
         return std::nullopt;
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width * height));
+    // A tightly packed strip can be checked and copied in one operation.
+    // The pitched fallback below still reads only the requested columns.
+    if constexpr (std::endian::native == std::endian::little) {
+        if (width * backing_bytes_per_pixel == backing.bytes_per_row) {
+            const auto start =
+                backing.base + static_cast<std::uint32_t>(y * backing.bytes_per_row);
+            if (backing.pixel_format == surface_pixel_format_bgra) {
+                if (!call.memory().copy_out(start,
+                        std::as_writable_bytes(std::span { pixels })))
+                    return std::nullopt;
+            } else {
+                std::vector<std::uint16_t> packed(pixels.size());
+                if (!call.memory().copy_out(start,
+                        std::as_writable_bytes(std::span { packed })))
+                    return std::nullopt;
+                std::transform(packed.begin(), packed.end(), pixels.begin(),
+                    [format = backing.pixel_format](std::uint16_t value) {
+                        return surface_decode_packed_555(format, value);
+                    });
+            }
+            return pixels;
+        }
+    }
     for (std::int64_t row = 0; row < height; ++row) {
         const auto address =
             backing.base +
@@ -1230,7 +1255,13 @@ try {
         call.set_return(mbx_failure);
         return;
     }
-    const auto source = resolve_source(call, state->source);
+    // Keep packed images on the software sampler when scaling or blending:
+    // a native texture can round coordinates and channel sums differently.
+    const auto exact_copy =
+        state->scale_x_bits == mbx2d_abi::float_one_bits &&
+        state->scale_y_bits == mbx2d_abi::float_one_bits &&
+        !state->enabled_features.contains(mbx2d_abi::feature_blend);
+    const auto source = resolve_source(call, state->source, exact_copy);
     const auto destination = resolve(state->destination);
     if (!source || !destination) {
         call.set_return(mbx_failure);
@@ -1285,7 +1316,9 @@ void Mbx2dHle::execute_blit_copy(UserlandHleCall& call, bool context_api,
             !host_graphics_->accelerated() ||
             !source->host_surface || !destination->host_surface ||
             !source->backing || !destination->backing ||
-            source->backing->pixel_format != surface_pixel_format_bgra ||
+            (source->backing->pixel_format != surface_pixel_format_bgra &&
+                (source->core_surface_id != 0 ||
+                    source->backing->pixel_format != surface_pixel_format_rgb555)) ||
             destination->backing->pixel_format != surface_pixel_format_bgra ||
             !composite_mode) {
             return false;

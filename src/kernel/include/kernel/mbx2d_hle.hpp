@@ -174,7 +174,8 @@ private:
     [[nodiscard]] std::uint32_t allocate_client_surface(
         std::uint32_t base, std::uint32_t allocation_size, std::uint32_t width);
     [[nodiscard]] std::optional<ResolvedSurface> resolve_source(
-        UserlandHleCall& call, const std::optional<Binding>& binding);
+        UserlandHleCall& call, const std::optional<Binding>& binding,
+        bool exact_copy = false);
     void retire_client_host_source(Surface& surface);
     void release_client_renderer_resources();
     [[nodiscard]] std::uint32_t allocate_context();
