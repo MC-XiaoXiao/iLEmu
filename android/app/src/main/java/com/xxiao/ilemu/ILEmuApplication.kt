@@ -2,6 +2,8 @@ package com.xxiao.ilemu
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import com.google.android.material.color.DynamicColors
+import com.google.android.material.color.DynamicColorsOptions
 
 class ILEmuApplication : Application() {
     companion object {
@@ -12,7 +14,12 @@ class ILEmuApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        AppSettings(this).applyAppearance()
+        val settings = AppSettings(this)
+        settings.applyAppearance()
+        val colors = DynamicColorsOptions.Builder()
+            .setPrecondition { _, _ -> settings.followSystemColors }
+            .build()
+        DynamicColors.applyToActivitiesIfAvailable(this, colors)
     }
 
     @Suppress("DEPRECATION")

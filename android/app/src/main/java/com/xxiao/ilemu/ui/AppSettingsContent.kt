@@ -6,6 +6,7 @@ import android.net.Uri
 import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.color.DynamicColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.xxiao.ilemu.AppSettings
 import com.xxiao.ilemu.BuildConfig
@@ -37,6 +38,13 @@ internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayou
                 .setSingleChoiceItems(appearances, modes.indexOf(prefs.appearance)) { dialog, which ->
                     dialog.dismiss(); prefs.appearance = modes[which]
                 }.setNegativeButton("取消", null).show()
+        }
+
+        if (DynamicColors.isDynamicColorAvailable()) {
+            ui.switchPreference(appearance, "跟随系统颜色", null, prefs.followSystemColors) { enabled ->
+                prefs.followSystemColors = enabled
+                activity.recreate()
+            }
         }
 
         val about = ui.section(body, "关于")
