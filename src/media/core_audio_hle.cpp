@@ -1364,6 +1364,8 @@ void CoreAudioHle::start_io(UserlandHleCall& call)
         call.set_return(parameter_error);
         return;
     }
+    if (service_)
+        service_->prepare_output();
     state.running = true;
     state.in_flight = false;
     state.next_deadline = 0;

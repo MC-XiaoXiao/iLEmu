@@ -14,6 +14,8 @@
 #include <limits>
 #include <list>
 #include <mutex>
+#include <system_error>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -59,6 +61,41 @@ struct SdlAudioSink::Impl {
     std::size_t fade_frames_remaining { };
     std::size_t fade_frames_total { };
     float gain { 1.0F };
+
+#if defined(__ANDROID__)
+    std::once_flag prepare_once;
+    std::thread prepare_thread;
+#endif
+
+    // All open attempts are serialized with play and stop. The device
+    // remains paused until play has committed the first converted buffer.
+    bool open_device_locked()
+    {
+        if (device != 0)
+            return true;
+        if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0U) {
+            if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0)
+                return false;
+            owns_audio_subsystem = true;
+        }
+        SDL_AudioSpec requested { };
+        requested.freq = 44100;
+        requested.format = AUDIO_S16SYS;
+        requested.channels = 2;
+        requested.samples = 1024;
+        requested.callback = &Impl::consume;
+        requested.userdata = this;
+        device =
+            SDL_OpenAudioDevice(nullptr, 0, &requested, &format, 0);
+        if (device == 0)
+            return false;
+        {
+            std::lock_guard queue_lock { queue_mutex };
+            output_channel_count =
+                std::max<std::size_t>(1U, format.channels);
+        }
+        return true;
+    }
 
     void retire_all_locked()
     {
@@ -187,6 +224,10 @@ SdlAudioSink::SdlAudioSink()
 SdlAudioSink::~SdlAudioSink()
 {
 #if defined(ILEMU_HAS_SDL2)
+#if defined(__ANDROID__)
+    if (impl_->prepare_thread.joinable())
+        impl_->prepare_thread.join();
+#endif
     SDL_AudioDeviceID device = 0;
     SDL_AudioStream* streaming_converter = nullptr;
     bool owns_audio_subsystem = false;
@@ -216,6 +257,25 @@ bool SdlAudioSink::available()
 #endif
 }
 
+void SdlAudioSink::prepare_output()
+{
+#if defined(ILEMU_HAS_SDL2) && defined(__ANDROID__)
+    // Opening the Android output can take longer than an entire guest
+    // hardware period. Overlap it with the first IOProc, once per sink.
+    // Failed preparation is optional: play retries and reports any error.
+    std::call_once(impl_->prepare_once, [this] {
+        try {
+            impl_->prepare_thread = std::thread([state = impl_.get()] {
+                std::lock_guard lock { state->control_mutex };
+                static_cast<void>(state->open_device_locked());
+            });
+        } catch (const std::system_error&) {
+            // No worker available. Keep the normal synchronous open path.
+        }
+    });
+#endif
+}
+
 bool SdlAudioSink::play(const AudioBuffer& buffer)
 {
 #if defined(ILEMU_HAS_SDL2)
@@ -241,32 +301,9 @@ bool SdlAudioSink::play(const AudioBuffer& buffer)
                 samples.size() * sizeof(Sample) };
         },
         buffer.samples);
-    if (impl_->device == 0) {
-        if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0U) {
-            if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
-                impl_->error = SDL_GetError();
-                return false;
-            }
-            impl_->owns_audio_subsystem = true;
-        }
-        SDL_AudioSpec requested { };
-        requested.freq = 44100;
-        requested.format = AUDIO_S16SYS;
-        requested.channels = 2;
-        requested.samples = 1024;
-        requested.callback = &Impl::consume;
-        requested.userdata = impl_.get();
-        impl_->device =
-            SDL_OpenAudioDevice(nullptr, 0, &requested, &impl_->format, 0);
-        if (impl_->device == 0) {
-            impl_->error = SDL_GetError();
-            return false;
-        }
-        {
-            std::lock_guard queue_lock { impl_->queue_mutex };
-            impl_->output_channel_count =
-                std::max<std::size_t>(1U, impl_->format.channels);
-        }
+    if (!impl_->open_device_locked()) {
+        impl_->error = SDL_GetError();
+        return false;
     }
 
     SDL_AudioStream* owned_stream = nullptr;

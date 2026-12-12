@@ -5,6 +5,7 @@
 // Configure host-scheduled IOProcs from the firmware HAL's output format.
 
 #include "media/core_audio_hle.hpp"
+#include "media/audio.hpp"
 #include "media/audio_output_gain.hpp"
 #include "native_io_trace.hpp"
 
@@ -240,6 +241,8 @@ void CoreAudioHle::configure_native_io(
         finish_native_io_start(call, io_proc_id, parameter_error);
         return;
     }
+    if (service_)
+        service_->prepare_output();
     state.running = true;
     if (output_gain_)
         output_gain_->begin_stream();
