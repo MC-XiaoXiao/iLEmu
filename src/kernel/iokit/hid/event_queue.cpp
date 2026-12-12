@@ -86,15 +86,15 @@ void enqueue_event_report(AddressSpace& memory, KernelSharedState& state,
     }
 }
 
-void enqueue_legacy_ambient_light_report(AddressSpace& memory,
-    KernelSharedState& state, std::uint32_t process, std::uint64_t timestamp,
-    std::uint32_t lux)
+LegacyAmbientReport legacy_ambient_light_report(
+    std::uint64_t timestamp, std::uint32_t lux)
 {
     constexpr std::size_t header_size = 24U;
     constexpr std::uint32_t event_size = 36U;
     constexpr std::uint32_t ambient_light_type = 11U;
-    std::array<std::byte, header_size + event_size> report { };
-    // 1A543a IOHIDEventServiceQueue writes one timestamped IOHIDEvent
+    LegacyAmbientReport report { };
+    static_assert(report.size() == header_size + event_size);
+    // The legacy IOHIDEventServiceQueue writes one timestamped IOHIDEvent
     // record. Keep the fields that the old guest allocator initialized to
     // zero, and preserve its conversion from float illuminance to uint32.
     const auto illuminance = static_cast<std::uint32_t>(
@@ -106,8 +106,7 @@ void enqueue_legacy_ambient_light_report(AddressSpace& memory,
     write_little_word(report, header_size, event_size);
     write_little_word(report, header_size + 4U, ambient_light_type);
     write_little_word(report, header_size + 20U, illuminance);
-    enqueue_event_report(
-        memory, state, process, state.ambient_light_hid_service, report);
+    return report;
 }
 
 } // namespace ilemu::kernel_iokit::hid

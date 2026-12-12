@@ -68,6 +68,7 @@ private:
     std::unordered_set<std::size_t> interactive_processors_;
     std::vector<HidEventQueue::Contact> previous_contacts_;
     HidAccelerometer accelerometer_;
+    std::optional<std::uint32_t> verified_ambient_lux_;
 };
 
 } // namespace ilemu

@@ -94,6 +94,7 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
                     "_IOHIDEventSystemConnectionDispatchEvent")
                     ? HidEventQueue::ClientDelivery::NativeQueues
                     : HidEventQueue::ClientDelivery::Callback;
+                verified_ambient_lux_.reset();
                 consumer_process_ = consumer.process;
                 consumer_processor_ = consumer.processor;
                 state_->hid_event_queue.open(consumer);
@@ -281,6 +282,7 @@ void HidEventSystemHle::reset(std::uint32_t process)
     std::erase_if(event_clients_, [process](const auto& entry) {
         return entry.second.process == process;
     });
+    verified_ambient_lux_.reset();
     consumer_process_ = 0U;
     delivering_processors_.clear();
     interactive_processors_.clear();
@@ -415,16 +417,20 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
         return false;
     const auto consumer = state_->hid_event_queue.consumer();
     auto event = state_->hid_event_queue.take(process, cpu.processor_id());
+    std::optional<std::uint32_t> sampled_lux;
     if (consumer && !event) {
         event = state_->ambient_light_input.sample(
             state_->clock.now(), state_->sensors->ambient_light());
         if (event) {
             state_->note_kernel_event_transition();
-            if (state_->darwin_version == DarwinGeneration::IphoneOs1 &&
-                state_->darwin_kernel_identity.build_version == "1A543a") {
-                kernel_iokit::hid::enqueue_legacy_ambient_light_report(memory,
-                    *state_, process, event->timestamp,
-                    std::get<HidEventQueue::AmbientLight>(event->input).lux);
+            sampled_lux = std::get<HidEventQueue::AmbientLight>(event->input).lux;
+            // Let the firmware serialize each new reading first. Only reuse
+            // the wire format it demonstrated for this open event system.
+            if (verified_ambient_lux_ == sampled_lux) {
+                const auto report = kernel_iokit::hid::legacy_ambient_light_report(
+                    event->timestamp, *sampled_lux);
+                kernel_iokit::hid::enqueue_event_report(memory, *state_,
+                    process, state_->ambient_light_hid_service, report);
                 // Keep the current mach_msg receive in place. The HID queue's
                 // notification already wakes its native consumer.
                 return false;
@@ -469,8 +475,15 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
                 state_->hid_event_queue.redrive_pending(process, processor);
             }
         },
-        [this, process](
+        [this, process, processor, sampled_lux, timestamp = event->timestamp](
             UserlandHleCall& call, std::span<const std::byte> data) {
+            if (sampled_lux && process == consumer_process_ &&
+                processor == consumer_processor_) {
+                const auto expected = kernel_iokit::hid::legacy_ambient_light_report(
+                    timestamp, *sampled_lux);
+                verified_ambient_lux_ = std::ranges::equal(data, expected)
+                    ? sampled_lux : std::nullopt;
+            }
             kernel_iokit::hid::enqueue_event_report(call.memory(), *state_,
                 process, state_->ambient_light_hid_service, data);
         });

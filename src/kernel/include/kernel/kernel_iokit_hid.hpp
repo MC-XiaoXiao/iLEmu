@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -58,8 +59,8 @@ namespace kernel_iokit::hid {
         std::uint32_t process, std::uint32_t service,
         std::span<const std::byte> data);
 
-    void enqueue_legacy_ambient_light_report(AddressSpace& memory,
-        KernelSharedState& state, std::uint32_t process,
+    using LegacyAmbientReport = std::array<std::byte, 60>;
+    [[nodiscard]] LegacyAmbientReport legacy_ambient_light_report(
         std::uint64_t timestamp, std::uint32_t lux);
 
     void close_connection(AddressSpace& memory, KernelSharedState& state,
