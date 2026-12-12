@@ -29,6 +29,7 @@ enum class EventStreamFormat : std::uint8_t {
 class EventStream {
 public:
     void enqueue(std::uint32_t event);
+    [[nodiscard]] std::uint64_t read_generation() const { return read_generation_; }
 
     [[nodiscard]] bool readable() const;
     [[nodiscard]] std::uint32_t pending_byte_count() const;
@@ -43,6 +44,7 @@ private:
 
     EventStreamFormat format_ { EventStreamFormat::Undetected };
     std::deque<std::uint32_t> events_;
+    std::uint64_t read_generation_ {};
     std::vector<std::byte> record_;
     std::size_t record_offset_ { };
     std::size_t record_event_count_ { };

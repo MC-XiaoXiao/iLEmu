@@ -1948,6 +1948,14 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
         delivered = deliver_pending_mach_if_ready_locked(cpu, true);
         if (delivered)
             note_timer_deadline_transition();
+        else if (pending_event_mach_snapshot_valid_ &&
+            std::binary_search(pending_event_mach_candidates_.begin(),
+                pending_event_mach_candidates_.end(), processor)) {
+            // A colliding bucket or another receiver can leave the port
+            // empty. Rebuild the dependency on the next change instead of
+            // replaying a stale positive candidate on unrelated messages.
+            pending_event_mach_snapshot_valid_ = false;
+        }
     } else if (pending_io_poll_required_locked(processor)) {
         const auto io_generation =
             io_event_generation_snapshot_locked();
@@ -1975,6 +1983,21 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
     return delivered;
 }
 
+void CompatibilityKernel::service_due_wifi_driver_events_locked()
+{
+    bool timer_topology_changed = false;
+    for (auto event = scheduled_wifi_driver_events_.begin();
+        event != scheduled_wifi_driver_events_.end();) {
+        if (shared_state_->clock.now() < event->first)
+            break;
+        inject_wifi_driver_event(0, event->second);
+        event = scheduled_wifi_driver_events_.erase(event);
+        timer_topology_changed = true;
+    }
+    if (timer_topology_changed)
+        note_timer_deadline_transition();
+}
+
 void CompatibilityKernel::pending_event_poll_candidates(
     std::vector<std::size_t>& processors, bool service_shared_events)
 {
@@ -1992,6 +2015,11 @@ void CompatibilityKernel::pending_event_poll_candidates(
             shared_state_->note_kernel_event_transition();
         HostSocketEvents::instance().commit();
     }
+    // Publish due Wi-Fi events before the I/O snapshot, even when the
+    // issuer has no local waiter. Other tasks may be watching PF_SYSTEM
+    // or a shared event stream. Scheduling already arms the guest timer.
+    if (!scheduled_wifi_driver_events_.empty())
+        service_due_wifi_driver_events_locked();
     // Cache only committed socket readiness. A producer publishing during
     // the pass wakes the next pass without invalidating waits prematurely.
     // Still capture the I/O generation before servicing completions below.
@@ -2124,7 +2152,8 @@ void CompatibilityKernel::pending_event_poll_candidates(
         processors.push_back(processor);
     };
     std::optional<std::uint64_t> next_deadline;
-    bool requires_host_probe = false;
+    auto next_host_probe = no_host_probe;
+    bool needs_periodic_probe = false;
     bool mach_snapshot_valid = pending_thread_aborts_.empty();
     const auto guest_now = guest_time();
     pending_event_mach_dependencies_.clear();
@@ -2179,24 +2208,23 @@ void CompatibilityKernel::pending_event_poll_candidates(
             (!next_deadline || *deadline < *next_deadline)) {
             next_deadline = deadline;
         }
-        if (!requires_host_probe) {
-            // A negative wait already classified its descriptor tree. Reuse
-            // that fact until an I/O mutation invalidates it; a due host probe
-            // still makes the wait eligible through its separate deadline.
-            const auto cached = pending_io_poll_cache_.find(processor);
-            requires_host_probe = cached != pending_io_poll_cache_.end() &&
-                                          cached->second.io_generation == io_generation
-                                      ? cached->second.host_probe_required
-                                      : pending_io_requires_host_poll_locked(processor);
+        // Preserve each wait's actual host deadline across unrelated IPC.
+        // Only unclassified waits still need a provisional periodic probe.
+        const auto cached = pending_io_poll_cache_.find(processor);
+        if (cached != pending_io_poll_cache_.end() &&
+            cached->second.io_generation == io_generation) {
+            next_host_probe = std::min(next_host_probe, cached->second.next_host_probe);
+        } else if (!needs_periodic_probe) {
+            needs_periodic_probe = pending_io_requires_host_poll_locked(processor);
         }
     }
     pending_event_poll_deadline_ = next_deadline;
-    constexpr auto host_probe_interval = std::chrono::milliseconds { 1 };
-    pending_event_host_probe_ = no_host_probe;
-    if (requires_host_probe) {
+    if (needs_periodic_probe) {
         const auto probe_start = host_now == no_host_probe ? HostClock::now() : host_now;
-        pending_event_host_probe_ = probe_start + host_probe_interval;
+        next_host_probe = std::min(next_host_probe,
+            probe_start + std::chrono::milliseconds { 1 });
     }
+    pending_event_host_probe_ = next_host_probe;
     pending_event_mach_snapshot_valid_ = false;
     pending_event_mach_candidates_.clear();
     if (mach_snapshot_valid) {
@@ -2561,12 +2589,21 @@ void CompatibilityKernel::remember_pending_io_not_ready_locked(
                 cached->second.io_generation == io_generation
             ? cached->second.host_probe_required
             : pending_io_requires_host_poll_locked(processor);
+    constexpr auto never = std::chrono::steady_clock::time_point::max();
+    auto next_host_probe = never;
+    if (host_probe_required) {
+        // A direct baseband read consumes every due reply before parking.
+        // Later writes, incoming bytes, EOF and threshold changes all publish
+        // I/O transitions. Mixed descriptor trees keep their periodic probe.
+        const auto read = pending_socket_reads_.find(processor);
+        const auto endpoint = read != pending_socket_reads_.end()
+            ? baseband_open_description(read->second.fd) : nullptr;
+        next_host_probe = endpoint ? endpoint->next_receive_deadline()
+                                   : std::chrono::steady_clock::now() + host_probe_interval;
+        pending_event_host_probe_ = std::min(pending_event_host_probe_, next_host_probe);
+    }
     const PendingIoPollCache observation {
-        io_generation, mach_generation,
-        host_probe_required
-            ? std::chrono::steady_clock::now() + host_probe_interval
-            : std::chrono::steady_clock::time_point::max(),
-        host_probe_required
+        io_generation, mach_generation, next_host_probe, next_host_probe != never
     };
     if (cached != pending_io_poll_cache_.end())
         cached->second = observation;
@@ -2588,11 +2625,35 @@ CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
             deadline = candidate;
     };
     const auto consider_queue = [&](std::uint32_t fd) {
-        if (const auto queue = kqueues_.find(fd); queue != kqueues_.end()) {
-            for (const auto& event : queue->second) {
-                if (event.enabled && event.timer)
+        const auto root = kqueues_.find(fd);
+        if (root == kqueues_.end())
+            return;
+        // Only readable kqueues expose their child timers. Walk each queue
+        // once, without growing the native stack for deep or cyclic graphs.
+        DescriptorPollVisited seen;
+        boost::container::small_vector<std::uint32_t, 8> pending;
+        const auto visit = [&](const auto& registrations) {
+            for (const auto& event : registrations) {
+                if (!event.enabled)
+                    continue;
+                if (event.timer)
                     consider(event.timer->deadline());
+                if (event.filter != darwin::kqueue::filter_read ||
+                    event.deferred_delete ||
+                    (event.clear_delivered &&
+                        (event.flags & darwin::kqueue::event_clear) != 0U))
+                    continue;
+                const auto child = static_cast<std::uint32_t>(event.ident);
+                if (child != fd && kqueues_.contains(child) &&
+                    seen.try_emplace(child, true).second)
+                    pending.push_back(child);
             }
+        };
+        visit(root->second);
+        while (!pending.empty()) {
+            const auto child = pending.back();
+            pending.pop_back();
+            visit(kqueues_.find(child)->second);
         }
     };
     if (const auto found = pending_aio_suspends_.find(processor);
@@ -2641,7 +2702,8 @@ CompatibilityKernel::pending_io_deadline_locked(std::size_t processor) const
         found != pending_polls_.end()) {
         consider(found->second.deadline);
         for (const auto& entry : found->second.entries) {
-            if (entry.fd >= 0 && (entry.events & 1U) != 0U)
+            if (entry.fd >= 0 && (entry.events & (darwin::poll::in |
+                    darwin::poll::read_normal | darwin::poll::read_band)) != 0U)
                 consider_queue(static_cast<std::uint32_t>(entry.fd));
         }
     }
@@ -2791,17 +2853,8 @@ bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
         !std::all_of(watches->second.begin(), watches->second.end(),
             [](const auto& watch) { return watch.subscription->sampled(); }))
         return false;
-    bool timer_topology_changed = false;
-    for (auto event = scheduled_wifi_driver_events_.begin();
-        event != scheduled_wifi_driver_events_.end();) {
-        if (shared_state_->clock.now() < event->first)
-            break;
-        inject_wifi_driver_event(0, event->second);
-        event = scheduled_wifi_driver_events_.erase(event);
-        timer_topology_changed = true;
-    }
-    if (timer_topology_changed)
-        note_timer_deadline_transition();
+    if (!scheduled_wifi_driver_events_.empty())
+        service_due_wifi_driver_events_locked();
     if (pending_signal_waits_.contains(cpu.processor_id()))
         return complete_signal_wait(cpu);
     if (const auto pending = pending_signal_suspends_.find(cpu.processor_id());
@@ -2961,6 +3014,7 @@ bool CompatibilityKernel::deliver_pending_io_locked(Cpu& cpu)
                 bsd_error(cpu, darwin::error::io);
             } else {
                 bsd_success(cpu, static_cast<std::uint32_t>(written));
+                shared_state_->note_io_event_transition();
                 output_.write("[baseband] write wake pid=" +
                               std::to_string(process_.pid) +
                               " fd=" + std::to_string(pending->second.fd) +

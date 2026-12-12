@@ -209,6 +209,7 @@ bool CompatibilityKernel::send_socket_message(Cpu& cpu, std::uint32_t fd,
     if (result != bsd::VirtualUdpStatus::Success) {
         bsd_socket_write_error(cpu, fd, virtual_udp_error(result));
     } else {
+        shared_state_->note_io_event_transition();
         bsd_success(cpu, static_cast<std::uint32_t>(payload.size()));
         if (socket_payload_trace_count_ < 32U) {
             output_.write(

@@ -590,6 +590,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             if (sent != bsd::VirtualUdpStatus::Success) {
                 bsd_socket_write_error(cpu, fd, virtual_udp_error(sent));
             } else {
+                shared_state_->note_io_event_transition();
                 bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             }
             return;
@@ -718,8 +719,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, darwin::error::io);
                 return;
             }
-            if (endpoint->pending_receive_bytes() != 0U)
-                shared_state_->note_io_event_transition();
+            // An offline response may have a future ready time. Readers in
+            // other tasks must re-arm their deadline even before it matures.
+            shared_state_->note_io_event_transition();
             bsd_success(cpu, static_cast<std::uint32_t>(written));
             return;
         }

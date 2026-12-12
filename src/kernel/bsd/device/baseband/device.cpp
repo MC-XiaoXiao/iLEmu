@@ -93,6 +93,26 @@ std::size_t OpenDescription::pending_receive_bytes() const
                : 0U;
 }
 
+std::chrono::steady_clock::time_point OpenDescription::next_receive_deadline() const
+{
+    constexpr auto never = std::chrono::steady_clock::time_point::max();
+    auto* state = lifetime_ ? lifetime_->state : nullptr;
+    if (!state)
+        return never;
+    const std::lock_guard lock { state->mutex_ };
+    const auto channel = state->channels_.find(channel_);
+    if (channel == state->channels_.end())
+        return never;
+    const auto& receive = channel->second;
+    // A different open description can promote a reply and consume only
+    // its prefix between a failed read and this deadline snapshot.
+    if (state->receive_eof_ || (!receive.receive_queue.empty() &&
+            receive.receive_queue.size() >= receive.minimum_receive_bytes))
+        return std::chrono::steady_clock::time_point::min();
+    return receive.scheduled_receive_queue.empty()
+        ? never : receive.scheduled_receive_queue.front().ready_at;
+}
+
 bool OpenDescription::receive_eof() const
 {
     return lifetime_ && lifetime_->state

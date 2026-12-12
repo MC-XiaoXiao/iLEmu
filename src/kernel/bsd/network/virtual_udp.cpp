@@ -465,6 +465,8 @@ void VirtualUdpNetwork::enqueue_locked(VirtualUdpSocket& socket,
     socket.incoming_.push_back(VirtualUdpDatagram {
         { bytes.begin(), bytes.end() }, { source.begin(), source.end() },
         { destination.begin(), destination.end() } });
+    if (socket.incoming_.size() == 1U)
+        ++socket.read_generation_;
 }
 
 std::optional<VirtualUdpDatagram> VirtualUdpNetwork::receive(
@@ -501,12 +503,6 @@ std::vector<std::byte> VirtualUdpNetwork::local_address(
     address[sockaddr_length_offset] = static_cast<std::byte>(address.size());
     address[sockaddr_family_offset] = static_cast<std::byte>(socket.family_);
     return address;
-}
-
-bool VirtualUdpNetwork::readable(const VirtualUdpSocket& socket) const
-{
-    std::lock_guard lock { mutex_ };
-    return !socket.incoming_.empty();
 }
 
 std::size_t VirtualUdpNetwork::pending_bytes(
@@ -646,12 +642,19 @@ std::optional<std::vector<std::byte>> VirtualUdpSocket::peer_address() const
     return connected_address_;
 }
 
-bool VirtualUdpSocket::readable() const
+bool VirtualUdpSocket::readable(std::uint64_t* read_generation) const
 {
+    const auto network = network_.lock();
+    if (!network)
+        return defunct();
+    std::lock_guard lock { network->mutex_ };
     if (defunct())
         return true;
-    const auto network = network_.lock();
-    return network && network->readable(*this);
+    if (incoming_.empty())
+        return false;
+    if (read_generation)
+        *read_generation = read_generation_;
+    return true;
 }
 
 std::size_t VirtualUdpSocket::pending_bytes() const

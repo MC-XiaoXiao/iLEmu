@@ -1109,7 +1109,8 @@ private:
         std::span<const GuestReadVector> vectors = {});
     bool write_bpf_bytes(
         Cpu& cpu, std::uint32_t fd, std::uint32_t address, std::uint32_t size);
-    [[nodiscard]] bool bpf_descriptor_readable(std::uint32_t fd) const;
+    [[nodiscard]] bool bpf_descriptor_readable(std::uint32_t fd,
+        std::uint64_t* read_generation = nullptr) const;
     bool receive_socket_bytes(Cpu& cpu, std::uint32_t fd, std::uint32_t address,
         std::uint32_t size, const GuestSocketAddressOutput& source = {},
         std::span<const GuestReadVector> vectors = {});
@@ -1152,7 +1153,8 @@ private:
     export_descriptor(std::uint32_t fd) const;
     [[nodiscard]] std::optional<std::uint32_t> import_descriptor(
         const KernelSharedState::DescriptorTransfer& transfer);
-    [[nodiscard]] bool descriptor_readable(std::uint32_t fd) const;
+    [[nodiscard]] bool descriptor_readable(std::uint32_t fd,
+        std::uint64_t* read_generation = nullptr) const;
     [[nodiscard]] bool descriptor_writable(std::uint32_t fd) const;
     using DescriptorPollVisited = boost::container::flat_map<std::uint32_t,
         bool, std::less<std::uint32_t>,
@@ -1257,6 +1259,7 @@ private:
     [[nodiscard]] LocalDeviceTimerDeadlines local_device_timer_deadlines() const;
     void service_shared_devices(std::uint64_t deadline);
     void schedule_due_audio_io(std::uint64_t deadline);
+    void service_due_wifi_driver_events_locked();
     void inject_wifi_driver_event(
         std::uint32_t descriptor, std::uint32_t event);
     void reap_stopped_audio_threads();
@@ -1522,6 +1525,7 @@ private:
         std::chrono::steady_clock::time_point::min()
     };
     bool pending_event_poll_observed_ { };
+    bool suppressed_kqueue_read_ {};
     // Negative observations can absorb unrelated IPC while retaining eligible
     // processors for delivery. Other readiness domains retain their own gates.
     std::vector<MachPollDependency> pending_event_mach_dependencies_;

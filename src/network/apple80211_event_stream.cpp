@@ -30,8 +30,11 @@ namespace {
 
 void EventStream::enqueue(std::uint32_t event)
 {
-    if (event != 0)
+    if (event != 0) {
         events_.push_back(event);
+        if (events_.size() == 1U)
+            ++read_generation_;
+    }
 }
 
 bool EventStream::readable() const

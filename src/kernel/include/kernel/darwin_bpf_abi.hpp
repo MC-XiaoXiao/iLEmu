@@ -79,6 +79,7 @@ struct DescriptorState {
     bool see_sent { true };
     mutable std::mutex capture_mutex;
     std::deque<CapturePacket> capture_queue;
+    std::uint64_t capture_generation {};
     std::uint32_t received_packets { };
     std::uint32_t dropped_packets { };
 };

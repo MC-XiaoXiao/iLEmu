@@ -71,6 +71,7 @@ struct OpenDescription {
 
     [[nodiscard]] std::vector<std::byte> receive(std::size_t maximum) const;
     [[nodiscard]] std::size_t pending_receive_bytes() const;
+    [[nodiscard]] std::chrono::steady_clock::time_point next_receive_deadline() const;
     [[nodiscard]] bool receive_eof() const;
     [[nodiscard]] std::size_t write(std::span<const std::byte> bytes) const;
     [[nodiscard]] bool writable() const;

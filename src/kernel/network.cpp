@@ -559,7 +559,12 @@ bool CompatibilityKernel::receive_socket_bytes(Cpu& cpu, std::uint32_t fd,
     }
     if (const auto event_stream = wifi_driver_event_streams_.find(fd);
         event_stream != wifi_driver_event_streams_.end() &&
-        event_stream->second && event_stream->second->readable()) {
+        event_stream->second) {
+        // A fork or dup can share the stream. Keep the prepared span valid
+        // through copyout and consume only after a successful copy.
+        std::lock_guard lock { shared_state_->socket_mutex };
+        if (!event_stream->second->readable())
+            return false;
         const auto previous_format = event_stream->second->format();
         const auto bytes = event_stream->second->prepare_read(size);
         if (!GuestReadBuffer {address, vectors}.copy(memory_, bytes)) {
@@ -1055,6 +1060,7 @@ void CompatibilityKernel::inject_wifi_driver_event(
             auto& stream = wifi_driver_event_streams_[descriptor];
             if (!stream)
                 stream = std::make_shared<wifi_driver::EventStream>();
+            std::lock_guard lock { shared_state_->socket_mutex };
             stream->enqueue(event);
         }
     }
@@ -1345,7 +1351,8 @@ void CompatibilityKernel::synchronize_interface_routes(
     }
 }
 
-bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
+bool CompatibilityKernel::descriptor_readable(std::uint32_t fd,
+    std::uint64_t* read_generation) const
 {
     if (const auto stream = fsevent_descriptors_.find(fd);
         stream != fsevent_descriptors_.end())
@@ -1367,7 +1374,7 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
     }
     if (file_descriptors_.contains(fd))
         return true;
-    if (bpf_descriptor_readable(fd))
+    if (bpf_descriptor_readable(fd, read_generation))
         return true;
     if (descriptor != virtual_descriptors_.end() &&
         descriptor->second == "random") {
@@ -1377,7 +1384,12 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
     }
     if (const auto event_stream = wifi_driver_event_streams_.find(fd);
         event_stream != wifi_driver_event_streams_.end() &&
-        event_stream->second && event_stream->second->readable()) {
+        event_stream->second) {
+        std::lock_guard lock { shared_state_->socket_mutex };
+        if (!event_stream->second->readable())
+            return false;
+        if (read_generation)
+            *read_generation = event_stream->second->read_generation();
         return true;
     }
     if (descriptor != virtual_descriptors_.end() &&
@@ -1399,7 +1411,7 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
         return host->second->readable() || socket_defunct(fd);
     if (const auto udp = virtual_udp_sockets_.find(fd);
         udp != virtual_udp_sockets_.end())
-        return udp->second->readable() || socket_defunct(fd);
+        return udp->second->readable(read_generation) || socket_defunct(fd);
     // Receive shutdown/error remains readable even after SO_ERROR is cleared.
     if (socket_defunct(fd))
         return true;
@@ -1427,6 +1439,10 @@ bool CompatibilityKernel::descriptor_readable(std::uint32_t fd) const
     const auto queue = kqueues_.find(fd);
     if (queue == kqueues_.end())
         return false;
+    // A sole timer's next expiry identifies its readable edge. A delayed
+    // parent probe may miss the quiet interval between two expirations.
+    if (read_generation && queue->second.size() == 1U && queue->second.front().timer)
+        *read_generation = queue->second.front().timer->deadline().value_or(0U);
     // The zero-capacity probe shares kevent's filter and EV_CLEAR rules. It
     // updates readiness observations without copying out or consuming events.
     return const_cast<CompatibilityKernel*>(this)->collect_ready_kevents(
@@ -1472,11 +1488,8 @@ bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd) const
     // guard for those immutable terminal cases; recursive traversal handles
     // dup chains and kqueues with active read/write knotes.
     if (!duplicated_descriptors_.contains(fd)) {
-        if (virtual_udp_sockets_.contains(fd) ||
-            bpf_descriptors_.contains(fd) ||
-            wifi_driver_event_streams_.contains(fd)) {
-            return true;
-        }
+        // In-memory UDP, BPF and Wi-Fi events publish the shared I/O
+        // generation. Delayed Wi-Fi completions use the guest timer queue.
         if (const auto kind = virtual_descriptors_.find(fd);
             kind != virtual_descriptors_.end() &&
             (kind->second == bsd::baseband_device::descriptor_kind ||
@@ -1507,10 +1520,6 @@ bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd,
     const auto duplicate = duplicated_descriptors_.find(fd);
     const auto queue = kqueues_.find(fd);
     if (duplicate == duplicated_descriptors_.end()) {
-        if (virtual_udp_sockets_.contains(fd) ||
-            bpf_descriptors_.contains(fd) || wifi_driver_event_streams_.contains(fd)) {
-            return true;
-        }
         if (const auto kind = virtual_descriptors_.find(fd);
             kind != virtual_descriptors_.end() &&
             (kind->second == bsd::baseband_device::descriptor_kind ||
@@ -1611,7 +1620,7 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
     if (!kqueues_.contains(queue_fd))
         return true;
     DescriptorPollVisited visited;
-    const auto required = [&](auto&& self, std::uint32_t fd, bool nested) -> bool {
+    const auto required = [&](auto&& self, std::uint32_t fd, bool untracked) -> bool {
         const auto queue = kqueues_.find(fd);
         const auto duplicate = duplicated_descriptors_.find(fd);
         if (queue == kqueues_.end() && duplicate == duplicated_descriptors_.end())
@@ -1629,9 +1638,9 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
         for (const auto& registration : queue->second) {
             if (!registration.enabled)
                 continue;
-            // The outer wait's deadline cache covers its direct timers.
-            // Nested timers still require the existing full readiness probe.
-            if ((nested && registration.timer) ||
+            // pending_io_deadline_locked covers timers below readable
+            // queues. Keep the conservative probe on all other paths.
+            if ((untracked && registration.timer) ||
                 (registration.filter == darwin::kqueue::filter_mach_port &&
                     !mach_kevent_observation_current(registration)))
                 return true;
@@ -1642,7 +1651,10 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
             }
             if ((registration.filter == darwin::kqueue::filter_read ||
                     registration.filter == darwin::kqueue::filter_write) &&
-                self(self, static_cast<std::uint32_t>(registration.ident), true))
+                self(self, static_cast<std::uint32_t>(registration.ident),
+                    untracked || registration.filter != darwin::kqueue::filter_read ||
+                        registration.deferred_delete ||
+                        (registration.flags & darwin::kqueue::event_clear) != 0U))
                 return true;
         }
         visited.find(fd)->second = false;
@@ -1730,6 +1742,7 @@ std::optional<std::uint32_t> CompatibilityKernel::socket_pending_byte_count(
     if (const auto event_stream = wifi_driver_event_streams_.find(fd);
         event_stream != wifi_driver_event_streams_.end() &&
         event_stream->second) {
+        std::lock_guard lock { shared_state_->socket_mutex };
         return event_stream->second->pending_byte_count();
     }
     if (const auto host = host_sockets_.find(fd); host != host_sockets_.end()) {
@@ -1883,7 +1896,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             ++registration;
             continue;
         }
-        const auto source_state =
+        // EV_CLEAR needs the edge observed by the readiness test itself.
+        // A shared queue can drain and refill between two separate probes.
+        auto source_state =
             kevent_source_state(*registration).value_or(KeventSourceState { });
         auto filter_flags = source_state.filter_flags;
         auto available = source_state.available;
@@ -1916,13 +1931,20 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->filter == darwin::kqueue::filter_read
                 ? descriptor != queue_fd &&
                     (terminal_listener_pending ? *terminal_listener_pending != 0
-                        : descriptor_readable(descriptor))
+                        : descriptor_readable(descriptor, &source_state.generation))
             : registration->filter == darwin::kqueue::filter_write
                 ? descriptor_writable(static_cast<std::uint32_t>(registration->ident))
             : registration->filter == darwin::kqueue::filter_mach_port
                 ? ready_mach_name.has_value()
                 : source_state.ready;
         if (!ready) {
+            if (registration->clear_delivered &&
+                registration->filter == darwin::kqueue::filter_read &&
+                kqueues_.contains(descriptor)) {
+                // The last scan may have omitted this suppressed edge.
+                note_timer_deadline_transition();
+                note_local_io_event_transition_locked();
+            }
             registration->clear_delivered = false;
             ++registration;
             continue;
@@ -1979,6 +2001,9 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->clear_delivered &&
             registration->clear_source_generation == source_state.generation &&
             registration->clear_available == available) {
+            if (registration->filter == darwin::kqueue::filter_read &&
+                kqueues_.contains(descriptor))
+                suppressed_kqueue_read_ = true;
             ++registration;
             continue;
         }
@@ -2070,8 +2095,15 @@ std::optional<std::uint32_t> CompatibilityKernel::collect_ready_kevents(
             registration->timer->consume(shared_state_->clock.now());
             if (queue_fd == darwin::kqueue::workqueue_descriptor)
                 note_workqueue_kevent_transition();
-            else
+            else {
                 note_timer_deadline_transition();
+                // Only a previously suppressed EV_CLEAR parent needs to
+                // observe a drain. A still-active parent will rearm this bit.
+                if (suppressed_kqueue_read_) {
+                    suppressed_kqueue_read_ = false;
+                    note_local_io_event_transition_locked();
+                }
+            }
         }
         if (clears_after_delivery) {
             registration->clear_delivered = true;
