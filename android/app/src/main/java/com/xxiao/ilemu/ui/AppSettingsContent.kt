@@ -17,7 +17,7 @@ import com.xxiao.ilemu.BuildConfig
 import com.xxiao.ilemu.R
 
 /** Preference content shared with the main settings destination. */
-internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayout, onDiagnostics: () -> Unit) {
+internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayout) {
     private val ui = ScreenUi(activity)
     init {
         val prefs = AppSettings(activity)
@@ -66,9 +66,6 @@ internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayou
             } catch (_: ActivityNotFoundException) {
                 Toast.makeText(activity, "没有可用的浏览器", Toast.LENGTH_SHORT).show()
             }
-        }
-        ui.preference(about, "诊断与主机日志", "查看 App 日志与诊断信息") { _ ->
-            onDiagnostics()
         }
     }
 }

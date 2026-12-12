@@ -53,9 +53,7 @@ class MainActivity : AppCompatActivity() {
         }
         fun loadSettings() {
             if (settingsLoaded) return
-            AppSettingsContent(this, navigation.settingsContent) {
-                DiagnosticsDialog.show(this) { launcher.launch(SessionSettings.smokeArguments()) }
-            }
+            AppSettingsContent(this, navigation.settingsContent)
             settingsLoaded = true
         }
         onBackPressedDispatcher.addCallback(this, backToLibrary)

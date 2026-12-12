@@ -15,8 +15,4 @@ internal data class SessionSettings(val container: Container) {
         "--jit-artifact-disk-mib", "128",
         "--control-stdin"
     )
-
-    companion object {
-        fun smokeArguments(): Array<String> = arrayOf("smoke", "--cores", "2", "--jit-cache-mib", "16")
-    }
 }
