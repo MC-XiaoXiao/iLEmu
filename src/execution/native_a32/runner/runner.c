@@ -213,7 +213,8 @@ static uint32_t read_tls_user_rw(void)
 
 static int set_tls(uintptr_t read_only, uint32_t user_rw)
 {
-    const int error = syscall_error(CALL(__ARM_NR_set_tls, read_only, 0, 0));
+    const int error = read_tls_read_only() == read_only ? 0 :
+        syscall_error(CALL(__ARM_NR_set_tls, read_only, 0, 0));
     if (!error)
         __asm__ volatile("mcr p15, 0, %0, c13, c0, 2" : : "r"(user_rw) : "memory");
     return error;
@@ -225,7 +226,7 @@ static struct VfpContext *vfp_context(ucontext_t *context)
     size_t remaining = sizeof(context->uc_regspace);
     while (remaining >= 8) {
         uint32_t tag[2];
-        memcpy(tag, record, sizeof(tag));
+        __builtin_memcpy_inline(tag, record, sizeof(tag));
         if (!tag[0] || tag[1] < 8 || tag[1] > remaining || (tag[1] & 7))
             break;
         if (tag[0] == VFP_MAGIC && tag[1] >= sizeof(struct VfpContext))
@@ -240,13 +241,13 @@ static void get_registers(IlemuA32State *state, const mcontext_t *context)
 {
     _Static_assert(offsetof(mcontext_t, arm_pc) - offsetof(mcontext_t, arm_r0) == 60,
                    "ARM GPR layout");
-    memcpy(state->regs, &context->arm_r0, sizeof(state->regs));
+    __builtin_memcpy_inline(state->regs, &context->arm_r0, sizeof(state->regs));
     state->cpsr = context->arm_cpsr;
 }
 
 static void set_registers(mcontext_t *context, const IlemuA32State *state)
 {
-    memcpy(&context->arm_r0, state->regs, sizeof(state->regs));
+    __builtin_memcpy_inline(&context->arm_r0, state->regs, sizeof(state->regs));
     context->arm_cpsr = (state->cpsr & user_psr_mask) | USER_MODE;
 }
 
@@ -304,10 +305,10 @@ static void restore_host(ucontext_t *context)
 static bool enter_guest(ucontext_t *context, struct VfpContext *vfp)
 {
     set_registers(&context->uc_mcontext, &run_request.run.state);
-    memcpy(vfp->d, run_request.run.state.d, sizeof(vfp->d));
+    __builtin_memcpy_inline(vfp->d, run_request.run.state.d, sizeof(vfp->d));
     vfp->fpscr = run_request.run.state.fpscr;
     const uint64_t guest_signals = host_signal_mask & ~(UINT64_C(1) << (TIMEOUT_SIGNAL - 1));
-    memcpy(&context->uc_sigmask64, &guest_signals, sizeof(guest_signals));
+    __builtin_memcpy_inline(&context->uc_sigmask64, &guest_signals, sizeof(guest_signals));
 
     run_error = set_timer(run_request.run.timeout_ms);
     if (!run_error)
@@ -321,7 +322,16 @@ static bool enter_guest(ucontext_t *context, struct VfpContext *vfp)
     return true;
 }
 
-static bool read_instruction(uint32_t pc, void *destination, size_t size)
+// A dynamic-size memcpy can call libc with guest TLS installed.
+static void copy_instruction(uint32_t pc, void *destination, bool halfword)
+{
+    if (halfword)
+        __builtin_memcpy_inline(destination, (const void *)(uintptr_t)pc, 2);
+    else
+        __builtin_memcpy_inline(destination, (const void *)(uintptr_t)pc, 4);
+}
+
+static bool read_instruction(uint32_t pc, void *destination, bool halfword)
 {
     const uint8_t flags = page_flags(pc);
     if (!(flags & ILEMU_A32_EXEC))
@@ -332,7 +342,7 @@ static bool read_instruction(uint32_t pc, void *destination, size_t size)
     const bool unreadable = !(flags & ILEMU_A32_READ);
     if (unreadable && CALL(__NR_mprotect, page, ILEMU_A32_PAGE_SIZE, protection | PROT_READ) < 0)
         return false;
-    memcpy(destination, (const void *)(uintptr_t)pc, size);
+    copy_instruction(pc, destination, halfword);
     if (unreadable && CALL(__NR_mprotect, page, ILEMU_A32_PAGE_SIZE, protection) < 0)
         finish(1);
     return true;
@@ -343,7 +353,7 @@ static bool capture_svc(void)
     const bool thumb = (run_output.result.state.cpsr & THUMB) != 0;
     const uint32_t pc = run_output.result.state.regs[15] - (thumb ? 2 : 4);
     uint32_t instruction = 0;
-    if (!read_instruction(pc, &instruction, thumb ? 2 : 4))
+    if (!read_instruction(pc, &instruction, thumb))
         return false;
     if (thumb ? (instruction & 0xff00u) != 0xdf00u : (instruction & 0x0f000000u) != 0x0f000000u)
         return false;
@@ -367,7 +377,7 @@ static uint32_t fault_access(const mcontext_t *context, int signal_number, uint3
         (pc & (ILEMU_A32_PAGE_SIZE - 1)) == ILEMU_A32_PAGE_SIZE - 2 &&
         address == pc + 2 && !(page_flags(address) & ILEMU_A32_EXEC)) {
         uint16_t prefix;
-        if (read_instruction(pc, &prefix, sizeof(prefix)) && prefix >= 0xe800u)
+        if (read_instruction(pc, &prefix, true) && prefix >= 0xe800u)
             return ILEMU_A32_ACCESS_EXEC;
     }
     return ILEMU_A32_ACCESS_READ;
@@ -403,7 +413,7 @@ static void stop_guest(int signal_number, const siginfo_t *info, ucontext_t *con
     get_registers(&run_output.result.state, &context->uc_mcontext);
     run_output.result.state.thread_pointer_read_only = run_request.run.state.thread_pointer_read_only;
     run_output.result.state.thread_pointer_user_rw = guest_rw;
-    memcpy(run_output.result.state.d, vfp->d, sizeof(vfp->d));
+    __builtin_memcpy_inline(run_output.result.state.d, vfp->d, sizeof(vfp->d));
     run_output.result.state.fpscr = vfp->fpscr;
     classify_stop(signal_number, info, &context->uc_mcontext);
     phase = IDLE;
@@ -421,14 +431,25 @@ static bool valid_run_state(void)
 // Leave every other request intact for the normal parser on the host stack.
 static bool next_shared_run(void)
 {
-    if (!short_run_opcode || dirty_count || reply_bytes ||
+    if (!short_run_opcode || dirty_count || reply_bytes || streaming_reply || offered_request ||
         (shared_request && request_offset != request_end) ||
         frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
         return false;
     const IlemuA32Header response = {
         ILEMU_A32_MAGIC, ILEMU_A32_VERSION, (uint32_t)short_run_opcode, sizeof(run_output.result), 0,
     };
-    if (!exchange_reply(&response, &run_output.result))
+    // Publish the sole fixed-size reply without calling the stream parser
+    // or libc while the interrupted guest's TLS is still installed. A late
+    // withdrawal leaves the new request offer to the ordinary reply path.
+    IlemuA32FrameSlot *slot = &exchange->reply;
+    _Static_assert(sizeof(response) + sizeof(run_output.result) <= sizeof(slot->bytes),
+                   "short RUN response fits in a shared slot");
+    offer_frame(&exchange->request);
+    offered_request = true;
+    __builtin_memcpy_inline(slot->bytes, &response, sizeof(response));
+    __builtin_memcpy_inline(slot->bytes + sizeof(response), &run_output.result,
+                            sizeof(run_output.result));
+    if (!publish_frame(slot, sizeof(response) + sizeof(run_output.result)))
         return false;
 
     phase = REPLIED;
@@ -436,16 +457,20 @@ static bool next_shared_run(void)
     IlemuA32Header header;
     if (!shared_request || request_end != sizeof(header) + sizeof(run_request.run))
         return false;
-    memcpy(&header, exchange->request.bytes, sizeof(header));
+    __builtin_memcpy_inline(&header, exchange->request.bytes, sizeof(header));
     if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
         header.opcode != response.opcode || header.status || header.payload_size != sizeof(run_request.run))
         return false;
-    memcpy(&run_request.run, exchange->request.bytes + sizeof(header), sizeof(run_request.run));
+    __builtin_memcpy_inline(&run_request.run, exchange->request.bytes + sizeof(header),
+                            sizeof(run_request.run));
     if (!valid_run_state() || !(page_flags(run_request.run.state.regs[15]) & ILEMU_A32_EXEC))
         return false;
 
     request_offset = request_end;
-    memset(&run_output.result, 0, sizeof(run_output.result));
+    // stop_guest overwrites the complete register state before publication.
+    enum { offset = offsetof(IlemuA32RunResult, reason) };
+    __builtin_memset_inline((uint8_t *)&run_output.result + offset, 0,
+                            sizeof(run_output.result) - offset);
     return true;
 }
 
@@ -463,7 +488,7 @@ static bool guarded_swap_operand(const mcontext_t *context, uint32_t instruction
         return false;
     uint32_t address;
     const unsigned char *registers = (const unsigned char *)context + offsetof(mcontext_t, arm_r0);
-    memcpy(&address, registers + rn * sizeof(address), sizeof(address));
+    __builtin_memcpy_inline(&address, registers + rn * sizeof(address), sizeof(address));
     const bool byte = (instruction & (1U << 22)) != 0;
     // Keep the same low-address boundary as the host's PrivateSwap retry.
     if (address < 0x10000U || (!byte && (address & 3U)))
@@ -536,14 +561,14 @@ static bool serve_read_shadow(const siginfo_t *info, mcontext_t *context)
             (ILEMU_A32_READ | ILEMU_A32_EXEC))
         return false;
     uint32_t instruction = 0;
-    memcpy(&instruction, (const void *)(uintptr_t)pc, thumb ? 2U : 4U);
+    copy_instruction(pc, &instruction, thumb);
     uint32_t regs[16];
-    memcpy(regs, &context->arm_r0, sizeof(regs));
+    __builtin_memcpy_inline(regs, &context->arm_r0, sizeof(regs));
     struct ReadShadowLoad load;
     if (!shadow_decode(instruction, regs, context->arm_cpsr, address, &load))
         return false;
     shadow_complete(regs, &load, read_shadows[index]);
-    memcpy(&context->arm_r0, regs, sizeof(regs));
+    __builtin_memcpy_inline(&context->arm_r0, regs, sizeof(regs));
     return true;
 }
 
@@ -572,8 +597,6 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
                 serve_read_shadow(info, &context->uc_mcontext)))
             return; // The guest signal frame and TLS are still intact.
         guest_rw = read_tls_user_rw();
-        if (set_tls(host_tls_read_only, host_tls_user_rw))
-            finish(1);
     }
     struct VfpContext *vfp = vfp_context(context);
     if (signal_number == ENTER_SIGNAL) {
@@ -591,12 +614,17 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
     }
     if (phase != GUEST || !vfp)
         finish(1);
+    // Signals are masked here. Keep the interrupted TLS across a direct
+    // RUN handoff, including its bounded wait. Only raw runner syscalls,
+    // lock-free atomics and inline copies are safe until we restore host
+    // TLS on every exit to the command loop (including re-entry failure).
+    _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0), "shared slot atomics");
     stop_guest(signal_number, info, context, vfp, guest_rw);
     protect_exchange(PROT_READ | PROT_WRITE);
     if (next_shared_run()) {
         // Return through this kernel frame directly. Restore the original
         // coprocessor records before installing another thread's VFP state.
-        memcpy(context->uc_regspace, host_regspace, sizeof(host_regspace));
+        __builtin_memcpy_inline(context->uc_regspace, host_regspace, sizeof(host_regspace));
         vfp = vfp_context(context);
         if (!vfp)
             finish(1);
@@ -604,6 +632,8 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         if (enter_guest(context, vfp))
             return;
     }
+    if (set_tls(host_tls_read_only, host_tls_user_rw))
+        finish(1);
     restore_host(context);
 }
 
