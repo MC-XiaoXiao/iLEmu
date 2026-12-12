@@ -106,8 +106,10 @@ public:
     {
         return canonical_page_supported_ && alias_channel_ >= 0;
     }
+    enum class CanonicalTarget { Empty, PrivateMirror };
     // Stopped runner, under the lease that pins the authorized canonical slot.
-    void map_canonical_page(std::uint32_t base, int backing_fd, std::size_t byte_offset);
+    void map_canonical_page(std::uint32_t base, int backing_fd, std::size_t byte_offset,
+        CanonicalTarget target = CanonicalTarget::Empty);
     // Synchronously retire, including when a protocol exchange is ambiguous.
     void retire() noexcept { stop(); }
     void map(std::uint32_t base, unsigned permissions);
@@ -143,8 +145,11 @@ private:
     void range_command(std::uint32_t opcode, std::uint32_t base, unsigned permissions);
     [[nodiscard]] int receive_channel() const noexcept;
     void wait_ready(int fd, short events, Clock::time_point deadline);
-    void send_frames(std::span<iovec>, Clock::time_point deadline,
-        std::size_t expected_replies = 1);
+    enum class StreamFallback { Allow, Separate };
+    // Separate returns false without sending if the batch cannot use the
+    // shared exchange. The caller then issues individual stream commands.
+    bool send_frames(std::span<iovec>, Clock::time_point deadline,
+        std::size_t expected_replies = 1, StreamFallback = StreamFallback::Allow);
     ssize_t read_response(std::span<std::byte>, Clock::time_point deadline);
     void receive_bytes(std::span<std::byte>, Clock::time_point deadline);
     void receive_stream(std::span<std::byte>& remaining, Clock::time_point deadline);

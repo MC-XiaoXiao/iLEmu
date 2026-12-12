@@ -767,9 +767,9 @@ private:
         // Retain the slot even when MAP loses its reply. Retiring the session
         // kills and reaps the runner before the vector releases any pin.
         auto& pending = canonical_pages_.emplace_back(std::move(*mapping));
-        runner.unmap(base);
         try {
-            runner.map_canonical_page(base, pending.descriptor, pending.offset);
+            runner.map_canonical_page(base, pending.descriptor, pending.offset,
+                RunnerClient::CanonicalTarget::PrivateMirror);
         } catch (const RunnerResponseError&) {
             rebuild_canonical_mirror(memory, base);
             canonical_pages_.pop_back();

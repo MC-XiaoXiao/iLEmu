@@ -553,7 +553,8 @@ void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
     }
 }
 
-void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd, std::size_t byte_offset)
+void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
+    std::size_t byte_offset, CanonicalTarget target)
 {
     if (!supports_canonical_pages() || backing_fd < 0 ||
         base < ILEMU_A32_ALIAS_MIN_ADDRESS || base % ILEMU_A32_PAGE_SIZE ||
@@ -561,10 +562,38 @@ void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd, std::s
         byte_offset >= ILEMU_A32_CANONICAL_BYTES || byte_offset % ILEMU_A32_PAGE_SIZE)
         throw std::invalid_argument("invalid native-a32 canonical page mapping");
 
-    const IlemuA32CanonicalPage request { base, next_alias_token(),
+    IlemuA32CanonicalPage request { base, next_alias_token(),
         static_cast<std::uint32_t>(byte_offset), 0 };
     try {
         send_alias_fd(request.token, backing_fd);
+        if (target == CanonicalTarget::PrivateMirror) {
+            // Shared requests carry an explicit batch boundary. A stream runner
+            // waits for a new request after UNMAP, so keep those sends separate.
+            auto release = range_frame(ILEMU_A32_UNMAP, base, 0);
+            IlemuA32Header header { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
+                ILEMU_A32_MAP_CANONICAL_PAGE, sizeof(request), 0 };
+            iovec segments[] {
+                { &release, sizeof(release) }, { &header, sizeof(header) },
+                { &request, sizeof(request) }
+            };
+            const auto deadline = transport_deadline();
+            const bool shared =
+                send_frames(segments, deadline, 2, StreamFallback::Separate);
+            try {
+                if (shared)
+                    receive_range_reply(ILEMU_A32_UNMAP, base, deadline);
+                else
+                    unmap(base);
+            } catch (const RunnerResponseError& error) {
+                // MAP may have run. Only a matched MAP rejection after a successful
+                // UNMAP permits the caller to rebuild a private mirror.
+                throw std::runtime_error(error.what());
+            }
+            if (shared) {
+                receive_reply(ILEMU_A32_MAP_CANONICAL_PAGE, {}, deadline);
+                return;
+            }
+        }
         command(ILEMU_A32_MAP_CANONICAL_PAGE, bytes_of(request), {}, {});
     } catch (const RunnerResponseError&) {
         // A matched helper reply proves that the transfer FD was closed.
@@ -1067,8 +1096,8 @@ void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
     }
 }
 
-void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline,
-    std::size_t expected_replies)
+bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline,
+    std::size_t expected_replies, StreamFallback fallback)
 {
     bool offered_reply = false;
     bool headless = false;
@@ -1096,15 +1125,18 @@ void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         if (exchange_->try_send(pending)) {
             exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies,
                 headless && run);
-            return;
+            return true;
         }
         // A cold handoff can start with a page refresh. Keep pipelined
         // stream replies together and offer the slot only for one command.
-        if ((stream_run_reply_supported_ && run) || (stream_push_reply_supported_ && push)) {
+        if (fallback == StreamFallback::Allow &&
+            ((stream_run_reply_supported_ && run) || (stream_push_reply_supported_ && push))) {
             exchange_->offer_reply();
             offered_reply = true;
         }
     }
+    if (fallback == StreamFallback::Separate)
+        return false;
     while (!pending.empty()) {
         check_startup();
         check_deadline(deadline);
@@ -1133,6 +1165,7 @@ void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
     }
     if (offered_reply)
         exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, headless);
+    return true;
 }
 
 RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,
