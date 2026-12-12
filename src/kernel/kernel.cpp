@@ -2256,7 +2256,8 @@ bool CompatibilityKernel::append_pending_io_mach_dependencies_locked(
     if (cached == pending_io_poll_cache_.end() ||
         cached->second.io_generation != io_generation)
         return false;
-    if (pending_io_wait_ignores_mach_locked(processor))
+    if (pending_io_mach_observation_current_locked(processor,
+            cached->second.mach_generation, &pending_event_mach_dependencies_))
         return true;
     if (const auto kevent = pending_kevents_.find(processor);
         kevent != pending_kevents_.end()) {
@@ -2379,9 +2380,26 @@ void CompatibilityKernel::note_local_io_event_transition_locked() noexcept
     ++local_io_event_generation_;
 }
 
-bool CompatibilityKernel::pending_io_wait_ignores_mach_locked(
-    std::size_t processor) const
+bool CompatibilityKernel::pending_io_mach_observation_current_locked(
+    std::size_t processor, std::uint64_t observed,
+    std::vector<MachPollDependency>* dependencies) const
 {
+    // Signals publish I/O readiness. Both explicit destruction and owner
+    // exit terminate the semaphore port after recording the wait results.
+    // Its bucket and the global snapshot share one monotonic sequence.
+    if (scoped_semaphore_polling_ && !pending_thread_aborts_.contains(processor)) {
+        if (const auto wait = pending_semaphore_waits_.find(processor);
+            wait != pending_semaphore_waits_.end() && !wait->second.posix_semaphore) {
+            const auto object = wait->second.semaphore;
+            const auto generation =
+                shared_state_->mach_receive_generation_snapshot(object);
+            if (generation > observed)
+                return false;
+            if (dependencies)
+                dependencies->push_back({ object, generation });
+            return true;
+        }
+    }
     // Descriptor receives use I/O generations, host probes and deadlines,
     // independently of Mach queues. Pthread/user-lock wakes publish I/O
     // readiness before scheduler callbacks.
@@ -2471,7 +2489,8 @@ bool CompatibilityKernel::pending_io_poll_required_locked(
                     bits &= bits - 1U;
                 }
             }
-        } else if (!pending_io_wait_ignores_mach_locked(processor)) {
+        } else if (!pending_io_mach_observation_current_locked(
+                       processor, cached->second.mach_generation)) {
             return true;
         }
         // The scoped observations also cover this unrelated IPC generation.

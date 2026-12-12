@@ -1726,6 +1726,7 @@ void EmulatorSession::run()
         runtime.memory->set_file_pager(file_pager);
         runtime.kernel->set_process_image_preparer(process_image_preparer);
         runtime.kernel->set_host_network_policy(network_policy);
+        runtime.kernel->set_scoped_semaphore_polling(native_a32);
         runtime.kernel->set_mapped_executable_handler(
             [runtime_ptr, &session_catalog, &catalog_mapped_executable_ranges,
                 &catalog_mapped_entry_hints,

@@ -523,6 +523,11 @@ public:
     }
     void set_host_file_completion_wake(std::function<void()> wake, bool reliable);
     void set_host_network_policy(HostNetworkPolicy policy);
+    // Configure before allocating guest threads or caching blocked waits.
+    void set_scoped_semaphore_polling(bool enabled)
+    {
+        scoped_semaphore_polling_ = enabled;
+    }
     [[nodiscard]] WifiSnapshot wifi_snapshot() const
     {
         return wifi_state_->snapshot();
@@ -1047,8 +1052,9 @@ private:
     void note_local_io_event_transition_locked() noexcept;
     [[nodiscard]] bool pending_io_poll_required_locked(
         std::size_t processor);
-    [[nodiscard]] bool pending_io_wait_ignores_mach_locked(
-        std::size_t processor) const;
+    [[nodiscard]] bool pending_io_mach_observation_current_locked(
+        std::size_t processor, std::uint64_t observed,
+        std::vector<MachPollDependency>* dependencies = nullptr) const;
     void remember_pending_io_not_ready_locked(std::size_t processor,
         std::uint64_t io_generation, std::uint64_t mach_generation);
     struct HostSocketWatch {
@@ -1497,6 +1503,7 @@ private:
     // Knote changes affect this process's descriptor namespace. Shared I/O
     // producers retain their independent cross-process generation.
     std::uint64_t local_io_event_generation_ { };
+    bool scoped_semaphore_polling_ { };
     std::map<std::size_t, PendingIoPollCache> pending_io_poll_cache_;
     boost::container::flat_set<std::size_t> pending_event_processors_;
     std::uint64_t pending_event_topology_generation_ { 1 };
