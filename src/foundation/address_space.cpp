@@ -2423,7 +2423,18 @@ void AddressSpace::mark_scalar_written_locked(
         mark_written_locked(address, size);
     } else if (tracks_write_locked(address, size)) {
         page.write_generation = ++write_generation_;
-        note_native_page_change_locked(page_base(address));
+        const auto base = page_base(address);
+        if (!page.backing || !page.backing->native_slot()) {
+            note_native_page_change_locked(base);
+            return;
+        }
+        // A scalar store into a live slot changes bytes already visible to
+        // its canonical mapping. COW and materialization create ordinary
+        // backings. Keep the local journal even after a slot was demoted,
+        // and leave pending observer and permission revocations intact.
+        if (auto* session = native_memory_session_.get();
+            session && native_write_tracked_pages_.contains(base))
+            session->record_changed_page(base);
     }
 }
 
