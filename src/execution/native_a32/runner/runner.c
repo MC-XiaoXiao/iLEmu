@@ -137,8 +137,18 @@ static _Noreturn void finish(int status)
     __builtin_trap();
 }
 
+static void write_stream(struct iovec *parts, size_t count);
+#include "run_exchange_io.h"
+
 static bool read_all(void *buffer, size_t size)
 {
+    if (shared_request) {
+        if (size > request_end - request_offset)
+            finish(1);
+        memcpy(buffer, exchange->request.bytes + request_offset, size);
+        request_offset += size;
+        return true;
+    }
     uint8_t *bytes = buffer;
     while (size) {
         const long count = CALL(__NR_read, ILEMU_A32_SOCKET_FD, bytes, size);
@@ -157,11 +167,17 @@ static void reply(uint32_t opcode, int error, const void *payload, uint32_t size
     IlemuA32Header header = {
         ILEMU_A32_MAGIC, ILEMU_A32_VERSION, opcode, error ? 0 : size, (uint32_t)error,
     };
+    if (exchange_reply(&header, payload))
+        return;
     struct iovec parts[] = {
         { .iov_base = &header, .iov_len = sizeof(header) },
         { .iov_base = (void *)payload, .iov_len = header.payload_size },
     };
-    const size_t count = header.payload_size ? 2 : 1;
+    write_stream(parts, header.payload_size ? 2 : 1);
+}
+
+static void write_stream(struct iovec *parts, size_t count)
+{
     for (size_t first = 0; first < count;) {
         const long bytes = CALL(__NR_writev, reply_fd, parts + first, count - first);
         if (bytes == -EINTR)
@@ -1261,7 +1277,9 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
 
     run_error = 0;
     phase = ENTERING;
+    protect_exchange(PROT_NONE);
     int error = request_entry();
+    protect_exchange(PROT_READ | PROT_WRITE);
     if (!error)
         error = run_error;
     if (!error && (phase != IDLE || !run_output.result.reason))
@@ -1455,6 +1473,21 @@ static bool capture_host_load_layout(void)
             first, after, head->p_flags & (PF_R | PF_W | PF_X),
         };
     }
+    // Report the extra dispatcher-only VMA to the same admission check
+    // as the private ELF segments. It has no Darwin mapping.
+    if (exchange) {
+        if (layout.count == ILEMU_A32_MAX_HOST_LOADS)
+            return false;
+        const uint32_t first = (uintptr_t)exchange / ILEMU_A32_PAGE_SIZE;
+        unsigned index = layout.count++;
+        while (index && first < layout.loads[index - 1].first_page) {
+            layout.loads[index] = layout.loads[index - 1];
+            --index;
+        }
+        layout.loads[index] = (IlemuA32HostLoad) {
+            first, first + sizeof(*exchange) / ILEMU_A32_PAGE_SIZE, PF_R | PF_W,
+        };
+    }
     host_load_layout = layout;
     return layout.count != 0;
 }
@@ -1492,6 +1525,7 @@ int main(void)
         type == SOCK_DGRAM &&
         getsockname(ILEMU_A32_ALIAS_CHANNEL_FD, &address, &address_size) == 0 &&
         address.sa_family == AF_UNIX;
+    prepare_exchange();
     int error = close_inherited_files();
     if (!error && sysconf(_SC_PAGESIZE) != ILEMU_A32_PAGE_SIZE)
         error = ENOTSUP;
@@ -1524,6 +1558,7 @@ int main(void)
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 | ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE |
             ILEMU_A32_CAP_FIND_ANYWHERE_RANGE |
             (have_host_load_layout ? ILEMU_A32_CAP_HOST_LOAD_LAYOUT : 0) |
+            (exchange ? ILEMU_A32_CAP_RUN_EXCHANGE : 0) |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
             (alias_channel_available ?
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE : 0),
@@ -1533,7 +1568,14 @@ int main(void)
         finish(1);
 
     IlemuA32Header header;
-    while (read_all(&header, sizeof(header))) {
+    for (;;) {
+        receive_next_frame();
+        if (!read_all(&header, sizeof(header)))
+            break;
+        if (shared_request && (header.payload_size > request_end - request_offset ||
+                (is_run_frame(header.opcode) && (request_offset != sizeof(header) ||
+                    header.payload_size != request_end - request_offset))))
+            finish(1);
         if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
             header.status || header.payload_size > sizeof(IlemuA32Range) + ILEMU_A32_MAX_RANGE)
             finish(1);
@@ -1571,6 +1613,13 @@ int main(void)
             break;
         case ILEMU_A32_MAP_CANONICAL_PAGE:
             handle_canonical_page(&header);
+            break;
+        case ILEMU_A32_BEGIN_EXCHANGE:
+            if (header.payload_size || !exchange || shared_request || exchange_active)
+                finish(1);
+            exchange_active = true;
+            protect_exchange(PROT_READ | PROT_WRITE);
+            reply(header.opcode, 0, NULL, 0);
             break;
         case ILEMU_A32_HOST_LOAD_LAYOUT:
             if (header.payload_size)

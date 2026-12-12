@@ -30,12 +30,21 @@ public:
 // Runtime slots request bounded backends; the host owns code allocation policy.
 class ExecutorFactory {
 public:
+    // Optional backend state confined to the session's control thread.
+    struct ControlScope {
+        virtual ~ControlScope() = default;
+    };
+    using EnterControl = std::unique_ptr<ControlScope> (*)(std::size_t channels);
     using Create = std::function<std::unique_ptr<Executor>(std::size_t)>;
     ExecutorFactory() = default;
     ExecutorFactory(Create create, NativeCacheLayout layout,
-        std::shared_ptr<SharedCacheResource> shared_cache = {})
+        std::shared_ptr<SharedCacheResource> shared_cache = {}, EnterControl enter = nullptr)
         : create_(std::move(create)), layout_(layout),
-          shared_cache_(std::move(shared_cache)) { }
+          shared_cache_(std::move(shared_cache)), enter_(enter) { }
+    std::unique_ptr<ControlScope> enter_control(std::size_t channels) const
+    {
+        return enter_ ? enter_(channels) : nullptr;
+    }
     explicit operator bool() const noexcept { return bool(create_); }
     std::unique_ptr<Executor> operator()(std::size_t bytes) const
     {
@@ -49,5 +58,6 @@ private:
     Create create_;
     NativeCacheLayout layout_;
     std::shared_ptr<SharedCacheResource> shared_cache_;
+    EnterControl enter_ = nullptr;
 };
 }

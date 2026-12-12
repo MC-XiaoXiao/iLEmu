@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #if defined(__linux__)
 #include "runner_client.hpp"
+#include "runner/run_exchange.h"
+#include "dispatch_placement.hpp"
 
 #include <algorithm>
 #include <array>
@@ -8,11 +10,14 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <linux/memfd.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sstream>
 #include <string>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -144,6 +149,103 @@ auto writable_bytes_of(T& value)
 
 } // namespace
 
+// Both sides retain the original stream parser, including repair receipts.
+// Only a complete request batch can depart from the socket path.
+class RunnerClient::RunExchange {
+public:
+    static std::shared_ptr<RunExchange> prepare(Descriptor& inherited)
+    {
+        Descriptor file { static_cast<int>(syscall(SYS_memfd_create, "ilemu-a32-run",
+            MFD_CLOEXEC | MFD_ALLOW_SEALING)) };
+        if (file.get() < 0 || ftruncate(file.get(), sizeof(IlemuA32RunExchange)) != 0 ||
+            fcntl(file.get(), F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0)
+            return {};
+        inherited.reset(fcntl(file.get(), F_DUPFD_CLOEXEC, ILEMU_A32_EXCHANGE_FD + 1));
+        if (inherited.get() < 0)
+            return {};
+        auto exchange = std::make_shared<RunExchange>();
+        auto* mapping = mmap(nullptr, sizeof(IlemuA32RunExchange),
+            PROT_READ | PROT_WRITE, MAP_SHARED, file.get(), 0);
+        if (mapping == MAP_FAILED)
+            return {};
+        exchange->frames_ = static_cast<IlemuA32RunExchange*>(mapping);
+        return exchange;
+    }
+
+    ~RunExchange()
+    {
+        if (frames_)
+            munmap(frames_, sizeof(*frames_));
+    }
+
+    RunExchange() = default;
+    RunExchange(const RunExchange&) = delete;
+    RunExchange& operator=(const RunExchange&) = delete;
+
+    void dismiss() noexcept
+    {
+        publish_frame(&frames_->request, ILEMU_A32_STREAM);
+    }
+
+    bool try_batch(std::span<const iovec> segments, std::span<std::byte> buffer,
+        std::span<const std::byte>& received, Clock::time_point deadline,
+        std::size_t expected_replies)
+    {
+        auto& request = frames_->request;
+        if (frame_state(&request) != ILEMU_A32_LISTENING)
+            return false;
+        std::size_t size = 0;
+        for (const auto& part : segments) {
+            if (part.iov_len > sizeof(request.bytes) - size) {
+                publish_frame(&request, ILEMU_A32_STREAM);
+                return false;
+            }
+            if (part.iov_len)
+                std::memcpy(request.bytes + size, part.iov_base, part.iov_len);
+            size += part.iov_len;
+        }
+        auto& reply = frames_->reply;
+        offer_frame(&reply);
+        if (!publish_frame(&request, static_cast<std::uint32_t>(size))) {
+            take_frame(&reply);
+            return false;
+        }
+
+        // The request is committed. A missed reply window only changes
+        // where the existing receive path obtains the result.
+        const auto until = std::min(deadline, Clock::now() + 140us);
+        while (frame_state(&reply) == ILEMU_A32_LISTENING && Clock::now() < until) {
+        }
+        const auto length = take_frame(&reply);
+        if (!length)
+            return true;
+        if (length < sizeof(IlemuA32Header) ||
+            length > sizeof(reply.bytes) || length > buffer.size())
+            protocol_error("returned an invalid shared batch length");
+        std::memcpy(buffer.data(), reply.bytes, length);
+        for (std::size_t offset = 0; offset != length;) {
+            IlemuA32Header header;
+            if (length - offset < sizeof(header))
+                protocol_error("returned an incomplete shared header");
+            std::memcpy(&header, buffer.data() + offset, sizeof(header));
+            offset += sizeof(header);
+            if (header.payload_size > length - offset)
+                protocol_error("returned an incomplete shared reply");
+            offset += header.payload_size;
+            if (!expected_replies)
+                protocol_error("returned extra shared replies");
+            --expected_replies;
+        }
+        if (expected_replies)
+            protocol_error("returned an incomplete shared batch");
+        received = buffer.first(length);
+        return true;
+    }
+
+private:
+    IlemuA32RunExchange* frames_ = nullptr;
+};
+
 RunnerClient::RunnerClient(const std::filesystem::path& path,
     const std::atomic_bool* start_cancelled, const RunnerStartupControl* startup)
     : start_cancelled_(start_cancelled)
@@ -186,11 +288,11 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     // Parent-only endpoints remain CLOEXEC.
     const auto prepare_source = [](Descriptor& descriptor) {
         const int fd = descriptor.get();
-        if (fd > ILEMU_A32_REPLY_PIPE_FD)
+        if (fd > ILEMU_A32_EXCHANGE_FD)
             return true;
         if (fd < 0)
             return false;
-        const auto copy = fcntl(fd, F_DUPFD_CLOEXEC, ILEMU_A32_REPLY_PIPE_FD + 1);
+        const auto copy = fcntl(fd, F_DUPFD_CLOEXEC, ILEMU_A32_EXCHANGE_FD + 1);
         if (copy < 0)
             return false;
         descriptor.reset(copy);
@@ -203,6 +305,11 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     if (!prepare_source(alias_peer))
         alias_channel.reset(-1);
 
+    Descriptor exchange_peer;
+#if defined(__ANDROID__)
+    if (use_reply_pipe)
+        exchange_ = RunExchange::prepare(exchange_peer);
+#endif
     SpawnActions spawn;
     auto error = posix_spawn_file_actions_addclose(&spawn.actions, channel.get());
     if (error == 0)
@@ -216,18 +323,24 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     if (error == 0 && use_reply_pipe)
         error = posix_spawn_file_actions_adddup2(&spawn.actions, reply_peer.get(),
             ILEMU_A32_REPLY_PIPE_FD);
+    if (error == 0 && exchange_)
+        error = posix_spawn_file_actions_adddup2(&spawn.actions, exchange_peer.get(),
+            ILEMU_A32_EXCHANGE_FD);
     if (error != 0)
         system_error("configure runner socket", error);
     auto executable = path.native();
     char* args[] = { executable.data(), nullptr };
     char alias_environment[] = "ILEMU_DATA_ALIAS_CHANNEL=1";
     char reply_pipe_environment[] = ILEMU_A32_REPLY_PIPE_ENV "=1";
-    char* environment[3] {};
+    char exchange_environment[] = ILEMU_A32_EXCHANGE_ENV "=1";
+    char* environment[4] {};
     std::size_t environment_count = 0;
     if (alias_channel.get() >= 0)
         environment[environment_count++] = alias_environment;
     if (use_reply_pipe)
-        environment[environment_count] = reply_pipe_environment;
+        environment[environment_count++] = reply_pipe_environment;
+    if (exchange_)
+        environment[environment_count] = exchange_environment;
     pid_t child = -1;
     error = spawn.launch(child, executable.c_str(), args, environment);
     if (error != 0)
@@ -245,6 +358,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         if (hello.page_size != ILEMU_A32_PAGE_SIZE ||
             (hello.capabilities & required_capabilities) != required_capabilities)
             protocol_error("does not provide the required AArch32 host capabilities");
+        if (!(hello.capabilities & ILEMU_A32_CAP_RUN_EXCHANGE))
+            exchange_.reset();
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
@@ -462,7 +577,7 @@ void RunnerClient::map_and_push(std::uint32_t base, unsigned permissions,
         { const_cast<std::byte*>(bytes.data()), bytes.size() }
     };
     const auto deadline = Clock::now() + transport_timeout;
-    send_frames(segments, deadline);
+    send_frames(segments, deadline, 2);
     try {
         receive_range_reply(ILEMU_A32_MAP, base, deadline);
     } catch (const RunnerResponseError&) {
@@ -515,7 +630,7 @@ RunnerClient::PulledPage RunnerClient::pull_and_protect_before(
         range_frame(ILEMU_A32_PROTECT, base, permissions)
     };
     iovec segments[] { { frames.data(), sizeof(frames) } };
-    send_frames(segments, deadline);
+    send_frames(segments, deadline, 2);
     PulledPage page;
     receive_pulled_page(base, page, deadline);
     return page;
@@ -570,7 +685,7 @@ std::exception_ptr RunnerClient::pull_and_protect_pages(std::span<const PageRear
     };
     iovec segments[] { { frames.data(), 2 * range_count * sizeof(RangeFrame) } };
     const auto deadline = Clock::now() + transport_timeout;
-    send_frames(segments, deadline);
+    send_frames(segments, deadline, 2 * range_count);
     auto queued = std::span(ranges).first(range_count);
     for (auto& range : queued)
         range.retry = receive_writeback_range(range.pages, publish, first_error, deadline);
@@ -660,6 +775,17 @@ void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
 RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::uint32_t timeout_ms,
     const std::optional<InlineRequest>& inline_request, Repair* repair)
 {
+#if defined(__ANDROID__)
+    if (exchange_) {
+        if (auto* placement = DispatchPlacement::current()) {
+            placement->refresh();
+            if (!exchange_active_ && placement->place_runner(pid_)) {
+                command(ILEMU_A32_BEGIN_EXCHANGE, {}, {}, {});
+                exchange_active_ = true;
+            }
+        }
+    }
+#endif
     if (repair && !run_repair_supported_)
         throw std::logic_error("native-a32 runner repair capability was not negotiated");
 
@@ -927,8 +1053,23 @@ void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
     }
 }
 
-void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline)
+void RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline,
+    std::size_t expected_replies)
 {
+    // Give up the previous helper's offer when this lane changes processes.
+    // A committed batch cannot be withdrawn by dismiss().
+    if (exchange_active_ && !pending.empty() && received_.empty()) {
+        static thread_local std::weak_ptr<RunExchange> last;
+        if (auto previous = last.lock(); previous != exchange_) {
+            if (previous)
+                previous->dismiss();
+            last = exchange_;
+        }
+        check_startup();
+        check_deadline(deadline);
+        if (exchange_->try_batch(pending, receive_buffer_, received_, deadline, expected_replies))
+            return;
+    }
     while (!pending.empty()) {
         check_startup();
         check_deadline(deadline);

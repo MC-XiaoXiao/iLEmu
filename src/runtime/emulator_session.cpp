@@ -3228,6 +3228,10 @@ void EmulatorSession::run()
     };
 
     host.run_guest_control([&](bool independent_event_owner) {
+        // Only a dedicated control thread may opt into interactive placement.
+        // A headless session can run on the caller's shared application thread.
+        const auto execution_scope = independent_event_owner
+            ? options.executor_factory.enter_control(execution_channel_count) : nullptr;
         if (native_a32) {
             output.marker("[native-a32] host-channels=" +
                 std::to_string(execution_channel_count) +

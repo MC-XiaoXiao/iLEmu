@@ -1,0 +1,106 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include "run_exchange.h"
+
+/* Private dispatcher state. Only the frame bytes and the two atomic slot
+ * states cross processes. The inherited descriptor is closed before HELLO. */
+static IlemuA32RunExchange *exchange;
+static bool exchange_active;
+static bool offered_request;
+static bool shared_request;
+static size_t request_offset;
+static size_t request_end;
+static size_t reply_bytes;
+static bool streaming_reply;
+
+static void prepare_exchange(void)
+{
+    if (!getenv(ILEMU_A32_EXCHANGE_ENV))
+        return;
+    const int fd = ILEMU_A32_EXCHANGE_FD;
+    struct stat64 info;
+    const int required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+    if (fstat64(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_size != sizeof(*exchange) || fcntl(fd, F_GET_SEALS) != required)
+        return;
+    void *mapped = mmap(NULL, sizeof(*exchange), PROT_NONE, MAP_SHARED, fd, 0);
+    if (mapped != MAP_FAILED)
+        exchange = mapped;
+}
+
+static void protect_exchange(int protection)
+{
+    if (exchange_active && CALL(__NR_mprotect, exchange, sizeof(*exchange), protection) != 0)
+        finish(1);
+}
+
+static void receive_next_frame(void)
+{
+    if (shared_request && request_offset < request_end)
+        return;
+    shared_request = false;
+    streaming_reply = false;
+    reply_bytes = 0;
+    if (!offered_request)
+        return;
+    offered_request = false;
+    IlemuA32FrameSlot *slot = &exchange->request;
+    // A bounded probe uses no guest timer or host syscall. Once the window
+    // closes, idle helpers block on the same socket as older clients.
+    enum { max_request_probes = 131072 };
+    for (unsigned i = 0; i < max_request_probes; ++i) {
+        if (frame_state(slot) != ILEMU_A32_LISTENING)
+            break;
+        __asm__ volatile("yield");
+    }
+    const uint32_t length = take_frame(slot);
+    if (!length)
+        return;
+    if (length < sizeof(IlemuA32Header) || length > sizeof(slot->bytes))
+        finish(1);
+    shared_request = true;
+    request_offset = 0;
+    request_end = length;
+}
+
+static bool exchange_reply(const IlemuA32Header *header, const void *payload)
+{
+    if (!exchange_active)
+        return false;
+    // Only MAP+PUSH and PULL+PROTECT use pipelined stream commands.
+    // Never wait between their already queued headers.
+    const bool complete = shared_request ? request_offset == request_end :
+        header->opcode != ILEMU_A32_MAP && header->opcode != ILEMU_A32_PULL &&
+        header->opcode != ILEMU_A32_PROTECT && header->opcode != ILEMU_A32_HELLO;
+    if (complete) {
+        offer_frame(&exchange->request);
+        offered_request = true;
+    }
+    if (!shared_request || streaming_reply)
+        return false;
+
+    IlemuA32FrameSlot *slot = &exchange->reply;
+    const size_t size = sizeof(*header) + header->payload_size;
+    if (size <= sizeof(slot->bytes) - reply_bytes &&
+        frame_state(slot) == ILEMU_A32_LISTENING) {
+        memcpy(slot->bytes + reply_bytes, header, sizeof(*header));
+        if (header->payload_size)
+            memcpy(slot->bytes + reply_bytes + sizeof(*header), payload, header->payload_size);
+        if (!complete) {
+            reply_bytes += size;
+            return true;
+        }
+        if (publish_frame(slot, reply_bytes + size))
+            return true;
+    }
+    // No response bytes have been published. Send the complete batch
+    // over the original stream, preserving any earlier receipts in order.
+    streaming_reply = true;
+    publish_frame(slot, ILEMU_A32_STREAM);
+    if (reply_bytes) {
+        struct iovec prefix = { .iov_base = slot->bytes, .iov_len = reply_bytes };
+        write_stream(&prefix, 1);
+    }
+    return false;
+}

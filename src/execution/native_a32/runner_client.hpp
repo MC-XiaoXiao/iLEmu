@@ -11,6 +11,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <system_error>
@@ -140,7 +141,8 @@ private:
     void range_command(std::uint32_t opcode, std::uint32_t base, unsigned permissions);
     [[nodiscard]] int receive_channel() const noexcept;
     void wait_ready(int fd, short events, Clock::time_point deadline);
-    void send_frames(std::span<iovec>, Clock::time_point deadline);
+    void send_frames(std::span<iovec>, Clock::time_point deadline,
+        std::size_t expected_replies = 1);
     ssize_t read_response(std::span<std::byte>, Clock::time_point deadline);
     void receive_bytes(std::span<std::byte>, Clock::time_point deadline);
     void receive_stream(std::span<std::byte>& remaining, Clock::time_point deadline);
@@ -161,6 +163,9 @@ private:
     void command(std::uint32_t opcode, std::span<const std::byte> body,
         std::span<const std::byte> data, std::span<std::byte> reply);
 
+    class RunExchange;
+    std::shared_ptr<RunExchange> exchange_;
+    bool exchange_active_ = false;
     int channel_ = -1;
     int alias_channel_ = -1;
     int reply_pipe_ = -1;
@@ -179,7 +184,7 @@ private:
     bool inline_page_supported_ = false;
     std::size_t inline_batch_limit_ = 0;
     std::array<InlinePage, ILEMU_A32_MAX_INLINE_PAGES_V2> inline_pages_;
-    std::array<std::byte, ILEMU_A32_PAGE_SIZE + 2 * sizeof(IlemuA32Header)> receive_buffer_;
+    std::array<std::byte, ILEMU_A32_SLOT_BYTES> receive_buffer_;
     std::span<const std::byte> received_;
 };
 

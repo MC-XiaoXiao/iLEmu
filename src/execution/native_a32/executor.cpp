@@ -12,6 +12,7 @@
 
 #if defined(__linux__)
 #include "runner_startup.hpp"
+#include "dispatch_placement.hpp"
 #include "arm/a32_decode.hpp"
 #include "arm/integer_semantics.hpp"
 #include "arm_memory/exclusive.hpp"
@@ -345,7 +346,13 @@ ExecutorFactory NativeA32Executor::make_factory(std::filesystem::path runner)
 #endif
     return { [runner = std::move(runner), pool = std::move(pool)](std::size_t) {
         return std::unique_ptr<Executor>(new NativeA32Executor(runner, pool));
-    }, {} };
+    }, {}, nullptr,
+#if defined(__ANDROID__)
+        native_a32::DispatchPlacement::enter
+#else
+        nullptr
+#endif
+    };
 }
 
 RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& source,
