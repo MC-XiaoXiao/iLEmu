@@ -227,6 +227,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 #include "gles.frag.inc"
         ;
 
+    constexpr std::uint32_t copy_shader_code[] =
+#include "host_copy.frag.inc"
+        ;
+
     struct GpuVertex {
         std::array<float, 4> position { };
         std::array<float, 4> color { };
@@ -320,28 +324,44 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                       16 * GlesFilterProfile::maximum_taps + 64 + 16);
 
     struct PipelineKey {
-        enum class StencilMode : std::uint8_t {
-            Disabled,
-            WriteFirstTriangle,
-            TestOutsideFirstTriangle,
-        };
-
         bool blend_enabled { };
         std::uint32_t blend_source { };
         std::uint32_t blend_destination { };
         std::uint8_t color_mask { };
-        StencilMode stencil_mode { };
+        bool ordered_quad { };
         std::uint32_t depth_function { };
         bool depth_write { };
         bool straight_source_over { };
         VkBlendOp color_blend_op { VK_BLEND_OP_ADD };
         VkBlendOp alpha_blend_op { VK_BLEND_OP_ADD };
+        bool host_copy { };
 
         auto operator<=>(const PipelineKey&) const = default;
     };
 
     constexpr std::uint32_t constant_alpha_blend_factor = 0x8003U;
     constexpr std::uint32_t one_minus_constant_alpha_blend_factor = 0x8004U;
+
+    PipelineKey host_texture_pipeline_key(HostCompositeMode mode, bool ordered_quad)
+    {
+        const auto crossfade =
+            mode == HostCompositeMode::ConstantAlphaCrossfade;
+        auto pipeline_key = PipelineKey { mode != HostCompositeMode::Copy,
+            mode == HostCompositeMode::Copy ? gles_abi::one
+            : crossfade                     ? constant_alpha_blend_factor
+            : mode == HostCompositeMode::PremultipliedSourceOver
+                ? gles_abi::one
+                : gles_abi::source_alpha,
+            mode == HostCompositeMode::Copy ? gles_abi::zero
+            : crossfade ? one_minus_constant_alpha_blend_factor
+                        : gles_abi::one_minus_source_alpha,
+            0x0fU };
+        pipeline_key.straight_source_over =
+            mode == HostCompositeMode::SourceOver;
+        pipeline_key.host_copy = true;
+        pipeline_key.ordered_quad = ordered_quad;
+        return pipeline_key;
+    }
 
     VkBlendOp blend_op(std::uint32_t equation)
     {
@@ -754,7 +774,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             HostSurfaceDescriptor destination_descriptor,
             std::span<const GpuVertex> vertices, HostRectangle viewport,
             HostRectangle scissor, HostCompositeMode mode,
-            std::uint8_t global_alpha, bool ordered_quad = false,
+            std::uint8_t global_alpha, VkSampler sampler, bool ordered_quad = false,
             std::optional<HostRectangle> source_clamp = std::nullopt);
         [[nodiscard]] Target& prepare_host_surface(HostSurface& surface,
             const DisplayFrame& cpu_frame, std::uint64_t cpu_generation,
@@ -778,6 +798,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             const GlesRasterState& state) const;
         [[nodiscard]] GpuFixedFunctionState fixed_function_state(
             const GlesRasterState& state) const;
+        void prepare_color_attachment(VkCommandBuffer command, Target& target) const;
         void transition_image(VkCommandBuffer command, VkImage image,
             VkImageLayout old_layout, VkImageLayout new_layout,
             VkPipelineStageFlags source_stage,
@@ -824,6 +845,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         [[nodiscard]] VkSampler texture_sampler(const GlesSamplerState& state);
         VkShaderModule vertex_shader_ { };
         VkShaderModule fragment_shader_ { };
+        VkShaderModule copy_shader_ { };
         std::map<PipelineKey, VkPipeline> pipelines_;
         const std::uint64_t renderer_incarnation_ {
             allocate_gles_renderer_owner()
@@ -854,8 +876,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<VulkanSubmissionFence> last_submission_;
         bool command_recording_ { };
         bool render_pass_open_ { };
+        VkFramebuffer render_pass_framebuffer_ { };
         std::optional<GlesRenderTargetKey> render_pass_target_;
-        VkFramebuffer render_pass_depth_framebuffer_ { };
         std::string renderer_name_;
         std::filesystem::path pipeline_cache_path_;
         mutable std::mutex mutex_;
@@ -975,6 +997,59 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         explicit Encoder(VulkanGlesRenderer& renderer)
             : renderer_ { renderer }
         {
+        }
+
+        bool can_assist_draw(const HostSurface* source, const HostSurface& destination,
+            HostCompositeMode mode, bool ordered_quad) const override
+        {
+            // Leave allocation, slot waits and busy presentation to the
+            // worker. This is a scheduling hint. The encoder rechecks state.
+            const auto source_cpu = source ? source->cpu_generation() : 0;
+            const auto target_cpu = destination.cpu_generation();
+            std::unique_lock lock { renderer_.mutex_, std::try_to_lock };
+            if (!lock)
+                return false;
+            const auto& slot = renderer_.command_slot();
+            if (slot.in_flight && slot.fence->status() != VK_SUCCESS)
+                return false;
+            const auto target = renderer_.targets_.find(destination.key());
+            const auto matches = [](const Target& image, HostSurfaceDescriptor size) {
+                return image.image.width == size.width && image.image.height == size.height;
+            };
+            if (target == renderer_.targets_.end() || !target->second.valid ||
+                target->second.cpu_generation < target_cpu ||
+                !matches(target->second, destination.descriptor()))
+                return false;
+            // encode_fill uses vkCmdClearAttachments for an unblended
+            // rectangle. It needs neither a pipeline nor vertex storage.
+            if (!source)
+                return mode == HostCompositeMode::Copy && !ordered_quad;
+            if (slot.draw_count >= maximum_batch_draws ||
+                slot.vertex_bytes_used + 6 * sizeof(GpuVertex) > slot.vertex.size ||
+                (ordered_quad && !target->second.stencil_framebuffer) ||
+                !renderer_.pipelines_.contains(host_texture_pipeline_key(mode, ordered_quad)))
+                return false;
+
+            const auto size = source->descriptor();
+            const auto input = renderer_.targets_.find(source->key());
+            if (input != renderer_.targets_.end()) {
+                // Resizing a live binding can force a wait for every slot.
+                if (!matches(input->second, size))
+                    return false;
+                if (input->second.valid && input->second.cpu_generation >= source_cpu)
+                    return true;
+            } else if (!renderer_.target_pool_.contains({ size.width, size.height })) {
+                return false;
+            }
+
+            // Bound CPU work even if damage expands to the whole image.
+            // The existing slot must accommodate the upload without a flush.
+            constexpr VkDeviceSize upload_limit = 64U * 1024U;
+            const auto pixels = VkDeviceSize { size.width } * size.height;
+            const auto start = (slot.staging_bytes_used + staging_alignment - 1U) &
+                               ~(staging_alignment - 1U);
+            return pixels <= upload_limit / sizeof(std::uint32_t) &&
+                   start + pixels * sizeof(std::uint32_t) <= slot.staging.size;
         }
 
         bool fill(const std::shared_ptr<HostSurface>& destination,
@@ -1482,7 +1557,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             stencil_attachment.samples = VK_SAMPLE_COUNT_1_BIT;
             stencil_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             stencil_attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            stencil_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            stencil_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             stencil_attachment.stencilStoreOp =
                 VK_ATTACHMENT_STORE_OP_DONT_CARE;
             stencil_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1511,6 +1586,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             auto depth_attachments = stencil_attachments;
             auto& depth_attachment = depth_attachments[1];
             depth_attachment.format = depth_format_;
+            depth_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             depth_attachment.initialLayout =
@@ -1550,6 +1626,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             auto pipeline_layout_info =
                 make_vulkan_structure<VkPipelineLayoutCreateInfo>(
                     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+            constexpr VkPushConstantRange copy_bounds {
+                VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float)
+            };
+            pipeline_layout_info.pushConstantRangeCount = 1;
+            pipeline_layout_info.pPushConstantRanges = &copy_bounds;
             pipeline_layout_info.setLayoutCount = 1;
             pipeline_layout_info.pSetLayouts = &descriptor_layout_;
             require_success(
@@ -1604,6 +1685,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
             vertex_shader_ = create_shader_module(vertex_shader_code);
             fragment_shader_ = create_shader_module(fragment_shader_code);
+            copy_shader_ = create_shader_module(copy_shader_code);
         } catch (...) {
             destroy();
             throw;
@@ -1861,6 +1943,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 vkDestroySampler(device_, sampler, nullptr);
             }
             texture_samplers_.clear();
+            if (copy_shader_ != VK_NULL_HANDLE)
+                vkDestroyShaderModule(device_, copy_shader_, nullptr);
             if (fragment_shader_ != VK_NULL_HANDLE) {
                 vkDestroyShaderModule(device_, fragment_shader_, nullptr);
             }
@@ -2604,7 +2688,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         vkCmdEndRenderPass(command_slot().command);
         render_pass_open_ = false;
         render_pass_target_.reset();
-        render_pass_depth_framebuffer_ = VK_NULL_HANDLE;
+        render_pass_framebuffer_ = VK_NULL_HANDLE;
     }
 
     void VulkanGlesRenderer::submit_commands(bool wait, PerfSubmitReason reason,
@@ -2678,7 +2762,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         render_pass_open_ = false;
         render_pass_target_.reset();
-        render_pass_depth_framebuffer_ = VK_NULL_HANDLE;
+        render_pass_framebuffer_ = VK_NULL_HANDLE;
         for (auto& slot : command_slots_) {
             slot.draw_count = 0;
             slot.staging_bytes_used = 0;
@@ -2755,7 +2839,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         stages[0].pName = "main";
         stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = fragment_shader_;
+        stages[1].module = key.host_copy ? copy_shader_ : fragment_shader_;
         stages[1].pName = "main";
 
         VkVertexInputBindingDescription binding { };
@@ -2823,28 +2907,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             depth_stencil.depthCompareOp =
                 static_cast<VkCompareOp>(key.depth_function - 0x0200U);
         }
-        if (key.stencil_mode != PipelineKey::StencilMode::Disabled) {
+        if (key.ordered_quad) {
             depth_stencil.stencilTestEnable = VK_TRUE;
             VkStencilOpState stencil { };
             stencil.failOp = VK_STENCIL_OP_KEEP;
-            stencil.passOp =
-                key.stencil_mode == PipelineKey::StencilMode::WriteFirstTriangle
-                    ? VK_STENCIL_OP_REPLACE
-                    : VK_STENCIL_OP_KEEP;
+            stencil.passOp = VK_STENCIL_OP_REPLACE;
             stencil.depthFailOp = VK_STENCIL_OP_KEEP;
-            stencil.compareOp =
-                key.stencil_mode == PipelineKey::StencilMode::WriteFirstTriangle
-                    ? VK_COMPARE_OP_ALWAYS
-                    : VK_COMPARE_OP_EQUAL;
+            stencil.compareOp = VK_COMPARE_OP_NOT_EQUAL;
             stencil.compareMask = 0xffU;
-            stencil.writeMask =
-                key.stencil_mode == PipelineKey::StencilMode::WriteFirstTriangle
-                    ? 0xffU
-                    : 0U;
-            stencil.reference =
-                key.stencil_mode == PipelineKey::StencilMode::WriteFirstTriangle
-                    ? 1U
-                    : 0U;
+            stencil.writeMask = 0xffU;
             depth_stencil.front = stencil;
             depth_stencil.back = stencil;
         }
@@ -2881,11 +2952,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         blend_state.attachmentCount = 1;
         blend_state.pAttachments = &blend;
         constexpr std::array dynamic_states { VK_DYNAMIC_STATE_VIEWPORT,
-            VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS };
+            VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+            VK_DYNAMIC_STATE_STENCIL_REFERENCE };
         auto dynamic = make_vulkan_structure<VkPipelineDynamicStateCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
         dynamic.dynamicStateCount =
-            static_cast<std::uint32_t>(dynamic_states.size());
+            static_cast<std::uint32_t>(dynamic_states.size()) -
+            (key.ordered_quad ? 0U : 1U);
         dynamic.pDynamicStates = dynamic_states.data();
 
         auto info = make_vulkan_structure<VkGraphicsPipelineCreateInfo>(
@@ -2902,7 +2975,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         info.pDynamicState = &dynamic;
         info.layout = pipeline_layout_;
         info.renderPass = render_pass_;
-        if (key.stencil_mode != PipelineKey::StencilMode::Disabled)
+        if (key.ordered_quad)
             info.renderPass = stencil_render_pass_;
         if (key.depth_function != 0)
             info.renderPass = depth_render_pass_;
@@ -3039,6 +3112,38 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         result.alpha_reference = static_cast<std::int32_t>(
             std::lround(state.alpha_test.reference * 255.0F));
         return result;
+    }
+
+    void VulkanGlesRenderer::prepare_color_attachment(
+        VkCommandBuffer command, Target& target) const
+    {
+        // A render target can be sampled by a copy, read back or uploaded
+        // before any of the fill, copy and GLES paths use it for drawing.
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        VkAccessFlags access { };
+        switch (target.layout) {
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+            return;
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            access = VK_ACCESS_TRANSFER_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            access = VK_ACCESS_TRANSFER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            access = VK_ACCESS_SHADER_READ_BIT;
+            break;
+        default:
+            break;
+        }
+        transition_image(command, target.image.image, target.layout,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, stage,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, access,
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
 
     void VulkanGlesRenderer::transition_image(VkCommandBuffer command,
@@ -4089,30 +4194,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     return false;
                 begin_commands();
                 if (render_pass_open_ &&
-                    render_pass_target_ != destination.key()) {
+                    (render_pass_target_ != destination.key() ||
+                        render_pass_framebuffer_ != target.framebuffer)) {
                     end_render_pass();
                 }
                 if (target.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
                     end_render_pass();
-                    VkPipelineStageFlags source_stage =
-                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-                    VkAccessFlags source_access { };
-                    if (target.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
-                        source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                        source_access = VK_ACCESS_TRANSFER_WRITE_BIT;
-                    } else if (target.layout ==
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-                        source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-                        source_access = VK_ACCESS_TRANSFER_READ_BIT;
-                    }
-                    transition_image(command_slot().command, target.image.image,
-                        target.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        source_stage,
-                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        source_access,
-                        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-                    target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    prepare_color_attachment(command_slot().command, target);
                 }
                 if (!render_pass_open_) {
                     auto begin = make_vulkan_structure<VkRenderPassBeginInfo>(
@@ -4124,6 +4212,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     vkCmdBeginRenderPass(command_slot().command, &begin,
                         VK_SUBPASS_CONTENTS_INLINE);
                     render_pass_open_ = true;
+                    render_pass_framebuffer_ = begin.framebuffer;
                     render_pass_target_ = destination.key();
                 }
                 VkClearAttachment attachment { };
@@ -4336,7 +4425,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     !draw_host_texture(white_target, destination_target,
                         destination.key(), descriptor, vertices,
                         { 0, 0, descriptor.width, descriptor.height }, scissor,
-                        mode, global_alpha, true)) {
+                        mode, global_alpha, host_clamp_sampler_, true)) {
                     return false;
                 }
                 record_damage(destination_target, scissor);
@@ -4476,7 +4565,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         destination.key(), destination_descriptor, vertices,
                         { 0, 0, destination_descriptor.width,
                             destination_descriptor.height },
-                        scissor, mode, global_alpha, true,
+                        scissor, mode, global_alpha, host_clamp_sampler_, true,
                         full_source ? std::optional<HostRectangle> { }
                                     : std::optional { source_rectangle })) {
                     return false;
@@ -4503,7 +4592,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         HostSurfaceDescriptor destination_descriptor,
         std::span<const GpuVertex> vertices, HostRectangle viewport,
         HostRectangle scissor, HostCompositeMode mode,
-        std::uint8_t global_alpha, bool ordered_quad,
+        std::uint8_t global_alpha, VkSampler sampler, bool ordered_quad,
         std::optional<HostRectangle> source_clamp)
     {
         if (vertices.size() < 3 || (ordered_quad && vertices.size() != 6) ||
@@ -4511,37 +4600,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 std::numeric_limits<VkDeviceSize>::max() / sizeof(GpuVertex)) {
             return false;
         }
-        const auto crossfade =
-            mode == HostCompositeMode::ConstantAlphaCrossfade;
-        auto pipeline_key = PipelineKey { mode != HostCompositeMode::Copy,
-            mode == HostCompositeMode::Copy ? gles_abi::one
-            : crossfade                     ? constant_alpha_blend_factor
-            : mode == HostCompositeMode::PremultipliedSourceOver
-                ? gles_abi::one
-                : gles_abi::source_alpha,
-            mode == HostCompositeMode::Copy ? gles_abi::zero
-            : crossfade ? one_minus_constant_alpha_blend_factor
-                        : gles_abi::one_minus_source_alpha,
-            0x0fU };
-        pipeline_key.straight_source_over =
-            mode == HostCompositeMode::SourceOver;
-        const auto selected_pipeline = pipeline(pipeline_key);
+        const auto selected_pipeline =
+            pipeline(host_texture_pipeline_key(mode, ordered_quad));
         if (selected_pipeline == VK_NULL_HANDLE)
             return false;
-        VkPipeline first_triangle_pipeline { };
-        VkPipeline outside_first_triangle_pipeline { };
-        if (ordered_quad) {
-            pipeline_key.stencil_mode =
-                PipelineKey::StencilMode::WriteFirstTriangle;
-            first_triangle_pipeline = pipeline(pipeline_key);
-            pipeline_key.stencil_mode =
-                PipelineKey::StencilMode::TestOutsideFirstTriangle;
-            outside_first_triangle_pipeline = pipeline(pipeline_key);
-            if (first_triangle_pipeline == VK_NULL_HANDLE ||
-                outside_first_triangle_pipeline == VK_NULL_HANDLE) {
-                return false;
-            }
-        }
         if (command_slot().draw_count == maximum_batch_draws)
             submit_commands(false, PerfSubmitReason::BatchCapacity);
         wait_for_slot(command_slot());
@@ -4558,58 +4620,36 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::max(minimum_vertex_arena_bytes, vertex_bytes),
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         auto& commands = command_slot();
-        ensure_buffer(commands.uniform, uniform_stride_ * maximum_batch_draws,
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         const auto vertex_offset = commands.vertex_bytes_used;
-        const auto uniform_offset =
-            uniform_stride_ * static_cast<VkDeviceSize>(commands.draw_count);
-        GlesRasterState texture_state;
-        texture_state.texture_units[0].enabled = true;
-        texture_state.texture_units[0].environment.mode = gles_abi::modulate;
-        texture_state.texture_units[0].rectangle = source_clamp.has_value();
-        auto uniforms = fixed_function_state(texture_state);
-        if (source_clamp) {
-            auto& unit = uniforms.units[0];
-            unit.scales_rectangle[3] = 1.0F;
-            unit.clamp_rectangle = { static_cast<float>(source_clamp->x),
-                static_cast<float>(source_clamp->y),
-                static_cast<float>(static_cast<std::int64_t>(source_clamp->x) +
-                                   source_clamp->width - 1),
-                static_cast<float>(static_cast<std::int64_t>(source_clamp->y) +
-                                   source_clamp->height - 1) };
-        }
         upload(commands.vertex, vertices.data(),
             static_cast<std::size_t>(vertex_bytes), vertex_offset);
-        upload(commands.uniform, &uniforms, sizeof(uniforms), uniform_offset);
 
         const auto descriptor = commands.descriptors[commands.draw_count];
-        VkDescriptorBufferInfo uniform_info { commands.uniform.buffer,
-            uniform_offset, sizeof(GpuFixedFunctionState) };
-        const VkDescriptorImageInfo image_info { host_clamp_sampler_,
+        const VkDescriptorImageInfo image_info { sampler,
             source.image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        std::array<VkWriteDescriptorSet, 1 + gles_abi::texture_unit_count>
-            writes { };
-        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[0].dstSet = descriptor;
-        writes[0].dstBinding = 0;
-        writes[0].descriptorCount = 1;
-        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        writes[0].pBufferInfo = &uniform_info;
-        for (std::uint32_t binding = 1; binding < writes.size(); ++binding) {
-            writes[binding].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[binding].dstSet = descriptor;
-            writes[binding].dstBinding = binding;
-            writes[binding].descriptorCount = 1;
-            writes[binding].descriptorType =
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[binding].pImageInfo = &image_info;
-        }
-        vkUpdateDescriptorSets(device_,
-            static_cast<std::uint32_t>(writes.size()), writes.data(), 0,
-            nullptr);
+        auto write = make_vulkan_structure<VkWriteDescriptorSet>(
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        write.dstSet = descriptor;
+        write.dstBinding = 1;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &image_info;
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
 
         begin_commands();
-        end_render_pass();
+        if (ordered_quad)
+            ensure_stencil_framebuffer(destination);
+        const auto framebuffer = ordered_quad ? destination.stencil_framebuffer
+                                              : destination.framebuffer;
+        // Keep consecutive draws in one pass. Framebuffer identity separates
+        // color, depth and stencil attachments for the same target. Layout
+        // transitions still require a barrier outside the render pass.
+        if (render_pass_open_ &&
+            (render_pass_target_ != destination_key ||
+                render_pass_framebuffer_ != framebuffer ||
+                source.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+                destination.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))
+            end_render_pass();
         if (source.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             VkPipelineStageFlags source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             VkAccessFlags source_access =
@@ -4627,43 +4667,29 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 source_access, VK_ACCESS_SHADER_READ_BIT);
             source.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
-        if (destination.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-            VkPipelineStageFlags source_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-            VkAccessFlags source_access =
-                destination.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                    ? VK_ACCESS_TRANSFER_READ_BIT
-                    : VK_ACCESS_TRANSFER_WRITE_BIT;
-            if (destination.layout ==
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                source_stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-                source_access = VK_ACCESS_SHADER_READ_BIT;
+        prepare_color_attachment(commands.command, destination);
+        if (!render_pass_open_) {
+            auto render_begin = make_vulkan_structure<VkRenderPassBeginInfo>(
+                VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+            const std::array<VkClearValue, 2> clear_values { };
+            if (ordered_quad) {
+                render_begin.clearValueCount = 2;
+                render_begin.pClearValues = clear_values.data();
             }
-            transition_image(commands.command, destination.image.image,
-                destination.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                source_stage, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                source_access,
-                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-            destination.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            render_begin.renderPass =
+                ordered_quad ? stencil_render_pass_ : render_pass_;
+            render_begin.framebuffer = framebuffer;
+            render_begin.renderArea.extent = { destination_descriptor.width,
+                destination_descriptor.height };
+            vkCmdBeginRenderPass(
+                commands.command, &render_begin, VK_SUBPASS_CONTENTS_INLINE);
+            render_pass_open_ = true;
+            render_pass_framebuffer_ = framebuffer;
+            render_pass_target_ = destination_key;
         }
-        if (ordered_quad)
-            ensure_stencil_framebuffer(destination);
-        auto render_begin = make_vulkan_structure<VkRenderPassBeginInfo>(
-            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-        render_begin.renderPass =
-            ordered_quad ? stencil_render_pass_ : render_pass_;
-        render_begin.framebuffer = ordered_quad
-                                       ? destination.stencil_framebuffer
-                                       : destination.framebuffer;
-        render_begin.renderArea.extent = { destination_descriptor.width,
-            destination_descriptor.height };
-        vkCmdBeginRenderPass(
-            commands.command, &render_begin, VK_SUBPASS_CONTENTS_INLINE);
-        render_pass_open_ = true;
-        render_pass_target_ = destination_key;
 
         vkCmdBindPipeline(commands.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
-            ordered_quad ? first_triangle_pipeline : selected_pipeline);
+            selected_pipeline);
         vkCmdBindVertexBuffers(
             commands.command, 0, 1, &commands.vertex.buffer, &vertex_offset);
         vkCmdBindDescriptorSets(commands.command,
@@ -4684,23 +4710,25 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         const auto alpha = static_cast<float>(global_alpha) / 255.0F;
         const std::array blend_constant { alpha, alpha, alpha, alpha };
         vkCmdSetBlendConstants(commands.command, blend_constant.data());
-        if (ordered_quad) {
-            VkClearAttachment stencil_clear { };
-            stencil_clear.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
-            stencil_clear.clearValue.depthStencil.stencil = 0U;
-            VkClearRect clear_rectangle { };
-            clear_rectangle.rect = vulkan_scissor;
-            clear_rectangle.layerCount = 1U;
-            vkCmdClearAttachments(
-                commands.command, 1U, &stencil_clear, 1U, &clear_rectangle);
-            vkCmdDraw(commands.command, 3U, 1U, 0U, 0U);
-            vkCmdBindPipeline(commands.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                outside_first_triangle_pipeline);
-            vkCmdDraw(commands.command, 3U, 1U, 3U, 0U);
-        } else {
-            vkCmdDraw(commands.command,
-                static_cast<std::uint32_t>(vertices.size()), 1U, 0U, 0U);
+        // A negative origin denotes already normalized texture coordinates.
+        std::array<float, 4> bounds { -1.0F };
+        if (source_clamp) {
+            const auto& rect = *source_clamp;
+            bounds = { static_cast<float>(rect.x), static_cast<float>(rect.y),
+                static_cast<float>(static_cast<std::uint32_t>(rect.x) + rect.width - 1),
+                static_cast<float>(static_cast<std::uint32_t>(rect.y) + rect.height - 1) };
         }
+        vkCmdPushConstants(commands.command, pipeline_layout_,
+            VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(bounds), bounds.data());
+        if (ordered_quad) {
+            // The first triangle owns any overlap. Start each pass at zero
+            // and give each draw a distinct nonzero value in the 8-bit stencil.
+            static_assert(maximum_batch_draws <= 0xffU);
+            vkCmdSetStencilReference(commands.command, VK_STENCIL_FACE_FRONT_AND_BACK,
+                static_cast<std::uint32_t>(commands.draw_count) + 1);
+        }
+        vkCmdDraw(commands.command,
+            static_cast<std::uint32_t>(vertices.size()), 1U, 0U, 0U);
         ++commands.draw_count;
         commands.vertex_bytes_used += vertex_bytes;
         return true;
@@ -4776,33 +4804,22 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     std::move(destination_preparation.cpu_damage));
                 if (!source_target.valid || !destination_target.valid)
                     return false;
+                // Both rectangles are in bounds, so a full extent implies zero origin.
+                const bool same_size = source_rectangle.width == destination_rectangle.width &&
+                                       source_rectangle.height == destination_rectangle.height;
+                const bool whole_resource_copy = same_size &&
+                    source_rectangle.width == source_descriptor.width &&
+                    source_rectangle.height == source_descriptor.height &&
+                    destination_rectangle.width == destination_descriptor.width &&
+                    destination_rectangle.height == destination_descriptor.height;
+                // A 1:1 nearest copy samples exact texel centers. Keep partial
+                // copies in the color pass without switching to transfer layouts.
+                const bool draw_partial_copy =
+                    same_size && !whole_resource_copy && filter == HostFilter::Nearest;
                 if (mode != HostCompositeMode::Copy ||
-                    rotation != HostRotation::Identity ||
+                    rotation != HostRotation::Identity || draw_partial_copy ||
                     scissor_rectangle != destination_rectangle) {
-                    if (command_slot().draw_count == maximum_batch_draws)
-                        submit_commands(false, PerfSubmitReason::BatchCapacity);
-                    wait_for_slot(command_slot());
                     constexpr auto vertex_count = 6U;
-                    constexpr auto vertex_bytes =
-                        vertex_count * sizeof(GpuVertex);
-                    if (command_slot().vertex.buffer != VK_NULL_HANDLE &&
-                        (vertex_bytes > command_slot().vertex.size ||
-                            command_slot().vertex_bytes_used >
-                                command_slot().vertex.size - vertex_bytes)) {
-                        submit_commands(false, PerfSubmitReason::BatchCapacity);
-                        wait_for_slot(command_slot());
-                    }
-                    ensure_buffer(command_slot().vertex,
-                        minimum_vertex_arena_bytes,
-                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-                    auto& commands = command_slot();
-                    ensure_buffer(commands.uniform,
-                        uniform_stride_ * maximum_batch_draws,
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-                    const auto vertex_offset = commands.vertex_bytes_used;
-                    const auto uniform_offset =
-                        uniform_stride_ *
-                        static_cast<VkDeviceSize>(commands.draw_count);
                     const auto u0 = static_cast<float>(source_rectangle.x) /
                                     static_cast<float>(source_descriptor.width);
                     const auto v0 =
@@ -4871,162 +4888,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         GpuVertex { { 1.0F, -1.0F, 0.0F, 1.0F }, color,
                             texture[3], { } }
                     };
-                    GlesRasterState composite_state;
-                    composite_state.texture_units[0].enabled = true;
-                    composite_state.texture_units[0].environment.mode =
-                        gles_abi::modulate;
-                    const auto uniforms = fixed_function_state(composite_state);
-                    upload(commands.vertex, vertices.data(), vertex_bytes,
-                        vertex_offset);
-                    upload(commands.uniform, &uniforms, sizeof(uniforms),
-                        uniform_offset);
-
-                    const auto descriptor =
-                        commands.descriptors[commands.draw_count];
-                    VkDescriptorBufferInfo uniform_info {
-                        commands.uniform.buffer, uniform_offset,
-                        sizeof(GpuFixedFunctionState)
-                    };
-                    const VkDescriptorImageInfo image_info {
-                        source_target.image.sampler, source_target.image.view,
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                    };
-                    std::array<VkWriteDescriptorSet,
-                        1 + gles_abi::texture_unit_count>
-                        writes { };
-                    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    writes[0].dstSet = descriptor;
-                    writes[0].dstBinding = 0;
-                    writes[0].descriptorCount = 1;
-                    writes[0].descriptorType =
-                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-                    writes[0].pBufferInfo = &uniform_info;
-                    for (std::uint32_t binding = 1; binding < writes.size();
-                        ++binding) {
-                        writes[binding].sType =
-                            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                        writes[binding].dstSet = descriptor;
-                        writes[binding].dstBinding = binding;
-                        writes[binding].descriptorCount = 1;
-                        writes[binding].descriptorType =
-                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                        writes[binding].pImageInfo = &image_info;
-                    }
-                    vkUpdateDescriptorSets(device_,
-                        static_cast<std::uint32_t>(writes.size()),
-                        writes.data(), 0, nullptr);
-
-                    begin_commands();
-                    end_render_pass();
-                    if (source_target.layout !=
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                        VkPipelineStageFlags source_stage =
-                            VK_PIPELINE_STAGE_TRANSFER_BIT;
-                        VkAccessFlags source_access =
-                            source_target.layout ==
-                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                                ? VK_ACCESS_TRANSFER_READ_BIT
-                                : VK_ACCESS_TRANSFER_WRITE_BIT;
-                        if (source_target.layout ==
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                            source_stage =
-                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-                            source_access =
-                                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                        }
-                        transition_image(commands.command,
-                            source_target.image.image, source_target.layout,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            source_stage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                            source_access, VK_ACCESS_SHADER_READ_BIT);
-                        source_target.layout =
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                    }
-                    if (destination_target.layout !=
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                        VkPipelineStageFlags source_stage =
-                            VK_PIPELINE_STAGE_TRANSFER_BIT;
-                        VkAccessFlags source_access =
-                            destination_target.layout ==
-                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                                ? VK_ACCESS_TRANSFER_READ_BIT
-                                : VK_ACCESS_TRANSFER_WRITE_BIT;
-                        if (destination_target.layout ==
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                            source_stage =
-                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-                            source_access = VK_ACCESS_SHADER_READ_BIT;
-                        }
-                        transition_image(commands.command,
-                            destination_target.image.image,
-                            destination_target.layout,
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                            source_stage,
-                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                            source_access,
-                            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-                        destination_target.layout =
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                    }
-                    auto render_begin =
-                        make_vulkan_structure<VkRenderPassBeginInfo>(
-                            VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-                    render_begin.renderPass = render_pass_;
-                    render_begin.framebuffer = destination_target.framebuffer;
-                    render_begin.renderArea.extent = {
-                        destination_descriptor.width,
-                        destination_descriptor.height
-                    };
-                    vkCmdBeginRenderPass(commands.command, &render_begin,
-                        VK_SUBPASS_CONTENTS_INLINE);
-                    render_pass_open_ = true;
-                    render_pass_target_ = destination.key();
-                    auto pipeline_key =
-                        PipelineKey { mode != HostCompositeMode::Copy,
-                            mode == HostCompositeMode::Copy ? gles_abi::one
-                            : crossfade ? constant_alpha_blend_factor
-                            : mode == HostCompositeMode::PremultipliedSourceOver
-                                ? gles_abi::one
-                                : gles_abi::source_alpha,
-                            mode == HostCompositeMode::Copy ? gles_abi::zero
-                            : crossfade ? one_minus_constant_alpha_blend_factor
-                                        : gles_abi::one_minus_source_alpha,
-                            0x0fU };
-                    pipeline_key.straight_source_over =
-                        mode == HostCompositeMode::SourceOver;
-                    const auto selected_pipeline = pipeline(pipeline_key);
-                    vkCmdBindPipeline(commands.command,
-                        VK_PIPELINE_BIND_POINT_GRAPHICS, selected_pipeline);
-                    vkCmdBindVertexBuffers(commands.command, 0, 1,
-                        &commands.vertex.buffer, &vertex_offset);
-                    vkCmdBindDescriptorSets(commands.command,
-                        VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
-                        &descriptor, 0, nullptr);
-                    VkViewport viewport { };
-                    viewport.x = static_cast<float>(destination_rectangle.x);
-                    viewport.y = static_cast<float>(destination_rectangle.y);
-                    viewport.width =
-                        static_cast<float>(destination_rectangle.width);
-                    viewport.height =
-                        static_cast<float>(destination_rectangle.height);
-                    viewport.minDepth = 0.0F;
-                    viewport.maxDepth = 1.0F;
-                    vkCmdSetViewport(commands.command, 0, 1, &viewport);
-                    VkRect2D scissor { };
-                    scissor.offset = { scissor_rectangle.x,
-                        scissor_rectangle.y };
-                    scissor.extent = { scissor_rectangle.width,
-                        scissor_rectangle.height };
-                    vkCmdSetScissor(commands.command, 0, 1, &scissor);
-                    const std::array blend_constant { alpha, alpha, alpha,
-                        alpha };
-                    vkCmdSetBlendConstants(
-                        commands.command, blend_constant.data());
-                    vkCmdDraw(commands.command, vertex_count, 1, 0, 0);
-                    ++commands.draw_count;
-                    commands.vertex_bytes_used += vertex_bytes;
+                    if (!draw_host_texture(source_target, destination_target,
+                            destination.key(), destination_descriptor, vertices,
+                            destination_rectangle, scissor_rectangle, mode,
+                            global_alpha, source_target.image.sampler))
+                        return false;
                 } else {
                     begin_commands();
                     end_render_pass();
@@ -5092,24 +4958,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                     }
 
-                    // Exact whole-resource copies remain the cheapest transfer.
-                    // For partial copies, use a nearest blit: translated Vulkan
-                    // drivers can otherwise expose source-image tiling
-                    // artifacts when the resources have different extents.
-                    const auto whole_resource_copy =
-                        source_rectangle.x == 0 && source_rectangle.y == 0 &&
-                        destination_rectangle.x == 0 &&
-                        destination_rectangle.y == 0 &&
-                        source_rectangle.width == source_descriptor.width &&
-                        source_rectangle.height == source_descriptor.height &&
-                        destination_rectangle.width ==
-                            destination_descriptor.width &&
-                        destination_rectangle.height ==
-                            destination_descriptor.height &&
-                        source_descriptor.width ==
-                            destination_descriptor.width &&
-                        source_descriptor.height ==
-                            destination_descriptor.height;
                     if (whole_resource_copy) {
                         VkImageCopy copy { };
                         copy.srcSubresource.aspectMask =
@@ -5268,7 +5116,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         destination.key(), destination_descriptor, vertices,
                         { 0, 0, destination_descriptor.width,
                             destination_descriptor.height },
-                        scissor, mode, global_alpha)) {
+                        scissor, mode, global_alpha, host_clamp_sampler_)) {
                     return false;
                 }
                 record_damage(destination_target, scissor);
@@ -5989,9 +5837,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 nullptr);
 
             begin_commands();
+            const auto framebuffer = depth_framebuffer
+                ? depth_framebuffer_handle : gpu_target.framebuffer;
             if (render_pass_open_ &&
-                (render_pass_target_ != target ||
-                    render_pass_depth_framebuffer_ != depth_framebuffer_handle))
+                (render_pass_target_ != target || render_pass_framebuffer_ != framebuffer))
                 end_render_pass();
             if (!gpu_target.valid ||
                 gpu_target.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
@@ -6035,16 +5884,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
                 gpu_target.valid = true;
                 gpu_target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            } else if (gpu_target.layout !=
-                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                transition_image(commands.command, gpu_target.image.image,
-                    gpu_target.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                    VK_ACCESS_TRANSFER_READ_BIT,
-                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-                gpu_target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            } else {
+                prepare_color_attachment(commands.command, gpu_target);
             }
             for (auto* source : selected_surface_targets) {
                 if (source == nullptr ||
@@ -6190,7 +6031,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             auto render_begin = make_vulkan_structure<VkRenderPassBeginInfo>(
                 VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
             render_begin.renderPass = render_pass_;
-            render_begin.framebuffer = gpu_target.framebuffer;
+            render_begin.framebuffer = framebuffer;
             render_begin.renderArea.extent = { frame.width, frame.height };
             if (depth_framebuffer) {
                 auto& depth = *depth_framebuffer->depth;
@@ -6206,14 +6047,13 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         1, VK_IMAGE_ASPECT_DEPTH_BIT);
                 }
                 render_begin.renderPass = depth_render_pass_;
-                render_begin.framebuffer = depth_framebuffer_handle;
             }
             if (!render_pass_open_) {
                 vkCmdBeginRenderPass(commands.command, &render_begin,
                     VK_SUBPASS_CONTENTS_INLINE);
                 render_pass_open_ = true;
+                render_pass_framebuffer_ = render_begin.framebuffer;
                 render_pass_target_ = target;
-                render_pass_depth_framebuffer_ = depth_framebuffer_handle;
             }
             if (depth_framebuffer) {
                 auto& depth = *depth_framebuffer->depth;

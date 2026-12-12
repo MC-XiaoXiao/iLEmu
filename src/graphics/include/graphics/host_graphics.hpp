@@ -237,6 +237,13 @@ make_host_surface_presentation_lease(std::shared_ptr<HostSurface> surface,
 class CommandEncoder {
 public:
     virtual ~CommandEncoder() = default;
+    // A null source denotes a rectangular fill. Only thread-independent
+    // encoders with a ready slot and bounded setup work may opt in.
+    [[nodiscard]] virtual bool can_assist_draw(
+        const HostSurface*, const HostSurface&, HostCompositeMode, bool /*ordered_quad*/) const
+    {
+        return false;
+    }
     [[nodiscard]] virtual bool fill(
         const std::shared_ptr<HostSurface>& destination,
         HostRectangle rectangle, std::uint32_t argb,
