@@ -1432,7 +1432,6 @@ void record_springboard_lock_state(KernelSharedState& state, bool active)
     std::lock_guard lock { state.mach_mutex };
     state.springboard_lock_screen_active = active;
     if (!active) {
-        const auto period = iokit_abi::display_vsync::period_absolute_time;
         const auto now = state.clock.now();
         for (auto& [connection_object, registration] :
             state.iokit_display_vsync) {
@@ -1449,7 +1448,7 @@ void record_springboard_lock_state(KernelSharedState& state, bool active)
             registration.enabled = true;
             if (!registration.next_deadline ||
                 *registration.next_deadline <= now) {
-                registration.next_deadline = now - now % period + period;
+                registration.next_deadline = state.next_panel_pulse(now);
             }
             kernel_iokit::display::index_vsync_deadline_locked(
                 state, connection_object);
