@@ -24,7 +24,13 @@ namespace ilemu::runtime_detail {
 
 class NativeProcessRuntime {
 public:
-    static constexpr std::size_t host_channels = 2;
+    // A single guest CPU runs on the control owner with immediate SVC
+    // dispatch. Independent address spaces can overlap on a second CPU.
+    static constexpr std::size_t host_channels(std::size_t processor_count)
+    {
+        return std::min(processor_count, std::size_t { 2 });
+    }
+
     static constexpr auto checkpoint_interval = std::chrono::milliseconds { 2 };
     static constexpr auto headless_stop_poll = std::chrono::milliseconds { 20 };
 
@@ -54,7 +60,7 @@ public:
     // The compatibility scheduler owns guest thread state and affinity.
     void admit(XnuScheduler& scheduler, std::optional<XnuThreadId>& handoff,
         GuestDispatchPolicy& dispatch_policy, const GuestDispatchObservation& observation,
-        std::size_t processor_count, const RuntimeIndex& runtimes_by_pid,
+        const RuntimeIndex& runtimes_by_pid,
         std::span<const std::unique_ptr<Runtime>> runtimes,
         std::vector<XnuScheduledSlice>& batch)
     {
@@ -64,8 +70,13 @@ public:
             thread = dispatch_policy.choose_native_thread(scheduler, observation);
         if (!thread)
             return;
+        const auto processor_count = processor_threads_.size();
+        const auto limit = host_channels(processor_count);
         std::bitset<maximum_virtual_processors> occupied;
         if (!admit_one(scheduler, *thread, processor_count, occupied, batch))
+            return;
+
+        if (batch.size() == limit)
             return;
 
         // A native lease copies its pages to the helper. A live writable
@@ -83,7 +94,7 @@ public:
                 eligible_processes_.push_back(process.pid);
             }
         }
-        while (batch.size() < host_channels) {
+        while (batch.size() < limit) {
             const auto ready = scheduler.oldest_runnable_thread(
                 std::span<const std::uint32_t> { eligible_processes_ });
             if (!ready)
@@ -165,14 +176,10 @@ private:
         if (!info)
             return false;
         auto processor = info->bound_processor.value_or(next_processor_);
-        // Two Linux runners may share a single advertised guest processor.
-        // When the guest provides multiple processors, honor CPU bindings.
-        if (processor_count > 1U) {
-            if (info->bound_processor && occupied.test(processor))
-                return false;
-            while (occupied.test(processor))
-                processor = (processor + 1U) % processor_count;
-        }
+        if (info->bound_processor && occupied.test(processor))
+            return false;
+        while (occupied.test(processor))
+            processor = (processor + 1U) % processor_count;
         const auto scheduled = scheduler.reserve_native_slice(processor, thread);
         if (!scheduled)
             return false;

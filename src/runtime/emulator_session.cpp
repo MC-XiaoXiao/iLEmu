@@ -467,7 +467,7 @@ void EmulatorSession::run()
     if (!native_a32 && device_time_policy == DeviceTimePolicy::HostMappedInteractive)
         thread_cpu_time = [&host] { return host.thread_cpu_time_nanoseconds(); };
     const auto execution_channel_count = native_a32
-        ? NativeProcessRuntime::host_channels : guest_processor_count;
+        ? NativeProcessRuntime::host_channels(guest_processor_count) : guest_processor_count;
     auto guest_execution_coordinator =
         std::make_unique<GuestExecutionCoordinator>(execution_channel_count,
             thread_cpu_time);
@@ -829,8 +829,8 @@ void EmulatorSession::run()
             static_cast<std::int64_t>(translation_lanes);
     }
     const auto execution_worker_counts = native_a32
-        ? " coordinator-workers=" + std::to_string(guest_processor_count) +
-            " native-runner-concurrency-limit=" + std::to_string(guest_processor_count)
+        ? " coordinator-workers=" + std::to_string(execution_channel_count) +
+            " native-runner-concurrency-limit=" + std::to_string(execution_channel_count)
         : " guest-workers-reserved=" + std::to_string(reserved_guest_workers);
     output.line(
         "[host] background-workers=" +
@@ -4266,7 +4266,7 @@ void EmulatorSession::run()
             scheduler.host_await_count() != 0);
         if (native_a32) {
             native_process_runtime.admit(scheduler, scheduler_handoff_thread,
-                guest_dispatch_policy, dispatch_observation, guest_processor_count,
+                guest_dispatch_policy, dispatch_observation,
                 runtime_index, runtimes, scheduled_batch);
             for (const auto& next : scheduled_batch) {
                 if (native_event_yielded_thread && *native_event_yielded_thread != next.thread)
