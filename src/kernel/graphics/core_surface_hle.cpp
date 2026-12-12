@@ -334,9 +334,8 @@ void CoreSurfaceHle::finish_create_from_dictionary(
         decoded_row_bytes <= std::numeric_limits<std::uint32_t>::max()) {
         bytes_per_row = static_cast<std::uint32_t>(decoded_row_bytes);
     }
-    // CoreSurface also transports encoded and otherwise opaque byte buffers.
-    // Those formats have no host-side bytes-per-pixel interpretation, but the
-    // firmware still supplies an exact pitch, height, and allocation size.
+    // For layouts without a host pixel interpretation, a supplied pitch
+    // describes the full row. A compressed payload may have no rows at all.
     const auto row_bytes = bytes_per_pixel == 0U
                                ? static_cast<std::uint64_t>(bytes_per_row)
                                : decoded_row_bytes;
@@ -365,8 +364,15 @@ void CoreSurfaceHle::finish_create_from_dictionary(
         return;
     }
 
-    if (surface_width == 0 || surface_height == 0 || bytes_per_row == 0 ||
-        row_bytes > bytes_per_row || required == 0 || required > usable_size ||
+    // Encoded data (for example a JPEG bitstream) specifies only a format
+    // and byte count. Preserve the absent geometry, including on import.
+    const auto byte_buffer = bytes_per_pixel == 0 && surface_width == 0 &&
+                             surface_height == 0 && bytes_per_row == 0 &&
+                             request->planes.empty();
+    const auto valid_rows = surface_width != 0 && surface_height != 0 &&
+                            bytes_per_row != 0 && row_bytes <= bytes_per_row &&
+                            required != 0 && required <= usable_size;
+    if ((!byte_buffer && !valid_rows) || usable_size == 0 ||
         usable_size > maximum_surface_bytes) {
         call.output().write("[coresurface-hle] invalid create properties\n");
         call.set_return(0);
