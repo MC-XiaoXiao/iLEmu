@@ -88,27 +88,25 @@ class EmulatorActivity : SDLActivity() {
         screenshots = SessionScreenshots(this, ::sendCommand)
         val toolbar = MaterialToolbar(this).apply {
             title = entry?.name ?: "iLEmu"
-            listOf(R.drawable.ic_camera to "截图", R.drawable.ic_more to "更多操作", R.drawable.ic_close to "关闭模拟器").forEachIndexed { index, (icon, label) ->
-                menu.add(0, index, index, label).apply {
+            fun addAction(icon: Int, label: String, action: () -> Unit) {
+                menu.add(label).apply {
                     this.icon = ContextCompat.getDrawable(this@EmulatorActivity, icon)?.mutate()?.apply {
                         setTint(MaterialColors.getColor(this@EmulatorActivity, com.google.android.material.R.attr.colorOnSurfaceVariant, 0))
                     }
                     contentDescription = label
                     tooltipText = label
                     setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                    setOnMenuItemClickListener { action(); true }
                 }
             }
-            setOnMenuItemClickListener { item ->
-                when (item.itemId) {
-                    0 -> screenshots?.capture { result ->
-                        if (!isFinishing && !isDestroyed) Toast.makeText(this@EmulatorActivity,
-                            result.getOrElse { "截图失败：${it.message}" }, Toast.LENGTH_LONG).show()
-                    }
-                    1 -> showMenu()
-                    2 -> confirmStop()
+            addAction(R.drawable.ic_close, "关闭模拟器", ::confirmStop)
+            addAction(R.drawable.ic_camera, "截图") {
+                screenshots?.capture { result ->
+                    if (!isFinishing && !isDestroyed) Toast.makeText(this@EmulatorActivity,
+                        result.getOrElse { "截图失败：${it.message}" }, Toast.LENGTH_LONG).show()
                 }
-                true
             }
+            addAction(R.drawable.ic_more, "更多操作", ::showMenu)
         }
         root.addView(toolbar, LinearLayout.LayoutParams(-1, resources.getDimensionPixelSize(com.google.android.material.R.dimen.m3_appbar_size_compact)))
         (mSurface.parent as ViewGroup).removeView(mSurface)
