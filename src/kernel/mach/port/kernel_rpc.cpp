@@ -25,19 +25,11 @@ using namespace mach_support;
 bool CompatibilityKernel::dispatch_mach_port_kernel_rpc_trap(
     Cpu& cpu, std::uint32_t trap)
 {
-    const bool guarded =
-        (shared_state_->darwin_version >= DarwinGeneration::Ios7) &&
-        (trap == 24U || trap == 25U || trap == 41U || trap == 42U);
-    if (!guarded && trap != 16U && trap != 17U && trap != 18U && trap != 19U &&
-        trap != 20U && trap != 21U && trap != 22U && trap != 23U) {
-        return false;
-    }
-
     auto& registers = cpu.registers();
     std::lock_guard mach_lock { shared_state_->mach_mutex };
     const auto target = target_task_for_port(
         *shared_state_, process_.pid, registers[0]);
-    if (guarded) {
+    if (trap >= 24U) {
         registers[0] = dispatch_guarded_port_trap(*shared_state_, memory_,
             target && *target == process_.pid ? *target : 0U, registers, trap);
         return true;
