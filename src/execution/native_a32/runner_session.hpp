@@ -383,8 +383,8 @@ public:
             runner.supports_canonical_pages() && canonical_pages_.size() < canonical_page_limit &&
             recent_canonical(base) == base && promote_canonical_page(memory, base, &*result.page))
             return {};
-        const auto permissions = grant_write ? write_permissions(*result.page)
-                                             : mirrored_permissions(*result.page);
+        const auto access_mode = mirror_access(*result.page, alias);
+        const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
         const bool needs_data = result.page->bytes != zero_page;
         if (repair && runner.supports_run_repair() && base >= low_address_limit &&
             !result.page->shared_storage && access != NativeAccess::Write &&
@@ -425,14 +425,14 @@ public:
             page->second.dirty || page->second.canonical)
             return false;
         if (guard == WriteGuard::PrivateSwap &&
-            (!page->second.private_write_safe ||
+            (!page->second.private_write_safe || page->second.shared_storage || page->second.alias ||
                 page->second.permissions != (ILEMU_A32_READ | ILEMU_A32_WRITE)))
             return false;
         // The first hardware store traps on the read-only mirror. Leave the
         // page writable across internal retries and rearm at the next boundary.
-        const auto permissions = write_permissions(page->second);
+        const auto permissions = mirror_access(page->second).granted;
         if (repair && runner.supports_run_repair() && base >= low_address_limit &&
-            permissions == (ILEMU_A32_READ | ILEMU_A32_WRITE | ILEMU_A32_PRIVATE_WRITE_GRANTED)) {
+            permissions != page->second.permissions) {
             repair->command = { ILEMU_A32_REPAIR_PROTECT, base, permissions };
             return true;
         }
@@ -488,7 +488,7 @@ public:
         if (data == pages_.end() || data->second.dirty || data->second.canonical ||
             !data->second.private_write_safe ||
             data->second.storage == 0 || data->second.shared_storage ||
-            mirrored_permissions(data->second) != (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD) ||
+            mirror_access(data->second).armed != (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD) ||
             !memory.is_page_current(data->first, data->second))
             return;
 
@@ -531,7 +531,7 @@ public:
 
         RunnerClient::InlineRequest request;
         for (const auto base : dirty_pages_) {
-            if (mirrored_permissions(pages_.at(base)) == (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD))
+            if (mirror_access(pages_.at(base)).guarded())
                 request.previous_pages[request.previous_count++] = base;
         }
         request.all_eligible = request.previous_count == dirty_pages_.size();
@@ -543,7 +543,7 @@ public:
         for (const auto base : pages) {
             const auto page = pages_.find(base);
             if (page == pages_.end() || page->second.dirty || page->second.canonical ||
-                mirrored_permissions(page->second) != (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD))
+                !mirror_access(page->second).guarded())
                 throw std::runtime_error("native-a32 runner reported an unauthorized dirty page");
             record_dirty(base, page->second);
         }
@@ -559,7 +559,7 @@ public:
             const auto page = pages_.find(base);
             const auto earlier = updates.first(i);
             if (page == pages_.end() || !page->second.dirty ||
-                mirrored_permissions(page->second) != (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD) ||
+                !mirror_access(page->second).guarded() ||
                 std::ranges::find(earlier, base, &RunnerClient::InlinePage::address) != earlier.end())
                 throw std::runtime_error("native-a32 runner returned an unauthorized inline dirty page");
         }
@@ -607,7 +607,7 @@ public:
             const auto chunk = remaining.first(std::min(remaining.size(), requests.size()));
             for (std::size_t i = 0; i < chunk.size(); ++i) {
                 const auto base = chunk[i];
-                requests[i] = { base, mirrored_permissions(pages_.at(base)) };
+                requests[i] = { base, mirror_access(pages_.at(base)).armed };
             }
             if (auto error = runner.pull_and_protect_pages(
                     std::span(requests).first(chunk.size()), commit); error && !first_error)
@@ -726,7 +726,7 @@ private:
     std::exception_ptr publish_page(NativeMemoryLease& memory, std::uint32_t base)
     {
         auto& page = pages_.at(base);
-        auto update = runner.pull_and_protect(base, mirrored_permissions(page));
+        auto update = runner.pull_and_protect(base, mirror_access(page).armed);
         commit_page(memory, base, page, update.bytes);
         return update.protection_error;
     }
@@ -770,7 +770,7 @@ private:
             if (alias_writers_.capacity() < pages_.size())
                 alias_writers_.reserve(std::max(std::size_t { 16 }, pages_.size() * 2));
         } else {
-            runner.map_and_push(base, mirrored_permissions(*updated), updated->bytes);
+            runner.map_and_push(base, mirror_access(*updated, alias).armed, updated->bytes);
         }
         auto& mirror = page->second;
         mirror.canonical = false;
@@ -837,20 +837,39 @@ private:
         }
     }
 
-    unsigned write_permissions(const NativePage& page) const
+    struct MirrorAccess {
+        unsigned armed;
+        unsigned granted;
+
+        bool guarded() const
+        {
+            return armed == (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD) ||
+                   armed == (ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD);
+        }
+    };
+
+    MirrorAccess mirror_access(const NativePage& page,
+        const std::shared_ptr<DataAliasBacking>& alias) const
     {
-        if (runner.inline_batch_limit() != 0 &&
-            mirrored_permissions(page) == (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD))
-            return page.permissions | ILEMU_A32_PRIVATE_WRITE_GRANTED;
-        return page.permissions;
+        constexpr unsigned rw = ILEMU_A32_READ | ILEMU_A32_WRITE;
+        if (!alias && page.permissions == rw) {
+            if (runner.has_write_guards() && page.private_write_safe && !page.shared_storage) {
+                const auto granted = runner.inline_batch_limit() != 0
+                    ? rw | ILEMU_A32_PRIVATE_WRITE_GRANTED : rw;
+                return { ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD, granted };
+            }
+            // Only a snapshot is writable here, never a live shared backing.
+            // Publish through the normal three-way merge at the next boundary.
+            if (runner.has_tracked_write_guards() && page.shared_storage && page.external_write_token)
+                return { ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD,
+                         rw | ILEMU_A32_TRACKED_WRITE_GUARD };
+        }
+        return { page.permissions & ~unsigned(ILEMU_A32_WRITE), page.permissions };
     }
 
-    unsigned mirrored_permissions(const NativePage& page) const
+    MirrorAccess mirror_access(const MirrorPage& page) const
     {
-        if (runner.has_write_guards() && page.private_write_safe && page.shared_storage == 0 &&
-            page.permissions == (ILEMU_A32_READ | ILEMU_A32_WRITE))
-            return ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD;
-        return page.permissions & ~unsigned(ILEMU_A32_WRITE);
+        return mirror_access(page, page.alias);
     }
 
     static bool data_alias_eligible(std::uint32_t base, const NativePage& page)
@@ -925,14 +944,14 @@ private:
                 alias_writers_.push_back(entry->key.second);
         }
         const auto base = alias_writers_.front();
-        auto update = runner.pull_and_protect(base, mirrored_permissions(pages_.at(base)));
+        auto update = runner.pull_and_protect(base, mirror_access(pages_.at(base)).armed);
         if (!memory.commit_dirty_aliases(alias_writers_, backing.image, update.bytes))
             throw std::runtime_error("native-a32 could not publish guest alias writes");
         backing.image = update.bytes;
         backing.writers = 0;
         for (const auto writer : std::span(alias_writers_).subspan(1)) {
             try {
-                runner.protect(writer, mirrored_permissions(pages_.at(writer)));
+                runner.protect(writer, mirror_access(pages_.at(writer)).armed);
             } catch (...) {
                 if (!update.protection_error)
                     update.protection_error = std::current_exception();
@@ -995,10 +1014,11 @@ private:
                 if (alias_writers_.capacity() < pages_.size())
                     alias_writers_.reserve(std::max(std::size_t {16}, pages_.size() * 2));
             } else {
-                runner.map_and_push(base, mirrored_permissions(updated), updated.bytes);
+                runner.map_and_push(base, mirror_access(updated, alias).armed, updated.bytes);
             }
-        } else if (mirrored_permissions(updated) != mirrored_permissions(old)) {
-            runner.protect(base, mirrored_permissions(updated));
+        } else if (const auto armed = mirror_access(updated, alias).armed;
+                   armed != mirror_access(old).armed) {
+            runner.protect(base, armed);
         }
         // An attach via a guest fault can occur while a sibling is dirty.
         // Never replace that in-flight physical image with a canonical snapshot.

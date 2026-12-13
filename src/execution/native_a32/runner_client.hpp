@@ -95,6 +95,7 @@ public:
     // Only used on an unpublished worker. The owner clears it before publish.
     void set_startup_control(const RunnerStartupControl* startup) noexcept { startup_ = startup; }
     [[nodiscard]] bool has_write_guards() const noexcept { return write_guards_; }
+    [[nodiscard]] bool has_tracked_write_guards() const noexcept { return tracked_write_guards_; }
     [[nodiscard]] bool supports_read_shadow() const noexcept { return read_shadow_supported_; }
     [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
     bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
@@ -186,6 +187,7 @@ private:
     const std::atomic_bool* start_cancelled_ = nullptr;
     const RunnerStartupControl* startup_ = nullptr;
     bool write_guards_ = false;
+    bool tracked_write_guards_ = false;
     bool svc_copyout_supported_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;

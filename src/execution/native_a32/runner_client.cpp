@@ -391,6 +391,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             else if (hello.capabilities & ILEMU_A32_CAP_INLINE_DIRTY_BATCH)
                 inline_batch_limit_ = ILEMU_A32_MAX_INLINE_PAGES;
         }
+        tracked_write_guards_ = inline_batch_limit_ != 0 &&
+            (hello.capabilities & ILEMU_A32_CAP_TRACKED_WRITE_GUARD) != 0;
         if ((hello.capabilities & ILEMU_A32_CAP_DATA_ALIAS) != 0)
             alias_channel_ = alias_channel.release();
         canonical_page_supported_ =

@@ -46,7 +46,10 @@ enum {
     GUEST_MAPPED = 32,
     GUEST_DATA_ALIAS = 64,
     GUEST_CANONICAL_PAGE = 128,
+    PRIVATE_RO_PAGE = GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD,
     PRIVATE_RW_PAGE = GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE | ILEMU_A32_PRIVATE_WRITE_GRANTED,
+    TRACKED_RO_PAGE = GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_TRACKED_WRITE_GUARD,
+    TRACKED_RW_PAGE = TRACKED_RO_PAGE | ILEMU_A32_WRITE,
     SECCOMP_GUEST_SVC = 0x494c,
 };
 
@@ -526,7 +529,8 @@ static bool promote_guarded_page(const siginfo_t *info, const mcontext_t *contex
     }
     const uint32_t index = operand / ILEMU_A32_PAGE_SIZE;
     const uint8_t flags = pages[index];
-    if (flags != (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD))
+    const bool tracked = flags == TRACKED_RO_PAGE;
+    if (flags != PRIVATE_RO_PAGE && !(tracked && normal_write))
         return false;
 
     // Keep the normal fault provenance for the A32 compatibility
@@ -543,7 +547,7 @@ static bool promote_guarded_page(const siginfo_t *info, const mcontext_t *contex
 
     // Signals are masked by the handler. The guest cannot continue until its
     // now-writable page is recorded in the reply, including before a timeout.
-    pages[index] = PRIVATE_RW_PAGE;
+    pages[index] = tracked ? TRACKED_RW_PAGE : PRIVATE_RW_PAGE;
     const sig_atomic_t slot = dirty_count;
     run_output.dirty_pages[slot] = base;
     dirty_count = slot + 1;
@@ -1183,8 +1187,10 @@ static void handle_range(const IlemuA32Header *header)
 
     const bool changes_permissions = opcode == ILEMU_A32_MAP || opcode == ILEMU_A32_PROTECT;
     const bool valid_permissions = range.protection <= (ILEMU_A32_READ | ILEMU_A32_WRITE | ILEMU_A32_EXEC) ||
-        range.protection == (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD) ||
-        range.protection == (ILEMU_A32_READ | ILEMU_A32_WRITE | ILEMU_A32_PRIVATE_WRITE_GRANTED);
+        range.protection == (PRIVATE_RO_PAGE & ~GUEST_MAPPED) ||
+        range.protection == (PRIVATE_RW_PAGE & ~GUEST_MAPPED) ||
+        range.protection == (TRACKED_RO_PAGE & ~GUEST_MAPPED) ||
+        range.protection == (TRACKED_RW_PAGE & ~GUEST_MAPPED);
     int error = EINVAL;
     if (valid_range(&range) && (!changes_permissions || valid_permissions)) {
         error = 0;
@@ -1234,7 +1240,9 @@ static bool valid_inline_batch_request(size_t previous_count)
 {
     const uint32_t *pages = run_request.inline_data.previous_pages;
     for (size_t i = 0; i < previous_count; ++i) {
-        if ((pages[i] & (ILEMU_A32_PAGE_SIZE - 1)) != 0 || page_flags(pages[i]) != PRIVATE_RW_PAGE)
+        const uint8_t flags = page_flags(pages[i]);
+        if ((pages[i] & (ILEMU_A32_PAGE_SIZE - 1)) != 0 ||
+            (flags != PRIVATE_RW_PAGE && flags != TRACKED_RW_PAGE))
             return false;
         for (size_t j = 0; j < i; ++j) {
             if (pages[j] == pages[i])
@@ -1264,8 +1272,10 @@ static bool inline_page_to_publish(uint32_t policy, uint32_t previous_page, uint
 
 static void record_inline_rearm(uint8_t *dirty_page, uint32_t base, int error)
 {
-    if (!error)
-        pages[base / ILEMU_A32_PAGE_SIZE] = GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD;
+    if (!error) {
+        uint8_t *flags = &pages[base / ILEMU_A32_PAGE_SIZE];
+        *flags = *flags == TRACKED_RW_PAGE ? TRACKED_RO_PAGE : PRIVATE_RO_PAGE;
+    }
     const uint32_t fields[] = { base, (uint32_t)error };
     memcpy(dirty_page, fields, sizeof(fields));
 }
@@ -1317,8 +1327,11 @@ static int repair_run_page(const IlemuA32RunRepair *repair)
 
     const uint8_t flags = page_flags(range.address);
     if (repair->operation == ILEMU_A32_REPAIR_PROTECT) {
-        if (flags != (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD) ||
-            range.protection != (PRIVATE_RW_PAGE & ~GUEST_MAPPED))
+        const bool grant_private = flags == PRIVATE_RO_PAGE &&
+            range.protection == (PRIVATE_RW_PAGE & ~GUEST_MAPPED);
+        const bool grant_tracked = flags == TRACKED_RO_PAGE &&
+            range.protection == (TRACKED_RW_PAGE & ~GUEST_MAPPED);
+        if (!grant_private && !grant_tracked)
             return EINVAL;
         return change_range(&range, ILEMU_A32_PROTECT);
     }
@@ -1696,6 +1709,7 @@ int main(void)
         ILEMU_A32_PAGE_SIZE,
         ILEMU_A32_CAP_VFP | ILEMU_A32_CAP_TLS | ILEMU_A32_CAP_SVC |
             ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS | ILEMU_A32_CAP_RUN_SVC_COPYOUT |
+            ILEMU_A32_CAP_TRACKED_WRITE_GUARD |
             ILEMU_A32_CAP_INLINE_DIRTY_PAGE | ILEMU_A32_CAP_RESET_IMAGE |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 | ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE |

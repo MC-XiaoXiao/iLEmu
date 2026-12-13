@@ -62,8 +62,11 @@ enum {
     ILEMU_A32_READ = 1,
     ILEMU_A32_WRITE = 2,
     ILEMU_A32_EXEC = 4,
-    ILEMU_A32_WRITE_GUARD = 8,
-    ILEMU_A32_PRIVATE_WRITE_GRANTED = 16,
+    // Bits 3-4 encode mutually exclusive mirror modes. The tracked mode
+    // retains its tag across a write grant to rearm the original guard.
+    ILEMU_A32_WRITE_GUARD = 1U << 3,
+    ILEMU_A32_PRIVATE_WRITE_GRANTED = 2U << 3,
+    ILEMU_A32_TRACKED_WRITE_GUARD = 3U << 3,
 };
 
 enum {
@@ -89,6 +92,7 @@ enum {
     /* A standalone streamed PUSH may acknowledge through the reply slot. */
     ILEMU_A32_CAP_STREAM_PUSH_REPLY = 524288,
     ILEMU_A32_CAP_RUN_SVC_COPYOUT = 1048576,
+    ILEMU_A32_CAP_TRACKED_WRITE_GUARD = 2097152,
 };
 
 enum {
@@ -143,8 +147,11 @@ typedef struct {
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
  * PULL returns size bytes in the reply. MAP and PROTECT use protection bits.
  * READ | WRITE_GUARD maps an authorized private writable page read-only
- * until the first write in a guarded run. No other WRITE_GUARD combination
- * is valid. READ | WRITE | PRIVATE_WRITE_GRANTED authorizes publication of a
+ * until the first write in a guarded run. READ | TRACKED_WRITE_GUARD
+ * grants only ordinary store faults on a tracked, unaliased RW mirror.
+ * It does not grant private SWP retries. Both use the dirty page trailer.
+ * Adding WRITE to a tracked guard represents an already journaled snapshot.
+ * READ | WRITE | PRIVATE_WRITE_GRANTED authorizes publication of a
  * page already known to be an eligible private RW page in RUN_INLINE_BATCH.
  * MAP requires the requested address and reports EEXIST for occupied pages
  * or EADDRNOTAVAIL when the kernel only offers a different address. */
