@@ -83,11 +83,13 @@ inline constexpr std::uint32_t layerkit_crossfade_source_word = 0x00500000U;
 inline constexpr std::uint32_t layerkit_crossfade_destination_word =
     0x0d000000U;
 
-// Complex equation tuple used when LayerKit composites a straight-alpha
-// texture. It is the non-premultiplied source-over path; LayerKit selects the
-// simple equation above for surfaces marked premultiplied.
-inline constexpr std::uint32_t layerkit_mask_source_word = 0x00000006U;
-inline constexpr std::uint32_t layerkit_mask_destination_word = 0x00000010U;
-inline constexpr std::uint32_t layerkit_mask_operation_word = 0x00000a00U;
+// LayerKit uses this complex equation for alpha-bearing textures. Scale
+// premultiplied RGBA by global alpha before applying source-over.
+inline constexpr std::uint32_t layerkit_complex_source_over_source_word =
+    0x00000006U;
+inline constexpr std::uint32_t layerkit_complex_source_over_destination_word =
+    0x00000010U;
+inline constexpr std::uint32_t layerkit_complex_source_over_operation_word =
+    0x00000a00U;
 
 } // namespace ilemu::mbx2d_abi

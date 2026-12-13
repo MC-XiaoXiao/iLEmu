@@ -263,7 +263,7 @@ try {
             { static_cast<std::int32_t>(left), static_cast<std::int32_t>(top),
                 static_cast<std::uint32_t>(width),
                 static_cast<std::uint32_t>(height) },
-            call.argument(1), *composite_mode, state_.blend.global_alpha,
+            call.argument(1), *composite_mode, state_.active_blend().global_alpha,
             std::move(fallback));
         return;
     }
@@ -282,7 +282,7 @@ try {
             { static_cast<std::int32_t>(left), static_cast<std::int32_t>(top),
                 static_cast<std::uint32_t>(width),
                 static_cast<std::uint32_t>(height) },
-            call.argument(1), *composite_mode, state_.blend.global_alpha,
+            call.argument(1), *composite_mode, state_.active_blend().global_alpha,
             std::move(fallback));
         return;
     }
@@ -603,7 +603,7 @@ try {
             { static_cast<std::int32_t>(left), static_cast<std::int32_t>(top),
                 static_cast<std::uint32_t>(width),
                 static_cast<std::uint32_t>(height) },
-            *composite_mode, state.blend.global_alpha, *host_rotation,
+            *composite_mode, state.active_blend().global_alpha, *host_rotation,
             recover(QuadStage::Quad), true);
         return;
     }
@@ -637,7 +637,7 @@ try {
             { static_cast<std::int32_t>(left), static_cast<std::int32_t>(top),
                 static_cast<std::uint32_t>(width),
                 static_cast<std::uint32_t>(height) },
-            *composite_mode, state.blend.global_alpha,
+            *composite_mode, state.active_blend().global_alpha,
             recover(QuadStage::Software));
         return;
     }

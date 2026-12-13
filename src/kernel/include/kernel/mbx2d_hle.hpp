@@ -116,11 +116,15 @@ private:
         std::optional<Binding> source;
         std::optional<Binding> destination;
         Scissor scissor;
-        BlendState blend;
+        BlendState simple_blend;
+        BlendState complex_blend { .complex = true };
+        bool use_complex_blend { };
         std::uint32_t scale_x_bits { mbx2d_abi::float_one_bits };
         std::uint32_t scale_y_bits { mbx2d_abi::float_one_bits };
         std::uint32_t rotation { };
         std::set<std::uint32_t> enabled_features;
+
+        [[nodiscard]] BlendState active_blend() const;
     };
     struct ResolvedSurface {
         std::uint32_t core_surface_id { };

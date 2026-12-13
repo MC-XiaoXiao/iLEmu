@@ -136,7 +136,7 @@ try {
     if (!state)
         throw std::runtime_error { "missing MBX CPU state" };
     if (state->enabled_features.contains(mbx2d_abi::feature_blend))
-        cpu->output->blend = state->blend;
+        cpu->output->blend = state->active_blend();
     cpu->bytes = bytes;
     cpu->continuation = std::move(continuation);
     cpu->lease = std::make_shared<GraphicsCallLease>();
