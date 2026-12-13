@@ -129,6 +129,8 @@ public:
         canonical_observer_stamp_.reset();
         hot_page_count_ = 0;
         recent_canonical_.fill(0);
+        last_private_store_ = 0;
+        consecutive_private_stores_ = 0;
         has_mapped_data_alias_ = false;
         blocked_low_pages_mask_ = 0;
         exclusive_hint_.reset();
@@ -389,13 +391,12 @@ public:
         // otherwise request immediately after MAP. Journal it either way.
         const bool grant_write = access == NativeAccess::Write &&
             result.page->permissions == (ILEMU_A32_READ | ILEMU_A32_WRITE);
-        // Recycled addresses often become hot again. The hint carries no
-        // backing or permissions. Take a fresh offer under this lease before
-        // installing a direct mapping in the empty runner range.
+        // Hints carry no backing or permissions. Take a fresh offer under
+        // this lease before mapping the page that actually faulted.
         if (grant_write && result.page->private_write_safe && !alias &&
             !result.page->shared_storage && base >= low_address_limit &&
             runner.supports_canonical_pages() && canonical_pages_.size() < canonical_page_limit &&
-            recent_canonical(base) == base && promote_canonical_page(memory, base, &*result.page))
+            prefer_direct_mapping(base) && promote_canonical_page(memory, base, &*result.page))
             return {};
         const auto access_mode = mirror_access(*result.page, alias);
         const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
@@ -870,6 +871,20 @@ private:
         return recent_canonical_[(base / ILEMU_A32_PAGE_SIZE) % recent_canonical_.size()];
     }
 
+    bool prefer_direct_mapping(std::uint32_t base)
+    {
+        // Streaming stores can dirty hundreds of pages in a single slice,
+        // faster than refresh can promote them. Admit only the faulting page
+        // after a run of adjacent first writes. Leave half of the slots for
+        // repeated writebacks and recycled mappings, even for a long stream.
+        consecutive_private_stores_ = last_private_store_ + native_page_size == base
+            ? consecutive_private_stores_ + 1 : 1;
+        last_private_store_ = base;
+        return recent_canonical(base) == base ||
+            (consecutive_private_stores_ >= 8 &&
+                canonical_pages_.size() + hot_page_count_ < canonical_page_limit / 2);
+    }
+
     bool promote_canonical_page(NativeMemoryLease& memory, std::uint32_t base,
         NativePage* initial = nullptr)
     {
@@ -1137,6 +1152,8 @@ private:
     // Direct-mapped history. A collision only delays promotion until the
     // normal writeback threshold. Zero cannot name an eligible page.
     std::array<std::uint32_t, 128> recent_canonical_ {};
+    std::uint32_t last_private_store_ = 0;
+    unsigned consecutive_private_stores_ = 0;
     std::array<std::uint32_t, canonical_page_limit> hot_pages_;
     std::size_t hot_page_count_ = 0;
     bool has_mapped_data_alias_ = false;
