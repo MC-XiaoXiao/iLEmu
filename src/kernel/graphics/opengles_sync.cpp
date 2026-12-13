@@ -169,6 +169,11 @@ void OpenGlesHle::enter_graphics_call(
         }
     }
     await_graphics_call(call, std::move(handler));
+    // A context switch, draw, resource access or query always traps. The
+    // registered setters only update CPU-side state between those stops.
+    if (!call.has_pending_completion() && !sync_lease_ &&
+        renderer_lifetime_->active() && !dispatch_hle_->uses_context_first_dispatch())
+        call.allow_register_calls();
 }
 
 bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)

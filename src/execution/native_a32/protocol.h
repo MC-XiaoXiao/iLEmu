@@ -28,6 +28,7 @@
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
+#define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
 #define ILEMU_A32_MAX_SVC_COPYOUTS UINT32_C(32)
 #define ILEMU_A32_MAX_INLINE_PAGES UINT32_C(8)
 #define ILEMU_A32_MAX_INLINE_PAGES_V2 UINT32_C(32)
@@ -56,6 +57,7 @@ enum {
     ILEMU_A32_HOST_LOAD_LAYOUT = 23,
     ILEMU_A32_BEGIN_EXCHANGE = 24,
     ILEMU_A32_RUN_SVC_COPYOUT = 25,
+    ILEMU_A32_RUN_REGISTER_CALLS = 26,
 };
 
 enum {
@@ -93,6 +95,7 @@ enum {
     ILEMU_A32_CAP_STREAM_PUSH_REPLY = 524288,
     ILEMU_A32_CAP_RUN_SVC_COPYOUT = 1048576,
     ILEMU_A32_CAP_TRACKED_WRITE_GUARD = 2097152,
+    ILEMU_A32_CAP_RUN_REGISTER_CALLS = 4194304,
 };
 
 enum {
@@ -262,6 +265,12 @@ typedef struct {
  * IlemuA32RunResult, followed by up to MAX_DIRTY_PAGES aligned uint32_t
  * addresses. These are newly promoted pages, which stay writable until
  * PROTECT or UNMAP. The payload size determines the number of addresses.
+ *
+ * RUN_REGISTER_CALLS appends MAX_REGISTER_CALLS ARM entry/instruction
+ * pairs. A matching register-only call returns through lr. Append each
+ * completed slot index and r0..r3 to the RUN_GUARDED dirty page list,
+ * then a uint32_t number of calls. Empty entries are zero. All entries
+ * expire at the next stop, including faults and timeouts.
  *
  * RUN_SVC_COPYOUT appends a single uint32_t to IlemuA32RunRequest.
  * For repeated SVC #0x80 with the entry PC, instruction mode, r12, null

@@ -269,7 +269,9 @@ public:
     void set_svc_dispatch_mode(SvcDispatchMode mode);
     // Valid only inside the immediate SVC callback. Charge completions
     // before the next kernel entry, including on a fault or preemption.
-    [[nodiscard]] bool accepts_svc_copyout() const { return copyout_offer_ != nullptr; }
+    [[nodiscard]] bool accepts_svc_offers() const { return svc_offer_ != nullptr; }
+    void offer_register_calls(execution::RegisterCallBatch& calls,
+        std::function<void(std::uint32_t)> replay);
     void offer_svc_copyout(std::uint32_t value,
         std::function<void(std::uint32_t)> charge);
     void set_parallel_memory_allowed(bool enabled) { parallel_memory_allowed_ = enabled; }
@@ -303,8 +305,8 @@ private:
     std::optional<std::size_t> last_native_execution_slot_;
     JitExecutor* active_executor_ { };
     IndependentCpuExecutor* active_independent_executor_ { };
-    struct CopyoutOffer;
-    CopyoutOffer* copyout_offer_ { };
+    struct SvcOffer;
+    SvcOffer* svc_offer_ { };
     SvcHandler svc_handler_;
     MemoryWriteHandler memory_write_handler_;
     SvcDispatchMode svc_dispatch_mode_ { SvcDispatchMode::Immediate };

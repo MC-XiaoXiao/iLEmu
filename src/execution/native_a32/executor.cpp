@@ -125,7 +125,8 @@ using GuestExit = std::variant<RunResult, LowAddressTrap, ArmInstructionTrap>;
 GuestExit run_guest(CpuThreadState& thread,
     NativeMemoryLease& memory, RunnerSession& session, Executor& assist,
     ArmInstructionProfile profile, std::uint64_t thread_incarnation,
-    bool allow_setup_overrun, SvcCopyout* copyout, const auto& checkpoint)
+    bool allow_setup_overrun, SvcCopyout* copyout, RegisterCallBatch* calls,
+    const auto& checkpoint)
 {
     const auto entry = thread.registers[15];
     if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
@@ -162,7 +163,7 @@ GuestExit run_guest(CpuThreadState& thread,
         assist.clear_exclusive_state();
         const auto outcome = session.run(
             thread, static_cast<std::uint32_t>(native_quantum.count()), repair,
-            std::exchange(copyout, nullptr));
+            std::exchange(copyout, nullptr), std::exchange(calls, nullptr));
         session.accept_promoted_pages(outcome.promoted_pages());
         const auto& result = outcome.result;
         import_state(thread, result.state);
@@ -382,6 +383,7 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
     if (!native)
         throw NativeA32Error("native-a32 requires a compatible guest address space");
     auto* copyout = request.svc_copyout;
+    auto* calls = request.register_calls;
     const auto native_attempt = [&](bool allow_setup_overrun) -> GuestExit {
         auto memory = native->acquire_native_memory();
         if (!memory)
@@ -423,6 +425,7 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
                 // address-space gate, so the code validation and checked
                 // execution share one stable mapping view.
                 copyout = nullptr;
+                calls = nullptr;
                 low_address_assist_->clear_exclusive_state();
                 auto result = low_address_assist_->run_page(thread, source,
                     *window, std::min(request.deadline, Clock::now() + native_quantum), stop_);
@@ -440,7 +443,7 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
                 result = run_guest(thread, *memory, *active,
                     *low_address_assist_, source.arm_instruction_profile(),
                     request.guest_thread_incarnation, allow_setup_overrun,
-                    std::exchange(copyout, nullptr), checkpoint);
+                    std::exchange(copyout, nullptr), std::exchange(calls, nullptr), checkpoint);
             } catch (const native_a32::RunnerResponseError&) {
                 // A matched error reply leaves the transport synchronized.
                 // Publish writes from earlier native slices under this lease.

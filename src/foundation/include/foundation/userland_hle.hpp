@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution/run.hpp"
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/firmware_routine.hpp"
@@ -89,6 +90,9 @@ public:
     // Actual Guest waits continue to use suspend_until.
     void suspend_for_host(std::function<bool()> ready, Continuation completion,
         std::uint64_t completion_sequence = 0);
+    // The image gate must also guarantee that the next register-only
+    // handlers cannot block, redirect or access guest memory.
+    void allow_register_calls() { allow_register_calls_ = true; }
     [[nodiscard]] bool has_pending_completion() const
     {
         return static_cast<bool>(pending_completion_);
@@ -190,6 +194,7 @@ private:
     std::string_view symbol_;
     std::array<std::uint32_t, 4> prefix_arguments_ { };
     std::uint8_t prefix_argument_count_ { };
+    bool allow_register_calls_ { };
     bool resume_original_ { };
     bool resume_original_persistently_ { };
     std::optional<std::uint32_t> tail_call_address_;
@@ -231,6 +236,10 @@ public:
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
         EntryPatch patch = EntryPatch::Memory,
         RoutineKind kind = RoutineKind::Bridge);
+    // Synchronous void bridge. Only r0..r3 are inputs. No access to
+    // guest memory, registers, callbacks, scheduling or other threads.
+    void register_state_function(std::string image_suffix, std::string symbol,
+        Handler handler);
     // Sites in one routine share a handler and a stable symbol-based rule key.
     // Locate each implementation within the symbol's Thumb instructions, then
     // verify it again before installing its instruction-fetch overlay.
@@ -321,8 +330,9 @@ public:
 
     // Returns true only for a registered HLE SVC. The guest return path is
     // completed with ARM BX lr semantics after the handler returns.
-    [[nodiscard]] bool dispatch(
-        Cpu& cpu, std::uint32_t process_id, std::uint32_t svc_immediate);
+    [[nodiscard]] bool dispatch(Cpu& cpu, std::uint32_t process_id,
+        std::uint32_t svc_immediate, execution::RegisterCallBatch** calls = nullptr);
+    void replay_register_calls(Cpu& cpu, std::uint32_t process_id, unsigned count);
 
     [[nodiscard]] std::uint32_t intern_string(std::string_view value);
     [[nodiscard]] std::uint32_t allocate_data(
@@ -384,6 +394,7 @@ private:
         RoutineKind kind { RoutineKind::Bridge };
         std::vector<FirmwareRoutine> thumb_instructions { };
         std::function<bool(const MachOImage&)> matches_image { };
+        bool register_only { };
     };
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
     {
@@ -565,6 +576,8 @@ private:
             UserlandHleCall::ReturnBoundary::LinkRegister };
     };
     void park_call(UserlandHleCall& call);
+    void invoke(UserlandHleCall& call, const Registration& registration);
+    execution::RegisterCallBatch* register_calls(const Registration& registration);
     bool finish_call(UserlandHleCall& call);
     std::map<std::string, std::function<void(UserlandHleCall&, Handler)>>
         call_gates_;
@@ -608,6 +621,8 @@ private:
     ContentIdentity shared_hle_plan_generation_identity_;
     ArmArchitectureVersion shared_hle_plan_architecture_ { };
     std::uint64_t shared_hle_plan_registration_generation_ { };
+    execution::RegisterCallBatch register_calls_;
+    std::string register_calls_image_;
     std::map<std::uint32_t, InstalledCall> installed_calls_;
     std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>,
         std::uint32_t>

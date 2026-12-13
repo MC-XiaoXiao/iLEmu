@@ -449,10 +449,11 @@ public:
     }
 
     RunnerClient::RunOutcome run(const CpuThreadState& thread, std::uint32_t timeout_ms,
-        FaultRepair& repair, SvcCopyout* copyout = nullptr)
+        FaultRepair& repair, SvcCopyout* copyout = nullptr,
+        RegisterCallBatch* calls = nullptr)
     {
         if (!repair.command.operation)
-            return runner.run(thread, timeout_ms, inline_request(), nullptr, copyout);
+            return runner.run(thread, timeout_ms, inline_request(), nullptr, copyout, calls);
         const auto base = repair.command.base;
         const bool mapping = repair.mapping.has_value();
         if (mapping) {

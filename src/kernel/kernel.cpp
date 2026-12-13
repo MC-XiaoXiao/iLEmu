@@ -4220,6 +4220,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
 {
     const SvcDispatchDiagnostics diagnostics { output_, process_.pid, cpu,
         svc_immediate };
+    execution::RegisterCallBatch* calls = nullptr;
     std::optional<BsdSyscallContext> bsd_entry;
     // Guest kernel entries conservatively invalidate timer topology. I/O
     // readiness has a narrower producer generation so drawing and unrelated
@@ -4241,9 +4242,18 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
         output_.write(
             "[wifi-service] event-deliver pid=" + std::to_string(process_.pid) +
             " cpu=" + std::to_string(cpu.processor_id()) + "\n");
-    } else if (userland_hle_.dispatch(
-                   cpu, process_.pid, svc_immediate)) {
+    } else if (userland_hle_.dispatch(cpu, process_.pid, svc_immediate,
+                   cpu.accepts_svc_offers() ? &calls : nullptr)) {
         reap_stopped_audio_threads();
+        const auto processor = cpu.processor_id();
+        if (calls && virtual_processor_count_ == 1U && !signal_state_.ready(processor) &&
+            !caught_signal_ready(processor) && pending_thread_aborts_.empty() &&
+            shared_state_->file_io.empty() && !shared_state_->microstackshots.enabled()) {
+            cpu.offer_register_calls(*calls, [this, &cpu](std::uint32_t count) {
+                const std::lock_guard lock { mutex_ };
+                userland_hle_.replay_register_calls(cpu, process_.pid, count);
+            });
+        }
     } else if (svc_immediate != 0x80) {
         trace_unknown(cpu, "SVC", svc_immediate);
         // An unexpected SVC immediate is an invalid instruction encoding for

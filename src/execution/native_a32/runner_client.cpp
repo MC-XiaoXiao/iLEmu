@@ -373,6 +373,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         stream_run_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_RUN_REPLY) != 0;
         stream_push_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_PUSH_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
+        register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
         svc_copyout_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_COPYOUT) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
@@ -822,7 +823,7 @@ void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
 }
 
 RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::uint32_t timeout_ms,
-    const std::optional<InlineRequest>& inline_request, Repair* repair, SvcCopyout* copyout)
+    const std::optional<InlineRequest>& inline_request, Repair* repair, SvcCopyout* copyout, RegisterCallBatch* batch)
 {
 #if defined(__ANDROID__)
     if (exchange_ && !exchange_active_) {
@@ -849,6 +850,8 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     request.timeout_ms = timeout_ms;
     request.reserved = 0;
     RunOutcome outcome {};
+    if (batch)
+        batch->completed = 0;
     if (!write_guards_) {
         command(ILEMU_A32_RUN, bytes_of(request), {}, writable_bytes_of(outcome.result));
         return outcome;
@@ -859,16 +862,23 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         thread.registers[15] == copyout->next_pc && thread.registers[12] == copyout->number &&
         thread.registers[1] == 0 && thread.registers[2] == copyout->destination &&
         ((thread.cpsr & 0x20U) != 0) == copyout->thumb;
-    const bool batch_inline = !repeat && inline_batch_limit_ != 0 && inline_request.has_value();
+    const bool journal = batch && register_calls_supported_ && !repair && !previous_count && !repeat;
+    const bool batch_inline = !repeat && !journal && inline_batch_limit_ != 0 && inline_request.has_value();
     if (previous_count > ILEMU_A32_MAX_INLINE_PAGES_V2 ||
         (batch_inline && previous_count > inline_batch_limit_))
         throw std::length_error("native-a32 inline pending pages exceed capacity");
-    const bool single_inline = !repeat && !batch_inline && inline_page_supported_ && inline_request &&
+    const bool single_inline = !repeat && !journal && !batch_inline && inline_page_supported_ && inline_request &&
         inline_request->all_eligible && previous_count <= 1;
     std::uint32_t opcode = ILEMU_A32_RUN_GUARDED;
     auto body = bytes_of(request);
     IlemuA32InlineRunRequest single_request;
-    if (repeat) {
+    if (journal) {
+        opcode = ILEMU_A32_RUN_REGISTER_CALLS;
+        static_assert(RegisterCallBatch::capacity == ILEMU_A32_MAX_REGISTER_CALLS);
+        static_assert(sizeof(batch->entries) == sizeof(command_body.previous_pages));
+        std::memcpy(command_body.previous_pages, batch->entries.data(), sizeof(batch->entries));
+        body = bytes_of(command_body);
+    } else if (repeat) {
         opcode = ILEMU_A32_RUN_SVC_COPYOUT;
         command_body.previous_pages[0] = copyout->value;
         body = bytes_of(command_body).first(sizeof(request) + sizeof(copyout->value));
@@ -910,6 +920,34 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     static_assert(offsetof(RunOutcome, dirty_pages) == result_size);
     static_assert(sizeof(InlinePage) == sizeof(IlemuA32InlineDirtyPage));
     static_assert(offsetof(InlinePage, bytes) == offsetof(IlemuA32InlineDirtyPage, bytes));
+    if (journal) {
+        using Call = RegisterCallBatch::Call;
+        static_assert(sizeof(Call) == 5 * sizeof(std::uint32_t));
+        std::array<std::uint32_t, ILEMU_A32_MAX_DIRTY_PAGES + 5 * ILEMU_A32_MAX_REGISTER_CALLS + 1> tail;
+        if (header.payload_size < result_size)
+            protocol_error("missing register call result");
+        const std::size_t bytes = header.payload_size - result_size;
+        if (bytes < 4 || bytes > sizeof(tail) || bytes % 4)
+            protocol_error("invalid register call length");
+        receive_bytes(writable_bytes_of(outcome.result), deadline);
+        receive_bytes(writable_bytes_of(tail).first(bytes), deadline);
+        const auto n = tail[bytes / 4 - 1];
+        if (n > batch->calls.size() || n * sizeof(Call) + 4 > bytes)
+            protocol_error("invalid register call count");
+        const auto dirty_bytes = bytes - n * sizeof(Call) - 4;
+        if (dirty_bytes > sizeof(outcome.dirty_pages))
+            protocol_error("invalid register call promotions");
+        std::memcpy(outcome.dirty_pages.data(), tail.data(), dirty_bytes);
+        outcome.dirty_count = dirty_bytes / 4;
+        std::memcpy(batch->calls.data(), tail.data() + outcome.dirty_count, n * sizeof(Call));
+        for (unsigned i = 0; i < n; ++i) {
+            const auto index = batch->calls[i].index;
+            if (index >= batch->entries.size() || !batch->entries[index].address)
+                protocol_error("unknown register call");
+        }
+        batch->completed = n;
+        return outcome;
+    }
     const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;
     if (header.payload_size < result_size + count_bytes)
         protocol_error("returned an invalid guarded run reply size");

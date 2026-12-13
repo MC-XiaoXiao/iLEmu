@@ -135,7 +135,7 @@ public:
         const PageCommit& commit);
     RunOutcome run(const CpuThreadState&, std::uint32_t timeout_ms,
         const std::optional<InlineRequest>& = std::nullopt, Repair* = nullptr,
-        SvcCopyout* copyout = nullptr);
+        SvcCopyout* copyout = nullptr, RegisterCallBatch* batch = nullptr);
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -188,6 +188,7 @@ private:
     const RunnerStartupControl* startup_ = nullptr;
     bool write_guards_ = false;
     bool tracked_write_guards_ = false;
+    bool register_calls_supported_ = false;
     bool svc_copyout_supported_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;

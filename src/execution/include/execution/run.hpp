@@ -66,6 +66,17 @@ struct SvcCopyout {
     bool thumb;
     std::uint32_t completed = 0;
 };
+// For one native entry, a serial caller may authorize specific void
+// bridges whose only inputs are r0..r3. Replay every accepted call in
+// order before processing the next stop. The backend may always decline.
+struct RegisterCallBatch {
+    static constexpr unsigned capacity = 16;
+    struct Entry { std::uint32_t address, instruction; };
+    struct Call { std::uint32_t index, arguments[4]; };
+    std::array<Entry, capacity> entries {};
+    std::array<Call, capacity> calls {};
+    unsigned completed = 0;
+};
 struct RunRequest {
     std::uint64_t tick_budget;
     ExecutionMode mode = ExecutionMode::Run;
@@ -77,6 +88,7 @@ struct RunRequest {
     // Owner metadata. Never transferred to Guest state or runner protocol.
     std::uint64_t guest_thread_incarnation = 0;
     SvcCopyout* svc_copyout = nullptr;
+    RegisterCallBatch* register_calls = nullptr;
 };
 struct RunResult {
     StopReason reason = StopReason::None;
