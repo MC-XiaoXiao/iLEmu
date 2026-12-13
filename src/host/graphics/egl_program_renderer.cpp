@@ -198,10 +198,7 @@ namespace {
                     combined_units <= fetch_texture_unit_)
                     fetch_texture_unit_ = -1;
                 if (std::endian::native == std::endian::little &&
-                    gl_extensions &&
-                    (std::string { " " } +
-                        reinterpret_cast<const char*>(gl_extensions) + " ")
-                            .find(" GL_EXT_texture_format_BGRA8888 ") !=
+                    extension_list.find(" GL_EXT_texture_format_BGRA8888 ") !=
                         std::string::npos) {
                     texture_format_ = GL_BGRA_EXT;
                 }
