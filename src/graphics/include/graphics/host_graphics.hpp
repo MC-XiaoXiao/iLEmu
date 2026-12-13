@@ -296,6 +296,10 @@ public:
         PerfSubmitReason reason = PerfSubmitReason::Other) = 0;
     [[nodiscard]] virtual bool finish(
         PerfSubmitReason reason = PerfSubmitReason::Other) = 0;
+    // Succeed only after observing the same completion as finish(), without
+    // recording commands or waiting on an unfinished submission. A decline
+    // leaves the full finish operation with the FIFO worker.
+    [[nodiscard]] virtual bool try_finish() { return false; }
 };
 
 struct HostNativeImage {

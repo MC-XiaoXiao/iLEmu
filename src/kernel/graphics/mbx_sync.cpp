@@ -9,6 +9,7 @@
 #include "graphics/gles_renderer.hpp"
 #include "graphics/presentation_tracker.hpp"
 
+#include <functional>
 #include <stdexcept>
 #include <utility>
 
@@ -21,12 +22,13 @@ namespace {
         std::shared_ptr<GlesRendererOwner> lifetime;
         std::shared_ptr<CommandEncoder> encoder;
 
-        bool execute(bool finish_gpu,
+        bool execute(bool finish_gpu, bool finish_observed,
             std::span<const HostSurfaceKey> retired) const
         {
             if (!finish_gpu)
                 return encoder && encoder->submit(PerfSubmitReason::MbxFlush);
-            if (!encoder || !encoder->finish(PerfSubmitReason::MbxFinish))
+            if (!encoder ||
+                (!finish_observed && !encoder->finish(PerfSubmitReason::MbxFinish)))
                 return false;
             return renderer && renderer->release(retired);
         }
@@ -171,16 +173,28 @@ void Mbx2dHle::await_submission(UserlandHleCall& call,
                 plan->retired.swap(retired_client_host_sources_);
             plan->prepared = true;
         }
+        SubmissionBackend backend { host_graphics_, renderer_lifetime_, command_encoder_ };
+        std::function<bool()> prepare_assist;
+        // Bound work on the serial owner. Bulk retirement and teardown
+        // always stay on the worker, even when their fence is signaled.
+        if (plan->kind == SubmissionKind::Finish && plan->retired.size() <= 2 &&
+            backend.encoder && GlesCopyAssist::available()) {
+            prepare_assist = [backend, plan] {
+                // Only the exclusive owner can complete the fence here. The
+                // same queued command still retires every selected surface.
+                plan->finish_observed = backend.encoder->try_finish();
+                return plan->finish_observed;
+            };
+        }
         result = enqueue_gles_host_work(
             0,
-            [backend = SubmissionBackend {
-                 host_graphics_, renderer_lifetime_, command_encoder_ },
-                plan, finish_gpu](DisplayFrame&) {
-                const auto complete = backend.execute(finish_gpu, plan->retired);
+            [backend = std::move(backend), plan, finish_gpu](DisplayFrame&) {
+                const auto complete = backend.execute(
+                    finish_gpu, plan->finish_observed, plan->retired);
                 plan->retired_completed = complete;
                 return complete;
             },
-            plan->bytes);
+            plan->bytes, std::move(prepare_assist));
     } catch (...) {
         lease->consume();
         call.set_return(mbx2d_abi::failure);

@@ -231,7 +231,8 @@ namespace {
 
         void wake_worker() { available_.notify_one(); }
 
-        bool assist_copy(std::uint64_t sequence)
+        bool assist_copy(std::uint64_t sequence,
+            const std::function<bool()>& prepare)
         {
             Command command;
             {
@@ -241,6 +242,22 @@ namespace {
                     commands_.front().sequence != sequence)
                     return false;
                 assisting_ = true;
+            }
+            // Keep the command at the front until preparation succeeds.
+            // The worker cannot claim it, and no driver call holds the queue
+            // mutex. Later admissions keep their ordinary sequence numbers.
+            bool ready = false;
+            try {
+                ready = prepare();
+            } catch (...) {
+                // A failed probe leaves the full job for the worker.
+            }
+            {
+                std::lock_guard lock { credits_->mutex };
+                if (!ready) {
+                    assisting_ = false;
+                    return false;
+                }
                 command = std::move(commands_.front());
                 commands_.pop_front();
             }
@@ -774,13 +791,29 @@ void GlesCopyAssist::run(std::uint64_t sequence)
         return;
     if (sequence == copy.sequence) {
         try {
-            if (copy.can_assist() && copy.executor->assist_copy(sequence))
+            if (copy.executor->assist_copy(sequence, copy.can_assist))
                 return;
         } catch (...) {
             // A scheduling probe failure must not strand the admitted copy.
         }
     }
     copy.executor->wake_worker();
+}
+
+std::shared_ptr<GlesWorkResult> enqueue_gles_host_work(std::size_t bytes,
+    std::function<bool(DisplayFrame&)> execute, std::size_t command_bytes,
+    std::function<bool()> prepare_assist)
+{
+    if (!prepare_assist || !GlesCopyAssist::available())
+        return enqueue_gles_host_work(bytes, std::move(execute), command_bytes);
+    auto executor = shared_executor();
+    bool deferred = false;
+    auto result = executor->submit_host(bytes, std::move(execute),
+        command_bytes, {}, {}, {}, &deferred);
+    if (deferred)
+        pending_copy = { std::move(executor), result->sequence(),
+            std::move(prepare_assist) };
+    return result;
 }
 
 std::shared_ptr<GlesWorkResult> enqueue_gles_surface_write(

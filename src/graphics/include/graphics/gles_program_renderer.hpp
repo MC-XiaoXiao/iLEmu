@@ -160,6 +160,11 @@ template <typename Value> struct GlesValueResult {
 [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_gles_host_work(
     std::size_t result_bytes, std::function<bool(DisplayFrame&)> execute,
     std::size_t command_bytes = 0);
+// The serial owner may prepare this job only while it has exclusive
+// ownership of the FIFO head. A decline leaves the command intact.
+[[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_gles_host_work(
+    std::size_t result_bytes, std::function<bool(DisplayFrame&)> execute,
+    std::size_t command_bytes, std::function<bool()> prepare_assist);
 // Register the exact writer before publishing its command to the same FIFO.
 // The callback owns native lifetimes and publishes actual pixel generations.
 [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_gles_surface_write(
@@ -169,7 +174,7 @@ template <typename Value> struct GlesValueResult {
     std::function<bool()> can_assist = { });
 
 // A serial execution owner may help an idle render worker with its own
-// queued copy. Leaving the turn always returns outstanding work to the FIFO.
+// queued copy or finish. Leaving the turn returns pending work to the FIFO.
 class GlesCopyAssist {
 public:
     explicit GlesCopyAssist(bool enable);

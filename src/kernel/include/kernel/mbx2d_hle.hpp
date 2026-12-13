@@ -71,6 +71,7 @@ private:
         std::uint32_t surface_id { }, width { }, height { };
         bool has_destination { }, framebuffer { }, prepared { }, accepted { };
         bool retired_completed { };
+        bool finish_observed { };
         bool context_api { };
     };
     void submit(UserlandHleCall& call, SubmissionKind kind,

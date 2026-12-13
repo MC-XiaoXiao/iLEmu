@@ -1198,6 +1198,21 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return renderer_.finish_commands(reason);
         }
 
+        bool try_finish() override
+        {
+            std::unique_lock lock { renderer_.mutex_, std::try_to_lock };
+            if (!lock || renderer_.command_recording_ ||
+                !renderer_.retired_resources_.empty())
+                return false;
+            // The mutex keeps the exact queue boundary stable for this poll.
+            const auto& fence = renderer_.last_submission_;
+            if (fence && fence->wait(0) != VK_SUCCESS)
+                return false;
+            renderer_.last_failure_reason_.store(
+                PerfFallbackReason::None, std::memory_order_relaxed);
+            return true;
+        }
+
     private:
         VulkanGlesRenderer& renderer_;
     };
