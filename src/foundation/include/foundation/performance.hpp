@@ -499,11 +499,6 @@ public:
         std::uint64_t fast_link_misses, std::uint64_t stable_table_probes,
         std::uint64_t stable_table_collisions, std::uint64_t rsb_hits,
         std::uint64_t rsb_misses);
-    // Compatibility overload for callers built against the former mixed
-    // dispatch counter API. It does not affect the new separate counters.
-    void record_jit_dispatch(std::uint64_t stable_link_hits,
-        std::uint64_t stable_link_misses, std::uint64_t rsb_hits,
-        std::uint64_t rsb_misses);
     void record_jit_host_yield(std::uint64_t checks, bool yielded);
     void record_jit_host_slice_budget(std::uint64_t nanoseconds);
     void record_jit_demand_artifact_probe(bool hit);
@@ -559,8 +554,6 @@ public:
         std::uint32_t thread,
         std::chrono::steady_clock::time_point executed_at =
             std::chrono::steady_clock::now());
-    // Temporary frame-hitch timeline probes. Remove these together with the
-    // ordered display diagnostics once the exit/unlock stall is localized.
     void record_diagnostic_display_dequeue(std::uint64_t frame_sequence,
         std::chrono::steady_clock::time_point dequeued_at);
     void record_diagnostic_native_queue(std::uint64_t frame_sequence,
@@ -573,7 +566,6 @@ public:
     void record_display_vsync_budget(
         std::uint64_t original_ticks, std::uint64_t limited_ticks);
     void record_display_queue_depth(std::uint64_t depth);
-    void record_display_queue_wait(std::uint64_t nanoseconds, bool timed_out);
     void record_sdl_idle_wait();
     void record_native_present_attempt();
     void record_native_present_mailbox_coalesced();
@@ -798,7 +790,6 @@ private:
         vsync_timelines_;
     std::mutex present_timeline_mutex_;
     std::atomic<bool> display_window_active_ { false };
-    mutable std::mutex display_window_mutex_;
     PerformanceSnapshot display_window_snapshot_;
     std::array<DisplayWindowLatencyHistogram, perf_latency_kind_count>
         display_window_latencies_ { };

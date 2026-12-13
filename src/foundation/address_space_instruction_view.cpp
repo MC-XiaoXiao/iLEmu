@@ -45,11 +45,7 @@ AddressSpace::ImmutableExecutablePage::backing_identity(
             return std::nullopt;
         }
     }
-    const auto result = *identity;
-    if (memory.executable_content_generation() != generation ||
-        backing->shared_write_tracking_enabled())
-        return std::nullopt;
-    return result;
+    return identity;
 }
 
 std::optional<AddressSpace::ImmutableExecutablePage>

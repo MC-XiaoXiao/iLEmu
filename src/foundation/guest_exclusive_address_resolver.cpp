@@ -65,22 +65,18 @@ void GuestExclusiveAddressResolver::unbind(std::size_t processor_base,
 Dynarmic::VAddr GuestExclusiveAddressResolver::resolve(
     std::size_t processor_id, Dynarmic::VAddr address) const noexcept
 {
-    try {
-        const std::shared_lock lock { mutex_ };
-        const auto next = std::upper_bound(bindings_.begin(), bindings_.end(),
-            processor_id, [](std::size_t processor, const Binding& binding) {
-                return processor < binding.begin;
-            });
-        if (next == bindings_.begin())
-            return address;
-        const auto binding = std::prev(next);
-        if (processor_id >= binding->end || binding->memory == nullptr)
-            return address;
-        return binding->memory->exclusive_reservation_key(
-            static_cast<std::uint32_t>(address));
-    } catch (...) {
+    const std::shared_lock lock { mutex_ };
+    const auto next = std::upper_bound(bindings_.begin(), bindings_.end(),
+        processor_id, [](std::size_t processor, const Binding& binding) {
+            return processor < binding.begin;
+        });
+    if (next == bindings_.begin())
         return address;
-    }
+    const auto binding = std::prev(next);
+    if (processor_id >= binding->end || binding->memory == nullptr)
+        return address;
+    return binding->memory->exclusive_reservation_key(
+        static_cast<std::uint32_t>(address));
 }
 
 Dynarmic::VAddr GuestExclusiveAddressResolver::resolve_callback(
