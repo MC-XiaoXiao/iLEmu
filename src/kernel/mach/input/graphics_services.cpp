@@ -1524,6 +1524,48 @@ std::optional<std::uint32_t> event_type(std::span<const std::byte> message)
     return read_word(message, event_type_offset);
 }
 
+bool forwarded_touch_locked(const KernelSharedState& state,
+    const KernelSharedState::MachMessage& message,
+    std::uint32_t destination, std::uint32_t receiver)
+{
+    constexpr std::uint32_t hand_event = 3001;
+    if (!destination || destination != state.active_application_event_object ||
+        state.application_touch_suspended || !message.sender_pid ||
+        message.sender_pid == receiver || message.graphics_input_sequence != 0U ||
+        event_type(message.bytes) != hand_event)
+        return false;
+
+    const auto route = state.application_event_objects_by_process.find(receiver);
+    const auto service = state.bootstrap_service_objects.find(
+        std::string { system_event_service });
+    if (route == state.application_event_objects_by_process.end() ||
+        route->second != destination ||
+        service == state.bootstrap_service_objects.end() ||
+        !object_owned_by_process_locked(state, destination, receiver) ||
+        !object_owned_by_process_locked(state, service->second, message.sender_pid))
+        return false;
+
+    const auto sender = state.processes.find(message.sender_pid);
+    const auto application = state.processes.find(receiver);
+    if (sender == state.processes.end() || sender->second.exited ||
+        application == state.processes.end() || application->second.exited)
+        return false;
+
+    // The hand record must contain at least one complete path. The receiver's
+    // detected ABI determines the sizes of all three variable wire layouts.
+    constexpr auto header = darwin::mig_wire::message_header_size;
+    const auto& abi = GraphicsServicesInputAbi::for_abi(
+        application->second.graphics_input_abi);
+    const auto base = header + abi.event_record_size;
+    if (!abi.path_info_size ||
+        message.bytes.size() < base + abi.hand_info_size + abi.path_info_size ||
+        read_word(message.bytes, darwin::mig_wire::header_size_offset) != message.bytes.size())
+        return false;
+    const auto info_size = message.bytes.size() - base;
+    return info_size == read_word(message.bytes, header + abi.record_info_size_offset) &&
+           (info_size - abi.hand_info_size) % abi.path_info_size == 0;
+}
+
 void record_bootstrap_lookup_locked(KernelSharedState& state,
     std::uint32_t reply_object, std::string_view service_name,
     std::uint32_t requester_process_id)

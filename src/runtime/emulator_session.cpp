@@ -3879,7 +3879,8 @@ void EmulatorSession::run()
                             completed_display_graphics = std::pair {
                                 thread, display.inflight_callback->second };
                     }
-                    if (made_runnable && delivered_input) {
+                    if (made_runnable && delivered_input &&
+                        (native_a32 || delivered_input->physical_sequence)) {
                         // A just-delivered input event is a generic interactive
                         // wakeup, not a process-specific priority. Let its
                         // receiver run once before ordinary runnable
@@ -3888,8 +3889,9 @@ void EmulatorSession::run()
                         // alter Guest priority, quantum, wait/wake state, or
                         // clocks.
                         input_preferred_thread = thread;
-                        performance_counters().record_diagnostic_input_runnable(
-                            *delivered_input, thread.process, thread.thread);
+                        if (const auto sequence = delivered_input->physical_sequence)
+                            performance_counters().record_diagnostic_input_runnable(
+                                *sequence, thread.process, thread.thread);
                     }
                 }
             }

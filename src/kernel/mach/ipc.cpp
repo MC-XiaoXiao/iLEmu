@@ -1031,6 +1031,10 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
     const auto delivered_input_sequence =
         pending_message.graphics_input_sequence;
     const auto delivered_input_kind = pending_message.graphics_input_kind;
+    const bool forwarded_touch = waking_blocked_receiver &&
+        delivered_graphics_event_type &&
+        graphics_services_input::forwarded_touch_locked(
+            *shared_state_, pending_message, queued_port, process_.pid);
     const auto delivered_destination_send_object =
         pending_message.destination_send_object;
     const auto delivered_destination_send_once_object =
@@ -1122,7 +1126,7 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                 static_cast<std::uint32_t>(receive.processor), entered_at);
             if (waking_blocked_receiver) {
                 last_delivered_graphics_inputs_[receive.processor] =
-                    delivered_input_sequence;
+                    GraphicsInputWake { delivered_input_sequence };
             } else {
                 // The receive found a message while this thread was already
                 // executing. It has no later Waiting -> Runnable transition;
@@ -1136,6 +1140,8 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
                     static_cast<std::uint32_t>(receive.processor), entered_at);
             }
         }
+        if (forwarded_touch)
+            last_delivered_graphics_inputs_[receive.processor] = GraphicsInputWake {};
         if (delivered_graphics_event_type) {
             const auto pending_before = shared_state_->pending_application_launch_touch_sequence;
             const auto foreground_before = shared_state_->foreground_application_attempt_process_id;

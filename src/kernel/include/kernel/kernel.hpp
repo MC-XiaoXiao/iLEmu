@@ -607,10 +607,12 @@ public:
     {
         return shared_state_->mach_queue_generation_snapshot();
     }
-    // Returns the graphics input sequence delivered while waking this guest
-    // thread. The scheduler consumes it immediately to record runnable/dispatch
-    // latency without assigning meaning to unrelated wakeups.
-    [[nodiscard]] std::optional<std::uint64_t>
+    // The wake is consumed once. Only host-tagged events carry a physical
+    // sequence for latency attribution. A firmware relay has none.
+    struct GraphicsInputWake {
+        std::optional<std::uint64_t> physical_sequence;
+    };
+    [[nodiscard]] std::optional<GraphicsInputWake>
     take_last_delivered_graphics_input(std::size_t processor);
     // Native physical-input callbacks remain interactive through their guest
     // continuations; periodic sensor samples do not carry this preference.
@@ -1455,7 +1457,7 @@ private:
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
     std::map<std::size_t, PendingMachSend> pending_mach_sends_;
     std::map<std::size_t, PendingMachReceive> pending_mach_receives_;
-    std::map<std::size_t, std::uint64_t> last_delivered_graphics_inputs_;
+    std::map<std::size_t, GraphicsInputWake> last_delivered_graphics_inputs_;
     std::map<std::size_t, PendingKevent> pending_kevents_;
     std::map<std::size_t, PendingRecvmsg> pending_recvmsgs_;
     std::map<std::size_t, PendingSocketRead> pending_socket_reads_;

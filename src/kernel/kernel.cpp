@@ -2791,16 +2791,16 @@ bool CompatibilityKernel::pending_io_requires_host_poll_locked(
     return false;
 }
 
-std::optional<std::uint64_t>
+std::optional<CompatibilityKernel::GraphicsInputWake>
 CompatibilityKernel::take_last_delivered_graphics_input(std::size_t processor)
 {
     std::lock_guard lock { mutex_ };
     const auto found = last_delivered_graphics_inputs_.find(processor);
     if (found == last_delivered_graphics_inputs_.end())
         return std::nullopt;
-    const auto sequence = found->second;
+    const auto wake = found->second;
     last_delivered_graphics_inputs_.erase(found);
-    return sequence;
+    return wake;
 }
 
 void CompatibilityKernel::complete_timer(Cpu& cpu, const PendingTimer& pending,
