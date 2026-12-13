@@ -267,6 +267,11 @@ public:
     void restore_thread_state(CpuThreadState state);
     void set_svc_handler(SvcHandler handler);
     void set_svc_dispatch_mode(SvcDispatchMode mode);
+    // Valid only inside the immediate SVC callback. Charge completions
+    // before the next kernel entry, including on a fault or preemption.
+    [[nodiscard]] bool accepts_svc_copyout() const { return copyout_offer_ != nullptr; }
+    void offer_svc_copyout(std::uint32_t value,
+        std::function<void(std::uint32_t)> charge);
     void set_parallel_memory_allowed(bool enabled) { parallel_memory_allowed_ = enabled; }
     void set_memory_write_watchpoint(
         std::uint32_t address, MemoryWriteHandler handler);
@@ -298,6 +303,8 @@ private:
     std::optional<std::size_t> last_native_execution_slot_;
     JitExecutor* active_executor_ { };
     IndependentCpuExecutor* active_independent_executor_ { };
+    struct CopyoutOffer;
+    CopyoutOffer* copyout_offer_ { };
     SvcHandler svc_handler_;
     MemoryWriteHandler memory_write_handler_;
     SvcDispatchMode svc_dispatch_mode_ { SvcDispatchMode::Immediate };

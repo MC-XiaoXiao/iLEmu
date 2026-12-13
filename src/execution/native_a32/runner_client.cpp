@@ -373,6 +373,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         stream_run_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_RUN_REPLY) != 0;
         stream_push_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_PUSH_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
+        svc_copyout_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_COPYOUT) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
         host_load_layout_supported_ = (hello.capabilities & ILEMU_A32_CAP_HOST_LOAD_LAYOUT) != 0;
@@ -819,7 +820,7 @@ void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
 }
 
 RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::uint32_t timeout_ms,
-    const std::optional<InlineRequest>& inline_request, Repair* repair)
+    const std::optional<InlineRequest>& inline_request, Repair* repair, SvcCopyout* copyout)
 {
 #if defined(__ANDROID__)
     if (exchange_ && !exchange_active_) {
@@ -852,16 +853,24 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     }
 
     const std::size_t previous_count = inline_request ? inline_request->previous_count : 0;
-    const bool batch_inline = inline_batch_limit_ != 0 && inline_request.has_value();
+    const bool repeat = copyout && svc_copyout_supported_ && !repair && !previous_count &&
+        thread.registers[15] == copyout->next_pc && thread.registers[12] == copyout->number &&
+        thread.registers[1] == 0 && thread.registers[2] == copyout->destination &&
+        ((thread.cpsr & 0x20U) != 0) == copyout->thumb;
+    const bool batch_inline = !repeat && inline_batch_limit_ != 0 && inline_request.has_value();
     if (previous_count > ILEMU_A32_MAX_INLINE_PAGES_V2 ||
         (batch_inline && previous_count > inline_batch_limit_))
         throw std::length_error("native-a32 inline pending pages exceed capacity");
-    const bool single_inline = !batch_inline && inline_page_supported_ && inline_request &&
+    const bool single_inline = !repeat && !batch_inline && inline_page_supported_ && inline_request &&
         inline_request->all_eligible && previous_count <= 1;
     std::uint32_t opcode = ILEMU_A32_RUN_GUARDED;
     auto body = bytes_of(request);
     IlemuA32InlineRunRequest single_request;
-    if (batch_inline) {
+    if (repeat) {
+        opcode = ILEMU_A32_RUN_SVC_COPYOUT;
+        command_body.previous_pages[0] = copyout->value;
+        body = bytes_of(command_body).first(sizeof(request) + sizeof(copyout->value));
+    } else if (batch_inline) {
         opcode = inline_batch_limit_ == ILEMU_A32_MAX_INLINE_PAGES_V2
             ? ILEMU_A32_RUN_INLINE_BATCH_V2 : ILEMU_A32_RUN_INLINE_BATCH;
         std::copy_n(inline_request->previous_pages.begin(), previous_count, command_body.previous_pages);
@@ -899,9 +908,10 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     static_assert(offsetof(RunOutcome, dirty_pages) == result_size);
     static_assert(sizeof(InlinePage) == sizeof(IlemuA32InlineDirtyPage));
     static_assert(offsetof(InlinePage, bytes) == offsetof(IlemuA32InlineDirtyPage, bytes));
-    if (header.payload_size < result_size)
+    const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;
+    if (header.payload_size < result_size + count_bytes)
         protocol_error("returned an invalid guarded run reply size");
-    const auto tail_size = header.payload_size - result_size;
+    const auto tail_size = header.payload_size - result_size - count_bytes;
     const std::size_t inline_count = (single_inline || batch_inline) ? tail_size / sizeof(InlinePage) : 0;
     const auto address_bytes = tail_size - inline_count * sizeof(InlinePage);
     if (inline_count > (batch_inline ? inline_batch_limit_ : 1U) ||
@@ -910,6 +920,13 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
 
     receive_bytes(writable_bytes_of(outcome).first(result_size + address_bytes), deadline);
     outcome.dirty_count = address_bytes / sizeof(std::uint32_t);
+    if (repeat) {
+        std::uint32_t count;
+        receive_bytes(writable_bytes_of(count), deadline);
+        if (count > ILEMU_A32_MAX_SVC_COPYOUTS)
+            protocol_error("returned an invalid SVC copyout count");
+        copyout->completed = count;
+    }
     if (inline_count) {
         if (outcome.result.reason != ILEMU_A32_SVC && outcome.result.reason != ILEMU_A32_TIMEOUT)
             protocol_error("returned inline dirty pages on a nonterminal stop");

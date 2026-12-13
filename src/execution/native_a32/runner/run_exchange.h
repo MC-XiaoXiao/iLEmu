@@ -43,6 +43,7 @@ static inline uint8_t *request_payload(IlemuA32RunExchange *frames, size_t size)
 static inline bool is_run_frame(uint32_t opcode)
 {
     return opcode == ILEMU_A32_RUN || opcode == ILEMU_A32_RUN_GUARDED ||
+        opcode == ILEMU_A32_RUN_SVC_COPYOUT ||
         opcode == ILEMU_A32_RUN_INLINE || opcode == ILEMU_A32_RUN_INLINE_BATCH ||
         opcode == ILEMU_A32_RUN_INLINE_BATCH_V2 || opcode == ILEMU_A32_RUN_AFTER_REPAIR;
 }

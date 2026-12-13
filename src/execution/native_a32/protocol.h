@@ -28,6 +28,7 @@
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
+#define ILEMU_A32_MAX_SVC_COPYOUTS UINT32_C(32)
 #define ILEMU_A32_MAX_INLINE_PAGES UINT32_C(8)
 #define ILEMU_A32_MAX_INLINE_PAGES_V2 UINT32_C(32)
 
@@ -54,6 +55,7 @@ enum {
     ILEMU_A32_FIND_ANYWHERE_RANGE = 22,
     ILEMU_A32_HOST_LOAD_LAYOUT = 23,
     ILEMU_A32_BEGIN_EXCHANGE = 24,
+    ILEMU_A32_RUN_SVC_COPYOUT = 25,
 };
 
 enum {
@@ -86,6 +88,7 @@ enum {
     ILEMU_A32_CAP_STREAM_RUN_REPLY = 262144,
     /* A standalone streamed PUSH may acknowledge through the reply slot. */
     ILEMU_A32_CAP_STREAM_PUSH_REPLY = 524288,
+    ILEMU_A32_CAP_RUN_SVC_COPYOUT = 1048576,
 };
 
 enum {
@@ -252,6 +255,12 @@ typedef struct {
  * IlemuA32RunResult, followed by up to MAX_DIRTY_PAGES aligned uint32_t
  * addresses. These are newly promoted pages, which stay writable until
  * PROTECT or UNMAP. The payload size determines the number of addresses.
+ *
+ * RUN_SVC_COPYOUT appends a single uint32_t to IlemuA32RunRequest.
+ * For repeated SVC #0x80 with the entry PC, instruction mode, r12, null
+ * r1 and the same r2, copy this word to the private destination, return
+ * r0 = 0 and clear carry. The RUN_GUARDED reply appends a uint32_t count
+ * after the promoted addresses. No offer survives this RUN.
  *
  * RUN_INLINE uses IlemuA32InlineRunRequest and the same result layout. A
  * successful SVC or TIMEOUT may append one IlemuA32InlineDirtyPage after the

@@ -3,6 +3,7 @@
 
 #include "execution/arm_state.hpp"
 #include "execution/native_memory.hpp"
+#include "execution/run.hpp"
 #include "protocol.h"
 
 #include <array>
@@ -132,7 +133,8 @@ public:
     std::exception_ptr pull_and_protect_pages(std::span<const PageRearm> pages,
         const PageCommit& commit);
     RunOutcome run(const CpuThreadState&, std::uint32_t timeout_ms,
-        const std::optional<InlineRequest>& = std::nullopt, Repair* = nullptr);
+        const std::optional<InlineRequest>& = std::nullopt, Repair* = nullptr,
+        SvcCopyout* copyout = nullptr);
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -184,6 +186,7 @@ private:
     const std::atomic_bool* start_cancelled_ = nullptr;
     const RunnerStartupControl* startup_ = nullptr;
     bool write_guards_ = false;
+    bool svc_copyout_supported_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;
     bool host_load_layout_supported_ {};

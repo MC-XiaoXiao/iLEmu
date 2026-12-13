@@ -71,12 +71,14 @@ static struct {
             uint32_t previous_page;
         } single;
         uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES_V2];
+        uint32_t copyout_value;
     } inline_data;
 } run_request;
 _Static_assert(sizeof(run_request) == sizeof(IlemuA32InlineBatchRequestV2), "inline batch request layout");
 struct RunOutput {
     IlemuA32RunResult result;
-    uint32_t dirty_pages[ILEMU_A32_MAX_DIRTY_PAGES];
+    // The optional count follows the last promoted address.
+    uint32_t dirty_pages[ILEMU_A32_MAX_DIRTY_PAGES + 1];
 };
 static struct RunOutput run_output;
 _Static_assert(offsetof(struct RunOutput, dirty_pages) == sizeof(IlemuA32RunResult),
@@ -85,6 +87,8 @@ static mcontext_t host_context;
 static uint64_t host_signal_mask;
 static unsigned char host_regspace[sizeof(((ucontext_t *)0)->uc_regspace)];
 static volatile sig_atomic_t short_run_opcode;
+static volatile sig_atomic_t copyout_count;
+static volatile sig_atomic_t copyout_enabled;
 static _Alignas(16) unsigned char signal_stack[64 * 1024];
 static uint8_t pages[UINT32_MAX / ILEMU_A32_PAGE_SIZE + 1];
 static uint8_t transfer[ILEMU_A32_MAX_RANGE];
@@ -573,6 +577,37 @@ static bool serve_read_shadow(const siginfo_t *info, mcontext_t *context)
     return true;
 }
 
+static bool serve_svc_copyout(mcontext_t *context)
+{
+    const IlemuA32State *entry = &run_request.run.state;
+    const uint32_t destination = entry->regs[2];
+    if ((uint32_t)copyout_count >= ILEMU_A32_MAX_SVC_COPYOUTS ||
+        context->arm_pc != entry->regs[15] || ((context->arm_cpsr ^ entry->cpsr) & THUMB) ||
+        context->arm_ip != entry->regs[12] || context->arm_r1 || entry->regs[1] ||
+        context->arm_r2 != destination || !destination || (destination & 3U))
+        return false;
+
+    // An aligned word lies wholly in one pinned, unobserved RW/NX page.
+    // Never write mirrors or guarded, shared, or host-owned pages here.
+    if (page_flags(destination) !=
+        (GUEST_MAPPED | GUEST_CANONICAL_PAGE | ILEMU_A32_READ | ILEMU_A32_WRITE))
+        return false;
+    const bool thumb = (entry->cpsr & THUMB) != 0;
+    const uint32_t pc = context->arm_pc - (thumb ? 2U : 4U);
+    if (page_flags(pc) != (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_EXEC))
+        return false;
+    uint32_t instruction = 0;
+    copy_instruction(pc, &instruction, thumb);
+    if (instruction != (thumb ? 0xdf80U : 0xef000080U))
+        return false;
+
+    *(volatile uint32_t *)(uintptr_t)destination = run_request.inline_data.copyout_value;
+    context->arm_r0 = 0;
+    context->arm_cpsr &= ~(1U << 29);
+    ++copyout_count;
+    return true;
+}
+
 static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
 {
     if (signal_number == TIMEOUT_SIGNAL) {
@@ -597,6 +632,9 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
             (promote_guarded_page(info, &context->uc_mcontext) ||
                 serve_read_shadow(info, &context->uc_mcontext)))
             return; // The guest signal frame and TLS are still intact.
+        if (signal_number == SIGSYS && info->si_errno == SECCOMP_GUEST_SVC &&
+            copyout_enabled && serve_svc_copyout(&context->uc_mcontext))
+            return;
         guest_rw = read_tls_user_rw();
     }
     struct VfpContext *vfp = vfp_context(context);
@@ -1306,6 +1344,8 @@ static int repair_run_page(const IlemuA32RunRepair *repair)
 static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *repair)
 {
     const bool single_inline = header->opcode == ILEMU_A32_RUN_INLINE;
+    const bool copyout = header->opcode == ILEMU_A32_RUN_SVC_COPYOUT;
+    const size_t copyout_bytes = copyout ? sizeof(uint32_t) : 0;
     const size_t batch_limit = header->opcode == ILEMU_A32_RUN_INLINE_BATCH_V2
         ? ILEMU_A32_MAX_INLINE_PAGES_V2
         : header->opcode == ILEMU_A32_RUN_INLINE_BATCH ? ILEMU_A32_MAX_INLINE_PAGES : 0;
@@ -1316,7 +1356,8 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
             previous_bytes / sizeof(uint32_t) > batch_limit ||
             previous_bytes % sizeof(uint32_t) != 0)
             finish(1);
-    } else if (request_size != (single_inline ? sizeof(IlemuA32InlineRunRequest) : sizeof(run_request.run))) {
+    } else if (request_size != (single_inline ? sizeof(IlemuA32InlineRunRequest)
+                                                : sizeof(run_request.run) + copyout_bytes)) {
         finish(1);
     }
     if (!read_all(&run_request, request_size))
@@ -1358,10 +1399,14 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
         run_output.result.fault_address = pc;
         run_output.result.signal_number = SIGSEGV;
         run_output.result.fault_access = ILEMU_A32_ACCESS_EXEC;
-        reply(header->opcode, 0, &run_output.result, sizeof(run_output.result));
+        if (copyout)
+            run_output.dirty_pages[0] = 0;
+        reply(header->opcode, 0, &run_output, sizeof(run_output.result) + copyout_bytes);
         return;
     }
 
+    copyout_count = 0;
+    copyout_enabled = copyout;
     run_error = 0;
     short_run_opcode = exchange_active && request_size == sizeof(run_request.run)
         ? (sig_atomic_t)header->opcode : 0;
@@ -1370,6 +1415,7 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
     int error = request_entry();
     if (!error)
         error = run_error;
+    copyout_enabled = false;
     if (phase == REPLIED) {
         phase = IDLE;
         return;
@@ -1380,7 +1426,10 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
         error = EIO;
     phase = IDLE;
 
-    const uint32_t size = sizeof(run_output.result) + (uint32_t)dirty_count * sizeof(uint32_t);
+    if (copyout)
+        run_output.dirty_pages[dirty_count] = (uint32_t)copyout_count;
+    const uint32_t size = sizeof(run_output.result) +
+        (uint32_t)dirty_count * sizeof(uint32_t) + copyout_bytes;
     if (!error && batch_limit) {
         uint32_t bases[ILEMU_A32_MAX_INLINE_PAGES_V2];
         const size_t count = inline_batch_to_publish(bases, previous_count, batch_limit);
@@ -1646,7 +1695,7 @@ int main(void)
     const IlemuA32Hello hello = {
         ILEMU_A32_PAGE_SIZE,
         ILEMU_A32_CAP_VFP | ILEMU_A32_CAP_TLS | ILEMU_A32_CAP_SVC |
-            ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS |
+            ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS | ILEMU_A32_CAP_RUN_SVC_COPYOUT |
             ILEMU_A32_CAP_INLINE_DIRTY_PAGE | ILEMU_A32_CAP_RESET_IMAGE |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 | ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE |
@@ -1684,6 +1733,7 @@ int main(void)
             handle_range(&header);
             break;
         case ILEMU_A32_RUN:
+        case ILEMU_A32_RUN_SVC_COPYOUT:
         case ILEMU_A32_RUN_GUARDED:
         case ILEMU_A32_RUN_INLINE:
         case ILEMU_A32_RUN_INLINE_BATCH:

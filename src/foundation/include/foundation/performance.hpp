@@ -520,7 +520,7 @@ public:
     void record_scheduler_quantum_expiry();
     void record_translation_block();
     void record_cpu_execution(std::uint64_t ticks);
-    void record_svc();
+    void record_svc(std::uint32_t count = 1);
     void record_page_miss();
     void record_page_fault();
     void record_draw();

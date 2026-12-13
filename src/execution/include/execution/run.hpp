@@ -54,6 +54,18 @@ public:
     virtual ~TranslationObserver() = default;
     virtual void translation_completed(std::uint64_t nanoseconds) noexcept = 0;
 };
+// An immediate SVC handler may authorize repeated, identical word
+// copyouts during the next Run only. The backend may decline. A completed
+// copyout has the same r0, r1 and carry result as the original successful
+// SVC #0x80 with a null input (r1) and a word output (r2).
+struct SvcCopyout {
+    std::uint32_t next_pc;
+    std::uint32_t number;
+    std::uint32_t destination;
+    std::uint32_t value;
+    bool thumb;
+    std::uint32_t completed = 0;
+};
 struct RunRequest {
     std::uint64_t tick_budget;
     ExecutionMode mode = ExecutionMode::Run;
@@ -64,6 +76,7 @@ struct RunRequest {
     bool stop_at_control_flow = false;
     // Owner metadata. Never transferred to Guest state or runner protocol.
     std::uint64_t guest_thread_incarnation = 0;
+    SvcCopyout* svc_copyout = nullptr;
 };
 struct RunResult {
     StopReason reason = StopReason::None;

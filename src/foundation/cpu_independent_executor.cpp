@@ -29,6 +29,24 @@ namespace {
     };
 }
 using execution::StopReason;
+
+struct Cpu::CopyoutOffer {
+    execution::SvcCopyout request {};
+    std::function<void(std::uint32_t)> charge;
+};
+
+void Cpu::offer_svc_copyout(std::uint32_t value,
+    std::function<void(std::uint32_t)> charge)
+{
+    if (!copyout_offer_ || !charge)
+        return;
+    const auto& regs = state_.registers;
+    copyout_offer_->request = {
+        regs[15], regs[12], regs[2], value, (state_.cpsr & 0x20U) != 0
+    };
+    copyout_offer_->charge = std::move(charge);
+}
+
 IndependentCpuExecutor::IndependentCpuExecutor(AddressSpace& memory,
     const ArmCpuModel& model, execution::ExecutorFactory factory,
     std::size_t cache_bytes)
@@ -140,6 +158,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
         Cpu*& owner;
         ~Detach()
         {
+            cpu.copyout_offer_ = nullptr;
             cpu.active_independent_executor_ = nullptr;
             owner = nullptr;
         }
@@ -178,6 +197,9 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
     TranslationMetrics metrics { process_id };
     auto* observer = performance_counters().enabled() ? &metrics : nullptr;
     std::uint64_t execution_ns = 0;
+    Cpu::CopyoutOffer offer;
+    const bool allow_copyout = !single_step && !cpu.guest_debugging_enabled() &&
+        !backend_write_observer_ && !performance_counters().cpu_source_diagnostics_enabled();
     for (;;) {
         if (callback_fault_) {
             result.fault = callback_fault_;
@@ -195,11 +217,20 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                                     : execution::ExecutionMode::Run,
                 .deadline = deadline, .translation_observer = observer,
                 .block_end_pc = std::nullopt,
-                .guest_thread_incarnation = cpu.independent_thread_incarnation_ });
+                .guest_thread_incarnation = cpu.independent_thread_incarnation_,
+                .svc_copyout = offer.charge ? &offer.request : nullptr });
         execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)
                 .count());
+        if (offer.charge) {
+            if (const auto count = offer.request.completed) {
+                offer.charge(count);
+                result.svc_calls += count;
+                performance_counters().record_svc(count);
+            }
+            offer.charge = nullptr;
+        }
         if (run.ticks_consumed > UINT64_MAX - result.ticks_consumed)
             throw std::overflow_error("CPU execution tick count overflow");
         result.ticks_consumed += run.ticks_consumed;
@@ -274,7 +305,10 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                     result.reason | Dynarmic::HaltReason::UserDefined2;
                 break;
             }
+            if (allow_copyout && *run.svc == 0x80U)
+                cpu.copyout_offer_ = &offer;
             cpu.svc_handler_(cpu, *run.svc);
+            cpu.copyout_offer_ = nullptr;
             if (!result.host_yielded && cooperative && !single_step &&
                 cpu.requested_halt_reason_ == Dynarmic::HaltReason { } &&
                 !callback_fault_ &&

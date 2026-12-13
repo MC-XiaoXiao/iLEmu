@@ -12,6 +12,7 @@
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/darwin_signal_context.hpp"
+#include "kernel/task_syscall_counters.hpp"
 #include "../../mach/support.hpp"
 #include <algorithm>
 #include <bit>
@@ -64,8 +65,20 @@ void CompatibilityKernel::dispatch_bsd_signal_mask(Cpu& cpu, std::uint32_t numbe
         }
     }
     // kern_sig.c deliberately ignores copyout failure for both mask calls.
-    if (registers[2] != 0)
-        static_cast<void>(memory_.write32(registers[2], previous));
+    const bool copied = registers[2] != 0 && memory_.write32(registers[2], previous);
+    // The mask cannot change between direct read-only calls on the serial
+    // CPU. Any intervening trap, scheduler return or memory assist ends
+    // the offer. Retain ordinary dispatch for pending kernel work.
+    if (copied && cpu.accepts_svc_copyout() && registers[1] == 0 &&
+        (registers[2] & 3U) == 0 && registers[12] == number &&
+        virtual_processor_count_ == 1U && !signal_state_.ready(processor) &&
+        !caught_signal_ready(processor) && pending_thread_aborts_.empty() &&
+        shared_state_->file_io.empty() && !shared_state_->microstackshots.enabled()) {
+        cpu.offer_svc_copyout(previous, [this](std::uint32_t count) {
+            const std::lock_guard lock { mutex_ };
+            task_syscalls_->record_unix(count);
+        });
+    }
     bsd_success(cpu, 0);
     if (broadcast)
         signal_state_.for_each_ready([&](std::size_t target) {
