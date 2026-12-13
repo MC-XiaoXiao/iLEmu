@@ -2029,10 +2029,14 @@ void CompatibilityKernel::pending_event_poll_candidates(
     const auto io_generation = io_event_generation_snapshot_locked();
     if (service_shared_events || !file_rename_effects_.empty())
         service_completed_file_renames();
-    service_file_io();
-    opengles_hle_.service_graphics_completions(!process_.exited);
-    mbx2d_hle_.service_graphics_completions();
-    mobile_framebuffer_hle_.service_graphics_completions();
+    if (!shared_state_->file_io.empty())
+        service_file_io();
+    if (opengles_hle_.has_graphics_work())
+        opengles_hle_.service_graphics_completions(!process_.exited);
+    if (mbx2d_hle_.has_graphics_work())
+        mbx2d_hle_.service_graphics_completions();
+    if (mobile_framebuffer_hle_.has_graphics_work())
+        mobile_framebuffer_hle_.service_graphics_completions();
     // Host scanout has no guest HLE observer. Consume its retained completion
     // at the same serial boundary even when no guest thread is runnable.
     if (!process_.exited && core_surface_hle_.default_scanout_ready()) {
@@ -2050,7 +2054,8 @@ void CompatibilityKernel::pending_event_poll_candidates(
         return *sampled_guest_time;
     };
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Deadline);
-    const auto workqueue_deadline = workqueue_kevent_deadline();
+    const auto workqueue_deadline = kqueues_.empty()
+        ? std::nullopt : workqueue_kevent_deadline();
     const auto workqueue_timer_due =
         workqueue_deadline && guest_time() >= *workqueue_deadline;
     // A Mach message can be enqueued by another task after every workqueue
@@ -2059,9 +2064,9 @@ void CompatibilityKernel::pending_event_poll_candidates(
     // Each filter retains its own wake source. Unrelated IPC need not rescan
     // unchanged I/O filters; timers are independently driven by their deadline.
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Probe);
-    if (workqueue_kevent_redrive_ || workqueue_timer_due ||
-        pending_event_poll_mach_generation_ != mach_generation ||
-        pending_event_poll_io_generation_ != io_generation) {
+    if (!kqueues_.empty() && (workqueue_kevent_redrive_ || workqueue_timer_due ||
+            pending_event_poll_mach_generation_ != mach_generation ||
+            pending_event_poll_io_generation_ != io_generation)) {
         const auto queue = kqueues_.find(darwin::kqueue::workqueue_descriptor);
         const auto io_changed =
             pending_event_poll_io_generation_ != io_generation;
@@ -2114,7 +2119,8 @@ void CompatibilityKernel::pending_event_poll_candidates(
         (mach_changed || io_changed) && !mach_snapshot_current;
     const auto deadline_due = pending_event_poll_deadline_ &&
                               guest_time() >= *pending_event_poll_deadline_;
-    const auto sample_deadline = pending_hid_sample_deadline();
+    const auto sample_deadline = pending_mach_receives_.empty()
+        ? std::nullopt : pending_hid_sample_deadline();
     const auto sample_due = sample_deadline && guest_time() >= *sample_deadline;
     using HostClock = std::chrono::steady_clock;
     constexpr auto no_host_probe = HostClock::time_point::max();
@@ -2158,7 +2164,11 @@ void CompatibilityKernel::pending_event_poll_candidates(
     auto next_host_probe = no_host_probe;
     bool needs_periodic_probe = false;
     bool mach_snapshot_valid = pending_thread_aborts_.empty();
-    const auto guest_now = guest_time();
+    // Untimed waits only inspect readiness. Share one clock sample across
+    // timed waits, including any workqueue or sensor check above.
+    const auto time_for = [&](const std::optional<std::uint64_t>& deadline) {
+        return deadline ? guest_time() : 0;
+    };
     pending_event_mach_dependencies_.clear();
     pending_event_mach_snapshot_receiver_generation_ =
         shared_state_->hid_event_queue.receiver_generation_snapshot();
@@ -2170,6 +2180,13 @@ void CompatibilityKernel::pending_event_poll_candidates(
                 mach_snapshot_valid = false;
             continue;
         }
+        // Sample before probing readiness. A timer expiring during the probe
+        // must either wake now or remain scheduled for the next pass.
+        if (const auto deadline = pending_io_deadline_locked(processor);
+            deadline && *deadline > guest_time() &&
+            (!next_deadline || *deadline < *next_deadline)) {
+            next_deadline = deadline;
+        }
         const auto send = pending_mach_sends_.find(processor);
         const auto receive = pending_mach_receives_.find(processor);
         // HID callbacks enter independently of the Mach queue, but registration
@@ -2178,14 +2195,15 @@ void CompatibilityKernel::pending_event_poll_candidates(
         const auto hid_ready = receive != pending_mach_receives_.end() &&
             receive->second.hid_callback_allowed &&
             hid_event_system_hle_.pending_event_ready(
-                process_.pid, processor, guest_now);
+                process_.pid, processor, time_for(sample_deadline));
         const auto exception_waiting = exception_delivery_.waiting(processor);
         if (caught_signal_ready(processor) ||
             (exception_waiting ? exception_delivery_.ready(*shared_state_, processor) :
-            send != pending_mach_sends_.end() ? send->second.ticket->ready(guest_now) :
+            send != pending_mach_sends_.end() ? send->second.ticket->ready(
+                time_for(send->second.ticket->deadline)) :
             receive != pending_mach_receives_.end()
                 ? hid_ready || mach_receive_poll_required_locked(
-                                      receive->second, guest_now)
+                                      receive->second, time_for(receive->second.deadline))
                 : pending_io_poll_required_locked(processor))) {
             append_processor(processor);
         } else if (mach_snapshot_valid) {
@@ -2205,11 +2223,6 @@ void CompatibilityKernel::pending_event_poll_candidates(
                 mach_snapshot_valid = append_pending_io_mach_dependencies_locked(
                     processor, io_generation);
             }
-        }
-        if (const auto deadline = pending_io_deadline_locked(processor);
-            deadline && *deadline > guest_now &&
-            (!next_deadline || *deadline < *next_deadline)) {
-            next_deadline = deadline;
         }
         // Preserve each wait's actual host deadline across unrelated IPC.
         // Only unclassified waits still need a provisional periodic probe.

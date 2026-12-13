@@ -47,6 +47,10 @@ public:
 
     void reset();
     void inherit_state(const Mbx2dHle& parent, AddressSpace& memory);
+    [[nodiscard]] bool has_graphics_work() const noexcept
+    {
+        return sync_lease_ != nullptr;
+    }
     void service_graphics_completions();
     void cancel_pending_work();
     void retire_thread(std::size_t processor);
