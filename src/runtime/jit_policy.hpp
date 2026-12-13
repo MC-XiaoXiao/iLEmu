@@ -76,9 +76,7 @@ namespace ilemu::runtime_detail {
 
 [[nodiscard]] inline bool jit_profile_saves(JitProfileMode mode) noexcept
 {
-    return mode == JitProfileMode::Adaptive ||
-           mode == JitProfileMode::RecordOnly || mode == JitProfileMode::Idle ||
-           mode == JitProfileMode::Startup;
+    return jit_profile_records(mode);
 }
 
 [[nodiscard]] inline bool jit_profile_precompiles(JitProfileMode mode) noexcept
