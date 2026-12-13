@@ -2403,10 +2403,12 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             return ConnectMethodCodec::write_error(memory, message_address,
                 local_port, message_id, receive_size, decode_error);
         }
+        using Kind = KernelSharedState::IOKitUserClientKind;
+        std::optional<Kind> kind;
         {
             std::lock_guard mach_lock { shared_state.mach_mutex };
-            if (!connection_user_client_kind_locked(
-                    shared_state, remote_object))
+            kind = connection_user_client_kind_locked(shared_state, remote_object);
+            if (!kind)
                 return ConnectMethodCodec::write_error(memory, message_address,
                     local_port, message_id, receive_size,
                     iokit_abi::bad_argument);
@@ -2420,171 +2422,81 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
             return ConnectMethodCodec::write_error(memory, message_address,
                 local_port, message_id, receive_size, iokit_abi::ipc_error);
         }
-        const auto display_result =
-            kernel_iokit::display::dispatch_connect_method(shared_state,
-                process, remote_object, request->selector,
-                std::span<const std::uint64_t> {
-                    request->scalar_input.data(), request->scalar_input_count },
+        const std::span<const std::uint64_t> scalars {
+            request->scalar_input.data(), request->scalar_input_count };
+        ConnectMethodResult result;
+        const auto accept = [&result](auto reply) {
+            if (!reply)
+                return; // Unhandled methods retain the unsupported reply.
+            result.return_code = reply->return_code;
+            if constexpr (requires { reply->scalar_output; })
+                result.scalar_output = std::move(reply->scalar_output);
+            if constexpr (requires { reply->inband_output; })
+                result.inband_output = std::move(reply->inband_output);
+        };
+        const auto dispatch = [&](auto method, auto&... args) {
+            accept(method(args..., remote_object, request->selector, scalars,
                 request->inband_input, request->scalar_output_capacity,
-                request->inband_output_capacity);
-        const auto baseband_result =
-            display_result
-                ? std::optional<kernel_iokit::baseband::MethodResult> { }
-                : kernel_iokit::baseband::dispatch_connect_method(shared_state,
-                      process, remote_object, request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity,
-                      request->inband_output_capacity);
-        const auto audio_result =
-            display_result || baseband_result
-                ? std::optional<kernel_iokit::audio::MethodResult> { }
-                : kernel_iokit::audio::dispatch_connect_method(shared_state,
-                      process, remote_object, request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity,
-                      request->inband_output_capacity);
-        const auto camera_result =
-            display_result || baseband_result || audio_result
-                ? std::optional<kernel_iokit::camera::MethodResult> { }
-                : kernel_iokit::camera::dispatch_connect_method(shared_state,
-                      process, memory, surfaces, remote_object,
-                      request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity);
-        const auto jpeg_result =
-            display_result || baseband_result || audio_result || camera_result
-                ? std::optional<kernel_iokit::jpeg::MethodResult> { }
-                : kernel_iokit::jpeg::dispatch_connect_method(shared_state,
-                      process, memory, surfaces, remote_object,
-                      request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity,
-                      request->inband_output_capacity);
-        const auto mbx_result =
-            display_result || baseband_result || audio_result ||
-                    camera_result || jpeg_result
-                ? std::optional<kernel_iokit::mbx::MethodResult> { }
-                : kernel_iokit::mbx::dispatch_connect_method(memory,
-                      shared_state, process, remote_object, request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity,
-                      request->inband_output_capacity);
-        const auto graphics_result =
-            display_result || baseband_result || audio_result ||
-                    camera_result || jpeg_result || mbx_result
-                ? std::optional<kernel_iokit::graphics::MethodResult> { }
-                : kernel_iokit::graphics::dispatch_connect_method(memory,
-                      shared_state, process, remote_object, request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity,
-                      request->inband_output_capacity);
-        const auto mobile_file_integrity_result =
-            display_result || baseband_result || audio_result ||
-                    camera_result || jpeg_result || mbx_result ||
-                    graphics_result
-                ? std::optional<
-                      kernel_iokit::mobile_file_integrity::MethodResult> { }
-                : kernel_iokit::mobile_file_integrity::dispatch_connect_method(
-                      shared_state, process, remote_object, request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity,
-                      request->inband_output_capacity);
-        const auto apple_key_store_result =
-            display_result || baseband_result || audio_result ||
-                    camera_result || jpeg_result || mbx_result ||
-                    graphics_result || mobile_file_integrity_result
-                ? std::optional<kernel_iokit::keybag::MethodResult> { }
-                : kernel_iokit::keybag::dispatch_connect_method(shared_state,
-                      process, remote_object, request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity,
-                      request->inband_output_capacity);
-        const auto effaceable_storage_result =
-            display_result || baseband_result || audio_result ||
-                    camera_result || jpeg_result || mbx_result ||
-                    graphics_result || mobile_file_integrity_result ||
-                    apple_key_store_result
-                ? std::optional<kernel_iokit::keybag::MethodResult> { }
-                : kernel_iokit::keybag::dispatch_effaceable_storage_connect_method(
-                      shared_state, process, remote_object, request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity,
-                      request->inband_output_capacity);
-        const auto hid_result =
-            display_result || baseband_result || audio_result ||
-                    camera_result || jpeg_result || mbx_result ||
-                    graphics_result || mobile_file_integrity_result ||
-                    apple_key_store_result || effaceable_storage_result
-                ? std::optional<kernel_iokit::hid::MethodResult> { }
-                : kernel_iokit::hid::dispatch_connect_method(shared_state,
-                      process, remote_object, request->selector,
-                      std::span<const std::uint64_t> {
-                          request->scalar_input.data(),
-                          request->scalar_input_count },
-                      request->inband_input, request->scalar_output_capacity,
-                      request->inband_output_capacity);
-        const ConnectMethodResult result =
-            display_result ? ConnectMethodResult { display_result->return_code,
-                std::move(display_result->scalar_output),
-                std::move(display_result->inband_output) }
-            : audio_result ? ConnectMethodResult { audio_result->return_code,
-                  std::move(audio_result->scalar_output),
-                  std::move(audio_result->inband_output) }
-            : baseband_result
-                ? ConnectMethodResult { baseband_result->return_code,
-                      std::move(baseband_result->scalar_output),
-                      std::move(baseband_result->inband_output) }
-            : camera_result ? ConnectMethodResult { camera_result->return_code,
-                  std::move(camera_result->scalar_output), { } }
-            : jpeg_result ? ConnectMethodResult { jpeg_result->return_code, { },
-                  std::move(jpeg_result->inband_output) }
-            : mbx_result  ? ConnectMethodResult { mbx_result->return_code,
-                  std::move(mbx_result->scalar_output),
-                  std::move(mbx_result->inband_output) }
-            : graphics_result
-                ? ConnectMethodResult { graphics_result->return_code,
-                      std::move(graphics_result->scalar_output),
-                      std::move(graphics_result->inband_output) }
-            : mobile_file_integrity_result
-                ? ConnectMethodResult { mobile_file_integrity_result
-                                            ->return_code,
-                      { },
-                      std::move(mobile_file_integrity_result->inband_output) }
-            : apple_key_store_result
-                ? ConnectMethodResult { apple_key_store_result->return_code,
-                      std::move(apple_key_store_result->scalar_output),
-                      std::move(apple_key_store_result->inband_output) }
-            : effaceable_storage_result
-                ? ConnectMethodResult { effaceable_storage_result->return_code,
-                      std::move(effaceable_storage_result->scalar_output),
-                      std::move(effaceable_storage_result->inband_output) }
-            : hid_result
-                ? ConnectMethodResult { hid_result->return_code,
-                      std::move(hid_result->scalar_output),
-                      std::move(hid_result->inband_output) }
-                : ConnectMethodResult { };
+                request->inband_output_capacity));
+        };
+        switch (*kind) {
+        case Kind::None:
+        case Kind::CoreSurface:
+            break;
+        case Kind::Display:
+            dispatch(kernel_iokit::display::dispatch_connect_method,
+                shared_state, process);
+            break;
+        // Baseband and IP appender services also use Generic.
+        case Kind::Generic:
+        case Kind::SerialMultiplexer:
+            dispatch(kernel_iokit::baseband::dispatch_connect_method,
+                shared_state, process);
+            break;
+        case Kind::Audio:
+            dispatch(kernel_iokit::audio::dispatch_connect_method,
+                shared_state, process);
+            break;
+        case Kind::CameraSensor:
+        case Kind::CameraAccelerator:
+            accept(kernel_iokit::camera::dispatch_connect_method(shared_state,
+                process, memory, surfaces, remote_object, request->selector,
+                scalars, request->inband_input, request->scalar_output_capacity));
+            break;
+        case Kind::JpegAccelerator:
+            dispatch(kernel_iokit::jpeg::dispatch_connect_method,
+                shared_state, process, memory, surfaces);
+            break;
+        case Kind::Mbx:
+            dispatch(kernel_iokit::mbx::dispatch_connect_method,
+                memory, shared_state, process);
+            break;
+        case Kind::GraphicsAccelerator:
+            dispatch(kernel_iokit::graphics::dispatch_connect_method,
+                memory, shared_state, process);
+            break;
+        case Kind::MobileFileIntegrity:
+            dispatch(kernel_iokit::mobile_file_integrity::dispatch_connect_method,
+                shared_state, process);
+            break;
+        case Kind::AppleKeyStore:
+            dispatch(kernel_iokit::keybag::dispatch_connect_method,
+                shared_state, process);
+            break;
+        case Kind::AppleEffaceableStorage:
+            dispatch(kernel_iokit::keybag::dispatch_effaceable_storage_connect_method,
+                shared_state, process);
+            break;
+        case Kind::MultitouchHid:
+        case Kind::HidEventService:
+            dispatch(kernel_iokit::hid::dispatch_connect_method,
+                shared_state, process);
+            break;
+        }
         std::uint64_t method_call_count = 0;
         bool vsync_enabled = false;
-        if (iokit_abi::is_mobile_framebuffer_vsync_selector(
-                request->selector)) {
+        if (*kind == Kind::Display &&
+            iokit_abi::is_mobile_framebuffer_vsync_selector(request->selector)) {
             std::lock_guard mach_lock { shared_state.mach_mutex };
             if (const auto registration =
                     shared_state.iokit_display_vsync.find(remote_object);
@@ -2632,18 +2544,34 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         static_cast<std::uint32_t>(iokit_abi::Message::ServiceClose)) {
         if (receive_size < 24)
             return mach_rcv_invalid_data;
-        kernel_iokit::audio::close_connection(
-            memory, shared_state, remote_object);
-        kernel_iokit::graphics::close_connection(
-            memory, shared_state, remote_object);
-        kernel_iokit::mbx::close_connection(
-            memory, shared_state, remote_object);
-        kernel_iokit::hid::close_connection(
-            memory, shared_state, remote_object);
+        using Kind = KernelSharedState::IOKitUserClientKind;
+        std::optional<Kind> kind;
         {
             std::lock_guard mach_lock { shared_state.mach_mutex };
-            kernel_iokit::camera::close_connection_locked(
-                shared_state, remote_object);
+            kind = connection_user_client_kind_locked(shared_state, remote_object);
+        }
+        switch (kind.value_or(Kind::None)) {
+        case Kind::Audio:
+            kernel_iokit::audio::close_connection(memory, shared_state, remote_object);
+            break;
+        case Kind::GraphicsAccelerator:
+            kernel_iokit::graphics::close_connection(memory, shared_state, remote_object);
+            break;
+        case Kind::Mbx:
+            kernel_iokit::mbx::close_connection(memory, shared_state, remote_object);
+            break;
+        case Kind::MultitouchHid:
+        case Kind::HidEventService:
+            kernel_iokit::hid::close_connection(memory, shared_state, remote_object);
+            break;
+        default:
+            break;
+        }
+        {
+            std::lock_guard mach_lock { shared_state.mach_mutex };
+            if (kind == Kind::CameraSensor || kind == Kind::CameraAccelerator)
+                kernel_iokit::camera::close_connection_locked(
+                    shared_state, remote_object);
             // ServiceClose is an ipc_port teardown, not just an IOKit map
             // erase. Convert foreign Send rights to dead names and discard
             // queued transfers through the common lifecycle path; the old
