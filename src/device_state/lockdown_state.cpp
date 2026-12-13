@@ -14,7 +14,7 @@
 #include "foundation/macho.hpp"
 
 #if defined(ILEMU_HAS_LIBPLIST)
-#include <cstdlib>
+#include <memory>
 #include <plist/plist.h>
 #endif
 
@@ -140,17 +140,17 @@ namespace {
         const auto error = format == PLIST_FORMAT_BINARY
                                ? plist_to_bin(root, &serialized, &length)
                                : plist_to_xml(root, &serialized, &length);
+        const std::unique_ptr<char, decltype(&plist_mem_free)> owner {
+            serialized, plist_mem_free
+        };
         if (error != PLIST_ERR_SUCCESS || serialized == nullptr ||
             length == 0) {
-            std::free(serialized);
             throw std::runtime_error { "could not serialize Lockdown state" };
         }
         write_file_atomically(path, { serialized, length });
-        std::free(serialized);
     }
-#endif
-
-    [[maybe_unused]] std::size_t value_end(
+#else
+    std::size_t value_end(
         const std::string& xml, std::size_t begin)
     {
         if (xml.compare(begin, 7, "<true/>") == 0)
@@ -174,7 +174,7 @@ namespace {
         return end + closing.size();
     }
 
-    [[maybe_unused]] void upsert(
+    void upsert(
         std::string& xml, std::string_view key, std::string_view encoded_value)
     {
         const auto encoded_key = "<key>" + std::string { key } + "</key>";
@@ -199,6 +199,7 @@ namespace {
         xml.replace(value_begin, value_end(xml, value_begin) - value_begin,
             encoded_value);
     }
+#endif
 
 } // namespace
 
