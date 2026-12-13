@@ -22,7 +22,10 @@
 namespace ilemu::kernel_iokit::jpeg {
 namespace {
 
-    constexpr std::size_t request_size = 0x28U;
+    // The base encode ABI ends at height. The extended layout appends
+    // a packed YUV format word. Replies mirror the caller's layout.
+    constexpr std::size_t base_request_size = 0x24U;
+    constexpr std::size_t extended_request_size = 0x28U;
     constexpr std::size_t source_surface_offset = 4U;
     constexpr std::size_t source_size_offset = 8U;
     constexpr std::size_t destination_surface_offset = 16U;
@@ -132,11 +135,15 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     }
     if (selector != static_cast<std::uint32_t>(Selector::EncodeSurface))
         return MethodResult { iokit_abi::unsupported, { } };
-    if (surfaces == nullptr || inband_input.size() != request_size ||
+    const auto request_size = inband_input.size();
+    if (surfaces == nullptr ||
+        (request_size != base_request_size &&
+            request_size != extended_request_size) ||
         inband_output_capacity < request_size ||
         read_word(inband_input, 0U) != 0U ||
         read_word(inband_input, 12U) != 0U ||
-        !supports_packed_yuv422(read_word(inband_input, format_offset))) {
+        (request_size == extended_request_size &&
+            !supports_packed_yuv422(read_word(inband_input, format_offset)))) {
         return MethodResult { iokit_abi::bad_argument, { } };
     }
 
@@ -153,6 +160,8 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     const auto expected_source_size =
         static_cast<std::uint64_t>(width) * height * 2U;
     if (!source || !destination || width == 0U || height == 0U ||
+        (request_size == base_request_size &&
+            !surface_is_yuv422(source->pixel_format)) ||
         source->width != width || source->height != height ||
         expected_source_size > source_size ||
         source_size > source->allocation_size ||

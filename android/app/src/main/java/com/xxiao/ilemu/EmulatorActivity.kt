@@ -32,6 +32,7 @@ import java.io.File
 
 /** SDL remains the display/input host; Android chrome only sends public control commands. */
 class EmulatorActivity : SDLActivity() {
+    private var hostCamera: HostCamera? = null
     private var hostSensors: HostSensors? = null
     private var frame: PhoneFrame? = null
     private var screenshots: SessionScreenshots? = null
@@ -67,6 +68,9 @@ class EmulatorActivity : SDLActivity() {
         if (mBrokenLibraries) return
         ScreenUi(this).systemBars(this)
         val booting = intent.getStringArrayExtra("arguments")?.firstOrNull() == "boot"
+        if (booting && AppSettings(this).useHostCamera) {
+            hostCamera = HostCamera(this).also { it.start() }
+        }
         if (booting) hostSensors = HostSensors(this).also { it.start() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
@@ -155,6 +159,7 @@ class EmulatorActivity : SDLActivity() {
             .setNegativeButton("继续运行", null).setPositiveButton("关闭") { _, _ -> sendCommand("quit") }.show()
     }
     override fun onPause() {
+        hostCamera?.stop()
         frame?.releaseButtons(); hostSensors?.stop()
         if (!mBrokenLibraries) sendCommand("quit")
         super.onPause()
@@ -169,6 +174,7 @@ class EmulatorActivity : SDLActivity() {
         return super.dispatchKeyEvent(event)
     }
     override fun onDestroy() {
+        hostCamera?.stop()
         frame?.releaseButtons(); hostSensors?.stop(); screenshots?.close()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !mBrokenLibraries)
             onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)

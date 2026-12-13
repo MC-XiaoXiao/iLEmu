@@ -23,6 +23,7 @@
 namespace ilemu {
 
 class AddressSpace;
+struct CameraFrameView;
 class HostSurface;
 class GlesRendererOwner;
 struct SurfaceCpuReadback;
@@ -226,6 +227,8 @@ public:
         AddressSpace& memory, std::uint32_t id) const;
     [[nodiscard]] bool synchronize_from_guest(
         AddressSpace& memory, std::uint32_t id) const;
+    [[nodiscard]] bool write_camera_frame(AddressSpace& memory, std::uint32_t id,
+        const CameraFrameView& frame, unsigned rotation) const;
     [[nodiscard]] bool write_argb(AddressSpace& memory, std::uint32_t id,
         std::span<const std::uint32_t> pixels) const;
     // Record an actual completed core CPU write without rereading guest

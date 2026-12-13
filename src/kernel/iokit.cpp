@@ -950,7 +950,8 @@ namespace {
             services.insert(
                 services.end(), audio_services.begin(), audio_services.end());
         }
-        if (kernel_iokit::camera::matches_sensor_service(matching)) {
+        if (shared_state.camera_profile.back_present &&
+            kernel_iokit::camera::matches_sensor_service(matching)) {
             const auto platform_expert =
                 ensure_platform_expert_service_locked(shared_state);
             services.push_back(
@@ -958,7 +959,10 @@ namespace {
                     shared_state, platform_expert));
         }
         if (const auto service_class =
-                kernel_iokit::camera::matching_accelerator_service(matching)) {
+                kernel_iokit::camera::matching_accelerator_service(matching);
+            service_class && (*service_class ==
+                kernel_iokit::camera::scaler_accelerator_service_class ||
+                *service_class == shared_state.camera_profile.iokit_service_class)) {
             const auto platform_expert =
                 ensure_platform_expert_service_locked(shared_state);
             services.push_back(
@@ -2461,7 +2465,8 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
         case Kind::CameraAccelerator:
             accept(kernel_iokit::camera::dispatch_connect_method(shared_state,
                 process, memory, surfaces, remote_object, request->selector,
-                scalars, request->inband_input, request->scalar_output_capacity));
+                scalars, request->inband_input, request->scalar_output_capacity,
+                &output));
             break;
         case Kind::JpegAccelerator:
             dispatch(kernel_iokit::jpeg::dispatch_connect_method,

@@ -14,6 +14,9 @@ internal class AppSettings(context: Context) {
     var keepAwake: Boolean
         get() = preferences.getBoolean("keepAwake", true)
         set(value) { preferences.edit().putBoolean("keepAwake", value).apply() }
+    var useHostCamera: Boolean
+        get() = preferences.getBoolean("useHostCamera", true)
+        set(value) { preferences.edit().putBoolean("useHostCamera", value).apply() }
     var haptics: Boolean
         get() = preferences.getBoolean("haptics", true)
         set(value) { preferences.edit().putBoolean("haptics", value).apply() }

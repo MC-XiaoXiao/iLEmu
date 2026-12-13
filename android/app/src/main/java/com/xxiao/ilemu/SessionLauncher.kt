@@ -32,6 +32,16 @@ internal class SessionLauncher(private val activity: AppCompatActivity) {
             prefs.edit().putBoolean("locationPermissionRequested", true).apply()
             permission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)); return
         }
+        if (arguments.firstOrNull() == "boot" &&
+            AppSettings(activity).useHostCamera &&
+            activity.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED &&
+            !prefs.getBoolean("cameraPermissionRequested", false)) {
+            pendingArguments = arguments
+            pendingId = id
+            prefs.edit().putBoolean("cameraPermissionRequested", true).apply()
+            permission.launch(arrayOf(Manifest.permission.CAMERA))
+            return
+        }
         var reserved = false
         var nativeReserved = false
         try {

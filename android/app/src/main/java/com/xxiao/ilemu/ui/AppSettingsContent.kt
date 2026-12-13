@@ -28,6 +28,7 @@ internal class AppSettingsContent(private val activity: AppCompatActivity, body:
         val interaction = ui.section(body, "交互")
         ui.switchPreference(interaction, "运行时保持屏幕常亮", null, prefs.keepAwake) { prefs.keepAwake = it }
         ui.switchPreference(interaction, "按键振动反馈", null, prefs.haptics) { prefs.haptics = it }
+        ui.switchPreference(interaction, "使用主机相机", "关闭时相机取景将显示彩条测试画面", prefs.useHostCamera) { prefs.useHostCamera = it }
 
         val defaults = ui.section(body, "默认值")
         ui.numberPreference(defaults, "CPU 核数", (1..8).toList(), prefs.defaultCores) { prefs.defaultCores = it }

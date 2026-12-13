@@ -31,6 +31,19 @@ struct BasebandProfile {
     bool device_available { true };
 };
 
+enum class CameraIspGeneration : std::uint8_t { None, H1, H2, H3, H4 };
+
+struct CameraHardwareProfile {
+    CameraIspGeneration isp_generation { CameraIspGeneration::None };
+    std::string_view iokit_service_class { };
+    bool back_present { };
+    bool front_present { };
+    std::uint16_t back_sensor_orientation_degrees { 90 };
+    std::uint16_t front_sensor_orientation_degrees { 270 };
+    std::uint32_t max_still_width { };
+    std::uint32_t max_still_height { };
+};
+
 enum class AudioHardwareProfile : std::uint8_t {
     CodecBaseband,
     CodecBasebandVoiceRouting,

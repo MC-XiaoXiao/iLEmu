@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "foundation/address_space.hpp"
+#include "foundation/camera_input.hpp"
 #include "graphics/core_surface_abi.hpp"
 #include "graphics/gles_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
@@ -1096,38 +1097,34 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
     return CpuImportResult::Completed;
 }
 
-bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
-    std::span<const std::uint32_t> pixels) const
-{
-    const auto backing = find(id);
-    if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
-                        !surface_is_32bit(backing->pixel_format) &&
-                        !surface_is_yuv422(backing->pixel_format))) {
-        return false;
-    }
-    const auto pixel_count =
-        static_cast<std::uint64_t>(backing->width) * backing->height;
-    if (pixel_count != pixels.size()) {
-        return false;
-    }
-    if (surface_is_yuv422(backing->pixel_format)) {
-        if ((backing->width & 1U) != 0U ||
-            static_cast<std::uint64_t>(backing->width) * 2U >
-                backing->bytes_per_row) {
+namespace {
+    template <class Sample>
+    bool pack_yuv422(AddressSpace& memory, const SurfaceStore::Backing* backing,
+        std::vector<std::uint32_t>& pixels, Sample sample)
+    {
+        const auto row_bytes = std::uint64_t(backing->width) * 2U;
+        if ((backing->width & 1U) != 0U || row_bytes > backing->bytes_per_row ||
+            (backing->height &&
+                std::uint64_t(backing->height - 1U) * backing->bytes_per_row +
+                        row_bytes >
+                    backing->allocation_size)) {
             return false;
         }
-        std::vector<std::byte> row(
-            static_cast<std::size_t>(backing->width) * 2U);
+        thread_local std::vector<std::byte> row;
+        row.resize(static_cast<std::size_t>(backing->width) * 2U);
         for (std::uint32_t y = 0; y < backing->height; ++y) {
-            const auto source = pixels.subspan(
-                static_cast<std::size_t>(y) * backing->width, backing->width);
+            const auto base = static_cast<std::size_t>(y) * backing->width;
             for (std::uint32_t x = 0; x < backing->width; x += 2U) {
-                const auto first = encode_yuv(source[x]);
-                const auto second = encode_yuv(source[x + 1U]);
+                const auto first = sample(x, y);
+                const auto second = sample(x + 1U, y);
                 const auto u = static_cast<std::uint8_t>(
                     (static_cast<std::uint32_t>(first.u) + second.u + 1U) / 2U);
                 const auto v = static_cast<std::uint8_t>(
                     (static_cast<std::uint32_t>(first.v) + second.v + 1U) / 2U);
+                // Mirror exactly what guest readback and JPEG see after chroma
+                // sharing.
+                pixels[base + x] = decode_yuv(first.y, u, v);
+                pixels[base + x + 1] = decode_yuv(second.y, u, v);
                 const auto offset = static_cast<std::size_t>(x) * 2U;
                 if (backing->pixel_format == surface_pixel_format_2vuy) {
                     row[offset] = static_cast<std::byte>(u);
@@ -1145,6 +1142,117 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
             if (!memory.copy_in(destination, row))
                 return false;
         }
+        return true;
+    }
+
+    // Scratch storage is private to the servicing thread. No surface retains
+    // it.
+    thread_local std::vector<std::uint32_t> packed_pixels;
+}
+
+bool SurfaceStore::write_camera_frame(AddressSpace& memory, std::uint32_t id,
+    const CameraFrameView& frame, unsigned rotation) const
+{
+    const auto backing = find(id);
+    const auto w = frame.width, h = frame.height;
+    if (!backing || !backing->width || !backing->height || !w || !h ||
+        ((w | h) & 1U) || std::uint64_t(w) * h > UINT32_MAX / 2U ||
+        rotation >= 360 || rotation % 90 ||
+        frame.pixel_format != CameraPixelFormat::Nv12 ||
+        frame.bytes.size() != std::size_t(w) * h / 2 * 3)
+        return false;
+    const auto dw = backing->width, dh = backing->height;
+    const auto pixel_size = surface_bytes_per_pixel(backing->pixel_format);
+    if (!pixel_size ||
+        std::uint64_t(dw) * pixel_size > backing->bytes_per_row ||
+        std::uint64_t(dh - 1U) * backing->bytes_per_row +
+                std::uint64_t(dw) * pixel_size >
+            backing->allocation_size)
+        return false;
+    const bool swap = rotation == 90 || rotation == 270;
+    const auto rw = swap ? h : w, rh = swap ? w : h;
+    const double scale = std::min(double(rw) / dw, double(rh) / dh);
+    const double left = (rw - scale * dw + scale - 1) / 2,
+                 top = (rh - scale * dh + scale - 1) / 2;
+    const auto* data = frame.bytes.data();
+    const auto sample = [&](unsigned x, unsigned y) {
+        // Map destination pixel centers back through the crop and clockwise
+        // turn.
+        const double a = left + x * scale, b = top + y * scale;
+        double sx = a, sy = b;
+        switch (rotation) {
+        case 90:
+            sx = b;
+            sy = h - 1 - a;
+            break;
+        case 180:
+            sx = w - 1 - a;
+            sy = h - 1 - b;
+            break;
+        case 270:
+            sx = w - 1 - b;
+            sy = a;
+            break;
+        }
+        sx = std::clamp(sx, 0.0, double(w - 1));
+        sy = std::clamp(sy, 0.0, double(h - 1));
+        const auto ix = static_cast<unsigned>(sx),
+                   iy = static_cast<unsigned>(sy);
+        const auto right = std::min(ix + 1, w - 1),
+                   bottom = std::min(iy + 1, h - 1);
+        const double fx = sx - ix, fy = sy - iy;
+        const auto luma = [&](unsigned row) {
+            return data[row * w + ix] * (1 - fx) + data[row * w + right] * fx;
+        };
+        const auto uv = w * h + (static_cast<unsigned>(sy + 0.5) / 2) * w +
+                        (static_cast<unsigned>(sx + 0.5) & ~1U);
+        return YuvSample { static_cast<std::uint8_t>(
+                               luma(iy) * (1 - fy) + luma(bottom) * fy + 0.5),
+            data[uv], data[uv + 1] };
+    };
+    packed_pixels.resize(std::size_t(dw) * dh);
+    if (!surface_is_yuv422(backing->pixel_format)) {
+        for (unsigned y = 0; y < dh; ++y)
+            for (unsigned x = 0; x < dw; ++x) {
+                const auto value = sample(x, y);
+                packed_pixels[std::size_t(y) * dw + x] =
+                    decode_yuv(value.y, value.u, value.v);
+            }
+        return write_argb(memory, id, packed_pixels);
+    }
+    if (!pack_yuv422(memory, &*backing, packed_pixels, sample))
+        return false;
+    if (const auto surface = host_surface(id))
+        surface->replace_cpu(packed_pixels);
+    update_guest_snapshot(
+        *backing, HostRectangle { 0, 0, dw, dh }, packed_pixels, true);
+    update_guest_sync_generation(memory, *backing);
+    return true;
+}
+
+bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
+    std::span<const std::uint32_t> pixels) const
+{
+    const auto backing = find(id);
+    if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
+                        !surface_is_32bit(backing->pixel_format) &&
+                        !surface_is_yuv422(backing->pixel_format))) {
+        return false;
+    }
+    const auto pixel_count =
+        static_cast<std::uint64_t>(backing->width) * backing->height;
+    if (pixel_count != pixels.size()) {
+        return false;
+    }
+    if (surface_is_yuv422(backing->pixel_format)) {
+        packed_pixels.resize(pixels.size());
+        if (!pack_yuv422(
+                memory, &*backing, packed_pixels, [&](unsigned x, unsigned y) {
+                    return encode_yuv(
+                        pixels[std::size_t(y) * backing->width + x]);
+                }))
+            return false;
+        pixels = packed_pixels;
     } else if (!write_argb_region_to_guest(memory, *backing,
                    HostRectangle { 0, 0, backing->width, backing->height },
                    pixels)) {
@@ -1153,7 +1261,8 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
 
     if (const auto surface = host_surface(id)) {
         if (surface_is_packed_555(backing->pixel_format)) {
-            auto mapping = surface->map_cpu(true, PerfCpuMapReason::CoreSurface);
+            auto mapping =
+                surface->map_cpu(true, PerfCpuMapReason::CoreSurface);
             std::transform(pixels.begin(), pixels.end(),
                 mapping.frame().pixels.begin(),
                 [format = backing->pixel_format](std::uint32_t pixel) {

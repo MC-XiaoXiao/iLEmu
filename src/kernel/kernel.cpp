@@ -527,6 +527,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                   };
         shared_state_->external_framebuffer =
             device_model_.screen.external_framebuffer;
+        shared_state_->camera_profile = device_model_.camera;
         shared_state_->ambient_light_sensor =
             device_model_.ambient_light_sensor;
         shared_state_->apple_key_store_available =

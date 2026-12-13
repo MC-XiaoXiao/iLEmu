@@ -19,6 +19,7 @@ class AudioDecoder;
 class AudioSink;
 class ControlChannel;
 class DisplayPresenter;
+class CameraInput;
 class SensorInput;
 struct DeviceModel;
 
@@ -41,6 +42,7 @@ public:
     [[nodiscard]] virtual std::unique_ptr<ControlChannel> create_control(
         const DeviceModel& device) = 0;
     [[nodiscard]] virtual SessionAudio create_audio() = 0;
+    [[nodiscard]] virtual std::shared_ptr<CameraInput> camera() { return {}; }
     [[nodiscard]] virtual std::shared_ptr<SensorInput> sensors() { return {}; }
     [[nodiscard]] virtual HostMemorySnapshot memory_snapshot() const = 0;
     [[nodiscard]] virtual HostMemoryBudgetSnapshot

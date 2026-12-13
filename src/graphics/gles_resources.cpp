@@ -1056,7 +1056,11 @@ std::uint32_t GlesResourceStore::refresh_surface_texture(
         level->second = std::move(refreshed);
         return gles_abi::no_error;
     }
-    if (host_surface && level->second.host_surface == host_surface &&
+    // Packed video buffers can be rewritten through another task's shared
+    // mapping without a host-side generation bump. Compare the guest pixels
+    // via SurfaceStore before reusing a cached texture revision.
+    if (!surface_is_yuv422(backing->pixel_format) && host_surface &&
+        level->second.host_surface == host_surface &&
         level->second.host_generation == host_surface->cpu_generation() &&
         level->second.width == backing->width &&
         level->second.height == backing->height &&

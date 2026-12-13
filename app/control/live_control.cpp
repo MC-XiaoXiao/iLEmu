@@ -272,8 +272,9 @@ std::vector<LiveControlCommand> LiveControl::parse_line(std::string line)
     std::istringstream parser { line };
     std::string operation;
     parser >> operation;
-    if (operation == "sensor") {
-        auto command = simple_command(LiveControlCommandKind::Sensor);
+    if (operation == "sensor" || operation == "camera") {
+        auto command = simple_command(operation == "camera"
+            ? LiveControlCommandKind::Camera : LiveControlCommandKind::Sensor);
         std::getline(parser, command.message);
         return { std::move(command) };
     }

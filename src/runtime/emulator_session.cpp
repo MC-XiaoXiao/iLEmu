@@ -11,6 +11,7 @@
 #include "debug/control_channel.hpp"
 #include "foundation/host_file_mapping.hpp"
 #include "foundation/host_memory.hpp"
+#include "foundation/camera_input.hpp"
 #include "foundation/sensor_input.hpp"
 #include "graphics/boot_logo.hpp"
 #include "graphics/display_presenter.hpp"
@@ -1461,6 +1462,9 @@ void EmulatorSession::run()
                 " data=" + (baseband_input_path ? "replay-only" : "none"));
     initial->cpus->set_process_id(initial->kernel->process().pid);
     auto audio = host.create_audio();
+    auto camera = host.camera();
+    if (!camera) camera = std::make_shared<CameraInput>();
+    initial->kernel->set_camera_input(camera);
     auto sensors = host.sensors();
     if (!sensors) sensors = std::make_shared<SensorInput>();
     initial->kernel->set_sensor_input(sensors);
@@ -3515,6 +3519,9 @@ void EmulatorSession::run()
                 case LiveControlCommandKind::Status:
                     diagnostics.status();
                     break;
+                case LiveControlCommandKind::Camera:
+                    runtime_detail::camera_control(*camera, command.message, output);
+                    break;
                 case LiveControlCommandKind::Sensor:
                     runtime_detail::sensor_control(*sensors, command.message, output);
                     break;
@@ -3536,6 +3543,7 @@ void EmulatorSession::run()
                         "ringer ring|silent; "
                         "snapshot-sequence PATH-PREFIX INTERVAL-MS COUNT; "
                         "perf-begin LABEL; perf-end; "
+                        "camera status; "
                         "sensor [status|ambient LUX|acceleration X Y Z|gyro X Y Z|magnetic X Y Z]; "
                         "status; ps [PID|NAME]; threads PID|NAME; quit");
                     break;

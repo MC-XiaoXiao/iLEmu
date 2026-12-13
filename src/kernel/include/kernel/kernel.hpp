@@ -392,6 +392,10 @@ public:
     {
         audio_service_->set_sink(std::move(sink));
     }
+    void set_camera_input(std::shared_ptr<CameraInput> input)
+    {
+        shared_state_->camera_input = std::move(input);
+    }
     void set_sensor_input(std::shared_ptr<SensorInput> input)
     {
         shared_state_->sensors = std::move(input);

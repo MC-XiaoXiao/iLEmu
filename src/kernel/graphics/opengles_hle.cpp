@@ -1516,6 +1516,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         }
         if (!raster_unit.enabled)
             continue;
+        bool refresh_shared_image = false;
         if (const auto* texture = resources_.texture(raster_unit.texture)) {
             const auto level = texture->levels.find(0U);
             if (context->client_api == 1U && level != texture->levels.end())
@@ -1524,6 +1525,17 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 : level->second.surface_id
                     ? surface_store_->host_surface(*level->second.surface_id)
                     : level->second.host_surface;
+            // A retained pixmap can sample the same texture name for many
+            // draws while a separate producer rewrites its CoreSurface.
+            // The destination's reload boundary says nothing about that source.
+            if (source && level->second.surface_id) {
+                const auto& image = level->second;
+                refresh_shared_image =
+                    surface_is_yuv422(source->descriptor().pixel_format) ||
+                    source != image.host_surface ||
+                    image.host_generation != std::max(source->cpu_generation(),
+                        source->gpu_generation());
+            }
             const auto writer = source ? source->writer() : nullptr;
             if (writer && !writer->ready()) {
                 const auto lease = program_wait(call);
@@ -1542,7 +1554,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 return;
             }
         }
-        if (pixmap_surface == nullptr ||
+        if (refresh_shared_image || pixmap_surface == nullptr ||
             !pixmap_surface->refreshed_textures.contains(raster_unit.texture)) {
             const auto refresh_error = resources_.refresh_surface_texture(
                 call.memory(), raster_unit.texture, *surface_store_);
