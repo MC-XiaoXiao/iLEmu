@@ -326,6 +326,13 @@ GuestExit run_guest(CpuThreadState& thread,
                     result.exception_pc, thread_incarnation);
             if (session.permit_write(result.fault_address, WriteGuard::Writable, &repair))
                 continue;
+            // A guarded STREX exits without granting the page. A peer can
+            // still promote that same page before the group has parked. The
+            // validated journal already covers it, so retry the unretired
+            // instruction once with the hardware reservation cleared.
+            const auto promoted = outcome.promoted_pages();
+            if (std::ranges::find(promoted, page_base(result.fault_address)) != promoted.end())
+                continue;
         }
         if (!session.permits(result.fault_address, access)) {
             if (const auto fault = session.load(memory, result.fault_address, access, &repair))
