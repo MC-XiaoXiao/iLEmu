@@ -59,12 +59,7 @@ std::vector<VirtualAccessPoint> WifiState::scan()
     std::lock_guard lock { mutex_ };
     if (link_state_ == WifiLinkState::PoweredOff)
         return { };
-    const auto previous = link_state_;
-    link_state_ = WifiLinkState::Scanning;
-    const auto result = access_points_;
-    link_state_ =
-        previous == WifiLinkState::Scanning ? WifiLinkState::Idle : previous;
-    return result;
+    return access_points_;
 }
 
 void WifiState::set_preferred_networks(std::vector<std::string> ssids)
@@ -146,7 +141,6 @@ bool WifiState::associate_locked(std::string_view ssid, bool remember)
     }
     associated_index_ =
         static_cast<std::size_t>(std::distance(access_points_.begin(), found));
-    link_state_ = WifiLinkState::Associated;
     // The virtual network is always locally available. DHCP completion is
     // deterministic so the 2007 SystemConfiguration client does not depend on
     // host Wi-Fi hardware or timing.

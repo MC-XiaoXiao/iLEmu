@@ -26,9 +26,7 @@ inline constexpr auto wifi_interface_mac_address =
 enum class WifiLinkState : std::uint8_t {
     PoweredOff,
     Idle,
-    Scanning,
-    Associated,
-    Configured,
+    Configured = 4,
 };
 
 enum class WifiSecurity : std::uint8_t {
