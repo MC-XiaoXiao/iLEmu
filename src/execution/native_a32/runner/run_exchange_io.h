@@ -7,7 +7,9 @@
  * states cross processes. The inherited descriptor is closed before HELLO. */
 static IlemuA32RunExchange *exchange;
 static bool exchange_active;
-static bool offered_request;
+static bool request_wait_enabled;
+static const struct timespec request_timeout = { .tv_nsec = 8000000 };
+static enum { NO_OFFER, OFFERED, SHARED_REPLY } request_offer;
 static bool shared_request;
 static size_t request_offset;
 static size_t request_end;
@@ -35,7 +37,8 @@ _Static_assert(offsetof(IlemuA32RunExchange, reply_bytes) + sizeof(IlemuA32Heade
 
 static void prepare_exchange(void)
 {
-    if (!getenv(ILEMU_A32_EXCHANGE_ENV))
+    const char *mode = getenv(ILEMU_A32_EXCHANGE_ENV);
+    if (!mode)
         return;
     const int fd = ILEMU_A32_EXCHANGE_FD;
     struct stat64 info;
@@ -46,6 +49,7 @@ static void prepare_exchange(void)
     void *mapped = mmap(NULL, sizeof(*exchange), PROT_NONE, MAP_SHARED, fd, 0);
     if (mapped != MAP_FAILED) {
         exchange = mapped;
+        request_wait_enabled = strcmp(mode, ILEMU_A32_EXCHANGE_WAIT_MODE) == 0;
         /* Give the frequently toggled page its own VMA where supported,
          * avoiding repeated splits and merges. This hint is optional. */
         (void)madvise((uint8_t *)mapped + short_exchange_offset, ILEMU_A32_PAGE_SIZE, MADV_RANDOM);
@@ -65,6 +69,51 @@ static void protect_short_exchange(int protection)
         finish(1);
 }
 
+static void offer_next_request(void)
+{
+    offer_frame(&exchange->request);
+    request_offer = OFFERED;
+}
+
+static bool publish_reply(uint32_t size)
+{
+    if (!publish_frame(&exchange->reply, size))
+        return false;
+    request_offer = SHARED_REPLY;
+    return true;
+}
+
+static void wait_for_request(IlemuA32FrameSlot *slot)
+{
+    // A client that hasn't taken our reply may need this very CPU. Only
+    // extend the probe through host work if the client is already running.
+    // The final take_frame acquires the payload, so probes need no barrier.
+    enum { reply_probes = 1024, max_request_probes = 65536 };
+    for (unsigned i = 0; i < max_request_probes; ++i) {
+        if (__atomic_load_n(&slot->state, __ATOMIC_RELAXED) != ILEMU_A32_LISTENING)
+            return;
+        if (i == reply_probes && (request_offer != SHARED_REPLY ||
+                frame_state(&exchange->reply) > ILEMU_A32_LISTENING))
+            break;
+        __asm__ volatile("yield");
+    }
+    if (!request_wait_enabled)
+        return;
+
+    // Compete with publication and withdrawal before sleeping. A concurrent
+    // sender either wins the slot or observes WAITING and wakes us. The
+    // kernel rechecks the state, so a wake before FUTEX_WAIT cannot be lost.
+    uint32_t expected = ILEMU_A32_LISTENING;
+    if (!__atomic_compare_exchange_n(&slot->state, &expected, ILEMU_A32_WAITING,
+                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return;
+    // Bound the wait even if the client exits. On timeout, interruption or
+    // error take_frame still arbitrates between a committed frame and the
+    // original socket. The signal path can have guest TLS installed here.
+    (void)runner_syscall(__NR_futex, (uintptr_t)&slot->state, FUTEX_WAIT,
+                         ILEMU_A32_WAITING, (uintptr_t)&request_timeout, 0, 0);
+}
+
 static void receive_next_frame(void)
 {
     if (shared_request && request_offset < request_end)
@@ -72,20 +121,13 @@ static void receive_next_frame(void)
     shared_request = false;
     streaming_reply = false;
     reply_bytes = 0;
-    if (!offered_request)
+    if (request_offer == NO_OFFER)
         return;
-    offered_request = false;
     IlemuA32FrameSlot *slot = &exchange->request;
-    // A bounded probe uses no guest timer or host syscall. Once the window
-    // closes, idle helpers block on the same socket as older clients.
-    enum { max_request_probes = 524288 };
-    for (unsigned i = 0; i < max_request_probes; ++i) {
-        if (frame_state(slot) != ILEMU_A32_LISTENING)
-            break;
-        __asm__ volatile("yield");
-    }
+    wait_for_request(slot);
+    request_offer = NO_OFFER;
     const uint32_t length = take_frame(slot);
-    if (!length)
+    if (!length || length == ILEMU_A32_WAITING)
         return;
     if (length < sizeof(IlemuA32Header) || length > sizeof(exchange->request_bytes))
         finish(1);
@@ -105,10 +147,8 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
         header->opcode != ILEMU_A32_PROTECT && header->opcode != ILEMU_A32_HELLO;
     // A withdrawn reply may fall back from the signal handler to the
     // command loop. Keep the original request offer across that handoff.
-    if (complete && !offered_request) {
-        offer_frame(&exchange->request);
-        offered_request = true;
-    }
+    if (complete && request_offer == NO_OFFER)
+        offer_next_request();
     // MAP+PUSH has no shared reply offer on the stream. An isolated
     // refresh can acknowledge directly before the next RUN.
     if (streaming_reply || (!shared_request && !is_run_frame(header->opcode) &&
@@ -126,7 +166,7 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
             reply_bytes += size;
             return true;
         }
-        if (publish_frame(slot, reply_bytes + size))
+        if (publish_reply(reply_bytes + size))
             return true;
     }
     // No response bytes have been published. Send the complete batch

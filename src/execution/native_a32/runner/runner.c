@@ -558,8 +558,8 @@ static uint32_t append_run_records(uint8_t *tail, uint32_t opcode)
 // retains the final opcode for a slow exit, including a dirty stop.
 static bool next_shared_run(struct Carrier *carrier)
 {
-    if (!short_run_opcode || dirty_count || reply_bytes || streaming_reply || offered_request ||
-        (shared_request && request_offset != request_end))
+    if (!short_run_opcode || dirty_count || reply_bytes || streaming_reply ||
+        request_offer != NO_OFFER || (shared_request && request_offset != request_end))
         return false;
     protect_short_exchange(PROT_READ | PROT_WRITE);
     if (frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
@@ -571,13 +571,11 @@ static bool next_shared_run(struct Carrier *carrier)
         ILEMU_A32_MAGIC, ILEMU_A32_VERSION, opcode, sizeof(run_output.result) + extra, 0,
     };
     // A late withdrawal leaves the new request offer to the ordinary reply path.
-    IlemuA32FrameSlot *slot = &exchange->reply;
-    offer_frame(&exchange->request);
-    offered_request = true;
+    offer_next_request();
     __builtin_memcpy_inline(exchange->reply_bytes, &response, sizeof(response));
     __builtin_memcpy_inline(exchange->reply_bytes + sizeof(response), &run_output.result,
                             sizeof(run_output.result));
-    if (!publish_frame(slot, sizeof(response) + response.payload_size))
+    if (!publish_reply(sizeof(response) + response.payload_size))
         return false;
 
     carrier->phase = REPLIED;
@@ -971,6 +969,15 @@ static int install_svc_filter(const struct Carrier *carrier)
     REQUIRE_WORD(args[4], ILEMU_A32_ALIAS_MAP_FD), \
     LOAD_WORD(args[5]), BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, ILEMU_A32_CANONICAL_SLOTS, 0, 1), TRAP, \
     ACCEPT
+    // The cross-process wait is limited to the request word, the parked
+    // state and a fixed timeout. Only the client can issue the matching wake.
+#define REQUEST_WAIT_FILTER(address, enabled) \
+    REQUIRE_WORD(args[0], address), \
+    REQUIRE_WORD(args[1], FUTEX_WAIT), \
+    REQUIRE_WORD(args[2], ILEMU_A32_WAITING), \
+    REQUIRE_WORD(args[3], (uintptr_t)&request_timeout), \
+    BPF_STMT(BPF_RET | BPF_K, (enabled) ? SECCOMP_RET_ALLOW : \
+        (SECCOMP_RET_TRAP | SECCOMP_GUEST_SVC))
     // Restrict private futex operations to the fixed mailbox array.
 #define WORKER_FILTER \
     LOAD_WORD(nr), \
@@ -988,6 +995,7 @@ static int install_svc_filter(const struct Carrier *carrier)
     ACCEPT, TRAP
     enum {
         canonical_rules = sizeof((struct sock_filter[]){ CANONICAL_FILTER }) / sizeof(struct sock_filter),
+        request_wait_rules = sizeof((struct sock_filter[]){ REQUEST_WAIT_FILTER(0, false) }) / sizeof(struct sock_filter),
         worker_rules = sizeof((struct sock_filter[]){ WORKER_FILTER }) / sizeof(struct sock_filter),
     };
     const uintptr_t syscall_pc = (uintptr_t)runner_syscall_return;
@@ -1009,6 +1017,8 @@ static int install_svc_filter(const struct Carrier *carrier)
         LOAD_WORD(nr),
         ALLOW_CHANNEL(__NR_read, ILEMU_A32_SOCKET_FD),
         ALLOW_CHANNEL(__NR_writev, reply_fd),
+        MATCH(__NR_futex, 0, request_wait_rules),
+        REQUEST_WAIT_FILTER(exchange ? (uintptr_t)&exchange->request.state : 0, request_wait_enabled),
         ALLOW_NUMBER(__NR_exit_group),
         ALLOW_NUMBER(__NR_munmap),
         ALLOW_NUMBER(__NR_mprotect),
@@ -1046,6 +1056,7 @@ static int install_svc_filter(const struct Carrier *carrier)
         ACCEPT, TRAP,
     };
 #undef WORKER_FILTER
+#undef REQUEST_WAIT_FILTER
 #undef CANONICAL_FILTER
 #undef REQUIRE_WORD
     const struct sock_fprog program = { .len = sizeof(filter) / sizeof(filter[0]), .filter = filter };

@@ -9,13 +9,18 @@
 /*
  * One outstanding batch, with independent request and reply slots.
  * The receiver offers a short window. Whoever closes it first chooses
- * the transport for the entire batch. A late sender uses the stream.
+ * the transport for the entire batch. An opted-in client can also wake
+ * a parked request receiver. A late sender uses the stream.
  * A sender never reuses its bytes before the next request/reply handshake.
  */
 enum {
     ILEMU_A32_STREAM = 0,
     ILEMU_A32_LISTENING = 1,
+    ILEMU_A32_WAITING = 2, /* request slot only */
 };
+
+/* Old clients use "1". Old runners only check that the variable exists. */
+#define ILEMU_A32_EXCHANGE_WAIT_MODE "futex"
 
 typedef struct {
     uint32_t state;
@@ -37,7 +42,7 @@ static inline uint8_t *request_payload(IlemuA32RunExchange *frames, size_t size)
     return frames->request_bytes + (sizeof(frames->request_bytes) - size);
 }
 
-/* Slot states 0 and 1 are reserved. A committed size always includes at
+/* Slot states 0..2 are reserved. A committed size always includes at
  * least one header. A release publication makes the entire payload visible
  * before the receiver takes the slot. Only the receiver opens a new offer. */
 static inline bool is_run_frame(uint32_t opcode)

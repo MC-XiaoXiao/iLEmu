@@ -11,6 +11,7 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <linux/memfd.h>
 #include <poll.h>
 #include <sched.h>
@@ -208,15 +209,31 @@ public:
 
     IlemuA32FrameSlot* request_slot() noexcept { return &frames_->request; }
 
+    // The receiver can park between our initial state check and publication.
+    // Once either CAS commits the batch, never resend it on the socket. Even
+    // a missed wake leaves the receiver's bounded wait and final take intact.
+    bool publish_request(std::uint32_t size) noexcept
+    {
+        auto* slot = request_slot();
+        if (publish_frame(slot, size))
+            return true;
+        std::uint32_t expected = ILEMU_A32_WAITING;
+        if (!__atomic_compare_exchange_n(&slot->state, &expected, size, false,
+                __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            return false;
+        syscall(SYS_futex, &slot->state, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+        return true;
+    }
+
     bool try_send(std::span<const iovec> segments)
     {
-        auto& request = frames_->request;
-        if (frame_state(&request) != ILEMU_A32_LISTENING)
+        const auto state = frame_state(request_slot());
+        if (state != ILEMU_A32_LISTENING && state != ILEMU_A32_WAITING)
             return false;
         std::size_t size = 0;
         for (const auto& part : segments) {
             if (part.iov_len > sizeof(frames_->request_bytes) - size) {
-                publish_frame(&request, ILEMU_A32_STREAM);
+                publish_request(ILEMU_A32_STREAM);
                 return false;
             }
             size += part.iov_len;
@@ -229,7 +246,7 @@ public:
         }
         auto& reply = frames_->reply;
         offer_frame(&reply);
-        if (!publish_frame(&request, static_cast<std::uint32_t>(size))) {
+        if (!publish_request(static_cast<std::uint32_t>(size))) {
             take_frame(&reply);
             return false;
         }
@@ -383,7 +400,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     char* args[] = { executable.data(), nullptr };
     char alias_environment[] = "ILEMU_DATA_ALIAS_CHANNEL=1";
     char reply_pipe_environment[] = ILEMU_A32_REPLY_PIPE_ENV "=1";
-    char exchange_environment[] = ILEMU_A32_EXCHANGE_ENV "=1";
+    char exchange_environment[] = ILEMU_A32_EXCHANGE_ENV "=" ILEMU_A32_EXCHANGE_WAIT_MODE;
     char* environment[4] {};
     std::size_t environment_count = 0;
     if (alias_channel.get() >= 0)
@@ -1303,7 +1320,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
             }
         }
         if (stream_group) {
-            publish_frame(exchange_->request_slot(), ILEMU_A32_STREAM);
+            exchange_->publish_request(ILEMU_A32_STREAM);
         } else if (exchange_->try_send(pending)) {
             exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies,
                 headless && run);
