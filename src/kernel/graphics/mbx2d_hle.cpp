@@ -510,18 +510,27 @@ void Mbx2dHle::set_blend_equation(
         complex ? call.argument(first + 2U) : 0U,
         static_cast<std::uint8_t>(call.argument(first + (complex ? 3U : 2U))),
         complex };
-    if (!blend.valid() || (!context_api && guest_ &&
-            !guest_->host_override(call, complex ? GuestFrontend::Field::ComplexBlend
-                    : GuestFrontend::Field::SimpleBlend))) {
+    if (!blend.valid()) {
         call.set_return(mbx_failure);
         return;
+    }
+    const bool source_is_extended = !complex &&
+        (blend.source_factor & mbx2d_abi::simple_source_factor_mask) ==
+            mbx2d_abi::simple_source_factor_mask;
+    if (!context_api && guest_) {
+        // Selecting complex leaves the simple equation intact, including a
+        // guest publication that has not yet reached a draw snapshot.
+        if ((source_is_extended && guest_->data &&
+                !guest_->preserve_simple_blend(call.memory(), state->simple_blend)) ||
+            !guest_->host_override(call, complex ? GuestFrontend::Field::ComplexBlend
+                                                : GuestFrontend::Field::SimpleBlend)) {
+            call.set_return(mbx_failure);
+            return;
+        }
     }
     if (complex) {
         state->complex_blend = blend;
     } else {
-        const bool source_is_extended =
-            (blend.source_factor & mbx2d_abi::simple_source_factor_mask) ==
-            mbx2d_abi::simple_source_factor_mask;
         state->use_complex_blend = source_is_extended;
         if (!source_is_extended)
             state->simple_blend = blend;

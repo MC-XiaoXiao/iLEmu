@@ -150,6 +150,7 @@ private:
         void install(UserlandHleCall&);
         bool clear(UserlandHleCall&);
         bool snapshot(AddressSpace&, Mbx2dHle&, bool destination_only = false);
+        bool preserve_simple_blend(AddressSpace&, BlendState&);
         bool host_override(UserlandHleCall&, Field);
         void cache_source(AddressSpace&, std::uint32_t handle, bool available);
     };

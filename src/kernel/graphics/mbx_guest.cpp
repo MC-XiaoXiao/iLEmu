@@ -10,6 +10,17 @@ namespace {
     // previously published record intact until the final aligned store.
     struct GuestBlend {
         std::uint32_t source, destination, operation, alpha, complex;
+
+        bool decode(auto& blend, bool expected_complex) const
+        {
+            blend = { source, destination, operation,
+                static_cast<std::uint8_t>(alpha), expected_complex };
+            return complex == (expected_complex ? 1U : 0U) && alpha <= 255 &&
+                   blend.valid() &&
+                   (expected_complex ||
+                       (source & mbx2d_abi::simple_source_factor_mask) !=
+                           mbx2d_abi::simple_source_factor_mask);
+        }
     };
     struct GuestBinding {
         std::uint32_t handle, pitch, format, flags;
@@ -182,13 +193,8 @@ bool Mbx2dHle::GuestFrontend::snapshot(
         return false;
     if (simple_slot) {
         const auto& input = guest.simple_blend[simple_slot - 1];
-        const BlendState blend { input.source, input.destination, input.operation,
-            static_cast<std::uint8_t>(input.alpha), false };
-        const bool extended_source =
-            (input.source & mbx2d_abi::simple_source_factor_mask) ==
-            mbx2d_abi::simple_source_factor_mask;
-        if (input.complex != 0 || input.alpha > 255 || !blend.valid() ||
-            extended_source)
+        BlendState blend;
+        if (!input.decode(blend, false))
             return false;
         state.simple_blend = blend;
     }
@@ -196,9 +202,8 @@ bool Mbx2dHle::GuestFrontend::snapshot(
         state.use_complex_blend = (guest.active_simple_blend & 4U) != 0;
     if (guest.active_complex_blend) {
         const auto& input = guest.complex_blend[guest.active_complex_blend - 1];
-        const BlendState blend { input.source, input.destination, input.operation,
-            static_cast<std::uint8_t>(input.alpha), true };
-        if (input.complex != 1 || input.alpha > 255 || !blend.valid())
+        BlendState blend;
+        if (!input.decode(blend, true))
             return false;
         state.complex_blend = blend;
     }
@@ -225,6 +230,25 @@ bool Mbx2dHle::GuestFrontend::snapshot(
     }
     if (extended && guest.active_rotation)
         state.rotation = guest.rotation[guest.active_rotation - 1];
+    return true;
+}
+
+bool Mbx2dHle::GuestFrontend::preserve_simple_blend(
+    AddressSpace& memory, BlendState& simple_blend)
+{
+    GuestState guest;
+    if (!mapping.valid() ||
+        !memory.copy_out(data, std::as_writable_bytes(std::span { &guest, 1 })))
+        return false;
+    const auto slot = guest.active_simple_blend & 3U;
+    if (guest.active_simple_blend > 6 || slot > 2)
+        return false;
+    if (slot) {
+        BlendState blend;
+        if (!guest.simple_blend[slot - 1].decode(blend, false))
+            return false;
+        simple_blend = blend;
+    }
     return true;
 }
 
