@@ -17,6 +17,7 @@
 #include <span>
 #include <system_error>
 #include <sys/types.h>
+#include <vector>
 
 struct iovec;
 
@@ -99,7 +100,7 @@ public:
     [[nodiscard]] bool supports_read_shadow() const noexcept { return read_shadow_supported_; }
     [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
     [[nodiscard]] bool supports_threads() const noexcept { return threads_supported_; }
-    void set_background(bool background) noexcept;
+    void set_thread_slot(std::uint32_t slot, bool background) noexcept;
     bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
     void revoke_read_shadow(std::uint32_t base);
     [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
@@ -141,13 +142,14 @@ public:
     // A declined request has not entered any thread. One promotion journal
     // covers the whole address space, including writes by the leader.
     std::optional<RunOutcome> run_threads(std::span<const CpuThreadState* const> threads,
-        std::span<const bool> background, std::uint32_t timeout_ms,
-        std::span<IlemuA32RunResult> results);
+        std::span<const bool> background, std::span<const std::uint32_t> slots,
+        std::uint32_t timeout_ms, std::span<IlemuA32RunResult> results);
 
 private:
     using Clock = std::chrono::steady_clock;
 
     void stop() noexcept;
+    void set_leader_background(bool background) noexcept;
     void prepare_run_exchange();
     std::uint32_t next_alias_token() noexcept;
     void send_alias_fd(std::uint32_t token, int backing_fd);
@@ -197,6 +199,9 @@ private:
     bool write_guards_ = false;
     bool tracked_write_guards_ = false;
     bool threads_supported_ = false;
+    bool thread_slots_supported_ = false;
+    std::uint32_t run_slot_flags_ = 0;
+    std::vector<IlemuA32RunRequest> thread_requests_;
     std::optional<bool> requested_background_;
     bool register_calls_supported_ = false;
     bool svc_copyout_supported_ = false;

@@ -636,6 +636,9 @@ public:
 
     const std::filesystem::path path;
     RunnerClient runner;
+    // Only the lease owner may dispatch user threads. Reuse the result
+    // buffer at the VM's high-water mark, without reserving it on the stack.
+    std::vector<IlemuA32RunResult> thread_results;
 
 private:
     static constexpr auto canonical_page_limit = native_canonical_arena_count * ILEMU_A32_CANONICAL_SLOTS;

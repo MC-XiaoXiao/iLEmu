@@ -15,6 +15,7 @@ namespace ilemu::execution {
 struct NativePeer {
     CpuThreadState state;
     bool background = false;
+    std::uint32_t slot = 0;
     enum class Stop { NotEntered, RetryInstruction, Svc, Timeout, Breakpoint, Undefined };
     Stop stop = Stop::NotEntered;
     std::uint32_t svc = 0;
@@ -22,8 +23,11 @@ struct NativePeer {
 };
 
 struct NativeDispatch {
-    static constexpr unsigned capacity = 4;
+    // Slot numbers are local to one address space. Scheduling order and
+    // the number of virtual CPUs never select the host thread.
+    static constexpr unsigned capacity = 576;
     bool background = false;
+    std::uint32_t slot = 0;
     std::span<NativePeer> peers {};
     unsigned peers_run = 0;
     bool watchdog_expired = false;

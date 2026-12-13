@@ -2,10 +2,11 @@
 #if defined(__linux__)
 #include "runner_client.hpp"
 #include "runner/run_exchange.h"
-#include "dispatch_placement.hpp"
+#include "exchange_scope.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -148,8 +149,13 @@ auto writable_bytes_of(T& value)
     return std::as_writable_bytes(std::span { &value, 1 });
 }
 
+std::uint32_t slot_flags(std::uint32_t slot, bool background)
+{
+    return (slot << 1U) | (background ? 1U : 0U);
+}
+
 void export_run(IlemuA32RunRequest& request, const CpuThreadState& thread,
-    std::uint32_t timeout_ms, bool background = false)
+    std::uint32_t timeout_ms, std::uint32_t flags)
 {
     std::ranges::copy(thread.registers, request.state.regs);
     request.state.cpsr = thread.cpsr;
@@ -161,7 +167,7 @@ void export_run(IlemuA32RunRequest& request, const CpuThreadState& thread,
     request.state.thread_pointer_read_only = thread.cthread_self.value_or(0);
     request.state.thread_pointer_user_rw = thread.thread_pointer_user_rw;
     request.timeout_ms = timeout_ms;
-    request.reserved = background ? 1U : 0U;
+    request.reserved = flags;
 }
 
 } // namespace
@@ -408,7 +414,9 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         stream_run_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_RUN_REPLY) != 0;
         stream_push_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_PUSH_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
-        threads_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
+        thread_slots_supported_ = (hello.capabilities & ILEMU_A32_CAP_THREAD_SLOTS) != 0;
+        threads_supported_ = thread_slots_supported_ ||
+            (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
         register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
         svc_copyout_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_COPYOUT) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
@@ -858,13 +866,20 @@ void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
     }
 }
 
-void RunnerClient::set_background(bool background) noexcept
+void RunnerClient::set_thread_slot(std::uint32_t slot, bool background) noexcept
+{
+    if (!thread_slots_supported_ || slot >= ILEMU_A32_MAX_THREAD_SLOTS)
+        slot = 0;
+    run_slot_flags_ = thread_slots_supported_ ? slot_flags(slot, background) : 0;
+    set_leader_background(slot == 0 && background);
+}
+
+void RunnerClient::set_leader_background(bool background) noexcept
 {
     if (pid_ <= 0 || requested_background_ == background)
         return;
-    // Only the runner leader executes the first context. Unlike raising a
-    // nice value, this hint is reversible without CAP_SYS_NICE. A denied
-    // hint is retried only on a policy transition.
+    // Worker threads set their own policy. The leader's scheduling hint is
+    // reversible without CAP_SYS_NICE. Retry a denial on a policy change.
     requested_background_ = background;
     const sched_param parameters {};
     const auto policy = background ? SCHED_BATCH : SCHED_OTHER;
@@ -874,41 +889,53 @@ void RunnerClient::set_background(bool background) noexcept
 void RunnerClient::prepare_run_exchange()
 {
 #if defined(__ANDROID__)
-    if (exchange_ && !exchange_active_) {
-        if (auto* placement = DispatchPlacement::current(); placement && placement->place_runner(pid_)) {
-            command(ILEMU_A32_BEGIN_EXCHANGE, {}, {}, {});
-            exchange_active_ = true;
-        }
+    if (exchange_ && !exchange_active_ && ExchangeScope::current()) {
+        command(ILEMU_A32_BEGIN_EXCHANGE, {}, {}, {});
+        exchange_active_ = true;
     }
 #endif
 }
 
 std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
     std::span<const CpuThreadState* const> threads, std::span<const bool> background,
-    std::uint32_t timeout_ms, std::span<IlemuA32RunResult> results)
+    std::span<const std::uint32_t> slots, std::uint32_t timeout_ms,
+    std::span<IlemuA32RunResult> results)
 {
-    if (!supports_threads())
+    const auto limit = thread_slots_supported_ ? ILEMU_A32_MAX_THREAD_SLOTS : ILEMU_A32_MAX_THREADS;
+    if (!supports_threads() || threads.size() > limit)
         return std::nullopt;
-    if (threads.size() < 2 || threads.size() > ILEMU_A32_MAX_THREADS ||
+    if (threads.size() < 2 || threads.size() != slots.size() ||
         threads.size() != background.size() || threads.size() != results.size() ||
         !timeout_ms || timeout_ms > ILEMU_A32_MAX_TIMEOUT_MS)
         throw std::invalid_argument("native-a32 invalid thread group");
 
-    std::array<IlemuA32RunRequest, ILEMU_A32_MAX_THREADS> requests;
+    if (thread_requests_.size() < threads.size())
+        thread_requests_.resize(threads.size());
+    const auto requests = std::span(thread_requests_).first(threads.size());
+    std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> occupied;
     for (std::size_t i = 0; i < threads.size(); ++i) {
         if (!threads[i])
             throw std::invalid_argument("native-a32 missing thread state");
-        export_run(requests[i], *threads[i], timeout_ms, background[i]);
+        const auto slot = thread_slots_supported_ ? slots[i] : 0U;
+        if (thread_slots_supported_) {
+            if (slot >= occupied.size() || occupied[slot])
+                return std::nullopt;
+            occupied.set(slot);
+        }
+        if (thread_slots_supported_ ? slot == 0 : i == 0)
+            set_leader_background(background[i]);
+        export_run(requests[i], *threads[i], timeout_ms, slot_flags(slot, background[i]));
     }
-    set_background(background.front());
     prepare_run_exchange();
-    const auto deadline = send_command(ILEMU_A32_RUN_THREADS,
-        std::as_bytes(std::span(requests).first(threads.size())), {});
+    const auto opcode = thread_slots_supported_ ? ILEMU_A32_RUN_SLOTS : ILEMU_A32_RUN_THREADS;
+    const auto deadline = send_command(opcode, std::as_bytes(requests), {});
     IlemuA32Header header;
     try {
-        header = receive_header(ILEMU_A32_RUN_THREADS, deadline);
+        header = receive_header(opcode, deadline);
     } catch (const RunnerResponseError& error) {
         // Only an explicit refusal before entry allows replay as a singleton.
+        if (opcode == ILEMU_A32_RUN_SLOTS && error.code().value() == EAGAIN)
+            return std::nullopt;
         if (error.code().value() != ENOTSUP)
             throw;
         threads_supported_ = false;
@@ -937,7 +964,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
 
     IlemuA32InlineBatchRequestV2 command_body;
     auto& request = command_body.run;
-    export_run(request, thread, timeout_ms);
+    export_run(request, thread, timeout_ms, run_slot_flags_);
     RunOutcome outcome {};
     if (batch)
         batch->completed = 0;
@@ -1246,14 +1273,12 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
 {
     bool offered_reply = false;
     bool headless = false;
-    bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
+    const bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
 #if defined(__ANDROID__)
-    if (auto* placement = DispatchPlacement::current(); use_exchange && placement) {
-        headless = placement->headless();
+    if (auto* scope = ExchangeScope::current(); use_exchange && scope) {
+        headless = scope->headless();
         auto* slot = exchange_->request_slot();
-        use_exchange = placement->track(pid_, { exchange_, slot });
-        if (!use_exchange)
-            publish_frame(slot, ILEMU_A32_STREAM);
+        scope->track({ exchange_, slot });
     }
 #endif
     if (use_exchange) {
@@ -1261,24 +1286,36 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         check_deadline(deadline);
         bool run = false;
         bool push = false;
+        bool stream_group = false;
         if (expected_replies == 1 && pending.front().iov_len == sizeof(IlemuA32Header)) {
             IlemuA32Header header;
             std::memcpy(&header, pending.front().iov_base, sizeof(header));
             run = is_run_frame(header.opcode);
             push = header.opcode == ILEMU_A32_PUSH;
+            if (header.opcode == ILEMU_A32_RUN_SLOTS) {
+                // The reply can outgrow its slot before the request does.
+                // Keep the whole transaction on the stream in that case.
+                constexpr auto fixed = sizeof(IlemuA32Header) +
+                    ILEMU_A32_MAX_DIRTY_PAGES * sizeof(std::uint32_t);
+                constexpr auto capacity = (sizeof(IlemuA32RunExchange::reply_bytes) - fixed) /
+                    sizeof(IlemuA32RunResult);
+                stream_group = header.payload_size > capacity * sizeof(IlemuA32RunRequest);
+            }
         }
-        if (exchange_->try_send(pending)) {
+        if (stream_group) {
+            publish_frame(exchange_->request_slot(), ILEMU_A32_STREAM);
+        } else if (exchange_->try_send(pending)) {
             exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies,
                 headless && run);
             return true;
         }
 #if defined(__ANDROID__)
-        if (auto* placement = DispatchPlacement::current())
-            placement->on_stream_request();
+        if (auto* scope = ExchangeScope::current())
+            scope->on_stream_request();
 #endif
         // A cold handoff can start with a page refresh. Keep pipelined
         // stream replies together and offer the slot only for one command.
-        if (fallback == StreamFallback::Allow &&
+        if (!stream_group && fallback == StreamFallback::Allow &&
             ((stream_run_reply_supported_ && run) || (stream_push_reply_supported_ && push))) {
             exchange_->offer_reply();
             offered_reply = true;

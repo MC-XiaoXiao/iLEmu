@@ -13,7 +13,7 @@
 
 #if defined(__linux__)
 #include "runner_startup.hpp"
-#include "dispatch_placement.hpp"
+#include "exchange_scope.hpp"
 #include "arm/a32_decode.hpp"
 #include "arm/integer_semantics.hpp"
 #include "arm_memory/exclusive.hpp"
@@ -138,15 +138,18 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
     RunnerSession& session, const CpuThreadState& leader, NativeDispatch& dispatch,
     std::uint32_t timeout_ms)
 {
-    static_assert(NativeDispatch::capacity == ILEMU_A32_MAX_THREADS);
+    static_assert(NativeDispatch::capacity == ILEMU_A32_MAX_THREAD_SLOTS);
     if (!session.runner.supports_threads() || dispatch.peers_run ||
         dispatch.peers.empty() || dispatch.peers.size() >= NativeDispatch::capacity)
         return {};
 
-    std::array<const CpuThreadState*, NativeDispatch::capacity> states { &leader };
-    std::array<bool, NativeDispatch::capacity> background { dispatch.background };
-    std::array<IlemuA32RunResult, NativeDispatch::capacity> results;
+    std::array<const CpuThreadState*, NativeDispatch::capacity> states;
+    std::array<bool, NativeDispatch::capacity> background;
+    std::array<std::uint32_t, NativeDispatch::capacity> slots;
     std::array<NativePeer*, NativeDispatch::capacity> participants;
+    states[0] = &leader;
+    background[0] = dispatch.background;
+    slots[0] = dispatch.slot;
     unsigned count = 1;
     for (auto& peer : dispatch.peers) {
         // Demand-paging and low-address assists belong to the faulting
@@ -154,13 +157,18 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
         if (!session.permits(peer.state.registers[15], NativeAccess::Execute))
             continue;
         participants[count] = &peer;
+        slots[count] = peer.slot;
         states[count] = &peer.state;
         background[count++] = peer.background;
     }
     if (count == 1)
         return {};
+    auto& results = session.thread_results;
+    if (results.size() < count)
+        results.resize(count);
     auto outcome = session.runner.run_threads(std::span(states).first(count),
-        std::span(background).first(count), timeout_ms, std::span(results).first(count));
+        std::span(background).first(count), std::span(slots).first(count),
+        timeout_ms, std::span(results).first(count));
     if (!outcome)
         return {};
     for (std::size_t i = 1; i < count; ++i) {
@@ -440,7 +448,7 @@ ExecutorFactory NativeA32Executor::make_factory(std::filesystem::path runner)
         return std::unique_ptr<Executor>(new NativeA32Executor(runner, pool));
     }, {}, nullptr,
 #if defined(__ANDROID__)
-        native_a32::DispatchPlacement::enter
+        native_a32::ExchangeScope::enter
 #else
         nullptr
 #endif
@@ -509,7 +517,8 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
                 return stopped(reason, thread.registers[15]);
 
             const auto* dispatch = NativeDispatchScope::current();
-            active->runner.set_background(dispatch && dispatch->background);
+            active->runner.set_thread_slot(dispatch ? dispatch->slot : 0,
+                dispatch && dispatch->background);
             active->probe_image(memory->image_probe_address());
             if (const auto window = active->take_guarded_exclusive_window(
                     *memory, thread, request.guest_thread_incarnation)) {
