@@ -3835,6 +3835,9 @@ void CompatibilityKernel::service_shared_devices(std::uint64_t deadline)
     if (shared_state_->fsevents.service(deadline))
         shared_state_->note_kernel_event_transition();
     std::optional<std::vector<std::uint32_t>> console_pixels;
+    // The display orientation resolver takes mach_mutex under the display
+    // lock, so sample the guest scanout sequence before taking mach_mutex.
+    const auto scanout = display_state_->presented_frames();
     std::optional<PanelBacklight::Update> backlight;
     {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
@@ -3843,7 +3846,7 @@ void CompatibilityKernel::service_shared_devices(std::uint64_t deadline)
         if (backlight_deadline && *backlight_deadline <= deadline) {
             backlight = shared_state_->panel_backlight.advance(deadline,
                 shared_state_->display_period_ns,
-                display_state_->submitted_backlight_level());
+                display_state_->submitted_backlight_level(), scanout);
             shared_state_->note_kernel_event_transition();
         }
         const auto console_deadline = shared_state_->display_console.next_deadline();

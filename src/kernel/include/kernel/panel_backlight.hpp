@@ -51,7 +51,7 @@ public:
     };
 
     Update advance(std::uint64_t now, std::uint64_t sample_period,
-        std::uint8_t submitted_level)
+        std::uint8_t submitted_level, std::uint64_t scanout)
     {
         if (started_ == finished_) {
             // Latch an immediate write for the next scanout. A client
@@ -80,13 +80,22 @@ public:
         // Preserve this edge if the measured panel period changes during
         // a fade. Recomputing from its start can queue two samples together.
         if (now < finished_) {
+            // A guest present already latches the current brightness. Replaying
+            // the previous surface as well competes for the same panel slot
+            // and can block composition of the next frame. Allow one missed
+            // sample for jitter, then resume repaints for static content.
+            if (scanout != last_scanout_) {
+                last_scanout_ = scanout;
+                last_scanout_at_ = now;
+            }
             const auto edge = deadline_.value_or(started_);
             deadline_ = std::min(finished_,
                 now + sample_period - (now - edge) % sample_period);
-        } else {
-            deadline_.reset();
+            return { sample(now), last_scanout_at_ &&
+                now - *last_scanout_at_ < 2 * sample_period };
         }
-        return { sample(now), false };
+        deadline_.reset();
+        return { target_, false };
     }
 
 private:
@@ -107,6 +116,8 @@ private:
     std::uint64_t finished_ { };
     std::uint64_t refresh_at_ { };
     std::uint64_t last_repaint_ { };
+    std::uint64_t last_scanout_ { };
+    std::optional<std::uint64_t> last_scanout_at_;
     std::optional<std::uint64_t> deadline_;
 };
 
