@@ -42,6 +42,15 @@ static inline uint8_t *request_payload(IlemuA32RunExchange *frames, size_t size)
     return frames->request_bytes + (sizeof(frames->request_bytes) - size);
 }
 
+/* Only during RUN_SVC_SAMPLE, outside its command bytes. The runner
+ * release-stores 1 after trapping. The owner writes the pair at +4 and
+ * release-stores 0. A timeout ends the RUN without consuming the pair.
+ * A late answer is harmless: only this owner can send the next command. */
+static inline uint8_t *sample_slot(IlemuA32RunExchange *frames)
+{
+    return frames->request_bytes + ILEMU_A32_PAGE_SIZE;
+}
+
 /* Slot states 0..2 are reserved. A committed size always includes at
  * least one header. A release publication makes the entire payload visible
  * before the receiver takes the slot. Only the receiver opens a new offer. */
@@ -50,7 +59,7 @@ static inline bool is_run_frame(uint32_t opcode)
     return opcode == ILEMU_A32_RUN_THREADS || opcode == ILEMU_A32_RUN_SLOTS ||
         opcode == ILEMU_A32_RUN || opcode == ILEMU_A32_RUN_GUARDED ||
         opcode == ILEMU_A32_RUN_SVC_COPYOUT || opcode == ILEMU_A32_RUN_SVC_RESULTS ||
-        opcode == ILEMU_A32_RUN_REGISTER_CALLS ||
+        opcode == ILEMU_A32_RUN_REGISTER_CALLS || opcode == ILEMU_A32_RUN_SVC_SAMPLE ||
         opcode == ILEMU_A32_RUN_INLINE || opcode == ILEMU_A32_RUN_INLINE_BATCH ||
         opcode == ILEMU_A32_RUN_INLINE_BATCH_V2 || opcode == ILEMU_A32_RUN_AFTER_REPAIR;
 }

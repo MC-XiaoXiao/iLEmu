@@ -116,7 +116,10 @@ static struct {
         uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES_V2];
         uint32_t entries[ILEMU_A32_MAX_REGISTER_CALLS][2];
         uint32_t copyout_value;
-        uint32_t results[ILEMU_A32_MAX_SVC_RESULTS][2];
+        struct {
+            uint32_t fixed[ILEMU_A32_MAX_SVC_RESULTS][2];
+            uint32_t sampled_number;
+        } results;
     } inline_data;
 } run_request;
 _Static_assert(sizeof(run_request) == sizeof(IlemuA32InlineBatchRequestV2), "inline batch request layout");
@@ -525,9 +528,15 @@ static size_t inline_limit(uint32_t opcode)
         : opcode == ILEMU_A32_RUN_INLINE_BATCH ? ILEMU_A32_MAX_INLINE_PAGES : 0;
 }
 
+static size_t svc_results_size(uint32_t opcode)
+{
+    return opcode == ILEMU_A32_RUN_SVC_SAMPLE ? sizeof(run_request.inline_data.results)
+        : opcode == ILEMU_A32_RUN_SVC_RESULTS ? sizeof(run_request.inline_data.results.fixed) : 0;
+}
+
 static bool is_svc_batch(uint32_t opcode)
 {
-    return opcode == ILEMU_A32_RUN_SVC_COPYOUT || opcode == ILEMU_A32_RUN_SVC_RESULTS;
+    return opcode == ILEMU_A32_RUN_SVC_COPYOUT || svc_results_size(opcode);
 }
 
 static void begin_run(uint32_t opcode)
@@ -603,10 +612,14 @@ static bool next_shared_run(struct Carrier *carrier)
         if (extra_bytes != sizeof(run_request.inline_data.entries))
             return false;
         __builtin_memcpy_inline(run_request.inline_data.entries, tail, sizeof(run_request.inline_data.entries));
-    } else if (header.opcode == ILEMU_A32_RUN_SVC_RESULTS) {
-        if (extra_bytes != sizeof(run_request.inline_data.results))
+    } else if (svc_results_size(header.opcode)) {
+        if (extra_bytes != svc_results_size(header.opcode))
             return false;
-        __builtin_memcpy_inline(run_request.inline_data.results, tail, sizeof(run_request.inline_data.results));
+        __builtin_memcpy_inline(run_request.inline_data.results.fixed, tail,
+                                sizeof(run_request.inline_data.results.fixed));
+        if (header.opcode == ILEMU_A32_RUN_SVC_SAMPLE)
+            __builtin_memcpy_inline(&run_request.inline_data.results.sampled_number,
+                tail + sizeof(run_request.inline_data.results.fixed), sizeof(uint32_t));
     } else if (header.opcode == ILEMU_A32_RUN_SVC_COPYOUT) {
         if (extra_bytes != sizeof(uint32_t))
             return false;
@@ -767,6 +780,33 @@ static bool record_register_call(mcontext_t *context)
     return false;
 }
 
+static bool sample_svc(mcontext_t *context)
+{
+    // Reuse only the protected middle page during a serial trap. Never
+    // leave the exchange mapped on return to guest instructions.
+    _Static_assert(__atomic_always_lock_free(1, 0), "sample flag");
+    _Static_assert(ILEMU_A32_PAGE_SIZE + 12 + sizeof(IlemuA32Header) +
+        sizeof(run_request) <= sizeof(exchange->request_bytes), "sample outside command");
+    if (!exchange_active || parallel_run)
+        return false;
+    protect_short_exchange(PROT_READ | PROT_WRITE);
+    bool accepted = false;
+    if (frame_state(&exchange->reply) == ILEMU_A32_LISTENING) {
+        uint8_t *slot = sample_slot(exchange);
+        __atomic_store_n(slot, 1, __ATOMIC_RELEASE);
+        for (unsigned i = 0; i < 2048; ++i) {
+            if (!__atomic_load_n(slot, __ATOMIC_ACQUIRE)) {
+                __builtin_memcpy_inline(&context->arm_r0, slot + 4, 2 * sizeof(uint32_t));
+                accepted = true;
+                break;
+            }
+            __asm__ volatile("yield");
+        }
+    }
+    protect_short_exchange(PROT_NONE);
+    return accepted;
+}
+
 static bool serve_svc_batch(mcontext_t *context)
 {
     if ((uint32_t)svc_count >= ILEMU_A32_MAX_SVC_COMPLETIONS || (context->arm_cpsr & 0x200U))
@@ -781,14 +821,19 @@ static bool serve_svc_batch(mcontext_t *context)
     if (instruction != (thumb ? 0xdf80U : 0xef000080U))
         return false;
 
-    uint32_t value = 0;
-    if (svc_batch_opcode == ILEMU_A32_RUN_SVC_RESULTS) {
+    if (svc_batch_opcode == ILEMU_A32_RUN_SVC_SAMPLE && context->arm_ip &&
+        context->arm_ip == run_request.inline_data.results.sampled_number) {
+        if (!sample_svc(context))
+            return false;
+    } else if (svc_results_size((uint32_t)svc_batch_opcode)) {
         unsigned i = 0;
-        while (i < ILEMU_A32_MAX_SVC_RESULTS && context->arm_ip != run_request.inline_data.results[i][0])
+        while (i < ILEMU_A32_MAX_SVC_RESULTS &&
+               context->arm_ip != run_request.inline_data.results.fixed[i][0])
             ++i;
         if (!context->arm_ip || i == ILEMU_A32_MAX_SVC_RESULTS)
             return false;
-        value = run_request.inline_data.results[i][1];
+        context->arm_r0 = run_request.inline_data.results.fixed[i][1];
+        context->arm_r1 = 0;
     } else {
         const IlemuA32State *entry = &run_request.run.state;
         const uint32_t destination = entry->regs[2];
@@ -801,9 +846,9 @@ static bool serve_svc_batch(mcontext_t *context)
             (GUEST_MAPPED | GUEST_CANONICAL_PAGE | ILEMU_A32_READ | ILEMU_A32_WRITE))
             return false;
         *(volatile uint32_t *)(uintptr_t)destination = run_request.inline_data.copyout_value;
+        context->arm_r0 = 0;
+        context->arm_r1 = 0;
     }
-    context->arm_r0 = value;
-    context->arm_r1 = 0;
     context->arm_cpsr &= ~(1U << 29);
     ++svc_count;
     return true;
@@ -1859,9 +1904,9 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
     const bool svc_batch = is_svc_batch(header->opcode);
     const bool journal = header->opcode == ILEMU_A32_RUN_REGISTER_CALLS;
     const size_t count_bytes = (svc_batch || journal) ? sizeof(uint32_t) : 0;
+    const size_t results_size = svc_results_size(header->opcode);
     const size_t request_extra = journal ? sizeof(run_request.inline_data.entries)
-        : header->opcode == ILEMU_A32_RUN_SVC_RESULTS ? sizeof(run_request.inline_data.results)
-                                                     : count_bytes;
+        : results_size ? results_size : count_bytes;
     const size_t batch_limit = inline_limit(header->opcode);
     const size_t request_size = header->payload_size;
     const size_t previous_bytes = request_size - sizeof(run_request.run);
@@ -1874,6 +1919,8 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
                                                 : sizeof(run_request.run) + request_extra)) {
         finish(1);
     }
+    if (header->opcode == ILEMU_A32_RUN_SVC_SAMPLE && (!exchange_active || repair))
+        finish(1);
     if (!read_all(&run_request, request_size))
         finish(1);
 
@@ -2258,7 +2305,7 @@ int main(void)
             (threads_available ? ILEMU_A32_CAP_RUN_THREADS | ILEMU_A32_CAP_THREAD_SLOTS : 0) |
             (have_host_load_layout ? ILEMU_A32_CAP_HOST_LOAD_LAYOUT : 0) |
             (exchange ? ILEMU_A32_CAP_RUN_EXCHANGE | ILEMU_A32_CAP_STREAM_RUN_REPLY |
-                        ILEMU_A32_CAP_STREAM_PUSH_REPLY : 0) |
+                        ILEMU_A32_CAP_STREAM_PUSH_REPLY | ILEMU_A32_CAP_RUN_SVC_SAMPLE : 0) |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
             (alias_channel_available ?
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE : 0),
@@ -2297,6 +2344,7 @@ static _Noreturn void command_loop(struct Carrier *owner)
         case ILEMU_A32_RUN:
         case ILEMU_A32_RUN_SVC_COPYOUT:
         case ILEMU_A32_RUN_SVC_RESULTS:
+        case ILEMU_A32_RUN_SVC_SAMPLE:
         case ILEMU_A32_RUN_REGISTER_CALLS:
         case ILEMU_A32_RUN_GUARDED:
         case ILEMU_A32_RUN_INLINE:

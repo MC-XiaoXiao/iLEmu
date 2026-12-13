@@ -209,6 +209,11 @@ public:
 
     IlemuA32FrameSlot* request_slot() noexcept { return &frames_->request; }
 
+    void reset_sample() noexcept
+    {
+        __atomic_store_n(sample_slot(frames_), 0, __ATOMIC_RELAXED);
+    }
+
     // The receiver can park between our initial state check and publication.
     // Once either CAS commits the batch, never resend it on the socket. Even
     // a missed wake leaves the receiver's bounded wait and final take intact.
@@ -257,14 +262,14 @@ public:
     void offer_reply() noexcept { offer_frame(&frames_->reply); }
 
     void receive_batch(std::span<std::byte> buffer, std::span<const std::byte>& received,
-        Clock::time_point deadline, std::size_t expected_replies)
+        Clock::time_point deadline, std::size_t expected_replies, const SvcBatch::Sample* sample)
     {
         auto& reply = frames_->reply;
         // Poll for short handoffs only. Spinning through a compute-bound
         // guest's entire quantum competes with it for a fast host core.
         // A later reply uses the stream with the same absolute deadline.
         if (frame_state(&reply) == ILEMU_A32_LISTENING)
-            wait_for_reply(reply, deadline, 140us);
+            wait_for_reply(reply, deadline, 140us, sample);
         const auto length = take_frame(&reply);
         if (!length)
             return;
@@ -291,15 +296,24 @@ public:
     }
 
 private:
-    static void wait_for_reply(const IlemuA32FrameSlot& reply,
-        Clock::time_point deadline, Clock::duration window)
+    void wait_for_reply(const IlemuA32FrameSlot& reply,
+        Clock::time_point deadline, Clock::duration window, const SvcBatch::Sample* sample)
     {
         // Check the shared slot every iteration, but amortize monotonic
         // clock reads over short bursts. The stream fallback uses the same
         // absolute deadline even when this speculative wait runs out.
         const auto until = std::min(deadline, Clock::now() + window);
+        auto* slot = sample ? sample_slot(frames_) : nullptr;
+        unsigned remaining = ILEMU_A32_MAX_SVC_COMPLETIONS;
         for (unsigned iteration = 1; frame_state(&reply) == ILEMU_A32_LISTENING;
              ++iteration) {
+            if (slot && __atomic_load_n(slot, __ATOMIC_ACQUIRE) == 1) {
+                const auto values = sample->read();
+                std::memcpy(slot + 4, values.data(), 2 * sizeof(std::uint32_t));
+                __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+                if (!--remaining)
+                    slot = nullptr;
+            }
 #if defined(__i386__) || defined(__x86_64__)
             __builtin_ia32_pause();
 #elif defined(__arm__) || defined(__aarch64__)
@@ -436,6 +450,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
         svc_copyout_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_COPYOUT) != 0;
         svc_results_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_RESULTS) != 0;
+        svc_sample_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_SAMPLE) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
         host_load_layout_supported_ = (hello.capabilities & ILEMU_A32_CAP_HOST_LOAD_LAYOUT) != 0;
@@ -998,6 +1013,9 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         ? std::get_if<SvcBatch::Copyout>(&svc_batch->request) : nullptr;
     const auto* results = allow_svc && svc_results_supported_
         ? std::get_if<SvcBatch::Results>(&svc_batch->request) : nullptr;
+    const auto* sample = results && svc_sample_supported_ && exchange_active_ &&
+            results->sample.number && results->sample.read
+        ? &results->sample : nullptr;
     const bool repeat = results || (copyout &&
         thread.registers[15] == copyout->next_pc && thread.registers[12] == copyout->number &&
         thread.registers[1] == 0 && thread.registers[2] == copyout->destination &&
@@ -1019,11 +1037,16 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         std::memcpy(command_body.previous_pages, batch->entries.data(), sizeof(batch->entries));
         body = bytes_of(command_body);
     } else if (results) {
-        opcode = ILEMU_A32_RUN_SVC_RESULTS;
-        static_assert(sizeof(*results) == 2 * sizeof(std::uint32_t) * ILEMU_A32_MAX_SVC_RESULTS);
-        static_assert(sizeof(*results) <= sizeof(command_body.previous_pages));
-        std::memcpy(command_body.previous_pages, results->data(), sizeof(*results));
-        body = bytes_of(command_body).first(sizeof(request) + sizeof(*results));
+        opcode = sample ? ILEMU_A32_RUN_SVC_SAMPLE : ILEMU_A32_RUN_SVC_RESULTS;
+        constexpr auto size = sizeof(results->fixed);
+        static_assert(size == 2 * sizeof(std::uint32_t) * ILEMU_A32_MAX_SVC_RESULTS);
+        static_assert(size + sizeof(std::uint32_t) <= sizeof(command_body.previous_pages));
+        std::memcpy(command_body.previous_pages, results->fixed.data(), size);
+        if (sample) {
+            command_body.previous_pages[2 * ILEMU_A32_MAX_SVC_RESULTS] = sample->number;
+            exchange_->reset_sample();
+        }
+        body = bytes_of(command_body).first(sizeof(request) + size + (sample ? sizeof(std::uint32_t) : 0));
     } else if (repeat) {
         opcode = ILEMU_A32_RUN_SVC_COPYOUT;
         command_body.previous_pages[0] = copyout->value;
@@ -1043,7 +1066,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
 
     const auto deadline = [&] {
         if (!repair)
-            return send_command(opcode, body, {});
+            return send_command(opcode, body, {}, sample);
         IlemuA32RunRepair prefix {
             opcode, repair->operation, repair->base, repair->permissions
         };
@@ -1299,7 +1322,7 @@ void RunnerClient::receive_range_reply(std::uint32_t opcode, std::uint32_t base,
 }
 
 bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadline,
-    std::size_t expected_replies, StreamFallback fallback)
+    std::size_t expected_replies, StreamFallback fallback, const SvcBatch::Sample* sample)
 {
     bool offered_reply = false;
     const bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
@@ -1333,7 +1356,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         if (stream_group) {
             exchange_->publish_request(ILEMU_A32_STREAM);
         } else if (exchange_->try_send(pending)) {
-            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies);
+            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample);
             return true;
         }
 #if defined(__ANDROID__)
@@ -1377,12 +1400,13 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         }
     }
     if (offered_reply)
-        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies);
+        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, sample);
     return true;
 }
 
 RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,
-    std::span<const std::byte> body, std::span<const std::byte> data)
+    std::span<const std::byte> body, std::span<const std::byte> data,
+    const SvcBatch::Sample* sample)
 {
     const auto size = static_cast<std::uint32_t>(body.size() + data.size());
     IlemuA32Header header { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
@@ -1393,7 +1417,7 @@ RunnerClient::Clock::time_point RunnerClient::send_command(std::uint32_t opcode,
         { const_cast<std::byte*>(data.data()), data.size() }
     };
     const auto deadline = transport_deadline();
-    send_frames(segments, deadline);
+    send_frames(segments, deadline, 1, StreamFallback::Allow, sample);
     return deadline;
 }
 

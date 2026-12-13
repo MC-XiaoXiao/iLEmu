@@ -64,6 +64,7 @@ enum {
     ILEMU_A32_RUN_THREADS = 27,
     ILEMU_A32_RUN_SLOTS = 28,
     ILEMU_A32_RUN_SVC_RESULTS = 29,
+    ILEMU_A32_RUN_SVC_SAMPLE = 30,
 };
 
 enum {
@@ -105,6 +106,7 @@ enum {
     ILEMU_A32_CAP_RUN_THREADS = 8388608,
     ILEMU_A32_CAP_THREAD_SLOTS = 1U << 24,
     ILEMU_A32_CAP_RUN_SVC_RESULTS = 1U << 25,
+    ILEMU_A32_CAP_RUN_SVC_SAMPLE = 1U << 26,
 };
 
 enum {
@@ -303,7 +305,10 @@ typedef struct {
  * RUN_SVC_RESULTS appends MAX_SVC_RESULTS pairs of uint32_t r12 and
  * result. On an exact SVC #0x80 and nonzero matching r12, return the
  * result in r0, zero r1, clear carry. Same reply and lifetime as COPYOUT.
- * Neither operation may complete more than MAX_SVC_COMPLETIONS calls.
+ * RUN_SVC_SAMPLE extends RESULTS with one more nonzero r12. Each match
+ * requires a fresh r0:r1 pair from the owner via the frame exchange.
+ * The optional sampling window ends with this RUN and cannot be used
+ * in a repair or a group. All forms share MAX_SVC_COMPLETIONS.
  *
  * RUN_INLINE uses IlemuA32InlineRunRequest and the same result layout. A
  * successful SVC or TIMEOUT may append one IlemuA32InlineDirtyPage after the

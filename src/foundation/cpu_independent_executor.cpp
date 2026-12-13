@@ -35,6 +35,7 @@ struct Cpu::SvcOffer {
     execution::RegisterCallBatch* calls = nullptr;
     std::function<void(std::uint32_t)> complete;
     bool used_results = false;
+    std::uint32_t previous_syscall = 0;
 };
 
 void Cpu::offer_register_calls(execution::RegisterCallBatch& calls,
@@ -47,18 +48,22 @@ void Cpu::offer_register_calls(execution::RegisterCallBatch& calls,
     svc_offer_->complete = std::move(replay);
 }
 
-void Cpu::offer_svc_results(const execution::SvcBatch::Results& results,
+void Cpu::offer_svc_results(execution::SvcBatch::Results results,
     std::function<void(std::uint32_t)> charge)
 {
     // A more specific offer from the syscall handler takes precedence.
     if (!svc_offer_ || svc_offer_->complete || !charge)
         return;
-    // Keep ordinary BSD traffic on inline page publication. Only offer
-    // results if this entry or the immediately preceding RUN used one.
-    if (!svc_offer_->used_results && std::ranges::none_of(results,
-            [this](const auto& result) { return result.number == state_.registers[12]; }))
+    // One-off time reads often precede stores. Keep them on inline page
+    // publication until this caller repeats the query or uses a fixed result.
+    const auto number = state_.registers[12];
+    const bool repeated = number == svc_offer_->previous_syscall &&
+        results.sample.read && results.sample.number == number;
+    if (!svc_offer_->used_results && !repeated &&
+        std::ranges::none_of(results.fixed,
+            [number](const auto& result) { return result.number == number; }))
         return;
-    svc_offer_->batch = { results };
+    svc_offer_->batch = { std::move(results) };
     svc_offer_->complete = std::move(charge);
 }
 
@@ -339,6 +344,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 cpu.svc_offer_ = &offer;
             cpu.svc_handler_(cpu, *run.svc);
             cpu.svc_offer_ = nullptr;
+            offer.previous_syscall = *run.svc == 0x80U ? cpu.state_.registers[12] : 0;
             if (!result.host_yielded && cooperative && !single_step &&
                 cpu.requested_halt_reason_ == Dynarmic::HaltReason { } &&
                 !callback_fault_ &&

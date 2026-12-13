@@ -4306,9 +4306,18 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
             // fork, exec, or return to the scheduler ends the snapshot.
             // Parent PID and process group can change externally.
             if (can_batch_svc(cpu)) {
-                cpu.offer_svc_results({ { { 20, process_.pid }, { 24, process_.uid },
+                execution::SvcBatch::Results results;
+                results.fixed = { { { 20, process_.pid }, { 24, process_.uid },
                     { 25, process_.effective_uid }, { 43, process_.effective_gid },
-                    { 47, process_.gid } } }, [this](std::uint32_t count) {
+                    { 47, process_.gid } } };
+                // Earlier ARM wrappers receive the time in registers. Later
+                // kernels copy it to user pointers, so keep those on dispatch.
+                if (shared_state_->darwin_version < DarwinGeneration::Ios10) {
+                    results.sample = { 116, [this] {
+                        return bsd_support::get_time_of_day(shared_state_->clock);
+                    } };
+                }
+                cpu.offer_svc_results(std::move(results), [this](std::uint32_t count) {
                     const std::lock_guard lock { mutex_ };
                     task_syscalls_->record_unix(count);
                 });

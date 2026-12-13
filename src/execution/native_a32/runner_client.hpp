@@ -162,7 +162,8 @@ private:
     // Separate returns false without sending if the batch cannot use the
     // shared exchange. The caller then issues individual stream commands.
     bool send_frames(std::span<iovec>, Clock::time_point deadline,
-        std::size_t expected_replies = 1, StreamFallback = StreamFallback::Allow);
+        std::size_t expected_replies = 1, StreamFallback = StreamFallback::Allow,
+        const SvcBatch::Sample* sample = nullptr);
     ssize_t read_response(std::span<std::byte>, Clock::time_point deadline);
     void receive_bytes(std::span<std::byte>, Clock::time_point deadline);
     void receive_stream(std::span<std::byte>& remaining, Clock::time_point deadline);
@@ -179,7 +180,7 @@ private:
     bool receive_writeback_range(std::span<const PageRearm>, const PageCommit& publish,
         std::exception_ptr& first_error, Clock::time_point deadline);
     Clock::time_point send_command(std::uint32_t opcode, std::span<const std::byte> body,
-        std::span<const std::byte> data);
+        std::span<const std::byte> data, const SvcBatch::Sample* sample = nullptr);
     void command(std::uint32_t opcode, std::span<const std::byte> body,
         std::span<const std::byte> data, std::span<std::byte> reply);
 
@@ -206,6 +207,7 @@ private:
     bool register_calls_supported_ = false;
     bool svc_copyout_supported_ = false;
     bool svc_results_supported_ = false;
+    bool svc_sample_supported_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;
     bool host_load_layout_supported_ {};

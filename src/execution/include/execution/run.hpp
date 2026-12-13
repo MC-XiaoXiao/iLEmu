@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -57,16 +58,26 @@ public:
 };
 // A serial SVC handler can authorize a bounded number of SVC #0x80
 // completions during the next Run only. No offer survives another stop.
-// Both forms clear carry and return zero in r1. The backend may decline.
+// All forms clear carry. The backend may decline.
 struct SvcBatch {
     // Repeat an identical word copyout with null r1 and the same r2.
     struct Copyout {
         std::uint32_t next_pc, number, destination, value;
         bool thumb;
     };
-    // Pure queries ignore the arguments and return a snapshot in r0.
+    // Pure queries ignore the arguments and return a snapshot in r0, zero in r1.
     struct Result { std::uint32_t number, value; };
-    using Results = std::array<Result, 5>;
+    // Sample only on demand, on the execution owner under the current lease.
+    // The reader cannot access guest state or reenter the executor. A sample
+    // may be discarded if the backend declines the call.
+    struct Sample {
+        std::uint32_t number = 0;
+        std::function<std::array<std::uint32_t, 2>()> read;
+    };
+    struct Results {
+        std::array<Result, 5> fixed;
+        Sample sample {};
+    };
     std::variant<Copyout, Results> request;
     std::uint32_t completed = 0;
 };
