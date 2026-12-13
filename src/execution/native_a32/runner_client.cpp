@@ -451,6 +451,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         svc_copyout_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_COPYOUT) != 0;
         svc_results_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_RESULTS) != 0;
         svc_sample_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_SAMPLE) != 0;
+        mach_sample_supported_ = svc_sample_supported_ &&
+            (hello.capabilities & ILEMU_A32_CAP_RUN_MACH_SAMPLE) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
         host_load_layout_supported_ = (hello.capabilities & ILEMU_A32_CAP_HOST_LOAD_LAYOUT) != 0;
@@ -1013,6 +1015,10 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         ? std::get_if<SvcBatch::Copyout>(&svc_batch->request) : nullptr;
     const auto* results = allow_svc && svc_results_supported_
         ? std::get_if<SvcBatch::Results>(&svc_batch->request) : nullptr;
+    // Older sampling helpers always clear carry, including on a Mach trap.
+    if (results && results->sample.number > INT32_MAX &&
+        (!mach_sample_supported_ || !exchange_active_))
+        results = nullptr;
     const auto* sample = results && svc_sample_supported_ && exchange_active_ &&
             results->sample.number && results->sample.read
         ? &results->sample : nullptr;

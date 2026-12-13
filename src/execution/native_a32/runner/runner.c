@@ -821,8 +821,9 @@ static bool serve_svc_batch(mcontext_t *context)
     if (instruction != (thumb ? 0xdf80U : 0xef000080U))
         return false;
 
-    if (svc_batch_opcode == ILEMU_A32_RUN_SVC_SAMPLE && context->arm_ip &&
-        context->arm_ip == run_request.inline_data.results.sampled_number) {
+    const bool sampled = svc_batch_opcode == ILEMU_A32_RUN_SVC_SAMPLE && context->arm_ip &&
+        context->arm_ip == run_request.inline_data.results.sampled_number;
+    if (sampled) {
         if (!sample_svc(context))
             return false;
     } else if (svc_results_size((uint32_t)svc_batch_opcode)) {
@@ -849,7 +850,8 @@ static bool serve_svc_batch(mcontext_t *context)
         context->arm_r0 = 0;
         context->arm_r1 = 0;
     }
-    context->arm_cpsr &= ~(1U << 29);
+    if (!sampled || context->arm_ip <= INT32_MAX)
+        context->arm_cpsr &= ~(1U << 29);
     ++svc_count;
     return true;
 }
@@ -2331,7 +2333,8 @@ int main(void)
             (threads_available ? ILEMU_A32_CAP_RUN_THREADS | ILEMU_A32_CAP_THREAD_SLOTS : 0) |
             (have_host_load_layout ? ILEMU_A32_CAP_HOST_LOAD_LAYOUT : 0) |
             (exchange ? ILEMU_A32_CAP_RUN_EXCHANGE | ILEMU_A32_CAP_STREAM_RUN_REPLY |
-                        ILEMU_A32_CAP_STREAM_PUSH_REPLY | ILEMU_A32_CAP_RUN_SVC_SAMPLE : 0) |
+                        ILEMU_A32_CAP_STREAM_PUSH_REPLY | ILEMU_A32_CAP_RUN_SVC_SAMPLE |
+                        ILEMU_A32_CAP_RUN_MACH_SAMPLE : 0) |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
             (alias_channel_available ?
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE : 0),

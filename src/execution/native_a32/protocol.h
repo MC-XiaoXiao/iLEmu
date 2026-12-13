@@ -107,6 +107,7 @@ enum {
     ILEMU_A32_CAP_THREAD_SLOTS = 1U << 24,
     ILEMU_A32_CAP_RUN_SVC_RESULTS = 1U << 25,
     ILEMU_A32_CAP_RUN_SVC_SAMPLE = 1U << 26,
+    ILEMU_A32_CAP_RUN_MACH_SAMPLE = 1U << 27,
 };
 
 enum {
@@ -307,6 +308,8 @@ typedef struct {
  * result in r0, zero r1, clear carry. Same reply and lifetime as COPYOUT.
  * RUN_SVC_SAMPLE extends RESULTS with one more nonzero r12. Each match
  * requires a fresh r0:r1 pair from the owner via the frame exchange.
+ * A negative sampled r12 requires CAP_RUN_MACH_SAMPLE and preserves
+ * carry. Other sampled calls clear carry as for fixed results.
  * The optional sampling window ends with this RUN and cannot be used
  * in a repair or a group. All forms share MAX_SVC_COMPLETIONS.
  *

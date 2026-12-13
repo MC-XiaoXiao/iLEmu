@@ -58,7 +58,8 @@ public:
 };
 // A serial SVC handler can authorize a bounded number of SVC #0x80
 // completions during the next Run only. No offer survives another stop.
-// All forms clear carry. The backend may decline.
+// BSD results clear carry. A sampled Mach trap preserves the flags.
+// The backend may decline.
 struct SvcBatch {
     // Repeat an identical word copyout with null r1 and the same r2.
     struct Copyout {
@@ -71,6 +72,7 @@ struct SvcBatch {
     // The reader cannot access guest state or reenter the executor. A sample
     // may be discarded if the backend declines the call.
     struct Sample {
+        // A negative signed r12 selects the Mach calling convention.
         std::uint32_t number = 0;
         std::function<std::array<std::uint32_t, 2>()> read;
     };
