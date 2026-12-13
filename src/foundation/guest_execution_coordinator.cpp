@@ -320,6 +320,9 @@ void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
         const execution::GuestCooperationScope cooperation {
             request.cooperation_signal, request.completion_generation,
             request.commit_signal, request.commit_generation };
+        std::optional<execution::NativeDispatchScope> native;
+        if (request.native_dispatch)
+            native.emplace(*request.native_dispatch);
         std::optional<AddressSpace::ExclusiveAccess> access;
         if (request.exclusive_memory)
             access.emplace(*request.exclusive_memory);

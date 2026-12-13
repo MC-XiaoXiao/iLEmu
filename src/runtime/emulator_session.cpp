@@ -470,8 +470,10 @@ void EmulatorSession::run()
     GuestExecutionCoordinator::CpuTimeSource thread_cpu_time;
     if (!native_a32 && device_time_policy == DeviceTimePolicy::HostMappedInteractive)
         thread_cpu_time = [&host] { return host.thread_cpu_time_nanoseconds(); };
+    const auto host_concurrency =
+        std::max<unsigned>(1U, std::thread::hardware_concurrency());
     const auto execution_channel_count = native_a32
-        ? NativeProcessRuntime::host_channels(guest_processor_count) : guest_processor_count;
+        ? NativeProcessRuntime::host_channels(host_concurrency) : guest_processor_count;
     auto guest_execution_coordinator =
         std::make_unique<GuestExecutionCoordinator>(execution_channel_count,
             thread_cpu_time);
@@ -810,10 +812,9 @@ void EmulatorSession::run()
         };
     RuntimeIndex runtime_index;
     HostResourceBudget host_resource_budget;
-    const auto host_concurrency =
-        std::max<unsigned>(1U, std::thread::hardware_concurrency());
     const auto reserved_guest_workers =
-        std::max<std::size_t>(1U, guest_processor_count);
+        native_a32 ? std::min(host_concurrency, execution::NativeDispatch::capacity)
+                   : std::max<std::size_t>(1U, guest_processor_count);
     const auto spare_host_workers =
         host_concurrency > reserved_guest_workers
             ? static_cast<std::size_t>(host_concurrency) -
@@ -835,7 +836,8 @@ void EmulatorSession::run()
     }
     const auto execution_worker_counts = native_a32
         ? " coordinator-workers=" + std::to_string(execution_channel_count) +
-            " native-runner-concurrency-limit=" + std::to_string(execution_channel_count)
+            " native-runner-concurrency-limit=" + std::to_string(execution_channel_count) +
+            " native-threads-per-vm=" + std::to_string(reserved_guest_workers)
         : " guest-workers-reserved=" + std::to_string(reserved_guest_workers);
     output.line(
         "[host] background-workers=" +
@@ -1665,7 +1667,7 @@ void EmulatorSession::run()
             iokit_abi::display_vsync::period_absolute_time) } };
     GuestParallelismPolicy guest_parallelism_policy {
         guest_ticks_per_second, guest_processor_count };
-    NativeProcessRuntime native_process_runtime { output, guest_processor_count };
+    NativeProcessRuntime native_process_runtime { output, guest_processor_count, host_concurrency };
     std::optional<XnuThreadId> last_serial_thread;
     std::optional<XnuThreadId> scheduler_handoff_thread;
     std::optional<XnuThreadId> native_event_yielded_thread;
@@ -1869,6 +1871,8 @@ void EmulatorSession::run()
                 if (native_a32)
                     native_process_runtime.forget_thread(
                         { pid, static_cast<std::uint32_t>(processor) });
+                if (runtime_ptr->native_compute_thread == processor)
+                    runtime_ptr->native_compute_thread.reset();
                 runtime_ptr->allocated[processor] = false;
                 return true;
             });
@@ -3287,7 +3291,7 @@ void EmulatorSession::run()
         using ControlMode = execution::ExecutorFactory::ControlMode;
         const bool headless = native_a32 && !display_presenter && !live_control;
         const auto execution_scope = independent_event_owner || headless
-            ? options.executor_factory.enter_control(execution_channel_count,
+            ? options.executor_factory.enter_control(native_a32 ? 1U : execution_channel_count,
                   headless ? ControlMode::Headless : ControlMode::Interactive)
             : nullptr;
         if (native_a32) {
@@ -4684,7 +4688,7 @@ void EmulatorSession::run()
                     prepared.runtime->precompile_tasks.empty()
                 ? prepared.runtime->memory.get() : nullptr;
             prepared.execution.cpu->set_parallel_memory_allowed(
-                (shared_vm || tiered_execution) &&
+                !native_a32 && (shared_vm || tiered_execution) &&
                 prepared.runtime->precompile_tasks.empty());
             prepared.execution.cpu->set_svc_dispatch_mode(
                 prepared.deferred_svc ? SvcDispatchMode::Deferred
@@ -4693,7 +4697,7 @@ void EmulatorSession::run()
                 prepared.execution.host_channel = static_cast<std::size_t>(
                     &prepared - prepared_slices.data());
                 if (native_process_runtime.switch_thread(prepared.scheduled.thread,
-                        prepared.scheduled.processor))
+                        prepared.scheduled.processor, parallel_guest_batch))
                     prepared.execution.cpu->clear_exclusive_state(
                         prepared.scheduled.processor);
                 const auto now = std::chrono::steady_clock::now();
@@ -4751,20 +4755,16 @@ void EmulatorSession::run()
         pending_kernel_entries = prepared_slices;
         serial_phase.checkpoint(PerfLatencyKind::RuntimeGuestExecution);
         if (native_a32) {
-            if (parallel_guest_batch) {
+            if (!prepared_slices.empty()) {
+                auto& first = prepared_slices.front();
+                if (!parallel_guest_batch && !scheduler.activate_native_slice(first.scheduled))
+                    throw std::logic_error { "native singleton admission is no longer pending" };
                 for (auto& prepared : prepared_slices)
                     execution_requests.push_back(&prepared.execution);
-                native_process_runtime.record_host_batch(execution_requests.size());
-                guest_execution_coordinator->run(execution_requests, service_host);
-            } else if (!prepared_slices.empty()) {
-                auto& prepared = prepared_slices.front();
-                // Immediate SVC can query scheduling and change lifecycle
-                // state. Install its guest context before entering the CPU.
-                if (!scheduler.activate_native_slice(prepared.scheduled))
-                    throw std::logic_error { "native singleton admission is no longer pending" };
-                GlesCopyAssist assist { prepared.execution.continuation != nullptr };
-                guest_execution_coordinator->run_on_control_owner(
-                    prepared.execution, service_host);
+                const bool same_vm = first.runtime == prepared_slices.back().runtime;
+                GlesCopyAssist assist { first.execution.continuation != nullptr };
+                native_process_runtime.run(*guest_execution_coordinator,
+                    execution_requests, same_vm, service_host);
             }
         } else if (parallel_guest_batch) {
             for (auto& prepared : prepared_slices)
@@ -4859,6 +4859,13 @@ void EmulatorSession::run()
                 std::optional<XnuScheduledSlice> { prepared.scheduled };
             if (!scheduler.contains(scheduled->thread))
                 continue;
+            if (native_a32) {
+                const auto slot = scheduled->thread.thread;
+                if (prepared.execution.native_dispatch->watchdog_expired)
+                    runtime.native_compute_thread = slot;
+                else if (runtime.native_compute_thread == slot)
+                    runtime.native_compute_thread.reset();
+            }
             const auto index = prepared.thread_index;
             auto& cpu = *prepared.execution.cpu;
             auto quantum_ticks = quantum_elapsed_ticks(prepared.execution);

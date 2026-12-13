@@ -4,6 +4,7 @@
 #include "execution/cooperation.hpp"
 #include "execution/factory.hpp"
 #include "execution/native_a32_error.hpp"
+#include "execution/native_dispatch.hpp"
 #include "execution/native_memory.hpp"
 
 #include <bit>
@@ -123,10 +124,77 @@ struct ArmInstructionTrap {
 
 using GuestExit = std::variant<RunResult, LowAddressTrap, ArmInstructionTrap>;
 
+// A Linux time slice can end and resume without crossing the helper
+// boundary. The timer only bounds latency to a host event or cancellation.
+std::uint32_t watchdog_ms(Clock::time_point deadline)
+{
+    using namespace std::chrono;
+    const auto remaining = deadline - Clock::now();
+    return static_cast<std::uint32_t>(std::clamp(ceil<milliseconds>(remaining),
+        milliseconds { 1 }, milliseconds { 8 }).count());
+}
+
+std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
+    RunnerSession& session, const CpuThreadState& leader, NativeDispatch& dispatch,
+    std::uint32_t timeout_ms)
+{
+    static_assert(NativeDispatch::capacity == ILEMU_A32_MAX_THREADS);
+    if (!session.runner.supports_threads() || dispatch.peers_run ||
+        dispatch.peers.empty() || dispatch.peers.size() >= NativeDispatch::capacity)
+        return {};
+
+    std::array<const CpuThreadState*, NativeDispatch::capacity> states { &leader };
+    std::array<bool, NativeDispatch::capacity> background { dispatch.background };
+    std::array<IlemuA32RunResult, NativeDispatch::capacity> results;
+    std::array<NativePeer*, NativeDispatch::capacity> participants;
+    unsigned count = 1;
+    for (auto& peer : dispatch.peers) {
+        // Demand-paging and low-address assists belong to the faulting
+        // Cpu's own file-fault scope. Never prepare its fetch on the leader.
+        if (!session.permits(peer.state.registers[15], NativeAccess::Execute))
+            continue;
+        participants[count] = &peer;
+        states[count] = &peer.state;
+        background[count++] = peer.background;
+    }
+    if (count == 1)
+        return {};
+    auto outcome = session.runner.run_threads(std::span(states).first(count),
+        std::span(background).first(count), timeout_ms, std::span(results).first(count));
+    if (!outcome)
+        return {};
+    for (std::size_t i = 1; i < count; ++i) {
+        const auto& result = results[i];
+        auto& peer = *participants[i];
+        import_state(peer.state, result.state);
+        peer.exception_pc = result.exception_pc;
+        if (result.reason == ILEMU_A32_SVC) {
+            peer.stop = NativePeer::Stop::Svc;
+            peer.svc = result.svc_immediate;
+        } else if (result.reason == ILEMU_A32_TIMEOUT) {
+            peer.stop = NativePeer::Stop::Timeout;
+        } else if (result.reason == ILEMU_A32_FAULT) {
+            // Interrupted memory operations and legacy ARM SWP have not
+            // retired. Resolve these with the owning Cpu's pager and assist.
+            if (result.signal_number == SIGTRAP)
+                peer.stop = NativePeer::Stop::Breakpoint;
+            else if (result.signal_number == SIGSEGV || result.signal_number == SIGBUS ||
+                     result.signal_number == SIGILL)
+                peer.stop = NativePeer::Stop::RetryInstruction;
+            else
+                peer.stop = NativePeer::Stop::Undefined;
+        } else {
+            throw std::runtime_error("native-a32 runner returned an invalid peer stop");
+        }
+    }
+    dispatch.peers_run = count - 1;
+    return outcome;
+}
+
 GuestExit run_guest(CpuThreadState& thread,
     NativeMemoryLease& memory, RunnerSession& session, Executor& assist,
     ArmInstructionProfile profile, std::uint64_t thread_incarnation,
-    bool allow_setup_overrun, SvcCopyout* copyout, RegisterCallBatch* calls,
+    bool allow_setup_overrun, Clock::time_point deadline, SvcCopyout* copyout, RegisterCallBatch* calls,
     const auto& checkpoint)
 {
     const auto entry = thread.registers[15];
@@ -162,9 +230,16 @@ GuestExit run_guest(CpuThreadState& thread,
             ++attempts;
 
         assist.clear_exclusive_state();
-        const auto outcome = session.run(
-            thread, static_cast<std::uint32_t>(native_quantum.count()), repair,
-            std::exchange(copyout, nullptr), std::exchange(calls, nullptr));
+        const auto timeout_ms = watchdog_ms(deadline);
+        const auto outcome = [&] {
+            auto* dispatch = NativeDispatchScope::current();
+            if (attempts == 1 && dispatch && !copyout && !calls) {
+                if (auto group = run_peers(session, thread, *dispatch, timeout_ms))
+                    return *group;
+            }
+            return session.run(thread, timeout_ms, repair,
+                std::exchange(copyout, nullptr), std::exchange(calls, nullptr));
+        }();
         session.accept_promoted_pages(outcome.promoted_pages());
         const auto& result = outcome.result;
         import_state(thread, result.state);
@@ -176,6 +251,9 @@ GuestExit run_guest(CpuThreadState& thread,
             return boundary;
         }
         if (result.reason == ILEMU_A32_TIMEOUT) {
+            if (auto* dispatch = NativeDispatchScope::current();
+                dispatch && !dispatch->peers_run)
+                dispatch->watchdog_expired = true;
             const auto reason = checkpoint();
             return stopped(reason == StopReason::None
                     ? StopReason::HostDeadline : reason, thread.registers[15]);
@@ -423,6 +501,8 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
             if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
                 return stopped(reason, thread.registers[15]);
 
+            const auto* dispatch = NativeDispatchScope::current();
+            active->runner.set_background(dispatch && dispatch->background);
             active->probe_image(memory->image_probe_address());
             if (const auto window = active->take_guarded_exclusive_window(
                     *memory, thread, request.guest_thread_incarnation)) {
@@ -449,6 +529,7 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
                 result = run_guest(thread, *memory, *active,
                     *low_address_assist_, source.arm_instruction_profile(),
                     request.guest_thread_incarnation, allow_setup_overrun,
+                    std::min(request.deadline, assist_deadline),
                     std::exchange(copyout, nullptr), std::exchange(calls, nullptr), checkpoint);
             } catch (const native_a32::RunnerResponseError&) {
                 // A matched error reply leaves the transport synchronized.

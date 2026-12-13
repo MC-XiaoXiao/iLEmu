@@ -164,6 +164,7 @@ struct Runtime {
     bool timer_deadline_observed { };
     bool reported_low_address_assist { };
     bool reported_native_runner { };
+    std::optional<std::uint32_t> native_compute_thread;
     std::uint32_t last_native_runner_pid { };
 
     [[nodiscard]] std::uint64_t begin_image_transition(
@@ -189,6 +190,7 @@ struct Runtime {
         precompile_tasks.clear();
         resume_after_execution_prepare = false;
         reported_native_runner = false;
+        native_compute_thread.reset();
         set_image_activation_pending(false);
         activation_release_deadline.reset();
         return next_epoch;

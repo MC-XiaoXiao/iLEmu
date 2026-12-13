@@ -18,6 +18,7 @@
 
 #include "foundation/cpu.hpp"
 #include "execution/cooperation.hpp"
+#include "execution/native_dispatch.hpp"
 
 namespace ilemu {
 
@@ -56,6 +57,7 @@ struct GuestExecutionRequest {
     // Native carriers can outnumber the configured guest processors.
     // Ordinary execution binds its channel to execution_slot.
     std::optional<std::size_t> host_channel { };
+    execution::NativeDispatch* native_dispatch { };
 
     [[nodiscard]] std::size_t channel() const noexcept
     {
