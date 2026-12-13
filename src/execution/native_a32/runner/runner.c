@@ -854,6 +854,8 @@ static bool serve_svc_batch(mcontext_t *context)
     return true;
 }
 
+static bool next_group_run(struct Carrier *carrier);
+
 static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
 {
     ucontext_t *context = raw_context;
@@ -921,12 +923,14 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
     if (carrier->phase != GUEST || !vfp)
         finish(1);
     // Signals are masked here. Keep the interrupted TLS across a direct
-    // RUN handoff, including its bounded wait. Only raw runner syscalls,
-    // lock-free atomics and inline copies are safe until we restore host
-    // TLS on every exit to the command loop (including re-entry failure).
+    // RUN handoff. Only raw runner syscalls, lock-free atomics and inline
+    // copies are safe until we restore host TLS on exit to the command loop.
     _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0), "shared slot atomics");
     stop_guest(carrier, signal_number, info, context, vfp, guest_rw);
-    if (!parallel_run && next_shared_run(carrier)) {
+    // A parked peer can outlive this group. After it publishes PARKED the
+    // owner may change parallel_run, reset the image or hand us the stream.
+    const bool parallel = parallel_run;
+    if (parallel ? next_group_run(carrier) : next_shared_run(carrier)) {
         // Return through this kernel frame directly. Restore the original
         // coprocessor records before installing another thread's VFP state.
         __builtin_memcpy_inline(context->uc_regspace, carrier->host_regspace,
@@ -934,13 +938,16 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         vfp = vfp_context(context);
         if (!vfp)
             finish(1);
-        protect_short_exchange(PROT_NONE);
+        if (!parallel)
+            protect_short_exchange(PROT_NONE);
         if (enter_guest(carrier, context, vfp))
             return;
+        if (parallel)
+            finish(1); // Other members may already have executed.
     }
     // A queued batch can span either outer page. Resume the regular
     // parser with the whole mapping accessible on every slow exit.
-    if (!parallel_run)
+    if (!parallel)
         protect_exchange(PROT_READ | PROT_WRITE);
     if (set_tls(carrier->host_tls_read_only, carrier->host_tls_user_rw))
         finish(1);
@@ -1568,28 +1575,43 @@ static void apply_policy(struct Carrier *carrier, bool background)
 
 static void execute_thread(struct Carrier *carrier)
 {
-    apply_policy(carrier, carrier->request->reserved & 1U);
     carrier->phase = ENTERING;
-    if (request_entry(carrier) || carrier->run_error || carrier->phase != IDLE ||
-        !carrier->result->signal_number)
+    if (request_entry(carrier) || carrier->run_error || carrier->phase != IDLE)
         finish(1); // A peer may already have modified guest memory.
 }
 
 // A group borrows parked threads for one entry. A singleton instead
 // transfers the command stream, so page repairs and subsequent RUNs on
 // the same Mach thread need no extra wakeup or return to slot zero.
-static void await_dispatch(struct Carrier *carrier)
+static bool await_group(struct Carrier *carrier)
 {
     uint32_t *state = &worker_states[carrier - carriers];
-    for (;;) {
-        const uint32_t action = wait_for_change(state, PARKED);
-        if (action == DISPATCH)
-            return;
-        if (action != RUNNING)
-            finish(1);
+    const uint32_t action = wait_for_change(state, PARKED);
+    if (action == DISPATCH)
+        return false;
+    if (action != RUNNING)
+        finish(1);
+    apply_policy(carrier, carrier->request->reserved & 1U);
+    return true;
+}
+
+// The command owner must collect all results before replying. Only borrowed
+// peers park in their signal frame. RUNNING supplies a complete new context
+// under the same mailbox acquire as the initial entry. DISPATCH unwinds the
+// original request_entry so that the peer can take over the command loop.
+static bool next_group_run(struct Carrier *carrier)
+{
+    uint32_t *state = &worker_states[carrier - carriers];
+    if (__atomic_load_n(state, __ATOMIC_RELAXED) == DISPATCH)
+        return false;
+    publish_state(state, PARKED);
+    return await_group(carrier);
+}
+
+static void await_dispatch(struct Carrier *carrier)
+{
+    if (await_group(carrier))
         execute_thread(carrier);
-        publish_state(state, PARKED);
-    }
 }
 
 static void resume_run(struct Carrier *carrier);
@@ -1741,10 +1763,12 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
             publish_state(&worker_states[group_members[i] - carriers], RUNNING);
     }
     const size_t slot = owner - carriers;
-    if (occupied[slot / 32U] & (1U << (slot % 32U)))
+    if (occupied[slot / 32U] & (1U << (slot % 32U))) {
+        apply_policy(owner, owner->request->reserved & 1U);
         execute_thread(owner);
-    else
+    } else {
         apply_policy(owner, false);
+    }
     for (size_t i = 0; i < count; ++i) {
         if (group_members[i] != owner)
             wait_worker(group_members[i]);
@@ -1752,6 +1776,8 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     parallel_run = false;
     for (size_t i = 0; i < count; ++i) {
         struct Carrier *carrier = group_members[i];
+        if (!results[i].signal_number)
+            finish(1);
         classify_stop(&results[i], (int)results[i].signal_number,
                       &carrier->stop_info, &carrier->stop_context);
         carrier->request = NULL;
