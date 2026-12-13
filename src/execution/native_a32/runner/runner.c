@@ -19,6 +19,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -66,6 +67,7 @@ struct Carrier {
     volatile sig_atomic_t run_error;
     int tid;
     int timer_id;
+    uint32_t running;
     uintptr_t host_tls_read_only;
     uint32_t host_tls_user_rw;
     mcontext_t host_context;
@@ -76,15 +78,24 @@ struct Carrier {
     siginfo_t stop_info;
     mcontext_t stop_context;
 };
-static struct Carrier carriers[ILEMU_A32_MAX_THREADS];
-static _Alignas(16) unsigned char signal_stacks[ILEMU_A32_MAX_THREADS][64 * 1024];
+// Alternate stacks are part of the owning pthread's allocation. Linux
+// records ss_sp in the signal frame even while both TLS registers are guest
+// values. The tag lives below the usable part of the alternate stack.
+struct SignalStack {
+    uint32_t slot;
+    _Alignas(16) unsigned char bytes[32 * 1024];
+};
+static struct SignalStack leader_stack;
+static struct Carrier carriers[ILEMU_A32_MAX_THREAD_SLOTS];
 static volatile sig_atomic_t parallel_run;
 static uint32_t guard_busy;
-// A peer can hit an SVC before another pthread has even left its futex.
-// Keep that stop visible to late entrants until the whole group parks.
-enum { GROUP_STOPPING = 1U << ILEMU_A32_MAX_THREADS };
-static uint32_t running_mask;
-static uint32_t worker_states[ILEMU_A32_MAX_THREADS];
+static uint32_t group_stopping;
+static size_t group_count;
+static struct Carrier *group_members[ILEMU_A32_MAX_THREAD_SLOTS];
+// Slot zero runs on the command owner. Its mailbox instead wakes the
+// pthread creator, which never executes guest instructions.
+static uint32_t worker_states[ILEMU_A32_MAX_THREAD_SLOTS];
+static uint32_t create_slot;
 static const struct sched_param normal_priority = { .sched_priority = 0 };
 static bool threads_available;
 static struct Carrier *const leader = &carriers[0];
@@ -328,13 +339,12 @@ static void shorten_timer(const struct Carrier *carrier)
 // next command because every carrier parks before the group replies.
 static void interrupt_peers(const struct Carrier *carrier)
 {
-    uint32_t peers = __atomic_exchange_n(&running_mask, GROUP_STOPPING, __ATOMIC_ACQ_REL);
-    if (peers & GROUP_STOPPING)
+    if (__atomic_exchange_n(&group_stopping, 1, __ATOMIC_SEQ_CST))
         return;
-    peers &= ~(1U << (carrier - carriers));
-    while (peers) {
-        shorten_timer(&carriers[__builtin_ctz(peers)]);
-        peers &= peers - 1;
+    for (size_t i = 0; i < group_count; ++i) {
+        struct Carrier *peer = group_members[i];
+        if (peer != carrier && __atomic_load_n(&peer->running, __ATOMIC_SEQ_CST))
+            shorten_timer(peer);
     }
 }
 
@@ -376,9 +386,13 @@ static bool enter_guest(struct Carrier *carrier, ucontext_t *context, struct Vfp
         carrier->phase = IDLE;
         return false;
     }
-    if (parallel_run && (__atomic_fetch_or(&running_mask,
-            1U << (carrier - carriers), __ATOMIC_ACQ_REL) & GROUP_STOPPING))
-        shorten_timer(carrier);
+    if (parallel_run) {
+        // Either the first stop sees this armed timer or the late entrant
+        // sees the stop. Keep both publications in one total order.
+        __atomic_store_n(&carrier->running, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&group_stopping, __ATOMIC_SEQ_CST))
+            shorten_timer(carrier);
+    }
     carrier->phase = GUEST;
     return true;
 }
@@ -480,10 +494,9 @@ static void stop_guest(struct Carrier *carrier, int signal_number, const siginfo
     __builtin_memcpy_inline(result->state.d, vfp->d, sizeof(vfp->d));
     result->state.fpscr = vfp->fpscr;
     if (parallel_run) {
+        __atomic_store_n(&carrier->running, 0, __ATOMIC_SEQ_CST);
         if (signal_number != TIMEOUT_SIGNAL)
             interrupt_peers(carrier);
-        else
-            __atomic_fetch_and(&running_mask, ~(1U << (carrier - carriers)), __ATOMIC_RELAXED);
         // Decoding an SVC on execute-only code may temporarily change its
         // permissions. Do this on the owner after every guest has stopped.
         __builtin_memcpy_inline(&carrier->stop_info, info, sizeof(*info));
@@ -541,7 +554,7 @@ static uint32_t append_run_records(uint8_t *tail, uint32_t opcode)
 
 // Chain clean RUNs with no pending page publication. The command loop
 // retains the final opcode for a slow exit, including a dirty stop.
-static bool next_shared_run(void)
+static bool next_shared_run(struct Carrier *carrier)
 {
     if (!short_run_opcode || dirty_count || reply_bytes || streaming_reply || offered_request ||
         (shared_request && request_offset != request_end))
@@ -565,7 +578,7 @@ static bool next_shared_run(void)
     if (!publish_frame(slot, sizeof(response) + response.payload_size))
         return false;
 
-    leader->phase = REPLIED;
+    carrier->phase = REPLIED;
     receive_next_frame();
     IlemuA32Header header;
     if (!shared_request || request_end < sizeof(header) + sizeof(run_request.run) ||
@@ -593,8 +606,12 @@ static bool next_shared_run(void)
                    header.opcode != ILEMU_A32_RUN_GUARDED && !inline_limit(header.opcode))) {
         return false;
     }
+    const uint32_t previous = run_request.run.reserved;
     __builtin_memcpy_inline(&run_request.run, bytes + sizeof(header), sizeof(run_request.run));
-    if (run_request.run.reserved || !valid_run_state(&run_request.run) ||
+    // Changing slot or scheduling policy requires a handoff through the
+    // normal parser, even for an otherwise chainable clean RUN.
+    if (run_request.run.reserved != previous || (previous >> 1) != (uint32_t)(carrier - carriers) ||
+        !valid_run_state(&run_request.run) ||
         !(page_flags(run_request.run.state.regs[15]) & ILEMU_A32_EXEC))
         return false;
 
@@ -774,11 +791,15 @@ static bool serve_svc_copyout(mcontext_t *context)
 
 static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
 {
-    const size_t index = ((uintptr_t)raw_context - (uintptr_t)signal_stacks) /
-                         sizeof(signal_stacks[0]);
-    if (index >= ILEMU_A32_MAX_THREADS)
+    ucontext_t *context = raw_context;
+    const uintptr_t stack = (uintptr_t)context->uc_stack.ss_sp;
+    if (!stack || (uintptr_t)context - stack >= sizeof(leader_stack.bytes))
         finish(1);
-    struct Carrier *carrier = &carriers[index];
+    const struct SignalStack *alternate =
+        (const struct SignalStack *)(stack - offsetof(struct SignalStack, bytes));
+    if (alternate->slot >= ILEMU_A32_MAX_THREAD_SLOTS)
+        finish(1);
+    struct Carrier *carrier = &carriers[alternate->slot];
     if (signal_number == TIMEOUT_SIGNAL) {
         if (info->si_code != SI_TIMER)
             return;
@@ -794,7 +815,6 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
          (carrier->phase != PROBE && carrier->phase != ENTERING)))
         return;
 
-    ucontext_t *context = raw_context;
     uint32_t guest_rw = 0;
     if (carrier->phase == GUEST) {
         if (signal_number == SIGSEGV) {
@@ -841,7 +861,7 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
     // TLS on every exit to the command loop (including re-entry failure).
     _Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0), "shared slot atomics");
     stop_guest(carrier, signal_number, info, context, vfp, guest_rw);
-    if (!parallel_run && next_shared_run()) {
+    if (!parallel_run && next_shared_run(carrier)) {
         // Return through this kernel frame directly. Restore the original
         // coprocessor records before installing another thread's VFP state.
         __builtin_memcpy_inline(context->uc_regspace, carrier->host_regspace,
@@ -891,13 +911,14 @@ static int prepare_signals(void)
     return 0;
 }
 
-static int prepare_carrier(struct Carrier *carrier)
+static int prepare_carrier(struct Carrier *carrier, struct SignalStack *stack)
 {
+    stack->slot = (uint32_t)(carrier - carriers);
     carrier->tid = gettid();
     carrier->host_tls_read_only = read_tls_read_only();
     carrier->host_tls_user_rw = read_tls_user_rw();
     const stack_t alternate = {
-        .ss_sp = signal_stacks[carrier - carriers], .ss_size = sizeof(signal_stacks[0]),
+        .ss_sp = stack->bytes, .ss_size = sizeof(stack->bytes),
     };
     if (sigaltstack(&alternate, NULL) < 0)
         return errno;
@@ -948,16 +969,13 @@ static int install_svc_filter(const struct Carrier *carrier)
     REQUIRE_WORD(args[4], ILEMU_A32_ALIAS_MAP_FD), \
     LOAD_WORD(args[5]), BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, ILEMU_A32_CANONICAL_SLOTS, 0, 1), TRAP, \
     ACCEPT
-    // Only a self-directed change between unprivileged policies, and
-    // private wait/wake on the three worker mailboxes, are needed here.
-    _Static_assert(ILEMU_A32_MAX_THREADS == 4, "mailbox filter covers all workers");
+    // Restrict private futex operations to the fixed mailbox array.
 #define WORKER_FILTER \
     LOAD_WORD(nr), \
     MATCH(__NR_futex, 0, 13), \
     LOAD_WORD(args[0]), \
-    MATCH((uintptr_t)&worker_states[1], 3, 0), \
-    MATCH((uintptr_t)&worker_states[2], 2, 0), \
-    MATCH((uintptr_t)&worker_states[3], 1, 0), TRAP, \
+    BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uintptr_t)worker_states, 1, 0), TRAP, \
+    BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uintptr_t)(worker_states + ILEMU_A32_MAX_THREAD_SLOTS), 0, 1), TRAP, \
     REQUIRE_WORD(args[3], 0), \
     LOAD_WORD(args[1]), MATCH(FUTEX_WAIT_PRIVATE, 1, 0), MATCH(FUTEX_WAKE_PRIVATE, 0, 1), \
     ACCEPT, TRAP, \
@@ -1462,22 +1480,28 @@ static void publish_state(uint32_t *state, uint32_t next)
 static void execute_thread(struct Carrier *carrier)
 {
     carrier->phase = ENTERING;
-    if (request_entry(carrier) || carrier->run_error || carrier->phase != IDLE ||
+    if (request_entry(carrier) || carrier->run_error ||
+        (carrier->phase != IDLE && (parallel_run || carrier->phase != REPLIED)) ||
         !carrier->result->signal_number)
-        finish(1); // A peer may already have modified guest memory.
+        finish(1); // Another context may already have modified guest memory.
 }
 
 static void *worker_loop(void *argument)
 {
     struct Carrier *carrier = argument;
     uint32_t *state = &worker_states[carrier - carriers];
-    if (prepare_carrier(carrier)) {
+    char name[16];
+    snprintf(name, sizeof(name), "ilemu-a32-%u", (unsigned)(carrier - carriers));
+    pthread_setname_np(pthread_self(), name);
+    struct SignalStack stack;
+    if (prepare_carrier(carrier, &stack)) {
         publish_state(state, UNAVAILABLE);
         return NULL;
     }
     carrier->phase = PROBE;
     if (request_entry(carrier) || carrier->phase != IDLE || carrier->run_error ||
         install_svc_filter(carrier)) {
+        CALL(__NR_timer_delete, carrier->timer_id, 0, 0);
         publish_state(state, UNAVAILABLE);
         return NULL;
     }
@@ -1487,7 +1511,7 @@ static void *worker_loop(void *argument)
         publish_state(state, PARKED);
         if (wait_for_change(state, PARKED) != RUNNING)
             finish(1);
-        const int requested = carrier->request->reserved ? SCHED_BATCH : SCHED_OTHER;
+        const int requested = (carrier->request->reserved & 1U) ? SCHED_BATCH : SCHED_OTHER;
         if (requested != policy &&
             runner_worker_syscall(__NR_sched_setscheduler, 0, requested,
                                   (uintptr_t)&normal_priority) == 0)
@@ -1496,39 +1520,89 @@ static void *worker_loop(void *argument)
     }
 }
 
-static bool prepare_workers(void)
+// pthread_create needs the host C library and is never available to a
+// guest execution thread. This thread only services the owner's slot
+// requests while all guest contexts are parked, before entering a RUN.
+static void *create_workers(void *unused)
 {
-    // Create all pthreads before the owner enters the syscall filter.
-    // Successfully initialized workers stay parked for the helper lifetime.
+    (void)unused;
+    pthread_setname_np(pthread_self(), "ilemu-a32-mgr");
     pthread_attr_t attributes;
-    if (pthread_attr_init(&attributes))
-        return false;
-    bool ready = !pthread_attr_setstacksize(&attributes, 64 * 1024);
-    for (size_t i = 1; ready && i < ILEMU_A32_MAX_THREADS; ++i) {
+    if (pthread_attr_init(&attributes) || pthread_attr_setstacksize(&attributes, 96 * 1024)) {
+        publish_state(worker_states, UNAVAILABLE);
+        return NULL;
+    }
+    for (;;) {
+        publish_state(worker_states, PARKED);
+        if (wait_for_change(worker_states, PARKED) != RUNNING)
+            finish(1);
+        const uint32_t slot = create_slot;
+        if (!slot || slot >= ILEMU_A32_MAX_THREAD_SLOTS)
+            finish(1);
+        uint32_t *state = &worker_states[slot];
         pthread_t thread;
-        if (pthread_create(&thread, &attributes, worker_loop, &carriers[i])) {
-            ready = false;
-            break;
-        }
-        ready = wait_for_change(&worker_states[i], STARTING) == PARKED;
-        if (!ready)
+        if (pthread_create(&thread, &attributes, worker_loop, &carriers[slot]))
+            publish_state(state, UNAVAILABLE);
+        else if (wait_for_change(state, STARTING) != PARKED)
             pthread_join(thread, NULL);
     }
-    pthread_attr_destroy(&attributes);
-    return ready;
+}
+
+static bool prepare_workers(void)
+{
+    pthread_t creator;
+    if (pthread_create(&creator, NULL, create_workers, NULL))
+        return false;
+    if (wait_for_change(worker_states, STARTING) == PARKED)
+        return true;
+    pthread_join(creator, NULL);
+    return false;
+}
+
+// Slot zero is the command owner. Other slots retain their own Linux
+// thread, timer, scheduling history and alternate stack across waits.
+// A reused Mach slot always imports a complete new architectural state.
+static bool ensure_worker(uint32_t slot)
+{
+    if (!slot)
+        return true;
+    if (!threads_available || slot >= ILEMU_A32_MAX_THREAD_SLOTS)
+        return false;
+    uint32_t *state = &worker_states[slot];
+    if (__atomic_load_n(state, __ATOMIC_ACQUIRE) == PARKED)
+        return true;
+    __atomic_store_n(state, STARTING, __ATOMIC_RELAXED);
+    create_slot = slot;
+    publish_state(worker_states, RUNNING);
+    if (wait_for_change(worker_states, RUNNING) != PARKED)
+        finish(1);
+    return __atomic_load_n(state, __ATOMIC_ACQUIRE) == PARKED;
+}
+
+static void wait_worker(const struct Carrier *carrier)
+{
+    if (wait_for_change(&worker_states[carrier - carriers], RUNNING) != PARKED)
+        finish(1);
 }
 
 static void handle_threads(const IlemuA32Header *header)
 {
-    IlemuA32RunRequest requests[ILEMU_A32_MAX_THREADS];
-    IlemuA32RunResult results[ILEMU_A32_MAX_THREADS] = { 0 };
+    // Only the command owner stages a group. Keep the worst case off
+    // the ARM stack and touch only the prefix actually used by this VM.
+    static IlemuA32RunRequest requests[ILEMU_A32_MAX_THREAD_SLOTS];
+    static IlemuA32RunResult results[ILEMU_A32_MAX_THREAD_SLOTS];
+    const bool slots = header->opcode == ILEMU_A32_RUN_SLOTS;
     const size_t count = header->payload_size / sizeof(*requests);
-    if (count < 2 || count > ILEMU_A32_MAX_THREADS ||
+    if (count < 2 || count > (slots ? ILEMU_A32_MAX_THREAD_SLOTS : ILEMU_A32_MAX_THREADS) ||
         count * sizeof(*requests) != header->payload_size ||
         !read_all(requests, header->payload_size))
         finish(1);
+    uint32_t occupied[(ILEMU_A32_MAX_THREAD_SLOTS + 31) / 32] = { 0 };
     for (size_t i = 0; i < count; ++i) {
-        if (!valid_run_state(&requests[i]) || requests[i].reserved > 1) {
+        const uint32_t slot = slots ? requests[i].reserved >> 1 : i;
+        const uint32_t bit = 1U << (slot % 32U);
+        if (!valid_run_state(&requests[i]) || (!slots && requests[i].reserved > 1) ||
+            slot >= ILEMU_A32_MAX_THREAD_SLOTS || (occupied[slot / 32U] & bit)) {
             reply(header->opcode, EINVAL, NULL, 0);
             return;
         }
@@ -1536,32 +1610,47 @@ static void handle_threads(const IlemuA32Header *header)
             reply(header->opcode, ENOTSUP, NULL, 0);
             return;
         }
+        occupied[slot / 32U] |= bit;
+        group_members[i] = &carriers[slot];
     }
 
-    // One lease and one set of page permissions cover the entire group.
-    // Workers see request/result storage only between the release/acquire
-    // handoffs. They can never chain commands or expose the IPC mapping.
+    // Complete all fallible preparation before granting any context entry.
+    // Once a worker has started, retrying the whole request is never safe.
+    for (size_t i = 0; i < count; ++i) {
+        if (!ensure_worker((uint32_t)(group_members[i] - carriers))) {
+            reply(header->opcode, slots ? EAGAIN : ENOTSUP, NULL, 0);
+            return;
+        }
+    }
+    memset(results, 0, count * sizeof(*results));
     begin_run(header->opcode);
-    __atomic_store_n(&running_mask, 0, __ATOMIC_RELAXED);
+    group_count = count;
+    __atomic_store_n(&group_stopping, 0, __ATOMIC_RELAXED);
     parallel_run = true;
     protect_exchange(PROT_NONE);
     for (size_t i = 0; i < count; ++i) {
-        carriers[i].request = &requests[i];
-        carriers[i].result = &results[i];
-        carriers[i].run_error = 0;
-        if (i)
-            publish_state(&worker_states[i], RUNNING);
+        struct Carrier *carrier = group_members[i];
+        carrier->request = &requests[i];
+        carrier->result = &results[i];
+        carrier->run_error = 0;
     }
-    execute_thread(leader);
-    for (size_t i = 1; i < count; ++i)
-        if (wait_for_change(&worker_states[i], RUNNING) != PARKED)
-            finish(1);
+    for (size_t i = 0; i < count; ++i) {
+        if (group_members[i] != leader)
+            publish_state(&worker_states[group_members[i] - carriers], RUNNING);
+    }
+    if (occupied[0] & 1U)
+        execute_thread(leader);
+    for (size_t i = 0; i < count; ++i) {
+        if (group_members[i] != leader)
+            wait_worker(group_members[i]);
+    }
     parallel_run = false;
     for (size_t i = 0; i < count; ++i) {
-        carriers[i].request = i ? NULL : &run_request.run;
-        carriers[i].result = i ? NULL : &run_output.result;
+        struct Carrier *carrier = group_members[i];
         classify_stop(&results[i], (int)results[i].signal_number,
-                      &carriers[i].stop_info, &carriers[i].stop_context);
+                      &carrier->stop_info, &carrier->stop_context);
+        carrier->request = NULL;
+        carrier->result = NULL;
     }
 
     const size_t result_bytes = count * sizeof(*results);
@@ -1743,7 +1832,8 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
     }
 
     const uint32_t pc = run_request.run.state.regs[15];
-    if (run_request.run.reserved || !valid_run_state(&run_request.run)) {
+    const uint32_t slot = run_request.run.reserved >> 1;
+    if (slot >= ILEMU_A32_MAX_THREAD_SLOTS || !valid_run_state(&run_request.run)) {
         reply(header->opcode, EINVAL, NULL, 0);
         return;
     }
@@ -1762,26 +1852,37 @@ static void handle_run(const IlemuA32Header *header, const IlemuA32RunRepair *re
         return;
     }
 
+    // Resource pressure must not prevent an individual thread from
+    // making progress. Only use the owner if no dedicated worker exists.
+    struct Carrier *carrier = ensure_worker(slot) ? &carriers[slot] : leader;
+    carrier->request = &run_request.run;
+    carrier->result = &run_output.result;
     begin_run(header->opcode);
-    leader->run_error = 0;
+    carrier->run_error = 0;
     short_run_opcode = exchange_active && !single_inline && !previous_count
         ? (sig_atomic_t)header->opcode : 0;
-    leader->phase = ENTERING;
     protect_exchange(PROT_NONE);
-    int error = request_entry(leader);
-    if (!error)
-        error = leader->run_error;
+    int error = 0;
+    if (carrier == leader) {
+        carrier->phase = ENTERING;
+        error = request_entry(carrier);
+        if (!error)
+            error = carrier->run_error;
+    } else {
+        publish_state(&worker_states[slot], RUNNING);
+        wait_worker(carrier);
+    }
     copyout_enabled = false;
     register_calls_enabled = false;
-    if (leader->phase == REPLIED) {
-        leader->phase = IDLE;
+    if (carrier->phase == REPLIED) {
+        carrier->phase = IDLE;
         return;
     }
-    if (error || leader->phase != IDLE)
+    if (error || carrier->phase != IDLE)
         protect_exchange(PROT_READ | PROT_WRITE);
-    if (!error && (leader->phase != IDLE || !run_output.result.reason))
+    if (!error && (carrier->phase != IDLE || !run_output.result.reason))
         error = EIO;
-    leader->phase = IDLE;
+    carrier->phase = IDLE;
 
     // A direct re-entry may have selected a different response format. A
     // request with previous pages or an explicit page policy never chains.
@@ -1901,8 +2002,11 @@ static int reset_image(void)
     memset(&run_request, 0, sizeof(run_request));
     memset(&run_output, 0, sizeof(run_output));
     memset(transfer, 0, sizeof(transfer));
-    const size_t count = threads_available ? ILEMU_A32_MAX_THREADS : 1;
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i < ILEMU_A32_MAX_THREAD_SLOTS; ++i) {
+        if (i && __atomic_load_n(&worker_states[i], __ATOMIC_ACQUIRE) != PARKED)
+            continue;
+        carriers[i].request = NULL;
+        carriers[i].result = NULL;
         memset(&carriers[i].stop_info, 0, sizeof(carriers[i].stop_info));
         memset(&carriers[i].stop_context, 0, sizeof(carriers[i].stop_context));
         const int error = set_timer(&carriers[i], 0);
@@ -2045,7 +2149,7 @@ int main(void)
     if (!error)
         error = prepare_signals();
     if (!error)
-        error = prepare_carrier(leader);
+        error = prepare_carrier(leader, &leader_stack);
     if (!error) {
         leader->phase = PROBE;
         error = request_entry(leader);
@@ -2069,7 +2173,7 @@ int main(void)
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH_V2 | ILEMU_A32_CAP_PROBE_ANYWHERE_RANGE |
             ILEMU_A32_CAP_FIND_ANYWHERE_RANGE |
-            (threads_available ? ILEMU_A32_CAP_RUN_THREADS : 0) |
+            (threads_available ? ILEMU_A32_CAP_RUN_THREADS | ILEMU_A32_CAP_THREAD_SLOTS : 0) |
             (have_host_load_layout ? ILEMU_A32_CAP_HOST_LOAD_LAYOUT : 0) |
             (exchange ? ILEMU_A32_CAP_RUN_EXCHANGE | ILEMU_A32_CAP_STREAM_RUN_REPLY |
                         ILEMU_A32_CAP_STREAM_PUSH_REPLY : 0) |
@@ -2112,6 +2216,7 @@ int main(void)
             handle_run(&header, NULL);
             break;
         case ILEMU_A32_RUN_THREADS:
+        case ILEMU_A32_RUN_SLOTS:
             handle_threads(&header);
             break;
         case ILEMU_A32_RUN_AFTER_REPAIR:

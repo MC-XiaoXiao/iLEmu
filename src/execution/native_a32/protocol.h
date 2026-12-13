@@ -27,6 +27,7 @@
 #define ILEMU_A32_CANONICAL_BYTES (ILEMU_A32_CANONICAL_SLOTS * ILEMU_A32_PAGE_SIZE)
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
 #define ILEMU_A32_MAX_THREADS 4U
+#define ILEMU_A32_MAX_THREAD_SLOTS 576U
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
 #define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
@@ -60,6 +61,7 @@ enum {
     ILEMU_A32_RUN_SVC_COPYOUT = 25,
     ILEMU_A32_RUN_REGISTER_CALLS = 26,
     ILEMU_A32_RUN_THREADS = 27,
+    ILEMU_A32_RUN_SLOTS = 28,
 };
 
 enum {
@@ -99,6 +101,7 @@ enum {
     ILEMU_A32_CAP_TRACKED_WRITE_GUARD = 2097152,
     ILEMU_A32_CAP_RUN_REGISTER_CALLS = 4194304,
     ILEMU_A32_CAP_RUN_THREADS = 8388608,
+    ILEMU_A32_CAP_THREAD_SLOTS = 1U << 24,
 };
 
 enum {
@@ -186,7 +189,14 @@ typedef struct {
  * same address space. The reserved word is 0 (normal) or 1 (background).
  * A success reply contains one RunResult per request, in order, followed
  * by a single journal of at most MAX_DIRTY_PAGES promoted addresses.
- * All threads have stopped before the reply. ENOTSUP means none ran. */
+ * All threads have stopped before the reply. ENOTSUP means none ran.
+ *
+ * With CAP_THREAD_SLOTS, RUN_SLOTS accepts 2..MAX_THREAD_SLOTS distinct
+ * slots and returns the same ordered results and shared journal. Its
+ * reserved word and that of every single-context RUN (including repairs)
+ * encode (slot << 1) | background. Slot zero is the runner leader.
+ * Without the capability, single-context RUNs keep reserved zero.
+ * EAGAIN on RUN_SLOTS means no thread ran and a later group may retry. */
 
 /* RUN_AFTER_REPAIR contains this prefix, an ordinary guarded/inline RUN
  * body and, for MAP_DATA, one page of bytes. An error with the outer opcode
@@ -318,6 +328,10 @@ ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32State) == 336, "wire state size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunRepair) == 16, "wire run repair size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunRequest) == 344, "wire run request size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunResult) == 360, "wire run result size");
+ILEMU_A32_STATIC_ASSERT(ILEMU_A32_MAX_THREAD_SLOTS * sizeof(IlemuA32RunRequest) <= ILEMU_A32_MAX_RANGE &&
+                        ILEMU_A32_MAX_THREAD_SLOTS * sizeof(IlemuA32RunResult) +
+                        ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) <= ILEMU_A32_MAX_RANGE,
+                        "thread group fits runner transfer buffer");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineRunRequest) == 352, "wire inline run request size");
 ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32InlineBatchRequest, previous_pages) == sizeof(IlemuA32RunRequest),
                         "wire inline batch addresses");
