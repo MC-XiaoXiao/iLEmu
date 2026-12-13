@@ -2460,7 +2460,7 @@ bool CompatibilityKernel::pending_io_mach_observation_current_locked(
     // Signals publish I/O readiness. Both explicit destruction and owner
     // exit terminate the semaphore port after recording the wait results.
     // Its bucket and the global snapshot share one monotonic sequence.
-    if (scoped_semaphore_polling_ && !pending_thread_aborts_.contains(processor)) {
+    if (native_thread_execution_ && !pending_thread_aborts_.contains(processor)) {
         if (const auto wait = pending_semaphore_waits_.find(processor);
             wait != pending_semaphore_waits_.end() && !wait->second.posix_semaphore) {
             const auto object = wait->second.semaphore;

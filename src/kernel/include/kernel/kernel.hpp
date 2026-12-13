@@ -531,10 +531,10 @@ public:
     }
     void set_host_file_completion_wake(std::function<void()> wake, bool reliable);
     void set_host_network_policy(HostNetworkPolicy policy);
-    // Configure before allocating guest threads or caching blocked waits.
-    void set_scoped_semaphore_polling(bool enabled)
+    // Set before publishing the commpage or caching blocked waits.
+    void set_native_thread_execution(bool enabled)
     {
-        scoped_semaphore_polling_ = enabled;
+        native_thread_execution_ = enabled;
     }
     [[nodiscard]] WifiSnapshot wifi_snapshot() const
     {
@@ -1521,7 +1521,7 @@ private:
     // Knote changes affect this process's descriptor namespace. Shared I/O
     // producers retain their independent cross-process generation.
     std::uint64_t local_io_event_generation_ { };
-    bool scoped_semaphore_polling_ { };
+    bool native_thread_execution_ { };
     std::map<std::size_t, PendingIoPollCache> pending_io_poll_cache_;
     boost::container::flat_set<std::size_t> pending_event_processors_;
     std::uint64_t pending_event_topology_generation_ { 1 };

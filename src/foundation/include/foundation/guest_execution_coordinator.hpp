@@ -79,6 +79,10 @@ public:
     GuestExecutionCoordinator& operator=(
         const GuestExecutionCoordinator&) = delete;
 
+    // Called by the control owner between windows. A failed worker start
+    // leaves the existing channels usable. Reserve only the returned count.
+    [[nodiscard]] std::size_t ensure_channels(std::size_t requested);
+
     // The caller owns a request until wait() returns it. Only the control
     // thread submits/collects. A serial window may own immediate Guest kernel
     // dispatch; concurrent windows defer dispatch until every lane completes.

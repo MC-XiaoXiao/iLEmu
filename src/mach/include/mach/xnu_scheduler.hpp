@@ -342,6 +342,10 @@ public:
     // Running threads so reclamation never depends on global queue activity.
     [[nodiscard]] std::size_t process_runnable_count(
         std::uint32_t process) const;
+    // Snapshot only queued siblings. A native group may already have
+    // reserved its leader, which still counts as runnable for accounting.
+    void queued_threads_by_age(std::uint32_t process,
+        std::vector<XnuThreadId>& result) const;
     // Return the oldest runnable thread for a process without changing any
     // Guest scheduling state.  Interactive display completion uses this only
     // inside a bounded host-side callback lease to let a blocked callback's

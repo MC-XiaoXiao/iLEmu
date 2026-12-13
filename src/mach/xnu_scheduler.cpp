@@ -205,6 +205,24 @@ std::size_t XnuScheduler::process_runnable_count(std::uint32_t process) const
     return iterator == process_runnable_counts_.end() ? 0 : iterator->second;
 }
 
+void XnuScheduler::queued_threads_by_age(
+    std::uint32_t process, std::vector<XnuThreadId>& result) const
+{
+    result.clear();
+    const auto owned = process_threads_.find(process);
+    if (owned == process_threads_.end())
+        return;
+    for (const auto thread : owned->second) {
+        if (threads_.at(thread).queued)
+            result.push_back(thread);
+    }
+    // Use the same FIFO age as oldest_runnable_thread. A priority change
+    // can move a ready thread between queues without renewing its age.
+    std::ranges::sort(result, {}, [this](XnuThreadId thread) {
+        return threads_.at(thread).runnable_enqueue_sequence;
+    });
+}
+
 std::size_t XnuScheduler::runnable_count_at_or_above_priority(
     std::int32_t priority) const
 {
