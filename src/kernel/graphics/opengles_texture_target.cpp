@@ -6,6 +6,7 @@
 #include "graphics/gles_prepared_textures.hpp"
 #include "graphics/gles_primitive_assembler.hpp"
 #include "graphics/surface_store.hpp"
+#include "foundation/cpu.hpp"
 #include "kernel/opengles_hle.hpp"
 
 #include <algorithm>
@@ -103,6 +104,12 @@ bool OpenGlesHle::prepare_texture_target(
         image.pixels().size() ==
             static_cast<std::size_t>(image.width) * image.height)
         return false;
+    const auto fail = [&](std::uint32_t error) {
+        if (sync_lease_ && sync_lease_->owner == call.cpu().processor_id() &&
+            !sync_lease_->consumed)
+            sync_lease_->cancelled = true;
+        set_gl_error(call, error);
+    };
     try {
         constexpr std::size_t limit = 64U * 1024U * 1024U;
         const std::array names { name };
@@ -134,17 +141,11 @@ bool OpenGlesHle::prepare_texture_target(
             resources_, names, *surface_store_);
         await_texture_target(call, std::move(pending), handler);
     } catch (const std::bad_alloc&) {
-        if (sync_lease_)
-            sync_lease_->cancelled = true;
-        set_gl_error(call, gles_abi::out_of_memory);
+        fail(gles_abi::out_of_memory);
     } catch (const std::length_error&) {
-        if (sync_lease_)
-            sync_lease_->cancelled = true;
-        set_gl_error(call, gles_abi::out_of_memory);
-    } catch (...) {
-        if (sync_lease_)
-            sync_lease_->cancelled = true;
-        set_gl_error(call, gles_abi::invalid_operation);
+        fail(gles_abi::out_of_memory);
+    } catch (const std::invalid_argument&) {
+        fail(gles_abi::invalid_operation);
     }
     return true;
 }
@@ -162,9 +163,13 @@ void OpenGlesHle::await_texture_target(UserlandHleCall& call,
                     renderer = renderer_](
                     DisplayFrame&) { return pixels->capture(renderer); },
                 pending->bytes);
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
         lease->consume();
         set_gl_error(call, gles_abi::out_of_memory);
+        return;
+    } catch (const std::exception&) {
+        lease->consume();
+        set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
     if (!pending->result) {

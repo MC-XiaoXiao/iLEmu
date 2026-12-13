@@ -87,9 +87,9 @@ try {
         static_cast<std::uint64_t>(geometry.width) * geometry.height;
     constexpr auto metadata = sizeof(NativeClear) + sizeof(NativeClear::Work);
     if (!count)
-        throw std::runtime_error { "missing CPU clear geometry" };
+        return set_gl_error(call, gles_abi::invalid_operation);
     if (count > (limit - metadata) / sizeof(std::uint32_t))
-        throw std::length_error { "CPU clear exceeds frame budget" };
+        return set_gl_error(call, gles_abi::out_of_memory);
     const auto bytes = metadata + static_cast<std::size_t>(count) * 4U;
     auto credit = reserve_gles_host_preparation(bytes);
     if (!credit) {
@@ -111,7 +111,7 @@ try {
                      ? std::optional { display_->capture_frame() }
                      : render_target(call, binding);
     if (!frame)
-        throw std::runtime_error { "missing CPU clear frame" };
+        return set_gl_error(call, gles_abi::invalid_operation);
     auto pending = std::make_shared<NativeClear>();
     pending->work = std::make_shared<NativeClear::Work>();
     auto& work = *pending->work;
@@ -133,7 +133,7 @@ try {
     set_gl_error(call, gles_abi::out_of_memory);
 } catch (const std::length_error&) {
     set_gl_error(call, gles_abi::out_of_memory);
-} catch (...) {
+} catch (const std::invalid_argument&) {
     set_gl_error(call, gles_abi::invalid_operation);
 }
 
@@ -155,7 +155,7 @@ try {
             *binding.backing_identifier);
         const auto backing = surface_store_->find(*binding.backing_identifier);
         if (!backing)
-            throw std::runtime_error { "missing native clear backing" };
+            return set_gl_error(call, gles_abi::invalid_operation);
         pending->base = backing->base;
         pending->size = backing->allocation_size;
         pending->mapping = call.memory().observe_mapping(
@@ -165,7 +165,7 @@ try {
                              ->levels.at(0U).native_lifetime;
     }
     if (!work->lifetime)
-        throw std::runtime_error { "missing native clear owner" };
+        return set_gl_error(call, gles_abi::invalid_operation);
     auto complete = [this, work, binding, owner = pending->owner] {
         if (work->filled && owner == renderer_owner_ && binding_live(binding) &&
             binding.framebuffer_texture)
@@ -180,15 +180,18 @@ try {
     await_native_clear(call, std::move(pending));
 } catch (const std::bad_alloc&) {
     set_gl_error(call, gles_abi::out_of_memory);
-} catch (...) {
+} catch (const std::invalid_argument&) {
     set_gl_error(call, gles_abi::invalid_operation);
 }
 
 void OpenGlesHle::await_native_clear(
     UserlandHleCall& call, std::shared_ptr<NativeClear> pending)
 try {
-    if (pending->owner != renderer_owner_ || !binding_live(pending->binding))
-        throw std::runtime_error { "stale native clear target" };
+    if (pending->owner != renderer_owner_ || !binding_live(pending->binding)) {
+        pending->lease->cancelled = true;
+        set_gl_error(call, gles_abi::invalid_operation);
+        return;
+    }
     const auto work = pending->work;
     if (!pending->result) {
         constexpr auto bytes = sizeof(NativeClear) + sizeof(NativeClear::Work);
@@ -233,31 +236,31 @@ try {
     }
     const auto result = pending->result;
     auto complete = [this, pending](UserlandHleCall& resumed) {
-        try {
+        const auto commit = [&] {
             if (pending->owner != renderer_owner_ ||
                 !binding_live(pending->binding))
-                throw std::runtime_error { "native clear target replaced" };
+                return false;
             const auto completed = pending->work;
             if (!completed->target) {
                 if (!pending->result->succeeded() ||
                     !commit_render_target(resumed, pending->binding,
                         std::move(pending->result->frame)))
-                    throw std::runtime_error { "CPU clear commit failed" };
+                    return false;
             } else if (!pending->result->succeeded()) {
                 if (!completed->fallback_ready)
-                    throw std::runtime_error { "native clear failed" };
+                    return false;
                 if (pending->binding.backing_identifier) {
                     const auto backing = surface_store_->find(
                         *pending->binding.backing_identifier);
                     if (!backing || backing->base != pending->base ||
                         backing->allocation_size != pending->size ||
                         !pending->mapping.valid())
-                        throw std::runtime_error { "clear output replaced" };
+                        return false;
                 }
                 auto snapshot = completed->target->snapshot_cpu(
                     PerfCpuMapReason::SoftwareFallback);
                 if (snapshot.gpu_generation > snapshot.cpu_generation)
-                    throw std::runtime_error { "stale clear CPU shadow" };
+                    return false;
                 auto& frame = snapshot.frame;
                 const auto rectangle = completed->rectangle;
                 for (std::uint32_t row = 0; row < rectangle.height; ++row) {
@@ -272,8 +275,13 @@ try {
                     std::move(pending->previous_writer));
                 if (!commit_render_target(resumed, pending->binding,
                         std::move(frame)))
-                    throw std::runtime_error { "clear CPU commit failed" };
+                    return false;
             }
+            return true;
+        };
+        try {
+            if (!commit())
+                set_gl_error(resumed, gles_abi::invalid_operation);
         } catch (const std::bad_alloc&) {
             set_gl_error(resumed, gles_abi::out_of_memory);
         } catch (...) {

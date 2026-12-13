@@ -11,6 +11,8 @@
 #include "graphics/surface_cpu_readback.hpp"
 #include "graphics/surface_store.hpp"
 
+#include <new>
+
 namespace ilemu {
 
 // This record stays on the core. Only its host-only value crosses the worker
@@ -58,8 +60,7 @@ void CoreSurfaceHle::complete_buffer_release(
         try {
             static_cast<void>(call.memory().write32(
                 buffer.client + abi.reference_count_offset, buffer.references));
-        } catch (...) {
-            // A guest wrapper write failure does not undo its logical release.
+        } catch (const std::bad_alloc&) {
         }
     }
     if (buffer.references == 0) {

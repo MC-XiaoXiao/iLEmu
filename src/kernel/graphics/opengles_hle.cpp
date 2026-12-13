@@ -1018,7 +1018,7 @@ void OpenGlesHle::flush_surface_frame_async(UserlandHleCall& call,
             ? DisplayFrame { state.width, state.height, 0, state.pixels }
             : display_ ? display_->capture_frame() : DisplayFrame { };
         if (!captured.width || !captured.height)
-            throw std::runtime_error { "empty EGL readback source" };
+            return completed(call, false);
         auto frame = std::make_shared<DisplayFrame>(captured.width, captured.height,
             0, std::move(captured.pixels), std::move(captured.host_surface));
         frame->presentation_lease = std::move(captured.presentation_lease);
@@ -1070,7 +1070,7 @@ void OpenGlesHle::flush_surface_frame_async(UserlandHleCall& call,
             }
             completed(resumed, succeeded);
         };
-    } catch (...) {
+    } catch (const std::bad_alloc&) {
         if (lease) {
             lease->cancelled = true;
             if (lease->ready())
@@ -1481,6 +1481,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             programmable->fragment_operation_texture_unit;
     }
     auto* pixmap_surface = binding->pixmap_surface;
+    std::array<std::uint32_t, gles_abi::texture_unit_count> refreshed { };
     for (std::size_t unit_index = 0; unit_index < state.texture_units.size();
         ++unit_index) {
         const auto& unit = context->texture_units[unit_index];
@@ -1549,11 +1550,28 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 set_gl_error(call, refresh_error);
                 return;
             }
+            refreshed[unit_index] = raster_unit.texture;
             if (pixmap_surface != nullptr)
                 pixmap_surface->refreshed_textures.insert(raster_unit.texture);
         }
     }
     if (program_draw) {
+        if (!program_renderer_ || !program_renderer_->initialized() ||
+            !program_renderer_->contains(program_draw->program)) {
+            set_gl_error(call, gles_abi::invalid_operation);
+            return;
+        }
+        // Programs bind eight 2D units. The four raster units may select a
+        // rectangle instead, or skip a refresh on a pixmap cache hit.
+        for (std::size_t unit = 0; unit < program_draw->textures.size(); ++unit) {
+            const auto texture = program_draw->textures[unit];
+            if (!texture || (unit < refreshed.size() && refreshed[unit] == texture))
+                continue;
+            const auto error = resources_.refresh_surface_texture(
+                call.memory(), texture, *surface_store_);
+            if (error != gles_abi::no_error)
+                return set_gl_error(call, error);
+        }
         execute_program_draw(call, *binding, std::move(*target), *program_draw,
             mode, state, indexed);
         return;
@@ -3142,53 +3160,50 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         }
         const auto target = binding->key;
         if (all_channels && renderer_->accelerated() && command_encoder_) {
-            const auto& surface = binding->host_surface;
-            if (surface) {
-                const auto width = static_cast<std::int64_t>(frame->width);
-                const auto height = static_cast<std::int64_t>(frame->height);
-                std::int64_t left { };
-                std::int64_t top { };
-                auto right = width;
-                auto bottom = height;
-                if (scissor_enabled) {
-                    const auto requested_left =
-                        static_cast<std::int64_t>(context->scissor_box[0]);
-                    const auto requested_bottom =
-                        static_cast<std::int64_t>(context->scissor_box[1]);
-                    const auto requested_right =
-                        requested_left +
-                        std::max<std::int64_t>(0, context->scissor_box[2]);
-                    const auto requested_top =
-                        requested_bottom +
-                        std::max<std::int64_t>(0, context->scissor_box[3]);
-                    left =
-                        std::clamp(requested_left, std::int64_t { 0 }, width);
-                    right =
-                        std::clamp(requested_right, std::int64_t { 0 }, width);
-                    if (binding->inverted_vertical) {
-                        top = std::clamp(
-                            requested_bottom, std::int64_t { 0 }, height);
-                        bottom = std::clamp(
-                            requested_top, std::int64_t { 0 }, height);
-                    } else {
-                        top = height - std::clamp(requested_top,
-                                           std::int64_t { 0 }, height);
-                        bottom = height - std::clamp(requested_bottom,
-                                              std::int64_t { 0 }, height);
-                    }
+            const auto width = static_cast<std::int64_t>(frame->width);
+            const auto height = static_cast<std::int64_t>(frame->height);
+            std::int64_t left { };
+            std::int64_t top { };
+            auto right = width;
+            auto bottom = height;
+            if (scissor_enabled) {
+                const auto requested_left =
+                    static_cast<std::int64_t>(context->scissor_box[0]);
+                const auto requested_bottom =
+                    static_cast<std::int64_t>(context->scissor_box[1]);
+                const auto requested_right =
+                    requested_left +
+                    std::max<std::int64_t>(0, context->scissor_box[2]);
+                const auto requested_top =
+                    requested_bottom +
+                    std::max<std::int64_t>(0, context->scissor_box[3]);
+                left =
+                    std::clamp(requested_left, std::int64_t { 0 }, width);
+                right =
+                    std::clamp(requested_right, std::int64_t { 0 }, width);
+                if (binding->inverted_vertical) {
+                    top = std::clamp(
+                        requested_bottom, std::int64_t { 0 }, height);
+                    bottom = std::clamp(
+                        requested_top, std::int64_t { 0 }, height);
+                } else {
+                    top = height - std::clamp(requested_top,
+                                       std::int64_t { 0 }, height);
+                    bottom = height - std::clamp(requested_bottom,
+                                          std::int64_t { 0 }, height);
                 }
-                if (right <= left || bottom <= top)
-                    return;
-                clear_native_async(call, *binding,
-                    { static_cast<std::int32_t>(left),
-                        static_cast<std::int32_t>(top),
-                        static_cast<std::uint32_t>(right - left),
-                        static_cast<std::uint32_t>(bottom - top) },
-                    clear_argb);
-                return;
             }
+            if (right <= left || bottom <= top)
+                return;
+            clear_native_async(call, *binding,
+                { static_cast<std::int32_t>(left),
+                    static_cast<std::int32_t>(top),
+                    static_cast<std::uint32_t>(right - left),
+                    static_cast<std::uint32_t>(bottom - top) },
+                clear_argb);
+            return;
         }
-        if (binding->host_surface) {
+        {
             // Native frames carry dimensions and a surface, not CPU pixels.
             // Private GPU inputs were captured at the guest wait boundary.
             auto mapping = binding->host_surface->try_map_current_cpu(
