@@ -153,7 +153,6 @@ public:
         const std::filesystem::path& path, std::uint32_t mapping_address,
         std::uint32_t mapping_size, std::uint64_t file_offset) const;
     [[nodiscard]] std::size_t reliable_entry_point_count() const noexcept;
-    [[nodiscard]] std::vector<ContentIdentity> content_identities() const;
     // Firmware preparation consumes the immutable scan result after the
     // manifest has been atomically refreshed. Entries remain catalog-owned and
     // are never used as a substitute for runtime mapping validation.

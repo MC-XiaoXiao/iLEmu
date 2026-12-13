@@ -7,9 +7,10 @@
 
 #pragma once
 
-#include <foundation/dynarmic_ir_artifact.hpp>
-
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include <dynarmic/ir/basic_block.h>

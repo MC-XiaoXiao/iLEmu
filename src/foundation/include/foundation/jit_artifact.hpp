@@ -324,11 +324,6 @@ public:
         next_attempt_generation_ = 0U;
     }
 
-    [[nodiscard]] std::uint8_t retry_count() const noexcept
-    {
-        return retry_count_;
-    }
-
 private:
     std::uint64_t next_attempt_generation_ { };
     std::uint8_t retry_count_ { };
@@ -697,6 +692,18 @@ private:
     void writeback_loop();
     void perform_background_prepare(
         JitArtifactKey key, JitArtifactRetention retention) noexcept;
+    [[nodiscard]] bool queue_background_prepare_locked(
+        const JitArtifactKey& key, JitArtifactRetention retention) const;
+    void merge_disk_record_locked(
+        const JitArtifactKey& key, DiskArtifactRecord record) const;
+    [[nodiscard]] bool sync_writer_generation(const std::filesystem::path& path,
+        std::optional<std::uint64_t> generation, bool allow_missing) const;
+    [[nodiscard]] AppendResult append_journal(
+        const std::filesystem::path& path, const std::filesystem::path& append_path,
+        std::uint64_t base_size, std::uint64_t configured_limit,
+        std::uint64_t journal_size,
+        const std::vector<std::shared_ptr<const BlockArtifact>>& artifacts,
+        const std::atomic<bool>* cancel) const;
     [[nodiscard]] bool append_writeback_batch(
         const std::vector<std::shared_ptr<const BlockArtifact>>& batch)
         const noexcept;
@@ -798,7 +805,6 @@ public:
     [[nodiscard]] std::size_t create_link_cell();
     void link(std::size_t cell, std::uint64_t target_token);
     void unlink(std::size_t cell);
-    [[nodiscard]] std::uint64_t linked_target(std::size_t cell) const;
     [[nodiscard]] std::atomic<std::uint64_t>* link_cell_address(
         std::size_t cell) const;
     [[nodiscard]] Dynarmic::A32::NativeCodeSlab*

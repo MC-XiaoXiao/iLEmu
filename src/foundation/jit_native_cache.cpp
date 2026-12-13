@@ -701,26 +701,30 @@ void JitNativeCache::cancel_writeback() noexcept {
     impl_->writable = false; impl_->queue.clear(); impl_->pending_keys.clear(); impl_->queue_bytes = 0;
 }
 bool JitNativeCache::discard_persistence() noexcept {
-    try {
-        const std::lock_guard retirement{impl_->retirement_mutex};
-        if (impl_->persistence_discarded) return true;
-        {
-            const std::lock_guard lock{impl_->mutex};
-            impl_->writable = false; impl_->stopping = true;
-            impl_->queue.clear(); impl_->pending_keys.clear(); impl_->queue_bytes = 0;
+    const std::lock_guard retirement{impl_->retirement_mutex};
+    if (impl_->persistence_discarded) return true;
+    {
+        const std::lock_guard lock{impl_->mutex};
+        impl_->writable = false; impl_->stopping = true;
+        impl_->queue.clear(); impl_->pending_keys.clear(); impl_->queue_bytes = 0;
+    }
+    impl_->condition.notify_one();
+    if (impl_->worker.joinable()) {
+        try {
+            impl_->worker.join();
+        } catch (const std::system_error&) {
+            return false;
         }
-        impl_->condition.notify_one();
-        if (impl_->worker.joinable()) impl_->worker.join();
-        if (impl_->pack.value >= 0) ::close(std::exchange(impl_->pack.value, -1));
-        const bool removed_pack = remove_private_file(impl_->directory.value, impl_->pack_name);
-        if (!removed_pack) return false;
-        const bool removed_commit = remove_private_file(impl_->directory.value, impl_->commit_name);
-        if (!removed_commit || ::flock(impl_->ownership.value, LOCK_SH | LOCK_NB) != 0) return false;
-        if (impl_->reservation.value >= 0) ::close(std::exchange(impl_->reservation.value, -1));
-        impl_->persistence_discarded = true;
-        static_cast<void>(::fsync(impl_->directory.value));
-        return true;
-    } catch (...) { return false; }
+    }
+    if (impl_->pack.value >= 0) ::close(std::exchange(impl_->pack.value, -1));
+    const bool removed_pack = remove_private_file(impl_->directory.value, impl_->pack_name);
+    if (!removed_pack) return false;
+    const bool removed_commit = remove_private_file(impl_->directory.value, impl_->commit_name);
+    if (!removed_commit || ::flock(impl_->ownership.value, LOCK_SH | LOCK_NB) != 0) return false;
+    if (impl_->reservation.value >= 0) ::close(std::exchange(impl_->reservation.value, -1));
+    impl_->persistence_discarded = true;
+    static_cast<void>(::fsync(impl_->directory.value));
+    return true;
 }
 std::optional<std::shared_ptr<void>> JitNativeCache::reserve_portable_namespace(const std::filesystem::path& hint) noexcept {
     try {

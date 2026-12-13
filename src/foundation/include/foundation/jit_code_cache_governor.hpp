@@ -96,7 +96,6 @@ public:
     [[nodiscard]] std::size_t reclaimable_bytes(
         const JitCodeCacheReservation& reservation) const noexcept;
     [[nodiscard]] std::size_t total_budget() const noexcept;
-    [[nodiscard]] std::size_t total_mapped() const noexcept;
     [[nodiscard]] std::size_t total_actual() const noexcept;
     // Convert normalized host-memory facts into one process-wide live-code
     // target. Frontends collect platform facts; simulator policy owns the

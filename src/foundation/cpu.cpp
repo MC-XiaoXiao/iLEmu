@@ -17,7 +17,6 @@
 #include <array>
 #include <atomic>
 #include <cassert>
-#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -149,14 +148,6 @@ namespace {
             return Dynarmic::A32::ArchVersion::v7;
         }
         throw std::invalid_argument { "unsupported ARM architecture version" };
-    }
-
-    template <typename Jit> std::uint64_t jit_code_cache_used(const Jit& jit)
-    {
-        if constexpr (requires { jit.CodeCacheUsed(); }) {
-            return static_cast<std::uint64_t>(jit.CodeCacheUsed());
-        }
-        return 0;
     }
 
     constexpr std::size_t jit_link_cell_count = 9U;
@@ -721,18 +712,11 @@ public:
     }
 
     void CodeTranslationCompleted(std::uint64_t location_descriptor,
-        std::uint64_t translation_nanoseconds) noexcept override
-    {
-        translation_completed(
-            location_descriptor, translation_nanoseconds, nullptr);
-    }
-
-    void CodeTranslationCompleted(std::uint64_t location_descriptor,
         std::uint64_t translation_nanoseconds,
         const Dynarmic::IR::Block& block) noexcept override
     {
         translation_completed(
-            location_descriptor, translation_nanoseconds, &block);
+            location_descriptor, translation_nanoseconds, block);
     }
 
     [[nodiscard]] bool native_template_reuse_enabled() const noexcept
@@ -982,11 +966,7 @@ public:
             if (!validated.block) {
                 return validated.result;
             }
-            if (validated.block->block.Location().Value() !=
-                location_descriptor) {
-                return JitDemandArtifactStageResult::PermanentValidationFailure;
-            }
-            if (artifact_store_) {
+            {
                 const auto& artifact = *validated.block->lookup.artifact;
                 const auto ir_bytes = artifact.data.normalized_ir.size();
                 constexpr std::uint64_t base_load_nanoseconds = 35'000U;
@@ -1029,9 +1009,7 @@ public:
             demand_artifact_lookup_ = validated.block->lookup;
             demand_artifact_.emplace(std::move(validated.block->block));
             demand_artifact_state_ = DemandArtifactState::Staged;
-            if (artifact_store_) {
-                artifact_store_->record_staged(demand_artifact_lookup_);
-            }
+            artifact_store_->record_staged(demand_artifact_lookup_);
             if (translation_profile_) {
                 translation_profile_->note_demand_artifact_staged();
             }
@@ -1412,7 +1390,7 @@ private:
 
     void translation_completed(std::uint64_t location_descriptor,
         std::uint64_t translation_nanoseconds,
-        const Dynarmic::IR::Block* optimized_block) noexcept
+        const Dynarmic::IR::Block& optimized_block) noexcept
     {
         translated_code_ = true;
         // Translation does not consume guest ticks. Even individually short
@@ -1442,7 +1420,7 @@ private:
             return;
         }
         const auto published = publish_artifact(
-            location_descriptor, translation_nanoseconds, optimized_block);
+            location_descriptor, translation_nanoseconds, &optimized_block);
         if (portable_generation_location_ == location_descriptor) {
             portable_generation_published_ = published;
         }
@@ -1763,11 +1741,6 @@ public:
                                    : std::chrono::steady_clock::time_point { };
     }
 
-    void limit_ticks(std::uint64_t ticks) noexcept
-    {
-        ticks_remaining_ = std::min(ticks_remaining_, ticks);
-    }
-
     [[nodiscard]] bool can_resume_after_memory_pause(
         std::uint64_t ticks) const noexcept
     {
@@ -1847,56 +1820,56 @@ public:
     {
         if (!translation_recorder_)
             return;
-        const auto recorded = translation_recorder_->snapshot();
-        if (recorded.empty() && translation_recorder_->deduplicated() == 0U &&
-            translation_recorder_->dropped_capacity() == 0U) {
-            return;
-        }
-        std::vector<std::uint64_t> stable_locations;
-        stable_locations.reserve(recorded.size());
-        const auto recorded_prefix_size = translation_recorder_->prefix_size();
-        std::size_t stable_prefix_size { };
-        std::unordered_map<std::uint32_t, bool> stable_pages;
-        stable_pages.reserve(recorded.size() / 8U);
-        std::uint64_t unstable_count { };
-        for (std::size_t index = 0; index < recorded.size(); ++index) {
-            const auto location_descriptor = recorded[index];
-            if (native_preimport_tracker_) {
-                native_preimport_tracker_->mark_demand_seen(
-                    location_descriptor);
+        try {
+            const auto recorded = translation_recorder_->snapshot();
+            if (recorded.empty() && translation_recorder_->deduplicated() == 0U &&
+                translation_recorder_->dropped_capacity() == 0U) {
+                return;
             }
-            const auto code_address =
-                static_cast<std::uint32_t>(location_descriptor) &
-                ~std::uint32_t { 3 };
-            const auto page_address =
-                code_address & ~(AddressSpace::page_size - 1U);
-            auto page = stable_pages.find(page_address);
-            if (page == stable_pages.end()) {
-                bool stable = false;
-                try {
-                    stable = memory_.translation_profile_stable(
-                                 page_address, AddressSpace::page_size) &&
-                             memory_.is_read_only_executable(
-                                 page_address, AddressSpace::page_size);
-                } catch (...) {
-                    stable = false;
+            std::vector<std::uint64_t> stable_locations;
+            stable_locations.reserve(recorded.size());
+            const auto recorded_prefix_size = translation_recorder_->prefix_size();
+            std::size_t stable_prefix_size { };
+            std::unordered_map<std::uint32_t, bool> stable_pages;
+            stable_pages.reserve(recorded.size() / 8U);
+            std::uint64_t unstable_count { };
+            for (std::size_t index = 0; index < recorded.size(); ++index) {
+                const auto location_descriptor = recorded[index];
+                if (native_preimport_tracker_) {
+                    native_preimport_tracker_->mark_demand_seen(
+                        location_descriptor);
                 }
-                page = stable_pages.emplace(page_address, stable).first;
+                const auto code_address =
+                    static_cast<std::uint32_t>(location_descriptor) &
+                    ~std::uint32_t { 3 };
+                const auto page_address =
+                    code_address & ~(AddressSpace::page_size - 1U);
+                auto page = stable_pages.find(page_address);
+                if (page == stable_pages.end()) {
+                    const bool stable =
+                        memory_.translation_profile_stable(
+                            page_address, AddressSpace::page_size) &&
+                        memory_.is_read_only_executable(
+                            page_address, AddressSpace::page_size);
+                    page = stable_pages.emplace(page_address, stable).first;
+                }
+                if (page->second) {
+                    stable_locations.push_back(location_descriptor);
+                    if (index < recorded_prefix_size)
+                        ++stable_prefix_size;
+                } else {
+                    ++unstable_count;
+                }
             }
-            if (page->second) {
-                stable_locations.push_back(location_descriptor);
-                if (index < recorded_prefix_size)
-                    ++stable_prefix_size;
-            } else {
-                ++unstable_count;
+            if (translation_profile_) {
+                translation_profile_->merge(stable_locations,
+                    translation_recorder_->deduplicated(),
+                    translation_recorder_->dropped_capacity() + unstable_count,
+                    stable_prefix_size);
+                translation_profile_->note_unstable_dropped(unstable_count);
             }
-        }
-        if (translation_profile_) {
-            translation_profile_->merge(stable_locations,
-                translation_recorder_->deduplicated(),
-                translation_recorder_->dropped_capacity() + unstable_count,
-                stable_prefix_size);
-            translation_profile_->note_unstable_dropped(unstable_count);
+        } catch (const std::exception&) {
+            // Snapshot allocation or a memory lock can fail. Drop this batch.
         }
         translation_recorder_->reset();
     }
@@ -2125,28 +2098,25 @@ private:
             const bool native_capture = !portable_generation_location_ &&
                 !explicit_artifact_publication_ && produced_native_template_ &&
                 produced_native_template_->LocationDescriptor() == location_descriptor;
+            if (translation_code_page_ !=
+                (static_cast<std::uint32_t>(location_descriptor) &
+                    ~(AddressSpace::page_size - 1U)))
+                return false;
             const bool compact_primary_page = native_capture &&
-                translation_constant_dependencies_.empty() &&
-                translation_code_page_ ==
-                    (static_cast<std::uint32_t>(location_descriptor) &
-                        ~(AddressSpace::page_size - 1U));
+                translation_constant_dependencies_.empty();
             // A single-page identity has the same digest for the aligned PC
             // word and the full page. Query the complete dependency once here;
             // imports still revalidate the entire live resident page.
-            auto key = make_artifact_key(location_descriptor, compact_primary_page);
+            auto key = make_artifact_key(location_descriptor, true);
             if (!key)
                 return false;
             JitArtifactData data;
             if (compact_primary_page) {
                 data.implicit_native_page_dependency = true;
             } else {
-                const auto dependency = executable_backing_identity(
-                    translation_code_page_, AddressSpace::page_size);
-                if (!dependency)
-                    return false;
                 data.code_dependencies.push_back(
                     JitCodeDependency { translation_code_page_, AddressSpace::page_size,
-                        dependency->content, dependency->layout });
+                        key->content_identity, key->layout_identity });
             }
             data.constant_dependencies = translation_constant_dependencies_;
             if (native_capture) {
@@ -2164,9 +2134,7 @@ private:
                 }
                 data.normalized_ir = *serialized;
             } else {
-                // Retain a readable fallback for legacy callback users, but
-                // it is intentionally not importable as portable IR.
-                data.normalized_ir = normalized_ir(*translation_block);
+                return false;
             }
             data.translation_nanoseconds = translation_nanoseconds;
             return artifact_store_->publish(std::move(*key), std::move(data),
@@ -2175,39 +2143,6 @@ private:
             // Artifact persistence must never make guest execution fail.
             return false;
         }
-    }
-
-    [[nodiscard]] static std::vector<std::byte> normalized_ir(
-        const Dynarmic::IR::Block& block)
-    {
-        auto dump = Dynarmic::IR::DumpBlock(block);
-        std::string canonical;
-        canonical.reserve(dump.size());
-        for (std::size_t index = 0; index < dump.size();) {
-            if (dump[index] == '[' && index + 17U < dump.size() &&
-                dump[index + 17U] == ']' &&
-                std::all_of(
-                    dump.begin() + static_cast<std::ptrdiff_t>(index + 1U),
-                    dump.begin() + static_cast<std::ptrdiff_t>(index + 17U),
-                    [](unsigned char value) {
-                        return std::isxdigit(value) != 0;
-                    })) {
-                canonical += "[inst]";
-                index += 18U;
-                continue;
-            }
-            constexpr std::string_view unnamed = "<unnamed inst ";
-            if (dump.compare(index, unnamed.size(), unnamed) == 0) {
-                canonical += "<unnamed inst>";
-                const auto end = dump.find('>', index + unnamed.size());
-                index = end == std::string::npos ? dump.size() : end + 1U;
-                continue;
-            }
-            canonical.push_back(dump[index++]);
-        }
-        const auto* begin =
-            reinterpret_cast<const std::byte*>(canonical.data());
-        return std::vector<std::byte>(begin, begin + canonical.size());
     }
 
     template <typename T, typename Member>
@@ -2659,7 +2594,6 @@ public:
                 bind_memory_tables();
                 jit_->PrepareRun();
             }
-            callbacks_->limit_ticks(native_ticks);
             memory_yield_requested_.store(false, std::memory_order_relaxed);
             if (parallel_access)
                 parallel_access->activate([](void* context) noexcept {
@@ -2826,7 +2760,7 @@ public:
     [[nodiscard]] std::uint64_t code_cache_used()
     {
         const std::lock_guard lock { execution_mutex_ };
-        return jit_ ? jit_code_cache_used(*jit_) : 0U;
+        return jit_ ? jit_->CodeCacheUsed() : 0U;
     }
 
     void release_code_cache()
@@ -3018,7 +2952,7 @@ public:
         }
         if (optimize) {
             ensure_jit();
-            if (jit_code_cache_used(*jit_) >= code_cache_size_ - code_cache_size_ / 8U)
+            if (jit_->CodeCacheUsed() >= code_cache_size_ - code_cache_size_ / 8U)
                 return PrecompileDisposition::CacheFull;
             const auto started = std::chrono::steady_clock::now();
             callbacks_->begin(0);
@@ -3111,9 +3045,7 @@ public:
         if (key) {
             artifact_probes_[descriptor] =
                 ArtifactProbe { key->content_identity, key->layout_identity,
-                    imported == JitCallbacks::ArtifactImportOutcome::Imported ||
-                        imported ==
-                            JitCallbacks::ArtifactImportOutcome::AlreadyPresent,
+                    false,
                     callbacks_->artifact_publication_generation() };
         }
         record_code_cache_usage();
@@ -3693,7 +3625,7 @@ private:
         if (!jit_ || !performance_counters().enabled()) {
             return;
         }
-        const auto current = jit_code_cache_used(*jit_);
+        const auto current = jit_->CodeCacheUsed();
         const auto committed = logical_committed_code_bytes(current);
         if constexpr (!JitBackendCapabilities::shared_native_cache) {
             performance_counters().record_jit_executor_memory_usage(
