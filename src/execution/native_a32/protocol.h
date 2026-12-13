@@ -26,6 +26,7 @@
 #define ILEMU_A32_CANONICAL_SLOTS UINT32_C(128)
 #define ILEMU_A32_CANONICAL_BYTES (ILEMU_A32_CANONICAL_SLOTS * ILEMU_A32_PAGE_SIZE)
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
+#define ILEMU_A32_MAX_THREADS 4U
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
 #define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
@@ -58,6 +59,7 @@ enum {
     ILEMU_A32_BEGIN_EXCHANGE = 24,
     ILEMU_A32_RUN_SVC_COPYOUT = 25,
     ILEMU_A32_RUN_REGISTER_CALLS = 26,
+    ILEMU_A32_RUN_THREADS = 27,
 };
 
 enum {
@@ -96,6 +98,7 @@ enum {
     ILEMU_A32_CAP_RUN_SVC_COPYOUT = 1048576,
     ILEMU_A32_CAP_TRACKED_WRITE_GUARD = 2097152,
     ILEMU_A32_CAP_RUN_REGISTER_CALLS = 4194304,
+    ILEMU_A32_CAP_RUN_THREADS = 8388608,
 };
 
 enum {
@@ -178,6 +181,12 @@ typedef struct {
     uint32_t timeout_ms;
     uint32_t reserved;
 } IlemuA32RunRequest;
+
+/* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the
+ * same address space. The reserved word is 0 (normal) or 1 (background).
+ * A success reply contains one RunResult per request, in order, followed
+ * by a single journal of at most MAX_DIRTY_PAGES promoted addresses.
+ * All threads have stopped before the reply. ENOTSUP means none ran. */
 
 /* RUN_AFTER_REPAIR contains this prefix, an ordinary guarded/inline RUN
  * body and, for MAP_DATA, one page of bytes. An error with the outer opcode

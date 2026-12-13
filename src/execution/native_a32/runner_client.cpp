@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <linux/memfd.h>
 #include <poll.h>
+#include <sched.h>
 #include <spawn.h>
 #include <sstream>
 #include <string>
@@ -145,6 +146,22 @@ template<typename T>
 auto writable_bytes_of(T& value)
 {
     return std::as_writable_bytes(std::span { &value, 1 });
+}
+
+void export_run(IlemuA32RunRequest& request, const CpuThreadState& thread,
+    std::uint32_t timeout_ms, bool background = false)
+{
+    std::ranges::copy(thread.registers, request.state.regs);
+    request.state.cpsr = thread.cpsr;
+    request.state.fpscr = thread.fpscr;
+    for (std::size_t i = 0; i < std::size(request.state.d); ++i) {
+        request.state.d[i] = std::uint64_t(thread.extension_registers[2 * i]) |
+            (std::uint64_t(thread.extension_registers[2 * i + 1]) << 32U);
+    }
+    request.state.thread_pointer_read_only = thread.cthread_self.value_or(0);
+    request.state.thread_pointer_user_rw = thread.thread_pointer_user_rw;
+    request.timeout_ms = timeout_ms;
+    request.reserved = background ? 1U : 0U;
 }
 
 } // namespace
@@ -391,6 +408,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         stream_run_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_RUN_REPLY) != 0;
         stream_push_reply_supported_ = (hello.capabilities & ILEMU_A32_CAP_STREAM_PUSH_REPLY) != 0;
         write_guards_ = (hello.capabilities & ILEMU_A32_CAP_WRITE_GUARDS) != 0;
+        threads_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
         register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
         svc_copyout_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_COPYOUT) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
@@ -840,8 +858,20 @@ void RunnerClient::receive_pulled_page(std::uint32_t base, PulledPage& page,
     }
 }
 
-RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::uint32_t timeout_ms,
-    const std::optional<InlineRequest>& inline_request, Repair* repair, SvcCopyout* copyout, RegisterCallBatch* batch)
+void RunnerClient::set_background(bool background) noexcept
+{
+    if (pid_ <= 0 || requested_background_ == background)
+        return;
+    // Only the runner leader executes the first context. Unlike raising a
+    // nice value, this hint is reversible without CAP_SYS_NICE. A denied
+    // hint is retried only on a policy transition.
+    requested_background_ = background;
+    const sched_param parameters {};
+    const auto policy = background ? SCHED_BATCH : SCHED_OTHER;
+    while (sched_setscheduler(pid_, policy, &parameters) < 0 && errno == EINTR) {}
+}
+
+void RunnerClient::prepare_run_exchange()
 {
 #if defined(__ANDROID__)
     if (exchange_ && !exchange_active_) {
@@ -851,22 +881,63 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         }
     }
 #endif
+}
+
+std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
+    std::span<const CpuThreadState* const> threads, std::span<const bool> background,
+    std::uint32_t timeout_ms, std::span<IlemuA32RunResult> results)
+{
+    if (!supports_threads())
+        return std::nullopt;
+    if (threads.size() < 2 || threads.size() > ILEMU_A32_MAX_THREADS ||
+        threads.size() != background.size() || threads.size() != results.size() ||
+        !timeout_ms || timeout_ms > ILEMU_A32_MAX_TIMEOUT_MS)
+        throw std::invalid_argument("native-a32 invalid thread group");
+
+    std::array<IlemuA32RunRequest, ILEMU_A32_MAX_THREADS> requests;
+    for (std::size_t i = 0; i < threads.size(); ++i) {
+        if (!threads[i])
+            throw std::invalid_argument("native-a32 missing thread state");
+        export_run(requests[i], *threads[i], timeout_ms, background[i]);
+    }
+    set_background(background.front());
+    prepare_run_exchange();
+    const auto deadline = send_command(ILEMU_A32_RUN_THREADS,
+        std::as_bytes(std::span(requests).first(threads.size())), {});
+    IlemuA32Header header;
+    try {
+        header = receive_header(ILEMU_A32_RUN_THREADS, deadline);
+    } catch (const RunnerResponseError& error) {
+        // Only an explicit refusal before entry allows replay as a singleton.
+        if (error.code().value() != ENOTSUP)
+            throw;
+        threads_supported_ = false;
+        return std::nullopt;
+    }
+
+    RunOutcome outcome {};
+    if (header.payload_size < results.size_bytes())
+        protocol_error("returned an incomplete thread group");
+    const auto dirty_bytes = header.payload_size - results.size_bytes();
+    if (dirty_bytes > sizeof(outcome.dirty_pages) || dirty_bytes % sizeof(std::uint32_t))
+        protocol_error("returned an invalid thread group journal");
+    receive_bytes(std::as_writable_bytes(results), deadline);
+    receive_bytes(writable_bytes_of(outcome.dirty_pages).first(dirty_bytes), deadline);
+    outcome.dirty_count = dirty_bytes / sizeof(std::uint32_t);
+    outcome.result = results.front();
+    return outcome;
+}
+
+RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::uint32_t timeout_ms,
+    const std::optional<InlineRequest>& inline_request, Repair* repair, SvcCopyout* copyout, RegisterCallBatch* batch)
+{
+    prepare_run_exchange();
     if (repair && !run_repair_supported_)
         throw std::logic_error("native-a32 runner repair capability was not negotiated");
 
     IlemuA32InlineBatchRequestV2 command_body;
     auto& request = command_body.run;
-    std::ranges::copy(thread.registers, request.state.regs);
-    request.state.cpsr = thread.cpsr;
-    request.state.fpscr = thread.fpscr;
-    for (std::size_t i = 0; i < std::size(request.state.d); ++i) {
-        request.state.d[i] = std::uint64_t(thread.extension_registers[2 * i]) |
-            (std::uint64_t(thread.extension_registers[2 * i + 1]) << 32U);
-    }
-    request.state.thread_pointer_read_only = thread.cthread_self.value_or(0);
-    request.state.thread_pointer_user_rw = thread.thread_pointer_user_rw;
-    request.timeout_ms = timeout_ms;
-    request.reserved = 0;
+    export_run(request, thread, timeout_ms);
     RunOutcome outcome {};
     if (batch)
         batch->completed = 0;
