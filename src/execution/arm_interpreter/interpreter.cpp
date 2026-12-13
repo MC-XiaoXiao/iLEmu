@@ -351,12 +351,18 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 }
                 const auto transfer =
                     arm_memory::prepare(state, inst, direct.pc_store_offset);
-                lease.reset();
-                const auto completion =
-                    arm_memory::complete(state, memory, transfer);
-                if (completion.reason != StopReason::None) {
-                    result.reason = completion.reason;
-                    result.memory_fault = completion.fault;
+                // Page assists own a stable VM view. Keep the bounded code
+                // lease for resident loads, but drop it before checked I/O.
+                auto completion = page && lease && inst.load
+                    ? arm_memory::try_direct_load(state, direct, transfer)
+                    : std::nullopt;
+                if (!completion) {
+                    lease.reset();
+                    completion = arm_memory::complete(state, memory, transfer);
+                }
+                if (completion->reason != StopReason::None) {
+                    result.reason = completion->reason;
+                    result.memory_fault = completion->fault;
                     return result;
                 }
                 break;
