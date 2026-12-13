@@ -43,6 +43,29 @@ namespace {
         std::mutex mutex;
         std::size_t count { }, bytes { }, results { }, result_bytes { };
         std::size_t preparations { }, preparation_bytes { };
+        bool preparation_waiting { }, result_waiting { };
+
+        // Failed predicates arm the next release under the same mutex.
+        // A broadcast lets all observers recheck and rearm if still blocked.
+        bool can_prepare(std::size_t size)
+        {
+            if (preparations < command_limit &&
+                size <= payload_limit - preparation_bytes)
+                return true;
+            preparation_waiting = true;
+            return false;
+        }
+
+        bool can_submit(std::size_t size, std::size_t command_bytes)
+        {
+            if (results >= command_limit || size > payload_limit - result_bytes) {
+                result_waiting = true;
+                return false;
+            }
+            // Command credits always signal at the end of execute_command.
+            return count < command_limit &&
+                   command_bytes <= payload_limit - bytes;
+        }
     };
 
     struct PayloadCredit {
@@ -54,12 +77,15 @@ namespace {
         {
             if (!armed)
                 return;
+            bool wake;
             {
                 std::lock_guard lock { credits->mutex };
                 --credits->preparations;
                 credits->preparation_bytes -= bytes;
+                wake = std::exchange(credits->preparation_waiting, false);
             }
-            notify_completion();
+            if (wake)
+                notify_completion();
         }
     };
 
@@ -115,16 +141,12 @@ namespace {
         bool capacity(std::size_t bytes, std::size_t command_bytes = 0)
         {
             std::lock_guard lock { credits_->mutex };
-            return !stopping_ && credits_->count < command_limit &&
-                   bytes <= payload_limit - credits_->result_bytes &&
-                   command_bytes <= payload_limit - credits_->bytes &&
-                   credits_->results < command_limit;
+            return !stopping_ && credits_->can_submit(bytes, command_bytes);
         }
         bool preparation_capacity(std::size_t bytes)
         {
             std::lock_guard lock { credits_->mutex };
-            return !stopping_ && credits_->preparations < command_limit &&
-                   bytes <= payload_limit - credits_->preparation_bytes;
+            return !stopping_ && credits_->can_prepare(bytes);
         }
         std::shared_ptr<PayloadCredit> reserve_preparation(std::size_t bytes)
         {
@@ -132,8 +154,7 @@ namespace {
                 throw std::length_error { "GLES preparation exceeds 64 MiB" };
             auto credit = std::make_shared<PayloadCredit>(credits_, bytes);
             std::lock_guard lock { credits_->mutex };
-            if (stopping_ || credits_->preparations >= command_limit ||
-                bytes > payload_limit - credits_->preparation_bytes)
+            if (stopping_ || !credits_->can_prepare(bytes))
                 return { };
             ++credits_->preparations;
             credits_->preparation_bytes += bytes;
@@ -155,12 +176,15 @@ namespace {
             result->release_credit = [credits = credits_, bytes, armed] {
                 if (!*armed)
                     return;
+                bool wake;
                 {
                     std::lock_guard credit_lock { credits->mutex };
                     --credits->results;
                     credits->result_bytes -= bytes;
+                    wake = std::exchange(credits->result_waiting, false);
                 }
-                notify_completion();
+                if (wake)
+                    notify_completion();
             };
             Command command { 0, command_bytes,
                 [result, bytes, write_target, predecessor,
@@ -180,10 +204,7 @@ namespace {
                     result->publish(success);
                 }, std::move(scheduling) };
             std::unique_lock lock { credits_->mutex };
-            if (stopping_ || credits_->count >= command_limit ||
-                credits_->results >= command_limit ||
-                command_bytes > payload_limit - credits_->bytes ||
-                bytes > payload_limit - credits_->result_bytes)
+            if (stopping_ || !credits_->can_submit(bytes, command_bytes))
                 return { };
             if (next_sequence_ == 0)
                 throw std::overflow_error { "GLES sequence space exhausted" };
@@ -216,8 +237,10 @@ namespace {
                 *defer_wake = true;
                 return result;
             }
+            const bool should_wake = waiting_;
             lock.unlock();
-            available_.notify_one();
+            if (should_wake)
+                available_.notify_one();
             return result;
         }
 

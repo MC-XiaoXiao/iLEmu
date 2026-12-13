@@ -837,10 +837,14 @@ GlesResourceStore GlesResourceStore::snapshot_textures(
             if (native && image.host_surface &&
                 image.host_surface->gpu_generation() >
                     image.host_surface->cpu_generation()) {
-                auto cloned = image;
-                cloned.set_pixels({ });
-                cloned.argb_generation = 0;
-                copied.levels.emplace(level, std::move(cloned));
+                const auto entry = copied.levels.try_emplace(level, image.width,
+                    image.height, image.internal_format,
+                    std::vector<std::uint32_t> { }, image.surface_id,
+                    image.revision, image.host_surface, image.host_generation);
+                auto& cloned = entry.first->second;
+                cloned.render_target_inverted_vertical =
+                    image.render_target_inverted_vertical;
+                cloned.native_lifetime = image.native_lifetime;
                 continue;
             }
             auto& cloned = copied.levels.emplace(level, image).first->second;

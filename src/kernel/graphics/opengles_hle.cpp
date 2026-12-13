@@ -22,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -341,7 +342,7 @@ void OpenGlesHle::reset()
 {
     if (guest_)
         guest_ = GuestFrontend {};
-    pending_frame_draws_ = { };
+    pending_frame_draws_.clear();
     sync_lease_.reset();
     release_renderer_resources();
     threads_.clear();
@@ -374,7 +375,7 @@ void OpenGlesHle::inherit_state(const OpenGlesHle& parent,
     std::size_t parent_processor, AddressSpace& memory)
 {
     inherit_guest_frontend(parent, parent_processor, memory);
-    pending_frame_draws_ = { };
+    pending_frame_draws_.clear();
     sync_lease_.reset();
     release_renderer_resources();
     // Runtime fork preserves only its calling uthread, rebased to child slot
@@ -632,23 +633,104 @@ void OpenGlesHle::set_array_pointer(
         context->bound_array_buffer, normal || color, enabled };
 }
 
+namespace {
+    std::uint32_t array_component_size(std::uint32_t type)
+    {
+        switch (type) {
+        case gles_abi::float_type:
+        case gles_abi::fixed: return 4;
+        case gles_abi::short_type:
+        case gles_abi::unsigned_short: return 2;
+        case gles_abi::byte:
+        case gles_abi::unsigned_byte: return 1;
+        default: return 0;
+        }
+    }
+
+    struct ClientBytes {
+        std::array<std::byte, 128> local;
+        std::vector<std::byte> large;
+        std::span<const std::byte> bytes;
+
+        bool load(AddressSpace& memory, std::uint32_t address, std::size_t size)
+        {
+            std::span<std::byte> storage = local;
+            if (size > local.size()) {
+                large.resize(size);
+                storage = large;
+            }
+            if (!memory.copy_out(address, storage.first(size)))
+                return false;
+            bytes = storage.first(size);
+            return true;
+        }
+    };
+}
+
+struct OpenGlesHle::VertexInputs {
+    const ProgrammableDrawState* programmable;
+    GlesMatrix mvp;
+    bool sequential_transform { };
+    std::uint32_t first;
+    ClientBytes position, color;
+    std::array<ClientBytes, gles_abi::texture_unit_count> textures;
+
+    VertexInputs(AddressSpace& memory, const ContextState& context,
+        const ProgrammableDrawState* program, std::uint32_t minimum,
+        std::uint32_t maximum)
+        : programmable { program }
+        , mvp { program ? program->vertex_matrix
+                        : context.projection_matrix * context.modelview_matrix }
+        , first { minimum }
+    {
+        // The product can overflow even when both transforms of a vertex fit.
+        if (!program) {
+            const auto& values = mvp.values();
+            sequential_transform = !std::all_of(values.begin(), values.end(),
+                [](float value) { return std::isfinite(value); });
+        }
+        const auto& arrays = context.vertex_arrays();
+        cache(memory, program ? program->position_array : arrays.vertex_array,
+            maximum, position);
+        cache(memory, program ? program->color_array : arrays.color_array,
+            maximum, color);
+        for (std::size_t unit = 0; unit < textures.size(); ++unit) {
+            const auto& array = program ? program->texture_arrays[unit]
+                                        : arrays.texture_arrays[unit];
+            cache(memory, array, maximum, textures[unit]);
+        }
+    }
+
+    void cache(AddressSpace& memory, const ContextState::ArrayPointer& array,
+        std::uint32_t last, ClientBytes& destination) const
+    {
+        if (!array.enabled || array.buffer || !array.size || array.size > 4)
+            return;
+        const auto width = array.size * array_component_size(array.type);
+        const std::uint64_t stride = array.stride ? array.stride : width;
+        const auto address = array.pointer + first * stride;
+        const auto size = (last - first) * stride + width;
+        if (!width || size > 4096 || address > UINT32_MAX)
+            return;
+        // Padding or unreferenced indices may be inaccessible. In that case
+        // read_array validates only the vertices the draw actually references.
+        try {
+            destination.load(memory, static_cast<std::uint32_t>(address), size);
+        } catch (const std::bad_alloc&) {
+            // The span is published only after a successful bulk read.
+            // Leave it empty so this attribute uses scalar reads.
+        }
+    }
+};
+
 bool OpenGlesHle::read_array(UserlandHleCall& call,
     const ContextState::ArrayPointer& array, std::uint32_t index,
     std::span<float> destination, bool normalized,
-    std::span<std::byte, 4 * sizeof(std::uint32_t)> client_bytes) const
+    std::span<const std::byte> cached, std::uint32_t first_cached) const
 {
-    std::uint32_t component_size { };
-    if (array.type == gles_abi::float_type || array.type == gles_abi::fixed) {
-        component_size = 4;
-    } else if (array.type == gles_abi::short_type ||
-               array.type == gles_abi::unsigned_short) {
-        component_size = 2;
-    } else if (array.type == gles_abi::byte ||
-               array.type == gles_abi::unsigned_byte) {
-        component_size = 1;
-    } else {
+    const auto component_size = array_component_size(array.type);
+    if (!component_size)
         return false;
-    }
     if (array.size > destination.size())
         return false;
     const auto stride =
@@ -665,6 +747,7 @@ bool OpenGlesHle::read_array(UserlandHleCall& call,
     const auto byte_count = array.size * component_size;
     const auto native_float = std::endian::native == std::endian::little &&
                               array.type == gles_abi::float_type;
+    std::array<std::byte, 4 * sizeof(std::uint32_t)> client_bytes;
     std::span<const std::byte> source;
     if (buffer) {
         if (base_offset > buffer->bytes.size() ||
@@ -672,10 +755,8 @@ bool OpenGlesHle::read_array(UserlandHleCall& call,
             return false;
         source = std::span { buffer->bytes }.subspan(
             static_cast<std::size_t>(base_offset), byte_count);
-        if (native_float) {
-            std::memcpy(destination.data(), source.data(), byte_count);
-            return true;
-        }
+    } else if (!cached.empty()) {
+        source = cached.subspan((index - first_cached) * stride, byte_count);
     } else {
         if (base_offset > std::numeric_limits<std::uint32_t>::max())
             return false;
@@ -684,10 +765,14 @@ bool OpenGlesHle::read_array(UserlandHleCall& call,
             return call.memory().copy_out(address,
                 std::as_writable_bytes(destination.first(array.size)));
         }
-        const auto bytes = client_bytes.first(byte_count);
+        const auto bytes = std::span { client_bytes }.first(byte_count);
         if (!call.memory().copy_out(address, bytes))
             return false;
         source = bytes;
+    }
+    if (native_float) {
+        std::memcpy(destination.data(), source.data(), byte_count);
+        return true;
     }
     for (std::uint32_t component = 0; component < array.size; ++component) {
         const auto offset = component * component_size;
@@ -729,8 +814,9 @@ bool OpenGlesHle::read_array(UserlandHleCall& call,
 
 std::optional<GlesRasterVertex> OpenGlesHle::read_vertex(UserlandHleCall& call,
     const ContextState& context, std::uint32_t index,
-    const ProgrammableDrawState* programmable) const
+    const VertexInputs& inputs) const
 {
+    const auto* programmable = inputs.programmable;
     const auto& arrays = context.vertex_arrays();
     const auto& position_array =
         programmable ? programmable->position_array : arrays.vertex_array;
@@ -738,23 +824,22 @@ std::optional<GlesRasterVertex> OpenGlesHle::read_vertex(UserlandHleCall& call,
         programmable ? programmable->color_array : arrays.color_array;
     if (!position_array.enabled)
         return std::nullopt;
-    std::array<std::byte, 4 * sizeof(std::uint32_t)> client_bytes;
     GlesRasterVertex vertex;
     vertex.color =
         programmable ? programmable->current_color : context.current_color;
     if (!read_array(call, position_array, index, vertex.position,
-            position_array.normalized, client_bytes)) {
+            position_array.normalized, inputs.position.bytes, inputs.first)) {
         return std::nullopt;
     }
     if (color_array.enabled && !read_array(call, color_array, index,
                                    vertex.color, color_array.normalized,
-                                   client_bytes)) {
+                                   inputs.color.bytes, inputs.first)) {
         return std::nullopt;
     }
-    vertex.position =
-        programmable ? programmable->vertex_matrix.transform(vertex.position)
-                     : context.projection_matrix.transform(
-                           context.modelview_matrix.transform(vertex.position));
+    vertex.position = inputs.sequential_transform
+        ? context.projection_matrix.transform(
+              context.modelview_matrix.transform(vertex.position))
+        : inputs.mvp.transform(vertex.position);
     if (programmable && vertex.position[3] != 0.0F) {
         const auto inverse_w = 1.0F / vertex.position[3];
         for (std::size_t unit_index = 0;
@@ -779,7 +864,8 @@ std::optional<GlesRasterVertex> OpenGlesHle::read_vertex(UserlandHleCall& call,
         if (texture_array.enabled) {
             std::array<float, 4> texture { };
             if (!read_array(call, texture_array, index, texture,
-                    texture_array.normalized, client_bytes)) {
+                    texture_array.normalized, inputs.textures[unit_index].bytes,
+                    inputs.first)) {
                 return std::nullopt;
             }
             vertex.texture[unit_index] = { texture[0], texture[1] };
@@ -1329,8 +1415,6 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         return;
     }
     std::vector<GlesRasterVertex> vertices;
-    if (!program_draw)
-        vertices.reserve(static_cast<std::size_t>(count));
     const auto index_type = indexed ? call.argument(2) : 0;
     if (indexed && index_type != gles_abi::unsigned_byte &&
         index_type != gles_abi::unsigned_short) {
@@ -1348,66 +1432,78 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    if (program_draw && indexed)
-        program_draw->indices.reserve(static_cast<std::size_t>(count));
-    for (std::uint32_t item = 0;
-        (!program_draw || indexed) && item < static_cast<std::uint32_t>(count);
-        ++item) {
-        auto vertex_index = static_cast<std::uint32_t>(first) + item;
+    const auto vertex_count = static_cast<std::uint32_t>(count);
+    ClientBytes client_indices;
+    std::span<const std::byte> indices;
+    try {
+        const auto size = vertex_count * index_size;
+        if (indexed && element_buffer) {
+            if (index_pointer > element_buffer->bytes.size() ||
+                size > element_buffer->bytes.size() - index_pointer)
+                return set_gl_error(call, gles_abi::invalid_operation);
+            indices = std::span { element_buffer->bytes }.subspan(
+                index_pointer, size);
+        } else if (indexed) {
+            if (!client_indices.load(call.memory(), index_pointer, size))
+                return set_gl_error(call, gles_abi::invalid_operation);
+            indices = client_indices.bytes;
+        }
+        if (!program_draw)
+            vertices.reserve(vertex_count);
+        else if (indexed)
+            program_draw->indices.reserve(vertex_count);
+    } catch (const std::bad_alloc&) {
+        return set_gl_error(call, gles_abi::out_of_memory);
+    }
+    const auto index_at = [&](std::uint32_t item) {
+        if (!indexed)
+            return static_cast<std::uint32_t>(first) + item;
+        const auto offset = item * index_size;
+        auto value = std::to_integer<std::uint32_t>(indices[offset]);
+        if (index_size == 2)
+            value |= std::to_integer<std::uint32_t>(indices[offset + 1]) << 8U;
+        return value;
+    };
+    if (program_draw) {
         if (indexed) {
-            const auto offset = static_cast<std::uint64_t>(index_pointer) +
-                                static_cast<std::uint64_t>(item) * index_size;
-            if (element_buffer != nullptr) {
-                if (offset > element_buffer->bytes.size() ||
-                    index_size > element_buffer->bytes.size() - offset) {
-                    set_gl_error(call, gles_abi::invalid_operation);
-                    return;
-                }
-                vertex_index = std::to_integer<std::uint32_t>(
-                    element_buffer->bytes[static_cast<std::size_t>(offset)]);
-                if (index_size == 2) {
-                    vertex_index |=
-                        std::to_integer<std::uint32_t>(element_buffer
-                                ->bytes[static_cast<std::size_t>(offset) + 1U])
-                        << 8U;
-                }
-            } else {
-                if (offset > std::numeric_limits<std::uint32_t>::max()) {
-                    set_gl_error(call, gles_abi::invalid_operation);
-                    return;
-                }
-                if (index_size == 2) {
-                    const auto value = call.memory().read16(
-                        static_cast<std::uint32_t>(offset));
-                    if (!value) {
-                        set_gl_error(call, gles_abi::invalid_operation);
-                        return;
-                    }
-                    vertex_index = *value;
-                } else {
-                    const auto value =
-                        call.memory().read8(static_cast<std::uint32_t>(offset));
-                    if (!value) {
-                        set_gl_error(call, gles_abi::invalid_operation);
-                        return;
-                    }
-                    vertex_index = *value;
-                }
-            }
-        }
-        if (program_draw) {
-            if (indexed)
+            for (std::uint32_t item = 0; item < vertex_count; ++item)
                 program_draw->indices.push_back(
-                    static_cast<std::uint16_t>(vertex_index));
-            continue;
+                    static_cast<std::uint16_t>(index_at(item)));
         }
-        const auto vertex = read_vertex(call, *context, vertex_index,
-            programmable ? &*programmable : nullptr);
-        if (!vertex) {
-            set_gl_error(call, gles_abi::invalid_operation);
-            return;
+    } else {
+        auto minimum = index_at(0);
+        auto maximum = minimum;
+        if (indexed) {
+            for (std::uint32_t item = 1; item < vertex_count; ++item) {
+                const auto index = index_at(item);
+                minimum = std::min(minimum, index);
+                maximum = std::max(maximum, index);
+            }
+        } else {
+            maximum += vertex_count - 1;
         }
-        vertices.push_back(*vertex);
+        const VertexInputs inputs { call.memory(), *context,
+            programmable ? &*programmable : nullptr, minimum, maximum };
+
+        // Store one-based offsets into the reserved output, decoding sparse
+        // ranges lazily so unused indices never require a valid vertex.
+        std::array<std::uint32_t, 32> decoded { };
+        const auto range = maximum - minimum + 1;
+        const bool reuse =
+            indexed && range < vertex_count && range <= decoded.size();
+        for (std::uint32_t item = 0; item < vertex_count; ++item) {
+            const auto index = index_at(item);
+            if (reuse && decoded[index - minimum]) {
+                vertices.push_back(vertices[decoded[index - minimum] - 1]);
+                continue;
+            }
+            const auto vertex = read_vertex(call, *context, index, inputs);
+            if (!vertex)
+                return set_gl_error(call, gles_abi::invalid_operation);
+            vertices.push_back(*vertex);
+            if (reuse)
+                decoded[index - minimum] = item + 1;
+        }
     }
     if (program_draw && !prepare_program_attributes(
             call, *context, static_cast<std::uint32_t>(first), *program_draw)) {

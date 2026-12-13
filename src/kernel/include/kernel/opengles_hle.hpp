@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -407,13 +408,14 @@ private:
     [[nodiscard]] std::vector<GlesMatrix>* current_matrix_stack(
         ContextState& context);
     void multiply_current_matrix(const StateCall& call, GlesMatrix matrix);
+    struct VertexInputs;
     [[nodiscard]] bool read_array(UserlandHleCall& call,
         const ContextState::ArrayPointer& array, std::uint32_t index,
         std::span<float> destination, bool normalized,
-        std::span<std::byte, 4 * sizeof(std::uint32_t)> client_bytes) const;
+        std::span<const std::byte> cached, std::uint32_t first_cached) const;
     [[nodiscard]] std::optional<GlesRasterVertex> read_vertex(
         UserlandHleCall& call, const ContextState& context, std::uint32_t index,
-        const ProgrammableDrawState* programmable = nullptr) const;
+        const VertexInputs& inputs) const;
     [[nodiscard]] std::optional<ProgrammableDrawState> programmable_draw_state(
         const ContextState& context) const;
     [[nodiscard]] std::optional<std::uint32_t> core_surface_identifier(
@@ -487,7 +489,8 @@ private:
         const GlesRasterState& raster, bool indexed,
         std::shared_ptr<const GlesWorkCompletion> predecessor);
     struct FrameDraw;
-    std::array<std::shared_ptr<FrameDraw>, 2> pending_frame_draws_;
+    static constexpr std::size_t max_pending_frame_draws = 32;
+    std::deque<std::shared_ptr<FrameDraw>> pending_frame_draws_;
     void service_frame_draw(bool process_live);
     void cancel_frame_draw(std::optional<std::size_t> processor);
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion>

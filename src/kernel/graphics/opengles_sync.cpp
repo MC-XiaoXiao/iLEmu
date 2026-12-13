@@ -239,7 +239,7 @@ void OpenGlesHle::await_graphics_call(
     // lifecycle boundary, or the issuing thread's error observation. In
     // particular this releases our temporary owner before COW allocation.
     const auto symbol = call.symbol();
-    if (pending_frame_draws_.front()) {
+    if (!pending_frame_draws_.empty()) {
         const auto indexed_draw = symbol == "_glDrawElements";
         if (indexed_draw || symbol == "_glDrawArrays") {
             if (const auto predecessor = frame_draw_predecessor(call)) {
@@ -539,6 +539,12 @@ void OpenGlesHle::flush_surface_async(UserlandHleCall& call,
         *state.backing_identifier);
     if (!lifetime) {
         finish(call, false);
+        return;
+    }
+    // A successful compositor submit drains the same Vulkan command stream.
+    // Only the idle executor can certify that no later work intervened.
+    if (GlesCopyAssist::compositor_covers_flush(*renderer_)) {
+        finish(call, true);
         return;
     }
     submit_renderer_async(call, key, false,
