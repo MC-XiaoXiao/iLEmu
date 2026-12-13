@@ -224,9 +224,8 @@ public:
         // Keep the shorter window when host events need to be serviced.
         // A missed window only changes where we receive the same reply.
         const auto window = wait_for_slice ? native_quantum + 50us : 140us;
-        const auto until = std::min(deadline, Clock::now() + window);
-        while (frame_state(&reply) == ILEMU_A32_LISTENING && Clock::now() < until) {
-        }
+        if (frame_state(&reply) == ILEMU_A32_LISTENING)
+            wait_for_reply(reply, deadline, window);
         const auto length = take_frame(&reply);
         if (!length)
             return;
@@ -253,6 +252,25 @@ public:
     }
 
 private:
+    static void wait_for_reply(const IlemuA32FrameSlot& reply,
+        Clock::time_point deadline, Clock::duration window)
+    {
+        // Check the shared slot every iteration, but amortize monotonic
+        // clock reads over short bursts. The stream fallback uses the same
+        // absolute deadline even when this speculative wait runs out.
+        const auto until = std::min(deadline, Clock::now() + window);
+        for (unsigned iteration = 1; frame_state(&reply) == ILEMU_A32_LISTENING;
+             ++iteration) {
+#if defined(__i386__) || defined(__x86_64__)
+            __builtin_ia32_pause();
+#elif defined(__arm__) || defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+            if (iteration % 32 == 0 && Clock::now() >= until)
+                break;
+        }
+    }
+
     IlemuA32RunExchange* frames_ = nullptr;
 };
 
