@@ -111,17 +111,15 @@ std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
     const auto use_guest_priority = priority_head && priority_head != yielded;
     const auto fifo_turn =
         native_fifo_bypasses_ >= preferred_process_burst_limit;
-    auto ordinary = priority_head;
-    if (!use_guest_priority || fifo_turn) {
-        ordinary = scheduler.oldest_runnable_thread_except(yielded);
-        if (!ordinary && yielded)
-            ordinary = scheduler.oldest_runnable_thread_except();
-    }
+    auto oldest = priority_head && scheduler.runnable_count() == 1U
+        ? priority_head : scheduler.oldest_runnable_thread_except(yielded);
+    if (!oldest && yielded)
+        oldest = scheduler.oldest_runnable_thread_except();
+    const auto ordinary = use_guest_priority && !fifo_turn ? priority_head : oldest;
     const auto grant = [&](std::optional<XnuThreadId> thread) {
-        if (use_guest_priority && !fifo_turn)
-            ++native_fifo_bypasses_;
-        else
-            native_fifo_bypasses_ = 0U;
+        // Priority and interactive grants can already serve the FIFO head.
+        // Count actual bypasses, including when the priority head yielded.
+        native_fifo_bypasses_ = thread == oldest ? 0U : native_fifo_bypasses_ + 1U;
         return thread;
     };
     if (yielded) {
