@@ -198,6 +198,7 @@ static bool read_all(void *buffer, size_t size)
     if (shared_request) {
         if (size > request_end - request_offset)
             finish(1);
+        expose_frame(request_end);
         memcpy(buffer, request_payload(exchange, request_end) + request_offset, size);
         request_offset += size;
         return true;
@@ -576,7 +577,7 @@ static bool next_shared_run(struct Carrier *carrier)
     if (!short_run_opcode || dirty_count || reply_bytes || streaming_reply ||
         request_offer != NO_OFFER || (shared_request && request_offset != request_end))
         return false;
-    protect_short_exchange(PROT_READ | PROT_WRITE);
+    expose_frame(0);
     if (frame_state(&exchange->reply) != ILEMU_A32_LISTENING)
         return false;
     const uint32_t opcode = (uint32_t)short_run_opcode;
@@ -789,7 +790,7 @@ static bool sample_svc(mcontext_t *context)
         sizeof(run_request) <= sizeof(exchange->request_bytes), "sample outside command");
     if (!exchange_active || parallel_run)
         return false;
-    protect_short_exchange(PROT_READ | PROT_WRITE);
+    expose_frame(0);
     bool accepted = false;
     if (frame_state(&exchange->reply) == ILEMU_A32_LISTENING) {
         uint8_t *slot = sample_slot(exchange);
@@ -803,7 +804,7 @@ static bool sample_svc(mcontext_t *context)
             __asm__ volatile("yield");
         }
     }
-    protect_short_exchange(PROT_NONE);
+    seal_exchange();
     return accepted;
 }
 
@@ -941,16 +942,12 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
         if (!vfp)
             finish(1);
         if (!parallel)
-            protect_short_exchange(PROT_NONE);
+            seal_exchange();
         if (enter_guest(carrier, context, vfp))
             return;
         if (parallel)
             finish(1); // Other members may already have executed.
     }
-    // A queued batch can span either outer page. Resume the regular
-    // parser with the whole mapping accessible on every slow exit.
-    if (!parallel)
-        protect_exchange(PROT_READ | PROT_WRITE);
     if (set_tls(carrier->host_tls_read_only, carrier->host_tls_user_rw))
         finish(1);
     restore_host(carrier, context);
@@ -1753,7 +1750,7 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     group_count = count;
     __atomic_store_n(&group_stopping, 0, __ATOMIC_RELAXED);
     parallel_run = true;
-    protect_exchange(PROT_NONE);
+    seal_exchange();
     for (size_t i = 0; i < count; ++i) {
         struct Carrier *carrier = group_members[i];
         carrier->request = &requests[i];
@@ -1790,7 +1787,6 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     const size_t journal_bytes = (size_t)dirty_count * sizeof(uint32_t);
     memcpy(transfer, results, result_bytes);
     memcpy(transfer + result_bytes, run_output.dirty_pages, journal_bytes);
-    protect_exchange(PROT_READ | PROT_WRITE);
     reply(header->opcode, 0, transfer, result_bytes + journal_bytes);
 }
 
@@ -2021,7 +2017,7 @@ static void resume_run(struct Carrier *carrier)
     short_run_opcode = exchange_active && !single_inline && !previous_count
         ? (sig_atomic_t)pending_opcode : 0;
     apply_policy(carrier, run_request.run.reserved & 1U);
-    protect_exchange(PROT_NONE);
+    seal_exchange();
     carrier->phase = ENTERING;
     int error = request_entry(carrier);
     if (!error)
@@ -2032,8 +2028,6 @@ static void resume_run(struct Carrier *carrier)
         carrier->phase = IDLE;
         return;
     }
-    if (error || carrier->phase != IDLE)
-        protect_exchange(PROT_READ | PROT_WRITE);
     if (!error && (carrier->phase != IDLE || !run_output.result.reason))
         error = EIO;
     carrier->phase = IDLE;
@@ -2408,7 +2402,6 @@ static _Noreturn void command_loop(struct Carrier *owner)
             if (header.payload_size || !exchange || shared_request || exchange_active)
                 finish(1);
             exchange_active = true;
-            protect_exchange(PROT_READ | PROT_WRITE);
             reply(header.opcode, 0, NULL, 0);
             break;
         case ILEMU_A32_HOST_LOAD_LAYOUT:

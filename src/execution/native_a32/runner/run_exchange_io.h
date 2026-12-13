@@ -56,17 +56,38 @@ static void prepare_exchange(void)
     }
 }
 
-static void protect_exchange(int protection)
+// Only the command owner changes access, with guest execution stopped.
+// Grow from the middle page to the full mapping for large frames. Seal
+// the entire exposed range before any guest (including a peer) resumes.
+enum ExchangeAccess { EXCHANGE_CLOSED, EXCHANGE_SHORT, EXCHANGE_FULL };
+static volatile sig_atomic_t exchange_access;
+
+static void set_exchange_access(enum ExchangeAccess access)
 {
-    if (exchange_active && CALL(__NR_mprotect, exchange, sizeof(*exchange), protection) != 0)
+    const int protection = access == EXCHANGE_CLOSED ? PROT_NONE : PROT_READ | PROT_WRITE;
+    const bool full = access == EXCHANGE_FULL || exchange_access == EXCHANGE_FULL;
+    uint8_t *base = (uint8_t *)exchange + (full ? 0 : short_exchange_offset);
+    if (CALL(__NR_mprotect, base, full ? sizeof(*exchange) : ILEMU_A32_PAGE_SIZE, protection) != 0)
         finish(1);
+    exchange_access = access;
 }
 
-static void protect_short_exchange(int protection)
+// A zero size requests just the middle page for the slot words and
+// statically bounded direct handoffs. Both slots grow out from the center.
+static void expose_frame(size_t size)
 {
-    if (CALL(__NR_mprotect, (uint8_t *)exchange + short_exchange_offset,
-             ILEMU_A32_PAGE_SIZE, protection) != 0)
-        finish(1);
+    if (size > sizeof(exchange->request_bytes) - short_exchange_offset) {
+        if (exchange_access != EXCHANGE_FULL)
+            set_exchange_access(EXCHANGE_FULL);
+    } else if (exchange_access == EXCHANGE_CLOSED) {
+        set_exchange_access(EXCHANGE_SHORT);
+    }
+}
+
+static void seal_exchange(void)
+{
+    if (exchange_access != EXCHANGE_CLOSED)
+        set_exchange_access(EXCHANGE_CLOSED);
 }
 
 static void offer_next_request(void)
@@ -140,6 +161,10 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
 {
     if (!exchange_active)
         return false;
+    const size_t size = sizeof(*header) + header->payload_size;
+    const bool fits = size <= sizeof(exchange->reply_bytes) - reply_bytes;
+    expose_frame(fits ? reply_bytes + size : 0);
+
     // Only MAP+PUSH and PULL+PROTECT use pipelined stream commands.
     // Never wait between their already queued headers.
     const bool complete = shared_request ? request_offset == request_end :
@@ -156,9 +181,7 @@ static bool exchange_reply(const IlemuA32Header *header, const void *payload)
         return false;
 
     IlemuA32FrameSlot *slot = &exchange->reply;
-    const size_t size = sizeof(*header) + header->payload_size;
-    if (size <= sizeof(exchange->reply_bytes) - reply_bytes &&
-        frame_state(slot) == ILEMU_A32_LISTENING) {
+    if (fits && frame_state(slot) == ILEMU_A32_LISTENING) {
         memcpy(exchange->reply_bytes + reply_bytes, header, sizeof(*header));
         if (header->payload_size)
             memcpy(exchange->reply_bytes + reply_bytes + sizeof(*header), payload, header->payload_size);
