@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <variant>
 
 namespace ilemu::execution {
 
@@ -54,16 +55,19 @@ public:
     virtual ~TranslationObserver() = default;
     virtual void translation_completed(std::uint64_t nanoseconds) noexcept = 0;
 };
-// An immediate SVC handler may authorize repeated, identical word
-// copyouts during the next Run only. The backend may decline. A completed
-// copyout has the same r0, r1 and carry result as the original successful
-// SVC #0x80 with a null input (r1) and a word output (r2).
-struct SvcCopyout {
-    std::uint32_t next_pc;
-    std::uint32_t number;
-    std::uint32_t destination;
-    std::uint32_t value;
-    bool thumb;
+// A serial SVC handler can authorize a bounded number of SVC #0x80
+// completions during the next Run only. No offer survives another stop.
+// Both forms clear carry and return zero in r1. The backend may decline.
+struct SvcBatch {
+    // Repeat an identical word copyout with null r1 and the same r2.
+    struct Copyout {
+        std::uint32_t next_pc, number, destination, value;
+        bool thumb;
+    };
+    // Pure queries ignore the arguments and return a snapshot in r0.
+    struct Result { std::uint32_t number, value; };
+    using Results = std::array<Result, 5>;
+    std::variant<Copyout, Results> request;
     std::uint32_t completed = 0;
 };
 // For one native entry, a serial caller may authorize specific void
@@ -87,7 +91,7 @@ struct RunRequest {
     bool stop_at_control_flow = false;
     // Owner metadata. Never transferred to Guest state or runner protocol.
     std::uint64_t guest_thread_incarnation = 0;
-    SvcCopyout* svc_copyout = nullptr;
+    SvcBatch* svc_batch = nullptr;
     RegisterCallBatch* register_calls = nullptr;
 };
 struct RunResult {

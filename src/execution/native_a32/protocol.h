@@ -31,7 +31,8 @@
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
 #define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
-#define ILEMU_A32_MAX_SVC_COPYOUTS UINT32_C(32)
+#define ILEMU_A32_MAX_SVC_COMPLETIONS UINT32_C(32)
+#define ILEMU_A32_MAX_SVC_RESULTS UINT32_C(5)
 #define ILEMU_A32_MAX_INLINE_PAGES UINT32_C(8)
 #define ILEMU_A32_MAX_INLINE_PAGES_V2 UINT32_C(32)
 
@@ -62,6 +63,7 @@ enum {
     ILEMU_A32_RUN_REGISTER_CALLS = 26,
     ILEMU_A32_RUN_THREADS = 27,
     ILEMU_A32_RUN_SLOTS = 28,
+    ILEMU_A32_RUN_SVC_RESULTS = 29,
 };
 
 enum {
@@ -102,6 +104,7 @@ enum {
     ILEMU_A32_CAP_RUN_REGISTER_CALLS = 4194304,
     ILEMU_A32_CAP_RUN_THREADS = 8388608,
     ILEMU_A32_CAP_THREAD_SLOTS = 1U << 24,
+    ILEMU_A32_CAP_RUN_SVC_RESULTS = 1U << 25,
 };
 
 enum {
@@ -296,6 +299,11 @@ typedef struct {
  * r1 and the same r2, copy this word to the private destination, return
  * r0 = 0 and clear carry. The RUN_GUARDED reply appends a uint32_t count
  * after the promoted addresses. No offer survives this RUN.
+ *
+ * RUN_SVC_RESULTS appends MAX_SVC_RESULTS pairs of uint32_t r12 and
+ * result. On an exact SVC #0x80 and nonzero matching r12, return the
+ * result in r0, zero r1, clear carry. Same reply and lifetime as COPYOUT.
+ * Neither operation may complete more than MAX_SVC_COMPLETIONS calls.
  *
  * RUN_INLINE uses IlemuA32InlineRunRequest and the same result layout. A
  * successful SVC or TIMEOUT may append one IlemuA32InlineDirtyPage after the

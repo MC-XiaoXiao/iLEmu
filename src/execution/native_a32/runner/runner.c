@@ -116,6 +116,7 @@ static struct {
         uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES_V2];
         uint32_t entries[ILEMU_A32_MAX_REGISTER_CALLS][2];
         uint32_t copyout_value;
+        uint32_t results[ILEMU_A32_MAX_SVC_RESULTS][2];
     } inline_data;
 } run_request;
 _Static_assert(sizeof(run_request) == sizeof(IlemuA32InlineBatchRequestV2), "inline batch request layout");
@@ -128,11 +129,11 @@ static struct RunOutput run_output;
 _Static_assert(offsetof(struct RunOutput, dirty_pages) == sizeof(IlemuA32RunResult),
                "RUN_GUARDED trailer layout");
 static volatile sig_atomic_t short_run_opcode;
-static volatile sig_atomic_t copyout_count;
+static volatile sig_atomic_t svc_count;
 static volatile sig_atomic_t register_calls_enabled;
 static volatile sig_atomic_t register_count;
 static uint32_t register_calls[ILEMU_A32_MAX_REGISTER_CALLS][5];
-static volatile sig_atomic_t copyout_enabled;
+static volatile sig_atomic_t svc_batch_opcode;
 static uint8_t pages[UINT32_MAX / ILEMU_A32_PAGE_SIZE + 1];
 static uint8_t transfer[ILEMU_A32_MAX_RANGE];
 
@@ -524,12 +525,17 @@ static size_t inline_limit(uint32_t opcode)
         : opcode == ILEMU_A32_RUN_INLINE_BATCH ? ILEMU_A32_MAX_INLINE_PAGES : 0;
 }
 
+static bool is_svc_batch(uint32_t opcode)
+{
+    return opcode == ILEMU_A32_RUN_SVC_COPYOUT || opcode == ILEMU_A32_RUN_SVC_RESULTS;
+}
+
 static void begin_run(uint32_t opcode)
 {
     guarded_run = opcode != ILEMU_A32_RUN;
     dirty_count = 0;
-    copyout_count = 0;
-    copyout_enabled = opcode == ILEMU_A32_RUN_SVC_COPYOUT;
+    svc_count = 0;
+    svc_batch_opcode = is_svc_batch(opcode) ? (sig_atomic_t)opcode : 0;
     register_count = 0;
     register_calls_enabled = opcode == ILEMU_A32_RUN_REGISTER_CALLS;
 }
@@ -545,8 +551,8 @@ static uint32_t append_run_records(uint8_t *tail, uint32_t opcode)
             __builtin_memcpy_inline(tail + bytes, register_calls[i], sizeof(register_calls[i]));
             bytes += sizeof(register_calls[i]);
         }
-    } else if (opcode == ILEMU_A32_RUN_SVC_COPYOUT) {
-        count = (uint32_t)copyout_count;
+    } else if (is_svc_batch(opcode)) {
+        count = (uint32_t)svc_count;
     } else {
         return 0;
     }
@@ -590,7 +596,6 @@ static bool next_shared_run(struct Carrier *carrier)
         header.status || header.payload_size != request_end - sizeof(header))
         return false;
 
-    // Only the two scalar extensions have nonempty request trailers.
     // Leave page lists, repairs and malformed requests for the full parser.
     const size_t extra_bytes = header.payload_size - sizeof(run_request.run);
     const uint8_t *tail = bytes + sizeof(header) + sizeof(run_request.run);
@@ -598,6 +603,10 @@ static bool next_shared_run(struct Carrier *carrier)
         if (extra_bytes != sizeof(run_request.inline_data.entries))
             return false;
         __builtin_memcpy_inline(run_request.inline_data.entries, tail, sizeof(run_request.inline_data.entries));
+    } else if (header.opcode == ILEMU_A32_RUN_SVC_RESULTS) {
+        if (extra_bytes != sizeof(run_request.inline_data.results))
+            return false;
+        __builtin_memcpy_inline(run_request.inline_data.results, tail, sizeof(run_request.inline_data.results));
     } else if (header.opcode == ILEMU_A32_RUN_SVC_COPYOUT) {
         if (extra_bytes != sizeof(uint32_t))
             return false;
@@ -758,34 +767,45 @@ static bool record_register_call(mcontext_t *context)
     return false;
 }
 
-static bool serve_svc_copyout(mcontext_t *context)
+static bool serve_svc_batch(mcontext_t *context)
 {
-    const IlemuA32State *entry = &run_request.run.state;
-    const uint32_t destination = entry->regs[2];
-    if ((uint32_t)copyout_count >= ILEMU_A32_MAX_SVC_COPYOUTS ||
-        context->arm_pc != entry->regs[15] || ((context->arm_cpsr ^ entry->cpsr) & THUMB) ||
-        context->arm_ip != entry->regs[12] || context->arm_r1 || entry->regs[1] ||
-        context->arm_r2 != destination || !destination || (destination & 3U))
+    if ((uint32_t)svc_count >= ILEMU_A32_MAX_SVC_COMPLETIONS || (context->arm_cpsr & 0x200U))
         return false;
-
-    // An aligned word lies wholly in one pinned, unobserved RW/NX page.
-    // Never write mirrors or guarded, shared, or host-owned pages here.
-    if (page_flags(destination) !=
-        (GUEST_MAPPED | GUEST_CANONICAL_PAGE | ILEMU_A32_READ | ILEMU_A32_WRITE))
-        return false;
-    const bool thumb = (entry->cpsr & THUMB) != 0;
+    const bool thumb = (context->arm_cpsr & THUMB) != 0;
     const uint32_t pc = context->arm_pc - (thumb ? 2U : 4U);
-    if (page_flags(pc) != (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_EXEC))
+    if ((pc & (thumb ? 1U : 3U)) ||
+        page_flags(pc) != (GUEST_MAPPED | ILEMU_A32_READ | ILEMU_A32_EXEC))
         return false;
     uint32_t instruction = 0;
     copy_instruction(pc, &instruction, thumb);
     if (instruction != (thumb ? 0xdf80U : 0xef000080U))
         return false;
 
-    *(volatile uint32_t *)(uintptr_t)destination = run_request.inline_data.copyout_value;
-    context->arm_r0 = 0;
+    uint32_t value = 0;
+    if (svc_batch_opcode == ILEMU_A32_RUN_SVC_RESULTS) {
+        unsigned i = 0;
+        while (i < ILEMU_A32_MAX_SVC_RESULTS && context->arm_ip != run_request.inline_data.results[i][0])
+            ++i;
+        if (!context->arm_ip || i == ILEMU_A32_MAX_SVC_RESULTS)
+            return false;
+        value = run_request.inline_data.results[i][1];
+    } else {
+        const IlemuA32State *entry = &run_request.run.state;
+        const uint32_t destination = entry->regs[2];
+        if (context->arm_pc != entry->regs[15] || ((context->arm_cpsr ^ entry->cpsr) & THUMB) ||
+            context->arm_ip != entry->regs[12] || context->arm_r1 || entry->regs[1] ||
+            context->arm_r2 != destination || !destination || (destination & 3U))
+            return false;
+        // Only copy to an aligned word on a pinned private RW/NX page.
+        if (page_flags(destination) !=
+            (GUEST_MAPPED | GUEST_CANONICAL_PAGE | ILEMU_A32_READ | ILEMU_A32_WRITE))
+            return false;
+        *(volatile uint32_t *)(uintptr_t)destination = run_request.inline_data.copyout_value;
+    }
+    context->arm_r0 = value;
+    context->arm_r1 = 0;
     context->arm_cpsr &= ~(1U << 29);
-    ++copyout_count;
+    ++svc_count;
     return true;
 }
 
@@ -834,7 +854,7 @@ static void handle_signal(int signal_number, siginfo_t *info, void *raw_context)
             }
         }
         if (signal_number == SIGSYS && info->si_errno == SECCOMP_GUEST_SVC &&
-            ((copyout_enabled && serve_svc_copyout(&context->uc_mcontext)) ||
+            ((svc_batch_opcode && serve_svc_batch(&context->uc_mcontext)) ||
                 (register_calls_enabled && record_register_call(&context->uc_mcontext))))
             return;
         guest_rw = read_tls_user_rw();
@@ -1836,10 +1856,12 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
                        const IlemuA32RunRepair *repair)
 {
     const bool single_inline = header->opcode == ILEMU_A32_RUN_INLINE;
-    const bool copyout = header->opcode == ILEMU_A32_RUN_SVC_COPYOUT;
+    const bool svc_batch = is_svc_batch(header->opcode);
     const bool journal = header->opcode == ILEMU_A32_RUN_REGISTER_CALLS;
-    const size_t copyout_bytes = (copyout || journal) ? sizeof(uint32_t) : 0;
-    const size_t request_extra = journal ? sizeof(run_request.inline_data.entries) : copyout_bytes;
+    const size_t count_bytes = (svc_batch || journal) ? sizeof(uint32_t) : 0;
+    const size_t request_extra = journal ? sizeof(run_request.inline_data.entries)
+        : header->opcode == ILEMU_A32_RUN_SVC_RESULTS ? sizeof(run_request.inline_data.results)
+                                                     : count_bytes;
     const size_t batch_limit = inline_limit(header->opcode);
     const size_t request_size = header->payload_size;
     const size_t previous_bytes = request_size - sizeof(run_request.run);
@@ -1890,9 +1912,9 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
         run_output.result.fault_address = pc;
         run_output.result.signal_number = SIGSEGV;
         run_output.result.fault_access = ILEMU_A32_ACCESS_EXEC;
-        if (copyout || journal)
+        if (svc_batch || journal)
             run_output.dirty_pages[0] = 0;
-        reply(header->opcode, 0, &run_output, sizeof(run_output.result) + copyout_bytes);
+        reply(header->opcode, 0, &run_output, sizeof(run_output.result) + count_bytes);
         return;
     }
 
@@ -1929,7 +1951,7 @@ static void resume_run(struct Carrier *carrier)
     int error = request_entry(carrier);
     if (!error)
         error = carrier->run_error;
-    copyout_enabled = false;
+    svc_batch_opcode = 0;
     register_calls_enabled = false;
     if (carrier->phase == REPLIED) {
         carrier->phase = IDLE;
@@ -2226,7 +2248,8 @@ int main(void)
     const IlemuA32Hello hello = {
         ILEMU_A32_PAGE_SIZE,
         ILEMU_A32_CAP_VFP | ILEMU_A32_CAP_TLS | ILEMU_A32_CAP_SVC |
-            ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS | ILEMU_A32_CAP_RUN_SVC_COPYOUT | ILEMU_A32_CAP_RUN_REGISTER_CALLS |
+            ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS | ILEMU_A32_CAP_RUN_SVC_COPYOUT |
+            ILEMU_A32_CAP_RUN_SVC_RESULTS | ILEMU_A32_CAP_RUN_REGISTER_CALLS |
             ILEMU_A32_CAP_TRACKED_WRITE_GUARD |
             ILEMU_A32_CAP_INLINE_DIRTY_PAGE | ILEMU_A32_CAP_RESET_IMAGE |
             ILEMU_A32_CAP_INLINE_DIRTY_BATCH | ILEMU_A32_CAP_RUN_AFTER_REPAIR |
@@ -2273,6 +2296,7 @@ static _Noreturn void command_loop(struct Carrier *owner)
             break;
         case ILEMU_A32_RUN:
         case ILEMU_A32_RUN_SVC_COPYOUT:
+        case ILEMU_A32_RUN_SVC_RESULTS:
         case ILEMU_A32_RUN_REGISTER_CALLS:
         case ILEMU_A32_RUN_GUARDED:
         case ILEMU_A32_RUN_INLINE:

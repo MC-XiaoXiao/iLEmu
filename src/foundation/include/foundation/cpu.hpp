@@ -272,6 +272,8 @@ public:
     [[nodiscard]] bool accepts_svc_offers() const { return svc_offer_ != nullptr; }
     void offer_register_calls(execution::RegisterCallBatch& calls,
         std::function<void(std::uint32_t)> replay);
+    void offer_svc_results(const execution::SvcBatch::Results& results,
+        std::function<void(std::uint32_t)> charge);
     void offer_svc_copyout(std::uint32_t value,
         std::function<void(std::uint32_t)> charge);
     void set_parallel_memory_allowed(bool enabled) { parallel_memory_allowed_ = enabled; }

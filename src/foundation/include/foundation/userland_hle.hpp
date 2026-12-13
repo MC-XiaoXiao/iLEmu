@@ -334,6 +334,7 @@ public:
     [[nodiscard]] bool dispatch(Cpu& cpu, std::uint32_t process_id,
         std::uint32_t svc_immediate, execution::RegisterCallBatch** calls = nullptr);
     void replay_register_calls(Cpu& cpu, std::uint32_t process_id, unsigned count);
+    [[nodiscard]] bool has_deferred_guest_calls() const { return !deferred_guest_calls_.empty(); }
 
     [[nodiscard]] std::uint32_t intern_string(std::string_view value);
     [[nodiscard]] std::uint32_t allocate_data(

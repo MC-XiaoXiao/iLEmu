@@ -31,9 +31,10 @@ namespace {
 using execution::StopReason;
 
 struct Cpu::SvcOffer {
-    execution::SvcCopyout request {};
+    execution::SvcBatch batch {};
     execution::RegisterCallBatch* calls = nullptr;
     std::function<void(std::uint32_t)> complete;
+    bool used_results = false;
 };
 
 void Cpu::offer_register_calls(execution::RegisterCallBatch& calls,
@@ -46,15 +47,29 @@ void Cpu::offer_register_calls(execution::RegisterCallBatch& calls,
     svc_offer_->complete = std::move(replay);
 }
 
+void Cpu::offer_svc_results(const execution::SvcBatch::Results& results,
+    std::function<void(std::uint32_t)> charge)
+{
+    // A more specific offer from the syscall handler takes precedence.
+    if (!svc_offer_ || svc_offer_->complete || !charge)
+        return;
+    // Keep ordinary BSD traffic on inline page publication. Only offer
+    // results if this entry or the immediately preceding RUN used one.
+    if (!svc_offer_->used_results && std::ranges::none_of(results,
+            [this](const auto& result) { return result.number == state_.registers[12]; }))
+        return;
+    svc_offer_->batch = { results };
+    svc_offer_->complete = std::move(charge);
+}
+
 void Cpu::offer_svc_copyout(std::uint32_t value,
     std::function<void(std::uint32_t)> charge)
 {
     if (!svc_offer_ || !charge)
         return;
     const auto& regs = state_.registers;
-    svc_offer_->request = {
-        regs[15], regs[12], regs[2], value, (state_.cpsr & 0x20U) != 0
-    };
+    svc_offer_->batch = { execution::SvcBatch::Copyout {
+        regs[15], regs[12], regs[2], value, (state_.cpsr & 0x20U) != 0 } };
     svc_offer_->complete = std::move(charge);
 }
 
@@ -229,14 +244,16 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 .deadline = deadline, .translation_observer = observer,
                 .block_end_pc = std::nullopt,
                 .guest_thread_incarnation = cpu.independent_thread_incarnation_,
-                .svc_copyout = offer.complete && !offer.calls ? &offer.request : nullptr,
+                .svc_batch = offer.complete && !offer.calls ? &offer.batch : nullptr,
                 .register_calls = offer.calls });
         execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)
                 .count());
+        offer.used_results = offer.complete && !offer.calls && offer.batch.completed &&
+            std::holds_alternative<execution::SvcBatch::Results>(offer.batch.request);
         if (offer.complete) {
-            if (const auto count = offer.calls ? offer.calls->completed : offer.request.completed) {
+            if (const auto count = offer.calls ? offer.calls->completed : offer.batch.completed) {
                 offer.complete(count);
                 result.svc_calls += count;
                 performance_counters().record_svc(count);

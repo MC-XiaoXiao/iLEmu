@@ -436,6 +436,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             (hello.capabilities & ILEMU_A32_CAP_RUN_THREADS) != 0;
         register_calls_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_REGISTER_CALLS) != 0;
         svc_copyout_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_COPYOUT) != 0;
+        svc_results_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_RESULTS) != 0;
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
         host_load_layout_supported_ = (hello.capabilities & ILEMU_A32_CAP_HOST_LOAD_LAYOUT) != 0;
@@ -973,7 +974,7 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
 }
 
 RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::uint32_t timeout_ms,
-    const std::optional<InlineRequest>& inline_request, Repair* repair, SvcCopyout* copyout, RegisterCallBatch* batch)
+    const std::optional<InlineRequest>& inline_request, Repair* repair, SvcBatch* svc_batch, RegisterCallBatch* batch)
 {
     prepare_run_exchange();
     if (repair && !run_repair_supported_)
@@ -985,16 +986,23 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     RunOutcome outcome {};
     if (batch)
         batch->completed = 0;
+    if (svc_batch)
+        svc_batch->completed = 0;
     if (!write_guards_) {
         command(ILEMU_A32_RUN, bytes_of(request), {}, writable_bytes_of(outcome.result));
         return outcome;
     }
 
     const std::size_t previous_count = inline_request ? inline_request->previous_count : 0;
-    const bool repeat = copyout && svc_copyout_supported_ && !repair && !previous_count &&
+    const bool allow_svc = svc_batch && !repair && !previous_count;
+    const auto* copyout = allow_svc && svc_copyout_supported_
+        ? std::get_if<SvcBatch::Copyout>(&svc_batch->request) : nullptr;
+    const auto* results = allow_svc && svc_results_supported_
+        ? std::get_if<SvcBatch::Results>(&svc_batch->request) : nullptr;
+    const bool repeat = results || (copyout &&
         thread.registers[15] == copyout->next_pc && thread.registers[12] == copyout->number &&
         thread.registers[1] == 0 && thread.registers[2] == copyout->destination &&
-        ((thread.cpsr & 0x20U) != 0) == copyout->thumb;
+        ((thread.cpsr & 0x20U) != 0) == copyout->thumb);
     const bool journal = batch && register_calls_supported_ && !repair && !previous_count && !repeat;
     const bool batch_inline = !repeat && !journal && inline_batch_limit_ != 0 && inline_request.has_value();
     if (previous_count > ILEMU_A32_MAX_INLINE_PAGES_V2 ||
@@ -1011,6 +1019,12 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         static_assert(sizeof(batch->entries) == sizeof(command_body.previous_pages));
         std::memcpy(command_body.previous_pages, batch->entries.data(), sizeof(batch->entries));
         body = bytes_of(command_body);
+    } else if (results) {
+        opcode = ILEMU_A32_RUN_SVC_RESULTS;
+        static_assert(sizeof(*results) == 2 * sizeof(std::uint32_t) * ILEMU_A32_MAX_SVC_RESULTS);
+        static_assert(sizeof(*results) <= sizeof(command_body.previous_pages));
+        std::memcpy(command_body.previous_pages, results->data(), sizeof(*results));
+        body = bytes_of(command_body).first(sizeof(request) + sizeof(*results));
     } else if (repeat) {
         opcode = ILEMU_A32_RUN_SVC_COPYOUT;
         command_body.previous_pages[0] = copyout->value;
@@ -1096,9 +1110,9 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
     if (repeat) {
         std::uint32_t count;
         receive_bytes(writable_bytes_of(count), deadline);
-        if (count > ILEMU_A32_MAX_SVC_COPYOUTS)
-            protocol_error("returned an invalid SVC copyout count");
-        copyout->completed = count;
+        if (count > ILEMU_A32_MAX_SVC_COMPLETIONS)
+            protocol_error("returned an invalid SVC completion count");
+        svc_batch->completed = count;
     }
     if (inline_count) {
         if (outcome.result.reason != ILEMU_A32_SVC && outcome.result.reason != ILEMU_A32_TIMEOUT)

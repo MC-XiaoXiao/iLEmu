@@ -4234,6 +4234,15 @@ void CompatibilityKernel::inherit_process_state(
         shared_state_->sandbox_extensions->fork_process(parent.process_.pid, child_pid);
 }
 
+bool CompatibilityKernel::can_batch_svc(const Cpu& cpu) const
+{
+    const auto processor = cpu.processor_id();
+    return cpu.accepts_svc_offers() && virtual_processor_count_ == 1U &&
+        !signal_state_.ready(processor) && !caught_signal_ready(processor) &&
+        pending_thread_aborts_.empty() && shared_state_->file_io.empty() &&
+        !shared_state_->microstackshots.enabled() && !userland_hle_.has_deferred_guest_calls();
+}
+
 void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
 {
     const SvcDispatchDiagnostics diagnostics { output_, process_.pid, cpu,
@@ -4263,10 +4272,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     } else if (userland_hle_.dispatch(cpu, process_.pid, svc_immediate,
                    cpu.accepts_svc_offers() ? &calls : nullptr)) {
         reap_stopped_audio_threads();
-        const auto processor = cpu.processor_id();
-        if (calls && virtual_processor_count_ == 1U && !signal_state_.ready(processor) &&
-            !caught_signal_ready(processor) && pending_thread_aborts_.empty() &&
-            shared_state_->file_io.empty() && !shared_state_->microstackshots.enabled()) {
+        if (calls && can_batch_svc(cpu)) {
             cpu.offer_register_calls(*calls, [this, &cpu](std::uint32_t count) {
                 const std::lock_guard lock { mutex_ };
                 userland_hle_.replay_register_calls(cpu, process_.pid, count);
@@ -4296,6 +4302,17 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
             task_syscalls_->record_unix();
             bsd_entry = BsdSyscallContext { cpu.registers(), cpu.cpsr() };
             dispatch_bsd(cpu, static_cast<std::uint32_t>(number));
+            // Only this task can change its own credentials. Any setter,
+            // fork, exec, or return to the scheduler ends the snapshot.
+            // Parent PID and process group can change externally.
+            if (can_batch_svc(cpu)) {
+                cpu.offer_svc_results({ { { 20, process_.pid }, { 24, process_.uid },
+                    { 25, process_.effective_uid }, { 43, process_.effective_gid },
+                    { 47, process_.gid } } }, [this](std::uint32_t count) {
+                    const std::lock_guard lock { mutex_ };
+                    task_syscalls_->record_unix(count);
+                });
+            }
         }
     }
     refresh_pending_event_processor_locked(cpu.processor_id(),

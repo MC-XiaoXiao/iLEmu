@@ -138,7 +138,7 @@ public:
         const PageCommit& commit);
     RunOutcome run(const CpuThreadState&, std::uint32_t timeout_ms,
         const std::optional<InlineRequest>& = std::nullopt, Repair* = nullptr,
-        SvcCopyout* copyout = nullptr, RegisterCallBatch* batch = nullptr);
+        SvcBatch* svc_batch = nullptr, RegisterCallBatch* batch = nullptr);
     // A declined request has not entered any thread. One promotion journal
     // covers the whole address space, including writes by the leader.
     std::optional<RunOutcome> run_threads(std::span<const CpuThreadState* const> threads,
@@ -205,6 +205,7 @@ private:
     std::optional<bool> requested_background_;
     bool register_calls_supported_ = false;
     bool svc_copyout_supported_ = false;
+    bool svc_results_supported_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;
     bool host_load_layout_supported_ {};

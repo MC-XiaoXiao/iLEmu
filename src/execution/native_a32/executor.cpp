@@ -202,7 +202,7 @@ std::optional<native_a32::RunnerClient::RunOutcome> run_peers(
 GuestExit run_guest(CpuThreadState& thread,
     NativeMemoryLease& memory, RunnerSession& session, Executor& assist,
     ArmInstructionProfile profile, std::uint64_t thread_incarnation,
-    bool allow_setup_overrun, Clock::time_point deadline, SvcCopyout* copyout, RegisterCallBatch* calls,
+    bool allow_setup_overrun, Clock::time_point deadline, SvcBatch* svc_batch, RegisterCallBatch* calls,
     const auto& checkpoint)
 {
     const auto entry = thread.registers[15];
@@ -241,12 +241,12 @@ GuestExit run_guest(CpuThreadState& thread,
         const auto timeout_ms = watchdog_ms(deadline);
         const auto outcome = [&] {
             auto* dispatch = NativeDispatchScope::current();
-            if (attempts == 1 && dispatch && !copyout && !calls) {
+            if (attempts == 1 && dispatch && !svc_batch && !calls) {
                 if (auto group = run_peers(session, thread, *dispatch, timeout_ms))
                     return *group;
             }
             return session.run(thread, timeout_ms, repair,
-                std::exchange(copyout, nullptr), std::exchange(calls, nullptr));
+                std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr));
         }();
         session.accept_promoted_pages(outcome.promoted_pages());
         const auto& result = outcome.result;
@@ -481,7 +481,7 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
     auto* native = source.native_memory();
     if (!native)
         throw NativeA32Error("native-a32 requires a compatible guest address space");
-    auto* copyout = request.svc_copyout;
+    auto* svc_batch = request.svc_batch;
     auto* calls = request.register_calls;
     const auto native_attempt = [&](bool allow_setup_overrun) -> GuestExit {
         auto memory = native->acquire_native_memory();
@@ -526,7 +526,7 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
                 // lease and standalone software-assist lease hold the same
                 // address-space gate, so the code validation and checked
                 // execution share one stable mapping view.
-                copyout = nullptr;
+                svc_batch = nullptr;
                 calls = nullptr;
                 low_address_assist_->clear_exclusive_state();
                 auto result = low_address_assist_->run_page(thread, source,
@@ -546,7 +546,7 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
                     *low_address_assist_, source.arm_instruction_profile(),
                     request.guest_thread_incarnation, allow_setup_overrun,
                     std::min(request.deadline, assist_deadline),
-                    std::exchange(copyout, nullptr), std::exchange(calls, nullptr), checkpoint);
+                    std::exchange(svc_batch, nullptr), std::exchange(calls, nullptr), checkpoint);
             } catch (const native_a32::RunnerResponseError&) {
                 // A matched error reply leaves the transport synchronized.
                 // Publish writes from earlier native slices under this lease.
