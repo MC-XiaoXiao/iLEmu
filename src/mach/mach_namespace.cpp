@@ -165,53 +165,27 @@ std::optional<MachName> MachNamespaceTable::allocate(
 std::optional<MachName> MachNamespaceTable::copyout(
     TaskId task, MachObject object, MachTypeMask type)
 {
-    auto& space = spaces_[task];
-    // Unlike ordinary Send rights, SendOnce rights never coalesce in an
-    // ipc_space and always have exactly one user reference. Distinct
-    // outstanding RPC reply rights to the same receive object therefore need
-    // distinct task-local names.
-    if ((type & type_mask(Right::SendOnce)) != 0)
-        return allocate(task, object, type);
-    if (const auto names = indexed_names(space, object);
-        names && !names->empty()) {
-        for (const auto name : *names) {
-            auto& entry = space.entries.at(name);
-            // ipc_right_reverse never coalesces an ordinary capability into
-            // a send-once alias. Its token must retain an independent name.
-            if ((entry.type & type_mask(Right::SendOnce)) != 0U)
-                continue;
-            add_types(entry, type, 1, true);
-            space.names_by_object.at(object).rights |= type;
-            return name;
-        }
-    }
-    return allocate(task, object, type);
+    return copyout_at_name(task, object, type, null_name);
 }
 
 std::optional<MachName> MachNamespaceTable::copyout_at_name(
     TaskId task, MachObject object, MachTypeMask type, MachName preferred_name)
 {
     auto& space = spaces_[task];
-    if ((type & type_mask(Right::SendOnce)) != 0) {
-        if (object != null_name && type != 0 && valid_name(preferred_name) &&
-            !space.entries.contains(preferred_name)) {
-            space.entries.emplace(preferred_name, make_entry(object, type, 1));
-            index_name(space, object, preferred_name);
-            return preferred_name;
-        }
-        return allocate(task, object, type);
-    }
-    if (const auto names = indexed_names(space, object);
-        names && !names->empty()) {
-        for (const auto name : *names) {
-            auto& entry = space.entries.at(name);
-            // ipc_right_reverse never coalesces an ordinary capability into
-            // a send-once alias. Its token must retain an independent name.
-            if ((entry.type & type_mask(Right::SendOnce)) != 0U)
-                continue;
-            add_types(entry, type, 1, true);
-            space.names_by_object.at(object).rights |= type;
-            return name;
+    // Send-once rights always need distinct names, even for the same object.
+    if ((type & type_mask(Right::SendOnce)) == 0) {
+        if (const auto names = indexed_names(space, object);
+            names && !names->empty()) {
+            for (const auto name : *names) {
+                auto& entry = space.entries.at(name);
+                // ipc_right_reverse never coalesces an ordinary capability into
+                // a send-once alias. Its token must retain an independent name.
+                if ((entry.type & type_mask(Right::SendOnce)) != 0U)
+                    continue;
+                add_types(entry, type, 1, true);
+                space.names_by_object.at(object).rights |= type;
+                return name;
+            }
         }
     }
     if (object == null_name || type == 0 || !valid_name(preferred_name) ||
