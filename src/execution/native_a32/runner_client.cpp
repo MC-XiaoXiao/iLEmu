@@ -257,15 +257,14 @@ public:
     void offer_reply() noexcept { offer_frame(&frames_->reply); }
 
     void receive_batch(std::span<std::byte> buffer, std::span<const std::byte>& received,
-        Clock::time_point deadline, std::size_t expected_replies, bool wait_for_slice)
+        Clock::time_point deadline, std::size_t expected_replies)
     {
         auto& reply = frames_->reply;
-        // Only the dedicated headless loop can wait out a full quantum.
-        // Keep the shorter window when host events need to be serviced.
-        // A missed window only changes where we receive the same reply.
-        const auto window = wait_for_slice ? native_quantum + 50us : 140us;
+        // Poll for short handoffs only. Spinning through a compute-bound
+        // guest's entire quantum competes with it for a fast host core.
+        // A later reply uses the stream with the same absolute deadline.
         if (frame_state(&reply) == ILEMU_A32_LISTENING)
-            wait_for_reply(reply, deadline, window);
+            wait_for_reply(reply, deadline, 140us);
         const auto length = take_frame(&reply);
         if (!length)
             return;
@@ -1303,11 +1302,9 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
     std::size_t expected_replies, StreamFallback fallback)
 {
     bool offered_reply = false;
-    bool headless = false;
     const bool use_exchange = exchange_active_ && !pending.empty() && received_.empty();
 #if defined(__ANDROID__)
     if (auto* scope = ExchangeScope::current(); use_exchange && scope) {
-        headless = scope->headless();
         auto* slot = exchange_->request_slot();
         scope->track({ exchange_, slot });
     }
@@ -1336,8 +1333,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         if (stream_group) {
             exchange_->publish_request(ILEMU_A32_STREAM);
         } else if (exchange_->try_send(pending)) {
-            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies,
-                headless && run);
+            exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies);
             return true;
         }
 #if defined(__ANDROID__)
@@ -1381,7 +1377,7 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
         }
     }
     if (offered_reply)
-        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies, headless);
+        exchange_->receive_batch(receive_buffer_, received_, deadline, expected_replies);
     return true;
 }
 
