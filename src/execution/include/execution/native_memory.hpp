@@ -14,7 +14,9 @@
 namespace ilemu::execution {
 
 constexpr std::size_t native_page_size = 4096;
-constexpr std::size_t native_canonical_arena_count = 6;
+// Leave room for long-lived compositors as applications come and go.
+// This is a per-VM ceiling. Storage is allocated one arena at a time.
+constexpr std::size_t native_canonical_arena_count = 16;
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
 

@@ -426,8 +426,6 @@ private:
 
     std::shared_ptr<NativeCanonicalSlot> allocate_canonical_slot()
     {
-        static_assert(std::tuple_size_v<decltype(memory_.native_canonical_arenas_)> ==
-            execution::native_canonical_arena_count);
         for (auto& arena : memory_.native_canonical_arenas_) {
             if (!arena)
                 arena = NativeCanonicalArena::create();

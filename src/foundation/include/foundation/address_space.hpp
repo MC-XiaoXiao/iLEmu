@@ -24,6 +24,7 @@
 #include <vector>
 #include "foundation/task_vm_events.hpp"
 #include "execution/exclusive_memory.hpp"
+#include "execution/native_memory.hpp"
 #include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
 
@@ -38,11 +39,6 @@
 
 namespace ilemu {
 class NativeCanonicalArena;
-namespace execution {
-class NativeMemoryLease;
-class NativeMemorySession;
-class NativeSoftwareAssistLease;
-}
 class FilePageTransform;
 
 class HostFilePager;
@@ -889,7 +885,8 @@ private:
     bool native_layout_staging_exec_ = false;
     std::atomic<bool> native_has_writable_aliases_ { };
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
-    std::array<std::shared_ptr<NativeCanonicalArena>, 6> native_canonical_arenas_;
+    std::array<std::shared_ptr<NativeCanonicalArena>,
+        execution::native_canonical_arena_count> native_canonical_arenas_;
     // Only in-place changes of FileMapping::needs_copy can change a file
     // interval's canonical eligibility without replacing its resident page.
     std::uint64_t native_file_copy_revision_ = 1;

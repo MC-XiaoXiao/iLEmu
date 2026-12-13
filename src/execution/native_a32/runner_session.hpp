@@ -642,7 +642,9 @@ public:
 
 private:
     static constexpr auto canonical_page_limit = native_canonical_arena_count * ILEMU_A32_CANONICAL_SLOTS;
-    static constexpr std::uint8_t required_writebacks = 2; // Skip one-shot initialization writes.
+    // Short-lived pages often get written twice during initialization.
+    // Reserve the bounded direct mappings for repeatedly published pages.
+    static constexpr std::uint8_t required_writebacks = 4;
 
     struct SharedPage {
         std::pair<std::uint64_t, std::uint32_t> key;
