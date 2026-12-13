@@ -179,17 +179,24 @@ public:
             ? std::nullopt : memory.tracked_write_generation();
         if (!descriptor_generation || descriptor_generation != descriptor_generation_ ||
             needs_full_refresh()) {
-            for (auto page = pages_.begin(); page != pages_.end();) {
-                if (const auto reason = checkpoint(); reason != StopReason::None)
-                    return reason;
-                refresh_page(memory, page++);
-            }
+            if (const auto reason = refresh_range(memory, pages_.begin(),
+                    std::uint64_t { 1 } << 32U, checkpoint); reason != StopReason::None)
+                return reason;
         } else {
-            for (const auto base : changed_pages()) {
-                if (const auto reason = checkpoint(); reason != StopReason::None)
+            for (auto changed = changed_pages(); !changed.empty();) {
+                const auto base = changed.front();
+                changed = changed.subspan(1);
+                const auto first = pages_.find_uncached(base);
+                if (first == pages_.end())
+                    continue;
+                auto end = std::uint64_t { base } + ILEMU_A32_PAGE_SIZE;
+                while (!changed.empty() && changed.front() == end) {
+                    end += ILEMU_A32_PAGE_SIZE;
+                    changed = changed.subspan(1);
+                }
+                if (const auto reason = refresh_range(memory, first, end, checkpoint);
+                    reason != StopReason::None)
                     return reason;
-                if (const auto page = pages_.find_uncached(base); page != pages_.end())
-                    refresh_page(memory, page);
             }
             // The aggregate covers physical writes only. Always process
             // local mapping, permission and content changes first.
@@ -688,7 +695,7 @@ private:
             // Batch only the cheap generation comparisons. Check before
             // every refresh that can issue a runner request. Guest entry
             // has its own mandatory checkpoint after this scan.
-            if (!current || index % 32U == 0) {
+            if (current && index % 32U == 0) {
                 if (const auto reason = checkpoint(); reason != StopReason::None)
                     return reason;
             }
@@ -697,30 +704,57 @@ private:
                 continue;
             }
             const auto key = shared.key;
-            refresh_page(memory, shared.page);
+            // The shared index is ordered by storage, not virtual address.
+            if (const auto reason = refresh_range(memory, shared.page,
+                    std::uint64_t { key.second } + ILEMU_A32_PAGE_SIZE, checkpoint);
+                reason != StopReason::None)
+                return reason;
             if (index < shared_pages_.size() && shared_pages_[index].key == key)
                 ++index;
         }
         return StopReason::None;
     }
 
-    void refresh_page(NativeMemoryLease& memory, MirrorPageMap::iterator page)
+    StopReason refresh_range(NativeMemoryLease& memory, MirrorPageMap::iterator page,
+        std::uint64_t end, const auto& checkpoint)
     {
-        // The separate per-lease admission check covers live canonical data.
-        // Their copied mirror bytes can be older than either mapping.
-        if (page->second.canonical)
-            return;
-        const auto base = page->first;
-        if (!memory.is_page_current(base, page->second)) {
-            auto updated = memory.refresh_page(base);
-            if (!updated) {
-                runner.unmap(base);
-                erase_shared_page(page);
-                pages_.erase(page);
+        auto revoked = page;
+        std::uint32_t bytes = 0;
+        const auto unmap = [&] {
+            if (!bytes)
                 return;
+            // Retain every mirror and alias until the runner acknowledges
+            // the whole range. A stopped pass can retry an unissued batch.
+            runner.unmap(revoked->first, bytes);
+            do {
+                erase_shared_page(revoked);
+                pages_.erase(revoked++);
+                bytes -= ILEMU_A32_PAGE_SIZE;
+            } while (bytes);
+        };
+        while (page != pages_.end() && page->first < end) {
+            if (const auto reason = checkpoint(); reason != StopReason::None)
+                return reason;
+            const auto current = page++;
+            const auto base = current->first;
+            // Live canonical data has its own admission check above.
+            if (current->second.canonical || memory.is_page_current(base, current->second)) {
+                unmap();
+                continue;
             }
-            replace(memory, page, std::move(*updated));
+            if (auto updated = memory.refresh_page(base)) {
+                unmap();
+                replace(memory, current, std::move(*updated));
+                continue;
+            }
+            if (bytes && (bytes == ILEMU_A32_MAX_RANGE || base != revoked->first + bytes))
+                unmap();
+            if (!bytes)
+                revoked = current;
+            bytes += ILEMU_A32_PAGE_SIZE;
         }
+        unmap();
+        return StopReason::None;
     }
 
     std::exception_ptr publish_page(NativeMemoryLease& memory, std::uint32_t base)

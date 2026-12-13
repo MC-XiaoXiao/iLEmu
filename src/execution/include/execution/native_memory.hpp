@@ -112,7 +112,9 @@ public:
     }
 
 private:
-    std::array<std::uint32_t, 128> changed_pages_ {};
+    // Cover one MiB of consecutive 4 KiB pages without scanning the
+    // entire mirror set when a temporary mapping is released.
+    std::array<std::uint32_t, 256> changed_pages_ {};
     std::size_t changed_count_ = 0;
     bool full_refresh_ = true;
 };
