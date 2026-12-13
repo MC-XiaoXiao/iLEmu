@@ -26,10 +26,11 @@ _Static_assert(sizeof(IlemuA32Header) + sizeof(IlemuA32RunResult) +
 
 enum { short_exchange_offset = ILEMU_A32_PAGE_SIZE };
 _Static_assert(sizeof(exchange->request_bytes) >= short_exchange_offset +
-               sizeof(IlemuA32Header) + sizeof(IlemuA32RunRequest),
+               sizeof(IlemuA32Header) + sizeof(IlemuA32InlineBatchRequestV2),
                "short RUN request stays in the middle page");
 _Static_assert(offsetof(IlemuA32RunExchange, reply_bytes) + sizeof(IlemuA32Header) +
-               sizeof(IlemuA32RunResult) <= short_exchange_offset + ILEMU_A32_PAGE_SIZE,
+               sizeof(IlemuA32RunResult) + (5 * ILEMU_A32_MAX_REGISTER_CALLS + 1) * sizeof(uint32_t) <=
+               short_exchange_offset + ILEMU_A32_PAGE_SIZE,
                "short RUN response stays in the middle page");
 
 static void prepare_exchange(void)
