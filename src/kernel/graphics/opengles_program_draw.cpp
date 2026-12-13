@@ -101,8 +101,13 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
     return true;
 }
 
-void OpenGlesHle::retire_thread(std::size_t processor)
+void OpenGlesHle::retire_thread(std::size_t processor, AddressSpace& memory)
 {
+    if (guest_ && guest_->attempted && !guest_->owner_retired &&
+        guest_->owner_processor == processor) {
+        drain_guest_records(memory, nullptr);
+        guest_->disarm(memory);
+    }
     cancel_frame_draw(processor);
     // Cancel only the observer. Accepted host work retains its snapshots and
     // host resource references through execution; late results have no copyout.

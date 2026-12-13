@@ -8,7 +8,8 @@
 namespace ilemu {
 bool OpenGlesHle::fork_preparation_required() const
 {
-    return pending_program_target_.has_value() || program_flush_failed_ ||
+    return (guest_ && guest_->mapping.valid()) ||
+           pending_program_target_.has_value() || program_flush_failed_ ||
            pending_frame_draws_.front() || (sync_lease_ && !sync_lease_->consumed);
 }
 
@@ -17,6 +18,7 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
 {
     bool prepared = false;
     try {
+        drain_guest_frontend(call);
         service_graphics_completions();
         if (program_flush_failed_) {
             prepared = false;

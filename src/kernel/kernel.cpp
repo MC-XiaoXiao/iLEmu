@@ -4070,7 +4070,7 @@ void CompatibilityKernel::inherit_process_state(
         core_surface_hle_.inherit_state(parent.core_surface_hle_);
         opengles_hle_.inherit_state(
             parent.opengles_hle_, parent.process_.pid, child_pid,
-            parent_processor);
+            parent_processor, memory_);
         mbx2d_hle_.inherit_state(parent.mbx2d_hle_, memory_);
         mobile_framebuffer_hle_.inherit_state(parent.mobile_framebuffer_hle_);
     }

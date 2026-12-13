@@ -143,6 +143,7 @@ void OpenGlesHle::enter_graphics_call(
         call.resume_original_persistently();
         return;
     }
+    drain_guest_frontend(call);
     if (call.symbol() == "_glReadPixels") {
         try {
             const auto output = capture_read_pixels_output(call);
