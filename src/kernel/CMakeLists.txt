@@ -142,6 +142,7 @@ if(ANDROID)
     ilemu_embed_arm_guest(ilemu_kernel hid_acceleration.S)
     ilemu_embed_arm_guest(ilemu_kernel hid_call_and_release.S)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/mbx_guest.S)
+    ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/surface_properties.S)
     target_include_directories(ilemu_kernel_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 

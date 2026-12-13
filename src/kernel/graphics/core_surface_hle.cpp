@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -76,6 +77,14 @@ namespace {
         pixel_format,
         data_offset,
     };
+
+    std::uint32_t property_key(UserlandHleCall& call, std::string_view symbol)
+    {
+        if (symbol.empty())
+            return 0;
+        const auto variable = call.symbol_address(symbol);
+        return variable ? call.memory().read32(*variable).value_or(0) : 0;
+    }
 
     // Bytes in guest memory are B,G,R,A; when read as a little-endian uint32_t
     // this is the DisplayState 0xAARRGGBB representation without conversion.
@@ -243,6 +252,41 @@ void CoreSurfaceHle::create_from_dictionary(UserlandHleCall& call,
         call.set_return(0);
         return;
     }
+#if defined(__ANDROID__)
+    if (call.memory().supports_native_anywhere_search()) {
+        const auto lookup = call.guest_function_pointer("_CFDictionaryGetValue");
+        const auto convert = call.guest_function_pointer("_CFNumberGetValue");
+        if (lookup && convert) {
+            // Snapshot the exported CFString constants, not the dictionary
+            // values. The firmware performs every lookup and conversion.
+            decltype(request->properties) keys {};
+            const auto& profile = surface_transport::for_kind(transport);
+            for (std::size_t i = 0; i < keys.size(); ++i)
+                keys[i] = property_key(call, profile.create_property_symbols[i]);
+            static constexpr std::uint8_t code[] {
+#include "surface_properties.inc"
+            };
+            // Six saved registers. The adapter replaces keys in place.
+            if (call.call_arm_frontend(code, std::as_bytes(std::span { keys }), 24U,
+                    [this, request](UserlandHleCall& result, std::uint32_t stack) {
+                        auto values = std::span { request->properties };
+                        if (!result.memory().copy_out(stack, std::as_writable_bytes(values))) {
+                            result.set_return(0);
+                            return;
+                        }
+                        request->property_index = values.size();
+                        read_next_create_property(result, request);
+                    })) {
+                auto& registers = call.cpu().registers();
+                registers[0] = dictionary;
+                registers[1] = *lookup;
+                registers[2] = *convert;
+                registers[3] = static_cast<std::uint32_t>(keys.size());
+                return;
+            }
+        }
+    }
+#endif
     read_next_create_property(call, request);
 }
 
@@ -265,15 +309,8 @@ void CoreSurfaceHle::read_next_create_property(
         }
         return;
     }
-    const auto property_symbol =
-        profile.create_property_symbols[request->property_index];
-    if (property_symbol.empty()) {
-        ++request->property_index;
-        read_next_create_property(call, request);
-        return;
-    }
-    const auto variable = call.symbol_address(property_symbol);
-    const auto key = variable ? call.memory().read32(*variable).value_or(0) : 0;
+    const auto key = property_key(call,
+        profile.create_property_symbols[request->property_index]);
     if (key == 0) {
         ++request->property_index;
         read_next_create_property(call, request);

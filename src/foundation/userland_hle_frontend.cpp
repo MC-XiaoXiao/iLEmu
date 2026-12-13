@@ -6,6 +6,7 @@
 
 #include <bit>
 #include <cstring>
+#include <utility>
 
 namespace ilemu {
 
@@ -109,34 +110,68 @@ bool UserlandHleCall::setup_deferred_arm_frontend(
     std::span<const std::uint8_t> image, std::span<const std::byte> arguments,
     std::uint32_t frame_bytes)
 {
+    if (symbol_ != "__deferred_guest_setup")
+        return false;
+    const auto frame = prepare_arm_frame(image, arguments, frame_bytes);
+    if (!frame)
+        return false;
+    cpu_.registers()[13] = frame->stack;
+    deferred_arm_entry_ = frame->entry;
+    return true;
+}
+
+bool UserlandHleCall::call_arm_frontend(std::span<const std::uint8_t> image,
+    std::span<const std::byte> arguments, std::uint32_t frame_bytes,
+    std::function<void(UserlandHleCall&, std::uint32_t)> completion)
+{
+    if (!completion)
+        return false;
+    const auto frame = prepare_arm_frame(image, arguments, frame_bytes);
+    if (!frame)
+        return false;
+    auto& sp = cpu_.registers()[13];
+    if (!call_guest_callback(frame->entry,
+            [saved = sp, stack = frame->stack, done = std::move(completion)](
+                UserlandHleCall& call) {
+                call.cpu().registers()[13] = saved;
+                done(call, stack);
+            }))
+        return false;
+    sp = frame->stack;
+    return true;
+}
+
+std::optional<UserlandHleCall::ArmFrame> UserlandHleCall::prepare_arm_frame(
+    std::span<const std::uint8_t> image, std::span<const std::byte> arguments,
+    std::uint32_t frame_bytes)
+{
     constexpr auto page = AddressSpace::page_size;
-    if (symbol_ != "__deferred_guest_setup" ||
-        registry_.routine_policy() != UserlandHleRegistry::RoutinePolicy::PreferFirmware ||
+    if (registry_.routine_policy() != UserlandHleRegistry::RoutinePolicy::PreferFirmware ||
         std::endian::native != std::endian::little || image.empty() ||
         image.size() > page || image.size() % 4 || arguments.size() > page ||
         !memory_.supports_native_anywhere_search())
-        return false;
+        return {};
     // An existing continuation could otherwise run between the individual
     // calls. Leave its ordering relative to this transaction unchanged.
     for (const auto& pending : registry_.deferred_guest_calls_) {
         if (pending.processor_id == cpu_.processor_id())
-            return false;
+            return {};
     }
 
-    auto& sp = cpu_.registers()[13];
+    const auto sp = cpu_.registers()[13];
     if (sp < arguments.size() || (sp & 3U))
-        return false;
+        return {};
     const auto stack = (sp - static_cast<std::uint32_t>(arguments.size())) & ~7U;
     const AddressSpace::ExclusiveAccess access { memory_ };
     if (stack < frame_bytes || !memory_.accessible(stack - frame_bytes,
             sp - stack + frame_bytes, MemoryPermission::Read | MemoryPermission::Write))
-        return false;
+        return {};
 
     // Cache by exact image bytes per address space. On replacement or a
     // protection change never enter (or overwrite) a guest-owned mapping.
     const std::string_view key {
         reinterpret_cast<const char*>(image.data()), image.size() };
-    auto& images = registry_.deferred_arm_images_;
+    auto& images = registry_.arm_call_images_;
     const auto found = images.find(key);
     std::uint32_t entry;
     if (found != images.end()) {
@@ -146,29 +181,27 @@ bool UserlandHleCall::setup_deferred_arm_frontend(
             memory_.accessible(entry, image.size(), MemoryPermission::Write) ||
             !memory_.copy_out(entry, std::span { bytes }.first(image.size())) ||
             std::memcmp(bytes.data(), image.data(), image.size()) != 0)
-            return false;
+            return {};
     } else {
         // Start beyond the registry's return-gate pools. The native VM
         // chooses a free page in both the guest and the execution helper.
         const auto base = memory_.map_native_anonymous_anywhere(0x63000000U, page,
             MemoryPermission::Read | MemoryPermission::Write);
         if (!base)
-            return false;
+            return {};
         entry = *base;
         if (!memory_.copy_in(entry, std::as_bytes(image)) ||
             !memory_.protect(entry, page, MemoryPermission::Read | MemoryPermission::Execute)) {
             memory_.unmap(entry, page);
-            return false;
+            return {};
         }
         cpu_.invalidate_cache_range(entry, page);
         images.emplace(key, entry);
     }
     const AddressSpace::CopyInOperation store { stack, arguments };
     if (!memory_.try_copy_to_private_data(std::span { &store, 1 }))
-        return false;
-    sp = stack;
-    deferred_arm_entry_ = entry;
-    return true;
+        return {};
+    return ArmFrame { entry, stack };
 }
 
 } // namespace ilemu

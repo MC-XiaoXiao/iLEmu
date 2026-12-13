@@ -3320,7 +3320,7 @@ void UserlandHleRegistry::reset_mappings()
     callable_aliases_.clear();
     installed_symbols_.clear();
     installed_symbol_thumb_.clear();
-    deferred_arm_images_.clear();
+    arm_call_images_.clear();
     loaded_images_.clear();
     parsed_image_cache_.clear();
     interned_strings_.clear();
@@ -3349,7 +3349,7 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     callable_aliases_ = parent.callable_aliases_;
     installed_symbols_ = parent.installed_symbols_;
     installed_symbol_thumb_ = parent.installed_symbol_thumb_;
-    deferred_arm_images_ = parent.deferred_arm_images_;
+    arm_call_images_ = parent.arm_call_images_;
     loaded_images_ = parent.loaded_images_;
     registration_generation_ = parent.registration_generation_;
     parsed_image_cache_ = parent.parsed_image_cache_;

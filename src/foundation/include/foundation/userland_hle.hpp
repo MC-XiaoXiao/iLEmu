@@ -122,13 +122,19 @@ public:
     // zero, just like native Darwin callback registrations.
     [[nodiscard]] bool continue_deferred_guest_callback(std::uint32_t address,
         Continuation setup, Continuation completion = { });
-    // A deferred setup can combine firmware calls on the consumer thread.
+    // A guest frontend can combine firmware calls on the current thread.
     // Function pointers retain the ARM/Thumb selector for guest BLX.
     [[nodiscard]] std::optional<std::uint32_t> guest_function_pointer(
         std::string_view symbol) const;
     [[nodiscard]] bool setup_deferred_arm_frontend(
         std::span<const std::uint8_t> image, std::span<const std::byte> arguments,
         std::uint32_t frame_bytes);
+    // Run one ARM adapter through the regular guest return gate. The
+    // continuation receives the address of the in/out arguments on the
+    // guest stack, with the caller's stack pointer already restored.
+    [[nodiscard]] bool call_arm_frontend(std::span<const std::uint8_t> image,
+        std::span<const std::byte> arguments, std::uint32_t frame_bytes,
+        std::function<void(UserlandHleCall&, std::uint32_t)> completion);
     // Redirect exact ARM bridge entries to a position-independent guest
     // image. Each export starts with an (entry, fallback SVC) offset pair
     // in the image directory. Returns the adjacent private data page.
@@ -163,6 +169,13 @@ public:
 
 private:
     friend class UserlandHleRegistry;
+    struct ArmFrame {
+        std::uint32_t entry;
+        std::uint32_t stack;
+    };
+    [[nodiscard]] std::optional<ArmFrame> prepare_arm_frame(
+        std::span<const std::uint8_t> image, std::span<const std::byte> arguments,
+        std::uint32_t frame_bytes);
     UserlandHleCall(UserlandHleRegistry& registry, Cpu& cpu,
         AddressSpace& memory, Output& output, std::uint32_t process_id,
         std::string_view symbol, std::uint8_t prefix_arguments = 0U);
@@ -611,7 +624,7 @@ private:
     std::uint32_t persistent_trampoline_cursor_ { 0x60000000U };
     std::map<std::uint32_t, PendingContinuation> pending_continuations_;
     std::deque<DeferredGuestCall> deferred_guest_calls_;
-    std::map<std::string, std::uint32_t, std::less<>> deferred_arm_images_;
+    std::map<std::string, std::uint32_t, std::less<>> arm_call_images_;
     std::vector<std::uint32_t> available_continuation_trampolines_;
     std::uint32_t continuation_trampoline_cursor_ { 0x61000000U };
     std::uint32_t thread_callback_return_address_ { };
