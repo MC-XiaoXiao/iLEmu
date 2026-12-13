@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 32 32">
+  <defs><clipPath id="mask"><rect width="32" height="32" rx="7"/></clipPath></defs>
+  <g clip-path="url(#mask)">
+    <path fill="#7482BD" fill-rule="evenodd" d="M-8,-8h48v48h-48Z"/>
+    <path fill="#59699F" fill-rule="evenodd" d="M11,4H23V5H25V7H26V26H25V28H24V29H22V30H11V29H9V27H8V7H9V5H11Z"/>
+    <path fill="#FFF7DF" fill-rule="evenodd" d="M10,3H22V4H24V6H25V26H24V28H22V29H10V28H8V26H7V6H8V4H10Z"/>
+    <path fill="#A3BBCB" fill-rule="evenodd" d="M23,6H25V26H24V28H22V29H10V28H8V27H21V26H23Z"/>
+    <path fill="#101B32" fill-rule="evenodd" d="M9,7h14v17h-14Z M14,5h4v1h-4Z M15,25h2v2h-2Z"/>
+    <path fill="#FFFFFF" fill-rule="evenodd" d="M18,9h1v1h-1Z M17,10h1v1h-1Z M12,13h1v1h-1Z M17,13h1v1h-1Z M11,14h2v1h-2Z M11,15h1v1h-1Z"/>
+    <path fill="#ECF5FF" fill-rule="evenodd" d="M19,9h1v1h-1Z M13,13h2v1h-2Z M18,13h2v1h-2Z M13,14h7v1h-7Z M12,15h1v1h-1Z M11,16h1v1h-1Z M18,19h2v1h-2Z M14,20h5v1h-5Z M14,21h1v1h-1Z M17,21h1v1h-1Z"/>
+    <path fill="#CADBED" fill-rule="evenodd" d="M18,10h1v1h-1Z M16,11h1v1h-1Z M20,14h1v1h-1Z M13,15h6v1h-6Z M12,16h3v1h-3Z M11,17h1v1h-1Z M16,18h3v1h-3Z M13,19h5v1h-5Z M13,20h1v1h-1Z M13,21h1v1h-1Z M18,21h1v1h-1Z"/>
+    <path fill="#A1B7CD" fill-rule="evenodd" d="M17,11h1v1h-1Z M16,17h2v1h-2Z M13,18h3v1h-3Z M12,19h1v1h-1Z M20,19h1v1h-1Z M12,20h1v1h-1Z M19,20h1v1h-1Z"/>
+    <path fill="#748CA9" fill-rule="evenodd" d="M15,16h3v1h-3Z M12,17h4v1h-4Z M11,18h2v1h-2Z M11,19h1v1h-1Z"/>
+  </g>
+</svg>

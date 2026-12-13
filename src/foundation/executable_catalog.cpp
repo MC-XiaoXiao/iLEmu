@@ -1507,16 +1507,6 @@ std::size_t ExecutableCatalog::reliable_entry_point_count() const noexcept
     return count;
 }
 
-std::vector<ContentIdentity> ExecutableCatalog::content_identities() const
-{
-    std::vector<ContentIdentity> identities;
-    identities.reserve(storage_->entries.size());
-    for (const auto& entry : storage_->entries) {
-        identities.push_back(entry.content_identity);
-    }
-    return identities;
-}
-
 std::span<const ExecutableCatalogEntry>
 ExecutableCatalog::entries() const noexcept
 {

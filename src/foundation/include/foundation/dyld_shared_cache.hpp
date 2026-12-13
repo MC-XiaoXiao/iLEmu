@@ -290,7 +290,6 @@ public:
         std::uint32_t file_index, std::uint64_t file_offset,
         std::uint64_t size) const;
 
-    [[nodiscard]] DyldCacheFileView main_cache() const;
     [[nodiscard]] DyldCacheFileRange files() const noexcept;
     // Return the retained immutable, demand-paged backing for one cache file.
     // Shared-region mappings use this to avoid reopening and revalidating the
@@ -334,7 +333,6 @@ private:
         std::uint32_t file_index { };
     };
 
-    DyldCacheFile main_cache_;
     std::vector<DyldCacheFile> files_;
     std::vector<DyldCacheImage> images_;
     ContentIdentity generation_identity_;

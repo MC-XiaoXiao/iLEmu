@@ -3974,9 +3974,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         SurfacePreparation preparation;
         preparation.cpu_generation = surface.cpu_generation();
         preparation.gpu_generation = surface.gpu_generation();
-        const auto descriptor = surface.descriptor();
+        // A stale CPU shadow cannot supply an upload, even on a target miss.
+        if (preparation.cpu_generation < preparation.gpu_generation)
+            return preparation;
 
-        bool needs_cpu_frame = true;
+        const auto descriptor = surface.descriptor();
         {
             std::lock_guard lock { mutex_ };
             const auto target = targets_.find(surface.key());
@@ -3987,13 +3989,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     (preparation.gpu_generation != 0 &&
                         preparation.cpu_generation ==
                             preparation.gpu_generation))) {
-                needs_cpu_frame = false;
+                return preparation;
             }
         }
-        if (preparation.cpu_generation < preparation.gpu_generation)
-            needs_cpu_frame = false;
-        if (!needs_cpu_frame)
-            return preparation;
 
         {
             auto mapping = surface.map_cpu(false, PerfCpuMapReason::HostUpload);

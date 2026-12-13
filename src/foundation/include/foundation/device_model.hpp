@@ -29,6 +29,8 @@ struct DeviceModel {
     AudioHardwareProfile audio { AudioHardwareProfile::CodecBaseband };
     AmbientLightSensorProfile ambient_light_sensor;
 
+    CameraHardwareProfile camera { };
+
     static const DeviceModel& default_model();
     [[nodiscard]] static std::span<const DeviceModel> available_models();
     [[nodiscard]] static const DeviceModel* find(std::string_view product_type);

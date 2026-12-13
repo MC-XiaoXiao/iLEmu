@@ -184,7 +184,6 @@ void configure_gles_vulkan_presenter(
 [[nodiscard]] std::shared_ptr<GlesRenderer> shared_gles_renderer();
 // Releases a shared CoreSurface target only when the renderer is still alive;
 // unlike shared_gles_renderer(), this never creates a backend during teardown.
-void release_gles_render_target(GlesRenderTargetKey target);
 void release_gles_render_targets(std::span<const GlesRenderTargetKey> targets);
 // Release the host renderer while its graphics driver is still initialized.
 // The command-line host calls this after all guest runtimes have unwound.

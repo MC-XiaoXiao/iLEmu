@@ -409,11 +409,6 @@ std::shared_ptr<GlesRenderer> shared_gles_renderer()
     return *state.renderer;
 }
 
-void release_gles_render_target(GlesRenderTargetKey target)
-{
-    release_gles_render_targets(std::span { &target, 1U });
-}
-
 void release_gles_render_targets(std::span<const GlesRenderTargetKey> targets)
 {
     if (targets.empty())

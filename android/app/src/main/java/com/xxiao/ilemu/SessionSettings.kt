@@ -6,8 +6,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import androidx.annotation.StringRes
-import com.xxiao.ilemu.containers.Container
-import com.xxiao.ilemu.containers.ContainerRepository
+import com.xxiao.ilemu.containers.*
 import java.io.File
 
 internal enum class SessionExecutor(val argument: String, @get:StringRes val label: Int) {
@@ -43,7 +42,7 @@ internal enum class SessionExecutor(val argument: String, @get:StringRes val lab
                 0L
             }
             return when {
-                pageSize > 0L && pageSize != 4096L ->
+                pageSize != 4096L ->
                     context.getString(R.string.session_executor_native_a32_page_size, pageSize / 1024L)
                 "armeabi-v7a" !in Build.SUPPORTED_32_BIT_ABIS ->
                     context.getString(R.string.session_executor_native_a32_unsupported)
@@ -56,26 +55,19 @@ internal enum class SessionExecutor(val argument: String, @get:StringRes val lab
 }
 
 internal data class SessionSettings(val container: Container) {
-    fun bootArguments(context: Context): Array<String> = arrayOf(
-        "boot", "--rootfs", ContainerRepository(context).rootfs(container).path,
-        "--device", container.device,
-        "--host-cache", ContainerRepository(context).cache(container).path,
-        "--activation", "activated", "--network", "isolated",
-        "--gles-backend", "vulkan", "--display", if (container.headless) "headless" else "sdl",
-        "--cores", container.cores.toString(), "--jit-cache-mib", container.jitCacheMiB.toString(),
-        "--jit-artifact-disk-mib", "128",
-        *AppSettings(context).sessionExecutor.commandOptions(),
-        "--control-stdin"
-    )
-
-    companion object {
-        fun smokeArguments(context: Context): Array<String> {
-            val executor = AppSettings(context).sessionExecutor
-            return if (executor == SessionExecutor.NATIVE_A32) {
-                arrayOf("smoke", "--cores", "1", *executor.commandOptions())
-            } else {
-                arrayOf("smoke", "--cores", "2", "--jit-cache-mib", "16")
-            }
-        }
+    fun bootArguments(context: Context): Array<String> {
+        val repository = ContainerRepository(context)
+        val logo = ContainerLogo(repository.home(container)).active
+        return arrayOf(
+            "boot", "--rootfs", repository.rootfs(container).path,
+            "--device", container.device,
+            "--host-cache", repository.cache(container).path,
+            "--activation", "activated", "--network", "isolated",
+            "--gles-backend", "vulkan", "--display", if (container.headless) "headless" else "sdl",
+            "--cores", container.cores.toString(), "--jit-cache-mib", container.jitCacheMiB.toString(),
+            "--jit-artifact-disk-mib", "128",
+            *AppSettings(context).sessionExecutor.commandOptions(),
+            "--control-stdin"
+        ) + (logo?.let { arrayOf("--boot-logo", it.path) } ?: emptyArray())
     }
 }

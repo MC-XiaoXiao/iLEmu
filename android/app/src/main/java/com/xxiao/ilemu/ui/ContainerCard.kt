@@ -1,5 +1,7 @@
 package com.xxiao.ilemu.ui
 
+import android.graphics.Rect
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
@@ -17,7 +19,7 @@ import com.xxiao.ilemu.firmware.FirmwareMetadata
 /** Read-only summary with independent controls; only the play icon starts a session. */
 internal class ContainerCard(private val ui: ScreenUi, parent: LinearLayout, private val actions: ContainerActions) {
     data class Presentation(val name: String, val device: String, val version: String, val build: String,
-        val ready: Boolean, val canPrepare: Boolean, val busy: Boolean, val running: Boolean, val status: String, val progress: Int?)
+        val ready: Boolean, val canPrepare: Boolean, val busy: Boolean, val running: Boolean, val status: String, val progress: Int?, val showingWarning: Boolean)
     private val models = FirmwareMetadata.models().associate { it.identifier to it.name }
     private var rendered: Presentation? = null
     private var entry: Container? = null
@@ -63,10 +65,35 @@ internal class ContainerCard(private val ui: ScreenUi, parent: LinearLayout, pri
                 else -> download!!.summary
             }
             return Presentation(value.name, value.device, value.version, value.build,
-                value.ready, value.firmware != null, busy, running, state, download?.progressPercent)
+                value.ready, value.firmware != null, busy, running, state, download?.progressPercent,
+                value.ready && !busy && value.error.isEmpty() && !value.dirty && state.isNotEmpty())
         }
     }
+    private var warningSince: Long? = null
+
+    // Called by the library refresh while resumed. Off-screen cards have not been read.
+    fun checkWarning(repository: ContainerRepository) {
+        val value = entry ?: return
+        val presentation = rendered ?: return
+        val visible = Rect()
+        if (!presentation.showingWarning || !status.hasWindowFocus() ||
+            !status.getGlobalVisibleRect(visible) || visible.height() < status.height) {
+            warningSince = null
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        val since = warningSince
+        if (since == null) warningSince = now
+        else if (now - since >= 6000L) {
+            warningSince = null
+            runCatching { DownloadState.clearWarning(repository, value, presentation.status) }
+        }
+    }
+
+    fun resetWarningTimer() { warningSince = null }
+
     fun update(value: Container, presentation: Presentation) {
+        if (entry?.id != value.id || rendered != presentation) resetWarningTimer()
         entry = value
         if (rendered == presentation) return
         rendered = presentation

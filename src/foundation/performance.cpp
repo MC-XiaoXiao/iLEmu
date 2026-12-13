@@ -73,24 +73,8 @@ namespace {
         return total;
     }
 
-    // Temporary frame-hitch diagnostic. Keep the ordered values out of the
-    // product snapshot and remove this probe after the exit/unlock stall is
-    // localized.
-    constexpr std::array diagnostic_sequence_kinds {
-        PerfLatencyKind::DisplayMailbox,
-        PerfLatencyKind::NativeMailbox,
-        PerfLatencyKind::Acquire,
-        PerfLatencyKind::QueuePresent,
-        PerfLatencyKind::PresentReturn,
-        PerfLatencyKind::PresentInterval,
-        PerfLatencyKind::VsyncDueToCallback,
-        PerfLatencyKind::VsyncCallbackToSwapEnd,
-        PerfLatencyKind::VsyncSwapEndToGuestSubmit,
-        PerfLatencyKind::VsyncDueToGuestSubmit,
-        PerfLatencyKind::MachMessageSendToReceive,
-    };
-    std::array<std::vector<std::uint64_t>, diagnostic_sequence_kinds.size()>
-        diagnostic_display_sequences;
+    // Window diagnostics are shared with the display summary formatter.
+    std::mutex display_window_mutex;
     constexpr std::size_t maximum_diagnostic_sequence_samples = 512;
 
     struct DiagnosticFrameWork {
@@ -243,16 +227,6 @@ namespace {
             hash *= 1099511628211ULL;
         }
         return hash;
-    }
-
-    std::optional<std::size_t> diagnostic_sequence_index(PerfLatencyKind kind)
-    {
-        const auto found = std::find(diagnostic_sequence_kinds.begin(),
-            diagnostic_sequence_kinds.end(), kind);
-        if (found == diagnostic_sequence_kinds.end())
-            return std::nullopt;
-        return static_cast<std::size_t>(
-            std::distance(diagnostic_sequence_kinds.begin(), found));
     }
 
     std::uint64_t diagnostic_delta(
@@ -713,7 +687,7 @@ void PerformanceCounters::reset(bool enabled)
     for (auto& counter : diagnostic_graphics_hle_nanoseconds_)
         counter.store(0, std::memory_order_relaxed);
     {
-        std::lock_guard lock { display_window_mutex_ };
+        std::lock_guard lock { display_window_mutex };
         std::lock_guard source_lock { diagnostic_source_mutex_ };
         for (auto& source : diagnostic_source_counters_) {
             source.key.store(0, std::memory_order_relaxed);
@@ -754,8 +728,6 @@ void PerformanceCounters::reset_display_window_locked()
     }
     for (auto& histogram : display_window_latencies_)
         histogram = DisplayWindowLatencyHistogram { };
-    for (auto& sequence : diagnostic_display_sequences)
-        sequence.clear();
     diagnostic_window_started_at = { };
     diagnostic_display_frames.clear();
     diagnostic_vsync_frames.clear();
@@ -776,7 +748,7 @@ bool PerformanceCounters::begin_display_window()
 {
     if (!enabled())
         return false;
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (display_window_active_.load(std::memory_order_relaxed))
         return false;
     reset_display_window_locked();
@@ -950,7 +922,7 @@ bool PerformanceCounters::begin_display_window()
 
 std::optional<PerformanceSnapshot> PerformanceCounters::end_display_window()
 {
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return std::nullopt;
     display_window_active_.store(false, std::memory_order_release);
@@ -1560,14 +1532,6 @@ void PerformanceCounters::record_jit_dispatch(std::uint64_t fast_link_hits,
     jit_rsb_misses_.fetch_add(rsb_misses, std::memory_order_relaxed);
 }
 
-void PerformanceCounters::record_jit_dispatch(std::uint64_t stable_link_hits,
-    std::uint64_t stable_link_misses, std::uint64_t rsb_hits,
-    std::uint64_t rsb_misses)
-{
-    record_jit_dispatch(stable_link_hits, stable_link_misses,
-        stable_link_hits + stable_link_misses, 0, rsb_hits, rsb_misses);
-}
-
 void PerformanceCounters::record_jit_host_yield(
     std::uint64_t checks, bool yielded)
 {
@@ -1783,7 +1747,7 @@ void PerformanceCounters::record_display_submission(
         display_last_nanoseconds_, timestamp);
     if (!display_window_active_.load(std::memory_order_acquire))
         return;
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     auto& window = display_window_snapshot_;
@@ -1812,7 +1776,7 @@ void PerformanceCounters::record_diagnostic_frame_content(
         return;
     }
 
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed)) {
         diagnostic_previous_content_width = width;
         diagnostic_previous_content_height = height;
@@ -1889,7 +1853,7 @@ void PerformanceCounters::record_diagnostic_input(std::string_view kind,
         !display_window_active_.load(std::memory_order_acquire)) {
         return;
     }
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed) ||
         diagnostic_input_events.size() >= maximum_diagnostic_sequence_samples) {
         return;
@@ -1910,7 +1874,7 @@ void PerformanceCounters::record_diagnostic_input_guest(
         input_sequence == 0) {
         return;
     }
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     const auto found = std::find_if(diagnostic_input_events.rbegin(),
@@ -1935,7 +1899,7 @@ void PerformanceCounters::record_diagnostic_input_runnable(
         input_sequence == 0) {
         return;
     }
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     const auto found = std::find_if(diagnostic_input_events.rbegin(),
@@ -1959,7 +1923,7 @@ void PerformanceCounters::record_diagnostic_input_execute(
         !display_window_active_.load(std::memory_order_acquire)) {
         return;
     }
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     const auto found = std::find_if(diagnostic_input_events.begin(),
@@ -1982,7 +1946,7 @@ void PerformanceCounters::record_diagnostic_display_dequeue(
         !display_window_active_.load(std::memory_order_acquire)) {
         return;
     }
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     if (auto* frame = diagnostic_display_frame(frame_sequence))
@@ -1997,7 +1961,7 @@ void PerformanceCounters::record_diagnostic_native_queue(
         !display_window_active_.load(std::memory_order_acquire)) {
         return;
     }
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     if (auto* frame = diagnostic_display_frame(frame_sequence))
@@ -2012,7 +1976,7 @@ void PerformanceCounters::record_diagnostic_native_dequeue(
         !display_window_active_.load(std::memory_order_acquire)) {
         return;
     }
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     if (auto* frame = diagnostic_display_frame(frame_sequence))
@@ -2024,7 +1988,7 @@ void PerformanceCounters::add_display_window_counter(
 {
     if (!display_window_active_.load(std::memory_order_acquire))
         return;
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     display_window_snapshot_.*counter += value;
@@ -2080,45 +2044,12 @@ void PerformanceCounters::record_display_queue_depth(std::uint64_t depth)
                depth, std::memory_order_relaxed, std::memory_order_relaxed)) { }
     if (!display_window_active_.load(std::memory_order_acquire))
         return;
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     display_window_snapshot_.display_queue_depth = depth;
     display_window_snapshot_.display_queue_high_watermark =
         std::max(display_window_snapshot_.display_queue_high_watermark, depth);
-}
-
-void PerformanceCounters::record_display_queue_wait(
-    std::uint64_t nanoseconds, bool timed_out)
-{
-    if (!enabled())
-        return;
-    display_queue_backpressure_waits_.fetch_add(1, std::memory_order_relaxed);
-    auto maximum = display_queue_backpressure_max_wait_nanoseconds_.load(
-        std::memory_order_relaxed);
-    while (
-        maximum < nanoseconds &&
-        !display_queue_backpressure_max_wait_nanoseconds_.compare_exchange_weak(
-            maximum, nanoseconds, std::memory_order_relaxed,
-            std::memory_order_relaxed)) { }
-    if (timed_out)
-        display_queue_backpressure_timeouts_.fetch_add(
-            1, std::memory_order_relaxed);
-    add_display_window_counter(
-        &PerformanceSnapshot::display_queue_backpressure_waits);
-    if (timed_out)
-        add_display_window_counter(
-            &PerformanceSnapshot::display_queue_backpressure_timeouts);
-    if (display_window_active_.load(std::memory_order_acquire)) {
-        std::lock_guard lock { display_window_mutex_ };
-        if (display_window_active_.load(std::memory_order_relaxed)) {
-            display_window_snapshot_
-                .display_queue_backpressure_max_wait_nanoseconds =
-                std::max(display_window_snapshot_
-                             .display_queue_backpressure_max_wait_nanoseconds,
-                    nanoseconds);
-        }
-    }
 }
 
 void PerformanceCounters::record_sdl_idle_wait()
@@ -2192,7 +2123,7 @@ void PerformanceCounters::record_present_completion(bool native,
 
     if (!display_window_active_.load(std::memory_order_acquire))
         return;
-    std::lock_guard window_lock { display_window_mutex_ };
+    std::lock_guard window_lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     auto& window = display_window_snapshot_;
@@ -2343,7 +2274,7 @@ void PerformanceCounters::record_vsync_callback(std::uint32_t process_id,
     }
     if (!superseded.empty() &&
         display_window_active_.load(std::memory_order_acquire)) {
-        std::lock_guard window_lock { display_window_mutex_ };
+        std::lock_guard window_lock { display_window_mutex };
         if (display_window_active_.load(std::memory_order_relaxed)) {
             for (const auto& timeline : superseded) {
                 if (diagnostic_vsync_frames.size() >=
@@ -2489,7 +2420,7 @@ void PerformanceCounters::record_vsync_guest_submit(
             diagnostic_graphics_hle_nanoseconds_[index].load(
                 std::memory_order_relaxed);
     }
-    std::lock_guard window_lock { display_window_mutex_ };
+    std::lock_guard window_lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
 
@@ -2601,7 +2532,7 @@ void PerformanceCounters::record_cpu_run_phases(std::uint32_t process_id,
         record_global_latency(static_cast<PerfLatencyKind>(first_kind + index),
             phase_nanoseconds[index]);
     }
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     for (std::size_t index = 0; index < phase_nanoseconds.size(); ++index) {
@@ -2683,7 +2614,7 @@ void PerformanceCounters::record_diagnostic_scheduler_dispatch(
         kind, process_id, thread_id, runnable_generation, nanoseconds);
     if (!context)
         return;
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     if (diagnostic_scheduler_dispatches.size() < maximum_diagnostic_cpu_run_samples) {
@@ -2879,11 +2810,6 @@ void PerformanceCounters::record_display_window_latency_locked(
         ++histogram.over_50ms;
     histogram.maximum_nanoseconds =
         std::max(histogram.maximum_nanoseconds, nanoseconds);
-    if (const auto sequence = diagnostic_sequence_index(kind);
-        sequence && diagnostic_display_sequences[*sequence].size() <
-                        maximum_diagnostic_sequence_samples) {
-        diagnostic_display_sequences[*sequence].push_back(nanoseconds);
-    }
 }
 
 void PerformanceCounters::record_display_window_latency(
@@ -2893,7 +2819,7 @@ void PerformanceCounters::record_display_window_latency(
         !display_window_active_.load(std::memory_order_acquire)) {
         return;
     }
-    std::lock_guard lock { display_window_mutex_ };
+    std::lock_guard lock { display_window_mutex };
     if (!display_window_active_.load(std::memory_order_relaxed))
         return;
     record_display_window_latency_locked(kind, nanoseconds);
@@ -3854,6 +3780,7 @@ std::string format_display_performance_summary(
         text << perf_latency_kind_name(kind) << ':'
              << latency.total_nanoseconds;
     }
+    std::unique_lock window_lock { display_window_mutex };
     text << " diagnostic-cpu-run-format="
             "pid:processor:slot:start-us/end-us:"
             "lock-wait/shared-write-sync/ensure-jit/invalidation/load-state/"
@@ -3930,19 +3857,6 @@ std::string format_display_performance_summary(
                  << context.ordinary_process << '/' << context.ordinary_thread
                  << '/' << context.ordinary_priority << '/' << context.reason
                  << '/' << (context.preferred ? 1U : 0U);
-        }
-    }
-    text << " diagnostic-sequence-us=";
-    for (std::size_t index = 0; index < diagnostic_sequence_kinds.size();
-        ++index) {
-        if (index != 0)
-            text << ';';
-        text << perf_latency_kind_name(diagnostic_sequence_kinds[index]) << ':';
-        const auto& sequence = diagnostic_display_sequences[index];
-        for (std::size_t sample = 0; sample < sequence.size(); ++sample) {
-            if (sample != 0)
-                text << ',';
-            text << sequence[sample] / 1'000U;
         }
     }
     text << " diagnostic-window-start-ns="
@@ -4087,6 +4001,7 @@ std::string format_display_performance_summary(
                  << frame.work.graphics_hle_nanoseconds[index];
         }
     }
+    window_lock.unlock();
     text << " diagnostic-work=jit:" << snapshot.jit_instances << '/'
          << snapshot.jit_creation_nanoseconds
          << ",blocks:" << snapshot.translation_blocks

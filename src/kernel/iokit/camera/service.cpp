@@ -8,6 +8,7 @@
 #include "kernel/kernel_iokit_camera.hpp"
 
 #include "foundation/address_space.hpp"
+#include "foundation/camera_input.hpp"
 #include "mach/device_mig_ids.hpp"
 #include "kernel/iokit_abi.hpp"
 #include "kernel/kernel_shared_state.hpp"
@@ -32,6 +33,9 @@ namespace {
     constexpr std::uint32_t mach_ndr_little_endian = 0x00000001U;
     constexpr std::uint32_t mig_reply_id_delta = 100U;
     constexpr std::uint64_t capture_period = 1'000'000'000ULL / 30U;
+
+    constexpr std::uint64_t warmup_timeout = 1'500'000'000ULL;
+    constexpr std::uint64_t warmup_retry = 16'000'000ULL;
 
     bool contains(std::span<const std::byte> matching, std::string_view value)
     {
@@ -321,10 +325,11 @@ std::optional<std::uint32_t> handle_notification_port_request(
             return write_status_reply(memory, message_address, local_port,
                 message_id, iokit_abi::bad_argument);
         }
-        state.iokit_camera_accelerator_connections[connection_object] =
-            KernelSharedState::IOKitCameraAcceleratorConnectionState {
-                notification_object, notification_type, reference, 0U, { }
-            };
+        auto& connection =
+            state.iokit_camera_accelerator_connections[connection_object];
+        connection.notification_port = notification_object;
+        connection.notification_type = notification_type;
+        connection.registration_reference = reference;
     }
     output.write(
         "[iokit-camera] notification-port pid=" + std::to_string(process.pid) +
@@ -339,7 +344,7 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     std::uint32_t connection_object, std::uint32_t selector,
     std::span<const std::uint64_t> scalar_input,
     std::span<const std::byte> inband_input,
-    std::uint32_t scalar_output_capacity)
+    std::uint32_t scalar_output_capacity, Output* output)
 {
     std::unique_lock lock { state.mach_mutex };
     if (is_kind_connection_locked(state, process, connection_object,
@@ -395,6 +400,9 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
                 [inband_input](std::size_t offset) {
                     return read_word(inband_input, offset) != 0U;
                 })) {
+            if (output)
+                output->write(
+                    "[iokit-camera] TransferSurface unsupported options\n");
             return MethodResult { iokit_abi::unsupported, { } };
         }
         const auto source_id = read_word(inband_input, 24U);
@@ -410,8 +418,19 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
 
     if (selector ==
         static_cast<std::uint32_t>(AcceleratorSelector::CaptureSurface)) {
-        if (inband_input.size() != 0x3cU)
+        const auto reject = [&] {
+            if (output)
+                output->write(
+                    "[iokit-camera] CaptureSurface invalid arguments size=" +
+                    std::to_string(inband_input.size()) + "\n");
             return MethodResult { iokit_abi::bad_argument, { } };
+        };
+        const auto port =
+            state.iokit_connections.at(connection_object).service_port;
+        if (inband_input.size() != 0x3cU ||
+            state.iokit_services.at(port).class_name !=
+                capture_accelerator_service_class)
+            return reject();
         const auto callback = read_word(inband_input, 0U);
         const auto refcon = read_word(inband_input, 8U);
         const auto pixel_buffer = read_word(inband_input, 16U);
@@ -422,17 +441,27 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             pixel_buffer == 0U || read_word(inband_input, 20U) != 0U ||
             connection == state.iokit_camera_accelerator_connections.end() ||
             connection->second.notification_port == 0U) {
-            return MethodResult { iokit_abi::bad_argument, { } };
+            return reject();
+        }
+        const auto now = state.clock.now();
+        // The same connection alternates between preview and full-size stills.
+        if (!connection->second.stream && state.camera_input) {
+            if (state.camera_input->device(CameraFacing::Back).available)
+                connection->second.warmup_deadline = now + warmup_timeout;
+            connection->second.stream = state.camera_input->acquire_stream(
+                CameraFacing::Back, { 1600, 1200, 30 });
         }
         ++connection->second.capture_sequence;
-        const auto now = state.clock.now();
-        const auto deadline = std::max(now + capture_period,
-            connection->second.next_capture_deadline.value_or(now));
+        // Keep cadence across callback latency. Skip missed slots after an idle gap.
+        const auto next = connection->second.next_capture_deadline;
+        const auto deadline = next && *next > now ? *next : now + capture_period;
         connection->second.next_capture_deadline = deadline + capture_period;
         state.iokit_camera_capture_requests.push_back(
             KernelSharedState::IOKitCameraCaptureRequest { connection_object,
                 callback, refcon, pixel_buffer, read_word(inband_input, 24U),
-                connection->second.capture_sequence, deadline });
+                read_word(inband_input, 52U), connection->second.capture_sequence,
+                deadline });
+        state.note_kernel_event_transition();
         return MethodResult { iokit_abi::success, { } };
     }
 
@@ -460,6 +489,8 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
                         iokit_abi::aborted));
             }
             connection->second.next_capture_deadline.reset();
+            connection->second.warmup_deadline.reset();
+            connection->second.stream.reset();
         }
         state.iokit_camera_capture_requests.erase(
             std::remove_if(state.iokit_camera_capture_requests.begin(),
@@ -468,6 +499,7 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
                     return request.connection_object == connection_object;
                 }),
             state.iokit_camera_capture_requests.end());
+        state.note_kernel_event_transition();
         return MethodResult { iokit_abi::success, { } };
     }
     default:
@@ -495,6 +527,8 @@ void service_due_captures(KernelSharedState& state, std::uint32_t process_id,
     struct DueCapture {
         KernelSharedState::IOKitCameraCaptureRequest request;
         KernelSharedState::IOKitCameraAcceleratorConnectionState connection;
+        CameraFrameSnapshot frame;
+        bool use_test_pattern;
     };
     std::vector<DueCapture> due;
     {
@@ -521,7 +555,37 @@ void service_due_captures(KernelSharedState& state, std::uint32_t process_id,
                 ++request;
                 continue;
             }
-            due.push_back(DueCapture { *request, accelerator->second });
+            auto& client = accelerator->second;
+            constexpr auto back = CameraFacing::Back;
+            const auto& input = state.camera_input;
+            const bool use_test_pattern = !input || !input->device(back).available;
+            auto frame = use_test_pattern ? nullptr : input->acquire_latest(back);
+            if (client.warmup_deadline) {
+                const bool waiting = !use_test_pattern && !frame &&
+                    deadline < *client.warmup_deadline && !input->stream_failed(back);
+                // Move the entire pipeline with its head. Otherwise a queue of
+                // preview buffers would all complete on the first live frame.
+                auto next = waiting
+                    ? std::min(deadline + warmup_retry, *client.warmup_deadline)
+                    : deadline;
+                for (auto it = request; it != state.iokit_camera_capture_requests.end(); ++it) {
+                    if (it->connection_object == request->connection_object) {
+                        it->deadline = next;
+                        next += capture_period;
+                    }
+                }
+                client.next_capture_deadline = next;
+                if (waiting) {
+                    state.note_kernel_event_transition();
+                    ++request;
+                    continue;
+                }
+                client.warmup_deadline.reset();
+            }
+            due.push_back(DueCapture {
+                *request, client, std::move(frame), use_test_pattern });
+            // Only the connection owns demand, never a pending completion.
+            due.back().connection.stream.reset();
             request = state.iokit_camera_capture_requests.erase(request);
         }
         if (state.iokit_camera_capture_requests.size() != pending)
@@ -530,12 +594,27 @@ void service_due_captures(KernelSharedState& state, std::uint32_t process_id,
 
     for (const auto& capture : due) {
         const auto surface = surfaces.find(capture.request.surface_id);
-        const auto frame =
-            surface ? make_sensor_frame(*surface, capture.request.sequence)
-                    : std::vector<std::uint32_t> { };
-        const auto written =
-            surface && surface_is_yuv422(surface->pixel_format) &&
-            surfaces.write_argb(memory, capture.request.surface_id, frame);
+        const auto& frame = capture.frame;
+        bool written = false;
+        if (surface && frame) {
+            // CoreSurfaceAccelerator packs its symmetric transform into
+            // bits 1..3 of the options word. Transform 4 requests a clockwise
+            // quarter-turn from sensor coordinates into a portrait buffer.
+            const auto transform = (capture.request.capture_options >> 1U) & 7U;
+            const auto guest_rotation = transform == 4U ? 90U : 0U;
+            const auto rotation = (frame->sensor_orientation_degrees + 360U -
+                state.camera_profile.back_sensor_orientation_degrees +
+                guest_rotation) % 360U;
+            written = surfaces.write_camera_frame(
+                memory, surface->id, *frame, rotation);
+        } else if (surface && capture.use_test_pattern) {
+            written = surfaces.write_argb(memory, surface->id,
+                make_sensor_frame(*surface, capture.request.sequence));
+        } else if (surface) {
+            const auto count = std::size_t(surface->width) * surface->height;
+            written = surfaces.write_argb(memory, surface->id,
+                std::vector<std::uint32_t>(count, 0xff000000U));
+        }
         std::lock_guard lock { state.mach_mutex };
         if (!state.mach_port_objects.contains(
                 capture.connection.notification_port)) {
@@ -569,6 +648,7 @@ void close_connection_locked(
                 return request.connection_object == connection_object;
             }),
         state.iokit_camera_capture_requests.end());
+    state.note_kernel_event_transition();
 }
 
 } // namespace ilemu::kernel_iokit::camera

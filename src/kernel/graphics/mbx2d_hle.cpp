@@ -482,6 +482,21 @@ void Mbx2dHle::set_scissor(UserlandHleCall& call, bool context_api)
     call.set_return(mbx_success);
 }
 
+Mbx2dHle::BlendState Mbx2dHle::RenderState::active_blend() const
+{
+    if (use_complex_blend)
+        return complex_blend;
+
+    auto blend = simple_blend;
+    // ONE, ONE_MINUS_SRC_ALPHA does not reference the constant alpha.
+    if (blend.source_factor == mbx2d_abi::layerkit_source_over_source_word &&
+        blend.destination_factor ==
+            mbx2d_abi::layerkit_source_over_destination_word) {
+        blend.global_alpha = 0xffU;
+    }
+    return blend;
+}
+
 void Mbx2dHle::set_blend_equation(
     UserlandHleCall& call, bool context_api, bool complex)
 {
@@ -496,11 +511,21 @@ void Mbx2dHle::set_blend_equation(
         static_cast<std::uint8_t>(call.argument(first + (complex ? 3U : 2U))),
         complex };
     if (!blend.valid() || (!context_api && guest_ &&
-            !guest_->host_override(call, GuestFrontend::Field::Blend))) {
+            !guest_->host_override(call, complex ? GuestFrontend::Field::ComplexBlend
+                    : GuestFrontend::Field::SimpleBlend))) {
         call.set_return(mbx_failure);
         return;
     }
-    state->blend = blend;
+    if (complex) {
+        state->complex_blend = blend;
+    } else {
+        const bool source_is_extended =
+            (blend.source_factor & mbx2d_abi::simple_source_factor_mask) ==
+            mbx2d_abi::simple_source_factor_mask;
+        state->use_complex_blend = source_is_extended;
+        if (!source_is_extended)
+            state->simple_blend = blend;
+    }
     call.set_return(mbx_success);
 }
 
@@ -970,7 +995,8 @@ std::optional<std::vector<std::uint32_t>> Mbx2dHle::composite(
         read_region(destination, x, y, width, height, call);
     if (!destination_pixels)
         return std::nullopt;
-    return composite_pixels(state.blend, source, std::move(*destination_pixels));
+    return composite_pixels(
+        state.active_blend(), source, std::move(*destination_pixels));
 }
 
 std::optional<std::vector<std::uint32_t>> Mbx2dHle::composite_pixels(
@@ -989,45 +1015,22 @@ std::optional<std::vector<std::uint32_t>> Mbx2dHle::composite_pixels(
             mbx2d_abi::layerkit_crossfade_source_word &&
         blend.destination_factor ==
             mbx2d_abi::layerkit_crossfade_destination_word;
-    const auto is_straight_alpha_source_over =
-        blend.complex &&
-        blend.source_factor == mbx2d_abi::layerkit_mask_source_word &&
-        blend.destination_factor ==
-            mbx2d_abi::layerkit_mask_destination_word &&
-        blend.operation == mbx2d_abi::layerkit_mask_operation_word;
     for (std::size_t index = 0; index < source.size(); ++index) {
         const auto source_pixel = source[index];
         const auto destination_pixel = destination_pixels[index];
-        if (is_constant_alpha_crossfade) {
-            const auto inverse_alpha = 255U - alpha;
-            std::uint32_t result { };
-            for (std::uint32_t shift = 0; shift < 32U; shift += 8U) {
-                const auto source_channel =
-                    scale_byte((source_pixel >> shift) & 0xffU, alpha);
-                const auto destination_channel = scale_byte(
-                    (destination_pixel >> shift) & 0xffU, inverse_alpha);
-                result |= std::min(255U, source_channel + destination_channel)
-                          << shift;
-            }
-            destination_pixels[index] = result;
-            continue;
-        }
-        const auto source_alpha = scale_byte(source_pixel >> 24U, alpha);
+        const auto source_alpha = is_constant_alpha_crossfade
+                                      ? alpha
+                                      : scale_byte(source_pixel >> 24U, alpha);
         const auto inverse_alpha = 255U - source_alpha;
         std::uint32_t result { };
-        for (std::uint32_t shift = 0; shift < 24U; shift += 8U) {
+        for (std::uint32_t shift = 0; shift < 32U; shift += 8U) {
             const auto source_channel =
-                scale_byte((source_pixel >> shift) & 0xffU,
-                    is_straight_alpha_source_over ? source_alpha : alpha);
+                scale_byte((source_pixel >> shift) & 0xffU, alpha);
             const auto destination_channel =
                 scale_byte((destination_pixel >> shift) & 0xffU, inverse_alpha);
-            const auto channel =
-                std::min(255U, source_channel + destination_channel);
-            result |= channel << shift;
+            result |= std::min(255U, source_channel + destination_channel)
+                      << shift;
         }
-        const auto destination_alpha =
-            scale_byte(destination_pixel >> 24U, inverse_alpha);
-        result |= std::min(255U, source_alpha + destination_alpha) << 24U;
         destination_pixels[index] = result;
     }
     return destination_pixels;
@@ -1143,33 +1146,33 @@ std::optional<HostCompositeMode> Mbx2dHle::host_composite_mode(
 {
     if (!state.enabled_features.contains(mbx2d_abi::feature_blend))
         return HostCompositeMode::Copy;
-    if (!state.blend.complex &&
-        state.blend.source_factor ==
-            mbx2d_abi::layerkit_source_over_source_word &&
-        state.blend.destination_factor ==
+    const auto blend = state.active_blend();
+    if (blend.complex) {
+        if (blend.source_factor ==
+                mbx2d_abi::layerkit_complex_source_over_source_word &&
+            blend.destination_factor ==
+                mbx2d_abi::layerkit_complex_source_over_destination_word &&
+            blend.operation ==
+                mbx2d_abi::layerkit_complex_source_over_operation_word) {
+            return HostCompositeMode::PremultipliedSourceOver;
+        }
+        return std::nullopt;
+    }
+    if (blend.source_factor == mbx2d_abi::layerkit_source_over_source_word &&
+        blend.destination_factor ==
             mbx2d_abi::layerkit_source_over_destination_word) {
         return HostCompositeMode::PremultipliedSourceOver;
     }
-    if (!state.blend.complex &&
-        state.blend.source_factor ==
+    if (blend.source_factor ==
             mbx2d_abi::layerkit_global_alpha_source_over_source_word &&
-        state.blend.destination_factor ==
+        blend.destination_factor ==
             mbx2d_abi::layerkit_global_alpha_source_over_destination_word) {
         return HostCompositeMode::PremultipliedSourceOver;
     }
-    if (!state.blend.complex &&
-        state.blend.source_factor ==
-            mbx2d_abi::layerkit_crossfade_source_word &&
-        state.blend.destination_factor ==
+    if (blend.source_factor == mbx2d_abi::layerkit_crossfade_source_word &&
+        blend.destination_factor ==
             mbx2d_abi::layerkit_crossfade_destination_word) {
         return HostCompositeMode::ConstantAlphaCrossfade;
-    }
-    if (state.blend.complex &&
-        state.blend.source_factor == mbx2d_abi::layerkit_mask_source_word &&
-        state.blend.destination_factor ==
-            mbx2d_abi::layerkit_mask_destination_word &&
-        state.blend.operation == mbx2d_abi::layerkit_mask_operation_word) {
-        return HostCompositeMode::SourceOver;
     }
     return std::nullopt;
 }
@@ -1213,7 +1216,7 @@ void Mbx2dHle::blit_color(
                 static_cast<std::int32_t>(region.destination_y),
                 static_cast<std::uint32_t>(region.width),
                 static_cast<std::uint32_t>(region.height) },
-            color, *composite_mode, state->blend.global_alpha);
+            color, *composite_mode, state->active_blend().global_alpha);
         return;
     }
     if (destination->framebuffer ||
@@ -1324,8 +1327,8 @@ void Mbx2dHle::execute_blit_copy(UserlandHleCall& call, bool context_api,
             return false;
         }
         copy_native(call, context_api, *source, *destination, source_rectangle,
-            destination_rectangle, *composite_mode, state->blend.global_alpha,
-            rotation);
+            destination_rectangle, *composite_mode,
+            state->active_blend().global_alpha, rotation);
         return true;
     };
     const auto transform_enabled =

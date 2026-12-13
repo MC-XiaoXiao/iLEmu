@@ -1575,7 +1575,6 @@ DyldSharedCache::ParseResult DyldSharedCache::parse(
     if (!header_input)
         return { };
     DyldSharedCache result;
-    result.main_cache_ = main->file;
     result.files_.push_back(main->file);
 
     const auto read_optional_u32 = [&](std::size_t offset) {
@@ -1672,7 +1671,6 @@ DyldSharedCache::ParseResult DyldSharedCache::parse(
         if (!file.immutable_file_view)
             return { };
     }
-    result.main_cache_ = result.files_.front();
 
     std::uint32_t image_offset = 0;
     std::uint32_t image_count = 0;
@@ -2057,11 +2055,6 @@ DyldCacheImageView DyldSharedCache::image_view_at(std::size_t index) const
         image.unslid_load_address, image.text_uuid, image.text_segment_size,
         std::span<const DyldCacheRange> { image.executable_ranges },
         image.text_identity };
-}
-
-DyldCacheFileView DyldSharedCache::main_cache() const
-{
-    return file_view_at(0U);
 }
 
 DyldCacheFileRange DyldSharedCache::files() const noexcept

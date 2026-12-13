@@ -50,6 +50,11 @@ Java_com_xxiao_ilemu_firmware_FirmwareMetadata_readPlist(JNIEnv* env, jobject, j
         if (plist_get_node_type(path) == PLIST_STRING) {
             auto entry = plist_new_dict();
             plist_dict_set_item(entry, "path", plist_copy(path));
+            const auto logo = plist_dict_get_item(manifest, "AppleLogo");
+            const auto logo_info = plist_dict_get_item(logo, "Info");
+            const auto logo_path = plist_dict_get_item(logo_info, "Path");
+            if (plist_get_node_type(logo_path) == PLIST_STRING)
+                plist_dict_set_item(entry, "logo", plist_copy(logo_path));
             const auto board = plist_dict_get_item(info, "DeviceClass");
             if (board) plist_dict_set_item(entry, "board", plist_copy(board));
             plist_array_append_item(files, entry);

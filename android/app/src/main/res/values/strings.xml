@@ -26,7 +26,7 @@
     <string name="session_executor_native_a32_unsupported">此设备不支持运行 32 位 ARM 进程。</string>
     <string name="session_executor_native_a32_missing">原生 ARM32 执行器未安装或无法启动。</string>
     <string name="session_executor_active">CPU 执行方式：%1$s</string>
-    <string name="navigation_emulators">模拟器</string>
+    <string name="navigation_emulators">容器</string>
     <string name="navigation_settings">设置</string>
     <string name="add_container">添加容器</string>
     <string name="github_repository">Github</string>

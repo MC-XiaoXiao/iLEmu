@@ -8,9 +8,15 @@ internal class AppSettings(context: Context) {
     var appearance: Int
         get() = preferences.getInt("appearance", AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
         set(value) { preferences.edit().putInt("appearance", value).apply(); AppCompatDelegate.setDefaultNightMode(value) }
+    var followSystemColors: Boolean
+        get() = preferences.getBoolean("followSystemColors", false)
+        set(value) { preferences.edit().putBoolean("followSystemColors", value).apply() }
     var keepAwake: Boolean
         get() = preferences.getBoolean("keepAwake", true)
         set(value) { preferences.edit().putBoolean("keepAwake", value).apply() }
+    var useHostCamera: Boolean
+        get() = preferences.getBoolean("useHostCamera", true)
+        set(value) { preferences.edit().putBoolean("useHostCamera", value).apply() }
     var haptics: Boolean
         get() = preferences.getBoolean("haptics", true)
         set(value) { preferences.edit().putBoolean("haptics", value).apply() }

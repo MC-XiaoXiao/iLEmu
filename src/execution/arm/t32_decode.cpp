@@ -79,35 +79,86 @@ Instruction decode_t32(std::uint16_t first, std::optional<std::uint16_t> second,
                 out.kind = InstructionKind::Nop;
             return out;
         }
-        if (decode_saturating_arithmetic(out, (word << 16U) | tail, true, architecture) ||
-            decode_floating_system(out, (word << 16U) | tail, true, architecture) ||
-            decode_floating_immediate(out, (word << 16U) | tail, true, vfp, architecture, floating_instructions) ||
-            decode_floating_comparison(out, (word << 16U) | tail, true, vfp, architecture) ||
-            decode_floating_arithmetic(out, (word << 16U) | tail, true, vfp, architecture) ||
-            decode_floating_conversion(out, (word << 16U) | tail, true, vfp, architecture) ||
-            decode_core_vector_move(out, (word << 16U) | tail, true, vfp, architecture) ||
-            decode_multiply(out, (word << 16U) | tail, true, architecture) ||
-            decode_integer_divide(out, (word << 16U) | tail, true, architecture, division) ||
-            decode_vfp_scalar(out, (word << 16U) | tail, true, vfp, architecture) ||
-            decode_vfp_multiple(out, (word << 16U) | tail, true, vfp) ||
-            decode_integer_transform(out, (word << 16U) | tail, true, architecture) ||
-            decode_parallel_saturating(out, (word << 16U) | tail, true, architecture) ||
-            decode_parallel_arithmetic(out, (word << 16U) | tail, true, architecture) ||
-            decode_exclusive(out, (word << 16U) | tail, true) ||
-            decode_dual_transfer(out, (word << 16U) | tail, true, architecture) ||
-            decode_program_status(out, (word << 16U) | tail, true, architecture) ||
-            decode_system_control(out, (word << 16U) | tail, true) ||
-            decode_simd_immediate(out, (word << 16U) | tail, true, vfp, architecture) ||
-            decode_simd_floating(out, (word << 16U) | tail, true, vfp, architecture, simd) ||
-            decode_simd_integer(out, (word << 16U) | tail, true, vfp, architecture, simd) ||
-            decode_simd_duplicate(out, (word << 16U) | tail, true) ||
-            decode_simd_bitwise(out, (word << 16U) | tail, true) ||
-            decode_simd_extract(out, (word << 16U) | tail, true) ||
-            decode_simd_conversion(out, (word << 16U) | tail, true, vfp, architecture, simd) ||
-            decode_simd_reverse(out, (word << 16U) | tail, true, vfp, architecture, simd) ||
-            decode_simd_shift_immediate(out, (word << 16U) | tail, true, vfp, architecture, simd) ||
-            decode_simd_transfer(out, (word << 16U) | tail, true))
-            return out;
+        // Dispatch on bits 31:24, keeping first-match precedence within each
+        // family. A decoder miss still reaches the inline encodings below.
+        const auto encoding = (word << 16U) | tail;
+        switch (word >> 8U) {
+        case 0xe8:
+        case 0xe9:
+            if (decode_exclusive(out, encoding, true) ||
+                decode_dual_transfer(out, encoding, true, architecture))
+                return out;
+            break;
+        case 0xec:
+        case 0xed:
+            if (decode_core_vector_move(
+                    out, encoding, true, vfp, architecture) ||
+                decode_vfp_scalar(out, encoding, true, vfp, architecture) ||
+                decode_vfp_multiple(out, encoding, true, vfp))
+                return out;
+            break;
+        case 0xee:
+            if (decode_floating_system(out, encoding, true, architecture) ||
+                decode_floating_immediate(out, encoding, true, vfp,
+                    architecture, floating_instructions) ||
+                decode_floating_comparison(
+                    out, encoding, true, vfp, architecture) ||
+                decode_floating_arithmetic(
+                    out, encoding, true, vfp, architecture) ||
+                decode_floating_conversion(
+                    out, encoding, true, vfp, architecture) ||
+                decode_core_vector_move(
+                    out, encoding, true, vfp, architecture) ||
+                decode_system_control(out, encoding, true) ||
+                decode_simd_duplicate(out, encoding, true))
+                return out;
+            break;
+        case 0xef:
+        case 0xff:
+            if (decode_simd_immediate(out, encoding, true, vfp, architecture) ||
+                decode_simd_floating(
+                    out, encoding, true, vfp, architecture, simd) ||
+                decode_simd_integer(
+                    out, encoding, true, vfp, architecture, simd) ||
+                decode_simd_duplicate(out, encoding, true) ||
+                decode_simd_bitwise(out, encoding, true) ||
+                decode_simd_extract(out, encoding, true) ||
+                decode_simd_conversion(
+                    out, encoding, true, vfp, architecture, simd) ||
+                decode_simd_reverse(
+                    out, encoding, true, vfp, architecture, simd) ||
+                decode_simd_shift_immediate(
+                    out, encoding, true, vfp, architecture, simd))
+                return out;
+            break;
+        case 0xf3:
+            if (decode_saturating_arithmetic(
+                    out, encoding, true, architecture) ||
+                decode_integer_transform(out, encoding, true, architecture) ||
+                decode_exclusive(out, encoding, true) ||
+                decode_program_status(out, encoding, true, architecture) ||
+                decode_system_control(out, encoding, true))
+                return out;
+            break;
+        case 0xf9:
+            if (decode_simd_transfer(out, encoding, true))
+                return out;
+            break;
+        case 0xfa:
+            if (decode_saturating_arithmetic(
+                    out, encoding, true, architecture) ||
+                decode_integer_transform(out, encoding, true, architecture) ||
+                decode_parallel_saturating(out, encoding, true, architecture) ||
+                decode_parallel_arithmetic(out, encoding, true, architecture))
+                return out;
+            break;
+        case 0xfb:
+            if (decode_multiply(out, encoding, true, architecture) ||
+                decode_integer_divide(
+                    out, encoding, true, architecture, division))
+                return out;
+            break;
+        }
         if ((word & 0xfff0U) == 0xe8d0U && (tail & 0xffe0U) == 0xf000U) {
             out.rn = word & 15U;
             out.rm = tail & 15U;

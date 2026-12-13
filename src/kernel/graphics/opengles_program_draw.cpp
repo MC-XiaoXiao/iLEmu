@@ -153,22 +153,6 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     const GlesProgramDraw& draw, std::uint32_t mode,
     const GlesRasterState& state, bool indexed)
 {
-    // Host initialization/restoration was completed before draw preparation.
-    if (!program_renderer_ || !program_renderer_->initialized() ||
-        !program_renderer_->contains(draw.program)) {
-        set_gl_error(call, gles_abi::invalid_operation);
-        return;
-    }
-    for (auto texture : draw.textures) {
-        if (texture == 0U)
-            continue;
-        const auto error = resources_.refresh_surface_texture(
-            call.memory(), texture, *surface_store_);
-        if (error != gles_abi::no_error) {
-            set_gl_error(call, error);
-            return;
-        }
-    }
     if (pending_program_target_) {
         frame.pixels.clear();
     }
@@ -248,9 +232,12 @@ void OpenGlesHle::prepare_program_inputs(UserlandHleCall& call,
     lease->result = result;
     call.suspend_for_host([result] { return result->ready(); },
         [this, binding, dimensions, prepared, lease](UserlandHleCall& resumed) {
+            if (!program_renderer_ || !binding_live(binding)) {
+                lease->consume();
+                set_gl_error(resumed, gles_abi::invalid_operation);
+                return;
+            }
             try {
-                if (!program_renderer_ || !binding_live(binding))
-                    throw std::invalid_argument { "stale GLES input binding" };
                 program_renderer_->complete_inputs(prepared, resources_);
                 lease->result.reset();
             } catch (const std::bad_alloc&) {

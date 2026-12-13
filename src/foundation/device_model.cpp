@@ -49,6 +49,14 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = true,
             },
+            .camera = {
+                .isp_generation = CameraIspGeneration::H1,
+                .iokit_service_class = "AppleH1CamIn",
+                .back_present = true,
+                .front_present = false,
+                .max_still_width = 1600,
+                .max_still_height = 1200,
+            },
         },
         DeviceModel {
             .identity = {
@@ -89,6 +97,14 @@ namespace {
                 .transport = BasebandTransport::Offline,
                 .device_available = true,
             },
+            .camera = {
+                .isp_generation = CameraIspGeneration::H1,
+                .iokit_service_class = "AppleH1CamIn",
+                .back_present = true,
+                .front_present = false,
+                .max_still_width = 1600,
+                .max_still_height = 1200,
+            },
         },
         DeviceModel {
             .identity = {
@@ -126,6 +142,14 @@ namespace {
             .baseband = {
                 .transport = BasebandTransport::Offline,
                 .device_available = false,
+            },
+            .camera = {
+                .isp_generation = CameraIspGeneration::H2,
+                .iokit_service_class = "AppleH2CamIn",
+                .back_present = true,
+                .front_present = false,
+                .max_still_width = 2048,
+                .max_still_height = 1536,
             },
         },
         DeviceModel {
@@ -165,6 +189,14 @@ namespace {
             .baseband = {
                 .transport = BasebandTransport::Offline,
                 .device_available = true,
+            },
+            .camera = {
+                .isp_generation = CameraIspGeneration::H3,
+                .iokit_service_class = "AppleH3CamIn",
+                .back_present = true,
+                .front_present = true,
+                .max_still_width = 2592,
+                .max_still_height = 1936,
             },
         },
         DeviceModel {
@@ -210,6 +242,14 @@ namespace {
                 .device_available = true,
             },
             .audio = AudioHardwareProfile::CodecBasebandVoiceRouting,
+            .camera = {
+                .isp_generation = CameraIspGeneration::H4,
+                .iokit_service_class = "AppleH4CamIn",
+                .back_present = true,
+                .front_present = true,
+                .max_still_width = 3264,
+                .max_still_height = 2448,
+            },
         },
         DeviceModel {
             .identity = {
@@ -255,6 +295,14 @@ namespace {
             },
             .audio =
                 AudioHardwareProfile::CodecBasebandVoiceRoutingSpeakerProtection,
+            .camera = {
+                .isp_generation = CameraIspGeneration::H4,
+                .iokit_service_class = "AppleH4CamIn",
+                .back_present = true,
+                .front_present = true,
+                .max_still_width = 3264,
+                .max_still_height = 2448,
+            },
         },
         DeviceModel {
             .identity = {
@@ -418,6 +466,14 @@ namespace {
                 .channel0_gain = 1U,
                 .channel1_gain = 1U,
                 .integration_cycles = 1U,
+            },
+            .camera = {
+                .isp_generation = CameraIspGeneration::H4,
+                .iokit_service_class = "AppleH4CamIn",
+                .back_present = true,
+                .front_present = true,
+                .max_still_width = 960,
+                .max_still_height = 720,
             },
         },
     };

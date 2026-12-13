@@ -12,7 +12,11 @@ class LogsActivity : AppCompatActivity() {
         val id = intent.getStringExtra("id") ?: run { finish(); return }
         val entry = runCatching { ContainerRepository(this).get(id) }.getOrElse { finish(); return }
         val ui = ScreenUi(this)
-        val body = ui.screen(this, "运行日志", entry.name + " · 最近 64 KiB")
+        val body = ui.screen(
+            activity = this,
+            title = "运行日志",
+            subtitle = "${entry.name} · 最近 64 KiB"
+        )
         val log = ui.text("", ScreenUi.Type.CAPTION).apply { typeface = Typeface.MONOSPACE; setTextIsSelectable(true) }
         body.addView(ui.button("刷新日志") { log.text = SessionLogs.tail(SessionLogs.file(this, id)) })
         body.addView(log)

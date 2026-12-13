@@ -119,15 +119,19 @@ private:
         std::optional<Binding> source;
         std::optional<Binding> destination;
         Scissor scissor;
-        BlendState blend;
+        BlendState simple_blend;
+        BlendState complex_blend { .complex = true };
+        bool use_complex_blend { };
         std::uint32_t scale_x_bits { mbx2d_abi::float_one_bits };
         std::uint32_t scale_y_bits { mbx2d_abi::float_one_bits };
         std::uint32_t rotation { };
         std::set<std::uint32_t> enabled_features;
+
+        [[nodiscard]] BlendState active_blend() const;
     };
     struct GuestFrontend {
         enum class Field {
-            Blend, BlendFeature, Source, Destination, Scale, Rotation,
+            SimpleBlend, ComplexBlend, BlendFeature, Source, Destination, Scale, Rotation,
             Scissor, EnableRotation, DisableRotation
         };
         std::uint32_t data {};

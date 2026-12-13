@@ -315,12 +315,11 @@ namespace {
         // length after copying the user buffer. The span already represents
         // that length, so an uninitialized or stale user sa_len byte must not
         // reject an otherwise valid sockaddr.
-        const auto declared_length = bytes.size();
         const auto family = std::to_integer<std::uint8_t>(bytes[1]);
 
         HostAddress result;
         if (family == darwin::network::address_family_inet) {
-            if (declared_length < 16 || bytes.size() < 16) {
+            if (bytes.size() < 16) {
                 error = darwin_error_invalid_argument;
                 return std::nullopt;
             }
@@ -361,7 +360,7 @@ namespace {
             return result;
         }
         if (family == darwin::network::address_family_inet6) {
-            if (declared_length < 28 || bytes.size() < 28) {
+            if (bytes.size() < 28) {
                 error = darwin_error_invalid_argument;
                 return std::nullopt;
             }

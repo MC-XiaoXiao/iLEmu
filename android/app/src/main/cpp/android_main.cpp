@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "android_host.hpp"
+#include "android_camera.hpp"
 #include "android_sensors.hpp"
 #include "app/android_touch_timing.hpp"
 #include "app/command_line.hpp"
@@ -173,6 +174,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_prepare(
         env->ReleaseStringUTFChars(directory, path);
     }
     stop_requested.store(false);
+    ilemu::android_camera()->reset();
     ilemu::android_sensors()->reset();
     ilemu::JitArtifactStore::begin_native_session_retention();
     return JNI_TRUE;

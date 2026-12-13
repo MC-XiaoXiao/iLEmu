@@ -21,6 +21,7 @@
 #include "kernel/kernel.hpp"
 #include "kernel/kernel_clock.hpp"
 #include "kernel/kernel_iokit.hpp"
+#include "kernel/kernel_iokit_camera.hpp"
 #include "kernel/kernel_iokit_display.hpp"
 #include "kernel/kernel_mach_ipc.hpp"
 #include "kernel/kernel_network.hpp"
@@ -693,6 +694,8 @@ namespace mach_support {
         // connection so a closed user client cannot keep scheduling VSync
         // callbacks indefinitely.
         kernel_iokit::display::close_connection_locked(state, object);
+        if (state.iokit_camera_accelerator_connections.contains(object))
+            kernel_iokit::camera::close_connection_locked(state, object);
         state.iokit_connections.erase(object);
         state.iokit_audio_connections.erase(object);
         state.iokit_mbx_connections.erase(object);

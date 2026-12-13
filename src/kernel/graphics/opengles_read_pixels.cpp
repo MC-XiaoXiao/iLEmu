@@ -15,17 +15,6 @@
 #include <utility>
 
 namespace ilemu {
-namespace {
-    std::size_t frame_bytes(std::uint32_t width, std::uint32_t height)
-    {
-        constexpr std::size_t limit = 64U * 1024U * 1024U;
-        const auto pixels = static_cast<std::uint64_t>(width) * height;
-        if (pixels > limit / sizeof(std::uint32_t))
-            throw std::length_error { "GLES readback exceeds result budget" };
-        return static_cast<std::size_t>(pixels) * sizeof(std::uint32_t);
-    }
-}
-
 // Core-only. The registry retains the scalar ABI; this record additionally
 // tracks its original destination mapping and pixel-pack layout across every
 // graphics dependency and queue-capacity wait. It owns no guest host pointer.
@@ -109,18 +98,16 @@ try {
     }
     const auto surface =
         binding->host_surface ? binding->host_surface : frame->host_surface;
-    std::size_t bytes;
-    try {
-        bytes = frame_bytes(frame->width, frame->height);
-        if (surface) {
-            const auto descriptor = surface->descriptor();
-            bytes = std::max(
-                bytes, frame_bytes(descriptor.width, descriptor.height));
-        }
-    } catch (...) {
-        set_gl_error(call, gles_abi::out_of_memory);
-        return;
+    auto pixels = static_cast<std::uint64_t>(frame->width) * frame->height;
+    if (surface) {
+        const auto descriptor = surface->descriptor();
+        pixels = std::max(pixels,
+            static_cast<std::uint64_t>(descriptor.width) * descriptor.height);
     }
+    constexpr std::size_t limit = 64U * 1024U * 1024U;
+    if (pixels > limit / sizeof(std::uint32_t))
+        return set_gl_error(call, gles_abi::out_of_memory);
+    const auto bytes = static_cast<std::size_t>(pixels) * sizeof(std::uint32_t);
     // Guest/reader callbacks never cross; retain the host content lease
     // separately from the plain CPU dimensions/pixels input.
     DisplayFrame snapshot { frame->width, frame->height, 0, { } };

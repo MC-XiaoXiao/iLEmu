@@ -303,7 +303,7 @@ try {
             { static_cast<std::int32_t>(left), static_cast<std::int32_t>(top),
                 static_cast<std::uint32_t>(width),
                 static_cast<std::uint32_t>(height) },
-            call.argument(1), *composite_mode, state_.blend.global_alpha,
+            call.argument(1), *composite_mode, state_.active_blend().global_alpha,
             std::move(fallback));
         return;
     }
@@ -322,7 +322,7 @@ try {
             { static_cast<std::int32_t>(left), static_cast<std::int32_t>(top),
                 static_cast<std::uint32_t>(width),
                 static_cast<std::uint32_t>(height) },
-            call.argument(1), *composite_mode, state_.blend.global_alpha,
+            call.argument(1), *composite_mode, state_.active_blend().global_alpha,
             std::move(fallback));
         return;
     }
@@ -643,7 +643,7 @@ try {
             { static_cast<std::int32_t>(left), static_cast<std::int32_t>(top),
                 static_cast<std::uint32_t>(width),
                 static_cast<std::uint32_t>(height) },
-            *composite_mode, state.blend.global_alpha, *host_rotation,
+            *composite_mode, state.active_blend().global_alpha, *host_rotation,
             recover(QuadStage::Quad), true);
         return;
     }
@@ -659,7 +659,7 @@ try {
     // full global alpha. Fractional blend factors can round differently.
     std::optional<std::array<float, 2>> edge_u, edge_v;
     if (!ordered_geometry && axis_aligned_affine && !cpu && !native_quad_attempted &&
-        host_ready && composite_mode && state.blend.global_alpha == 255 &&
+        host_ready && composite_mode && state.active_blend().global_alpha == 255 &&
         *composite_mode != HostCompositeMode::ConstantAlphaCrossfade &&
         source_width == source->width && source_height == source->height &&
         (*texture)[3].x == (*texture)[0].x && (*texture)[1].y == (*texture)[0].y) {
@@ -697,7 +697,7 @@ try {
             { static_cast<std::int32_t>(left), static_cast<std::int32_t>(top),
                 static_cast<std::uint32_t>(width),
                 static_cast<std::uint32_t>(height) },
-            *composite_mode, state.blend.global_alpha,
+            *composite_mode, state.active_blend().global_alpha,
             recover(QuadStage::Software));
         return;
     }

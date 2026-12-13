@@ -108,16 +108,8 @@ bool XnuScheduler::candidate_is_better(
 
 XnuScheduler::RunQueue* XnuScheduler::selected_run_queue(std::size_t processor)
 {
-    if (processor >= processor_run_queues_.size())
-        return nullptr;
-    auto& local_run_queue = processor_run_queues_[processor];
-    const auto local = candidate_for_queue(local_run_queue, true);
-    const auto global = candidate_for_queue(processor_set_run_queue_, false);
-    if (!local)
-        return global ? &processor_set_run_queue_ : nullptr;
-    if (!global || candidate_is_better(*local, *global))
-        return &local_run_queue;
-    return &processor_set_run_queue_;
+    return const_cast<RunQueue*>(
+        std::as_const(*this).selected_run_queue(processor));
 }
 
 const XnuScheduler::RunQueue* XnuScheduler::selected_run_queue(

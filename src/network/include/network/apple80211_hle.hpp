@@ -24,7 +24,6 @@ namespace ilemu {
 class UserlandHleCall;
 class UserlandHleRegistry;
 class Cpu;
-class AddressSpace;
 
 namespace apple80211_abi {
 
@@ -72,7 +71,6 @@ private:
         std::uint32_t callback { };
         std::uint32_t context { };
         std::uint32_t scan_result_address { };
-        AddressSpace* memory { };
         std::size_t processor { };
         bool scan_pending { };
         bool callback_in_flight { };
@@ -88,7 +86,6 @@ private:
         std::uint32_t event { };
         std::uint32_t payload { };
         std::size_t processor { };
-        AddressSpace* memory { };
     };
 
     struct EventBroker {

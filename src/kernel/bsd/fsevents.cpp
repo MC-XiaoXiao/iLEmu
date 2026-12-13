@@ -20,7 +20,7 @@ void publish_record(KernelSharedState& state,
         -> std::optional<std::string> {
         const auto relative = host.lexically_normal().lexically_relative(
             rootfs.lexically_normal());
-        if (relative.empty() || (!relative.empty() && *relative.begin() == ".."))
+        if (relative.empty() || *relative.begin() == "..")
             return {};
         const auto path = (std::filesystem::path {"/"} / relative)
             .lexically_normal().generic_string();

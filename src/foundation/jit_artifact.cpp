@@ -276,6 +276,19 @@ namespace {
         int descriptor_ { -1 };
     };
 
+    // The caller holds the persistence mutex and exclusive file lock. Keep
+    // the generation fsync outside the mutex used by guest lookups.
+    [[nodiscard]] bool begin_coordinated_write(const ArtifactFileLock& file,
+        std::mutex& mutex, std::uint64_t& generation)
+    {
+        const auto next = file.begin_write();
+        if (!next)
+            return false;
+        const std::lock_guard lock { mutex };
+        generation = *next;
+        return true;
+    }
+
     class ArtifactReadHandle {
     public:
         ArtifactReadHandle(const ArtifactReadHandle&) = delete;
@@ -1911,8 +1924,8 @@ namespace {
     [[nodiscard]] std::optional<IndexedSegmentWrite> append_indexed_segment(
         const std::filesystem::path& path, std::uint64_t segment_offset,
         std::span<const std::shared_ptr<const BlockArtifact>> artifacts,
-        const IndexedSegmentPlan& plan,
-        const std::atomic<bool>* cancel = nullptr)
+        const IndexedSegmentPlan& plan, bool initialize,
+        const std::atomic<bool>* cancel)
     {
         const auto cancelled = [cancel] {
             return cancel != nullptr && cancel->load(std::memory_order_acquire);
@@ -1930,9 +1943,13 @@ namespace {
             return std::nullopt;
         }
 
-        std::ofstream stream { path, std::ios::binary | std::ios::app };
+        std::ofstream stream { path, std::ios::binary |
+            (initialize ? std::ios::trunc : std::ios::app) };
         if (!stream)
             return std::nullopt;
+        if (initialize)
+            stream.write(artifact_append_magic_v3.data(),
+                static_cast<std::streamsize>(artifact_append_magic_v3.size()));
         const auto position = stream.tellp();
         if (position < 0 ||
             static_cast<std::uint64_t>(position) != segment_offset) {
@@ -2135,10 +2152,9 @@ namespace {
                     return false;
                 write_key(body, *key);
             }
-            body.flush();
             if (!body)
                 return false;
-            const auto encoded = body.str();
+            const auto encoded = body.view();
 
             std::ofstream stream { path, std::ios::binary | std::ios::trunc };
             if (!stream)
@@ -2148,21 +2164,12 @@ namespace {
                     encoded.size(), cancellation_check, progress)) {
                 return false;
             }
-            stream.flush();
-            stream.close();
-            if (!stream)
-                return false;
-            const auto encoded_size = std::filesystem::file_size(path);
-            const auto checksum =
-                sha256_file(path, 0U, encoded_size, cancellation_check);
-            if (!checksum)
-                return false;
             if (cancellation_check && cancellation_check())
                 return false;
-            stream.open(path, std::ios::binary | std::ios::app);
-            if (!stream)
+            const auto checksum = sha256(std::as_bytes(std::span { encoded }));
+            if (cancellation_check && cancellation_check())
                 return false;
-            write_identity(stream, *checksum);
+            write_identity(stream, checksum);
             stream.flush();
             stream.close();
             return static_cast<bool>(stream);
@@ -2173,35 +2180,26 @@ namespace {
 
     bool write_hotset_file(const std::filesystem::path& path,
         const std::vector<const JitArtifactKey*>& keys,
-        const ContentIdentity& snapshot_id) noexcept
+        const ContentIdentity& snapshot_id)
     {
-        try {
-            if (keys.size() > maximum_hotset_entries || snapshot_id.empty())
-                return false;
-            const auto parent = path.parent_path();
-            if (!parent.empty())
-                std::filesystem::create_directories(parent);
-            const auto temporary = std::filesystem::path {
-                path.string() + ".tmp-" +
-                std::to_string(std::hash<std::thread::id> { }(
-                    std::this_thread::get_id())) +
-                "-" +
-                std::to_string(
-                    std::chrono::steady_clock::now().time_since_epoch().count())
-            };
-            TemporaryPathCleanup cleanup;
-            cleanup.set(temporary);
-            if (!write_hotset_contents(temporary, keys, snapshot_id))
-                return false;
-            std::error_code error;
-            std::filesystem::rename(temporary, path, error);
-            if (error)
-                return false;
-            cleanup.release();
-            return true;
-        } catch (...) {
+        const auto temporary = std::filesystem::path {
+            path.string() + ".tmp-" +
+            std::to_string(std::hash<std::thread::id> { }(
+                std::this_thread::get_id())) +
+            "-" +
+            std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count())
+        };
+        TemporaryPathCleanup cleanup;
+        cleanup.set(temporary);
+        if (!write_hotset_contents(temporary, keys, snapshot_id))
             return false;
-        }
+        std::error_code error;
+        std::filesystem::rename(temporary, path, error);
+        if (error)
+            return false;
+        cleanup.release();
+        return true;
     }
 
 } // namespace
@@ -2609,7 +2607,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
     };
     constexpr unsigned maximum_record_attempts = 3U;
     using Provenance = JitArtifactLookupProvenance;
-    const auto make_lookup = [this, &resident_key, &receipt](
+    const auto make_lookup = [this, &receipt](
                                  std::shared_ptr<const BlockArtifact> artifact,
                                  Provenance source,
                                  bool transient_failure = false) {
@@ -2619,13 +2617,6 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
         if (!result.artifact)
             return result;
         result.provenance = source;
-        if (source == Provenance::DiskDemand) {
-            if (const auto resident = artifacts_.find(resident_key);
-                resident != artifacts_.end() &&
-                resident->second.startup_prefetched) {
-                result.provenance = Provenance::DiskPrefetched;
-            }
-        }
         switch (result.provenance) {
         case Provenance::MemoryPublished:
             ++stats_.memory_published_lookups;
@@ -2648,6 +2639,13 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
         }
         return result;
     };
+    const auto provenance = [](bool disk_hit, bool prefetched) {
+        if (!disk_hit)
+            return Provenance::MemoryPublished;
+        return prefetched ? Provenance::DiskPrefetched : Provenance::DiskDemand;
+    };
+    DiskArtifactRecord record;
+    std::filesystem::path source_path;
     std::shared_ptr<DiskReadFlight> flight;
     {
         std::unique_lock lock { mutex_ };
@@ -2662,7 +2660,7 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             }
             touch_locked(artifact);
             return make_lookup(artifact->second.artifact,
-                disk_hit ? Provenance::DiskDemand : Provenance::MemoryPublished);
+                provenance(disk_hit, artifact->second.startup_prefetched));
         }
         if (const auto pending = pending_writebacks_.find(resident_key);
             pending != pending_writebacks_.end()) {
@@ -2735,24 +2733,28 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
             } else {
                 ++stats_.memory_hits;
             }
+            bool prefetched = false;
             if (auto resident = artifacts_.find(resident_key);
                 resident != artifacts_.end()) {
+                prefetched = resident->second.startup_prefetched;
                 if (retention == JitArtifactRetention::BootWorkingSet) {
                     resident.value().boot_working_set = true;
                 }
                 touch_locked(resident);
             }
-            return make_lookup(result, flight->disk_hit ? Provenance::DiskDemand
-                                                       : Provenance::MemoryPublished);
+            return make_lookup(result, provenance(flight->disk_hit, prefetched));
         }
+        record = disk_artifact->second;
+        source_path = record.append_log ? disk_append_path_ : disk_source_path_;
         flight = std::make_shared<DiskReadFlight>();
         disk_read_flights_.emplace(key, flight);
     }
 
     const auto finish_locked =
-        [this, &key, &flight, &make_lookup](std::unique_lock<std::mutex>& lock,
+        [this, &key, &flight, &make_lookup, &provenance](
+            std::unique_lock<std::mutex>& lock,
             std::shared_ptr<const BlockArtifact> artifact, bool disk_hit,
-            bool transient_failure = false) {
+            bool transient_failure = false, bool prefetched = false) {
             flight->artifact = artifact;
             flight->disk_hit = disk_hit;
             flight->transient_failure = transient_failure;
@@ -2762,51 +2764,15 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                 active->second == flight) {
                 disk_read_flights_.erase(active);
             }
-            auto result =
-                make_lookup(std::move(artifact),
-                    disk_hit ? Provenance::DiskDemand : Provenance::MemoryPublished,
-                    transient_failure);
+            auto result = make_lookup(std::move(artifact),
+                provenance(disk_hit, prefetched), transient_failure);
             lock.unlock();
             flight->condition.notify_all();
             return result;
         };
 
     try {
-        for (unsigned attempt = 0; attempt < maximum_record_attempts;
-            ++attempt) {
-            DiskArtifactRecord record;
-            std::filesystem::path source_path;
-            {
-                std::unique_lock lock { mutex_ };
-                if (auto artifact = promote_retention_locked(resident_key, retention);
-                    artifact != artifacts_.end()) {
-                    const auto disk_hit = artifact->second.loaded_from_disk;
-                    if (disk_hit) {
-                        record_disk_hit();
-                    } else {
-                        ++stats_.memory_hits;
-                    }
-                    touch_locked(artifact);
-                    return finish_locked(
-                        lock, artifact->second.artifact, disk_hit);
-                }
-                if (const auto pending = pending_writebacks_.find(resident_key);
-                    pending != pending_writebacks_.end()) {
-                    ++stats_.memory_hits;
-                    return finish_locked(lock, pending->second.artifact, false);
-                }
-                const auto disk_artifact = disk_artifacts_.find(resident_key);
-                if (disk_artifact == disk_artifacts_.end() ||
-                    disk_artifact->second.serialized_bytes >
-                        std::numeric_limits<std::size_t>::max()) {
-                    ++stats_.misses;
-                    return finish_locked(lock, nullptr, false);
-                }
-                record = disk_artifact->second;
-                source_path =
-                    record.append_log ? disk_append_path_ : disk_source_path_;
-            }
-
+        for (unsigned attempt = 0;; ++attempt) {
             // The per-key flight owns retries while disk latency and
             // deserialization remain outside the global store mutex.
             const auto demand_started = std::chrono::steady_clock::now();
@@ -2837,7 +2803,8 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                     ++stats_.memory_hits;
                 }
                 touch_locked(artifact);
-                return finish_locked(lock, artifact->second.artifact, disk_hit);
+                return finish_locked(lock, artifact->second.artifact, disk_hit,
+                    false, artifact->second.startup_prefetched);
             }
             if (const auto pending = pending_writebacks_.find(resident_key);
                 pending != pending_writebacks_.end()) {
@@ -2845,16 +2812,23 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                 return finish_locked(lock, pending->second.artifact, false);
             }
             const auto current = disk_artifacts_.find(resident_key);
-            const auto current_path =
-                current != disk_artifacts_.end()
-                    ? (current->second.append_log ? disk_append_path_
-                                                  : disk_source_path_)
-                    : std::filesystem::path { };
             if (current == disk_artifacts_.end() ||
-                !record_matches(current->second, record) ||
+                current->second.serialized_bytes >
+                    std::numeric_limits<std::size_t>::max()) {
+                if (attempt + 1U < maximum_record_attempts)
+                    ++stats_.disk_read_retries;
+                ++stats_.misses;
+                return finish_locked(lock, nullptr, false,
+                    attempt + 1U == maximum_record_attempts);
+            }
+            const auto& current_path = current->second.append_log
+                ? disk_append_path_ : disk_source_path_;
+            if (!record_matches(current->second, record) ||
                 current_path != source_path) {
                 if (attempt + 1U < maximum_record_attempts) {
                     ++stats_.disk_read_retries;
+                    record = current->second;
+                    source_path = current_path;
                     continue;
                 }
                 ++stats_.misses;
@@ -2883,9 +2857,30 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
         ++stats_.misses;
         return finish_locked(lock, nullptr, false, true);
     }
-    std::unique_lock lock { mutex_ };
-    ++stats_.misses;
-    return finish_locked(lock, nullptr, false, true);
+}
+
+bool JitArtifactStore::queue_background_prepare_locked(
+    const JitArtifactKey& key, JitArtifactRetention retention) const
+{
+    try {
+        const auto [pending, inserted] =
+            background_prepare_pending_.emplace(key, retention);
+        if (!inserted)
+            return false;
+        try {
+            background_prepare_queue_.push_back(key);
+        } catch (const std::bad_alloc&) {
+            background_prepare_pending_.erase(pending);
+            return false;
+        }
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    stats_.background_prepare_queue_entries = background_prepare_pending_.size();
+    stats_.background_prepare_queue_peak_entries =
+        std::max(stats_.background_prepare_queue_peak_entries,
+            stats_.background_prepare_queue_entries);
+    return true;
 }
 
 JitArtifactBackgroundPrepareResult JitArtifactStore::request_background_prepare(
@@ -2906,30 +2901,22 @@ JitArtifactBackgroundPrepareResult JitArtifactStore::request_background_prepare(
         }
         // Native-only entries are consumed directly at a native miss. They
         // have no portable payload for the background deserializer to prepare.
-        if (const auto resident = artifacts_.find(key);
-            resident != artifacts_.end() &&
-            resident->second.artifact->data.native_only() &&
+        const auto resident = artifacts_.find(key);
+        if ((resident == artifacts_.end() ||
+                resident->second.artifact->data.native_only()) &&
             !pending_writebacks_.contains(key) && !disk_artifacts_.contains(key)) {
-            return JitArtifactBackgroundPrepareResult::Unavailable;
+            return resident == artifacts_.end()
+                ? JitArtifactBackgroundPrepareResult::ExactMiss
+                : JitArtifactBackgroundPrepareResult::Unavailable;
         }
-        const bool available = artifacts_.contains(key) ||
-                               pending_writebacks_.contains(key) ||
-                               disk_artifacts_.contains(key);
-        if (!available)
-            return JitArtifactBackgroundPrepareResult::ExactMiss;
         if (!background_worker_started_ || writeback_stopping_ ||
             background_prepare_pending_.size() >=
                 maximum_background_prepare_entries) {
             ++stats_.background_prepare_rejected;
             return JitArtifactBackgroundPrepareResult::Unavailable;
         }
-        background_prepare_pending_.emplace(key, retention);
-        background_prepare_queue_.push_back(key);
-        stats_.background_prepare_queue_entries =
-            background_prepare_pending_.size();
-        stats_.background_prepare_queue_peak_entries =
-            std::max(stats_.background_prepare_queue_peak_entries,
-                stats_.background_prepare_queue_entries);
+        if (!queue_background_prepare_locked(key, retention))
+            return JitArtifactBackgroundPrepareResult::Unavailable;
         lock.unlock();
         writeback_condition_.notify_one();
         return JitArtifactBackgroundPrepareResult::Queued;
@@ -2957,19 +2944,11 @@ JitArtifactStore::take_background_prepared(
         const bool replenish =
             static_cast<bool>(result) && disk != disk_artifacts_.end() &&
             disk->second.boot_working_set && !writeback_stopping_ &&
-            !background_prepare_pending_.contains(key) &&
             background_prepare_pending_.size() <
                 maximum_background_prepare_entries;
-        if (replenish) {
-            background_prepare_pending_.emplace(
-                key, JitArtifactRetention::BootWorkingSet);
-            background_prepare_queue_.push_back(key);
+        if (replenish &&
+            queue_background_prepare_locked(key, JitArtifactRetention::BootWorkingSet)) {
             ++stats_.background_prepare_requests;
-            stats_.background_prepare_queue_entries =
-                background_prepare_pending_.size();
-            stats_.background_prepare_queue_peak_entries =
-                std::max(stats_.background_prepare_queue_peak_entries,
-                    stats_.background_prepare_queue_entries);
             lock.unlock();
             writeback_condition_.notify_one();
         }
@@ -3098,17 +3077,12 @@ JitArtifactStore::hotset_snapshot_locked() const
     snapshot.benefit_generation = benefit_generation_;
     snapshot.mutation_generation = hotset_mutation_generation_;
     snapshot.candidates.reserve(disk_artifacts_.size());
-    std::unordered_set<JitArtifactKey, JitArtifactKeyHash> seen;
-    seen.reserve(disk_artifacts_.size());
-    const auto add = [&snapshot, &seen, this](const JitArtifactKey& key) {
-        const auto entry = disk_artifacts_.find(key);
-        if (entry == disk_artifacts_.end() || !entry->second.boot_working_set ||
-            !seen.insert(key).second) {
-            return;
-        }
-        auto benefit_generation = entry->second.benefit_generation;
-        auto benefit_hits = entry->second.benefit_hits;
-        auto translation_nanoseconds = entry->second.translation_nanoseconds;
+    for (const auto& [key, record] : disk_artifacts_) {
+        if (!record.boot_working_set)
+            continue;
+        auto benefit_generation = record.benefit_generation;
+        auto benefit_hits = record.benefit_hits;
+        auto translation_nanoseconds = record.translation_nanoseconds;
         if (const auto resident = artifacts_.find(key);
             resident != artifacts_.end()) {
             benefit_generation = std::max(
@@ -3128,11 +3102,7 @@ JitArtifactStore::hotset_snapshot_locked() const
         }
         snapshot.candidates.push_back(HotsetCandidate {
             key, benefit_generation, benefit_hits, translation_nanoseconds });
-    };
-    for (const auto* key : disk_order_)
-        add(*key);
-    for (const auto& entry : disk_artifacts_)
-        add(entry.first);
+    }
     return snapshot;
 }
 
@@ -3293,14 +3263,18 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::insert_absent_locked(
     const auto lru_position = boot_working_set
                                   ? lru_.insert(lru_.end(), resident_key)
                                   : lru_.insert(boot_lru_begin_, resident_key);
-    if (boot_working_set && !had_boot_records) {
-        boot_lru_begin_ = lru_position;
+    auto iterator = artifacts_.end();
+    try {
+        iterator = artifacts_.try_emplace(resident_key,
+            ArtifactRecord { std::move(artifact), resident_bytes, lru_position,
+                loaded_from_disk, startup_prefetched, false, benefit_generation,
+                benefit_hits, boot_working_set }).first;
+    } catch (const std::bad_alloc&) {
+        lru_.erase(lru_position);
+        throw;
     }
-    const auto iterator = artifacts_.try_emplace(
-        resident_key,
-        ArtifactRecord { std::move(artifact), resident_bytes, lru_position,
-            loaded_from_disk, startup_prefetched, false, benefit_generation,
-            benefit_hits, boot_working_set }).first;
+    if (boot_working_set && !had_boot_records)
+        boot_lru_begin_ = lru_position;
     resident_bytes_ += resident_bytes;
     if (loaded_from_disk)
         ++stats_.disk_loaded_entries;
@@ -3324,20 +3298,16 @@ bool JitArtifactStore::enqueue_absent_writeback_locked(
         retention == JitArtifactRetention::BootWorkingSet;
     const auto benefit_generation =
         boot_working_set ? next_benefit_generation_locked() : 0U;
-    const auto [iterator, inserted] =
-        pending_writebacks_.try_emplace(&artifact->key,
-            PendingWriteback { artifact, serialized_bytes, queue_position,
-                benefit_generation, 0U, boot_working_set });
-    if (!inserted) {
+    try {
+        if (!pending_writebacks_.try_emplace(&artifact->key,
+                PendingWriteback { artifact, serialized_bytes, queue_position,
+                    benefit_generation, 0U, boot_working_set }).second) {
+            writeback_order_.erase(queue_position);
+            return false;
+        }
+    } catch (const std::bad_alloc&) {
         writeback_order_.erase(queue_position);
-        return false;
-    }
-    if (serialized_bytes >
-        std::numeric_limits<std::size_t>::max() - pending_writeback_bytes_) {
-        writeback_order_.erase(iterator->second.queue_position);
-        pending_writebacks_.erase(iterator);
-        ++stats_.writeback_dropped;
-        return false;
+        throw;
     }
     pending_writeback_bytes_ += serialized_bytes;
     if (boot_working_set) {
@@ -4056,10 +4026,17 @@ void JitArtifactStore::perform_background_prepare(
         ++stats_.background_prepare_unused;
     }
     const bool completed = static_cast<bool>(prepared);
-    background_prepared_order_.push_back(key);
-    const auto order = std::prev(background_prepared_order_.end());
-    background_prepared_.emplace(
-        key, BackgroundPreparedRecord { std::move(prepared), order });
+    try {
+        std::list<JitArtifactKey> order;
+        order.push_back(key);
+        background_prepared_.emplace(
+            key, BackgroundPreparedRecord { std::move(prepared), order.begin() });
+        background_prepared_order_.splice(background_prepared_order_.end(), order);
+    } catch (const std::bad_alloc&) {
+        ++stats_.background_prepare_failed;
+        stats_.background_prepared_entries = background_prepared_.size();
+        return;
+    }
     if (completed) {
         ++stats_.background_prepare_completed;
     } else {
@@ -4089,6 +4066,26 @@ bool JitArtifactStore::prepare_portable_persistence() const noexcept
 #endif
 }
 
+bool JitArtifactStore::sync_writer_generation(const std::filesystem::path& path,
+    std::optional<std::uint64_t> generation, bool allow_missing) const
+{
+    if (!generation)
+        return false;
+    {
+        const std::lock_guard lock { mutex_ };
+        if (external_writer_generation_ == *generation ||
+            (persistence_path_ != path && disk_source_path_ != path))
+            return true;
+    }
+    std::error_code error;
+    const bool reload = !allow_missing || std::filesystem::exists(path, error);
+    if (error || (reload && !load_coordinated(path)))
+        return false;
+    const std::lock_guard lock { mutex_ };
+    external_writer_generation_ = *generation;
+    return true;
+}
+
 bool JitArtifactStore::append_writeback_batch(
     const std::vector<std::shared_ptr<const BlockArtifact>>& batch)
     const noexcept
@@ -4110,30 +4107,13 @@ bool JitArtifactStore::append_writeback_batch(
             persistence_path_, ArtifactFileLock::Mode::Exclusive);
         if (!file_lock)
             return false;
-        const auto writer_generation = file_lock->generation();
-        if (!writer_generation)
+        if (!sync_writer_generation(persistence_path_, file_lock->generation(), false))
             return false;
-        std::uint64_t known_generation = 0;
-        {
-            const std::lock_guard lock { mutex_ };
-            known_generation = external_writer_generation_;
-        }
-        if (known_generation != *writer_generation) {
-            if (!load_coordinated(persistence_path_))
-                return false;
-            const std::lock_guard lock { mutex_ };
-            external_writer_generation_ = *writer_generation;
-        }
         if (writeback_cancel_requested_.load(std::memory_order_acquire)) {
             return false;
         }
-        const auto next_writer_generation = file_lock->begin_write();
-        if (!next_writer_generation)
+        if (!begin_coordinated_write(*file_lock, mutex_, external_writer_generation_))
             return false;
-        {
-            const std::lock_guard lock { mutex_ };
-            external_writer_generation_ = *next_writer_generation;
-        }
 
         std::vector<std::shared_ptr<const BlockArtifact>> artifacts;
         {
@@ -4179,140 +4159,130 @@ bool JitArtifactStore::append_writeback_batch(
         if (journal_size != 0U && !journal_indexed) {
             return save_full(persistence_path_);
         }
-        if (journal_size == 0U) {
-            const auto parent = append_path.parent_path();
-            if (!parent.empty()) {
-                std::error_code directory_error;
-                std::filesystem::create_directories(parent, directory_error);
-                if (directory_error)
-                    return false;
-            }
-            std::ofstream initialize { append_path,
-                std::ios::binary | std::ios::trunc };
-            if (!initialize)
-                return false;
-            initialize.write(artifact_append_magic_v3.data(),
-                static_cast<std::streamsize>(artifact_append_magic_v3.size()));
-            initialize.flush();
-            if (!initialize)
-                return false;
-            initialize.close();
-            journal_size = artifact_append_magic_v3.size();
-            const std::lock_guard lock { mutex_ };
-            disk_append_path_ = append_path;
-            disk_append_valid_bytes_ = journal_size;
-            disk_append_indexed_ = true;
-        } else {
-            std::error_code journal_error;
-            const auto actual_size =
-                std::filesystem::file_size(append_path, journal_error);
-            if (journal_error || actual_size < journal_size)
-                return false;
-            if (actual_size > journal_size) {
-                std::filesystem::resize_file(
-                    append_path, journal_size, journal_error);
-                if (journal_error)
-                    return false;
-            }
-        }
-
-        const auto segment_plan = prepare_indexed_segment(artifacts);
-        if (!segment_plan ||
-            journal_size > std::numeric_limits<std::uint64_t>::max() -
-                               segment_plan->segment_bytes) {
-            return false;
-        }
-        const auto append_bytes = segment_plan->segment_bytes;
-        const auto journal_end = journal_size + append_bytes;
-        const bool quota_exceeded =
-            journal_end > maximum_persistence_bytes ||
-            journal_end > configured_limit ||
-            base_size > configured_limit - journal_size ||
-            append_bytes > configured_limit - base_size - journal_size;
-        if (quota_exceeded)
-            return save_full(persistence_path_);
-        if (!has_storage_headroom(persistence_path_, limits_.minimum_free_bytes,
-                static_cast<std::uintmax_t>(append_bytes))) {
-            return false;
-        }
-
-        const auto written = append_indexed_segment(append_path, journal_size,
-            artifacts, *segment_plan, &writeback_cancel_requested_);
-        if (!written || written->end != journal_end ||
-            written->entries.size() != artifacts.size()) {
-            return false;
-        }
-        std::vector<DiskArtifactRecord> records;
-        records.reserve(artifacts.size());
-        for (std::size_t index = 0; index < artifacts.size(); ++index) {
-            const auto& entry = written->entries[index];
-            if (entry.key != artifacts[index]->key)
-                return false;
-            records.push_back(DiskArtifactRecord { entry.offset,
-                entry.serialized_bytes, true, entry.checksum, true, 0U });
-        }
-
-        const std::lock_guard lock { mutex_ };
-        disk_source_path_ = persistence_path_;
-        disk_append_path_ = append_path;
-        disk_append_valid_bytes_ = journal_end;
-        disk_append_indexed_ = true;
-        for (std::size_t index = 0; index < artifacts.size(); ++index) {
-            records[index].generation = next_disk_generation_locked();
-            records[index].translation_nanoseconds =
-                artifacts[index]->data.translation_nanoseconds;
-            const auto resident = artifacts_.find(artifacts[index]->key);
-            const auto pending =
-                pending_writebacks_.find(artifacts[index]->key);
-            if (resident != artifacts_.end()) {
-                records[index].benefit_generation =
-                    resident->second.benefit_generation;
-                records[index].benefit_hits = resident->second.benefit_hits;
-            }
-            if (pending != pending_writebacks_.end()) {
-                records[index].benefit_generation =
-                    std::max(records[index].benefit_generation,
-                        pending->second.benefit_generation);
-                records[index].benefit_hits = std::max(
-                    records[index].benefit_hits, pending->second.benefit_hits);
-            }
-            records[index].boot_working_set =
-                (resident != artifacts_.end() &&
-                    resident->second.boot_working_set) ||
-                (pending != pending_writebacks_.end() &&
-                    pending->second.boot_working_set);
-            const auto [disk, inserted] = disk_artifacts_.insert_or_assign(
-                artifacts[index]->key, records[index]);
-            static_cast<void>(inserted);
-            disk_order_.push_back(&disk->first);
-        }
-        return true;
+        const auto result = append_journal(persistence_path_, append_path,
+            base_size, configured_limit, journal_size, artifacts,
+            &writeback_cancel_requested_);
+        return result == AppendResult::NotApplicable
+            ? save_full(persistence_path_) : result == AppendResult::Saved;
     } catch (...) {
         return false;
     }
 }
 
+void JitArtifactStore::merge_disk_record_locked(
+    const JitArtifactKey& key, DiskArtifactRecord record) const
+{
+    const auto merge_benefit = [&record](const auto& source) {
+        record.benefit_generation =
+            std::max(record.benefit_generation, source.benefit_generation);
+        record.benefit_hits = std::max(record.benefit_hits, source.benefit_hits);
+        record.boot_working_set |= source.boot_working_set;
+    };
+    if (const auto resident = artifacts_.find(key); resident != artifacts_.end())
+        merge_benefit(resident->second);
+    if (const auto pending = pending_writebacks_.find(key);
+        pending != pending_writebacks_.end())
+        merge_benefit(pending->second);
+    record.generation = next_disk_generation_locked();
+    const auto [disk, inserted] = disk_artifacts_.insert_or_assign(key, record);
+    if (inserted) {
+        try {
+            disk_order_.push_back(&disk->first);
+        } catch (const std::bad_alloc&) {
+            disk_artifacts_.erase(disk);
+            throw;
+        }
+    }
+}
+
+JitArtifactStore::AppendResult JitArtifactStore::append_journal(
+    const std::filesystem::path& path, const std::filesystem::path& append_path,
+    std::uint64_t base_size, std::uint64_t configured_limit,
+    std::uint64_t journal_size,
+    const std::vector<std::shared_ptr<const BlockArtifact>>& artifacts,
+    const std::atomic<bool>* cancel) const
+{
+    const bool initialize = journal_size == 0U;
+    if (initialize) {
+        journal_size = artifact_append_magic_v3.size();
+    } else {
+        std::error_code error;
+        const auto actual_size = std::filesystem::file_size(append_path, error);
+        if (error || actual_size < journal_size)
+            return AppendResult::Failed;
+        if (actual_size > journal_size) {
+            std::filesystem::resize_file(append_path, journal_size, error);
+            if (error)
+                return AppendResult::Failed;
+        }
+    }
+    if (journal_size > configured_limit)
+        return AppendResult::Failed;
+    const auto plan = prepare_indexed_segment(artifacts);
+    if (!plan || journal_size > std::numeric_limits<std::uint64_t>::max() -
+                                    plan->segment_bytes)
+        return AppendResult::Failed;
+    const auto end = journal_size + plan->segment_bytes;
+    if (end > configured_limit || base_size > configured_limit - end)
+        return AppendResult::NotApplicable;
+    if (!has_storage_headroom(path, limits_.minimum_free_bytes, plan->segment_bytes))
+        return AppendResult::Failed;
+
+    const auto written = append_indexed_segment(
+        append_path, journal_size, artifacts, *plan, initialize, cancel);
+    if (!written || written->end != end ||
+        written->entries.size() != artifacts.size())
+        return AppendResult::Failed;
+    for (std::size_t index = 0; index < artifacts.size(); ++index) {
+        if (written->entries[index].key != artifacts[index]->key)
+            return AppendResult::Failed;
+    }
+
+    const std::lock_guard lock { mutex_ };
+    // The worker retires its batch after success when updating writeback
+    // statistics. Synchronous saves retire their own entries here.
+    const bool background = cancel != nullptr;
+    if (!background && disk_source_path_ != path)
+        return AppendResult::NotApplicable;
+    disk_source_path_ = path;
+    disk_append_path_ = append_path;
+    // The segment is committed. A later allocation failure must not let the
+    // next writer truncate records already merged from this segment.
+    disk_append_valid_bytes_ = end;
+    disk_append_indexed_ = true;
+    for (std::size_t index = 0; index < artifacts.size(); ++index) {
+        const auto& entry = written->entries[index];
+        DiskArtifactRecord record { entry.offset, entry.serialized_bytes,
+            true, entry.checksum, true };
+        record.translation_nanoseconds =
+            artifacts[index]->data.translation_nanoseconds;
+        merge_disk_record_locked(entry.key, record);
+        if (!background)
+            retire_writeback_locked(entry.key);
+    }
+    return AppendResult::Saved;
+}
+
 bool JitArtifactStore::compaction_needed() const noexcept
 {
+    if (!limits_.persistence_enabled || limits_.compaction_bytes == 0U)
+        return false;
+    std::filesystem::path append_path;
     try {
-        if (!limits_.persistence_enabled || limits_.compaction_bytes == 0U) {
+        const std::lock_guard lock { mutex_ };
+        const auto& path = persistence_path_.empty() ? disk_source_path_
+                                                     : persistence_path_;
+        if (path.empty())
             return false;
-        }
-        std::filesystem::path disk_path;
-        {
-            const std::lock_guard lock { mutex_ };
-            disk_path = !persistence_path_.empty() ? persistence_path_
-                                                   : disk_source_path_;
-        }
-        if (disk_path.empty())
-            return false;
-        std::error_code error;
-        const auto append_bytes =
-            std::filesystem::file_size(append_path_for(disk_path), error);
-        return !error && append_bytes >= limits_.compaction_bytes;
-    } catch (...) {
+        append_path = append_path_for(path);
+    } catch (const std::bad_alloc&) {
+        return false;
+    } catch (const std::system_error&) {
         return false;
     }
+    std::error_code error;
+    const auto append_bytes = std::filesystem::file_size(append_path, error);
+    return !error && append_bytes >= limits_.compaction_bytes;
 }
 
 bool JitArtifactStore::compact() const noexcept
@@ -4411,22 +4381,8 @@ JitArtifactCompactionResult JitArtifactStore::compact_with_result(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - lock_started)
                     .count());
-            const auto writer_generation = file_lock->generation();
-            if (!writer_generation)
+            if (!sync_writer_generation(disk_path, file_lock->generation(), false))
                 return failed();
-            std::uint64_t known_generation = 0;
-            {
-                const std::lock_guard lock { mutex_ };
-                known_generation = external_writer_generation_;
-            }
-            if (known_generation != *writer_generation) {
-                if (cancelled())
-                    return finish();
-                if (!load_coordinated(disk_path))
-                    return failed();
-                const std::lock_guard lock { mutex_ };
-                external_writer_generation_ = *writer_generation;
-            }
             std::error_code error;
             const auto append_bytes =
                 std::filesystem::file_size(append_path_for(disk_path), error);
@@ -4436,13 +4392,8 @@ JitArtifactCompactionResult JitArtifactStore::compact_with_result(
             }
             if (cancelled())
                 return finish();
-            const auto next_writer_generation = file_lock->begin_write();
-            if (!next_writer_generation)
+            if (!begin_coordinated_write(*file_lock, mutex_, external_writer_generation_))
                 return failed();
-            {
-                const std::lock_guard lock { mutex_ };
-                external_writer_generation_ = *next_writer_generation;
-            }
             const auto save_started = std::chrono::steady_clock::now();
             if (!save_full(disk_path, cancellation_check, &result)) {
                 result.save_nanoseconds = static_cast<std::uint64_t>(
@@ -4671,17 +4622,12 @@ bool JitArtifactStore::load_coordinated(
                 background_prepared_.contains(key)) {
                 continue;
             }
-            background_prepare_pending_.emplace(
-                key, JitArtifactRetention::BootWorkingSet);
-            background_prepare_queue_.push_back(key);
+            if (!queue_background_prepare_locked(
+                    key, JitArtifactRetention::BootWorkingSet))
+                break;
             ++stats_.background_prepare_requests;
             ++stats_.hotset_selected;
         }
-        stats_.background_prepare_queue_entries =
-            background_prepare_pending_.size();
-        stats_.background_prepare_queue_peak_entries =
-            std::max(stats_.background_prepare_queue_peak_entries,
-                stats_.background_prepare_queue_entries);
         publication_generation_.fetch_add(1U, std::memory_order_release);
         writeback_condition_.notify_one();
         return true;
@@ -4722,16 +4668,17 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
             return AppendResult::Failed;
 
         const auto append_path = append_path_for(path);
-        auto journal = scan_artifact_journal(append_path);
-        std::vector<std::pair<const JitArtifactKey*,
-            std::shared_ptr<const BlockArtifact>>>
-            new_artifacts;
+        const auto journal = scan_artifact_journal(append_path);
+        std::vector<std::shared_ptr<const BlockArtifact>> new_artifacts;
         {
             const std::lock_guard lock { mutex_ };
             if (disk_source_path_.empty() || disk_source_path_ != path) {
                 return AppendResult::NotApplicable;
             }
             if (journal.header_valid) {
+                disk_append_path_ = append_path;
+                disk_append_valid_bytes_ = journal.valid_bytes;
+                disk_append_indexed_ = journal.indexed;
                 for (const auto& entry : journal.entries) {
                     DiskArtifactRecord record { entry.offset,
                         entry.serialized_bytes, true, entry.checksum,
@@ -4757,39 +4704,9 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
                             record.boot_working_set =
                                 existing->second.boot_working_set;
                         }
-                        const auto resident = artifacts_.find(entry.key);
-                        const auto pending =
-                            pending_writebacks_.find(entry.key);
-                        if (resident != artifacts_.end()) {
-                            record.benefit_generation =
-                                std::max(record.benefit_generation,
-                                    resident->second.benefit_generation);
-                            record.benefit_hits = std::max(record.benefit_hits,
-                                resident->second.benefit_hits);
-                        }
-                        if (pending != pending_writebacks_.end()) {
-                            record.benefit_generation =
-                                std::max(record.benefit_generation,
-                                    pending->second.benefit_generation);
-                            record.benefit_hits = std::max(record.benefit_hits,
-                                pending->second.benefit_hits);
-                        }
-                        record.boot_working_set =
-                            record.boot_working_set ||
-                            (resident != artifacts_.end() &&
-                                resident->second.boot_working_set) ||
-                            (pending != pending_writebacks_.end() &&
-                                pending->second.boot_working_set);
-                        record.generation = next_disk_generation_locked();
-                        const auto [disk, inserted] =
-                            disk_artifacts_.insert_or_assign(entry.key, record);
-                        static_cast<void>(inserted);
-                        disk_order_.push_back(&disk->first);
+                        merge_disk_record_locked(entry.key, record);
                     }
                 }
-                disk_append_path_ = append_path;
-                disk_append_valid_bytes_ = journal.valid_bytes;
-                disk_append_indexed_ = journal.indexed;
                 if (!disk_artifacts_.empty())
                     portable_artifacts_available_.store(
                         true, std::memory_order_release);
@@ -4808,36 +4725,21 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
 
             new_artifacts.reserve(
                 artifacts_.size() + pending_writebacks_.size());
-            std::unordered_set<const JitArtifactKey*, JitArtifactKeyPointerHash,
-                JitArtifactKeyPointerEqual>
-                considered;
-            considered.reserve(artifacts_.size() + pending_writebacks_.size());
-            const auto consider = [&](const JitArtifactKey* key) {
-                if (!considered.insert(key).second)
-                    return;
-                if (disk_artifacts_.find(*key) != disk_artifacts_.end())
-                    return;
+            for (const auto& key : lru_) {
+                if (disk_artifacts_.contains(key))
+                    continue;
+                const auto resident = artifacts_.find(key);
+                if (!resident->second.artifact->data.native_only())
+                    new_artifacts.push_back(resident->second.artifact);
+            }
+            // Persisted writebacks were retired above. Prefer a portable
+            // resident payload when both queues contain the same key.
+            for (const auto* key : writeback_order_) {
                 const auto resident = artifacts_.find(*key);
-                if (resident != artifacts_.end() &&
-                    !resident->second.artifact->data.native_only()) {
-                    new_artifacts.emplace_back(&resident->second.artifact->key,
-                        resident->second.artifact);
-                    return;
-                }
-                const auto pending = pending_writebacks_.find(*key);
-                if (pending != pending_writebacks_.end()) {
-                    new_artifacts.emplace_back(&pending->second.artifact->key,
-                        pending->second.artifact);
-                }
-            };
-            for (const auto& key : lru_)
-                consider(key);
-            for (const auto& entry : artifacts_)
-                consider(entry.first);
-            for (const auto* key : writeback_order_)
-                consider(key);
-            for (const auto& entry : pending_writebacks_)
-                consider(entry.first);
+                if (resident == artifacts_.end() ||
+                    resident->second.artifact->data.native_only())
+                    new_artifacts.push_back(pending_writebacks_.at(key).artifact);
+            }
             if (new_artifacts.size() > maximum_artifacts ||
                 disk_artifacts_.size() >
                     maximum_artifacts -
@@ -4906,125 +4808,10 @@ JitArtifactStore::AppendResult JitArtifactStore::append_new_artifacts(
         if (!prepare_portable_persistence())
             return AppendResult::Failed;
 
-        if (!journal.header_valid) {
-            const auto parent = append_path.parent_path();
-            if (!parent.empty()) {
-                std::error_code directory_error;
-                std::filesystem::create_directories(parent, directory_error);
-                if (directory_error)
-                    return AppendResult::Failed;
-            }
-            std::ofstream initialize { append_path,
-                std::ios::binary | std::ios::trunc };
-            if (!initialize)
-                return AppendResult::Failed;
-            initialize.write(artifact_append_magic_v3.data(),
-                static_cast<std::streamsize>(artifact_append_magic_v3.size()));
-            initialize.flush();
-            if (!initialize)
-                return AppendResult::Failed;
-            initialize.close();
-            journal = scan_artifact_journal(append_path);
-            if (!journal.header_valid || !journal.indexed) {
-                return AppendResult::Failed;
-            }
-        }
-        if (journal.valid_bytes < journal.file_size) {
-            std::error_code truncate_error;
-            std::filesystem::resize_file(
-                append_path, journal.valid_bytes, truncate_error);
-            if (truncate_error)
-                return AppendResult::Failed;
-            journal.file_size = journal.valid_bytes;
-        }
-        if (journal.file_size > maximum_persistence_bytes ||
-            journal.file_size > configured_limit) {
-            return AppendResult::Failed;
-        }
-        std::vector<std::shared_ptr<const BlockArtifact>> artifacts;
-        artifacts.reserve(new_artifacts.size());
-        for (const auto& entry : new_artifacts) {
-            artifacts.push_back(entry.second);
-        }
-        const auto segment_plan = prepare_indexed_segment(artifacts);
-        if (!segment_plan ||
-            journal.file_size > std::numeric_limits<std::uint64_t>::max() -
-                                    segment_plan->segment_bytes) {
-            return AppendResult::Failed;
-        }
-        const auto append_bytes = segment_plan->segment_bytes;
-        const auto journal_end = journal.file_size + append_bytes;
-        if (journal_end > maximum_persistence_bytes ||
-            journal_end > configured_limit ||
-            base_size > configured_limit - journal.file_size ||
-            append_bytes > configured_limit - base_size - journal.file_size) {
-            return AppendResult::NotApplicable;
-        }
-        if (!has_storage_headroom(path, limits_.minimum_free_bytes,
-                static_cast<std::uintmax_t>(append_bytes))) {
-            return AppendResult::Failed;
-        }
-
-        const auto written = append_indexed_segment(
-            append_path, journal.file_size, artifacts, *segment_plan);
-        if (!written || written->end != journal_end ||
-            written->entries.size() != new_artifacts.size()) {
-            return AppendResult::Failed;
-        }
-        std::vector<DiskArtifactRecord> output_records;
-        output_records.reserve(new_artifacts.size());
-        for (std::size_t index = 0; index < new_artifacts.size(); ++index) {
-            const auto& entry = written->entries[index];
-            if (entry.key != *new_artifacts[index].first) {
-                return AppendResult::Failed;
-            }
-            output_records.push_back(DiskArtifactRecord { entry.offset,
-                entry.serialized_bytes, true, entry.checksum, true, 0U });
-        }
-
-        {
-            const std::lock_guard lock { mutex_ };
-            if (disk_source_path_.empty() || disk_source_path_ != path) {
-                return AppendResult::NotApplicable;
-            }
-            disk_append_path_ = append_path;
-            for (std::size_t index = 0; index < new_artifacts.size(); ++index) {
-                const auto& key = *new_artifacts[index].first;
-                output_records[index].generation =
-                    next_disk_generation_locked();
-                output_records[index].translation_nanoseconds =
-                    new_artifacts[index].second->data.translation_nanoseconds;
-                const auto resident = artifacts_.find(key);
-                const auto pending = pending_writebacks_.find(key);
-                if (resident != artifacts_.end()) {
-                    output_records[index].benefit_generation =
-                        resident->second.benefit_generation;
-                    output_records[index].benefit_hits =
-                        resident->second.benefit_hits;
-                }
-                if (pending != pending_writebacks_.end()) {
-                    output_records[index].benefit_generation =
-                        std::max(output_records[index].benefit_generation,
-                            pending->second.benefit_generation);
-                    output_records[index].benefit_hits =
-                        std::max(output_records[index].benefit_hits,
-                            pending->second.benefit_hits);
-                }
-                output_records[index].boot_working_set =
-                    (resident != artifacts_.end() &&
-                        resident->second.boot_working_set) ||
-                    (pending != pending_writebacks_.end() &&
-                        pending->second.boot_working_set);
-                const auto [disk, inserted] = disk_artifacts_.insert_or_assign(
-                    key, output_records[index]);
-                static_cast<void>(inserted);
-                disk_order_.push_back(&disk->first);
-                retire_writeback_locked(key);
-            }
-            disk_append_valid_bytes_ = journal_end;
-            disk_append_indexed_ = true;
-        }
-        return publish_hotset_if_dirty();
+        const auto result = append_journal(path, append_path, base_size,
+            configured_limit, journal.header_valid ? journal.valid_bytes : 0U,
+            new_artifacts, nullptr);
+        return result == AppendResult::Saved ? publish_hotset_if_dirty() : result;
     } catch (...) {
         return AppendResult::Failed;
     }
@@ -5046,32 +4833,10 @@ bool JitArtifactStore::save(const std::filesystem::path& path) const noexcept
         ArtifactFileLock::acquire(path, ArtifactFileLock::Mode::Exclusive);
     if (!file_lock)
         return false;
-    const auto writer_generation = file_lock->generation();
-    if (!writer_generation)
+    if (!sync_writer_generation(path, file_lock->generation(), true))
         return false;
-    bool tracks_path = false;
-    std::uint64_t known_generation = 0;
-    {
-        const std::lock_guard lock { mutex_ };
-        tracks_path = persistence_path_ == path || disk_source_path_ == path;
-        known_generation = external_writer_generation_;
-    }
-    if (tracks_path && known_generation != *writer_generation) {
-        std::error_code exists_error;
-        const auto cache_exists = std::filesystem::exists(path, exists_error);
-        if (exists_error || (cache_exists && !load_coordinated(path))) {
-            return false;
-        }
-        const std::lock_guard lock { mutex_ };
-        external_writer_generation_ = *writer_generation;
-    }
-    const auto next_writer_generation = file_lock->begin_write();
-    if (!next_writer_generation)
+    if (!begin_coordinated_write(*file_lock, mutex_, external_writer_generation_))
         return false;
-    {
-        const std::lock_guard lock { mutex_ };
-        external_writer_generation_ = *next_writer_generation;
-    }
     const auto append_result = append_new_artifacts(path);
     if (append_result == AppendResult::Saved)
         return true;
@@ -5095,40 +4860,20 @@ bool JitArtifactStore::finalize() const noexcept
         if (!limits_.persistence_enabled || persistence_path_.empty()) {
             return finish(true);
         }
-        const auto path = persistence_path_;
+        const auto& path = persistence_path_;
         const std::lock_guard persistence_lock { persistence_mutex_ };
         auto file_lock =
             ArtifactFileLock::acquire(path, ArtifactFileLock::Mode::Exclusive);
         if (!file_lock)
             return finish(false);
-        const auto writer_generation = file_lock->generation();
-        if (!writer_generation)
+        if (!sync_writer_generation(path, file_lock->generation(), true))
             return finish(false);
-        std::uint64_t known_generation = 0;
-        {
-            const std::lock_guard lock { mutex_ };
-            known_generation = external_writer_generation_;
-        }
-        if (known_generation != *writer_generation) {
-            std::error_code exists_error;
-            const auto cache_exists =
-                std::filesystem::exists(path, exists_error);
-            if (exists_error || (cache_exists && !load_coordinated(path))) {
-                return finish(false);
-            }
-            const std::lock_guard lock { mutex_ };
-            external_writer_generation_ = *writer_generation;
-        }
-        const auto next_writer_generation = file_lock->begin_write();
-        if (!next_writer_generation)
+        if (!begin_coordinated_write(*file_lock, mutex_, external_writer_generation_))
             return finish(false);
-        {
-            const std::lock_guard lock { mutex_ };
-            external_writer_generation_ = *next_writer_generation;
-        }
         return finish(save_full(path));
-    } catch (...) {
-        return finish(false);
+    } catch (const std::system_error&) {
+        // A lock failed. Do not try to reacquire it to update statistics.
+        return false;
     }
 }
 
@@ -5972,12 +5717,6 @@ void ExecutionContext::link(std::size_t cell, std::uint64_t target_token)
 }
 
 void ExecutionContext::unlink(std::size_t cell) { link(cell, 0); }
-
-std::uint64_t ExecutionContext::linked_target(std::size_t cell) const
-{
-    const std::lock_guard lock { mutex_ };
-    return link_cells_.at(cell)->target_token.load(std::memory_order_acquire);
-}
 
 std::atomic<std::uint64_t>* ExecutionContext::link_cell_address(
     std::size_t cell) const

@@ -184,12 +184,6 @@ std::size_t JitCodeCacheGovernor::total_budget() const noexcept
     return total_budget_;
 }
 
-std::size_t JitCodeCacheGovernor::total_mapped() const noexcept
-{
-    std::lock_guard lock { mutex_ };
-    return mapped_bytes_total_;
-}
-
 std::size_t JitCodeCacheGovernor::total_actual() const noexcept
 {
     std::lock_guard lock { mutex_ };

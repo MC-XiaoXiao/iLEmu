@@ -8,30 +8,33 @@
 
 .equ data_page_offset, 4096
 .equ owner_tls, 0
-.equ active_blend, 4
+.equ active_simple_blend, 4
 .equ blend_feature, 8
-.equ first_blend, 12
-.equ second_blend, 32
+.equ first_simple_blend, 12
+.equ second_simple_blend, 32
 .equ blend_complex, 16
-.equ owner_stack_page, 52
-.equ active_source, 56
-.equ first_source, 60
-.equ second_source, 76
-.equ active_destination, 92
-.equ first_destination, 96
-.equ second_destination, 112
-.equ active_scale, 128
-.equ first_scale, 132
-.equ second_scale, 140
-.equ active_rotation, 148
-.equ first_rotation, 152
-.equ second_rotation, 156
-.equ active_scissor, 160
-.equ rotation_feature, 161
-.equ first_scissor, 164
-.equ second_scissor, 180
-.equ publication_busy, 196
-.equ validated_handles, 200
+.equ active_complex_blend, 52
+.equ first_complex_blend, 56
+.equ second_complex_blend, 76
+.equ owner_stack_page, 96
+.equ active_source, 100
+.equ first_source, 104
+.equ second_source, 120
+.equ active_destination, 136
+.equ first_destination, 140
+.equ second_destination, 156
+.equ active_scale, 172
+.equ first_scale, 176
+.equ second_scale, 184
+.equ active_rotation, 192
+.equ first_rotation, 196
+.equ second_rotation, 200
+.equ active_scissor, 204
+.equ rotation_feature, 205
+.equ first_scissor, 208
+.equ second_scissor, 224
+.equ publication_busy, 240
+.equ validated_handles, 244
 
 /* Keep these argument masks and the feature word in sync with mbx2d_abi.hpp. */
 .equ feature_blend, 0x10000000
@@ -95,9 +98,12 @@
     str ip, [r4, #publication_busy]
 .endm
 
-.macro select_inactive_slot active, first, second
+.macro select_inactive_slot active, first, second, mask=0
     /* Both offsets are fixed even when the active index has an invalid value. */
     ldr ip, [r4, #\active]
+.if \mask
+    and ip, ip, #\mask
+.endif
     cmp ip, #1
     addeq r5, r4, #\second
     addne r5, r4, #\first
@@ -126,14 +132,24 @@ mbx_guest_blend_simple:
 .Lsimple_arguments_valid:
     load_owned_data .Lsimple_restore_fallback
     begin_publication .Lsimple_restore_fallback
-    select_inactive_slot active_blend, first_blend, second_blend
+    and ip, r0, #simple_source_factor_mask
+    cmp ip, #simple_source_factor_mask
+    beq .Lsimple_select_complex
+    select_inactive_slot active_simple_blend, first_simple_blend, second_simple_blend, 3
 
     and r3, r2, #0xff
     mov r2, #0
     stmia r5, {r0-r3}
     str r2, [r5, #blend_complex]
     /* Publish only after the new slot has been completely written. */
-    str ip, [r4, #active_blend]
+    str ip, [r4, #active_simple_blend]
+    end_publication
+    return_success
+.Lsimple_select_complex:
+    /* Select without changing either equation's stored parameters. */
+    ldr ip, [r4, #active_simple_blend]
+    orr ip, ip, #4
+    str ip, [r4, #active_simple_blend]
     end_publication
     return_success
 .Lsimple_restore_fallback:
@@ -152,13 +168,13 @@ mbx_guest_blend_complex:
     beq .Lcomplex_fallback
     load_owned_data .Lcomplex_restore_fallback
     begin_publication .Lcomplex_restore_fallback
-    select_inactive_slot active_blend, first_blend, second_blend
+    select_inactive_slot active_complex_blend, first_complex_blend, second_complex_blend
 
     and r3, r3, #0xff
     stmia r5, {r0-r3}
     mov r0, #1
     str r0, [r5, #blend_complex]
-    str ip, [r4, #active_blend]
+    str ip, [r4, #active_complex_blend]
     end_publication
     return_success
 .Lcomplex_restore_fallback:

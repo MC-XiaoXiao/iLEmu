@@ -37,6 +37,7 @@ enum class LiveControlCommandKind {
     PerfBegin,
     PerfEnd,
     Status,
+    Camera,
     Sensor,
     Processes,
     Threads,

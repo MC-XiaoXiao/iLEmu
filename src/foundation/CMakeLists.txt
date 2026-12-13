@@ -91,6 +91,7 @@ add_library(ilemu_foundation STATIC
     process_loader.cpp
     rootfs_path_resolver.cpp
     scene_coordinator.cpp
+    camera_input.cpp
     sensor_input.cpp
     unicode_search_hle.cpp
     userland_hle_pending.cpp

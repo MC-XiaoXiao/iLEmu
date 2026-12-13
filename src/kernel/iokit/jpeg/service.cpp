@@ -23,8 +23,10 @@
 namespace ilemu::kernel_iokit::jpeg {
 namespace {
 
-    constexpr std::size_t decode_request_size = 0x24U;
-    constexpr std::size_t encode_request_size = 0x28U;
+    // The base encode ABI ends at height. The extended layout appends
+    // a packed YUV format word. Replies mirror the caller's layout.
+    constexpr std::size_t base_request_size = 0x24U;
+    constexpr std::size_t extended_request_size = 0x28U;
     constexpr std::size_t source_surface_offset = 4U;
     constexpr std::size_t source_size_offset = 8U;
     constexpr std::size_t destination_surface_offset = 16U;
@@ -112,7 +114,7 @@ namespace {
         if (!surfaces.write_argb(memory, target->id, *pixels))
             return { iokit_abi::bad_argument, { } };
         return { iokit_abi::success,
-            std::vector<std::byte>(decode_request_size) };
+            std::vector<std::byte>(base_request_size) };
     }
 
     bool owns_jpeg_connection_locked(const KernelSharedState& state,
@@ -181,17 +183,21 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     }
     if (method != Selector::EncodeSurface && method != Selector::DecodeSurface)
         return MethodResult { iokit_abi::unsupported, { } };
-    const auto size = method == Selector::DecodeSurface ? decode_request_size
-                                                        : encode_request_size;
-    if (!surfaces || inband_input.size() != size ||
-        inband_output_capacity < size || read_word(inband_input, 0U) != 0U ||
-        read_word(inband_input, 12U) != 0U)
-        return MethodResult { iokit_abi::bad_argument, { } };
-    if (method == Selector::DecodeSurface)
-        return decode_surface(memory, *surfaces, inband_input);
-    if (!supports_packed_yuv422(read_word(inband_input, format_offset))) {
+    const auto request_size = inband_input.size();
+    if (surfaces == nullptr ||
+        (request_size != base_request_size &&
+            (method != Selector::EncodeSurface ||
+                request_size != extended_request_size)) ||
+        inband_output_capacity < request_size ||
+        read_word(inband_input, 0U) != 0U ||
+        read_word(inband_input, 12U) != 0U ||
+        (request_size == extended_request_size &&
+            !supports_packed_yuv422(read_word(inband_input, format_offset)))) {
         return MethodResult { iokit_abi::bad_argument, { } };
     }
+
+    if (method == Selector::DecodeSurface)
+        return decode_surface(memory, *surfaces, inband_input);
 
     const auto source_id = read_word(inband_input, source_surface_offset);
     const auto destination_id =
@@ -206,6 +212,8 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     const auto expected_source_size =
         static_cast<std::uint64_t>(width) * height * 2U;
     if (!source || !destination || width == 0U || height == 0U ||
+        (request_size == base_request_size &&
+            !surface_is_yuv422(source->pixel_format)) ||
         source->width != width || source->height != height ||
         expected_source_size > source_size ||
         source_size > source->allocation_size ||
@@ -224,7 +232,7 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
         return MethodResult { iokit_abi::no_memory, { } };
     }
 
-    std::vector<std::byte> output(encode_request_size);
+    std::vector<std::byte> output(request_size);
     write_word(output, encoded_size_offset,
         static_cast<std::uint32_t>(encoded->size()));
     return MethodResult { iokit_abi::success, std::move(output) };

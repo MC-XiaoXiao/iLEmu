@@ -11,10 +11,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -309,7 +309,7 @@ namespace {
             plist_t service = nullptr;
             plist_dict_next_item(services, iterator, &key, &service);
             if (service == nullptr) {
-                std::free(key);
+                plist_mem_free(key);
                 break;
             }
             const auto interface =
@@ -328,12 +328,12 @@ namespace {
                     .managed = bool_value(plist_dict_get_item(
                         service, managed_service_key.data())),
                 });
-                std::free(key);
+                plist_mem_free(key);
                 continue;
             }
-            std::free(key);
+            plist_mem_free(key);
         }
-        std::free(iterator);
+        plist_mem_free(iterator);
         return result;
     }
 
@@ -378,7 +378,7 @@ namespace {
             char* key = nullptr;
             plist_t set = nullptr;
             plist_dict_next_item(sets, iterator, &key, &set);
-            std::free(key);
+            plist_mem_free(key);
             if (set == nullptr)
                 break;
             if (plist_get_node_type(set) != PLIST_DICT)
@@ -408,7 +408,7 @@ namespace {
                 changed = true;
             }
         }
-        std::free(iterator);
+        plist_mem_free(iterator);
     }
 
     void write_plist_atomically(
@@ -419,9 +419,11 @@ namespace {
         const auto error = format == PLIST_FORMAT_BINARY
                                ? plist_to_bin(root, &serialized, &length)
                                : plist_to_xml(root, &serialized, &length);
+        const std::unique_ptr<char, decltype(&plist_mem_free)> owner {
+            serialized, plist_mem_free
+        };
         if (error != PLIST_ERR_SUCCESS || serialized == nullptr ||
             length == 0) {
-            std::free(serialized);
             throw std::runtime_error {
                 "could not serialize network preferences"
             };
@@ -435,13 +437,11 @@ namespace {
                 std::ios::binary | std::ios::trunc };
             if (!output || !output.write(serialized,
                                static_cast<std::streamsize>(length))) {
-                std::free(serialized);
                 throw std::runtime_error {
                     "could not write network preferences: " + temporary.string()
                 };
             }
         }
-        std::free(serialized);
         std::filesystem::rename(temporary, path);
     }
 
@@ -476,11 +476,16 @@ namespace {
         // uninitialized serialized-data response. Add only the default for a
         // missing key; an explicit guest value remains guest-owned.
         bool changed = false;
-        if (plist_dict_get_item(root.get(), "WAPIEnabled") == nullptr)
-            ensure_bool(root.get(), "WAPIEnabled", false, changed);
-        if (plist_dict_get_item(root.get(), "Custom network settings") == nullptr)
-            static_cast<void>(ensure_dictionary(
-                root.get(), "Custom network settings", changed));
+        if (plist_dict_get_item(root.get(), "WAPIEnabled") == nullptr) {
+            plist_dict_set_item(root.get(), "WAPIEnabled", plist_new_bool(0));
+            changed = true;
+        }
+        if (plist_dict_get_item(root.get(), "Custom network settings") ==
+            nullptr) {
+            plist_dict_set_item(
+                root.get(), "Custom network settings", plist_new_dict());
+            changed = true;
+        }
 
         // Keep the migration marker outside firmware-owned preferences:
         // forgetting the last network may remove the known-networks key.
@@ -515,10 +520,16 @@ namespace {
                 plist_array_append_item(known, network);
                 changed = true;
             }
-            if (plist_dict_get_item(root.get(), "JoinMode") == nullptr)
-                ensure_string(root.get(), "JoinMode", "Automatic", changed);
-            if (plist_dict_get_item(root.get(), "AllowEnable") == nullptr)
-                ensure_bool(root.get(), "AllowEnable", true, changed);
+            if (plist_dict_get_item(root.get(), "JoinMode") == nullptr) {
+                plist_dict_set_item(
+                    root.get(), "JoinMode", plist_new_string("Automatic"));
+                changed = true;
+            }
+            if (plist_dict_get_item(root.get(), "AllowEnable") == nullptr) {
+                plist_dict_set_item(
+                    root.get(), "AllowEnable", plist_new_bool(1));
+                changed = true;
+            }
         }
         if (changed)
             write_plist_atomically(path, root.get(), format);

@@ -12,7 +12,6 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.CollapsingToolbarLayout
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.floatingactionbutton.FloatingActionButton
-import com.xxiao.ilemu.BuildConfig
 import com.xxiao.ilemu.R
 
 /** Top-level destinations retain their views and scroll position while switching. */
@@ -20,7 +19,7 @@ internal class MainNavigation(activity: AppCompatActivity, addContainer: () -> U
     private data class Destination(val root: View, val content: LinearLayout)
     private val ui = ScreenUi(activity)
     private val root = activity.layoutInflater.inflate(R.layout.activity_main, activity.findViewById<ViewGroup>(android.R.id.content), false)
-    private val library = destination(activity, activity.getString(R.string.app_name), R.id.library_app_bar, R.id.library_scroll, ui.dp(88))
+    private val library = destination(activity, activity.getString(R.string.navigation_emulators), R.id.library_app_bar, R.id.library_scroll, ui.dp(88))
     private var settings: Destination? = null
     private val navigation = root.findViewById<BottomNavigationView>(R.id.main_navigation)
     private var selected = R.id.navigation_emulators
@@ -48,7 +47,6 @@ internal class MainNavigation(activity: AppCompatActivity, addContainer: () -> U
     init {
         val pages = root.findViewById<FrameLayout>(R.id.main_pages)
         pages.addView(library.root)
-        libraryContent.addView(ui.text("版本 ${BuildConfig.VERSION_NAME}", ScreenUi.Type.BODY, true))
         val fab = activity.layoutInflater.inflate(R.layout.add_container_fab, library.root as ViewGroup, false) as FloatingActionButton
         fab.setOnClickListener { addContainer() }
         library.root.addView(fab)

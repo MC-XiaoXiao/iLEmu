@@ -594,6 +594,8 @@ struct KernelSharedState {
     diagnostic_snapshot::Microstackshots microstackshots;
     HidEventQueue hid_event_queue;
     std::shared_ptr<SensorInput> sensors;
+    std::shared_ptr<class CameraInput> camera_input;
+    CameraHardwareProfile camera_profile { };
     CompassDevice compass;
     DarwinKernelIdentity darwin_kernel_identity;
     DarwinVersion darwin_version;
@@ -1102,6 +1104,8 @@ struct KernelSharedState {
         std::uint32_t registration_reference { };
         std::uint64_t capture_sequence { };
         std::optional<std::uint64_t> next_capture_deadline;
+        std::optional<std::uint64_t> warmup_deadline;
+        std::shared_ptr<class CameraStreamLease> stream { };
     };
     struct IOKitCameraCaptureRequest {
         std::uint32_t connection_object { };
@@ -1109,6 +1113,7 @@ struct KernelSharedState {
         std::uint32_t refcon { };
         std::uint32_t pixel_buffer { };
         std::uint32_t surface_id { };
+        std::uint32_t capture_options { };
         std::uint64_t sequence { };
         std::uint64_t deadline { };
     };

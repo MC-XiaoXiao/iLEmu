@@ -2,12 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include "foundation/cpu.hpp"
 #include "kernel/opengles_hle.hpp"
 
 #include "surface_guest_import.hpp"
 
 #include "graphics/surface_store.hpp"
 
+#include <new>
 #include <utility>
 
 namespace ilemu {
@@ -47,14 +49,15 @@ try {
                         surface_store_->host_surface(backing.id))
                     state.backing_cpu_generation = surface->cpu_generation();
                 publish_created_surface(resumed, std::move(state));
-            } catch (...) {
+            } catch (const std::bad_alloc&) {
                 lease->consume();
                 publish_created_surface(resumed, std::nullopt);
             }
         },
         lease);
-} catch (...) {
-    if (sync_lease_)
+} catch (const std::bad_alloc&) {
+    if (sync_lease_ && sync_lease_->owner == call.cpu().processor_id() &&
+        !sync_lease_->consumed)
         sync_lease_->cancelled = true;
     publish_created_surface(call, std::nullopt);
 }
@@ -169,14 +172,15 @@ try {
                                             owner == renderer_owner_ &&
                                             binding_live(binding));
                     });
-            } catch (...) {
+            } catch (const std::bad_alloc&) {
                 lease->consume();
                 completed(resumed, false);
             }
         },
         lease);
-} catch (...) {
-    if (sync_lease_)
+} catch (const std::bad_alloc&) {
+    if (sync_lease_ && sync_lease_->owner == call.cpu().processor_id() &&
+        !sync_lease_->consumed)
         sync_lease_->cancelled = true;
     completed(call, false);
 }

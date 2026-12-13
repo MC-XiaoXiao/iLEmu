@@ -15,8 +15,13 @@ namespace {
         std::uint32_t handle, pitch, format, flags;
     };
     struct GuestState {
-        std::uint32_t owner_tls, active_blend, blend_feature;
-        GuestBlend blend[2];
+        std::uint32_t owner_tls, active_simple_blend, blend_feature;
+        // The simple publication combines its slot index (bits 0/1) and
+        // complex selection (bit 2). Selecting complex retains the last simple
+        // parameters, even when no host snapshot occurred between setters.
+        GuestBlend simple_blend[2];
+        std::uint32_t active_complex_blend;
+        GuestBlend complex_blend[2];
         std::uint32_t owner_stack_page, active_source;
         GuestBinding source[2];
         std::uint32_t active_destination;
@@ -29,17 +34,27 @@ namespace {
         std::int32_t scissor[2][4];
         std::uint32_t publication_busy;
     };
-    static_assert(offsetof(GuestState, owner_stack_page) == 52 &&
-                  offsetof(GuestState, blend) == 12);
+    static_assert(sizeof(GuestBlend) == 20 &&
+                  offsetof(GuestBlend, complex) == 16 && sizeof(GuestBinding) == 16);
     constexpr std::uint32_t cached_handles = 256;
-    static_assert(offsetof(GuestState, source) == 60 &&
-                  offsetof(GuestState, destination) == 96 &&
-                  offsetof(GuestState, scale) == 132 &&
-                  offsetof(GuestState, rotation) == 152 &&
-                  offsetof(GuestState, active_scissor) == 160 &&
-                  offsetof(GuestState, rotation_feature) == 161 &&
-                  offsetof(GuestState, scissor) == 164 &&
-                  offsetof(GuestState, publication_busy) == 196 && sizeof(GuestState) == 200);
+    static_assert(offsetof(GuestState, active_simple_blend) == 4 &&
+                  offsetof(GuestState, blend_feature) == 8 &&
+                  offsetof(GuestState, simple_blend) == 12 &&
+                  offsetof(GuestState, active_complex_blend) == 52 &&
+                  offsetof(GuestState, complex_blend) == 56 &&
+                  offsetof(GuestState, owner_stack_page) == 96 &&
+                  offsetof(GuestState, active_source) == 100 &&
+                  offsetof(GuestState, source) == 104 &&
+                  offsetof(GuestState, active_destination) == 136 &&
+                  offsetof(GuestState, destination) == 140 &&
+                  offsetof(GuestState, active_scale) == 172 &&
+                  offsetof(GuestState, scale) == 176 &&
+                  offsetof(GuestState, active_rotation) == 192 &&
+                  offsetof(GuestState, rotation) == 196 &&
+                  offsetof(GuestState, active_scissor) == 204 &&
+                  offsetof(GuestState, rotation_feature) == 205 &&
+                  offsetof(GuestState, scissor) == 208 &&
+                  offsetof(GuestState, publication_busy) == 240 && sizeof(GuestState) == 244);
     static_assert(AddressSpace::page_size == 4096 &&
                   sizeof(GuestState) + cached_handles * 4 <= AddressSpace::page_size);
 
@@ -158,17 +173,34 @@ bool Mbx2dHle::GuestFrontend::snapshot(
         bind_destination();
         return true;
     }
-    if (guest.active_blend > 2 || guest.blend_feature > 2 || guest.active_source > 2 ||
+    const auto simple_slot = guest.active_simple_blend & 3U;
+    if (guest.active_simple_blend > 6 || simple_slot > 2 ||
+        guest.active_complex_blend > 2 || guest.blend_feature > 2 ||
+        guest.active_source > 2 ||
         guest.active_scissor > 3 || guest.rotation_feature > 2 ||
         (extended && (guest.active_scale > 2 || guest.active_rotation > 2)))
         return false;
-    if (guest.active_blend) {
-        const auto& input = guest.blend[guest.active_blend - 1];
+    if (simple_slot) {
+        const auto& input = guest.simple_blend[simple_slot - 1];
         const BlendState blend { input.source, input.destination, input.operation,
-            static_cast<std::uint8_t>(input.alpha), input.complex != 0 };
-        if (input.complex > 1 || input.alpha > 255 || !blend.valid())
+            static_cast<std::uint8_t>(input.alpha), false };
+        const bool extended_source =
+            (input.source & mbx2d_abi::simple_source_factor_mask) ==
+            mbx2d_abi::simple_source_factor_mask;
+        if (input.complex != 0 || input.alpha > 255 || !blend.valid() ||
+            extended_source)
             return false;
-        state.blend = blend;
+        state.simple_blend = blend;
+    }
+    if (guest.active_simple_blend)
+        state.use_complex_blend = (guest.active_simple_blend & 4U) != 0;
+    if (guest.active_complex_blend) {
+        const auto& input = guest.complex_blend[guest.active_complex_blend - 1];
+        const BlendState blend { input.source, input.destination, input.operation,
+            static_cast<std::uint8_t>(input.alpha), true };
+        if (input.complex != 1 || input.alpha > 255 || !blend.valid())
+            return false;
+        state.complex_blend = blend;
     }
     bind_destination();
     if (guest.blend_feature == 2)
@@ -217,7 +249,8 @@ bool Mbx2dHle::GuestFrontend::host_override(UserlandHleCall& call, Field field)
         return true;
     }
     constexpr std::uint32_t offsets[] {
-        offsetof(GuestState, active_blend), offsetof(GuestState, blend_feature),
+        offsetof(GuestState, active_simple_blend),
+        offsetof(GuestState, active_complex_blend), offsetof(GuestState, blend_feature),
         offsetof(GuestState, active_source), offsetof(GuestState, active_destination),
         offsetof(GuestState, active_scale), offsetof(GuestState, active_rotation)
     };

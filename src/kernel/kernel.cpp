@@ -529,6 +529,7 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                   };
         shared_state_->external_framebuffer =
             device_model_.screen.external_framebuffer;
+        shared_state_->camera_profile = device_model_.camera;
         shared_state_->ambient_light_sensor =
             device_model_.ambient_light_sensor;
         shared_state_->apple_key_store_available =
@@ -628,7 +629,8 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
             apply_wifi_transition(before, after);
             apple80211_hle_.publish_state_change(before, after);
         },
-        device_model_.baseband.transport != BasebandTransport::Virtual);
+        device_model_.baseband.transport != BasebandTransport::Virtual,
+        shared_state_->darwin_version);
     register_dns_configuration_hle(userland_hle_);
     register_app_support_hle(userland_hle_);
     register_lockdown_hle(userland_hle_, activated, lockdown_capabilities);

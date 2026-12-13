@@ -17,14 +17,6 @@
 namespace ilemu {
 namespace {
     constexpr std::size_t result_limit = 64U * 1024U * 1024U;
-    std::size_t frame_bytes(std::uint32_t width, std::uint32_t height)
-    {
-        const auto pixels = static_cast<std::uint64_t>(width) * height;
-        if (pixels > result_limit / sizeof(std::uint32_t))
-            throw std::length_error { "GLES readback exceeds result budget" };
-        return static_cast<std::size_t>(pixels) * sizeof(std::uint32_t);
-    }
-
     // These handlers flush before effects. Draw target/alias changes and
     // MakeCurrent park at their validated preparation boundaries instead.
     bool flush_boundary(std::string_view symbol)
@@ -97,17 +89,11 @@ std::shared_ptr<void> OpenGlesHle::retain_native_target(
     const RenderTargetBinding& binding) const
 {
     if (!native_target_live(binding))
-        throw std::runtime_error { "stale native GLES target" };
-    auto lifetime = binding.backing_identifier
-                        ? surface_store_->acquire_transport_lease(
-                              *binding.backing_identifier)
-                        : std::shared_ptr<void> { resources_
-                                  .texture(binding.framebuffer_texture)
-                                  ->levels.at(0U)
-                                  .native_lifetime };
-    if (!lifetime)
-        throw std::runtime_error { "missing GLES target owner" };
-    return lifetime;
+        return { };
+    if (binding.backing_identifier)
+        return surface_store_->acquire_transport_lease(*binding.backing_identifier);
+    return resources_.texture(binding.framebuffer_texture)
+        ->levels.at(0U).native_lifetime;
 }
 
 void OpenGlesHle::service_graphics_completions(bool process_live)
@@ -332,31 +318,37 @@ void OpenGlesHle::await_program_flush(
     // execution. A snapshot must not race a new target/name while capacity is
     // unavailable. Only this guest continuation retries its own admission.
     const auto lease = program_wait(call);
+    const auto fail = [&](std::uint32_t error) {
+        lease->consume();
+        fail_program_flush(call, handler, error);
+    };
+    if (!program_renderer_)
+        return fail(gles_abi::invalid_operation);
     const auto& pending = *pending_program_target_;
     const auto key = pending.binding.key;
-    std::size_t bytes;
+    const bool shared = pending.binding.host_surface &&
+                        program_renderer_->shares_target_with(*renderer_);
+    const auto pixels = static_cast<std::uint64_t>(pending.frame.width) *
+                        pending.frame.height;
+    if (!shared && pixels > result_limit / sizeof(std::uint32_t))
+        return fail(gles_abi::out_of_memory);
+    const auto bytes = shared ? 0U
+                              : static_cast<std::size_t>(pixels) * sizeof(std::uint32_t);
     std::shared_ptr<GlesWorkResult> result;
     std::shared_ptr<void> native_lifetime;
     try {
-        const bool shared = program_renderer_ && pending.binding.host_surface &&
-                            program_renderer_->shares_target_with(*renderer_);
         if (shared)
             native_lifetime = retain_native_target(pending.binding);
-        bytes =
-            shared ? 0 : frame_bytes(pending.frame.width, pending.frame.height);
-        if (program_renderer_)
+        if (!shared || native_lifetime)
             result = program_renderer_->enqueue_readback(key, bytes, renderer_,
                 pending.binding.host_surface, native_lifetime);
-    } catch (...) {
-        lease->consume();
-        fail_program_flush(call, handler, gles_abi::out_of_memory);
-        return;
+    } catch (const std::bad_alloc&) {
+        return fail(gles_abi::out_of_memory);
+    } catch (const std::exception&) {
+        return fail(gles_abi::invalid_operation);
     }
-    if (!program_renderer_) {
-        lease->consume();
-        fail_program_flush(call, handler, gles_abi::invalid_operation);
-        return;
-    }
+    if (shared && !native_lifetime)
+        return fail(gles_abi::invalid_operation);
     if (!result) {
         call.suspend_for_host([bytes] { return gles_host_work_capacity(bytes); },
             [this, handler = std::move(handler)](UserlandHleCall& resumed) {
@@ -478,6 +470,10 @@ void OpenGlesHle::submit_host_work_async(UserlandHleCall& call, std::size_t byte
     std::shared_ptr<SyncLease> lease;
     try {
         lease = program_wait(call);
+    } catch (const std::bad_alloc&) {
+        return completed(call, { });
+    }
+    try {
         auto result = write_target
                           ? enqueue_gles_surface_write(write_target, execute)
                           : enqueue_gles_host_work(bytes, execute);
@@ -507,12 +503,10 @@ void OpenGlesHle::submit_host_work_async(UserlandHleCall& call, std::size_t byte
                 lease->consume();
                 completed(resumed, result);
             }, result->sequence());
-    } catch (...) {
-        if (lease) {
-            lease->cancelled = true;
-            if (lease->ready())
-                lease->consume();
-        }
+    } catch (const std::exception&) {
+        lease->cancelled = true;
+        if (lease->ready())
+            lease->consume();
         completed(call, { });
     }
 }

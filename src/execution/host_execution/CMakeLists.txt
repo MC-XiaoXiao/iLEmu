@@ -9,3 +9,5 @@ target_include_directories(ilemu_host_execution PUBLIC
 
 target_include_directories(ilemu_host_execution SYSTEM PRIVATE
     "${ILEMU_OAKNUT_INCLUDE_DIR}")
+target_compile_options(ilemu_host_execution PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wconversion;-Wshadow>)

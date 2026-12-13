@@ -34,6 +34,7 @@ import java.io.File
 
 /** SDL remains the display/input host; Android chrome only sends public control commands. */
 class EmulatorActivity : SDLActivity() {
+    private var hostCamera: HostCamera? = null
     private var hostSensors: HostSensors? = null
     private var frame: PhoneFrame? = null
     private var screenshots: SessionScreenshots? = null
@@ -71,6 +72,9 @@ class EmulatorActivity : SDLActivity() {
         if (mBrokenLibraries) return
         ScreenUi(this).systemBars(this)
         val booting = intent.getStringArrayExtra("arguments")?.firstOrNull() == "boot"
+        if (booting && AppSettings(this).useHostCamera) {
+            hostCamera = HostCamera(this).also { it.start() }
+        }
         if (booting) hostSensors = HostSensors(this).also { it.start() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
@@ -92,27 +96,25 @@ class EmulatorActivity : SDLActivity() {
         screenshots = SessionScreenshots(this, ::sendCommand)
         val toolbar = MaterialToolbar(this).apply {
             title = entry?.name ?: "iLEmu"
-            listOf(R.drawable.ic_camera to "截图", R.drawable.ic_more to "更多操作", R.drawable.ic_close to "关闭模拟器").forEachIndexed { index, (icon, label) ->
-                menu.add(0, index, index, label).apply {
+            fun addAction(icon: Int, label: String, action: () -> Unit) {
+                menu.add(label).apply {
                     this.icon = ContextCompat.getDrawable(this@EmulatorActivity, icon)?.mutate()?.apply {
                         setTint(MaterialColors.getColor(this@EmulatorActivity, com.google.android.material.R.attr.colorOnSurfaceVariant, 0))
                     }
                     contentDescription = label
                     tooltipText = label
                     setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                    setOnMenuItemClickListener { action(); true }
                 }
             }
-            setOnMenuItemClickListener { item ->
-                when (item.itemId) {
-                    0 -> screenshots?.capture { result ->
-                        if (!isFinishing && !isDestroyed) Toast.makeText(this@EmulatorActivity,
-                            result.getOrElse { "截图失败：${it.message}" }, Toast.LENGTH_LONG).show()
-                    }
-                    1 -> showMenu()
-                    2 -> confirmStop()
+            addAction(R.drawable.ic_close, "关闭模拟器", ::confirmStop)
+            addAction(R.drawable.ic_camera, "截图") {
+                screenshots?.capture { result ->
+                    if (!isFinishing && !isDestroyed) Toast.makeText(this@EmulatorActivity,
+                        result.getOrElse { "截图失败：${it.message}" }, Toast.LENGTH_LONG).show()
                 }
-                true
             }
+            addAction(R.drawable.ic_more, "更多操作", ::showMenu)
         }
         root.addView(toolbar, LinearLayout.LayoutParams(-1, resources.getDimensionPixelSize(com.google.android.material.R.dimen.m3_appbar_size_compact)))
         (mSurface.parent as ViewGroup).removeView(mSurface)
@@ -208,6 +210,7 @@ class EmulatorActivity : SDLActivity() {
             observedMode = null
             NativeBridge.observePanel(false)
         }
+        hostCamera?.stop()
         frame?.releaseButtons(); hostSensors?.stop()
         if (!mBrokenLibraries) sendCommand("quit")
         super.onPause()
@@ -222,6 +225,7 @@ class EmulatorActivity : SDLActivity() {
         return super.dispatchKeyEvent(event)
     }
     override fun onDestroy() {
+        hostCamera?.stop()
         frame?.releaseButtons(); hostSensors?.stop(); screenshots?.close()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !mBrokenLibraries)
             onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)

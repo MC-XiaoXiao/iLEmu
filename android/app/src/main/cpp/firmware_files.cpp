@@ -2,6 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "host/firmware_storage.hpp"
+#include "foundation/device_model.hpp"
+#include "graphics/boot_logo.hpp"
 #include <algorithm>
 #include <jni.h>
 #include <stdexcept>
@@ -109,15 +111,6 @@ Java_com_xxiao_ilemu_containers_FirmwareFiles_remove(
         [&] { ilemu::FirmwareStorage::remove(String { env, root }.get()); });
 }
 extern "C" JNIEXPORT void JNICALL
-Java_com_xxiao_ilemu_containers_FirmwareFiles_copy(
-    JNIEnv* env, jobject, jstring source, jstring destination)
-{
-    invoke(env, [&] {
-        ilemu::FirmwareStorage::copy(
-            String { env, source }.get(), String { env, destination }.get());
-    });
-}
-extern "C" JNIEXPORT void JNICALL
 Java_com_xxiao_ilemu_containers_FirmwareFiles_unpack(
     JNIEnv* env, jobject, jobject stream, jstring root)
 {
@@ -141,4 +134,28 @@ Java_com_xxiao_ilemu_containers_FirmwareFiles_pack(
                 output.write(data, size);
             });
     });
+}
+
+// Share the boot renderer so preview scaling, alpha and the built-in fallback
+// match the panel presented to the guest.
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_xxiao_ilemu_containers_FirmwareFiles_logoPreview(
+    JNIEnv* env, jobject, jstring device, jstring path)
+{
+    jintArray result = nullptr;
+    invoke(env, [&] {
+        const auto* model = ilemu::DeviceModel::find(String(env, device).get());
+        if (!model)
+            throw std::runtime_error("unknown device");
+        const auto& screen = model->screen;
+        const auto pixels = path
+            ? ilemu::BootLogo::load(String(env, path).get(), screen.panel)
+            : ilemu::BootLogo::placeholder(screen.panel, screen.user_interface);
+        const auto count = static_cast<jsize>(pixels.size());
+        result = env->NewIntArray(count);
+        if (result)
+            env->SetIntArrayRegion(result, 0, count,
+                reinterpret_cast<const jint*>(pixels.data()));
+    });
+    return result;
 }

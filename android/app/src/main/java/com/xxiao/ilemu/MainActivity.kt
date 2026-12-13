@@ -27,7 +27,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ui: ScreenUi
     private lateinit var navigation: MainNavigation
     private var resumed = false
-    private var settingsLoaded = false
+    private var settingsContent: AppSettingsContent? = null
     private val handler = Handler(Looper.getMainLooper())
     private val refresh = object : Runnable {
         override fun run() { render(); handler.postDelayed(this, 1000) }
@@ -43,7 +43,7 @@ class MainActivity : AppCompatActivity() {
         navigation = MainNavigation(this) { startActivity(Intent(this, ContainerActivity::class.java)) }
         val body = navigation.libraryContent
         count = ui.text("", ScreenUi.Type.BODY, true)
-        body.addView(count, LinearLayout.LayoutParams(-1, -2).apply { topMargin = ui.dp(16); bottomMargin = ui.dp(12) })
+        body.addView(count, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = ui.dp(12) })
         message = ui.notice(body)
         cards = ContainerList(ui, body, actions, repository)
         navigation.libraryList.adapter = cards
@@ -52,21 +52,19 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() { navigation.select(R.id.navigation_emulators) }
         }
         fun loadSettings() {
-            if (settingsLoaded) return
-            AppSettingsContent(this, navigation.settingsContent) {
-                DiagnosticsDialog.show(this) { launcher.launch(SessionSettings.smokeArguments(this)) }
+            settingsContent?.refresh() ?: run {
+                settingsContent = AppSettingsContent(this, navigation.settingsContent)
             }
-            settingsLoaded = true
         }
         onBackPressedDispatcher.addCallback(this, backToLibrary)
         navigation.onTabChanged = {
-            if (!navigation.isLibraryVisible) loadSettings()
+            if (!navigation.isLibraryVisible) { cards.resetWarningTimers(); loadSettings() }
             backToLibrary.isEnabled = !navigation.isLibraryVisible
             handler.removeCallbacks(refresh)
             if (resumed && navigation.isLibraryVisible) handler.post(refresh)
         }
         navigation.select(savedInstanceState?.getInt("mainTab") ?: R.id.navigation_emulators)
-        if (!navigation.isLibraryVisible) loadSettings()
+        if (!navigation.isLibraryVisible && settingsContent == null) loadSettings()
         if (savedInstanceState == null) handleDebugCommand(intent)
     }
     private fun render() {
@@ -87,7 +85,15 @@ class MainActivity : AppCompatActivity() {
             }.onFailure { message.text = it.message }
         }
     }
-    override fun onResume() { super.onResume(); resumed = true; if (navigation.isLibraryVisible) handler.post(refresh) }
-    override fun onPause() { resumed = false; handler.removeCallbacks(refresh); super.onPause() }
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        if (navigation.isLibraryVisible) handler.post(refresh) else settingsContent?.refresh()
+    }
+    override fun onDestroy() {
+        settingsContent?.destroy()
+        super.onDestroy()
+    }
+    override fun onPause() { resumed = false; cards.resetWarningTimers(); handler.removeCallbacks(refresh); super.onPause() }
     override fun onSaveInstanceState(outState: Bundle) { outState.putInt("mainTab", navigation.selectedTab); launcher.save(outState); super.onSaveInstanceState(outState) }
 }

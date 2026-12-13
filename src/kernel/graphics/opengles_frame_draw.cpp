@@ -147,6 +147,8 @@ try {
     std::size_t bytes = 0;
     auto native_lifetime =
         binding.host_surface ? retain_native_target(binding) : nullptr;
+    if (binding.host_surface && !native_lifetime)
+        return set_gl_error(call, gles_abi::invalid_operation);
     auto host = GlesFrameDraw::prepare(
         frame, binding.key, std::move(vertices), mode, raster, *surface_store_,
         bytes, binding.host_surface != nullptr, std::move(native_lifetime));
@@ -182,7 +184,7 @@ try {
     set_gl_error(call, gles_abi::out_of_memory);
 } catch (const std::length_error&) {
     set_gl_error(call, gles_abi::out_of_memory);
-} catch (...) {
+} catch (const std::invalid_argument&) {
     set_gl_error(call, gles_abi::invalid_operation);
 }
 
@@ -191,8 +193,10 @@ void OpenGlesHle::await_frame_draw(
 try {
     // Native inputs are validated while retaining their owner during
     // preparation. Native admission always runs in that same core turn.
-    if (pending->owner != renderer_owner_ || !binding_live(pending->binding))
-        throw std::runtime_error { "stale GLES frame target" };
+    if (pending->owner != renderer_owner_ || !binding_live(pending->binding)) {
+        pending->lease->cancelled = true;
+        return set_gl_error(call, gles_abi::invalid_operation);
+    }
     if (!pending->result) {
         if (pending->binding.host_surface && pending_frame_draws_.back())
             throw std::logic_error { "native GLES draw completion queue is full" };
@@ -261,7 +265,13 @@ try {
     }
     call.suspend_for_host([result] { return result->ready(); },
         std::move(complete), result->sequence());
-} catch (...) {
+} catch (const std::bad_alloc&) {
+    pending->lease->cancelled = true;
+    set_gl_error(call, gles_abi::out_of_memory);
+} catch (const std::invalid_argument&) {
+    pending->lease->cancelled = true;
+    set_gl_error(call, gles_abi::invalid_operation);
+} catch (const std::runtime_error&) {
     // If saving the observer fails after acceptance, keep its ticket in the
     // canceled lease until the normal core poll sees real host completion.
     pending->lease->cancelled = true;

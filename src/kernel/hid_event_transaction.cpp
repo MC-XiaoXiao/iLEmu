@@ -191,9 +191,10 @@ namespace {
         if (finger) {
             // The native finger factory supplies the same quality orientation
             // and contact radius defaults as IOHIDFamily's finger reports.
-            // iPhone OS 1 SpringBoard indexes its finger table by identity.
-            // Use the reusable slot on the wire for this firmware.
-            const auto identity = digitizer_abi == DarwinGeneration::IphoneOs1
+            // Legacy GraphicsServices uses the finger identity as a reusable
+            // path slot. Keep the monotonic contact lifetime inside the HID
+            // queue and expose the slot for the duration of this contact.
+            const auto identity = digitizer_abi <= DarwinGeneration::Ios4
                 ? finger->index
                 : finger->identity;
             frame.stack = {

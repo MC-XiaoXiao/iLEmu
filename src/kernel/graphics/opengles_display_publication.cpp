@@ -11,7 +11,7 @@
 
 #include <algorithm>
 #include <mutex>
-#include <stdexcept>
+#include <new>
 #include <utility>
 
 namespace ilemu {
@@ -96,7 +96,7 @@ try {
                buffer->second.color_texture == binding.framebuffer_texture;
     };
     if (!surface || !live() || !display_write_allowed(call))
-        throw std::invalid_argument { "stale display binding" };
+        return call.set_return(0U);
     const auto descriptor = surface->descriptor();
     const auto output_geometry = display_->geometry();
     std::optional<ApplicationDisplay> profile;
@@ -120,14 +120,14 @@ try {
     auto source_height = descriptor.height;
     if (compatibility) {
         if (!is_geometry(logical_geometry) && !is_geometry(output_geometry))
-            throw std::invalid_argument { "invalid display viewport" };
+            return call.set_return(0U);
         viewport = application_display_viewport(*profile, output_geometry);
         source_width = std::min(logical_geometry.width, descriptor.width);
         source_height = std::min(logical_geometry.height, descriptor.height);
     } else if (drawable_viewport) {
         viewport = drawable_viewport;
     } else if (!is_geometry(output_geometry)) {
-        throw std::invalid_argument { "invalid display viewport" };
+        return call.set_return(0U);
     }
     if (viewport &&
         (viewport->x < 0 || viewport->y < 0 || viewport->width == 0U ||
@@ -137,7 +137,7 @@ try {
             static_cast<std::uint64_t>(viewport->y) + viewport->height >
                 output_geometry.height ||
             source_width == 0U || source_height == 0U)) {
-        throw std::invalid_argument { "invalid display viewport" };
+        return call.set_return(0U);
     }
     const auto needs_composition =
         viewport && (viewport->x != 0 || viewport->y != 0 ||
@@ -158,7 +158,7 @@ try {
                      output_geometry.height * sizeof(std::uint32_t);
     if (input_bytes > limit - sizeof(DisplayPublication) ||
         result_bytes > limit)
-        throw std::length_error { "display publication exceeds frame budget" };
+        return call.set_return(0U);
     const auto bytes =
         sizeof(DisplayPublication) + static_cast<std::size_t>(input_bytes);
     auto credit =
@@ -186,11 +186,11 @@ try {
         const auto* texture = resources_.texture(binding.framebuffer_texture);
         if (!texture || !texture->levels.contains(0U) ||
             texture->levels.at(0U).host_surface != surface)
-            throw std::invalid_argument { "display source replaced" };
+            return call.set_return(0U);
         work->source_owner = texture->levels.at(0U).native_lifetime;
     }
     if (!work->source_owner)
-        throw std::invalid_argument { "unowned display source" };
+        return call.set_return(0U);
     work->crop = { source_width, source_height };
     work->output = output_geometry;
     if (viewport)
@@ -203,7 +203,7 @@ try {
                     static_cast<std::uint32_t>(sizeof(std::uint32_t)),
                 surface_pixel_format_bgra, PerfSurfaceKind::Scanout });
         if (!work->target)
-            throw std::runtime_error { "missing display target" };
+            return call.set_return(0U);
         published_surface = work->target;
     }
     work->output_owner = needs_composition
@@ -255,7 +255,7 @@ try {
         call, static_cast<std::size_t>(result_bytes),
         [work](DisplayFrame& output) { return work->execute(output); },
         std::move(completed), { }, work->source, work->target);
-} catch (...) {
+} catch (const std::bad_alloc&) {
     call.set_return(0U);
 }
 

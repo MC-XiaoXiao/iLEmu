@@ -30,8 +30,7 @@ internal object FirmwareMetadata {
         return identity(document(input))
     }
     fun document(input: InputStream): JSONObject {
-        val bytes = input.use { com.xxiao.ilemu.containers.PosixFiles.readLimited(it, 4 * 1024 * 1024) }
-        require(bytes.size <= 4 * 1024 * 1024) { "固件 plist 过大" }
+        val bytes = com.xxiao.ilemu.containers.PosixFiles.readLimited(input, 4 * 1024 * 1024)
         return JSONObject(readPlist(bytes) ?: error("无法解析固件 plist（支持 XML 和二进制）"))
     }
     fun identity(j: JSONObject): FirmwareIdentity {
