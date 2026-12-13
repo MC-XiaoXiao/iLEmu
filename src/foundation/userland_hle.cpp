@@ -2079,7 +2079,8 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
     std::optional<std::uint32_t> cache_image_index)
 {
     const std::string path { logical_image_path };
-    loaded_images_.insert(path);
+    if (loaded_images_.insert(path).second)
+        image_loaded_cache_.clear();
     if (mapping_size == 0 ||
         file_offset >
             std::numeric_limits<std::uint64_t>::max() - mapping_size) {
@@ -3371,10 +3372,15 @@ std::optional<std::uint32_t> UserlandHleRegistry::symbol_address(
 
 bool UserlandHleRegistry::image_loaded(std::string_view image_suffix) const
 {
-    return std::any_of(loaded_images_.begin(), loaded_images_.end(),
+    if (const auto cached = image_loaded_cache_.find(image_suffix);
+        cached != image_loaded_cache_.end())
+        return cached->second;
+    const bool loaded = std::any_of(loaded_images_.begin(), loaded_images_.end(),
         [image_suffix](const std::string& image) {
             return path_has_suffix(image, image_suffix);
         });
+    image_loaded_cache_.emplace(image_suffix, loaded);
+    return loaded;
 }
 
 bool UserlandHleRegistry::image_loaded_beneath(std::string_view directory) const
@@ -3391,7 +3397,8 @@ bool UserlandHleRegistry::image_loaded_beneath(std::string_view directory) const
 
 void UserlandHleRegistry::record_loaded_image(std::string image_path)
 {
-    loaded_images_.insert(std::move(image_path));
+    if (loaded_images_.insert(std::move(image_path)).second)
+        image_loaded_cache_.clear();
 }
 
 void UserlandHleRegistry::reset_mappings()
@@ -3403,6 +3410,7 @@ void UserlandHleRegistry::reset_mappings()
     installed_symbols_.clear();
     installed_symbol_thumb_.clear();
     arm_call_images_.clear();
+    image_loaded_cache_.clear();
     loaded_images_.clear();
     parsed_image_cache_.clear();
     interned_strings_.clear();
@@ -3433,6 +3441,7 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     installed_symbols_ = parent.installed_symbols_;
     installed_symbol_thumb_ = parent.installed_symbol_thumb_;
     arm_call_images_ = parent.arm_call_images_;
+    image_loaded_cache_.clear();
     loaded_images_ = parent.loaded_images_;
     registration_generation_ = parent.registration_generation_;
     parsed_image_cache_ = parent.parsed_image_cache_;
