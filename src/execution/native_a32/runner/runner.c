@@ -93,6 +93,9 @@ static uint32_t guard_busy;
 static uint32_t group_stopping;
 static size_t group_count;
 static struct Carrier *group_members[ILEMU_A32_MAX_THREAD_SLOTS];
+enum { hot_pair_reuses = 2, hot_pair_probes = 32768 };
+static struct Carrier *last_pair_peer;
+static unsigned pair_reuses;
 // Any slot can own the command stream. The last mailbox belongs to the
 // pthread creator, which never executes guest instructions.
 static uint32_t worker_states[ILEMU_A32_MAX_THREAD_SLOTS + 1];
@@ -1603,7 +1606,18 @@ static bool next_group_run(struct Carrier *carrier)
     uint32_t *state = &worker_states[carrier - carriers];
     if (__atomic_load_n(state, __ATOMIC_RELAXED) == DISPATCH)
         return false;
+    // Capture the hint before PARKED releases all per-group state. A short
+    // SVC loop can then catch the next admission without a sleep/wake pair.
+    // await_group still acquires the actual command and blocks if necessary.
+    const bool probe = pair_reuses == hot_pair_reuses && carrier->result->signal_number == SIGSYS;
     publish_state(state, PARKED);
+    if (probe) {
+        for (unsigned i = 0; i < hot_pair_probes; ++i) {
+            if (__atomic_load_n(state, __ATOMIC_RELAXED) != PARKED)
+                break;
+            __asm__ volatile("yield");
+        }
+    }
     return await_group(carrier);
 }
 
@@ -1748,6 +1762,20 @@ static void handle_threads(struct Carrier *owner, const IlemuA32Header *header)
     memset(results, 0, count * sizeof(*results));
     begin_run(header->opcode);
     group_count = count;
+    // Only probe for a repeated foreground pair including the command
+    // owner. Several polling peers compete with the owner and each other.
+    struct Carrier *peer = NULL;
+    if (count == 2 && !((requests[0].reserved | requests[1].reserved) & 1U)) {
+        if (group_members[0] == owner)
+            peer = group_members[1];
+        else if (group_members[1] == owner)
+            peer = group_members[0];
+    }
+    if (!peer || peer != last_pair_peer)
+        pair_reuses = 0;
+    else if (pair_reuses < hot_pair_reuses)
+        ++pair_reuses;
+    last_pair_peer = peer;
     __atomic_store_n(&group_stopping, 0, __ATOMIC_RELAXED);
     parallel_run = true;
     seal_exchange();
@@ -1924,6 +1952,7 @@ static size_t pending_previous_count;
 static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
                        const IlemuA32RunRepair *repair)
 {
+    last_pair_peer = NULL;
     const bool single_inline = header->opcode == ILEMU_A32_RUN_INLINE;
     const bool svc_batch = is_svc_batch(header->opcode);
     const bool journal = header->opcode == ILEMU_A32_RUN_REGISTER_CALLS;
@@ -2147,6 +2176,7 @@ static int reset_image(void)
     }
     dirty_count = 0;
     guarded_run = false;
+    last_pair_peer = NULL;
     memset(&run_request, 0, sizeof(run_request));
     memset(&run_output, 0, sizeof(run_output));
     memset(transfer, 0, sizeof(transfer));
