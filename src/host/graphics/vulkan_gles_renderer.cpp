@@ -323,6 +323,29 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                   128 * gles_abi::texture_unit_count + 32 +
                       16 * GlesFilterProfile::maximum_taps + 64 + 16);
 
+    // Specialization zero selects the full fixed-function shader. Otherwise
+    // bound its texture loop by the last enabled unit, keeping untextured
+    // draws on the same pipeline as single-texture draws.
+    std::uint32_t simple_texture_units(const GlesRasterState& state)
+    {
+        if (state.filter.operation != GlesFilterProfile::Operation::None ||
+            state.fragment_operation != GlesFragmentOperation::TextureEnvironment ||
+            state.alpha_test.function != gles_abi::always)
+            return 0;
+        std::uint32_t count = 1;
+        for (std::uint32_t i = 0; i < state.texture_units.size(); ++i) {
+            const auto& unit = state.texture_units[i];
+            if (!unit.enabled)
+                continue;
+            if (unit.framebuffer_fetch ||
+                (unit.environment.mode != gles_abi::modulate &&
+                    unit.environment.mode != gles_abi::replace))
+                return 0;
+            count = i + 1;
+        }
+        return count;
+    }
+
     struct PipelineKey {
         bool blend_enabled { };
         std::uint32_t blend_source { };
@@ -335,6 +358,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         VkBlendOp color_blend_op { VK_BLEND_OP_ADD };
         VkBlendOp alpha_blend_op { VK_BLEND_OP_ADD };
         bool host_copy { };
+        std::uint32_t simple_units { };
 
         auto operator<=>(const PipelineKey&) const = default;
     };
@@ -2845,6 +2869,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[1].module = key.host_copy ? copy_shader_ : fragment_shader_;
         stages[1].pName = "main";
+        constexpr VkSpecializationMapEntry entry {
+            0, 0, sizeof(std::uint32_t)
+        };
+        const VkSpecializationInfo specialization {
+            1, &entry, sizeof(key.simple_units), &key.simple_units
+        };
+        if (key.simple_units)
+            stages[1].pSpecializationInfo = &specialization;
 
         VkVertexInputBindingDescription binding { };
         binding.binding = 0;
@@ -5465,6 +5497,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             }
         }
         try {
+            pipeline_key.simple_units = simple_texture_units(state);
             const auto selected_pipeline = pipeline(pipeline_key);
             if (selected_pipeline == VK_NULL_HANDLE) {
                 last_failure_reason_.store(

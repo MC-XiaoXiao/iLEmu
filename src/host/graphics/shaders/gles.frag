@@ -7,6 +7,11 @@
 
 #version 450
 
+// A nonzero upper bound admits only MODULATE and REPLACE, without
+// filtering effects, destination operations or an alpha test.
+layout(constant_id = 0) const int simple_units = 0;
+const bool simple_texture = simple_units != 0;
+
 const int GL_ADD = 0x0104;
 const int GL_LESS = 0x0201;
 const int GL_EQUAL = 0x0202;
@@ -147,7 +152,7 @@ vec4 apply_environment(
     if (mode == GL_REPLACE) {
         return vec4(sampled.rgb, has_alpha ? sampled.a : previous.a);
     }
-    if (mode == GL_MODULATE) return previous * sampled;
+    if (simple_texture || mode == GL_MODULATE) return previous * sampled;
     if (mode == GL_DECAL) {
         return vec4(
             mix(previous.rgb, sampled.rgb, sampled.a), previous.a);
@@ -366,12 +371,17 @@ bool alpha_passes(float alpha) {
     return false;
 }
 
+bool apply_stage(int unit, bool destination_operation, int destination_unit) {
+    if (simple_texture) return unit < simple_units;
+    return !destination_operation || destination_unit != unit;
+}
+
 void main() {
-    if (fixed_state.filter_flags.x != 0) {
+    if (!simple_texture && fixed_state.filter_flags.x != 0) {
         output_color = clamp(apply_filter(), 0.0, 1.0);
         return;
     }
-    int operation = fixed_state.target_flags.y;
+    int operation = simple_texture ? 0 : fixed_state.target_flags.y;
     int destination_unit = fixed_state.target_flags.z;
     bool destination_operation = operation == FRAGMENT_COLOR_DODGE ||
                                  operation == FRAGMENT_PLUS_LIGHTER ||
@@ -385,25 +395,25 @@ void main() {
                                  operation ==
                                      FRAGMENT_INVERSE_LUMINANCE_SOURCE_OVER;
     vec4 result = primary_color;
-    if (!destination_operation || destination_unit != 0) {
+    if (apply_stage(0, destination_operation, destination_unit)) {
         result = apply_unit(0, image0,
             fixed_state.units[0].mode_combine_enabled.w > 1 ?
                 projected_texture0 : texture0,
             result);
     }
-    if (!destination_operation || destination_unit != 1) {
+    if (apply_stage(1, destination_operation, destination_unit)) {
         result = apply_unit(1, image1,
             fixed_state.units[1].mode_combine_enabled.w > 1 ?
                 projected_texture1 : texture1,
             result);
     }
-    if (!destination_operation || destination_unit != 2) {
+    if (apply_stage(2, destination_operation, destination_unit)) {
         result = apply_unit(2, image2,
             fixed_state.units[2].mode_combine_enabled.w > 1 ?
                 projected_texture2 : texture2,
             result);
     }
-    if (!destination_operation || destination_unit != 3) {
+    if (apply_stage(3, destination_operation, destination_unit)) {
         result = apply_unit(3, image3,
             fixed_state.units[3].mode_combine_enabled.w > 1 ?
                 projected_texture3 : texture3,
@@ -413,7 +423,7 @@ void main() {
         result = apply_fragment_operation(
             operation, result, sample_unit_offset(destination_unit, vec2(0.0)));
     }
-    if (!alpha_passes(result.a)) discard;
+    if (!simple_texture && !alpha_passes(result.a)) discard;
     if (fixed_state.target_flags.x != 0) result.rgb *= result.a;
     output_color = clamp(result, 0.0, 1.0);
 }
