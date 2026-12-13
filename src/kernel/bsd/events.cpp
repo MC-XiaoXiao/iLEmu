@@ -392,11 +392,12 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 attributes.input_speed = static_cast<std::int32_t>(*speed);
                 attributes.output_speed = static_cast<std::int32_t>(*speed);
                 shared_state_->baseband_device_state.set_attributes(attributes);
+                shared_state_->note_io_event_transition();
             } else {
-                auto attributes = offline_serial_state_.attributes();
+                auto attributes = shared_state_->offline_serial->attributes();
                 attributes.input_speed = static_cast<std::int32_t>(*speed);
                 attributes.output_speed = static_cast<std::int32_t>(*speed);
-                offline_serial_state_.set_attributes(attributes);
+                shared_state_->offline_serial->set_attributes(attributes);
             }
             bsd_success(cpu, 0);
             return;
@@ -410,7 +411,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
             const auto request = registers[1];
             const auto argument = registers[2];
             if (request == darwin::tty::get_attributes) {
-                const auto attributes = offline_serial_state_.attributes();
+                const auto attributes = shared_state_->offline_serial->attributes();
                 const auto control_characters =
                     std::as_bytes(std::span { attributes.control_characters });
                 if (!memory_.write32(
@@ -491,7 +492,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                     attributes.control_characters.begin(), [](std::byte value) {
                         return std::to_integer<std::uint8_t>(value);
                     });
-                offline_serial_state_.set_attributes(attributes);
+                shared_state_->offline_serial->set_attributes(attributes);
                 bsd_success(cpu, 0);
                 return;
             }
@@ -596,6 +597,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                         return std::to_integer<std::uint8_t>(value);
                     });
                 shared_state_->baseband_device_state.set_attributes(attributes);
+                shared_state_->note_io_event_transition();
                 std::ostringstream message;
                 message << "[baseband] ioctl pid=" << process_.pid
                         << " TIOCSETA request=0x" << std::hex << request
@@ -630,6 +632,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 attributes.input_speed = static_cast<std::int32_t>(*speed);
                 attributes.output_speed = static_cast<std::int32_t>(*speed);
                 shared_state_->baseband_device_state.set_attributes(attributes);
+                shared_state_->note_io_event_transition();
                 output_.write(
                     "[baseband] ioctl pid=" + std::to_string(process_.pid) +
                     " IOAOSSPEED speed=" + std::to_string(*speed) + "\n");
@@ -707,6 +710,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                     endpoint->flush_buffers(*what);
                 else
                     shared_state_->baseband_device_state.flush_buffers(*what);
+                shared_state_->note_io_event_transition();
                 output_.write(
                     "[baseband] ioctl pid=" + std::to_string(process_.pid) +
                     " TIOCFLUSH what=" + std::to_string(*what) + "\n");
@@ -777,6 +781,7 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                 }
                 shared_state_->baseband_device_state.set_minimum_receive_bytes(
                     *threshold);
+                shared_state_->note_io_event_transition();
                 if (!memory_.write32(argument, *threshold)) {
                     bsd_error(cpu, bsd_support::bad_address);
                     return;

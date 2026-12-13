@@ -5,6 +5,7 @@
 add_library(ilemu_foundation_memory STATIC
     content_identity.cpp
     memory/file_page_cache.cpp
+    memory/native_canonical_storage.cpp
     memory/prepared_file_pages.cpp
     memory/vm_map.cpp)
 add_library(iLEmu::foundation_memory ALIAS ilemu_foundation_memory)
@@ -36,6 +37,7 @@ add_library(ilemu_foundation STATIC
     address_space_exclusive.cpp
     address_space_instructions.cpp
     address_space_instruction_view.cpp
+    address_space_native.cpp
     execution_memory.cpp
     execution_memory_exclusive.cpp
     execution_memory_exchange.cpp
@@ -95,6 +97,7 @@ add_library(ilemu_foundation STATIC
     userland_hle_pending.cpp
     userland_hle.cpp
     userland_hle_guard.cpp
+    userland_hle_frontend.cpp
     virtual_clock.cpp)
 add_library(iLEmu::foundation ALIAS ilemu_foundation)
 add_dependencies(ilemu_foundation ilemu_build_info)

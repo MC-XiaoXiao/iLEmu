@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -31,10 +32,17 @@
 #include "foundation/guest_memory_gate.hpp"
 #include "foundation/jit_page_table.hpp"
 #include "foundation/memory_permission.hpp"
+#include "foundation/native_tracked_pages.hpp"
 #include "foundation/vm_map.hpp"
 #include "foundation/shared_memory_identity.hpp"
 
 namespace ilemu {
+class NativeCanonicalArena;
+namespace execution {
+class NativeMemoryLease;
+class NativeMemorySession;
+class NativeSoftwareAssistLease;
+}
 class FilePageTransform;
 
 class HostFilePager;
@@ -84,6 +92,13 @@ public:
 
     AddressSpace();
     ~AddressSpace();
+    // The native runner checks this fixed image address on session startup.
+    void set_native_image_probe_address(std::uint32_t address);
+    // A task with a potentially writable alias takes a serial native lease.
+    [[nodiscard]] bool native_has_writable_aliases() const noexcept
+    {
+        return native_has_writable_aliases_.load(std::memory_order_acquire);
+    }
 
     // Bind before execution. The task owns history across address-space
     // replacement; current actor scopes may charge a different task.
@@ -234,9 +249,18 @@ public:
 
     bool map(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, VmMappingAttributes attributes = {});
-    enum class AnonymousMappingMode { Exclusive, Replace };
+    enum class AnonymousMappingMode { Exclusive, Replace, Anywhere };
+    // Private host reservations are never made visible as guest VM mappings.
+    [[nodiscard]] std::optional<std::uint64_t> native_host_load_end(
+        std::uint32_t address, std::uint32_t size) const;
+    [[nodiscard]] bool supports_native_anywhere_probe() const;
+    [[nodiscard]] bool supports_native_anywhere_search() const;
+    [[nodiscard]] std::optional<std::uint32_t> map_native_anonymous_anywhere(
+        std::uint32_t start, std::uint32_t size, MemoryPermission permissions,
+        VmMappingAttributes attributes = {});
     // Publish a fresh zero-fill mapping under one address-space lock. Replace
-    // retires old backing/JIT state; Exclusive rejects any existing mapping.
+    // retires old backing/JIT state. Anywhere also checks an existing runner
+    // before committing a free address chosen by the guest VM allocator.
     bool map_anonymous(std::uint32_t address, std::uint32_t size,
         MemoryPermission permissions, AnonymousMappingMode mode,
         VmMappingAttributes attributes = {});
@@ -257,7 +281,9 @@ public:
     class RetiredMappings;
     // Flush shared data and revoke live pointers/leases before detaching VM
     // ownership. The returned object only releases already-retired storage.
-    [[nodiscard]] std::shared_ptr<RetiredMappings> retire_mappings();
+    enum class Retirement { Clear, Exec };
+    [[nodiscard]] std::shared_ptr<RetiredMappings> retire_mappings(
+        Retirement reason = Retirement::Clear);
     struct ProtectResult {
         bool succeeded { };
         bool protection_failure { };
@@ -319,6 +345,10 @@ public:
         const CopyInOperation& preceding_store);
     [[nodiscard]] bool copy_out(
         std::uint32_t address, std::span<std::byte> data) const;
+    // Only a positive answer certifies a match. Missing and nonresident
+    // pages stay on the caller's ordinary checked read path.
+    [[nodiscard]] bool matches_resident_bytes(
+        std::uint32_t address, std::span<const std::byte> expected) const;
     // Installs page-aligned immutable file backing. A guest write automatically
     // detaches that page, providing MAP_PRIVATE/shared-region COW semantics.
     bool map_file(std::uint32_t address, std::uint32_t size,
@@ -551,6 +581,12 @@ public:
     [[nodiscard]] std::unique_ptr<AddressSpace> clone() const;
 
 private:
+    friend class ExecutionMemory;
+    class NativeLease;
+    [[nodiscard]] std::unique_ptr<execution::NativeMemoryLease>
+    acquire_native_memory(std::optional<MemoryFault>& fault);
+    [[nodiscard]] std::unique_ptr<execution::NativeSoftwareAssistLease>
+    acquire_native_software_assist();
     bool copy_in_batch_locked(std::span<const CopyInOperation> operations,
         bool guest_write);
     void copy_resident_bytes_locked(
@@ -587,6 +623,9 @@ private:
         // detach.
         mutable bool copy_on_write_possible { };
         std::shared_ptr<const std::array<std::byte, page_size>> instructions;
+        // Imported COW views can observe writes through an existing shared
+        // mapping until the first private store detaches their backing.
+        bool copy_may_observe_shared { };
     };
     struct FileMapping {
         std::uint64_t end { };
@@ -657,6 +696,9 @@ private:
     void unmap_file_mappings_locked(std::uint32_t address, std::uint64_t end);
     std::shared_ptr<FileWritebackRequest> flush_shared_file_pages_locked(
         std::uint32_t address, std::uint64_t end, bool synchronous = false);
+    [[nodiscard]] std::optional<std::uint64_t> native_host_load_end_locked(
+        std::uint32_t first, std::uint64_t end) const;
+    bool admit_native_mapping_locked(std::uint32_t first, std::uint64_t end);
     void map_range_locked(std::uint32_t address, std::uint64_t end,
         MemoryPermission permissions, VmMappingAttributes attributes);
     void unmap_range_locked(std::uint32_t address, std::uint64_t end,
@@ -681,6 +723,9 @@ private:
     void rebuild_page_lookup_locked();
     void ensure_jit_page_tables_locked();
     enum class JitPageRefresh { All, Write };
+    [[nodiscard]] bool allows_direct_write_locked(std::uint32_t base,
+        const Page* page, std::uint8_t permissions, std::uint8_t translation,
+        bool observes_native_mirror) const;
     void refresh_jit_page_locked(std::uint32_t address,
         JitPageRefresh refresh = JitPageRefresh::All);
     void refresh_jit_page_range_locked(
@@ -709,6 +754,20 @@ private:
         std::uint32_t address, std::size_t size, Page& page);
     void mark_written_locked(std::uint32_t address, std::size_t size);
     void mark_written_batch_locked(std::span<const WrittenRange> ranges);
+    void note_canonical_page_change_locked(std::uint32_t base) const noexcept;
+    void note_canonical_range_change_locked(std::uint32_t first, std::uint64_t end) const noexcept;
+    void invalidate_canonical_validation_locked() const noexcept;
+    void advance_canonical_epoch_locked() const noexcept;
+    static constexpr std::size_t canonical_dirty_words = 8;
+    static std::uint32_t canonical_dirty_group(std::uint32_t base) noexcept
+    {
+        const auto page = base / page_size;
+        return (page ^ (page >> 9U) ^ (page >> 18U)) & (canonical_dirty_words * 64U - 1U);
+    }
+    void mark_canonical_dirty_group_locked(std::uint32_t base) const noexcept;
+    void note_native_page_change_locked(std::uint32_t base) noexcept;
+    void note_native_range_change_locked(std::uint32_t first, std::uint64_t end) noexcept;
+    void invalidate_native_mirrors_locked() const noexcept;
     void bump_executable_content_generation_locked() noexcept;
     void stamp_instruction_pages_locked(std::uint32_t, std::uint64_t end);
     void add_page_permissions_locked(
@@ -817,6 +876,23 @@ private:
     std::shared_ptr<HostFilePager> file_pager_;
     std::shared_ptr<HostSharedFileWriter> shared_file_writer_;
     std::function<void()> exclusive_write_observer_;
+    NativeTrackedPages<page_size> native_write_tracked_pages_;
+    NativeTrackedPages<page_size> native_canonical_tracked_pages_;
+    // Physical reservation lookup can publish under a shared memory lock.
+    mutable std::atomic<std::uint64_t> native_canonical_epoch_ { 1 };
+    mutable std::array<std::atomic<std::uint64_t>, canonical_dirty_words>
+        native_canonical_dirty_groups_ {};
+    mutable std::atomic<bool> native_canonical_dirty_all_ { true };
+    std::uint64_t native_canonical_checked_epoch_ {};
+    std::optional<std::uint32_t> native_image_probe_address_;
+    bool native_exec_after_worker_ = false;
+    bool native_layout_staging_exec_ = false;
+    std::atomic<bool> native_has_writable_aliases_ { };
+    std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
+    std::array<std::shared_ptr<NativeCanonicalArena>, 6> native_canonical_arenas_;
+    // Only in-place changes of FileMapping::needs_copy can change a file
+    // interval's canonical eligibility without replacing its resident page.
+    std::uint64_t native_file_copy_revision_ = 1;
 };
 
 } // namespace ilemu

@@ -5,7 +5,10 @@
 #include "foundation/cpu.hpp"
 #include "foundation/userland_hle.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -52,8 +55,26 @@ bool UserlandHleRegistry::run_kernel_operation(Cpu& cpu,
 void UserlandHleRegistry::park_call(UserlandHleCall& call)
 {
     std::array<std::uint32_t, 16> arguments;
-    for (std::size_t i = 0; i < arguments.size(); ++i)
-        arguments[i] = call.argument(i);
+    if (call.saved_arguments_) {
+        arguments = *call.saved_arguments_;
+    } else {
+        // Snapshot the AAPCS stack arguments together. Keep the scalar path
+        // for partially mapped stacks so unreadable words still become zero
+        // independently, including at the end of the guest address space.
+        const auto& registers = call.cpu_.registers();
+        const auto prefix = call.prefix_argument_count_;
+        const auto count = 4U - prefix;
+        std::copy_n(registers.begin() + prefix, count, arguments.begin());
+        auto stack = std::as_writable_bytes(std::span { arguments }.subspan(count));
+        const auto sp = registers[13];
+        if (std::endian::native != std::endian::little ||
+            sp % AddressSpace::page_size > AddressSpace::page_size - stack.size() ||
+            !memory_.accessible(sp, stack.size(), MemoryPermission::Read) ||
+            !memory_.copy_out(sp, stack)) {
+            for (std::size_t i = count; i < arguments.size(); ++i)
+                arguments[i] = call.argument(i);
+        }
+    }
     const auto slot = call.cpu_.processor_id();
     pending_host_calls_.insert_or_assign(
         slot, PendingHostCall { call.process_id_, process_incarnation_,

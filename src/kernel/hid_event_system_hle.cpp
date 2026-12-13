@@ -24,14 +24,15 @@
 
 namespace ilemu {
 namespace {
-    // The legacy session callback consumes one translation for the hand.
+    // The legacy session callback consumes motion axes for the whole hand.
     // Compare common fingers so adding or lifting one cannot move the hand
     // by the distance between two unrelated fingers.
-    std::array<float, 2> hand_translation(
+    HidEventTransaction::HandMotion hand_motion(
         const std::vector<HidEventQueue::Contact>& previous,
         const std::vector<HidEventQueue::Contact>& current)
     {
-        std::array<float, 2> delta { };
+        HidEventTransaction::HandMotion motion;
+        auto& delta = motion.translation;
         unsigned count = 0;
         for (const auto& contact : current) {
             if (contact.changed && contact.input.phase == TouchPhase::Down)
@@ -41,15 +42,50 @@ namespace {
             if (prior == previous.end() || prior->input.phase == TouchPhase::Up ||
                 prior->input.phase == TouchPhase::Cancel)
                 continue;
-            delta[0] += contact.input.x - prior->input.x;
-            delta[1] += contact.input.y - prior->input.y;
+            if (previous.size() == 1 && current.size() == 1) {
+                // The legacy session reports translation in whole display
+                // points. Quantize the endpoints so that fractions of a point
+                // accumulate across samples instead of vanishing on each move.
+                delta[0] = std::round(contact.input.x) - std::round(prior->input.x);
+                delta[1] = std::round(contact.input.y) - std::round(prior->input.y);
+            } else {
+                delta[0] += contact.input.x - prior->input.x;
+                delta[1] += contact.input.y - prior->input.y;
+            }
             ++count;
         }
         if (count != 0) {
             delta[0] /= static_cast<float>(count);
             delta[1] /= static_cast<float>(count);
         }
-        return delta;
+
+        // Only a continuing pair can establish separation and rotation.
+        // A new or lifted finger changes the centroid without a pinch.
+        if (count != 2 || previous.size() != 2 || current.size() != 2 ||
+            current[0].identity != previous[0].identity ||
+            current[1].identity != previous[1].identity ||
+            current[0].input.phase != TouchPhase::Move ||
+            current[1].input.phase != TouchPhase::Move)
+            return motion;
+
+        const auto x = current[1].input.x - current[0].input.x;
+        const auto y = current[1].input.y - current[0].input.y;
+        const auto old_x = previous[1].input.x - previous[0].input.x;
+        const auto old_y = previous[1].input.y - previous[0].input.y;
+        const auto distance = std::hypot(x, y);
+        const auto prior = std::hypot(old_x, old_y);
+        if (!(distance > 0 && prior > 0))
+            return motion;
+        // MultitouchHID reports display points and radians. Its relative
+        // rotation is the tangential displacement divided by the new span.
+        const auto separation = distance - prior;
+        const auto rotation = (old_x * y - old_y * x) / (distance * distance);
+        if ((separation != 0 || rotation != 0) &&
+            std::isfinite(separation) && std::isfinite(rotation)) {
+            motion.polar = HidEventTransaction::HandMotion::Polar {
+                { distance, std::atan2(y, x) }, { separation, rotation } };
+        }
+        return motion;
     }
 } // namespace
 
@@ -94,6 +130,7 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
                     "_IOHIDEventSystemConnectionDispatchEvent")
                     ? HidEventQueue::ClientDelivery::NativeQueues
                     : HidEventQueue::ClientDelivery::Callback;
+                verified_ambient_lux_.reset();
                 consumer_process_ = consumer.process;
                 consumer_processor_ = consumer.processor;
                 state_->hid_event_queue.open(consumer);
@@ -216,7 +253,8 @@ HidEventSystemHle::HidEventSystemHle(UserlandHleRegistry& registry,
             "_IOHIDEventCreateAccelerometerEvent", "_IOHIDEventCreate",
             "_IOHIDEventSetFloatValue", "_IOHIDEventCreateData",
             "_IOHIDEventCreateAmbientLightSensorEvent",
-             "_IOHIDEventSetSenderID", "_IOHIDEventCreateTranslationEvent",
+            "_IOHIDEventSetSenderID", "_IOHIDEventCreateTranslationEvent",
+            "_IOHIDEventCreatePolarOrientationEvent",
             "_IOHIDEventSystemCopyService", "___IOHIDServiceEventCallback",
             "_IOHIDEventSystemConnectionDispatchEvent" }) {
         registry_.register_guest_function("/IOKit", symbol);
@@ -274,13 +312,16 @@ bool HidEventSystemHle::enqueue_ringer_switch(bool active)
 
 void HidEventSystemHle::reset(std::uint32_t process)
 {
-    if (state_ && consumer_process_ == process)
-        state_->ambient_light_input.close();
-    if (state_)
+    if (state_) {
+        const auto owner = state_->hid_event_queue.consumer();
+        if (owner && owner->process == process)
+            state_->ambient_light_input.close();
         state_->hid_event_queue.close(process);
+    }
     std::erase_if(event_clients_, [process](const auto& entry) {
         return entry.second.process == process;
     });
+    verified_ambient_lux_.reset();
     consumer_process_ = 0U;
     delivering_processors_.clear();
     interactive_processors_.clear();
@@ -335,7 +376,10 @@ bool HidEventSystemHle::pending_event_ready(
 {
     if (!state_ || delivering_processors_.contains(processor))
         return false;
-    if (state_->hid_event_queue.has_pending(process, processor))
+    // The scheduler checks every parked Mach receiver. An empty queue
+    // needs no receiver lookup, but a sensor deadline can still be due.
+    if (state_->hid_event_queue.has_pending_events() &&
+        state_->hid_event_queue.has_pending(process, processor))
         return true;
     if (consumer_process_ != process || consumer_processor_ != processor)
         return false;
@@ -361,13 +405,18 @@ void HidEventSystemHle::visit_interactive_processors(std::uint32_t process,
     }
 }
 
-bool HidEventSystemHle::prepare_pending_event(
+bool HidEventSystemHle::can_retry_receive(const Cpu& cpu)
+{
+    const auto& registers = cpu.registers();
+    return static_cast<std::int32_t>(registers[12]) == -31 &&
+        registers[2] == 0U && (registers[1] & 2U) != 0U;
+}
+
+bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
     Cpu& cpu, std::uint32_t process, std::uint32_t svc_immediate)
 {
     const auto processor = cpu.processor_id();
-    if (!state_ || svc_immediate != 0x80U ||
-        static_cast<std::int32_t>(cpu.registers()[12]) != -31 ||
-        cpu.registers()[2] != 0U || (cpu.registers()[1] & 2U) == 0U ||
+    if (!state_ || svc_immediate != 0x80U || !can_retry_receive(cpu) ||
         delivering_processors_.contains(processor))
         return false;
     if (!state_->hid_event_queue.has_pending_events()) {
@@ -397,7 +446,7 @@ bool HidEventSystemHle::prepare_pending_event(
             HidEventTransaction::enqueue(registry_, observed->observer,
                 std::move(observed->event), state_->user_interface_geometry,
                 state_->darwin_version, sender,
-                [this, process, processor](bool) {
+                [this, process, processor](bool, HidEventQueue::Event&) {
                     delivering_processors_.erase(processor);
                     interactive_processors_.erase(processor);
                     if (state_) {
@@ -414,56 +463,95 @@ bool HidEventSystemHle::prepare_pending_event(
     if (consumer_process_ != process || consumer_processor_ != processor)
         return false;
     const auto consumer = state_->hid_event_queue.consumer();
-    auto event = state_->hid_event_queue.take(process, cpu.processor_id());
-    if (consumer && !event) {
+    // An earlier opener may still be a digitizer observer. Only the
+    // current hardware consumer may advance sample clocks or run its callback.
+    if (!consumer || consumer->process != process || consumer->processor != processor)
+        return false;
+    auto event = state_->hid_event_queue.take(process, processor);
+    std::optional<std::uint32_t> sampled_lux;
+    if (!event) {
         event = state_->ambient_light_input.sample(
             state_->clock.now(), state_->sensors->ambient_light());
         if (event)
             state_->note_kernel_event_transition();
+        // Native sessions run the guest constructor and serializer on every
+        // sample, including repeated values. Only the JIT can reuse a report.
+        if (event && registry_.routine_policy() ==
+                UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration) {
+            sampled_lux = std::get<HidEventQueue::AmbientLight>(event->input).lux;
+            // Let the firmware serialize each new reading first. Only reuse
+            // the wire format it demonstrated for this open event system.
+            if (verified_ambient_lux_ == sampled_lux) {
+                const auto report = kernel_iokit::hid::legacy_ambient_light_report(
+                    event->timestamp, *sampled_lux);
+                kernel_iokit::hid::enqueue_event_report(memory, *state_,
+                    process, state_->ambient_light_hid_service, report);
+                // Keep the current mach_msg receive in place. The HID queue's
+                // notification already wakes its native consumer.
+                return false;
+            }
+        }
     }
-    if (consumer && !event) {
+    if (!event) {
+        const auto previous_deadline = accelerometer_.next_deadline();
         event =
             accelerometer_.sample(state_->clock.now(), state_->sensors.get());
-        if (event)
+        // An available sensor can lack a fresh reading. Its next deadline
+        // still advances and the scheduler must retire the old wakeup.
+        if (accelerometer_.next_deadline() != previous_deadline)
             state_->note_kernel_event_transition();
     }
-    if (!consumer || !event)
+    if (!event)
         return false;
     const bool track_touch_handoff =
         consumer->client_delivery == HidEventQueue::ClientDelivery::NativeQueues &&
         std::holds_alternative<TouchInput>(event->input);
-    const auto translation = track_touch_handoff ? std::array<float, 2> { }
-        : hand_translation(previous_contacts_, event->contacts);
+    const auto motion = track_touch_handoff ? HidEventTransaction::HandMotion { }
+        : hand_motion(previous_contacts_, event->contacts);
     delivering_processors_.insert(processor);
     const bool ambient =
         std::holds_alternative<HidEventQueue::AmbientLight>(event->input);
     if (!std::holds_alternative<HidEventQueue::Acceleration>(event->input) &&
         !ambient)
         interactive_processors_.insert(processor);
+    HidEventTransaction::ReportDelivery deliver_report;
+    if (ambient) {
+        deliver_report =
+            [this, process, processor, sampled_lux, timestamp = event->timestamp](
+                UserlandHleCall& call, std::span<const std::byte> data) {
+                if (sampled_lux && process == consumer_process_ &&
+                    processor == consumer_processor_) {
+                    const auto expected =
+                        kernel_iokit::hid::legacy_ambient_light_report(
+                            timestamp, *sampled_lux);
+                    verified_ambient_lux_ = std::ranges::equal(data, expected)
+                        ? sampled_lux : std::nullopt;
+                }
+                kernel_iokit::hid::enqueue_event_report(call.memory(), *state_,
+                    process, state_->ambient_light_hid_service, data);
+            };
+    }
     const auto queued = HidEventTransaction::enqueue(
         registry_, *consumer, *event, state_->user_interface_geometry,
         state_->darwin_version, sender_for(*event),
-        translation,
-        [this, process, processor, event = *event, track_touch_handoff](bool delivered) mutable {
+        motion,
+        [this, processor, process, track_touch_handoff](
+            bool delivered, HidEventQueue::Event& completed) {
             delivering_processors_.erase(processor);
             interactive_processors_.erase(processor);
             if (state_) {
                 if (track_touch_handoff) {
                     state_->hid_event_queue.note_native_touch_handoff(
-                        process, processor, event, delivered);
-                } else if (delivered && !event.contacts.empty()) {
-                    previous_contacts_ = std::move(event.contacts);
+                        process, processor, completed, delivered);
+                } else if (delivered && !completed.contacts.empty()) {
+                    previous_contacts_ = std::move(completed.contacts);
                 }
                 state_->note_kernel_event_transition();
                 // A report queued during the callback becomes ready now.
                 state_->hid_event_queue.redrive_pending(process, processor);
             }
         },
-        [this, process](
-            UserlandHleCall& call, std::span<const std::byte> data) {
-            kernel_iokit::hid::enqueue_event_report(call.memory(), *state_,
-                process, state_->ambient_light_hid_service, data);
-        });
+        std::move(deliver_report));
     if (!queued) {
         if (track_touch_handoff) {
             state_->hid_event_queue.note_native_touch_handoff(

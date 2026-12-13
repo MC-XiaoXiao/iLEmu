@@ -87,6 +87,7 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/guest_drawable_geometry.cpp
     graphics/guest_eagl_window.cpp
     graphics/mbx2d_hle.cpp
+    graphics/mbx_guest.cpp
     graphics/mbx3d_quad_hle.cpp
     graphics/mbx_client_surface.cpp
     graphics/mbx_cpu_draw.cpp
@@ -118,6 +119,32 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/mbx_connect_hle.cpp)
 add_library(iLEmu::kernel_graphics ALIAS ilemu_kernel_graphics)
 ilemu_configure_module(ilemu_kernel_graphics)
+if(ANDROID)
+    # Build the guest text separately from the Android host target. The
+    # assembler resolves all local offsets, so no guest linker is required.
+    function(ilemu_embed_arm_guest target source)
+        get_filename_component(name "${source}" NAME_WE)
+        set(guest "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+        set(embed "${PROJECT_SOURCE_DIR}/cmake/embed_arm_guest.cmake")
+        add_custom_command(OUTPUT "${guest}.inc"
+            BYPRODUCTS "${guest}.o" "${guest}.bin"
+            COMMAND "${CMAKE_C_COMPILER}" --target=armv6-none-eabi -c
+                "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${guest}.o"
+            COMMAND "${CMAKE_OBJCOPY}" -O binary --only-section=.text
+                "${guest}.o" "${guest}.bin"
+            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${guest}.bin"
+                "-DOUTPUT=${guest}.inc" -P "${embed}"
+            DEPENDS "${source}" "${embed}" VERBATIM)
+        target_sources(${target} PRIVATE "${guest}.inc")
+    endfunction()
+    ilemu_embed_arm_guest(ilemu_kernel hid_digitizer.S)
+    ilemu_embed_arm_guest(ilemu_kernel hid_sensor_report.S)
+    ilemu_embed_arm_guest(ilemu_kernel hid_acceleration.S)
+    ilemu_embed_arm_guest(ilemu_kernel hid_call_and_release.S)
+    ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/mbx_guest.S)
+    ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/surface_properties.S)
+    target_include_directories(ilemu_kernel_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 
 add_library(ilemu_kernel_bsd_baseband_device STATIC
     bsd/device/baseband/device.cpp

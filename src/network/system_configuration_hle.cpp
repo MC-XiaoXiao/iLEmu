@@ -31,7 +31,10 @@ SystemConfigurationHle::SystemConfigurationHle(UserlandHleRegistry& registry)
         std::string { interface_discovery_helper });
     registry.register_function(std::string { system_configuration_image },
         "_SCNetworkInterfaceCopyAll",
-        [this](UserlandHleCall& call) { begin_interface_discovery(call); });
+        [this](UserlandHleCall& call) { begin_interface_discovery(call); },
+        UserlandHleRegistry::SymbolLookup::Image,
+        UserlandHleRegistry::EntryPatch::Memory,
+        UserlandHleRegistry::RoutineKind::Acceleration);
 }
 
 void SystemConfigurationHle::begin_interface_discovery(UserlandHleCall& call)

@@ -12,6 +12,7 @@ import com.google.android.material.textview.MaterialTextView
 import com.xxiao.ilemu.AppSettings
 import com.xxiao.ilemu.BuildConfig
 import com.xxiao.ilemu.FirmwareManagerActivity
+import com.xxiao.ilemu.SessionExecutor
 import com.xxiao.ilemu.R
 import com.xxiao.ilemu.firmware.DownloadedFirmwareStore
 import java.util.concurrent.Executors
@@ -31,6 +32,22 @@ internal class AppSettingsContent(private val activity: AppCompatActivity, body:
         ui.switchPreference(interaction, "使用主机相机", "关闭时相机取景将显示彩条测试画面", prefs.useHostCamera) { prefs.useHostCamera = it }
 
         val defaults = ui.section(body, "默认值")
+        val unavailable = SessionExecutor.nativeUnavailableReason(activity)
+        val executors = SessionExecutor.entries.filter { it == SessionExecutor.JIT || unavailable == null }
+        val executorLabels = executors.map { activity.getString(it.label) }.toTypedArray()
+        fun executorSummary(executor: SessionExecutor) = activity.getString(when (executor) {
+            SessionExecutor.JIT -> R.string.session_executor_jit_default
+            SessionExecutor.NATIVE_A32 -> R.string.session_executor_native_a32_description
+        })
+        unavailable?.let { defaults.addView(ui.text(it, ScreenUi.Type.BODY, true)) }
+        ui.preference(defaults, activity.getString(R.string.session_executor), executorSummary(prefs.sessionExecutor)) { summary ->
+            MaterialAlertDialogBuilder(activity).setTitle(R.string.session_executor)
+                .setSingleChoiceItems(executorLabels, executors.indexOf(prefs.sessionExecutor)) { dialog, which ->
+                    prefs.sessionExecutor = executors[which]
+                    summary.text = executorSummary(executors[which])
+                    dialog.dismiss()
+                }.setNegativeButton("取消", null).show()
+        }
         ui.numberPreference(defaults, "CPU 核数", (1..8).toList(), prefs.defaultCores) { prefs.defaultCores = it }
         ui.numberPreference(defaults, "每执行器 JIT 缓存", listOf(8,16,32,64,128), prefs.defaultJit, " MiB") { prefs.defaultJit = it }
 

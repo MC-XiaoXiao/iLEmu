@@ -9,6 +9,7 @@
 #include "graphics/gles_renderer.hpp"
 #include "graphics/presentation_tracker.hpp"
 
+#include <functional>
 #include <stdexcept>
 #include <utility>
 
@@ -21,12 +22,13 @@ namespace {
         std::shared_ptr<GlesRendererOwner> lifetime;
         std::shared_ptr<CommandEncoder> encoder;
 
-        bool execute(bool finish_gpu,
+        bool execute(bool finish_gpu, bool finish_observed,
             std::span<const HostSurfaceKey> retired) const
         {
             if (!finish_gpu)
                 return encoder && encoder->submit(PerfSubmitReason::MbxFlush);
-            if (!encoder || !encoder->finish(PerfSubmitReason::MbxFinish))
+            if (!encoder ||
+                (!finish_observed && !encoder->finish(PerfSubmitReason::MbxFinish)))
                 return false;
             return renderer && renderer->release(retired);
         }
@@ -83,6 +85,13 @@ bool Mbx2dHle::submission_destination_live(
 void Mbx2dHle::submit(
     UserlandHleCall& call, SubmissionKind kind, bool context_api)
 {
+    // Capture once before admission. A later guest setter belongs to the
+    // next command, including when this submission has to suspend.
+    if (!context_api && kind != SubmissionKind::Terminate && guest_ && guest_->extended &&
+        !guest_->snapshot(call.memory(), *this, true)) {
+        call.set_return(mbx2d_abi::failure);
+        return;
+    }
     auto lease = std::make_shared<GraphicsCallLease>();
     lease->owner = call.cpu().processor_id();
     auto plan = std::make_shared<SubmissionPlan>();
@@ -105,6 +114,16 @@ void Mbx2dHle::submit(
         if (destination->backing)
             plan->publication =
                 destination->backing->provenance.publication_sequence;
+    }
+    // A flush only enqueues pending work. Finish and swap still need
+    // their own GPU wait or presentation, even after a compositor submit.
+    if (kind == SubmissionKind::Flush && command_encoder_ && host_graphics_ &&
+        GlesCopyAssist::compositor_covers_flush(*host_graphics_)) {
+        const auto live = submission_destination_live(call, *plan);
+        if (live)
+            submit_destination(call, context_api);
+        call.set_return(live ? mbx2d_abi::success : mbx2d_abi::failure);
+        return;
     }
     // The private store stays gated while this plan is pending. Cancellation
     // before admission or failure before cleanup returns the owned snapshot.
@@ -154,16 +173,28 @@ void Mbx2dHle::await_submission(UserlandHleCall& call,
                 plan->retired.swap(retired_client_host_sources_);
             plan->prepared = true;
         }
+        SubmissionBackend backend { host_graphics_, renderer_lifetime_, command_encoder_ };
+        std::function<bool()> prepare_assist;
+        // Bound work on the serial owner. Bulk retirement and teardown
+        // always stay on the worker, even when their fence is signaled.
+        if (plan->kind == SubmissionKind::Finish && plan->retired.size() <= 2 &&
+            backend.encoder && GlesCopyAssist::available()) {
+            prepare_assist = [backend, plan] {
+                // Only the exclusive owner can complete the fence here. The
+                // same queued command still retires every selected surface.
+                plan->finish_observed = backend.encoder->try_finish();
+                return plan->finish_observed;
+            };
+        }
         result = enqueue_gles_host_work(
             0,
-            [backend = SubmissionBackend {
-                 host_graphics_, renderer_lifetime_, command_encoder_ },
-                plan, finish_gpu](DisplayFrame&) {
-                const auto complete = backend.execute(finish_gpu, plan->retired);
+            [backend = std::move(backend), plan, finish_gpu](DisplayFrame&) {
+                const auto complete = backend.execute(
+                    finish_gpu, plan->finish_observed, plan->retired);
                 plan->retired_completed = complete;
                 return complete;
             },
-            plan->bytes);
+            plan->bytes, std::move(prepare_assist));
     } catch (...) {
         lease->consume();
         call.set_return(mbx2d_abi::failure);
@@ -183,13 +214,17 @@ void Mbx2dHle::await_submission(UserlandHleCall& call,
         [this, result, lease, plan](UserlandHleCall& resumed) {
             const auto terminate = plan->kind == SubmissionKind::Terminate;
             const auto same_owner = plan->owner == renderer_owner_;
-            const auto success = result->succeeded() && same_owner &&
-                                 (terminate ||
-                                     submission_destination_live(resumed, *plan));
+            bool success = result->succeeded() && same_owner &&
+                           (terminate || submission_destination_live(resumed, *plan));
             lease->consume();
-            if (same_owner && terminate)
-                reset();
-            else if (success) {
+            if (same_owner && terminate) {
+                // Terminate releases the renderer, not the guest image.
+                // Keep installed branches and retire cached handles before
+                // the next Initialize can reuse their numeric values.
+                if (guest_ && guest_->data && !guest_->clear(resumed))
+                    success = false;
+                reset_renderer();
+            } else if (success) {
                 submit_destination(resumed, plan->context_api);
                 if (plan->kind == SubmissionKind::Swap && display_ &&
                     (!presentation_tracker_ ||

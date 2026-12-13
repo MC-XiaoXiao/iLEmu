@@ -16,6 +16,8 @@
 
 namespace ilemu::execution {
 
+class NativeMemory;
+
 enum class StopReason : std::uint32_t {
     None = 0,
     TickBudget = 1U << 0,
@@ -52,6 +54,29 @@ public:
     virtual ~TranslationObserver() = default;
     virtual void translation_completed(std::uint64_t nanoseconds) noexcept = 0;
 };
+// An immediate SVC handler may authorize repeated, identical word
+// copyouts during the next Run only. The backend may decline. A completed
+// copyout has the same r0, r1 and carry result as the original successful
+// SVC #0x80 with a null input (r1) and a word output (r2).
+struct SvcCopyout {
+    std::uint32_t next_pc;
+    std::uint32_t number;
+    std::uint32_t destination;
+    std::uint32_t value;
+    bool thumb;
+    std::uint32_t completed = 0;
+};
+// For one native entry, a serial caller may authorize specific void
+// bridges whose only inputs are r0..r3. Replay every accepted call in
+// order before processing the next stop. The backend may always decline.
+struct RegisterCallBatch {
+    static constexpr unsigned capacity = 16;
+    struct Entry { std::uint32_t address, instruction; };
+    struct Call { std::uint32_t index, arguments[4]; };
+    std::array<Entry, capacity> entries {};
+    std::array<Call, capacity> calls {};
+    unsigned completed = 0;
+};
 struct RunRequest {
     std::uint64_t tick_budget;
     ExecutionMode mode = ExecutionMode::Run;
@@ -60,6 +85,10 @@ struct RunRequest {
     TranslationObserver* translation_observer = nullptr;
     std::optional<std::uint32_t> block_end_pc;
     bool stop_at_control_flow = false;
+    // Owner metadata. Never transferred to Guest state or runner protocol.
+    std::uint64_t guest_thread_incarnation = 0;
+    SvcCopyout* svc_copyout = nullptr;
+    RegisterCallBatch* register_calls = nullptr;
 };
 struct RunResult {
     StopReason reason = StopReason::None;
@@ -70,6 +99,7 @@ struct RunResult {
     std::uint32_t pc = 0;
     std::optional<std::uint32_t> instruction;
     std::optional<MemoryFault> memory_fault;
+    std::uint64_t low_address_assisted_instructions = 0;
 };
 
 // Opaque instruction-view identity. Tokens must not own guest backing or source
@@ -202,6 +232,7 @@ public:
         return FloatingExceptionProfile::Untrapped;
     }
     virtual MemoryAccess* data_memory() noexcept { return nullptr; }
+    virtual NativeMemory* native_memory() noexcept { return nullptr; }
     // Executed fetches install/validate runtime translations and charge guest
     // VM events. Inspection below must not charge them. Thumb-wide fetches
     // prepare each halfword separately, including a second-page fault. Empty

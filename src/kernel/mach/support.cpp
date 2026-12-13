@@ -130,10 +130,14 @@ namespace mach_support {
             // than querying every page. The existing interval map includes
             // nonresident and no-access mappings as occupied address space.
             const auto region = memory.mapping_region_at_or_after(*candidate);
-            if (!region || static_cast<std::uint64_t>(*candidate) + size <=
-                               region->address)
+            if (region && static_cast<std::uint64_t>(*candidate) + size >
+                              region->address) {
+                candidate = align_candidate(region->end);
+            } else if (const auto end = memory.native_host_load_end(*candidate, size)) {
+                candidate = align_candidate(*end);
+            } else {
                 return candidate;
-            candidate = align_candidate(region->end);
+            }
         }
         return std::nullopt;
     }

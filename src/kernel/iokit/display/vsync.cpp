@@ -59,9 +59,17 @@ namespace {
             static_cast<std::uint32_t>(frame_time >> 32U));
     }
 
+    void write_period(std::vector<std::byte>& bytes, std::uint64_t period)
+    {
+        write_little_word(bytes, argument_offset + 4U * sizeof(std::uint32_t),
+            static_cast<std::uint32_t>(period));
+        write_little_word(bytes, argument_offset + 5U * sizeof(std::uint32_t),
+            static_cast<std::uint32_t>(period >> 32U));
+    }
+
     void refresh_queued_frame_time(KernelSharedState::MachMessage& message,
         const KernelSharedState::IOKitDisplayVSync& registration,
-        std::uint64_t frame_time)
+        std::uint64_t frame_time, std::uint64_t period)
     {
         using namespace iokit_abi::display_vsync;
         // An enable call can replace the callback while its prior completion
@@ -84,8 +92,10 @@ namespace {
             message.bytes, frame_time_offset + sizeof(std::uint32_t));
         const auto previous_frame_time =
             (std::uint64_t { previous_high } << 32U) | previous_low;
-        if (frame_time > previous_frame_time)
+        if (frame_time > previous_frame_time) {
             write_frame_time(message.bytes, frame_time);
+            write_period(message.bytes, period);
+        }
     }
 
     std::uint32_t write_simple_reply(AddressSpace& memory,
@@ -154,7 +164,7 @@ namespace {
     KernelSharedState::MachMessage make_vsync_message(
         std::uint32_t connection_object,
         const KernelSharedState::IOKitDisplayVSync& registration,
-        std::uint64_t frame_time)
+        std::uint64_t frame_time, std::uint64_t period)
     {
         using namespace iokit_abi::display_vsync;
         KernelSharedState::MachMessage message;
@@ -197,12 +207,7 @@ namespace {
         // next animation update, while duplicating the absolute deadline
         // advances time twice.
         write_frame_time(message.bytes, frame_time);
-        write_little_word(
-            message.bytes, argument_offset + 4U * sizeof(std::uint32_t),
-            static_cast<std::uint32_t>(period_absolute_time));
-        write_little_word(
-            message.bytes, argument_offset + 5U * sizeof(std::uint32_t),
-            static_cast<std::uint32_t>(period_absolute_time >> 32U));
+        write_period(message.bytes, period);
         message.destination = registration.notification_port;
         message.display_vsync_connection_object = connection_object;
         message.display_vsync_registration_generation =
@@ -371,14 +376,13 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
                       VsyncDisabled);
         if (vsync.enabled) {
             const auto now = state.clock.now();
-            const auto period = iokit_abi::display_vsync::period_absolute_time;
             // The LCD scan phase is independent of client registration.
             // Preserve a future pulse across the disable/enable pairs emitted
             // by GraphicsServices; repeatedly scheduling at now + period lets a
             // busy client chase the deadline forever and starves its animation
             // callback.
             if (!vsync.next_deadline || *vsync.next_deadline <= now) {
-                vsync.next_deadline = now - now % period + period;
+                vsync.next_deadline = state.next_panel_pulse(now);
             }
             index_vsync_deadline_locked(state, connection_object);
         }
@@ -598,7 +602,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
                        message.display_vsync_registration_generation ==
                            registration.registration_generation;
             });
-        constexpr auto period = iokit_abi::display_vsync::period_absolute_time;
+        const auto period = state.display_period_ns;
         const auto elapsed_periods = (deadline - indexed_deadline) / period;
         const auto frame_time = indexed_deadline + elapsed_periods * period;
         if (queued == queue.end()) {
@@ -607,7 +611,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
                 std::chrono::steady_clock::now();
             state.enqueue_mach_message_locked(registration.notification_port,
                 make_vsync_message(
-                    connection_object, registration, frame_time));
+                    connection_object, registration, frame_time, period));
             performance_counters().record_vsync_due(registration.owner_pid,
                 registration.async_reference
                     [iokit_abi::display_vsync::async_refcon_index],
@@ -616,7 +620,7 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
         } else {
             // Coalesced pulses update the sample on the mach_absolute_time
             // clock without moving the message or changing its enqueue age.
-            refresh_queued_frame_time(*queued, registration, frame_time);
+            refresh_queued_frame_time(*queued, registration, frame_time, period);
             performance_counters().record_display_vsync_coalesced();
         }
         registration.next_deadline = frame_time + period;

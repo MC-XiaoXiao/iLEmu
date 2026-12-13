@@ -55,6 +55,7 @@ bool AddressSpace::copy_in_immutable_page(std::uint32_t address,
         return false;
     if (!page.backing)
         record_resident_page_locked();
+    note_canonical_page_change_locked(address);
     page.backing = std::move(backing);
     page.file_cached = true;
     page.copy_on_write_possible = true;

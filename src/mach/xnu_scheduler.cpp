@@ -903,6 +903,37 @@ std::optional<XnuScheduledSlice> XnuScheduler::choose_next(
 std::optional<XnuScheduledSlice> XnuScheduler::choose_next(
     std::size_t processor, std::optional<XnuThreadId> preferred)
 {
+    return choose_next_for_execution(processor, preferred, false);
+}
+
+std::optional<XnuScheduledSlice> XnuScheduler::reserve_native_slice(
+    std::size_t processor, XnuThreadId thread)
+{
+    return choose_next_for_execution(processor, thread, true);
+}
+
+bool XnuScheduler::native_slice_pending(const XnuScheduledSlice& slice) const
+{
+    const auto found = threads_.find(slice.thread);
+    return slice.native_token != 0 && found != threads_.end() &&
+           found->second.execution_pending &&
+           found->second.native_execution_token == slice.native_token;
+}
+
+bool XnuScheduler::activate_native_slice(const XnuScheduledSlice& slice)
+{
+    if (!native_slice_pending(slice))
+        return false;
+    auto& record = threads_.at(slice.thread);
+    record.native_execution_token = 0;
+    if (record.info.state == XnuThreadState::Running)
+        install_processor_context(record, slice.processor);
+    return true;
+}
+
+std::optional<XnuScheduledSlice> XnuScheduler::choose_next_for_execution(
+    std::size_t processor, std::optional<XnuThreadId> preferred, bool native)
+{
     PerformanceLatencyScope latency { PerfLatencyKind::SchedulerSelection,
         performance_counters().cpu_source_diagnostics_enabled() };
     if (processor >= processor_run_queues_.size())
@@ -911,6 +942,7 @@ std::optional<XnuScheduledSlice> XnuScheduler::choose_next(
     if (preferred) {
         const auto iterator = threads_.find(*preferred);
         if (iterator == threads_.end() || !iterator->second.queued ||
+            (native && iterator->second.execution_pending) ||
             (iterator->second.info.bound_processor &&
                 *iterator->second.info.bound_processor != processor)) {
             return std::nullopt;
@@ -932,12 +964,14 @@ std::optional<XnuScheduledSlice> XnuScheduler::choose_next(
     transition_state(thread, record, XnuThreadState::Running);
     record.execution_pending = true;
     track_usage(record);
-    if (processor_contexts_[processor] != thread) {
-        // XNU thread_invoke charges the incoming thread, including returns
-        // from idle. Aggregate at task lifetime; avoid scanning retired threads.
-        ++task_history_.at(thread.process).context_switches;
-        release_processor_context(record);
-        processor_contexts_[processor] = thread;
+    if (native) {
+        if (++next_native_execution_token_ == 0)
+            ++next_native_execution_token_;
+        record.native_execution_token = next_native_execution_token_;
+        if (record.info.last_processor != processor)
+            release_processor_context(record);
+    } else {
+        install_processor_context(record, processor);
     }
     record.info.last_processor = processor;
     if (record.info.timeshare &&
@@ -950,7 +984,8 @@ std::optional<XnuScheduledSlice> XnuScheduler::choose_next(
     record.enqueued_at = { };
     performance_counters().record_scheduler_dispatch();
     return XnuScheduledSlice { thread, processor, record.info.remaining_quantum,
-        runnable_since, record.runnable_generation, front_continuation };
+        runnable_since, record.runnable_generation, front_continuation,
+        record.native_execution_token };
 }
 
 XnuPreemption XnuScheduler::preemption_for(
@@ -1045,6 +1080,7 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
     auto& record = iterator->second;
     const auto consumed_ticks = charge.usage_ticks;
     record.execution_pending = false;
+    record.native_execution_token = 0;
     // XNU's thread_timer_delta includes running user and kernel CPU time.
     // Interactive execution measures that same CPU duration for the quantum;
     // use it for scheduling pressure too, including translation and HLE work.
@@ -1200,6 +1236,18 @@ void XnuScheduler::release_processor_context(const ThreadRecord& record)
     if (const auto processor = record.info.last_processor;
         processor && processor_contexts_[*processor] == record.id)
         processor_contexts_[*processor].reset();
+}
+
+void XnuScheduler::install_processor_context(
+    const ThreadRecord& record, std::size_t processor)
+{
+    if (processor_contexts_[processor] == record.id)
+        return;
+    // XNU thread_invoke charges the incoming thread, including returns
+    // from idle. Aggregate at task lifetime; avoid scanning retired threads.
+    ++task_history_.at(record.id.process).context_switches;
+    release_processor_context(record);
+    processor_contexts_[processor] = record.id;
 }
 
 void XnuScheduler::finish_host_await(ThreadRecord& record)

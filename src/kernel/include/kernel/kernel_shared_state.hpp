@@ -87,6 +87,7 @@
 #include "foundation/virtual_clock.hpp"
 #include "graphics/core_animation_remote_abi.hpp"
 #include "kernel/baseband_device.hpp"
+#include "kernel/offline_serial_device.hpp"
 #include "kernel/darwin_memorystatus_abi.hpp"
 #include "kernel/darwin_packet_filter_device.hpp"
 #include "kernel/darwin_psynch_runtime.hpp"
@@ -273,6 +274,8 @@ struct PendingMachReceive {
     // waiter that started on a port set continues to use that set object after
     // its name is renamed.
     bool receive_is_port_set { };
+    // A firmware callback retries this trap, so only a plain receive is safe.
+    bool hid_callback_allowed { };
     // The object-scoped generation observed while this receive last found no
     // message. Enqueues to the object or its set members, rights loss and
     // topology changes invalidate this snapshot; unrelated queues need not.
@@ -777,6 +780,8 @@ struct KernelSharedState {
         std::shared_ptr<FseventSubscription> fsevent_subscription;
         std::shared_ptr<bsd::baseband_device::OpenDescription>
             baseband_open_description;
+        std::shared_ptr<bsd::offline_serial_device::ResetOpenDescription>
+            bluetooth_reset_open_description;
         std::optional<SocketPairEndpoint> socket_endpoint;
         std::shared_ptr<UnixListener> unix_listener_state;
         std::shared_ptr<RouteSocketState> route_socket_state;
@@ -1935,6 +1940,14 @@ struct KernelSharedState {
     // port is also a global ipc_port object, never a task-local Mach name.
     std::map<std::uint32_t, IOKitDisplayVSync> iokit_display_vsync;
     std::uint64_t iokit_display_vsync_registration_generation { };
+    std::uint64_t display_period_ns { iokit_abi::display_vsync::period_absolute_time };
+    std::uint64_t display_anchor_ns {};
+    [[nodiscard]] std::uint64_t next_panel_pulse(std::uint64_t now) const
+    {
+        if (now < display_anchor_ns)
+            return display_anchor_ns;
+        return now + display_period_ns - (now - display_anchor_ns) % display_period_ns;
+    }
     // Enabled registrations are indexed by their next timer deadline so the
     // kernel deadline path does not scan every display connection.
     std::set<std::pair<std::uint64_t, std::uint32_t>>
@@ -1982,6 +1995,8 @@ struct KernelSharedState {
     std::uint64_t system_keybag_handle { };
     std::shared_ptr<KeyStore> key_store;
     bsd::baseband_device::State baseband_device_state;
+    const std::shared_ptr<bsd::offline_serial_device::State> offline_serial =
+        std::make_shared<bsd::offline_serial_device::State>();
     darwin::packet_filter::State packet_filter_device_state;
     std::uint32_t mobile_framebuffer_service { };
     std::uint32_t external_framebuffer_service { };

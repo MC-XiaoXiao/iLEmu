@@ -8,6 +8,8 @@ import android.annotation.SuppressLint
 import androidx.appcompat.app.AlertDialog
 import android.content.Context
 import android.content.res.Configuration
+import android.hardware.display.DisplayManager
+import android.view.Display
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
@@ -45,6 +47,8 @@ class EmulatorActivity : SDLActivity() {
 
     override fun getArguments(): Array<String> {
         val arguments = intent.getStringArrayExtra("arguments") ?: arrayOf("help")
+        if (SessionExecutor.fromArguments(arguments) == SessionExecutor.NATIVE_A32)
+            nativeSetenv("ILEMU_NATIVE_A32_RUNNER", SessionExecutor.nativeRunner(this).path)
         val delimiter = if (arguments.firstOrNull() == "boot") arguments.indexOf("--") else -1
         val hostEnd = if (delimiter >= 0) delimiter else arguments.size
         val log = SessionLogs.file(this, containerId).also { it.parentFile?.mkdirs() }
@@ -134,10 +138,17 @@ class EmulatorActivity : SDLActivity() {
                     0 -> showLog()
                     1 -> {
                         val entry = containerId?.let { runCatching { ContainerRepository(this).get(it) }.getOrNull() }
-                        MaterialAlertDialogBuilder(this).setTitle("运行配置").setMessage(
-                            "${entry?.device ?: "诊断会话"}\n" +
-                                (entry?.let { "iOS ${it.version} (${it.build})\n${it.cores} 核 · JIT ${it.jitCacheMiB} MiB\n\n关闭后可在容器设置中修改。" } ?: "")
-                        ).setPositiveButton("关闭", null).show()
+                        val executor = SessionExecutor.fromArguments(intent.getStringArrayExtra("arguments").orEmpty())
+                        val configuration = buildList {
+                            add(entry?.device ?: "诊断会话")
+                            entry?.let {
+                                add("iOS ${it.version} (${it.build})")
+                                add(if (executor == SessionExecutor.JIT) "${it.cores} 核 · JIT ${it.jitCacheMiB} MiB" else "${it.cores} 核")
+                            }
+                            add(getString(R.string.session_executor_active, getString(executor.label)))
+                        }.joinToString("\n")
+                        MaterialAlertDialogBuilder(this).setTitle("运行配置").setMessage(configuration)
+                            .setPositiveButton("关闭", null).show()
                     }
                     2 -> confirmStop()
                 }
@@ -158,7 +169,47 @@ class EmulatorActivity : SDLActivity() {
         stopDialog = MaterialAlertDialogBuilder(this).setTitle("关闭模拟器？").setMessage("结束当前运行并保存容器数据。")
             .setNegativeButton("继续运行", null).setPositiveButton("关闭") { _, _ -> sendCommand("quit") }.show()
     }
+    private var panelManager: DisplayManager? = null
+    private var observedMode: Int? = null
+    private val panelListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = updatePanel()
+        override fun onDisplayRemoved(displayId: Int) = updatePanel()
+        override fun onDisplayChanged(displayId: Int) = updatePanel()
+    }
+
+    private fun updatePanel() {
+        val manager = panelManager ?: return
+        // A callback on this looper cannot disambiguate multiple displays.
+        val mode = runCatching {
+            manager.displays.singleOrNull()?.takeIf {
+                it.displayId == Display.DEFAULT_DISPLAY && it.state == Display.STATE_ON &&
+                    it.refreshRate in 58f..62.5f && it.mode.refreshRate in 58f..62.5f
+            }?.mode?.modeId
+        }.getOrNull()
+        if (observedMode == mode) return
+        if (observedMode != null) NativeBridge.observePanel(false)
+        observedMode = mode
+        if (mode != null) NativeBridge.observePanel(true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val args = intent.getStringArrayExtra("arguments").orEmpty()
+        if (mBrokenLibraries || args.firstOrNull() != "boot" ||
+            SessionExecutor.fromArguments(args) != SessionExecutor.NATIVE_A32) return
+        val manager = getSystemService(DisplayManager::class.java) ?: return
+        panelManager = manager
+        manager.registerDisplayListener(panelListener, null)
+        updatePanel()
+    }
+
     override fun onPause() {
+        panelManager?.let {
+            it.unregisterDisplayListener(panelListener)
+            panelManager = null
+            observedMode = null
+            NativeBridge.observePanel(false)
+        }
         hostCamera?.stop()
         frame?.releaseButtons(); hostSensors?.stop()
         if (!mBrokenLibraries) sendCommand("quit")

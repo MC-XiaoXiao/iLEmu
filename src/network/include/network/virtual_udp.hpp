@@ -96,7 +96,6 @@ private:
         VirtualUdpSocket& socket, std::size_t capacity, SocketReceiveTarget* target);
     [[nodiscard]] std::vector<std::byte> local_address(
         const VirtualUdpSocket& socket) const;
-    [[nodiscard]] bool readable(const VirtualUdpSocket& socket) const;
     [[nodiscard]] std::size_t pending_bytes(
         const VirtualUdpSocket& socket) const;
     [[nodiscard]] bool broadcast_address_locked(
@@ -134,7 +133,7 @@ public:
         std::size_t capacity, SocketReceiveTarget* target = nullptr);
     [[nodiscard]] std::vector<std::byte> local_address() const;
     [[nodiscard]] std::optional<std::vector<std::byte>> peer_address() const;
-    [[nodiscard]] bool readable() const;
+    [[nodiscard]] bool readable(std::uint64_t* read_generation = nullptr) const;
     [[nodiscard]] std::size_t pending_bytes() const;
     [[nodiscard]] bool writable() const { return !defunct(); }
 
@@ -163,6 +162,7 @@ private:
     std::vector<std::byte> connected_address_;
     std::set<std::vector<std::byte>> multicast_groups_;
     std::deque<VirtualUdpDatagram> incoming_;
+    std::uint64_t read_generation_ {};
     bool multicast_loop_ { true };
     std::atomic_bool defunct_ { false };
 };

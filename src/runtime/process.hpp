@@ -162,6 +162,9 @@ struct Runtime {
     std::uint64_t translation_profile_mapping_generation { };
     std::uint64_t timer_deadline_generation { };
     bool timer_deadline_observed { };
+    bool reported_low_address_assist { };
+    bool reported_native_runner { };
+    std::uint32_t last_native_runner_pid { };
 
     [[nodiscard]] std::uint64_t begin_image_transition(
         HostResourceController& host_resources)
@@ -185,6 +188,7 @@ struct Runtime {
         execution_prepare_task.reset();
         precompile_tasks.clear();
         resume_after_execution_prepare = false;
+        reported_native_runner = false;
         set_image_activation_pending(false);
         activation_release_deadline.reset();
         return next_epoch;

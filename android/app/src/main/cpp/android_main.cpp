@@ -12,6 +12,9 @@
 #include <SDL.h>
 #include <SDL_system.h>
 #include <android/log.h>
+#include <android/choreographer.h>
+#include <chrono>
+#include "foundation/android_display_clock.hpp"
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -102,6 +105,44 @@ bool send_command(const char* path, const char* command)
     ::close(fd);
     return count == static_cast<ssize_t>(line.size());
 }
+}
+
+namespace {
+// Both JNI lifecycle calls and callbacks run on the Activity main looper.
+// At most one outstanding callback. Epoch prevents reuse after pause/resume.
+AChoreographer* panel_source {};
+std::uintptr_t panel_epoch {};
+
+void post_panel_frame(long delay_ms = 0);
+void panel_frame(std::int64_t ns, void* data)
+{
+    if (!panel_source || reinterpret_cast<std::uintptr_t>(data) != panel_epoch)
+        return;
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    post_panel_frame(ilemu::android_display_clock.observe(ns, now));
+}
+
+void post_panel_frame(long delay_ms)
+{
+    auto* token = reinterpret_cast<void*>(panel_epoch);
+    // API 24 supplies the full monotonic timestamp on the arm64 host.
+    static_assert(sizeof(long) == sizeof(std::int64_t));
+    AChoreographer_postFrameCallbackDelayed(panel_source,
+        [](long ns, void* data) { panel_frame(ns, data); }, token, delay_ms);
+}
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_NativeBridge_observePanel(
+    JNIEnv*, jobject, jboolean enabled)
+{
+    if ((panel_source != nullptr) == (enabled == JNI_TRUE))
+        return;
+    ++panel_epoch;
+    ilemu::android_display_clock.reset();
+    panel_source = enabled ? AChoreographer_getInstance() : nullptr;
+    if (panel_source)
+        post_panel_frame();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_isRunning(

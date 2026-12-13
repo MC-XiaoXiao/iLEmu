@@ -1,0 +1,233 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#pragma once
+
+#include "execution/memory.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+
+namespace ilemu::execution {
+
+constexpr std::size_t native_page_size = 4096;
+constexpr std::size_t native_canonical_arena_count = 6;
+enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
+using NativePageBytes = std::array<std::byte, native_page_size>;
+
+struct NativePage {
+    NativePageBytes bytes { };
+    unsigned permissions = 0;
+    // Multiple addresses with the same nonzero identity share writes.
+    std::uint64_t shared_storage = 0;
+    std::uint64_t storage = 0;
+    std::uint64_t write_generation = 0;
+    // Physical generation includes writes through aliases and file descriptors.
+    std::uint64_t shared_write_generation = 0;
+    // A sparse refresh can check external writes without revisiting the
+    // mapping after its local change journal has been drained.
+    std::shared_ptr<const std::atomic<std::uint64_t>> external_write_token {};
+    std::uint64_t external_write_generation = 0;
+    bool private_write_safe = false;
+    // The canonical page may be copied into a read-only shadow during a
+    // native lease. Shared writers and mutable file aliases are excluded.
+    bool private_read_safe = false;
+};
+
+struct NativePageResult {
+    std::optional<NativePage> page { };
+    std::optional<MemoryFault> fault { };
+    const char* incompatibility = nullptr;
+};
+
+struct NativeHostLoad {
+    std::uint32_t base;
+    std::uint64_t end;
+};
+
+class NativeMemorySession {
+public:
+    virtual ~NativeMemorySession() = default;
+    virtual std::span<const NativeHostLoad> host_image_loads() const noexcept { return {}; }
+    [[nodiscard]] virtual bool supports_anywhere_probe() const noexcept { return false; }
+    // Check only a proposed ordinary anywhere allocation. No guest bytes or
+    // host mappings are retained by a successful availability check.
+    virtual bool permits_anywhere_range(std::uint32_t, std::uint32_t) { return true; }
+    [[nodiscard]] virtual bool supports_anywhere_search() const noexcept { return false; }
+    virtual std::optional<std::uint32_t>
+    find_anywhere_range(std::uint32_t, std::uint32_t, std::uint32_t) { return {}; }
+    // Exec can retain the owned host process after revoking its old mappings.
+    virtual bool reset_for_exec() noexcept { return false; }
+
+    // Notify only while the address space owns the memory gate. Bound the
+    // change list so notification after a guest write cannot fail allocation.
+    void record_changed_page(std::uint32_t base) noexcept
+    {
+        if (full_refresh_ || (changed_count_ != 0 &&
+                changed_pages_[changed_count_ - 1] == base))
+            return;
+        if (changed_count_ == changed_pages_.size()) {
+            invalidate_mirrors();
+            return;
+        }
+        changed_pages_[changed_count_++] = base;
+    }
+
+    void invalidate_mirrors() noexcept
+    {
+        changed_count_ = 0;
+        full_refresh_ = true;
+    }
+
+    void validate_mirrors() noexcept
+    {
+        changed_count_ = 0;
+        full_refresh_ = false;
+    }
+
+    void acknowledge_page(std::uint32_t base) noexcept
+    {
+        for (std::size_t index = 0; index < changed_count_;) {
+            if (changed_pages_[index] == base)
+                changed_pages_[index] = changed_pages_[--changed_count_];
+            else
+                ++index;
+        }
+    }
+
+    [[nodiscard]] std::span<const std::uint32_t> changed_pages() const noexcept
+    {
+        return { changed_pages_.data(), changed_count_ };
+    }
+
+    [[nodiscard]] bool needs_full_refresh() const noexcept { return full_refresh_; }
+
+    // The PID belongs to this session's owned runner, when one exists.
+    [[nodiscard]] virtual std::optional<std::uint32_t> host_process_id() const noexcept
+    {
+        return {};
+    }
+
+private:
+    // Cover one MiB of consecutive 4 KiB pages without scanning the
+    // entire mirror set when a temporary mapping is released.
+    std::array<std::uint32_t, 256> changed_pages_ {};
+    std::size_t changed_count_ = 0;
+    bool full_refresh_ = true;
+};
+
+// A runner holds a lease until it has stopped and published its writes.
+// Guest mappings remain stable and copyout cannot race that publication.
+class NativeMemoryLease {
+public:
+    using CanonicalObserverStamp = std::array<std::uint64_t, 2>;
+
+    struct CanonicalPage {
+        std::shared_ptr<void> pin;
+        std::uint64_t storage;
+        int descriptor;
+        std::uint32_t offset;
+        std::uint32_t base;
+        bool permitted = false;
+        // Zero for anonymous mappings. A detached file page must recheck the
+        // file interval if the address space has since applied VM_PROT_COPY.
+        std::uint64_t file_copy_revision = 0;
+    };
+
+    virtual ~NativeMemoryLease() = default;
+    virtual std::unique_ptr<NativeMemorySession>& session() noexcept = 0;
+    // Preflight the executable image's fixed address without faulting it in.
+    virtual std::optional<std::uint32_t> image_probe_address() const noexcept
+    {
+        return {};
+    }
+    // A fresh task may replace an unpublished worker only at a validated
+    // main-image page. An exec with a previously published worker cannot.
+    virtual bool allows_initial_image_retry() const noexcept { return false; }
+    virtual std::optional<std::uint32_t> host_image_overlap(
+        std::span<const NativeHostLoad>) const { return {}; }
+    // An executed access can install a VM translation, materialize file bytes,
+    // and charge the task. A result may instead identify a fault or a native
+    // mapping incompatibility.
+    virtual NativePageResult snapshot_page(
+        std::uint32_t address, NativeAccess access) = 0;
+    // Refresh a cached mapping without preparing a speculative access.
+    // Empty tells the runner to discard the mapping.
+    virtual std::optional<NativePage> refresh_page(std::uint32_t base) = 0;
+    // Migrate a proven private data page to canonical physical storage.
+    // The runner retains its own pin through UNMAP or reap.
+    virtual std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t)
+    {
+        return {};
+    }
+    // Opt in when an equal stamp certifies previously validated aliases.
+    // An unknown stamp requires exact validation under the current lease.
+    virtual std::optional<CanonicalObserverStamp> canonical_observer_stamp() const noexcept
+    {
+        return {};
+    }
+    // Check every retained unguarded alias before RUN under the same lease.
+    // A false result requires dropping the alias and refreshing canonical
+    // bytes into the ordinary mirror before allowing guest execution.
+    virtual void validate_unobserved_canonical_pages(std::span<CanonicalPage> pages) const
+    {
+        for (auto& page : pages)
+            page.permitted = false;
+    }
+    // Recheck already validated aliases using their previous stamp when the
+    // implementation can prove which mappings could have changed.
+    virtual void refresh_unobserved_canonical_pages(std::span<CanonicalPage> pages,
+        std::optional<CanonicalObserverStamp>)
+    {
+        validate_unobserved_canonical_pages(pages);
+    }
+    virtual bool is_page_current(std::uint32_t, const NativePage&) const
+    {
+        return false;
+    }
+    // Opt in to sparse local invalidation via the session. Descriptor writes
+    // can change private file-backed bytes before COW without a local change.
+    virtual std::optional<std::uint64_t> descriptor_write_generation() const noexcept
+    {
+        return {};
+    }
+    // An unchanged sample certifies that no external write token advanced.
+    // Pages without a token still need individual validation on every entry.
+    virtual std::optional<std::uint64_t> tracked_write_generation() const noexcept
+    {
+        return {};
+    }
+    // Apply bytes changed by a child write, using the snapshot as its baseline.
+    // Call this only for a page the child actually dirtied.
+    virtual bool commit_dirty_page(std::uint32_t base,
+        const NativePageBytes& original, const NativePageBytes& incoming) = 0;
+    // Publish the bytes of one shared physical page, recording the writes of
+    // each distinct, sorted guest VA that actually hit its write guard.
+    virtual bool commit_dirty_aliases(std::span<const std::uint32_t> writers,
+        const NativePageBytes& original, const NativePageBytes& incoming)
+    {
+        return writers.size() == 1 && commit_dirty_page(writers.front(), original, incoming);
+    }
+};
+
+// Serializes a software step with native alias access without retaining or
+// accessing the native process session.
+class NativeSoftwareAssistLease {
+public:
+    virtual ~NativeSoftwareAssistLease() = default;
+};
+
+class NativeMemory {
+public:
+    virtual ~NativeMemory() = default;
+    virtual std::unique_ptr<NativeMemoryLease> acquire_native_memory() = 0;
+    virtual std::unique_ptr<NativeSoftwareAssistLease> acquire_native_software_assist()
+    {
+        return {};
+    }
+};
+
+}

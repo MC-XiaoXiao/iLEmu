@@ -25,6 +25,12 @@ internal class SessionLauncher(private val activity: AppCompatActivity) {
         state.putStringArray("pendingArguments", pendingArguments); state.putString("pendingContainerId", pendingId)
     }
     fun launch(arguments: Array<String>, id: String? = null) {
+        if (SessionExecutor.fromArguments(arguments) == SessionExecutor.NATIVE_A32) {
+            SessionExecutor.nativeUnavailableReason(activity)?.let {
+                Toast.makeText(activity, it, Toast.LENGTH_LONG).show()
+                return
+            }
+        }
         val prefs = activity.getSharedPreferences("MainActivity", 0)
         if (arguments.firstOrNull() == "boot" && activity.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
             !prefs.getBoolean("locationPermissionRequested", false)) {

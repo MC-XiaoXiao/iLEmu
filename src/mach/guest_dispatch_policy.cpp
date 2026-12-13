@@ -102,6 +102,77 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
     return finish();
 }
 
+std::optional<XnuThreadId> GuestDispatchPolicy::choose_native_thread(
+    const XnuScheduler& scheduler, GuestDispatchObservation observation)
+{
+    const auto yielded = observation.realtime_yielded_thread;
+    const auto priority_head = scheduler.processor_count() == 1U
+        ? scheduler.peek_next_for_processor(0U) : std::nullopt;
+    const auto use_guest_priority = priority_head && priority_head != yielded;
+    const auto fifo_turn =
+        native_fifo_bypasses_ >= preferred_process_burst_limit;
+    auto oldest = priority_head && scheduler.runnable_count() == 1U
+        ? priority_head : scheduler.oldest_runnable_thread_except(yielded);
+    if (!oldest && yielded)
+        oldest = scheduler.oldest_runnable_thread_except();
+    const auto ordinary = use_guest_priority && !fifo_turn ? priority_head : oldest;
+    const auto grant = [&](std::optional<XnuThreadId> thread) {
+        // Priority and interactive grants can already serve the FIFO head.
+        // Count actual bypasses, including when the priority head yielded.
+        native_fifo_bypasses_ = thread == oldest ? 0U : native_fifo_bypasses_ + 1U;
+        return thread;
+    };
+    if (yielded) {
+        for (auto* target : { &observation.input_target_thread,
+                 &observation.queued_input_thread, &observation.frame_dependency_thread,
+                 &observation.ipc_dependency_thread }) {
+            if (*target == yielded)
+                target->reset();
+        }
+    }
+
+    auto decision = decide_hint(scheduler, observation);
+    // Reserve the last preferred turn for a ready guest launch destination
+    // when display callbacks have kept the application off the fast path.
+    if ((native_bypasses_ == preferred_process_burst_limit - 1U ||
+            (use_guest_priority &&
+                native_fifo_bypasses_ == preferred_process_burst_limit - 1U)) &&
+        observation.foreground_transition_process) {
+        if (const auto launching = scheduler.highest_priority_runnable_thread(
+                *observation.foreground_transition_process, yielded)) {
+            decision.preferred_thread = launching;
+            decision.reason = GuestDispatchReason::ForegroundTransition;
+        }
+    }
+    auto preferred = decision.preferred_thread;
+    const auto ordinary_dependency = preferred &&
+        ((decision.reason == GuestDispatchReason::RealtimeDependency &&
+             preferred->process != observation.realtime_process) ||
+            (decision.reason == GuestDispatchReason::ForegroundTransition &&
+                preferred->process != observation.foreground_transition_process));
+    // A settled visible owner can have runnable work between interrupts. Use
+    // the actual guest priority within that task and respect higher-priority
+    // work even when its FIFO position is behind the owner.
+    if (!preferred && observation.active_process &&
+        !observation.realtime_work_pending && !observation.frame_dependency_thread &&
+        !observation.input_target_thread && !observation.queued_input_thread &&
+        !observation.foreground_transition_process) {
+        const auto active = scheduler.highest_priority_runnable_thread(
+            *observation.active_process, yielded);
+        if (active && !outranked_by_run_queue(scheduler, *active))
+            preferred = active;
+    }
+    if (fifo_turn || !ordinary || !preferred || preferred == ordinary || preferred == yielded ||
+        ordinary_dependency || native_bypasses_ >= preferred_process_burst_limit) {
+        native_bypasses_ = 0U;
+        return grant(ordinary);
+    }
+    if (decision.reason == GuestDispatchReason::ForegroundProcess)
+        last_foreground_preference_ = preferred->process;
+    ++native_bypasses_;
+    return grant(preferred);
+}
+
 void GuestDispatchPolicy::observe_execution(std::size_t /*processor*/,
     XnuThreadId thread, std::uint64_t ticks_consumed)
 {

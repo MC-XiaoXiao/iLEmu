@@ -143,6 +143,7 @@ void CompatibilityKernel::release_process_descriptors()
     fsevent_descriptors_.clear();
     posix_semaphore_descriptors_.clear();
     baseband_open_descriptions_.clear();
+    bluetooth_reset_open_descriptions_.clear();
     bpf_descriptors_.clear();
     host_socket_watches_.clear();
     pending_host_readiness_.clear();

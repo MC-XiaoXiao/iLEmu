@@ -17,12 +17,14 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "execution/run.hpp"
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/firmware_routine.hpp"
@@ -88,6 +90,9 @@ public:
     // Actual Guest waits continue to use suspend_until.
     void suspend_for_host(std::function<bool()> ready, Continuation completion,
         std::uint64_t completion_sequence = 0);
+    // The image gate must also guarantee that the next register-only
+    // handlers cannot block, redirect or access guest memory.
+    void allow_register_calls() { allow_register_calls_ = true; }
     [[nodiscard]] bool has_pending_completion() const
     {
         return static_cast<bool>(pending_completion_);
@@ -121,6 +126,25 @@ public:
     // zero, just like native Darwin callback registrations.
     [[nodiscard]] bool continue_deferred_guest_callback(std::uint32_t address,
         Continuation setup, Continuation completion = { });
+    // A guest frontend can combine firmware calls on the current thread.
+    // Function pointers retain the ARM/Thumb selector for guest BLX.
+    [[nodiscard]] std::optional<std::uint32_t> guest_function_pointer(
+        std::string_view symbol) const;
+    [[nodiscard]] bool setup_deferred_arm_frontend(
+        std::span<const std::uint8_t> image, std::span<const std::byte> arguments,
+        std::uint32_t frame_bytes);
+    // Run one ARM adapter through the regular guest return gate. The
+    // continuation receives the address of the in/out arguments on the
+    // guest stack, with the caller's stack pointer already restored.
+    [[nodiscard]] bool call_arm_frontend(std::span<const std::uint8_t> image,
+        std::span<const std::byte> arguments, std::uint32_t frame_bytes,
+        std::function<void(UserlandHleCall&, std::uint32_t)> completion);
+    // Redirect exact ARM bridge entries to a position-independent guest
+    // image. Each export starts with an (entry, fallback SVC) offset pair
+    // in the image directory. Returns the adjacent private data page.
+    [[nodiscard]] std::optional<std::uint32_t> install_arm_frontend(
+        std::span<const std::string_view> symbols,
+        std::span<const std::uint8_t> image, std::span<const std::byte> initial);
     // Verify the firmware at the intercepted entry before installing an ARMv7
     // argument gate. Calls outside the inclusive range stay in the guest.
     [[nodiscard]] bool guard_unsigned_argument(
@@ -149,6 +173,13 @@ public:
 
 private:
     friend class UserlandHleRegistry;
+    struct ArmFrame {
+        std::uint32_t entry;
+        std::uint32_t stack;
+    };
+    [[nodiscard]] std::optional<ArmFrame> prepare_arm_frame(
+        std::span<const std::uint8_t> image, std::span<const std::byte> arguments,
+        std::uint32_t frame_bytes);
     UserlandHleCall(UserlandHleRegistry& registry, Cpu& cpu,
         AddressSpace& memory, Output& output, std::uint32_t process_id,
         std::string_view symbol, std::uint8_t prefix_arguments = 0U);
@@ -163,9 +194,11 @@ private:
     std::string_view symbol_;
     std::array<std::uint32_t, 4> prefix_arguments_ { };
     std::uint8_t prefix_argument_count_ { };
+    bool allow_register_calls_ { };
     bool resume_original_ { };
     bool resume_original_persistently_ { };
     std::optional<std::uint32_t> tail_call_address_;
+    std::uint32_t deferred_arm_entry_ { };
     std::uint32_t entry_address_ { };
     std::uint16_t registration_id_ { };
     Continuation original_continuation_;
@@ -182,28 +215,43 @@ class UserlandHleRegistry {
 public:
     using Handler = std::function<void(UserlandHleCall&)>;
 
-    UserlandHleRegistry(AddressSpace& memory, Output& output);
-
     enum class SymbolLookup { Image, ImageAndCacheLocals };
     enum class EntryPatch { Memory, InstructionFetch };
+    // A device bridge remains active on either backend. Acceleration is
+    // optional regardless of how the entry point would be patched.
+    enum class RoutineKind { Bridge, Acceleration };
+    enum class RoutinePolicy { AllowHostAcceleration, PreferFirmware };
+
+    UserlandHleRegistry(AddressSpace& memory, Output& output,
+        RoutinePolicy routine_policy = RoutinePolicy::AllowHostAcceleration);
+    [[nodiscard]] RoutinePolicy routine_policy() const noexcept
+    {
+        return routine_policy_;
+    }
 
     // Cache-local routines require explicit opt-in: discovering more symbols
     // must not silently patch additional firmware code (e.g. integrity-checked
     // modules). Exact registrations take precedence over prefix registrations.
     void register_function(std::string image_suffix, std::string symbol,
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
-        EntryPatch patch = EntryPatch::Memory);
+        EntryPatch patch = EntryPatch::Memory,
+        RoutineKind kind = RoutineKind::Bridge);
+    // Synchronous void bridge. Only r0..r3 are inputs. No access to
+    // guest memory, registers, callbacks, scheduling or other threads.
+    void register_state_function(std::string image_suffix, std::string symbol,
+        Handler handler);
     // Sites in one routine share a handler and a stable symbol-based rule key.
     // Locate each implementation within the symbol's Thumb instructions, then
     // verify it again before installing its instruction-fetch overlay.
     void register_thumb_instructions(std::string image_suffix,
         std::string symbol, std::vector<FirmwareRoutine> sites,
-        Handler handler);
+        Handler handler, RoutineKind kind = RoutineKind::Bridge);
     void register_call_gate(std::string image_suffix,
         std::function<void(UserlandHleCall&, Handler)> gate);
     void register_prefix(std::string image_suffix, std::string symbol_prefix,
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
-        EntryPatch patch = EntryPatch::Memory);
+        EntryPatch patch = EntryPatch::Memory,
+        RoutineKind kind = RoutineKind::Bridge);
     // Resolve a defined guest function for call_guest_function without patching
     // its entry point. This is for adapters that compose existing firmware
     // logic.
@@ -282,8 +330,9 @@ public:
 
     // Returns true only for a registered HLE SVC. The guest return path is
     // completed with ARM BX lr semantics after the handler returns.
-    [[nodiscard]] bool dispatch(
-        Cpu& cpu, std::uint32_t process_id, std::uint32_t svc_immediate);
+    [[nodiscard]] bool dispatch(Cpu& cpu, std::uint32_t process_id,
+        std::uint32_t svc_immediate, execution::RegisterCallBatch** calls = nullptr);
+    void replay_register_calls(Cpu& cpu, std::uint32_t process_id, unsigned count);
 
     [[nodiscard]] std::uint32_t intern_string(std::string_view value);
     [[nodiscard]] std::uint32_t allocate_data(
@@ -342,9 +391,16 @@ private:
         Handler handler;
         SymbolLookup lookup { SymbolLookup::Image };
         EntryPatch patch { EntryPatch::Memory };
+        RoutineKind kind { RoutineKind::Bridge };
         std::vector<FirmwareRoutine> thumb_instructions { };
         std::function<bool(const MachOImage&)> matches_image { };
+        bool register_only { };
     };
+    [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
+    {
+        return patch != EntryPatch::Memory;
+    }
+    [[nodiscard]] bool installs_registration(const Registration&) const noexcept;
     [[nodiscard]] static std::optional<std::uint32_t> thumb_instruction_offset(
         const FirmwareRoutine& site, const MachOImage& image,
         const MachSymbol& symbol, ArmArchitectureVersion architecture);
@@ -520,6 +576,9 @@ private:
             UserlandHleCall::ReturnBoundary::LinkRegister };
     };
     void park_call(UserlandHleCall& call);
+    void invoke(UserlandHleCall& call, const Registration& registration);
+    execution::RegisterCallBatch* register_calls(
+        const Registration& registration, std::uint32_t entry);
     bool finish_call(UserlandHleCall& call);
     std::map<std::string, std::function<void(UserlandHleCall&, Handler)>>
         call_gates_;
@@ -551,6 +610,7 @@ private:
 
     AddressSpace& memory_;
     Output& output_;
+    const RoutinePolicy routine_policy_;
     std::vector<Registration> registrations_;
     std::vector<std::pair<std::string, std::string>> guest_functions_;
     std::vector<std::pair<std::string, std::string>> guest_data_symbols_;
@@ -562,6 +622,8 @@ private:
     ContentIdentity shared_hle_plan_generation_identity_;
     ArmArchitectureVersion shared_hle_plan_architecture_ { };
     std::uint64_t shared_hle_plan_registration_generation_ { };
+    execution::RegisterCallBatch register_calls_;
+    std::string register_calls_image_;
     std::map<std::uint32_t, InstalledCall> installed_calls_;
     std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>,
         std::uint32_t>
@@ -578,6 +640,7 @@ private:
     std::uint32_t persistent_trampoline_cursor_ { 0x60000000U };
     std::map<std::uint32_t, PendingContinuation> pending_continuations_;
     std::deque<DeferredGuestCall> deferred_guest_calls_;
+    std::map<std::string, std::uint32_t, std::less<>> arm_call_images_;
     std::vector<std::uint32_t> available_continuation_trampolines_;
     std::uint32_t continuation_trampoline_cursor_ { 0x61000000U };
     std::uint32_t thread_callback_return_address_ { };

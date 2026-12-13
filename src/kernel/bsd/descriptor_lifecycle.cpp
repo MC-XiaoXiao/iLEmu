@@ -31,6 +31,7 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     const auto erased = file_descriptors_.erase(descriptor) +
                         virtual_descriptors_.erase(descriptor) +
                         baseband_open_descriptions_.erase(descriptor) +
+                        bluetooth_reset_open_descriptions_.erase(descriptor) +
                         duplicated_descriptors_.erase(descriptor);
     posix_semaphore_descriptors_.erase(descriptor);
     network_policy_descriptors_.erase(descriptor);

@@ -111,7 +111,8 @@ void CompatibilityKernel::begin_mach_receive(
             PendingMachReceive { receive_address.value_or(message_address),
                 registers[3], registers[4], registers[1], cpu.processor_id(),
                 deadline, receive_object,
-                shared_state_->mach_port_sets.contains(*receive_object), 0,
+                shared_state_->mach_port_sets.contains(*receive_object),
+                HidEventSystemHle::can_retry_receive(cpu), 0,
                 shared_state_->allocate_mach_wait_queue_sequence_locked() };
         process_.waiting_for_events = true;
         if (deliver_pending_mach_locked(cpu, false))
@@ -146,9 +147,11 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
             registers[0] = darwin::mach::success;
         return;
     }
-    std::optional<std::vector<std::byte>> bytes { queued.bytes };
-    const auto remote_port = read_little_word(*bytes, 8U);
-    const auto message_id = read_little_word(*bytes, 20U);
+    // Keep only decoded observations across queue ownership transfer.
+    // Audio notifications still run after the Mach lock is released.
+    const auto& bytes = queued.bytes;
+    const auto remote_port = read_little_word(bytes, 8U);
+    const auto message_id = read_little_word(bytes, 20U);
     const auto reply_object = queued.reply_object;
     const auto& ool_payloads = queued.ool_payloads;
     const auto clock_service =
@@ -160,8 +163,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     bool kernel_service_handled = false;
     bool task_suspended = false;
     const auto graphics_event_type =
-        graphics_services_input::event_type(*bytes);
-    std::optional<std::uint32_t> routed_reply_object;
+        graphics_services_input::event_type(bytes);
     std::optional<std::string> service_source_create_path;
     std::optional<std::uint32_t> transferred_receive;
     for (const auto& transfer : queued.port_transfers)
@@ -188,10 +190,10 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     if (service_offset) {
         constexpr std::size_t maximum_service_length = 128;
         for (std::size_t index = 0; index < maximum_service_length &&
-                                    *service_offset + index < bytes->size();
+                                    *service_offset + index < bytes.size();
             ++index) {
             const auto character = std::to_integer<unsigned char>(
-                (*bytes)[*service_offset + index]);
+                bytes[*service_offset + index]);
             if (character == 0)
                 break;
             if (character < 0x20U || character > 0x7eU) {
@@ -258,7 +260,11 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     }
     queued.sender_uid = process_.effective_uid;
     queued.sender_gid = process_.effective_gid;
-    routed_reply_object = reply_object;
+    const auto created =
+        celestial_volume_protocol::decode_source_create_reply(message_id, bytes);
+    const auto property =
+        celestial_volume_protocol::decode_source_float_property_request(message_id, bytes);
+    const auto update = celestial_volume_protocol::decode_reply(message_id, bytes);
     // ipc_kobject_server consumes the request destination, including invalid
     // routines. Its reply token remains live until the reply is received.
     if ((kernel_service || clock_service) &&
@@ -393,43 +399,36 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         scheduler_preemption_query_(cpu.processor_id())) {
         cpu.request_guest_preemption();
     }
-    if (bytes) {
-        if (service_source_create_path && routed_reply_object) {
-            audio_service_->observe_service_source_create_request(
-                *routed_reply_object, *service_source_create_path);
+    if (service_source_create_path && reply_object) {
+        audio_service_->observe_service_source_create_request(
+            *reply_object, *service_source_create_path);
+    }
+    if (created) {
+        if (const auto path =
+                audio_service_->observe_service_source_create_reply(
+                    remote_object, created->source)) {
+            output_.line("[audio] source-create source=" +
+                         std::to_string(created->source) +
+                         " path=" + path->string());
         }
-        if (const auto created =
-                celestial_volume_protocol::decode_source_create_reply(
-                    message_id, *bytes)) {
-            if (const auto path =
-                    audio_service_->observe_service_source_create_reply(
-                        remote_object, created->source)) {
-                output_.line("[audio] source-create source=" +
-                             std::to_string(created->source) +
-                             " path=" + path->string());
-            }
+    }
+    if (property) {
+        if (audio_service_->observe_service_source_property(
+                property->source, property->property, property->value)) {
+            output_.line(
+                "[audio] source-property source=" +
+                (property->source ? std::to_string(*property->source)
+                                  : std::string { "current" }) +
+                " key=" + property->property +
+                " value=" + std::to_string(property->value));
         }
-        if (const auto property =
-                celestial_volume_protocol::decode_source_float_property_request(
-                    message_id, *bytes)) {
-            if (audio_service_->observe_service_source_property(
-                    property->source, property->property, property->value)) {
-                output_.line(
-                    "[audio] source-property source=" +
-                    (property->source ? std::to_string(*property->source)
-                                      : std::string { "current" }) +
-                    " key=" + property->property +
-                    " value=" + std::to_string(property->value));
-            }
-        }
-        if (const auto update =
-                celestial_volume_protocol::decode_reply(message_id, *bytes)) {
-            audio_service_->observe_category_volume(
-                update->category, update->value);
-            output_.write(
-                "[audio] category-volume category=" + update->category +
-                " value=" + std::to_string(update->value) + "\n");
-        }
+    }
+    if (update) {
+        audio_service_->observe_category_volume(
+            update->category, update->value);
+        output_.write(
+            "[audio] category-volume category=" + update->category +
+            " value=" + std::to_string(update->value) + "\n");
     }
     if (transferred_receive && output_.enabled("[mach]")) {
         output_.write("[mach] move-receive in-transit port=" +

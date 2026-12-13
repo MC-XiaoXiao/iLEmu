@@ -12,6 +12,7 @@
 #include <system_error>
 #include <unistd.h>
 
+#include "app/android_touch_timing.hpp"
 #include "app/live_control.hpp"
 #include "app/sdl_audio_sink.hpp"
 #include "app/sdl_display.hpp"
@@ -53,7 +54,14 @@ bool AndroidHost::stop_requested() const
 { return stop_.load() || event_owner_->stop_requested(); }
 
 void AndroidHost::run_guest_control(const std::function<void(bool)>& control)
-{ event_owner_->run_guest_control(control, [this] { return stop_.load(); }); }
+{
+    android_touch_timing::set_batch_wake(
+        [this] { event_owner_->notify_display_input(); });
+    struct ResetWake {
+        ~ResetWake() { android_touch_timing::set_batch_wake({ }); }
+    } reset;
+    event_owner_->run_guest_control(control, [this] { return stop_.load(); });
+}
 
 std::shared_ptr<CameraInput> AndroidHost::camera() { return android_camera(); }
 std::shared_ptr<SensorInput> AndroidHost::sensors() { return android_sensors(); }

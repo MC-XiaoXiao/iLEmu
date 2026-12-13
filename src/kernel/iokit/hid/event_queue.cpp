@@ -7,8 +7,19 @@
 #include "kernel/kernel_shared_state.hpp"
 #include "mach/mig_wire_abi.hpp"
 
+#include <algorithm>
+#include <array>
+#include <limits>
+
 namespace ilemu::kernel_iokit::hid {
 namespace {
+    void write_little_word(std::span<std::byte> bytes, std::size_t offset,
+        std::uint32_t value)
+    {
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            bytes[offset + i] = static_cast<std::byte>(value >> (i * 8U));
+    }
+
     // IODataQueue's public shared-memory ABI: size, head, tail, then entries
     // containing a byte count and the firmware-serialized event data.
     bool enqueue(AddressSpace& memory, std::uint32_t queue,
@@ -43,14 +54,11 @@ namespace {
         using namespace darwin::mig_wire;
         KernelSharedState::MachMessage message;
         message.bytes.resize(message_header_size);
-        const auto word = [&message](std::size_t offset, std::uint32_t value) {
-            for (std::size_t i = 0; i < sizeof(value); ++i)
-                message.bytes[offset + i] =
-                    static_cast<std::byte>(value >> (i * 8U));
-        };
-        word(header_bits_offset, message_bits(disposition_copy_send));
-        word(header_size_offset, message_header_size);
-        word(header_remote_port_offset, port);
+        write_little_word(message.bytes, header_bits_offset,
+            message_bits(disposition_copy_send));
+        write_little_word(message.bytes, header_size_offset,
+            message_header_size);
+        write_little_word(message.bytes, header_remote_port_offset, port);
         message.destination = port;
         return message;
     }
@@ -76,6 +84,29 @@ void enqueue_event_report(AddressSpace& memory, KernelSharedState& state,
             state.enqueue_mach_message_locked(client->second.notification_port,
                 notification(client->second.notification_port));
     }
+}
+
+LegacyAmbientReport legacy_ambient_light_report(
+    std::uint64_t timestamp, std::uint32_t lux)
+{
+    constexpr std::size_t header_size = 24U;
+    constexpr std::uint32_t event_size = 36U;
+    constexpr std::uint32_t ambient_light_type = 11U;
+    LegacyAmbientReport report { };
+    static_assert(report.size() == header_size + event_size);
+    // The legacy IOHIDEventServiceQueue writes one timestamped IOHIDEvent
+    // record. Keep the fields that the old guest allocator initialized to
+    // zero, and preserve its conversion from float illuminance to uint32.
+    const auto illuminance = static_cast<std::uint32_t>(
+        std::min(static_cast<double>(static_cast<float>(lux)),
+            static_cast<double>(std::numeric_limits<std::uint32_t>::max())));
+    write_little_word(report, 0U, static_cast<std::uint32_t>(timestamp));
+    write_little_word(report, 4U, static_cast<std::uint32_t>(timestamp >> 32U));
+    write_little_word(report, 20U, 1U);
+    write_little_word(report, header_size, event_size);
+    write_little_word(report, header_size + 4U, ambient_light_type);
+    write_little_word(report, header_size + 20U, illuminance);
+    return report;
 }
 
 } // namespace ilemu::kernel_iokit::hid

@@ -188,7 +188,9 @@ public:
         std::optional<bool> activated = std::nullopt,
         LockdownCapabilities lockdown_capabilities = { },
         std::optional<DarwinConfiguration> configuration = std::nullopt,
-        std::shared_ptr<DisplayState> display = { });
+        std::shared_ptr<DisplayState> display = { },
+        UserlandHleRegistry::RoutinePolicy routine_policy =
+            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration);
 
     // A child joins the existing boot's device namespace; it does not boot
     // another filesystem, display or audio service before inheriting it.
@@ -294,6 +296,10 @@ public:
     [[nodiscard]] bool thread_awaits_host(std::size_t processor) const
     {
         return userland_hle_.pending_host_continuation(processor);
+    }
+    [[nodiscard]] std::uint64_t host_wait_sequence(std::size_t processor) const
+    {
+        return userland_hle_.pending_call_sequence(processor).value_or(0);
     }
     void set_mach_message_wake_handler(MachMessageWakeHandler handler)
     {
@@ -525,6 +531,11 @@ public:
     }
     void set_host_file_completion_wake(std::function<void()> wake, bool reliable);
     void set_host_network_policy(HostNetworkPolicy policy);
+    // Configure before allocating guest threads or caching blocked waits.
+    void set_scoped_semaphore_polling(bool enabled)
+    {
+        scoped_semaphore_polling_ = enabled;
+    }
     [[nodiscard]] WifiSnapshot wifi_snapshot() const
     {
         return wifi_state_->snapshot();
@@ -600,10 +611,12 @@ public:
     {
         return shared_state_->mach_queue_generation_snapshot();
     }
-    // Returns the graphics input sequence delivered while waking this guest
-    // thread. The scheduler consumes it immediately to record runnable/dispatch
-    // latency without assigning meaning to unrelated wakeups.
-    [[nodiscard]] std::optional<std::uint64_t>
+    // The wake is consumed once. Only host-tagged events carry a physical
+    // sequence for latency attribution. A firmware relay has none.
+    struct GraphicsInputWake {
+        std::optional<std::uint64_t> physical_sequence;
+    };
+    [[nodiscard]] std::optional<GraphicsInputWake>
     take_last_delivered_graphics_input(std::size_t processor);
     // Native physical-input callbacks remain interactive through their guest
     // continuations; periodic sensor samples do not carry this preference.
@@ -626,6 +639,7 @@ public:
         const TimerDeadlineSnapshot& shared) const;
     [[nodiscard]] std::optional<std::uint64_t>
     next_display_vsync_deadline() const;
+    void set_panel_cadence(std::uint64_t period, std::uint64_t anchor);
     // Owner of the earliest registered pulse, independent of this kernel task.
     [[nodiscard]] std::optional<std::uint32_t> next_display_vsync_process() const;
     [[nodiscard]] std::optional<std::size_t> display_vsync_receiver_processor();
@@ -634,6 +648,9 @@ public:
         // Blocked receive, bounded unread continuation, or delivered receiver
         // awaiting the real firmware NotifyFunc boundary.
         std::optional<std::size_t> dependency;
+        // Earlier queued notification on the same edge. Fall back to
+        // dependency if its last receiver is no longer runnable.
+        std::optional<std::size_t> preceding_receiver;
         // Last processor observed at NotifyFunc, resolved when a callback is pending.
         std::optional<std::size_t> callback;
         // NotifyFunc has begun but SwapEnd has not retired its sequence.
@@ -658,7 +675,8 @@ private:
         std::optional<bool> activated, LockdownCapabilities lockdown_capabilities,
         std::optional<DarwinConfiguration> configuration,
         std::shared_ptr<DisplayState> display,
-        const CompatibilityKernel* parent);
+        const CompatibilityKernel* parent,
+        UserlandHleRegistry::RoutinePolicy routine_policy);
 
     friend class BsdDispatchTable;
     friend class MachDispatchTable;
@@ -1040,6 +1058,7 @@ private:
     };
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
         std::uint64_t io_generation) const;
+    [[nodiscard]] std::optional<std::uint64_t> pending_hid_sample_deadline() const;
     [[nodiscard]] bool pending_hid_poll_required_locked(
         std::uint64_t delivery_generation) const;
     [[nodiscard]] bool append_pending_io_mach_dependencies_locked(
@@ -1048,8 +1067,9 @@ private:
     void note_local_io_event_transition_locked() noexcept;
     [[nodiscard]] bool pending_io_poll_required_locked(
         std::size_t processor);
-    [[nodiscard]] bool pending_io_wait_ignores_mach_locked(
-        std::size_t processor) const;
+    [[nodiscard]] bool pending_io_mach_observation_current_locked(
+        std::size_t processor, std::uint64_t observed,
+        std::vector<MachPollDependency>* dependencies = nullptr) const;
     void remember_pending_io_not_ready_locked(std::size_t processor,
         std::uint64_t io_generation, std::uint64_t mach_generation);
     struct HostSocketWatch {
@@ -1098,7 +1118,8 @@ private:
         std::span<const GuestReadVector> vectors = {});
     bool write_bpf_bytes(
         Cpu& cpu, std::uint32_t fd, std::uint32_t address, std::uint32_t size);
-    [[nodiscard]] bool bpf_descriptor_readable(std::uint32_t fd) const;
+    [[nodiscard]] bool bpf_descriptor_readable(std::uint32_t fd,
+        std::uint64_t* read_generation = nullptr) const;
     bool receive_socket_bytes(Cpu& cpu, std::uint32_t fd, std::uint32_t address,
         std::uint32_t size, const GuestSocketAddressOutput& source = {},
         std::span<const GuestReadVector> vectors = {});
@@ -1141,7 +1162,8 @@ private:
     export_descriptor(std::uint32_t fd) const;
     [[nodiscard]] std::optional<std::uint32_t> import_descriptor(
         const KernelSharedState::DescriptorTransfer& transfer);
-    [[nodiscard]] bool descriptor_readable(std::uint32_t fd) const;
+    [[nodiscard]] bool descriptor_readable(std::uint32_t fd,
+        std::uint64_t* read_generation = nullptr) const;
     [[nodiscard]] bool descriptor_writable(std::uint32_t fd) const;
     using DescriptorPollVisited = boost::container::flat_map<std::uint32_t,
         bool, std::less<std::uint32_t>,
@@ -1246,6 +1268,7 @@ private:
     [[nodiscard]] LocalDeviceTimerDeadlines local_device_timer_deadlines() const;
     void service_shared_devices(std::uint64_t deadline);
     void schedule_due_audio_io(std::uint64_t deadline);
+    void service_due_wifi_driver_events_locked();
     void inject_wifi_driver_event(
         std::uint32_t descriptor, std::uint32_t event);
     void reap_stopped_audio_threads();
@@ -1333,7 +1356,9 @@ private:
     std::map<std::uint32_t,
         std::shared_ptr<bsd::baseband_device::OpenDescription>>
         baseband_open_descriptions_;
-    bsd::offline_serial_device::State offline_serial_state_;
+    std::map<std::uint32_t,
+        std::shared_ptr<bsd::offline_serial_device::ResetOpenDescription>>
+        bluetooth_reset_open_descriptions_;
     std::map<std::uint32_t, std::shared_ptr<darwin::bpf::DescriptorState>>
         bpf_descriptors_;
     std::map<std::uint32_t, std::shared_ptr<HostSocket>> host_sockets_;
@@ -1436,7 +1461,7 @@ private:
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
     std::map<std::size_t, PendingMachSend> pending_mach_sends_;
     std::map<std::size_t, PendingMachReceive> pending_mach_receives_;
-    std::map<std::size_t, std::uint64_t> last_delivered_graphics_inputs_;
+    std::map<std::size_t, GraphicsInputWake> last_delivered_graphics_inputs_;
     std::map<std::size_t, PendingKevent> pending_kevents_;
     std::map<std::size_t, PendingRecvmsg> pending_recvmsgs_;
     std::map<std::size_t, PendingSocketRead> pending_socket_reads_;
@@ -1496,6 +1521,7 @@ private:
     // Knote changes affect this process's descriptor namespace. Shared I/O
     // producers retain their independent cross-process generation.
     std::uint64_t local_io_event_generation_ { };
+    bool scoped_semaphore_polling_ { };
     std::map<std::size_t, PendingIoPollCache> pending_io_poll_cache_;
     boost::container::flat_set<std::size_t> pending_event_processors_;
     std::uint64_t pending_event_topology_generation_ { 1 };
@@ -1508,6 +1534,7 @@ private:
         std::chrono::steady_clock::time_point::min()
     };
     bool pending_event_poll_observed_ { };
+    bool suppressed_kqueue_read_ {};
     // Negative observations can absorb unrelated IPC while retaining eligible
     // processors for delivery. Other readiness domains retain their own gates.
     std::vector<MachPollDependency> pending_event_mach_dependencies_;

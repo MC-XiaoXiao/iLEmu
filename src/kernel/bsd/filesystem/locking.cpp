@@ -277,7 +277,8 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
     const auto file = file_descriptors_.find(fd);
     if (file == file_descriptors_.end())
         return { };
-    const auto metadata = query_hfs_metadata(file->second, true);
+    const auto metadata = query_hfs_metadata(file->second, true, false, -1,
+        hfs::MetadataQueryFields::Identity);
     if (!metadata)
         return { };
     const auto guest_flags = file_status_flags_.contains(fd)

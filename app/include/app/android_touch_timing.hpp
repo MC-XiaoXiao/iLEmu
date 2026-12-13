@@ -7,6 +7,7 @@
 #include <SDL.h>
 
 #include <cstdint>
+#include <functional>
 
 namespace ilemu::android_touch_timing {
 
@@ -17,6 +18,9 @@ bool begin_live_batch();
 void annotate(SDL_TouchID device, SDL_FingerID finger, Uint32 type,
     std::int64_t source_ns, float x, float y);
 void finish();
+// Wake the event owner after a complete Android batch has reached SDL.
+// Clearing the callback waits for an in-flight notification.
+void set_batch_wake(std::function<void()> wake);
 
 class EventWatch {
 public:

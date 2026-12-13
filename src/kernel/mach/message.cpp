@@ -137,18 +137,25 @@ void CompatibilityKernel::dispatch_mach_message(
         }
         return;
     }
-    auto bits =
-        memory_.read32(message_address + darwin::mig_wire::header_bits_offset);
-    const auto remote_port = memory_.read32(
-        message_address + darwin::mig_wire::header_remote_port_offset);
-    const auto local_port = memory_.read32(
-        message_address + darwin::mig_wire::header_local_port_offset);
-    const auto message_id = memory_.read32(
-        message_address + darwin::mig_wire::header_identifier_offset);
+    // Snapshot the fixed prefix under a single memory lock. Keep the
+    // original field-by-field fault order when a header straddles pages.
+    std::array<std::byte, darwin::mig_wire::message_header_size> header;
+    const bool have_header = message_address % AddressSpace::page_size <=
+                                 AddressSpace::page_size - header.size() &&
+                             memory_.copy_out(message_address, header);
+    const auto word = [&](std::uint32_t offset) -> std::optional<std::uint32_t> {
+        if (have_header)
+            return read_little_word(header, offset);
+        return memory_.read32(message_address + offset);
+    };
+    auto bits = word(darwin::mig_wire::header_bits_offset);
+    const auto remote_port = word(darwin::mig_wire::header_remote_port_offset);
+    const auto local_port = word(darwin::mig_wire::header_local_port_offset);
+    const auto message_id = word(darwin::mig_wire::header_identifier_offset);
     // A send-only mach_msg legitimately carries MACH_PORT_NULL in the local
     // header slot.  Keep the optional reply port distinct from a failed read.
     if (!bits || !remote_port || !local_port || !message_id) {
-        registers[0] = 0x1000000eU; // MACH_SEND_INVALID_MEMORY
+        registers[0] = darwin::mach_message::send_too_large;
         return;
     }
     if (wants_send) {
@@ -215,8 +222,11 @@ void CompatibilityKernel::dispatch_mach_message(
     }
     const bool special_port_query = *message_id ==
         xnu::mig::task::id(xnu::mig::task::Routine::task_get_special_port);
-    if ((task_mig::Enumeration::handles(*message_id) || special_port_query) &&
-        pending_mach_receives_.empty()) {
+    // The fixed RPCs below check the reply object's queue, port-set
+    // membership and waiting receivers under mach_mutex. A receive on
+    // another port does not contend with the caller's immediate reply.
+    if (special_port_query ||
+        (task_mig::Enumeration::handles(*message_id) && pending_mach_receives_.empty())) {
         bool enqueued = false;
         {
             std::lock_guard lock { shared_state_->mach_mutex };
@@ -280,7 +290,9 @@ void CompatibilityKernel::dispatch_mach_message(
     const bool port_rights_request = port_mig::Rights::handles(*message_id);
     const bool port_lifecycle_request = port_mig::Lifecycle::handles(*message_id);
     const bool port_attributes_request = port_mig::Attributes::handles(*message_id);
-    if (port_attributes_request && pending_mach_receives_.empty()) {
+    if (port_attributes_request && (pending_mach_receives_.empty() ||
+            *message_id == xnu::mig::mach_port::id(
+                xnu::mig::mach_port::Routine::mach_port_get_attributes))) {
         std::optional<port_mig::Attributes::SynchronousReply> reply;
         {
             std::lock_guard lock { shared_state_->mach_mutex };
@@ -308,7 +320,9 @@ void CompatibilityKernel::dispatch_mach_message(
             return;
         }
     }
-    if (port_lifecycle_request && pending_mach_receives_.empty()) {
+    if (port_lifecycle_request && (pending_mach_receives_.empty() ||
+            *message_id == xnu::mig::mach_port::id(
+                xnu::mig::mach_port::Routine::mach_port_deallocate))) {
         std::optional<port_mig::Lifecycle::SynchronousReply> reply;
         {
             std::lock_guard lock { shared_state_->mach_mutex };

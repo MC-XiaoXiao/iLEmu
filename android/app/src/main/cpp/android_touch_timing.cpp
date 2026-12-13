@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <utility>
 
 namespace ilemu::android_touch_timing {
 namespace {
@@ -43,6 +45,8 @@ struct AndroidSample {
 thread_local std::optional<ClockAnchor> anchor;
 thread_local std::optional<AndroidSample> sample;
 std::atomic<bool> installed { false };
+std::mutex wake_mutex;
+std::function<void()> batch_wake;
 
 int SDLCALL watch(void*, SDL_Event* event)
 {
@@ -70,10 +74,22 @@ int SDLCALL watch(void*, SDL_Event* event)
 
 } // namespace
 
+void set_batch_wake(std::function<void()> wake)
+{
+    std::lock_guard lock { wake_mutex };
+    batch_wake = std::move(wake);
+}
+
 void finish()
 {
     sample.reset();
     anchor.reset();
+    // SDL's event watch runs before insertion. The Java batch ends only
+    // after the events have entered SDL's queue. Serialize the wake with
+    // unregistration so the session can then destroy its adapters.
+    std::lock_guard lock { wake_mutex };
+    if (batch_wake)
+        batch_wake();
 }
 
 bool begin_live_batch()

@@ -6,8 +6,10 @@
 // and writeback identity.
 
 #include "foundation/file_page_cache.hpp"
+#include "foundation/native_canonical_storage.hpp"
 #include "foundation/performance.hpp"
 #include "foundation/prepared_file_pages.hpp"
+#include "../native_file_visibility.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -37,6 +39,8 @@ namespace ilemu {
 namespace {
 
     std::atomic<std::uint64_t> global_shared_write_tracking_epoch { };
+    std::atomic<std::uint64_t> descriptor_write_generation { };
+    std::atomic<std::uint64_t> tracked_write_generation { };
     std::atomic<std::uint64_t> next_reservation_identity { 1 };
 
     [[nodiscard]] int open_file_descriptor(const std::filesystem::path& path)
@@ -1544,6 +1548,15 @@ GuestPageBacking::GuestPageBacking()
 {
 }
 
+GuestPageBacking::GuestPageBacking(std::shared_ptr<NativeCanonicalSlot> slot)
+    : native_slot_ { std::move(slot) }
+    , native_bytes_ { &native_slot_->bytes() }
+    , bytes_ { native_bytes_->data() }
+    , reservation_identity_ { next_reservation_identity.fetch_add(
+          1, std::memory_order_relaxed) }
+{
+}
+
 GuestPageBacking::GuestPageBacking(BorrowedBytes source)
     : bytes_ { source.bytes.data() }
     , file_writeback_ { std::move(source.file) }
@@ -1712,6 +1725,16 @@ std::uint64_t GuestPageBacking::shared_write_generation() const
     return shared_write_generation_.load(std::memory_order_acquire);
 }
 
+std::shared_ptr<const std::atomic<std::uint64_t>> GuestPageBacking::pin_shared_write_generation()
+{
+    const std::scoped_lock lock { mutex_ };
+    if (!shared_write_token_) {
+        shared_write_token_ = std::make_shared<std::atomic<std::uint64_t>>(0);
+        shared_write_token_ptr_.store(shared_write_token_.get(), std::memory_order_release);
+    }
+    return shared_write_token_;
+}
+
 void GuestPageBacking::mark_shared_write()
 {
     if (!shared_write_tracking_enabled())
@@ -1723,6 +1746,12 @@ void GuestPageBacking::publish_shared_write() noexcept
 {
     static_cast<void>(
         shared_write_generation_.fetch_add(1, std::memory_order_release));
+    if (auto* token = shared_write_token_ptr_.load(std::memory_order_acquire)) {
+        token->fetch_add(1, std::memory_order_release);
+        // Publish the aggregate last. Acquiring it must also observe the
+        // individual backing token, including writes from other tasks.
+        tracked_write_generation.fetch_add(1, std::memory_order_release);
+    }
 }
 
 bool GuestPageBacking::file_backed() const
@@ -2499,7 +2528,19 @@ std::size_t FilePageCache::reflect_descriptor_write(int file_descriptor,
         page->publish_shared_write();
         ++updated_pages;
     }
+    if (updated_pages != 0)
+        descriptor_write_generation.fetch_add(1, std::memory_order_release);
     return updated_pages;
+}
+
+std::uint64_t native_tracked_write_generation() noexcept
+{
+    return tracked_write_generation.load(std::memory_order_acquire);
+}
+
+std::uint64_t native_descriptor_write_generation() noexcept
+{
+    return descriptor_write_generation.load(std::memory_order_acquire);
 }
 
 std::size_t FilePageCache::page_count() const

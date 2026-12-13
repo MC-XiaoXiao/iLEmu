@@ -438,7 +438,9 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         return SubmissionResult::Failed;
     work->target_lease = make_host_surface_presentation_lease(
         work->target, composition_lifetime_);
-    if (scanout_contents_valid_) {
+    // Full damage starts by clearing every pixel. Only partial updates
+    // need to preserve the previously published scanout.
+    if (scanout_contents_valid_ && !(damage.size() == 1 && damage.front() == full_display)) {
         work->previous = scanout_surface_;
         work->previous_lease = scanout_lease_;
     }

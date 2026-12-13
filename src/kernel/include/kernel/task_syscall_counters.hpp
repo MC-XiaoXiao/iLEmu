@@ -17,7 +17,7 @@ public:
         std::uint32_t unix_calls;
     };
     void record_mach() { increment(mach_); }
-    void record_unix() { increment(unix_); }
+    void record_unix(std::uint32_t count = 1) { increment(unix_, count); }
     [[nodiscard]] Snapshot snapshot() const
     {
         return { mach_.load(std::memory_order_relaxed),
@@ -27,9 +27,9 @@ public:
 private:
     // CompatibilityKernel serializes entries with its existing dispatch mutex.
     // Only readers are concurrent; avoid an unnecessary atomic read-modify-write.
-    static void increment(std::atomic<std::uint32_t>& counter)
+    static void increment(std::atomic<std::uint32_t>& counter, std::uint32_t count = 1)
     {
-        counter.store(counter.load(std::memory_order_relaxed) + 1U,
+        counter.store(counter.load(std::memory_order_relaxed) + count,
             std::memory_order_relaxed);
     }
     std::atomic<std::uint32_t> mach_ { };

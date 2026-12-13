@@ -5997,6 +5997,7 @@ CpuRunResult Cpu::step(std::size_t execution_slot)
 void Cpu::reset()
 {
     state_ = { };
+    independent_thread_incarnation_ = 0;
     last_native_execution_slot_.reset();
     if (active_executor_) {
         active_executor_->reset_live_state();
@@ -6084,6 +6085,12 @@ void Cpu::request_guest_preemption()
     if (active_executor_) {
         active_executor_->request_guest_preemption();
     }
+}
+
+void Cpu::request_host_checkpoint() noexcept
+{
+    if (active_independent_executor_)
+        active_independent_executor_->request_host_checkpoint();
 }
 
 Dynarmic::HaltReason Cpu::consume_requested_halt_reason()

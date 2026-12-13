@@ -278,7 +278,8 @@ void register_vimage_tent_hle(UserlandHleRegistry& registry)
     registry.register_thumb_instructions(
         "/System/Library/Frameworks/Accelerate.framework/Frameworks/"
         "vImage.framework/vImage",
-        "_sTentConvolve_ARGB8888", { tent_update, tent_row }, convolve_tent);
+        "_sTentConvolve_ARGB8888", { tent_update, tent_row }, convolve_tent,
+        UserlandHleRegistry::RoutineKind::Acceleration);
 }
 
 } // namespace ilemu

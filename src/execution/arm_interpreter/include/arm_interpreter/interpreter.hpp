@@ -18,6 +18,10 @@ public:
         const RunRequest&, ExecutorContext&, std::uint64_t instruction_limit,
         std::uint64_t ticks_consumed = 0);
 
+    // Native fallback may execute within one blocked instruction page.
+    RunResult run_page(CpuThreadState&, InstructionSource&, InstructionRegion,
+        std::chrono::steady_clock::time_point deadline, StopRequests&);
+
     void request_stop(StopReason reason) noexcept override
     {
         context_.stops.request(reason);
@@ -29,6 +33,14 @@ public:
     void clear_stop() noexcept override { static_cast<void>(context_.stops.consume()); }
 
 private:
+    struct PageSlice {
+        InstructionRegion region;
+        StopRequests& stops;
+    };
+    static RunResult run_slice_impl(CpuThreadState&, InstructionSource&,
+        const RunRequest&, ExecutorContext&, std::uint64_t instruction_limit,
+        std::uint64_t ticks_consumed, const PageSlice*);
+
     ExecutorContext context_;
 };
 

@@ -20,6 +20,12 @@ internal class AppSettings(context: Context) {
     var haptics: Boolean
         get() = preferences.getBoolean("haptics", true)
         set(value) { preferences.edit().putBoolean("haptics", value).apply() }
+    var sessionExecutor: SessionExecutor
+        get() {
+            val selected = preferences.getString("sessionExecutor", null)
+            return SessionExecutor.entries.firstOrNull { it.argument == selected } ?: SessionExecutor.JIT
+        }
+        set(value) { preferences.edit().putString("sessionExecutor", value.argument).apply() }
     var defaultCores: Int
         get() = preferences.getInt("defaultCores", 1).coerceIn(1, 8)
         set(value) { preferences.edit().putInt("defaultCores", value.coerceIn(1, 8)).apply() }

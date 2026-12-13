@@ -24,6 +24,7 @@ namespace {
 
     std::atomic_uint64_t completion_generation { 1 };
     thread_local std::uint64_t executing_work_sequence { };
+    thread_local std::weak_ptr<const GlesRenderer> submitted_compositor;
     std::mutex wake_mutex;
     std::condition_variable host_activity;
     std::function<void()> completion_wake;
@@ -144,7 +145,8 @@ namespace {
             std::size_t command_bytes = 0,
             std::shared_ptr<HostSurface> write_target = { },
             Scheduling scheduling = { },
-            std::shared_ptr<const GlesWorkCompletion> predecessor = { })
+            std::shared_ptr<const GlesWorkCompletion> predecessor = { },
+            bool* defer_wake = nullptr)
         {
             if (bytes > payload_limit || command_bytes > payload_limit)
                 throw std::length_error { "GLES result exceeds 64 MiB" };
@@ -207,9 +209,60 @@ namespace {
             ++credits_->results;
             credits_->result_bytes += bytes;
             *armed = true;
+            // The command stays visible in the FIFO. Another producer, a
+            // spurious wake or shutdown can still let the worker win.
+            if (defer_wake && waiting_ && !assisting_ && !maintenance_ &&
+                credits_->count == 1) {
+                *defer_wake = true;
+                return result;
+            }
             lock.unlock();
             available_.notify_one();
             return result;
+        }
+
+        bool compositor_covers_flush(const GlesRenderer& renderer)
+        {
+            std::unique_lock lock { credits_->mutex, std::try_to_lock };
+            return lock && waiting_ && !assisting_ && !maintenance_ && !stopping_ &&
+                   owners_retiring_ == 0 && credits_->count == 0 &&
+                   last_compositor_.lock().get() == &renderer;
+        }
+
+        void wake_worker() { available_.notify_one(); }
+
+        bool assist_copy(std::uint64_t sequence,
+            const std::function<bool()>& prepare)
+        {
+            Command command;
+            {
+                std::lock_guard lock { credits_->mutex };
+                if (!waiting_ || assisting_ || stopping_ || maintenance_ ||
+                    credits_->count != 1 || commands_.empty() ||
+                    commands_.front().sequence != sequence)
+                    return false;
+                assisting_ = true;
+            }
+            // Keep the command at the front until preparation succeeds.
+            // The worker cannot claim it, and no driver call holds the queue
+            // mutex. Later admissions keep their ordinary sequence numbers.
+            bool ready = false;
+            try {
+                ready = prepare();
+            } catch (...) {
+                // A failed probe leaves the full job for the worker.
+            }
+            {
+                std::lock_guard lock { credits_->mutex };
+                if (!ready) {
+                    assisting_ = false;
+                    return false;
+                }
+                command = std::move(commands_.front());
+                commands_.pop_front();
+            }
+            execute_command(command, true);
+            return true;
         }
 
         bool owner_capacity()
@@ -287,9 +340,12 @@ namespace {
                 Command command;
                 {
                     std::unique_lock lock { credits_->mutex };
+                    waiting_ = true;
                     available_.wait(lock, [&] {
-                        return stopping_ || maintenance_ || !commands_.empty();
+                        return !assisting_ &&
+                               (stopping_ || maintenance_ || !commands_.empty());
                     });
+                    waiting_ = false;
                     maintenance_ = false;
                     if (commands_.empty()) {
                         const auto stop = stopping_;
@@ -319,24 +375,7 @@ namespace {
                     command = std::move(*selected);
                     commands_.erase(selected);
                 }
-                // Each accepted command publishes its terminal result.
-                // No queue lock spans driver/GPU execution.
-                executing_work_sequence = command.sequence;
-                command.execute();
-                executing_work_sequence = 0;
-                command.execute = { };
-                command.scheduling.domain.reset();
-                {
-                    std::lock_guard lock { credits_->mutex };
-                    completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
-                        : std::min_element(commands_.begin(), commands_.end(),
-                              [](const auto& left, const auto& right) {
-                                  return left.sequence < right.sequence;
-                              })->sequence - 1U;
-                    --credits_->count;
-                    credits_->bytes -= command.bytes;
-                }
-                notify_completion();
+                execute_command(command, false);
                 // Wake completed command observers before native retirement
                 // can wait for unrelated GPU submissions.
                 retire_ready_backends();
@@ -345,6 +384,37 @@ namespace {
             backends_.clear();
             owners_.fill(nullptr);
             startup_renderer_.reset();
+        }
+
+        void execute_command(Command& command, bool assisted)
+        {
+            // No queue lock spans driver work or owned payload destruction.
+            executing_work_sequence = command.sequence;
+            command.execute();
+            executing_work_sequence = 0;
+            command.execute = { };
+            command.scheduling.domain.reset();
+            bool wake = false;
+            {
+                std::lock_guard lock { credits_->mutex };
+                // Replace the record even for unrelated commands. Only the
+                // last executed job can vouch for an empty Guest stream.
+                last_compositor_ = std::move(submitted_compositor);
+                completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
+                    : std::min_element(commands_.begin(), commands_.end(),
+                          [](const auto& left, const auto& right) {
+                              return left.sequence < right.sequence;
+                          })->sequence - 1U;
+                --credits_->count;
+                credits_->bytes -= command.bytes;
+                if (assisted) {
+                    assisting_ = false;
+                    wake = stopping_ || maintenance_ || !commands_.empty();
+                }
+            }
+            if (wake)
+                available_.notify_one();
+            notify_completion();
         }
 
         void retire_ready_backends()
@@ -405,13 +475,22 @@ namespace {
         std::shared_ptr<Credits> credits_ { std::make_shared<Credits>() };
         std::condition_variable available_;
         std::deque<Command> commands_;
+        std::weak_ptr<const GlesRenderer> last_compositor_;
         std::uint64_t next_sequence_ { 1 }, completed_sequence_ { };
         bool stopping_ { }, maintenance_ { };
+        bool waiting_ { }, assisting_ { };
         std::vector<std::shared_ptr<Backend>> backends_;
         std::thread thread_;
     };
 
     std::mutex executor_mutex;
+    struct PendingCopy {
+        std::shared_ptr<ProgramExecutor> executor;
+        std::uint64_t sequence {};
+        std::function<bool()> can_assist;
+    };
+    thread_local bool assist_enabled {};
+    thread_local PendingCopy pending_copy;
     std::shared_ptr<ProgramExecutor> executor_instance;
     std::shared_ptr<ProgramExecutor> shared_executor()
     {
@@ -668,15 +747,91 @@ std::shared_ptr<GlesWorkResult> enqueue_gles_host_work(std::size_t bytes,
         bytes, std::move(execute), command_bytes);
 }
 
+GlesCopyAssist::GlesCopyAssist(bool enable)
+    : enabled_ { enable && !assist_enabled }
+{
+    if (enabled_)
+        assist_enabled = true;
+}
+
+GlesCopyAssist::~GlesCopyAssist()
+{
+    if (enabled_) {
+        assist_enabled = false;
+        if (pending())
+            run(0);
+    }
+}
+
+bool GlesCopyAssist::available()
+{
+    return assist_enabled && !pending_copy.executor;
+}
+
+void GlesCopyAssist::compositor_submitted(const GlesRenderer& renderer)
+{
+    if (executing_work_sequence)
+        submitted_compositor = renderer.weak_from_this();
+}
+
+bool GlesCopyAssist::compositor_covers_flush(const GlesRenderer& renderer)
+{
+    return available() && shared_executor()->compositor_covers_flush(renderer);
+}
+
+bool GlesCopyAssist::pending()
+{
+    return pending_copy.executor != nullptr;
+}
+
+void GlesCopyAssist::run(std::uint64_t sequence)
+{
+    auto copy = std::exchange(pending_copy, {});
+    if (!copy.executor)
+        return;
+    if (sequence == copy.sequence) {
+        try {
+            if (copy.executor->assist_copy(sequence, copy.can_assist))
+                return;
+        } catch (...) {
+            // A scheduling probe failure must not strand the admitted copy.
+        }
+    }
+    copy.executor->wake_worker();
+}
+
+std::shared_ptr<GlesWorkResult> enqueue_gles_host_work(std::size_t bytes,
+    std::function<bool(DisplayFrame&)> execute, std::size_t command_bytes,
+    std::function<bool()> prepare_assist)
+{
+    if (!prepare_assist || !GlesCopyAssist::available())
+        return enqueue_gles_host_work(bytes, std::move(execute), command_bytes);
+    auto executor = shared_executor();
+    bool deferred = false;
+    auto result = executor->submit_host(bytes, std::move(execute),
+        command_bytes, {}, {}, {}, &deferred);
+    if (deferred)
+        pending_copy = { std::move(executor), result->sequence(),
+            std::move(prepare_assist) };
+    return result;
+}
+
 std::shared_ptr<GlesWorkResult> enqueue_gles_surface_write(
     std::shared_ptr<HostSurface> surface,
     std::function<bool(DisplayFrame&)> execute,
-    std::shared_ptr<const GlesWorkCompletion> predecessor)
+    std::shared_ptr<const GlesWorkCompletion> predecessor,
+    std::function<bool()> can_assist)
 {
     if (!surface)
         throw std::invalid_argument { "missing surface write target" };
-    return shared_executor()->submit_host(
-        0, std::move(execute), 0, std::move(surface), { }, std::move(predecessor));
+    auto executor = shared_executor();
+    bool deferred = false;
+    auto result = executor->submit_host(0, std::move(execute), 0,
+        std::move(surface), {}, std::move(predecessor),
+        can_assist && GlesCopyAssist::available() ? &deferred : nullptr);
+    if (deferred)
+        pending_copy = { std::move(executor), result->sequence(), std::move(can_assist) };
+    return result;
 }
 
 std::uint64_t gles_executing_work_sequence()

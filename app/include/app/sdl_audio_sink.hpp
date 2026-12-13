@@ -23,6 +23,7 @@ public:
     SdlAudioSink& operator=(const SdlAudioSink&) = delete;
 
     [[nodiscard]] static bool available();
+    void prepare_output() override;
     [[nodiscard]] bool play(const AudioBuffer& buffer) override;
     [[nodiscard]] bool has_pending_audio() const override;
     void set_gain(float gain) override;

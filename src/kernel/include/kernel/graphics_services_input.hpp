@@ -85,6 +85,12 @@ void record_springboard_lock_state(KernelSharedState& state, bool active);
 [[nodiscard]] std::optional<std::uint32_t> event_type(
     std::span<const std::byte> message);
 
+// Identify a firmware-forwarded touch on the live application route.
+// The caller holds mach_mutex. No host input sequence is synthesized.
+[[nodiscard]] bool forwarded_touch_locked(const KernelSharedState& state,
+    const KernelSharedState::MachMessage& message,
+    std::uint32_t destination, std::uint32_t receiver);
+
 // These functions observe launchd's ordinary bootstrap MIG traffic. The caller
 // must hold KernelSharedState::mach_mutex.
 void record_bootstrap_lookup_locked(KernelSharedState& state,

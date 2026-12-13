@@ -1389,6 +1389,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_socket_write_error(cpu, fd, virtual_udp_error(sent));
                 return;
             }
+            shared_state_->note_io_event_transition();
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
         }

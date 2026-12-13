@@ -27,6 +27,27 @@ ExecutionMemory::ExecutionMemory(AddressSpace& memory, const ArmCpuModel& model,
 {
 }
 ExecutionMemory::~ExecutionMemory() = default;
+std::optional<std::uint32_t> ExecutionMemory::native_runner_pid(const AddressSpace& memory)
+{
+    const auto lock = memory.read_lock();
+    const auto& session = memory.native_memory_session_;
+    return session ? session->host_process_id() : std::nullopt;
+}
+
+std::unique_ptr<execution::NativeMemoryLease>
+ExecutionMemory::acquire_native_memory()
+{
+    impl_->require_checked();
+    if (impl_->write_observer_)
+        throw std::runtime_error("native A32 cannot report individual write watchpoints");
+    return impl_->memory_.acquire_native_memory(impl_->last_fault_);
+}
+std::unique_ptr<execution::NativeSoftwareAssistLease>
+ExecutionMemory::acquire_native_software_assist()
+{
+    impl_->require_checked();
+    return impl_->memory_.acquire_native_software_assist();
+}
 execution::ThumbArithmeticProfile
 ExecutionMemory::thumb_arithmetic_profile() const noexcept
 {

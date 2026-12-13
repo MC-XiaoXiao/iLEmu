@@ -185,6 +185,7 @@ struct CpuRunResult {
     std::optional<CpuException> architectural_exception;
     bool backend_switch { };
     std::optional<FilePageFault> file_page_fault;
+    std::uint64_t low_address_assisted_instructions { };
 };
 
 enum class SvcDispatchMode : std::uint8_t {
@@ -241,6 +242,9 @@ public:
     // Record and request an XNU AST/preemption boundary. This remains
     // separate from host cooperative yielding and deferred SVC halts.
     void request_guest_preemption();
+    // An immediate SVC on an independent backend can end its host execution
+    // window without changing the Guest thread's halt or wait state.
+    void request_host_checkpoint() noexcept;
     [[nodiscard]] Dynarmic::HaltReason consume_requested_halt_reason();
 
     [[nodiscard]] std::size_t processor_id() const { return processor_id_; }
@@ -263,6 +267,13 @@ public:
     void restore_thread_state(CpuThreadState state);
     void set_svc_handler(SvcHandler handler);
     void set_svc_dispatch_mode(SvcDispatchMode mode);
+    // Valid only inside the immediate SVC callback. Charge completions
+    // before the next kernel entry, including on a fault or preemption.
+    [[nodiscard]] bool accepts_svc_offers() const { return svc_offer_ != nullptr; }
+    void offer_register_calls(execution::RegisterCallBatch& calls,
+        std::function<void(std::uint32_t)> replay);
+    void offer_svc_copyout(std::uint32_t value,
+        std::function<void(std::uint32_t)> charge);
     void set_parallel_memory_allowed(bool enabled) { parallel_memory_allowed_ = enabled; }
     void set_memory_write_watchpoint(
         std::uint32_t address, MemoryWriteHandler handler);
@@ -288,11 +299,14 @@ private:
     std::size_t processor_id_ { };
     std::shared_ptr<CpuExecutionPool> execution_pool_;
     CpuThreadState state_;
+    std::uint64_t independent_thread_incarnation_ { };
     // Execution binding only: ARM local exclusive state is not saved in the
     // thread register context and cannot follow a thread between native slots.
     std::optional<std::size_t> last_native_execution_slot_;
     JitExecutor* active_executor_ { };
     IndependentCpuExecutor* active_independent_executor_ { };
+    struct SvcOffer;
+    SvcOffer* svc_offer_ { };
     SvcHandler svc_handler_;
     MemoryWriteHandler memory_write_handler_;
     SvcDispatchMode svc_dispatch_mode_ { SvcDispatchMode::Immediate };

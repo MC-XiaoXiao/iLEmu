@@ -187,7 +187,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_success(cpu, 0);
                 return;
             }
-            if (auto bytes = offline_serial_state_.read(size); !bytes.empty()) {
+            if (auto bytes = shared_state_->offline_serial->read(size); !bytes.empty()) {
                 if (!target.copy(memory_, bytes)) {
                     bsd_error(cpu, bsd_support::bad_address);
                 } else {
@@ -199,7 +199,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, bsd_support::would_block);
                 return;
             }
-            const auto attributes = offline_serial_state_.attributes();
+            const auto attributes = shared_state_->offline_serial->attributes();
             const auto timeout =
                 attributes
                     .control_characters[darwin::tty::timeout_deciseconds_index];
@@ -590,6 +590,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             if (sent != bsd::VirtualUdpStatus::Success) {
                 bsd_socket_write_error(cpu, fd, virtual_udp_error(sent));
             } else {
+                shared_state_->note_io_event_transition();
                 bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             }
             return;
@@ -672,7 +673,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, bsd_support::bad_address);
                 return;
             }
-            const auto written = offline_serial_state_.write(*bytes);
+            const auto written = shared_state_->offline_serial->write(*bytes);
+            if (shared_state_->offline_serial->pending_bytes() != 0)
+                shared_state_->note_io_event_transition();
             bsd_success(cpu, static_cast<std::uint32_t>(written));
             return;
         }
@@ -716,8 +719,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                 bsd_error(cpu, darwin::error::io);
                 return;
             }
-            if (endpoint->pending_receive_bytes() != 0U)
-                shared_state_->note_io_event_transition();
+            // An offline response may have a future ready time. Readers in
+            // other tasks must re-arm their deadline even before it matures.
+            shared_state_->note_io_event_transition();
             bsd_success(cpu, static_cast<std::uint32_t>(written));
             return;
         }
@@ -856,6 +860,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                                       : source;
             duplicated_descriptors_.emplace(allocated, original);
         }
+        if (const auto reset = bluetooth_reset_open_descriptions_.find(source);
+            reset != bluetooth_reset_open_descriptions_.end())
+            bluetooth_reset_open_descriptions_[allocated] = reset->second;
         if (const auto baseband = baseband_open_description(source)) {
             // A dup retains the same open description. Keep a direct descriptor
             // entry as well so poll/select and later descriptor passing do not
@@ -1106,6 +1113,9 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
                     ? duplicated_descriptors_.at(source)
                     : source;
         }
+        if (const auto reset = bluetooth_reset_open_descriptions_.find(source);
+            reset != bluetooth_reset_open_descriptions_.end())
+            bluetooth_reset_open_descriptions_[destination] = reset->second;
         if (const auto baseband = baseband_open_description(source)) {
             baseband_open_descriptions_[destination] = baseband;
             virtual_descriptors_[destination] =

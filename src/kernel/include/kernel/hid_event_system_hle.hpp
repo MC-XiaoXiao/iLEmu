@@ -19,6 +19,7 @@
 
 namespace ilemu {
 
+class AddressSpace;
 class Cpu;
 class UserlandHleCall;
 class UserlandHleRegistry;
@@ -41,8 +42,10 @@ public:
     void visit_interactive_processors(std::uint32_t process,
         const std::function<void(std::size_t)>& visitor) const;
     [[nodiscard]] std::optional<std::uint64_t> next_sample_deadline() const;
+    [[nodiscard]] static bool can_retry_receive(const Cpu& cpu);
     [[nodiscard]] bool prepare_pending_event(
-        Cpu& cpu, std::uint32_t process, std::uint32_t svc_immediate);
+        AddressSpace& memory, Cpu& cpu, std::uint32_t process,
+        std::uint32_t svc_immediate);
 
 private:
     struct EventSystemClient {
@@ -66,6 +69,7 @@ private:
     std::unordered_set<std::size_t> interactive_processors_;
     std::vector<HidEventQueue::Contact> previous_contacts_;
     HidAccelerometer accelerometer_;
+    std::optional<std::uint32_t> verified_ambient_lux_;
 };
 
 } // namespace ilemu

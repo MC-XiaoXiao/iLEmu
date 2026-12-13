@@ -2540,6 +2540,11 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         registry.register_function(std::string { opengles_image },
             std::move(symbol), std::move(handler));
     };
+    const auto state = [&registry](std::string symbol,
+                           UserlandHleRegistry::Handler handler) {
+        registry.register_state_function(std::string { opengles_image },
+            std::move(symbol), std::move(handler));
+    };
     add("_glGetError", [this](UserlandHleCall& call) {
         collect_program_draw_errors();
         auto& current = thread(call);
@@ -2592,7 +2597,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             context->active_texture_unit = index;
         }
     });
-    add("_glClientActiveTexture", [this](UserlandHleCall& call) {
+    state("_glClientActiveTexture", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto texture = call.argument(0);
         const auto index = texture >= gles_abi::texture0
@@ -2620,7 +2625,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                 std::bit_cast<float>(call.argument(component));
         }
     });
-    add("_glColor4ub", [this](UserlandHleCall& call) {
+    state("_glColor4ub", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -2936,7 +2941,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             context->matrix_mode = mode;
         }
     });
-    add("_glLoadIdentity", [this](UserlandHleCall& call) {
+    state("_glLoadIdentity", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         auto* matrix = context == nullptr ? nullptr : current_matrix(*context);
         if (matrix == nullptr) {
@@ -3004,11 +3009,11 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                 GlesMatrix::rotation(value(0), value(1), value(2), value(3)));
         }
     };
-    add("_glTranslatef", transform);
+    state("_glTranslatef", transform);
     add("_glTranslatex", transform);
     add("_glScalef", transform);
     add("_glScalex", transform);
-    add("_glRotatef", transform);
+    state("_glRotatef", transform);
     add("_glRotatex", transform);
     const auto projection = [this](UserlandHleCall& call) {
         const auto fixed =
@@ -3042,7 +3047,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     add("_glOrthox", projection);
     add("_glFrustumf", projection);
     add("_glFrustumx", projection);
-    add("_glPushMatrix", [this](UserlandHleCall& call) {
+    state("_glPushMatrix", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         auto* matrix = context == nullptr ? nullptr : current_matrix(*context);
         auto* stack =
@@ -3054,7 +3059,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         }
         stack->push_back(*matrix);
     });
-    add("_glPopMatrix", [this](UserlandHleCall& call) {
+    state("_glPopMatrix", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         auto* matrix = context == nullptr ? nullptr : current_matrix(*context);
         auto* stack =
@@ -3066,7 +3071,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         *matrix = stack->back();
         stack->pop_back();
     });
-    add("_glClearColor", [this](UserlandHleCall& call) {
+    state("_glClearColor", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -3336,7 +3341,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             context->cull_mode = call.argument(0);
         }
     });
-    add("_glEnable", [this](UserlandHleCall& call) {
+    state("_glEnable", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -3351,7 +3356,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             context->enabled_capabilities.insert(call.argument(0));
         }
     });
-    add("_glDisable", [this](UserlandHleCall& call) {
+    state("_glDisable", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -3415,7 +3420,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         call.set_return(resources_.has_buffer(call.argument(0)) ? 1U : 0U);
     });
 
-    add("_glBindTexture", [this](UserlandHleCall& call) {
+    state("_glBindTexture", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -3650,7 +3655,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     };
-    add("_glTexParameteri", [set_texture_parameter](UserlandHleCall& call) {
+    state("_glTexParameteri", [set_texture_parameter](UserlandHleCall& call) {
         const auto raw = call.argument(2);
         const auto value =
             call.argument(1) == gles_abi::texture_max_anisotropy
@@ -4133,16 +4138,16 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (!call.write32(call.argument(2), value))
             set_gl_error(call, gles_abi::invalid_value);
     });
-    add("_glVertexPointer", [this](UserlandHleCall& call) {
+    state("_glVertexPointer", [this](UserlandHleCall& call) {
         set_array_pointer(call, gles_abi::vertex_array);
     });
     add("_glNormalPointer", [this](UserlandHleCall& call) {
         set_array_pointer(call, gles_abi::normal_array);
     });
-    add("_glColorPointer", [this](UserlandHleCall& call) {
+    state("_glColorPointer", [this](UserlandHleCall& call) {
         set_array_pointer(call, gles_abi::color_array);
     });
-    add("_glTexCoordPointer", [this](UserlandHleCall& call) {
+    state("_glTexCoordPointer", [this](UserlandHleCall& call) {
         set_array_pointer(call, gles_abi::texture_coord_array);
     });
     const auto set_client_array = [this](UserlandHleCall& call) {
@@ -4167,9 +4172,9 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         }
         array->enabled = call.symbol() == "_glEnableClientState";
     };
-    add("_glEnableClientState", set_client_array);
-    add("_glDisableClientState", set_client_array);
-    add("_glBlendFunc", [this](UserlandHleCall& call) {
+    state("_glEnableClientState", set_client_array);
+    state("_glDisableClientState", set_client_array);
+    state("_glBlendFunc", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);

@@ -63,6 +63,10 @@ public:
         reliable_completion_wake_ = reliable && static_cast<bool>(wake);
         completion_wake_ = std::move(wake);
     }
+    [[nodiscard]] const std::function<void()>& completion_wake() const
+    {
+        return completion_wake_;
+    }
     [[nodiscard]] bool requires_host_poll() const
     {
         return !reliable_completion_wake_ ||

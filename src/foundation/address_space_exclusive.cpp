@@ -22,6 +22,7 @@ AddressSpace::load_exclusive(std::uint32_t address, unsigned size)
     auto& backing = writable_backing_locked(page, &changed);
     if (changed) {
         refresh_jit_page_locked(address);
+        note_native_page_change_locked(address & ~(page_size - 1U));
         bump_executable_content_generation_locked();
     }
     if (page.shared_writable && !backing.shared_write_tracking_enabled()) {

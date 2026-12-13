@@ -1669,7 +1669,10 @@ void PerformanceCounters::record_cpu_execution(std::uint64_t ticks)
     cpu_ticks_.fetch_add(ticks, std::memory_order_relaxed);
 }
 
-void PerformanceCounters::record_svc() { add_if_enabled(svc_calls_, enabled_); }
+void PerformanceCounters::record_svc(std::uint32_t count)
+{
+    add_if_enabled(svc_calls_, enabled_, count);
+}
 
 void PerformanceCounters::record_page_miss()
 {

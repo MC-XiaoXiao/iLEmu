@@ -46,7 +46,7 @@ public:
     ~Mbx2dHle();
 
     void reset();
-    void inherit_state(const Mbx2dHle& parent);
+    void inherit_state(const Mbx2dHle& parent, AddressSpace& memory);
     void service_graphics_completions();
     void cancel_pending_work();
     void retire_thread(std::size_t processor);
@@ -56,8 +56,9 @@ public:
     void set_shared_state(std::shared_ptr<KernelSharedState> shared_state);
 
 private:
-    void enter_graphics_call(
-        UserlandHleCall& call, UserlandHleRegistry::Handler handler);
+    void reset_renderer();
+    void enter_graphics_call(UserlandHleCall& call,
+        UserlandHleRegistry::Handler handler, bool captured = false);
     enum class SubmissionKind { Flush, Swap, Finish, Terminate };
     struct SubmissionPlan {
         // Credit dies after retained payload storage.
@@ -70,6 +71,7 @@ private:
         std::uint32_t surface_id { }, width { }, height { };
         bool has_destination { }, framebuffer { }, prepared { }, accepted { };
         bool retired_completed { };
+        bool finish_observed { };
         bool context_api { };
     };
     void submit(UserlandHleCall& call, SubmissionKind kind,
@@ -111,6 +113,7 @@ private:
         std::uint32_t operation { };
         std::uint8_t global_alpha { 0xffU };
         bool complex { };
+        [[nodiscard]] bool valid() const;
     };
     struct RenderState {
         std::optional<Binding> source;
@@ -125,6 +128,31 @@ private:
         std::set<std::uint32_t> enabled_features;
 
         [[nodiscard]] BlendState active_blend() const;
+    };
+    struct GuestFrontend {
+        enum class Field {
+            SimpleBlend, ComplexBlend, BlendFeature, Source, Destination, Scale, Rotation,
+            Scissor, EnableRotation, DisableRotation
+        };
+        std::uint32_t data {};
+        std::size_t owner_processor {};
+        bool attempted {}, extended {};
+        AddressSpace::MappingObservation mapping;
+        struct DrawMapping {
+            std::uint32_t base {}, size {};
+            AddressSpace::MappingObservation observation;
+            AddressSpace::MappingObservation observe(
+                AddressSpace&, const SurfaceStore::Backing&);
+        };
+        // Bound the number of observers the VM must visit on each unmap.
+        DrawMapping target;
+        std::array<DrawMapping, 32> inputs;
+        void install(UserlandHleCall&);
+        bool clear(UserlandHleCall&);
+        bool snapshot(AddressSpace&, Mbx2dHle&, bool destination_only = false);
+        bool preserve_simple_blend(AddressSpace&, BlendState&);
+        bool host_override(UserlandHleCall&, Field);
+        void cache_source(AddressSpace&, std::uint32_t handle, bool available);
     };
     struct ResolvedSurface {
         std::uint32_t core_surface_id { };
@@ -152,7 +180,8 @@ private:
     [[nodiscard]] std::uint32_t allocate_client_surface(
         std::uint32_t base, std::uint32_t allocation_size, std::uint32_t width);
     [[nodiscard]] std::optional<ResolvedSurface> resolve_source(
-        UserlandHleCall& call, const std::optional<Binding>& binding);
+        UserlandHleCall& call, const std::optional<Binding>& binding,
+        bool exact_copy = false);
     void retire_client_host_source(Surface& surface);
     void release_client_renderer_resources();
     [[nodiscard]] std::uint32_t allocate_context();
@@ -301,6 +330,7 @@ private:
     std::uint32_t next_surface_ { first_surface_handle };
     std::uint32_t framebuffer_surface_ { };
     RenderState state_;
+    std::optional<GuestFrontend> guest_;
     bool initialized_ { };
     std::size_t deferred_trace_count_ { };
     std::shared_ptr<DisplayState> display_;

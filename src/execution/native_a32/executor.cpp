@@ -1,0 +1,537 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "native_a32/executor.hpp"
+#include "arm_interpreter/interpreter.hpp"
+#include "execution/cooperation.hpp"
+#include "execution/factory.hpp"
+#include "execution/native_a32_error.hpp"
+#include "execution/native_memory.hpp"
+
+#include <bit>
+#include <stdexcept>
+#include <utility>
+
+#if defined(__linux__)
+#include "runner_startup.hpp"
+#include "dispatch_placement.hpp"
+#include "arm/a32_decode.hpp"
+#include "arm/integer_semantics.hpp"
+#include "arm_memory/exclusive.hpp"
+#include "arm_memory/multiple.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <string>
+#include <unistd.h>
+#include <variant>
+#endif
+
+namespace ilemu::execution {
+
+NativeA32Executor::NativeA32Executor(std::filesystem::path runner)
+    : NativeA32Executor(std::move(runner), nullptr)
+{
+}
+
+NativeA32Executor::NativeA32Executor(std::filesystem::path runner,
+    std::shared_ptr<native_a32::RunnerPool> runner_pool)
+    : runner_(std::move(runner))
+    , runner_pool_(std::move(runner_pool))
+    , low_address_assist_(std::make_unique<ArmInterpreter>())
+{
+}
+
+NativeA32Executor::~NativeA32Executor() = default;
+
+void NativeA32Executor::clear_exclusive_state()
+{
+    low_address_assist_->clear_exclusive_state();
+}
+
+bool NativeA32Executor::available() noexcept
+{
+#if defined(__linux__) && defined(__aarch64__)
+    return std::endian::native == std::endian::little;
+#else
+    return false;
+#endif
+}
+
+#if defined(__linux__)
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using native_a32::RunnerSession;
+using native_a32::WriteGuard;
+using native_a32::low_address_limit;
+using native_a32::native_quantum;
+using native_a32::page_base;
+// Allow one retry for a straddling instruction fetch and two for its data
+// pages. The page containing the entry PC is prepared before the first RUN.
+constexpr unsigned initial_instruction_attempts = 4;
+
+void import_state(CpuThreadState& thread, const IlemuA32State& state)
+{
+    std::ranges::copy(state.regs, thread.registers.begin());
+    thread.cpsr = state.cpsr;
+    thread.fpscr = state.fpscr;
+    thread.thread_pointer_user_rw = state.thread_pointer_user_rw;
+    for (std::size_t i = 0; i < std::size(state.d); ++i) {
+        thread.extension_registers[2 * i] = static_cast<std::uint32_t>(state.d[i]);
+        thread.extension_registers[2 * i + 1] = static_cast<std::uint32_t>(state.d[i] >> 32U);
+    }
+}
+
+RunResult stopped(StopReason reason, std::uint32_t pc)
+{
+    RunResult result;
+    result.reason = reason;
+    result.pc = pc;
+    return result;
+}
+
+RunResult memory_fault(std::uint32_t pc, NativeAccess access, MemoryFault fault)
+{
+    auto result = stopped(access == NativeAccess::Execute
+        ? StopReason::FetchFault : StopReason::DataFault, pc);
+    result.memory_fault = fault;
+    return result;
+}
+
+NativeAccess fault_access(const IlemuA32RunResult& result)
+{
+    if (result.fault_access == ILEMU_A32_ACCESS_EXEC ||
+        (result.fault_access == ILEMU_A32_ACCESS_UNKNOWN &&
+            result.fault_address == result.exception_pc))
+        return NativeAccess::Execute;
+    if (result.fault_access == ILEMU_A32_ACCESS_WRITE)
+        return NativeAccess::Write;
+    return NativeAccess::Read;
+}
+
+struct LowAddressTrap {
+    std::optional<std::uint32_t> fetch_page;
+};
+enum class ArmAssist { LegacySwap, UnalignedMultiple };
+struct ArmInstructionTrap {
+    std::uint32_t pc;
+    std::optional<std::uint32_t> instruction;
+    ArmAssist assist;
+};
+
+using GuestExit = std::variant<RunResult, LowAddressTrap, ArmInstructionTrap>;
+
+GuestExit run_guest(CpuThreadState& thread,
+    NativeMemoryLease& memory, RunnerSession& session, Executor& assist,
+    ArmInstructionProfile profile, std::uint64_t thread_incarnation,
+    bool allow_setup_overrun, SvcCopyout* copyout, RegisterCallBatch* calls,
+    const auto& checkpoint)
+{
+    const auto entry = thread.registers[15];
+    if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+        return stopped(reason, entry);
+    if (session.requires_assist(entry))
+        return LowAddressTrap { page_base(entry) };
+    if (const auto reason = session.refresh(memory,
+            [&] { return checkpoint(allow_setup_overrun); });
+        reason != StopReason::None)
+        return stopped(reason, entry);
+    // The lease holds private storage stable and shadowable file snapshots
+    // cannot observe descriptor writes. Low stores exit before software
+    // writes, and in-lease mirror updates touch other backings.
+    session.refresh_read_shadows(memory);
+    if (!session.permits(entry, NativeAccess::Execute)) {
+        if (const auto fault = session.load(memory, entry, NativeAccess::Execute))
+            return memory_fault(entry, NativeAccess::Execute, *fault);
+        if (session.requires_assist(entry))
+            return LowAddressTrap { page_base(entry) };
+    }
+    RunnerSession::FaultRepair repair;
+    for (unsigned attempts = 0;;) {
+        // Copying mirrors can exhaust the wall deadline before the first guest
+        // instruction runs. Its fetch or data pages can then need individual
+        // fault-driven setup. Bound these retries while keeping the runner's
+        // watchdog and explicit/cooperative stops in effect for each entry.
+        const bool allow_overrun = allow_setup_overrun &&
+            thread.registers[15] == entry && attempts < initial_instruction_attempts;
+        if (const auto reason = checkpoint(allow_overrun); reason != StopReason::None)
+            return stopped(reason, thread.registers[15]);
+        if (attempts < initial_instruction_attempts)
+            ++attempts;
+
+        assist.clear_exclusive_state();
+        const auto outcome = session.run(
+            thread, static_cast<std::uint32_t>(native_quantum.count()), repair,
+            std::exchange(copyout, nullptr), std::exchange(calls, nullptr));
+        session.accept_promoted_pages(outcome.promoted_pages());
+        const auto& result = outcome.result;
+        import_state(thread, result.state);
+        if (!outcome.inline_pages.empty())
+            session.publish_inline_pages(memory, outcome.inline_pages);
+        if (result.reason == ILEMU_A32_SVC) {
+            auto boundary = stopped(StopReason::Svc, result.exception_pc);
+            boundary.svc = result.svc_immediate;
+            return boundary;
+        }
+        if (result.reason == ILEMU_A32_TIMEOUT) {
+            const auto reason = checkpoint();
+            return stopped(reason == StopReason::None
+                    ? StopReason::HostDeadline : reason, thread.registers[15]);
+        }
+        if (result.reason != ILEMU_A32_FAULT)
+            throw std::runtime_error("native-a32 runner returned an invalid run result");
+        if (result.signal_number == SIGTRAP)
+            return stopped(StopReason::Breakpoint, result.exception_pc);
+        // Older ARM64 Linux SWP emulation reports an operand fault as a
+        // SIGSEGV at the instruction address. Recover the true operand only
+        // when the instruction at that executable address decodes as SWP.
+        const bool legacy_swap_fault = result.signal_number == SIGSEGV &&
+            result.fault_address == result.exception_pc &&
+            result.fault_access == ILEMU_A32_ACCESS_READ;
+        const bool unaligned_multiple_fault = profile == ArmInstructionProfile::Armv6K &&
+            result.signal_number == SIGBUS && (result.fault_address & 3U) != 0;
+        if ((result.signal_number == SIGILL || legacy_swap_fault ||
+                unaligned_multiple_fault) &&
+            (thread.cpsr & 0x20U) == 0 &&
+            thread.registers[15] == result.exception_pc) {
+            const auto instruction = session.arm_instruction_at(result.exception_pc);
+            if (result.signal_number == SIGILL)
+                return ArmInstructionTrap { result.exception_pc, instruction,
+                    ArmAssist::LegacySwap };
+            if (instruction) {
+                const auto inst = arm::decode_a32(*instruction);
+                if (legacy_swap_fault && inst.kind == arm::InstructionKind::Swap) {
+                    const auto operand = thread.registers[inst.rn];
+                    // Retry only a translated private RW page that our own
+                    // dirty-write guard left read-only. An already writable
+                    // mirror cannot explain a second trap at this instruction.
+                    if (operand >= low_address_limit &&
+                        (operand & (inst.access_size - 1U)) == 0 &&
+                        arm::condition_passed(inst.condition, thread.cpsr) &&
+                        session.permit_write(operand, WriteGuard::PrivateSwap, &repair))
+                        continue;
+                    return ArmInstructionTrap { result.exception_pc, instruction,
+                        ArmAssist::LegacySwap };
+                }
+                if (unaligned_multiple_fault &&
+                    inst.kind == arm::InstructionKind::MultipleTransfer &&
+                    result.fault_access == (inst.load ? ILEMU_A32_ACCESS_READ
+                                                     : ILEMU_A32_ACCESS_WRITE) &&
+                    arm_memory::prepare_multiple(thread, inst, 0).address ==
+                        result.fault_address)
+                    return ArmInstructionTrap { result.exception_pc, instruction,
+                        ArmAssist::UnalignedMultiple };
+            }
+        }
+        if (result.signal_number != SIGSEGV && result.signal_number != SIGBUS)
+            return stopped(StopReason::UnsupportedInstruction, result.exception_pc);
+
+        const auto access = fault_access(result);
+        const LowAddressTrap low_trap {
+            access == NativeAccess::Execute && thread.registers[15] == result.fault_address
+                ? std::optional { page_base(result.fault_address) } : std::nullopt };
+        if (session.requires_assist(result.fault_address)) {
+            if (session.prepare_read_shadow(memory, result, thread))
+                continue;
+            return low_trap;
+        }
+        if (access == NativeAccess::Write && result.signal_number == SIGSEGV) {
+            if ((thread.cpsr & 0x20U) == 0 && thread.registers[15] == result.exception_pc)
+                session.observe_guarded_exclusive(memory, result.fault_address,
+                    result.exception_pc, thread_incarnation);
+            if (session.permit_write(result.fault_address, WriteGuard::Writable, &repair))
+                continue;
+        }
+        if (!session.permits(result.fault_address, access)) {
+            if (const auto fault = session.load(memory, result.fault_address, access, &repair))
+                return memory_fault(result.exception_pc, access, *fault);
+            if (session.requires_assist(result.fault_address)) {
+                if (session.prepare_read_shadow(memory, result, thread))
+                    continue;
+                return low_trap;
+            }
+            if (access == NativeAccess::Write)
+                session.permit_write(result.fault_address, WriteGuard::Writable, &repair);
+            continue;
+        }
+        const auto status = result.signal_number == SIGBUS ? 1U : 0xDU;
+        const auto write = access == NativeAccess::Write ? 1U << 11U : 0U;
+        return memory_fault(result.exception_pc, access,
+            { result.fault_address, status | write });
+    }
+}
+
+RunResult assist_arm_instruction(CpuThreadState& thread, InstructionSource& source,
+    const ArmInstructionTrap& trap)
+{
+    auto result = stopped(StopReason::UnsupportedInstruction, trap.pc);
+    result.instruction = trap.instruction;
+    if (!trap.instruction)
+        return result;
+    const auto inst = arm::decode_a32(*trap.instruction);
+    const auto expected = trap.assist == ArmAssist::LegacySwap
+        ? arm::InstructionKind::Swap : arm::InstructionKind::MultipleTransfer;
+    if (inst.kind != expected)
+        return result;
+
+    auto lease = source.acquire_code_lease(trap.pc, false);
+    if (const auto fault = source.prepare_instruction_fetch(trap.pc, inst.size))
+        return memory_fault(trap.pc, NativeAccess::Execute, *fault);
+    const auto current = source.fetch32(trap.pc);
+    if (!current)
+        return stopped(StopReason::FetchFault, trap.pc);
+    if (current != trap.instruction)
+        return stopped(StopReason::None, trap.pc);
+    auto* memory = source.data_memory();
+    if (!memory)
+        return result;
+    std::uint32_t pc_store_offset = 0;
+    if (trap.assist == ArmAssist::UnalignedMultiple && !inst.load &&
+        (inst.registers & 0x8000U) != 0) {
+        pc_store_offset = memory->direct_memory().pc_store_offset;
+        if (pc_store_offset != 8 && pc_store_offset != 12)
+            return result;
+    }
+    lease.reset();
+
+    if (!arm::condition_passed(inst.condition, thread.cpsr)) {
+        thread.registers[15] += inst.size;
+        return stopped(StopReason::None, thread.registers[15]);
+    }
+    const auto completion = trap.assist == ArmAssist::LegacySwap
+        ? arm_memory::complete_exchange(thread, memory,
+              arm_memory::prepare_exclusive(thread, inst))
+        : arm_memory::complete_multiple(thread, *memory,
+              arm_memory::prepare_multiple(thread, inst, pc_store_offset),
+              arm_memory::MultipleAlignment::CheckedMemory);
+    if (completion.reason == StopReason::None) {
+        if (trap.assist == ArmAssist::LegacySwap)
+            thread.registers[15] += inst.size;
+        return stopped(StopReason::None, thread.registers[15]);
+    }
+    result.reason = completion.reason;
+    result.memory_fault = completion.fault;
+    return result;
+}
+
+} // namespace
+#endif
+
+void NativeA32Executor::validate_runner_path(const std::filesystem::path& path)
+{
+#if defined(__linux__)
+    if (!std::filesystem::is_regular_file(path))
+        throw NativeA32Error(
+            "native-a32 runner is not a regular executable file: " + path.string());
+    if (access(path.c_str(), X_OK) != 0)
+        throw std::system_error(errno, std::generic_category(),
+            "native-a32 access runner " + path.string());
+#else
+    static_cast<void>(path);
+    throw NativeA32Error("native-a32 runner requires Linux or Android");
+#endif
+}
+
+ExecutorFactory NativeA32Executor::make_factory(std::filesystem::path runner)
+{
+    validate_runner_path(runner);
+    std::shared_ptr<native_a32::RunnerPool> pool;
+#if defined(__linux__)
+    try {
+        pool = std::make_shared<native_a32::RunnerPool>(runner);
+    } catch (const std::system_error&) {
+        // Warmup is optional. Keep ordinary runner startup available if a
+        // background thread cannot be created.
+    }
+#endif
+    return { [runner = std::move(runner), pool = std::move(pool)](std::size_t) {
+        return std::unique_ptr<Executor>(new NativeA32Executor(runner, pool));
+    }, {}, nullptr,
+#if defined(__ANDROID__)
+        native_a32::DispatchPlacement::enter
+#else
+        nullptr
+#endif
+    };
+}
+
+RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& source,
+    const RunRequest& request)
+{
+#if defined(__linux__)
+    if (request.mode != ExecutionMode::Run || request.block_end_pc ||
+        request.stop_at_control_flow)
+        throw NativeA32Error(
+            "native-a32 does not support single-step or control-flow stops");
+    auto assist_deadline = Clock::time_point::max();
+    const auto checkpoint = [&](bool allow_setup_overrun = false) {
+        const auto requested = stop_.consume();
+        if (requested != StopReason::None)
+            return requested;
+        return GuestCooperationScope::requested() ||
+                (!allow_setup_overrun &&
+                    Clock::now() >= std::min(request.deadline, assist_deadline))
+            ? StopReason::HostDeadline : StopReason::None;
+    };
+    if (const auto reason = checkpoint(); reason != StopReason::None)
+        return stopped(reason, thread.registers[15]);
+    if (request.tick_budget == 0)
+        return stopped(StopReason::TickBudget, thread.registers[15]);
+
+    auto* native = source.native_memory();
+    if (!native)
+        throw NativeA32Error("native-a32 requires a compatible guest address space");
+    auto* copyout = request.svc_copyout;
+    auto* calls = request.register_calls;
+    const auto native_attempt = [&](bool allow_setup_overrun) -> GuestExit {
+        auto memory = native->acquire_native_memory();
+        if (!memory)
+            throw std::runtime_error("native-a32 requires a compatible guest address space");
+        if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+            return stopped(reason, thread.registers[15]);
+        auto& session = memory->session();
+        try {
+            if (!session) {
+                const native_a32::RunnerStartupControl startup {
+                    Clock::now() + native_a32::initial_runner_timeout,
+                    [&] {
+                        if (const auto reason = checkpoint(allow_setup_overrun);
+                            reason != StopReason::None)
+                            throw native_a32::InitialRunnerInterrupted { reason };
+                    },
+                };
+                try {
+                    session = native_a32::open_initial_runner(runner_, memory->image_probe_address(),
+                        memory->allows_initial_image_retry(), startup, runner_pool_.get(), memory.get()).session;
+                } catch (const native_a32::InitialRunnerInterrupted& stopped_startup) {
+                    return stopped(stopped_startup.reason, thread.registers[15]);
+                }
+            }
+            auto* active = dynamic_cast<RunnerSession*>(session.get());
+            // Most resumptions use the identical spelling. Only parse path
+            // components for other spellings (e.g. repeated separators).
+            if (!active || (active->path.native() != runner_.native() &&
+                               active->path != runner_))
+                throw std::runtime_error("native-a32 runner changed for an active address space");
+            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+                return stopped(reason, thread.registers[15]);
+
+            active->probe_image(memory->image_probe_address());
+            if (const auto window = active->take_guarded_exclusive_window(
+                    *memory, thread, request.guest_thread_incarnation)) {
+                // The stopped helper has no writes pending here. The native
+                // lease and standalone software-assist lease hold the same
+                // address-space gate, so the code validation and checked
+                // execution share one stable mapping view.
+                copyout = nullptr;
+                calls = nullptr;
+                low_address_assist_->clear_exclusive_state();
+                auto result = low_address_assist_->run_page(thread, source,
+                    *window, std::min(request.deadline, Clock::now() + native_quantum), stop_);
+                low_address_assist_->clear_exclusive_state();
+                result.ticks_consumed = 0;
+                result.low_address_assisted_instructions = 0;
+                // An optional interpreter may decline an instruction before
+                // executing it. Native resumes at that actual current PC.
+                if (result.reason != StopReason::None &&
+                    result.reason != StopReason::UnsupportedInstruction)
+                    return result;
+            }
+            GuestExit result;
+            try {
+                result = run_guest(thread, *memory, *active,
+                    *low_address_assist_, source.arm_instruction_profile(),
+                    request.guest_thread_incarnation, allow_setup_overrun,
+                    std::exchange(copyout, nullptr), std::exchange(calls, nullptr), checkpoint);
+            } catch (const native_a32::RunnerResponseError&) {
+                // A matched error reply leaves the transport synchronized.
+                // Publish writes from earlier native slices under this lease.
+                active->publish_writes(*memory);
+                throw;
+            }
+            active->publish_writes(*memory);
+            return result;
+        } catch (...) {
+            session.reset();
+            throw;
+        }
+    };
+    std::uint64_t assisted = 0;
+    const auto finish = [&](RunResult result) {
+        result.low_address_assisted_instructions = assisted;
+        result.reason = result.reason | stop_.consume();
+        return result;
+    };
+    try {
+        bool first_attempt = true;
+        for (;;) {
+            const bool allow_setup_overrun = std::exchange(first_attempt, false);
+            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+                return finish(stopped(reason, thread.registers[15]));
+            const auto outcome = native_attempt(allow_setup_overrun);
+            if (const auto* result = std::get_if<RunResult>(&outcome))
+                return finish(*result);
+
+            // The canonical state and writes are complete and no native
+            // memory lease is held while the regular instruction source runs.
+            if (assist_deadline == Clock::time_point::max())
+                assist_deadline = Clock::now() + native_quantum;
+            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+                return finish(stopped(reason, thread.registers[15]));
+            const auto software_lease = native->acquire_native_software_assist();
+            if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
+                return finish(stopped(reason, thread.registers[15]));
+            if (const auto* trap = std::get_if<ArmInstructionTrap>(&outcome)) {
+                auto boundary = assist_arm_instruction(thread, source, *trap);
+                if (boundary.reason != StopReason::None)
+                    return finish(boundary);
+                continue;
+            }
+            auto step_deadline = std::min(request.deadline, assist_deadline);
+            const auto before_step = Clock::now();
+            const bool single_step_overrun =
+                allow_setup_overrun && before_step >= step_deadline;
+            if (single_step_overrun)
+                step_deadline = before_step + native_quantum;
+            const auto fetch_page = std::get<LowAddressTrap>(outcome).fetch_page;
+            if (software_lease && fetch_page && !single_step_overrun) {
+                const InstructionRegion region {
+                    *fetch_page, std::uint64_t { *fetch_page } + native_page_size };
+                do {
+                    auto result = low_address_assist_->run_page(
+                        thread, source, region, step_deadline, stop_);
+                    assisted += result.low_address_assisted_instructions;
+                    result.ticks_consumed = 0;
+                    if (result.reason != StopReason::None)
+                        return finish(result);
+                } while (page_base(thread.registers[15]) == *fetch_page);
+                continue;
+            }
+            // A low data operand alone only authorizes the faulted instruction.
+            auto step = low_address_assist_->run(thread, source,
+                { .tick_budget = request.tick_budget,
+                    .mode = ExecutionMode::SingleStep,
+                    .deadline = step_deadline,
+                    .block_end_pc = std::nullopt });
+            if (step.ticks_consumed != 0)
+                ++assisted;
+            step.ticks_consumed = 0;
+            step.reason = static_cast<StopReason>(
+                static_cast<std::uint32_t>(step.reason) &
+                ~static_cast<std::uint32_t>(StopReason::SingleStep));
+            if (step.reason != StopReason::None)
+                return finish(step);
+        }
+    } catch (const std::exception& error) {
+        throw NativeA32Error(error.what());
+    }
+#else
+    static_cast<void>(thread);
+    static_cast<void>(source);
+    static_cast<void>(request);
+    throw NativeA32Error("native-a32 runner requires Linux or Android");
+#endif
+}
+
+}

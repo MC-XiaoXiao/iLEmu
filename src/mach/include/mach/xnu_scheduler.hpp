@@ -130,6 +130,7 @@ struct XnuScheduledSlice {
     std::chrono::steady_clock::time_point runnable_since;
     std::uint64_t runnable_generation { };
     bool front_continuation { };
+    std::uint64_t native_token { };
 };
 
 struct XnuThreadSchedulingInfo {
@@ -283,6 +284,12 @@ public:
     [[nodiscard]] std::optional<XnuScheduledSlice> choose_next(
         std::size_t processor,
         std::optional<XnuThreadId> preferred = std::nullopt);
+    // Native reservations can share a guest processor while their helpers
+    // run. Install its serial context only when the control owner commits.
+    [[nodiscard]] std::optional<XnuScheduledSlice> reserve_native_slice(
+        std::size_t processor, XnuThreadId thread);
+    [[nodiscard]] bool native_slice_pending(const XnuScheduledSlice&) const;
+    bool activate_native_slice(const XnuScheduledSlice&);
     // Read the same eligible local/global head as ordinary selection, without
     // changing Guest state, queue position or runnable age.
     [[nodiscard]] std::optional<XnuThreadId> peek_next_for_processor(
@@ -414,6 +421,7 @@ private:
         // A hold can change visible state before the dispatched slice returns.
         // Its execution must still be accounted exactly once.
         bool execution_pending { };
+        std::uint64_t native_execution_token { };
         std::int32_t queued_priority { };
         std::uint64_t enqueue_sequence { };
         std::uint64_t runnable_enqueue_sequence { };
@@ -453,6 +461,9 @@ private:
     void transition_state(XnuThreadId thread, ThreadRecord& record,
         XnuThreadState state);
     void release_processor_context(const ThreadRecord& record);
+    void install_processor_context(const ThreadRecord& record, std::size_t processor);
+    [[nodiscard]] std::optional<XnuScheduledSlice> choose_next_for_execution(
+        std::size_t processor, std::optional<XnuThreadId> preferred, bool native);
     void finish_host_await(ThreadRecord& record);
     void enqueue(ThreadRecord& record, QueuePosition position);
     void remove_from_queue(XnuThreadId thread, ThreadRecord& record);
@@ -527,6 +538,7 @@ private:
     bool external_realtime_clock_ { };
     std::uint64_t scheduler_tick_ { };
     std::uint64_t next_enqueue_sequence_ { };
+    std::uint64_t next_native_execution_token_ { };
     bool dispatch_diagnostics_enabled_ { };
 };
 

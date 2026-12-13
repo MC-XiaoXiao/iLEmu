@@ -9,6 +9,7 @@
 #include "foundation/host_file_mapping.hpp"
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
+#include "../../mach/support.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -198,9 +199,52 @@ void CompatibilityKernel::complete_bsd_mapping(
             return true;
         }
         const auto region = memory_.mapping_region_at_or_after(candidate);
-        return region && static_cast<std::uint64_t>(region->address) < end;
+        return (region && static_cast<std::uint64_t>(region->address) < end) ||
+            memory_.native_host_load_end(candidate, mapped_size).has_value();
     };
-    if ((flags & darwin::map_flag::fixed) == 0) {
+    const bool probe_anywhere = flags == (darwin::map_flag::anonymous |
+            darwin::map_flag::private_copy) &&
+        permissions == (MemoryPermission::Read | MemoryPermission::Write) &&
+        memory_.supports_native_anywhere_probe();
+    if (probe_anywhere) {
+        constexpr unsigned max_attempts = 16;
+        unsigned attempts = 0;
+        const auto try_map = [&](std::uint32_t base) {
+            ++attempts;
+            return memory_.map_anonymous(base, mapped_size, permissions,
+                AddressSpace::AnonymousMappingMode::Anywhere, mapping.attributes);
+        };
+        bool mapped = address != 0 && !overlaps(address) && try_map(address);
+        if (!mapped && memory_.supports_native_anywhere_search()) {
+            const auto start = attempts != 0 && address == mach_support::default_dynamic_base
+                ? address + AddressSpace::page_size : mach_support::default_dynamic_base;
+            const auto candidate = memory_.map_native_anonymous_anywhere(
+                start, mapped_size, permissions, mapping.attributes);
+            if (candidate) {
+                address = *candidate;
+                mapped = true;
+            }
+        } else if (!mapped) {
+            std::uint64_t start = mach_support::default_dynamic_base;
+            // Workers with only the original probe still use bounded retries.
+            while (!mapped && attempts < max_attempts &&
+                    start + mapped_size <= address_space_end) {
+                const auto candidate = mach_support::find_free_guest_region(
+                    memory_, static_cast<std::uint32_t>(start), mapped_size);
+                if (!candidate)
+                    break;
+                mapped = *candidate != address && try_map(*candidate);
+                if (mapped)
+                    address = *candidate;
+                else
+                    start = std::uint64_t { *candidate } + mapped_size;
+            }
+        }
+        if (!mapped) {
+            bsd_error(cpu, darwin::error::no_memory);
+            return;
+        }
+    } else if ((flags & darwin::map_flag::fixed) == 0) {
         if (address == 0 || overlaps(address)) {
             std::uint64_t candidate = 0x10000000U;
             bool found = false;
@@ -210,6 +254,11 @@ void CompatibilityKernel::complete_bsd_mapping(
                 const auto end = candidate + mapped_size;
                 if (!region ||
                     static_cast<std::uint64_t>(region->address) >= end) {
+                    if (const auto blocked = memory_.native_host_load_end(
+                            static_cast<std::uint32_t>(candidate), mapped_size)) {
+                        candidate = *blocked;
+                        continue;
+                    }
                     address = static_cast<std::uint32_t>(candidate);
                     found = true;
                     break;
@@ -227,6 +276,10 @@ void CompatibilityKernel::complete_bsd_mapping(
         if (static_cast<std::uint64_t>(address) + mapped_size >
             address_space_end) {
             bsd_error(cpu, bsd_support::invalid_argument);
+            return;
+        }
+        if (memory_.native_host_load_end(address, mapped_size)) {
+            bsd_error(cpu, darwin::error::no_memory);
             return;
         }
         static_cast<void>(unmap_memory(cpu, address, mapped_size));
@@ -251,7 +304,8 @@ void CompatibilityKernel::complete_bsd_mapping(
             ++mapping_trace_count_;
         }
     } else {
-        if (!memory_.map(address, mapped_size, permissions, mapping.attributes)) {
+        if (!probe_anywhere &&
+            !memory_.map(address, mapped_size, permissions, mapping.attributes)) {
             bsd_error(cpu, darwin::error::no_memory);
             return;
         }

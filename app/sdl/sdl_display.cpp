@@ -717,54 +717,33 @@ struct SdlDisplay::Impl {
             return false;
         }
 
-        const auto source_width = static_cast<float>(frame.width);
-        const auto source_height = static_cast<float>(frame.height);
-        const auto output_width = static_cast<float>(output_geometry.width);
-        const auto output_height = static_cast<float>(output_geometry.height);
-        std::array<HostPoint, 4> texture_coordinates { };
+        HostRotation rotation = HostRotation::Identity;
         switch (requested_orientation) {
         case DisplayOrientation::Portrait:
-            texture_coordinates = { { { 0.0F, 0.0F },
-                { source_width, 0.0F }, { source_width, source_height },
-                { 0.0F, source_height } } };
             break;
         case DisplayOrientation::PortraitUpsideDown:
-            texture_coordinates = { { { source_width, source_height },
-                { 0.0F, source_height }, { 0.0F, 0.0F },
-                { source_width, 0.0F } } };
+            rotation = HostRotation::Rotate180;
             break;
         case DisplayOrientation::LandscapeLeft:
-            texture_coordinates = { { { 0.0F, source_height },
-                { 0.0F, 0.0F }, { source_width, 0.0F },
-                { source_width, source_height } } };
+            rotation = HostRotation::Clockwise90;
             break;
         case DisplayOrientation::LandscapeRight:
-            texture_coordinates = { { { source_width, 0.0F },
-                { source_width, source_height }, { 0.0F, source_height },
-                { 0.0F, 0.0F } } };
+            rotation = HostRotation::Clockwise270;
             break;
         }
-        const std::array<HostPoint, 4> positions { {
-            { 0.0F, 0.0F },
-            { output_width, 0.0F },
-            { output_width, output_height },
-            { 0.0F, output_height },
-        } };
-        std::array<HostTexturedVertex, 4> quad { };
-        for (std::size_t index = 0; index < quad.size(); ++index)
-            quad[index] = { positions[index], texture_coordinates[index] };
-        const auto source_rectangle =
-            HostRectangle { 0, 0, frame.width, frame.height };
-        const auto destination_rectangle = HostRectangle { 0, 0,
+        const HostRectangle source_rectangle { 0, 0, frame.width, frame.height };
+        const HostRectangle destination_rectangle { 0, 0,
             output_geometry.width, output_geometry.height };
-        if (!orientation_encoder->copy_quad(source, oriented_surface, quad,
-                source_rectangle, destination_rectangle,
-                HostCompositeMode::Copy, 0xffU, HostFilter::Nearest) ||
-            (frame.backlight_level != 255U &&
-                !orientation_encoder->fill(oriented_surface,
-                    destination_rectangle, 0xff000000U,
-                    HostCompositeMode::SourceOver,
-                    static_cast<std::uint8_t>(255U - frame.backlight_level))) ||
+        // Fading the rotated image in over opaque black gives the same RGBA
+        // as overlaying black afterwards. A clear and one rectangular draw
+        // avoid the two ordered-quad stencil operations.
+        const bool dim = frame.backlight_level != 255U;
+        if ((dim && !orientation_encoder->fill(
+                        oriented_surface, destination_rectangle, 0xff000000U)) ||
+            !orientation_encoder->copy(source, oriented_surface, source_rectangle,
+                destination_rectangle,
+                dim ? HostCompositeMode::ConstantAlphaCrossfade : HostCompositeMode::Copy,
+                frame.backlight_level, HostFilter::Nearest, rotation) ||
             !orientation_encoder->submit(PerfSubmitReason::Presentation)) {
             std::lock_guard lock { frame_mutex };
             set_surface_in_use_locked(
@@ -937,7 +916,8 @@ struct SdlDisplay::Impl {
                 lock.lock();
                 cpu_presentation_active = false;
                 std::uint64_t depth { };
-                const auto frame_sequence = pending.frame.sequence;
+                const auto frame_sequence =
+                    pending.frame.panel_refresh ? 0U : pending.frame.sequence;
                 const auto frame_submitted_at = pending.frame.submitted_at;
                 if (pending.queued) {
                     release_frame_surface_in_use_locked(pending.frame);

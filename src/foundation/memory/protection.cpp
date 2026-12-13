@@ -17,10 +17,20 @@ AddressSpace::ProtectResult AddressSpace::protect_with_result(
     const auto first = address & ~static_cast<std::uint32_t>(mask);
     const auto end = (std::uint64_t { address } + size + mask) & ~mask;
     auto lock = write_lock();
+    // Reducing a maximum cannot add current permissions. A protection
+    // upgrade (including VM_PROT_COPY) must not expose a host reservation.
+    if (!set_maximum && permissions != MemoryPermission::None &&
+        native_host_load_end_locked(first, end)) {
+        if (!vm_map_.accessible(first, end, MemoryPermission::None))
+            return {};
+        if (!admit_native_mapping_locked(first, end))
+            return { .protection_failure = true };
+    }
     const auto result = vm_map_.protect(first, end, permissions, set_maximum, copy);
     if (result.error != VmMap::ProtectionError::None)
         return { .protection_failure =
             result.error == VmMap::ProtectionError::ProtectionFailure };
+    note_native_range_change_locked(first, end);
     if (copy)
         privatize_range_locked(first, end);
     // Maximum changes intersect current permissions separately for each entry.
@@ -74,9 +84,12 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
     };
     split(address);
     split(end);
-    for (auto entry = file_mappings_.lower_bound(address);
-        entry != file_mappings_.end() && entry->first < end; ++entry)
-        entry->second.needs_copy = true;
+    auto file = file_mappings_.lower_bound(address);
+    if (file != file_mappings_.end() && file->first < end &&
+        native_file_copy_revision_ != std::numeric_limits<std::uint64_t>::max())
+        ++native_file_copy_revision_;
+    for (; file != file_mappings_.end() && file->first < end; ++file)
+        file->second.needs_copy = true;
 
     ensure_unique_page_map_locked();
     // Publish previous shared writes before removing their writeback owner.
@@ -85,6 +98,7 @@ void AddressSpace::privatize_range_locked(std::uint32_t address, std::uint64_t e
     for (auto entry = pages_->lower_bound(address);
         entry != pages_->end() && entry->first < end; ++entry) {
         auto& page = entry->second;
+        page.copy_may_observe_shared |= page.shared_writable;
         page.shared_writable = false;
         page.copy_on_write_possible = true;
         page.file_cached |= page.backing && page.backing->file_backed();

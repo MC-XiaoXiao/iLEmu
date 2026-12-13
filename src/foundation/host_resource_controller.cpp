@@ -353,6 +353,11 @@ void HostResourceController::set_next_deadline(
         if (next_deadline_ == deadline)
             return;
         next_deadline_ = deadline;
+        // Only queued work needs its eligibility rechecked. The next
+        // submission observes this deadline under the same lock and wakes
+        // a worker itself.
+        if (tasks_.empty())
+            return;
     }
     work_available_.notify_all();
 }

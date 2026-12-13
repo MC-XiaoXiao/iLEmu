@@ -12,8 +12,9 @@ class CompatibilityKernel;
 class GuestHostContinuation final : public GuestExecutionContinuation {
 public:
     GuestHostContinuation(CompatibilityKernel& kernel, XnuScheduler& scheduler,
-        XnuThreadId thread)
-        : kernel_ { kernel }, scheduler_ { scheduler }, thread_ { thread } { }
+        XnuThreadId thread, bool serial_scanout)
+        : kernel_ { kernel }, scheduler_ { scheduler }, thread_ { thread },
+          serial_scanout_ { serial_scanout } { }
 
     bool resume(Cpu& cpu, CpuRunResult& result,
         std::chrono::steady_clock::time_point deadline) override;
@@ -23,5 +24,6 @@ private:
     CompatibilityKernel& kernel_;
     XnuScheduler& scheduler_;
     XnuThreadId thread_;
+    bool serial_scanout_;
 };
 } // namespace ilemu

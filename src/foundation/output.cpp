@@ -21,6 +21,8 @@ namespace {
     {
         constexpr std::string_view prefixes[] {
             "[control]",
+            "[execution] backend=",
+            "[native-a32]",
             "[native-audio-trace]",
             "[device-state]",
             "[loader]",

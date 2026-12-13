@@ -9,6 +9,7 @@ namespace ilemu {
 inline void accumulate_cpu_run(CpuRunResult& total, CpuRunResult part)
 {
     total.ticks_consumed += part.ticks_consumed;
+    total.low_address_assisted_instructions += part.low_address_assisted_instructions;
     total.svc_calls += part.svc_calls;
     total.host_execution_ns += part.host_execution_ns;
     total.host_yield_checks += part.host_yield_checks;

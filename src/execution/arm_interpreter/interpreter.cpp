@@ -64,6 +64,24 @@ RunResult ArmInterpreter::run_slice(CpuThreadState& state,
     InstructionSource& source, const RunRequest& request, ExecutorContext& context,
     std::uint64_t instruction_limit, std::uint64_t ticks_consumed)
 {
+    return run_slice_impl(state, source, request, context, instruction_limit,
+        ticks_consumed, nullptr);
+}
+
+RunResult ArmInterpreter::run_page(CpuThreadState& state, InstructionSource& source,
+    InstructionRegion region, std::chrono::steady_clock::time_point deadline,
+    StopRequests& stops)
+{
+    const PageSlice slice { region, stops };
+    const RunRequest request { .tick_budget = UINT64_MAX, .deadline = deadline,
+        .block_end_pc = std::nullopt };
+    return run_slice_impl(state, source, request, context_, 32, 0, &slice);
+}
+
+RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
+    InstructionSource& source, const RunRequest& request, ExecutorContext& context,
+    std::uint64_t instruction_limit, std::uint64_t ticks_consumed, const PageSlice* page)
+{
     context.bind_memory(source.data_memory());
     RunResult result;
     result.ticks_consumed = ticks_consumed;
@@ -85,7 +103,9 @@ RunResult ArmInterpreter::run_slice(CpuThreadState& state,
         result.instruction.reset();
         result.memory_fault.reset();
         result.reason = context.stops.consume();
-        if (result.ticks_consumed >= request.tick_budget &&
+        if (page)
+            result.reason = result.reason | page->stops.consume();
+        if (!page && result.ticks_consumed >= request.tick_budget &&
             request.mode != ExecutionMode::SingleStep)
             result.reason = result.reason | StopReason::TickBudget;
         if (request.deadline != std::chrono::steady_clock::time_point::max() &&
@@ -94,7 +114,8 @@ RunResult ArmInterpreter::run_slice(CpuThreadState& state,
             result.reason = result.reason | StopReason::HostDeadline;
         if (result.reason != StopReason::None)
             return result;
-        if (instructions == instruction_limit)
+        if (instructions == instruction_limit || (page &&
+                (result.pc < page->region.begin || result.pc >= page->region.end)))
             return result;
         const bool thumb = (state.cpsr & 0x20U) != 0;
         const auto it = arm::it_state(state.cpsr);
@@ -221,6 +242,8 @@ RunResult ArmInterpreter::run_slice(CpuThreadState& state,
         if (passed) {
             if (const auto stop = arm::ArchitecturalStop::from(inst)) {
                 stop->retire(state, result, thumb, it, ticks, request.mode);
+                if (page)
+                    ++result.low_address_assisted_instructions;
                 return result;
             }
         }
@@ -533,7 +556,10 @@ RunResult ArmInterpreter::run_slice(CpuThreadState& state,
                 state.cpsr, passed && inst.kind == arm::InstructionKind::IfThen
                                 ? inst.immediate
                                 : arm::advance_it(it));
-        result.ticks_consumed += ticks;
+        if (page)
+            ++result.low_address_assisted_instructions;
+        else
+            result.ticks_consumed += ticks;
         if (request.mode == ExecutionMode::SingleStep) {
             result.pc = state.registers[15];
             result.reason = StopReason::SingleStep;

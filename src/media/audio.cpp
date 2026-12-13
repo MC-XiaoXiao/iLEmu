@@ -188,6 +188,17 @@ void AudioService::set_sink(std::shared_ptr<AudioSink> sink)
     sink_ = std::move(sink);
 }
 
+void AudioService::prepare_output()
+{
+    std::shared_ptr<AudioSink> sink;
+    {
+        std::lock_guard lock { mutex_ };
+        sink = sink_;
+    }
+    if (sink)
+        sink->prepare_output();
+}
+
 void AudioService::set_decoder(std::shared_ptr<AudioDecoder> decoder)
 {
     std::lock_guard lock { mutex_ };

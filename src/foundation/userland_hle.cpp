@@ -762,7 +762,8 @@ std::optional<std::uint32_t> UserlandHleCall::callable_handler(
 {
     const auto* registration = registry_.select_registration(image_suffix, symbol);
     if (registration == nullptr || registration->prefix ||
-        registration->image_suffix != image_suffix)
+        registration->image_suffix != image_suffix ||
+        !registry_.installs_registration(*registration))
         return std::nullopt;
     return callable_entry(registration->id, symbol, prefix_arguments);
 }
@@ -789,6 +790,7 @@ std::optional<std::uint32_t> UserlandHleCall::callable_entry(
     if (!memory_.write32(address, opcode))
         return std::nullopt;
     cpu_.invalidate_cache_range(address, sizeof(opcode));
+    registry_.register_calls_image_.clear();
     registry_.installed_calls_.emplace(address,
         UserlandHleRegistry::InstalledCall { id,
             std::string { symbol }, false, { }, prefix_arguments });
@@ -961,14 +963,23 @@ void UserlandHleCall::resume_original_persistently(Continuation continuation)
     original_continuation_ = std::move(continuation);
 }
 
-UserlandHleRegistry::UserlandHleRegistry(AddressSpace& memory, Output& output)
+UserlandHleRegistry::UserlandHleRegistry(AddressSpace& memory, Output& output,
+    RoutinePolicy routine_policy)
     : memory_ { memory }
     , output_ { output }
+    , routine_policy_ { routine_policy }
 {
 }
 
+bool UserlandHleRegistry::installs_registration(
+    const Registration& registration) const noexcept
+{
+    return routine_policy_ == RoutinePolicy::AllowHostAcceleration ||
+           registration.kind == RoutineKind::Bridge;
+}
+
 void UserlandHleRegistry::register_function(std::string image_suffix,
-    std::string symbol, Handler handler, SymbolLookup lookup, EntryPatch patch)
+    std::string symbol, Handler handler, SymbolLookup lookup, EntryPatch patch, RoutineKind kind)
 {
     if (!handler || registrations_.size() >= userland_hle_call_mask) {
         throw std::runtime_error {
@@ -988,12 +999,20 @@ void UserlandHleRegistry::register_function(std::string image_suffix,
     registrations_.push_back(
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
             std::move(image_suffix), std::move(symbol), false, std::nullopt,
-            std::nullopt, false, std::move(handler), lookup, patch });
+            std::nullopt, false, std::move(handler), lookup, patch, kind });
     ++registration_generation_;
 }
 
+void UserlandHleRegistry::register_state_function(std::string image_suffix,
+    std::string symbol, Handler handler)
+{
+    register_function(std::move(image_suffix), std::move(symbol), std::move(handler));
+    registrations_.back().register_only = true;
+}
+
 void UserlandHleRegistry::register_thumb_instructions(std::string image_suffix,
-    std::string symbol, std::vector<FirmwareRoutine> sites, Handler handler)
+    std::string symbol, std::vector<FirmwareRoutine> sites, Handler handler,
+    RoutineKind kind)
 {
     std::ranges::sort(sites, [](const auto& left, const auto& right) {
         return left.size == right.size ? left.digest < right.digest
@@ -1012,7 +1031,7 @@ void UserlandHleRegistry::register_thumb_instructions(std::string image_suffix,
         throw std::invalid_argument { "invalid Thumb instruction site" };
     register_function(std::move(image_suffix), std::move(symbol),
         std::move(handler), SymbolLookup::ImageAndCacheLocals,
-        EntryPatch::InstructionFetch);
+        EntryPatch::InstructionFetch, kind);
     registrations_.back().thumb_instructions = std::move(sites);
 }
 
@@ -1090,7 +1109,7 @@ std::optional<std::uint32_t> UserlandHleRegistry::thumb_instruction_offset(
 
 void UserlandHleRegistry::register_prefix(
     std::string image_suffix, std::string symbol_prefix, Handler handler,
-    SymbolLookup lookup, EntryPatch patch)
+    SymbolLookup lookup, EntryPatch patch, RoutineKind kind)
 {
     if (!handler || registrations_.size() >= userland_hle_call_mask) {
         throw std::runtime_error {
@@ -1100,7 +1119,7 @@ void UserlandHleRegistry::register_prefix(
     registrations_.push_back(
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
             std::move(image_suffix), std::move(symbol_prefix), true,
-            std::nullopt, std::nullopt, false, std::move(handler), lookup, patch });
+            std::nullopt, std::nullopt, false, std::move(handler), lookup, patch, kind });
     ++registration_generation_;
 }
 
@@ -1221,7 +1240,7 @@ void UserlandHleRegistry::register_address(std::string image_suffix,
         Registration { static_cast<std::uint16_t>(registrations_.size() + 1U),
             std::move(image_suffix), std::move(diagnostic_name), false,
             virtual_address, std::nullopt, false, std::move(handler),
-            SymbolLookup::Image, EntryPatch::Memory, { },
+            SymbolLookup::Image, EntryPatch::Memory, RoutineKind::Bridge, { },
             std::move(matches_image) });
     ++registration_generation_;
 }
@@ -1282,7 +1301,10 @@ const UserlandHleRegistry::Registration* UserlandHleRegistry::find_registration(
     if (id == 0 || id > registrations_.size())
         return nullptr;
     const auto& registration = registrations_[id - 1U];
-    return registration.id == id ? &registration : nullptr;
+    // SVC dispatch and callable aliases must obey the same policy as
+    // the image and shared-cache installers, even for a numeric call ID.
+    return registration.id == id && installs_registration(registration)
+        ? &registration : nullptr;
 }
 
 UserlandHleRegistry::HleRuleKey UserlandHleRegistry::rule_key(
@@ -1507,7 +1529,8 @@ const UserlandHleRegistry::Registration* UserlandHleRegistry::find_registration(
         registrations_.end(), [&](const Registration& candidate) {
             return rule_key(candidate) == key;
         });
-    return registration == registrations_.end() ? nullptr : &*registration;
+    return registration != registrations_.end() && installs_registration(*registration)
+        ? &*registration : nullptr;
 }
 
 const UserlandHleRegistry::Registration* UserlandHleRegistry::find_registration(
@@ -1535,7 +1558,8 @@ const UserlandHleRegistry::Registration* UserlandHleRegistry::find_registration(
                    candidate.objc_instance_method->second ==
                        key.objc_method->second;
         });
-    return registration == registrations_.end() ? nullptr : &*registration;
+    return registration != registrations_.end() && installs_registration(*registration)
+        ? &*registration : nullptr;
 }
 
 void UserlandHleRegistry::prepare_shared_cache_data_symbols(
@@ -1620,6 +1644,8 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
     plan_key.push_back('\n');
     plan_key += std::to_string(hle_plan_builder_version);
     plan_key.push_back('\n');
+    if (routine_policy_ == RoutinePolicy::PreferFirmware)
+        plan_key += "prefer-firmware-routines-v1\n";
     for (const auto& registration : registrations_) {
         // Predicates inspect standalone executable metadata and cannot be
         // represented in a shared-cache plan or its serialized rule key.
@@ -1628,9 +1654,12 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
         plan_key += rule_key_text(rule_key(registration));
         plan_key += registration.lookup == SymbolLookup::ImageAndCacheLocals
                         ? "locals1|" : "locals0|";
-        plan_key += registration.patch == EntryPatch::InstructionFetch
-                        ? "fetch1|"
-                        : "fetch0|";
+        if (!installs_registration(registration))
+            plan_key += "original|";
+        else
+            plan_key += uses_instruction_overlay(registration.patch)
+                            ? "fetch1|"
+                            : "fetch0|";
         for (const auto& site : registration.thumb_instructions) {
             plan_key += "thumb-scan-v1|" + std::to_string(site.size) + "|";
             plan_key.append(reinterpret_cast<const char*>(site.digest.data()),
@@ -1742,11 +1771,16 @@ void UserlandHleRegistry::prepare_shared_cache_plan(
             if (symbol.cache_local && registration &&
                 registration->lookup != SymbolLookup::ImageAndCacheLocals)
                 registration = nullptr;
-            const auto guest_function = std::any_of(guest_functions_.begin(),
+            auto guest_function = std::any_of(guest_functions_.begin(),
                 guest_functions_.end(), [&](const auto& dependency) {
                     return path_has_suffix(image.path, dependency.first) &&
                            dependency.second == symbol.name;
                 });
+            if (registration && !installs_registration(*registration)) {
+                // Keep callable symbols available to other HLE handlers.
+                guest_function |= registration->thumb_instructions.empty();
+                registration = nullptr;
+            }
             if (registration && !registration->thumb_instructions.empty()) {
                 for (const auto& site : registration->thumb_instructions) {
                     const auto offset = thumb_instruction_offset(
@@ -1990,8 +2024,12 @@ UserlandHleRegistry::ParsedImageCacheEntry& UserlandHleRegistry::cached_image(
         if (symbol.cache_local && registration &&
             registration->lookup != SymbolLookup::ImageAndCacheLocals)
             registration = nullptr;
-        const auto guest_function = bindings.guest_function(symbol.name);
+        auto guest_function = bindings.guest_function(symbol.name);
         const auto guest_data_symbol = bindings.guest_data_symbol(symbol.name);
+        if (registration && !installs_registration(*registration)) {
+            guest_function |= registration->thumb_instructions.empty();
+            registration = nullptr;
+        }
         if (registration && !registration->thumb_instructions.empty()) {
             for (const auto& site : registration->thumb_instructions) {
                 const auto offset = thumb_instruction_offset(
@@ -2500,8 +2538,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                                                      : nullptr;
             const auto* registration =
                 installed ? find_registration(installed->id) : nullptr;
-            auto& target = registration && registration->patch ==
-                                               EntryPatch::InstructionFetch
+            auto& target = registration && uses_instruction_overlay(registration->patch)
                                ? instruction_writes
                                : writes;
             target.push_back(AddressSpace::CopyInOperation { pending.address,
@@ -2571,6 +2608,7 @@ std::size_t UserlandHleRegistry::install_mapped_image_impl(Cpu& cpu,
                                                   ? old->second.original_entry
                                                   : pending.address);
             }
+            register_calls_image_.clear();
             installed_calls_.insert_or_assign(
                 pending.address, std::move(*pending.installed_call));
             ++patched;
@@ -2684,9 +2722,11 @@ std::size_t UserlandHleRegistry::resolve_mapped_shared_cache_data_symbols(
     return resolved;
 }
 
-bool UserlandHleRegistry::dispatch(
-    Cpu& cpu, std::uint32_t process_id, std::uint32_t svc_immediate)
+bool UserlandHleRegistry::dispatch(Cpu& cpu, std::uint32_t process_id,
+    std::uint32_t svc_immediate, execution::RegisterCallBatch** calls)
 {
+    if (calls)
+        *calls = nullptr;
     if (!deferred_guest_calls_.empty() && svc_immediate == 0x80U &&
         deliver_deferred_guest_function(cpu, process_id, svc_immediate)) {
         return true;
@@ -2775,37 +2815,106 @@ bool UserlandHleRegistry::dispatch(
         installed != installed_calls_.end()
             ? std::string_view { installed->second.symbol }
             : std::string_view { registration->symbol };
-    if (traced_symbols_.size() < maximum_traced_hle_symbols &&
-        !traced_symbols_.contains(symbol)) {
-        traced_symbols_.emplace(symbol);
-        output_.write("[hle] call pid=" + std::to_string(process_id) +
-                      " cpu=" + std::to_string(cpu.processor_id()) +
-                      " symbol=" + std::string { symbol } + "\n");
-    }
     UserlandHleCall call { *this, cpu, memory_, output_, process_id, symbol,
         installed == installed_calls_.end() ? std::uint8_t { 0U }
                                            : installed->second.prefix_arguments };
+    call.entry_address_ = entry;
+    call.registration_id_ = id;
+    const bool eligible = calls && routine_policy_ == RoutinePolicy::PreferFirmware &&
+        !call.prefix_argument_count_ && installed != installed_calls_.end() &&
+        installed->second.id == id;
+    invoke(call, *registration);
+    if (eligible && call.allow_register_calls_ && !call.pending_ready_ &&
+        !call.tail_call_address_ && !call.resume_original_ &&
+        !call.resume_original_persistently_ && deferred_guest_calls_.empty())
+        *calls = register_calls(*registration, entry);
+    return finish_call(call);
+}
+
+void UserlandHleRegistry::invoke(UserlandHleCall& call,
+    const Registration& registration)
+{
+    const auto symbol = call.symbol();
+    if (traced_symbols_.size() < maximum_traced_hle_symbols &&
+        !traced_symbols_.contains(symbol)) {
+        traced_symbols_.emplace(symbol);
+        output_.write("[hle] call pid=" + std::to_string(call.process_id_) +
+                      " cpu=" + std::to_string(call.cpu_.processor_id()) +
+                      " symbol=" + std::string { symbol } + "\n");
+    }
     const auto measure_hle = performance_counters().enabled();
     const auto hle_start = measure_hle
                                ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point { };
-    call.entry_address_ = entry;
-    call.registration_id_ = id;
-    if (const auto gate = call_gates_.find(registration->image_suffix);
+    if (const auto gate = call_gates_.find(registration.image_suffix);
         gate != call_gates_.end())
-        gate->second(call, registration->handler);
+        gate->second(call, registration.handler);
     else
-        registration->handler(call);
+        registration.handler(call);
     if (measure_hle) {
         const auto elapsed = std::chrono::steady_clock::now() - hle_start;
         performance_counters().record_hle(
-            hle_performance_bucket(registration->image_suffix, symbol),
+            hle_performance_bucket(registration.image_suffix, symbol),
             static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed)
                     .count()));
     }
+}
 
-    return finish_call(call);
+execution::RegisterCallBatch* UserlandHleRegistry::register_calls(
+    const Registration& registration, std::uint32_t entry)
+{
+    auto& entries = register_calls_.entries;
+    if (register_calls_image_ != registration.image_suffix) {
+        register_calls_image_ = registration.image_suffix;
+        entries = {};
+    }
+    // The fixed wire table can be smaller than the set of installed
+    // setters. Learn exact ARM entries from ordinary calls, so unused
+    // exports cannot permanently displace a setter on the hot path.
+    if (entry && registration.register_only && !registration.prefix &&
+        registration.kind == RoutineKind::Bridge && registration.patch == EntryPatch::Memory &&
+        std::none_of(entries.begin(), entries.end(),
+            [entry](const auto& item) { return item.address == entry; })) {
+        const auto found = installed_calls_.find(entry);
+        if (found != installed_calls_.end()) {
+            const auto& installed = found->second;
+            if (installed.id == registration.id && installed.symbol == registration.symbol &&
+                !installed.thumb && !installed.prefix_arguments &&
+                installed.original.size() == sizeof(std::uint32_t) &&
+                !installed.original_entry && !installed.argument_guard_patch) {
+                std::move_backward(entries.begin(), entries.end() - 1, entries.end());
+                entries.front() = { entry,
+                    arm_svc_opcode | userland_hle_svc_namespace | registration.id };
+            }
+        }
+    }
+    return entries.front().address ? &register_calls_ : nullptr;
+}
+
+void UserlandHleRegistry::replay_register_calls(Cpu& cpu,
+    std::uint32_t process_id, unsigned count)
+{
+    // The runner already returned through lr. Invoke the same gates and
+    // handlers without modifying the CPU state at the subsequent stop.
+    if (count > register_calls_.calls.size())
+        throw std::logic_error { "invalid register-only call count" };
+    for (const auto& logged : std::span { register_calls_.calls }.first(count)) {
+        const auto& entry = register_calls_.entries.at(logged.index);
+        const auto* target = find_registration(
+            static_cast<std::uint16_t>(entry.instruction & userland_hle_call_mask));
+        if (!target || !target->register_only ||
+            target->image_suffix != register_calls_image_)
+            throw std::logic_error { "invalid register-only HLE" };
+        UserlandHleCall call { *this, cpu, memory_, output_, process_id, target->symbol };
+        call.entry_address_ = entry.address;
+        call.registration_id_ = target->id;
+        std::copy_n(logged.arguments, 4U, call.saved_arguments_.emplace().begin());
+        invoke(call, *target);
+        if (call.pending_ready_ || call.tail_call_address_ || call.resume_original_ ||
+            call.resume_original_persistently_)
+            throw std::logic_error { "register-only HLE changed control flow" };
+    }
 }
 
 bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
@@ -2910,7 +3019,7 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
     if (call.resume_original_) {
         if (installed == installed_calls_.end())
             return false;
-        if (registration && registration->patch == EntryPatch::InstructionFetch) {
+        if (registration && uses_instruction_overlay(registration->patch)) {
             // A new mapping can occupy this address. Instruction overlays
             // always expose its current data-visible bytes when removed.
             const auto bytes =
@@ -2926,6 +3035,7 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
         const bool original_thumb = installed->second.thumb;
         cpu.invalidate_cache_range(
             original_entry, installed->second.original.size());
+        register_calls_image_.clear();
         installed_calls_.erase(installed);
         persistent_trampolines_.erase(original_entry);
         if (original_entry != entry)
@@ -3084,6 +3194,10 @@ bool UserlandHleRegistry::deliver_deferred_guest_function(
     UserlandHleCall setup { *this, cpu, memory_, output_, process_id,
         "__deferred_guest_setup" };
     deferred.setup(setup);
+    if (setup.deferred_arm_entry_) {
+        deferred.address = setup.deferred_arm_entry_;
+        deferred.thumb = false;
+    }
     auto& registers = cpu.registers();
     registers[14] = *return_gate;
     registers[15] = deferred.address;
@@ -3283,10 +3397,12 @@ void UserlandHleRegistry::record_loaded_image(std::string image_path)
 void UserlandHleRegistry::reset_mappings()
 {
     cancel_pending_calls();
+    register_calls_image_.clear();
     installed_calls_.clear();
     callable_aliases_.clear();
     installed_symbols_.clear();
     installed_symbol_thumb_.clear();
+    arm_call_images_.clear();
     loaded_images_.clear();
     parsed_image_cache_.clear();
     interned_strings_.clear();
@@ -3307,12 +3423,16 @@ void UserlandHleRegistry::reset_mappings()
 
 void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
 {
+    if (routine_policy_ != parent.routine_policy_)
+        throw std::logic_error { "cannot inherit mappings across HLE routine policies" };
     // A fork inherits mapped HLE code, never another thread's in-flight call.
     cancel_pending_calls();
+    register_calls_image_.clear();
     installed_calls_ = parent.installed_calls_;
     callable_aliases_ = parent.callable_aliases_;
     installed_symbols_ = parent.installed_symbols_;
     installed_symbol_thumb_ = parent.installed_symbol_thumb_;
+    arm_call_images_ = parent.arm_call_images_;
     loaded_images_ = parent.loaded_images_;
     registration_generation_ = parent.registration_generation_;
     parsed_image_cache_ = parent.parsed_image_cache_;

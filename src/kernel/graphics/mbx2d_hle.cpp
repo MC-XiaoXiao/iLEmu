@@ -65,6 +65,8 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
         std::make_shared<GlesRendererOwner>(host_graphics_, renderer_owner_) }
     , command_encoder_ { host_graphics_->create_command_encoder() }
 {
+    if (registry.routine_policy() == UserlandHleRegistry::RoutinePolicy::PreferFirmware)
+        guest_ = GuestFrontend { };
     registry.register_call_gate(std::string { mbx2d_image },
         [this](UserlandHleCall& call, UserlandHleRegistry::Handler handler) {
             enter_graphics_call(call, std::move(handler));
@@ -124,6 +126,8 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
         const auto surface = call.argument(0);
         if (const auto found = surfaces_.find(surface);
             found != surfaces_.end()) {
+            if (guest_ && guest_->data)
+                guest_->cache_source(call.memory(), surface, false);
             retire_client_host_source(found->second);
             release_core_surface_reference(found->second);
         }
@@ -232,8 +236,8 @@ Mbx2dHle::Mbx2dHle(UserlandHleRegistry& registry,
         [this](UserlandHleCall& call) { deferred(call); });
 }
 
-void Mbx2dHle::enter_graphics_call(
-    UserlandHleCall& call, UserlandHleRegistry::Handler handler)
+void Mbx2dHle::enter_graphics_call(UserlandHleCall& call,
+    UserlandHleRegistry::Handler handler, bool captured)
 {
     if (!renderer_lifetime_->activate()) {
         call.suspend_for_host(
@@ -241,8 +245,8 @@ void Mbx2dHle::enter_graphics_call(
                 return renderer_lifetime_->active() ||
                        GlesRendererOwner::capacity();
             },
-            [this, handler = std::move(handler)](UserlandHleCall& resumed) {
-                enter_graphics_call(resumed, handler);
+            [this, captured, handler = std::move(handler)](UserlandHleCall& resumed) {
+                enter_graphics_call(resumed, handler, captured);
             });
         return;
     }
@@ -250,8 +254,8 @@ void Mbx2dHle::enter_graphics_call(
     if (sync_lease_ && !sync_lease_->consumed) {
         const auto lease = sync_lease_;
         call.suspend_for_host([lease] { return lease->ready(); },
-            [this, handler = std::move(handler)](UserlandHleCall& resumed) {
-                enter_graphics_call(resumed, handler);
+            [this, captured, handler = std::move(handler)](UserlandHleCall& resumed) {
+                enter_graphics_call(resumed, handler, captured);
             }, lease->result ? lease->result->sequence() : 0);
         return;
     }
@@ -265,6 +269,13 @@ void Mbx2dHle::enter_graphics_call(
     if (drawing) {
         const auto context_api = symbol.starts_with("_mbx2DCtx") ||
                                  symbol.starts_with("_mbx3DCtx");
+        // A suspended draw retains its first snapshot under the lease.
+        // Later guest setters belong to the next draw.
+        if (!captured && !context_api && guest_ && guest_->data &&
+            !guest_->snapshot(call.memory(), *this)) {
+            call.set_return(mbx_failure);
+            return;
+        }
         const auto* state = select_state(call, context_api);
         const auto destination = state ? resolve(state->destination)
                                        : std::nullopt;
@@ -284,7 +295,7 @@ void Mbx2dHle::enter_graphics_call(
                 [this, lease, handler = std::move(handler)](
                     UserlandHleCall& resumed) {
                     lease->consume();
-                    enter_graphics_call(resumed, handler);
+                    enter_graphics_call(resumed, handler, true);
                 }, dependency->sequence());
             return;
         }
@@ -299,6 +310,13 @@ Mbx2dHle::~Mbx2dHle()
 }
 
 void Mbx2dHle::reset()
+{
+    reset_renderer();
+    if (guest_)
+        guest_ = GuestFrontend { };
+}
+
+void Mbx2dHle::reset_renderer()
 {
     cancel_pending_work();
     sync_lease_.reset();
@@ -318,7 +336,7 @@ void Mbx2dHle::reset()
     deferred_trace_count_ = 0;
 }
 
-void Mbx2dHle::inherit_state(const Mbx2dHle& parent)
+void Mbx2dHle::inherit_state(const Mbx2dHle& parent, AddressSpace& memory)
 {
     cancel_pending_work();
     sync_lease_.reset();
@@ -334,6 +352,15 @@ void Mbx2dHle::inherit_state(const Mbx2dHle& parent)
     next_surface_ = parent.next_surface_;
     framebuffer_surface_ = parent.framebuffer_surface_;
     state_ = parent.state_;
+    guest_ = parent.guest_;
+    // Observe the inherited mapping before the child may replace its
+    // address. An already invalid parent mapping stays invalid.
+    if (guest_) {
+        guest_->target = {};
+        guest_->inputs = {};
+        if (guest_->mapping.valid())
+            guest_->mapping = memory.observe_mapping(guest_->data, AddressSpace::page_size);
+    }
     initialized_ = parent.initialized_;
     deferred_trace_count_ = parent.deferred_trace_count_;
     for (auto& [handle, surface] : surfaces_) {
@@ -418,24 +445,32 @@ void Mbx2dHle::bind_surface(
     const auto first = context_api ? 1U : 0U;
     const auto handle = call.argument(first);
     auto& binding = source ? state->source : state->destination;
-    if (handle == 0) {
-        binding.reset();
-        call.set_return(mbx_success);
-        return;
-    }
-    if (!surfaces_.contains(handle)) {
+    if (handle && !surfaces_.contains(handle)) {
         call.set_return(mbx_failure);
         return;
     }
-    binding = Binding { handle, call.argument(first + 1U),
-        call.argument(first + 2U), call.argument(first + 3U) };
+    if (!context_api && guest_ && guest_->data && (source || guest_->extended)) {
+        if (!guest_->host_override(call, source ? GuestFrontend::Field::Source
+                                                : GuestFrontend::Field::Destination)) {
+            call.set_return(mbx_failure);
+            return;
+        }
+        if (handle)
+            guest_->cache_source(call.memory(), handle, true);
+    }
+    if (handle)
+        binding = Binding { handle, call.argument(first + 1U),
+            call.argument(first + 2U), call.argument(first + 3U) };
+    else
+        binding.reset();
     call.set_return(mbx_success);
 }
 
 void Mbx2dHle::set_scissor(UserlandHleCall& call, bool context_api)
 {
     auto* state = select_state(call, context_api);
-    if (state == nullptr) {
+    if (!state || (!context_api && guest_ && guest_->data &&
+                      !guest_->host_override(call, GuestFrontend::Field::Scissor))) {
         call.set_return(mbx_failure);
         return;
     }
@@ -471,39 +506,34 @@ void Mbx2dHle::set_blend_equation(
         return;
     }
     const auto first = context_api ? 1U : 0U;
-    const auto source = call.argument(first);
-    const auto destination = call.argument(first + 1U);
-    if (complex) {
-        const auto operation = call.argument(first + 2U);
-        const auto alpha = static_cast<std::uint8_t>(call.argument(first + 3U));
-        if ((source & mbx2d_abi::complex_source_factor_mask) == 0 ||
-            (destination & mbx2d_abi::complex_destination_factor_mask) == 0 ||
-            (operation & mbx2d_abi::complex_operation_mask) == 0) {
-            call.set_return(mbx_failure);
-            return;
-        }
-        // The complex setter only programs the parameters. The simple
-        // setter selects the active equation, in either call order.
-        state->complex_blend =
-            BlendState { source, destination, operation, alpha, true };
-        call.set_return(mbx_success);
-        return;
-    }
-
-    const auto source_is_extended =
-        (source & mbx2d_abi::simple_source_factor_mask) ==
-        mbx2d_abi::simple_source_factor_mask;
-    const auto destination_is_extended =
-        (destination & mbx2d_abi::simple_destination_factor_mask) ==
-        mbx2d_abi::simple_destination_factor_mask;
-    if (source_is_extended != destination_is_extended) {
+    const BlendState blend { call.argument(first), call.argument(first + 1U),
+        complex ? call.argument(first + 2U) : 0U,
+        static_cast<std::uint8_t>(call.argument(first + (complex ? 3U : 2U))),
+        complex };
+    if (!blend.valid()) {
         call.set_return(mbx_failure);
         return;
     }
-    state->use_complex_blend = source_is_extended;
-    if (!source_is_extended) {
-        state->simple_blend = BlendState { source, destination, 0,
-            static_cast<std::uint8_t>(call.argument(first + 2U)), false };
+    const bool source_is_extended = !complex &&
+        (blend.source_factor & mbx2d_abi::simple_source_factor_mask) ==
+            mbx2d_abi::simple_source_factor_mask;
+    if (!context_api && guest_) {
+        // Selecting complex leaves the simple equation intact, including a
+        // guest publication that has not yet reached a draw snapshot.
+        if ((source_is_extended && guest_->data &&
+                !guest_->preserve_simple_blend(call.memory(), state->simple_blend)) ||
+            !guest_->host_override(call, complex ? GuestFrontend::Field::ComplexBlend
+                                                : GuestFrontend::Field::SimpleBlend)) {
+            call.set_return(mbx_failure);
+            return;
+        }
+    }
+    if (complex) {
+        state->complex_blend = blend;
+    } else {
+        state->use_complex_blend = source_is_extended;
+        if (!source_is_extended)
+            state->simple_blend = blend;
     }
     call.set_return(mbx_success);
 }
@@ -511,7 +541,8 @@ void Mbx2dHle::set_blend_equation(
 void Mbx2dHle::set_scale_factor(UserlandHleCall& call, bool context_api)
 {
     auto* state = select_state(call, context_api);
-    if (state == nullptr) {
+    if (!state || (!context_api && guest_ && guest_->extended &&
+                      !guest_->host_override(call, GuestFrontend::Field::Scale))) {
         call.set_return(mbx_failure);
         return;
     }
@@ -524,7 +555,8 @@ void Mbx2dHle::set_scale_factor(UserlandHleCall& call, bool context_api)
 void Mbx2dHle::set_rotation(UserlandHleCall& call, bool context_api)
 {
     auto* state = select_state(call, context_api);
-    if (state == nullptr) {
+    if (!state || (!context_api && guest_ && guest_->extended &&
+                      !guest_->host_override(call, GuestFrontend::Field::Rotation))) {
         call.set_return(mbx_failure);
         return;
     }
@@ -545,6 +577,16 @@ void Mbx2dHle::set_feature(
         feature != mbx2d_abi::feature_rotation) {
         call.set_return(mbx_failure);
         return;
+    }
+    if (!context_api && guest_) {
+        const auto field = feature == mbx2d_abi::feature_blend
+            ? GuestFrontend::Field::BlendFeature
+            : enabled ? GuestFrontend::Field::EnableRotation
+                      : GuestFrontend::Field::DisableRotation;
+        if (!guest_->host_override(call, field)) {
+            call.set_return(mbx_failure);
+            return;
+        }
     }
     if (enabled) {
         state->enabled_features.insert(feature);
@@ -751,17 +793,42 @@ std::optional<std::vector<std::uint32_t>> Mbx2dHle::read_guest_region(
         (surface.backing->pixel_format != surface_pixel_format_bgra &&
             !surface_is_packed_555(surface.backing->pixel_format)))
         return std::nullopt;
-    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width * height));
     const auto& backing = *surface.backing;
     const auto backing_bytes_per_pixel =
         surface_bytes_per_pixel(backing.pixel_format);
-    if (backing.bytes_per_row < surface.width * backing_bytes_per_pixel)
+    if (backing.bytes_per_row <
+        static_cast<std::uint64_t>(surface.width) * backing_bytes_per_pixel)
         return std::nullopt;
     const auto final_byte =
         static_cast<std::uint64_t>(y + height - 1) * backing.bytes_per_row +
         static_cast<std::uint64_t>(x + width) * backing_bytes_per_pixel;
-    if (final_byte > backing.allocation_size)
+    if (final_byte > backing.allocation_size ||
+        final_byte - 1U > std::numeric_limits<std::uint32_t>::max() - backing.base)
         return std::nullopt;
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width * height));
+    // A tightly packed strip can be checked and copied in one operation.
+    // The pitched fallback below still reads only the requested columns.
+    if constexpr (std::endian::native == std::endian::little) {
+        if (width * backing_bytes_per_pixel == backing.bytes_per_row) {
+            const auto start =
+                backing.base + static_cast<std::uint32_t>(y * backing.bytes_per_row);
+            if (backing.pixel_format == surface_pixel_format_bgra) {
+                if (!call.memory().copy_out(start,
+                        std::as_writable_bytes(std::span { pixels })))
+                    return std::nullopt;
+            } else {
+                std::vector<std::uint16_t> packed(pixels.size());
+                if (!call.memory().copy_out(start,
+                        std::as_writable_bytes(std::span { packed })))
+                    return std::nullopt;
+                std::transform(packed.begin(), packed.end(), pixels.begin(),
+                    [format = backing.pixel_format](std::uint16_t value) {
+                        return surface_decode_packed_555(format, value);
+                    });
+            }
+            return pixels;
+        }
+    }
     for (std::int64_t row = 0; row < height; ++row) {
         const auto address =
             backing.base +
@@ -1200,7 +1267,13 @@ try {
         call.set_return(mbx_failure);
         return;
     }
-    const auto source = resolve_source(call, state->source);
+    // Keep packed images on the software sampler when scaling or blending:
+    // a native texture can round coordinates and channel sums differently.
+    const auto exact_copy =
+        state->scale_x_bits == mbx2d_abi::float_one_bits &&
+        state->scale_y_bits == mbx2d_abi::float_one_bits &&
+        !state->enabled_features.contains(mbx2d_abi::feature_blend);
+    const auto source = resolve_source(call, state->source, exact_copy);
     const auto destination = resolve(state->destination);
     if (!source || !destination) {
         call.set_return(mbx_failure);
@@ -1255,7 +1328,9 @@ void Mbx2dHle::execute_blit_copy(UserlandHleCall& call, bool context_api,
             !host_graphics_->accelerated() ||
             !source->host_surface || !destination->host_surface ||
             !source->backing || !destination->backing ||
-            source->backing->pixel_format != surface_pixel_format_bgra ||
+            (source->backing->pixel_format != surface_pixel_format_bgra &&
+                (source->core_surface_id != 0 ||
+                    source->backing->pixel_format != surface_pixel_format_rgb555)) ||
             destination->backing->pixel_format != surface_pixel_format_bgra ||
             !composite_mode) {
             return false;

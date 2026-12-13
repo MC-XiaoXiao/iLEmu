@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Dispatch virtual JPEG hardware requests to the host image encoder.
+// Dispatch virtual JPEG hardware requests to the host image codec.
 
 #include "kernel/kernel_iokit_jpeg.hpp"
 
@@ -15,6 +15,7 @@
 
 #include "foundation/address_space.hpp"
 #include "kernel/iokit_abi.hpp"
+#include "media/jpeg_decoder.hpp"
 #include "media/jpeg_encoder.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "graphics/surface_store.hpp"
@@ -69,6 +70,51 @@ namespace {
             bytes[offset + index] =
                 static_cast<std::byte>((value >> (index * 8U)) & 0xffU);
         }
+    }
+
+    MethodResult decode_surface(AddressSpace& memory, SurfaceStore& surfaces,
+        std::span<const std::byte> input)
+    {
+        // The decoder receives an opaque JPEG allocation. The size word
+        // used by the encoder is zero, and offset 24 is not a guest buffer.
+        const auto source =
+            surfaces.find(read_word(input, source_surface_offset));
+        const auto target =
+            surfaces.find(read_word(input, destination_surface_offset));
+        const auto width = read_word(input, width_offset);
+        const auto height = read_word(input, height_offset);
+        const auto capacity = read_word(input, destination_size_offset);
+        const auto row_bytes = static_cast<std::uint64_t>(width) * 2U;
+        if (!source || !target || read_word(input, source_size_offset) != 0 ||
+            source->pixel_format != surface_fourcc('J', 'P', 'E', 'G') ||
+            source->width || source->height || source->bytes_per_row ||
+            source->allocation_size == 0 ||
+            source->allocation_size > maximum_jpeg_input_bytes ||
+            !surface_is_yuv422(target->pixel_format) || !width || !height ||
+            (width & 1U) || width != target->width ||
+            height != target->height || row_bytes > target->bytes_per_row ||
+            capacity > target->allocation_size)
+            return { iokit_abi::bad_argument, { } };
+
+        const auto extent =
+            static_cast<std::uint64_t>(height - 1U) * target->bytes_per_row +
+            row_bytes;
+        if (extent > capacity ||
+            !memory.accessible(target->base, static_cast<std::size_t>(extent),
+                MemoryPermission::Write))
+            return { iokit_abi::bad_argument, { } };
+
+        const auto bytes =
+            memory.read_bytes(source->base, source->allocation_size);
+        if (!bytes)
+            return { iokit_abi::bad_argument, { } };
+        const auto pixels = decode_jpeg_argb(*bytes, width, height);
+        if (!pixels)
+            return { iokit_abi::unsupported, { } };
+        if (!surfaces.write_argb(memory, target->id, *pixels))
+            return { iokit_abi::bad_argument, { } };
+        return { iokit_abi::success,
+            std::vector<std::byte>(base_request_size) };
     }
 
     bool owns_jpeg_connection_locked(const KernelSharedState& state,
@@ -128,17 +174,20 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
     if (!scalar_input.empty() || scalar_output_capacity != 0U)
         return MethodResult { iokit_abi::bad_argument, { } };
 
-    if (selector == static_cast<std::uint32_t>(Selector::Initialize)) {
+    const auto method = static_cast<Selector>(selector);
+    if (method == Selector::InitializeDecoder ||
+        method == Selector::Initialize) {
         if (!inband_input.empty() || inband_output_capacity != 0U)
             return MethodResult { iokit_abi::bad_argument, { } };
         return MethodResult { iokit_abi::success, { } };
     }
-    if (selector != static_cast<std::uint32_t>(Selector::EncodeSurface))
+    if (method != Selector::EncodeSurface && method != Selector::DecodeSurface)
         return MethodResult { iokit_abi::unsupported, { } };
     const auto request_size = inband_input.size();
     if (surfaces == nullptr ||
         (request_size != base_request_size &&
-            request_size != extended_request_size) ||
+            (method != Selector::EncodeSurface ||
+                request_size != extended_request_size)) ||
         inband_output_capacity < request_size ||
         read_word(inband_input, 0U) != 0U ||
         read_word(inband_input, 12U) != 0U ||
@@ -146,6 +195,9 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
             !supports_packed_yuv422(read_word(inband_input, format_offset)))) {
         return MethodResult { iokit_abi::bad_argument, { } };
     }
+
+    if (method == Selector::DecodeSurface)
+        return decode_surface(memory, *surfaces, inband_input);
 
     const auto source_id = read_word(inband_input, source_surface_offset);
     const auto destination_id =
