@@ -3230,6 +3230,10 @@ void EmulatorSession::run()
             initial_runtime->kernel->graphics_input_receiver_process_id();
         if (++interaction_generation == 0U)
             ++interaction_generation;
+        // Native execution has no compiler work to interrupt. Leave the
+        // host pool asleep while still recording input activity above.
+        if (native_a32)
+            return;
         jit_work_signal->notify_work();
         // Native prediction shares the demand slab. Tokens are checked between
         // descriptors, so new interaction stops a live micro-batch at its next

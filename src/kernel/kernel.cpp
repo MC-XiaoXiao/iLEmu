@@ -874,9 +874,10 @@ void CompatibilityKernel::enqueue_touch_input(const TouchInput& input,
             " pending=" + std::to_string(shared_state_->pending_application_launch_touch_sequence.value_or(0U)) +
             " foreground=" + std::to_string(shared_state_->foreground_application_attempt_process_id.value_or(0U)));
     }
-    output_.write("[input] touch phase=" + std::string { phase } + " x=" +
-                  std::to_string(input.x) + " y=" + std::to_string(input.y) +
-                  (queued ? " queued\n" : " ignored (no HID receiver)\n"));
+    if (output_.enabled("[input]"))
+        output_.write("[input] touch phase=" + std::string { phase } + " x=" +
+                      std::to_string(input.x) + " y=" + std::to_string(input.y) +
+                      (queued ? " queued\n" : " ignored (no HID receiver)\n"));
 }
 
 void CompatibilityKernel::enqueue_system_button(const SystemButtonInput& input)
