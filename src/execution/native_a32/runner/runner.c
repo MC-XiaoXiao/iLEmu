@@ -80,6 +80,9 @@ static struct Carrier carriers[ILEMU_A32_MAX_THREADS];
 static _Alignas(16) unsigned char signal_stacks[ILEMU_A32_MAX_THREADS][64 * 1024];
 static volatile sig_atomic_t parallel_run;
 static uint32_t guard_busy;
+// A peer can hit an SVC before another pthread has even left its futex.
+// Keep that stop visible to late entrants until the whole group parks.
+enum { GROUP_STOPPING = 1U << ILEMU_A32_MAX_THREADS };
 static uint32_t running_mask;
 static uint32_t worker_states[ILEMU_A32_MAX_THREADS];
 static const struct sched_param normal_priority = { .sched_priority = 0 };
@@ -313,20 +316,25 @@ static int set_timer(const struct Carrier *carrier, uint32_t timeout_ms)
     return syscall_error(CALL(__NR_timer_settime, carrier->timer_id, 0, &time));
 }
 
-// An SVC or unhandled exception needs the VM owner. Shorten only timers
-// already armed for this command, once per peer. The completion barrier
-// prevents a late update from reaching a new group or a serial RUN.
+static void shorten_timer(const struct Carrier *carrier)
+{
+    const struct itimerspec soon = { .it_value = { .tv_nsec = 50000 } };
+    if (carrier->request->timeout_ms > 1 &&
+        CALL(__NR_timer_settime, carrier->timer_id, 0, &soon) < 0)
+        finish(1);
+}
+
+// Return promptly to the VM owner. A timer update cannot cross into the
+// next command because every carrier parks before the group replies.
 static void interrupt_peers(const struct Carrier *carrier)
 {
-    uint32_t peers = __atomic_exchange_n(&running_mask, 0, __ATOMIC_ACQ_REL);
+    uint32_t peers = __atomic_exchange_n(&running_mask, GROUP_STOPPING, __ATOMIC_ACQ_REL);
+    if (peers & GROUP_STOPPING)
+        return;
     peers &= ~(1U << (carrier - carriers));
-    const struct itimerspec soon = { .it_value = { .tv_nsec = 50000 } };
     while (peers) {
-        const struct Carrier *peer = &carriers[__builtin_ctz(peers)];
+        shorten_timer(&carriers[__builtin_ctz(peers)]);
         peers &= peers - 1;
-        if (peer->request->timeout_ms > 1 &&
-            CALL(__NR_timer_settime, peer->timer_id, 0, &soon) < 0)
-            finish(1);
     }
 }
 
@@ -368,8 +376,9 @@ static bool enter_guest(struct Carrier *carrier, ucontext_t *context, struct Vfp
         carrier->phase = IDLE;
         return false;
     }
-    if (parallel_run)
-        __atomic_fetch_or(&running_mask, 1U << (carrier - carriers), __ATOMIC_RELEASE);
+    if (parallel_run && (__atomic_fetch_or(&running_mask,
+            1U << (carrier - carriers), __ATOMIC_ACQ_REL) & GROUP_STOPPING))
+        shorten_timer(carrier);
     carrier->phase = GUEST;
     return true;
 }
@@ -1533,6 +1542,7 @@ static void handle_threads(const IlemuA32Header *header)
     // Workers see request/result storage only between the release/acquire
     // handoffs. They can never chain commands or expose the IPC mapping.
     begin_run(header->opcode);
+    __atomic_store_n(&running_mask, 0, __ATOMIC_RELAXED);
     parallel_run = true;
     protect_exchange(PROT_NONE);
     for (size_t i = 0; i < count; ++i) {
