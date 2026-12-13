@@ -22,8 +22,7 @@ internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayou
         ui.switchPreference(interaction, "运行时保持屏幕常亮", null, prefs.keepAwake) { prefs.keepAwake = it }
         ui.switchPreference(interaction, "按键振动反馈", null, prefs.haptics) { prefs.haptics = it }
 
-        val defaults = ui.section(body, "新容器默认值")
-        ui.inset(defaults, ui.text("仅用于之后创建的容器。", ScreenUi.Type.BODY, true))
+        val defaults = ui.section(body, "默认值")
         ui.numberPreference(defaults, "CPU 核数", (1..8).toList(), prefs.defaultCores) { prefs.defaultCores = it }
         ui.numberPreference(defaults, "每执行器 JIT 缓存", listOf(8,16,32,64,128), prefs.defaultJit, " MiB") { prefs.defaultJit = it }
 
