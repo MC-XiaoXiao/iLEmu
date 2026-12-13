@@ -78,15 +78,18 @@ public:
         return true;
     }
 
+    // The new helper must wake from its stream. Don't let the last
+    // helper's speculative poll occupy a CPU until its offer times out.
+    void on_stream_request() noexcept
+    {
+        if (!headless())
+            withdraw(previous_);
+    }
+
     void on_idle() noexcept override
     {
-        // Only a listening offer can be withdrawn. A published request
-        // remains owned by the runner until it has returned its reply.
-        for (auto* offer : { &latest_, &previous_ }) {
-            if (auto slot = offer->lock())
-                publish_frame(slot.get(), ILEMU_A32_STREAM);
-            offer->reset();
-        }
+        withdraw(latest_);
+        withdraw(previous_);
     }
 
     bool place_runner(pid_t child) noexcept
@@ -98,6 +101,15 @@ public:
     }
 
 private:
+    static void withdraw(std::weak_ptr<IlemuA32FrameSlot>& offer) noexcept
+    {
+        // Only a listening offer can be withdrawn. A published request
+        // remains owned by the runner until it has returned its reply.
+        if (auto slot = offer.lock())
+            publish_frame(slot.get(), ILEMU_A32_STREAM);
+        offer.reset();
+    }
+
     static int group_size(pid_t pid, const cpu_set_t& group) noexcept
     {
         cpu_set_t current {}, members {};

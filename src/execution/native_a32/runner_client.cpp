@@ -1143,6 +1143,10 @@ bool RunnerClient::send_frames(std::span<iovec> pending, Clock::time_point deadl
                 headless && run);
             return true;
         }
+#if defined(__ANDROID__)
+        if (auto* placement = DispatchPlacement::current())
+            placement->on_stream_request();
+#endif
         // A cold handoff can start with a page refresh. Keep pipelined
         // stream replies together and offer the slot only for one command.
         if (fallback == StreamFallback::Allow &&
