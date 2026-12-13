@@ -51,10 +51,9 @@ android {
             version = "3.31.6"
         }
     }
-    // arm64-v8a devices can mmap native libraries directly from the APK.
-    // Legacy packaging compresses the .so files and forces extraction before
-    // the first native call, which adds avoidable launch work.
-    packaging { jniLibs.useLegacyPackaging = false }
+    // FirmwareTools launches libfirmware_*.so as PIE executables via ProcessBuilder.
+    // Android must extract them to nativeLibraryDir at install time.
+    packaging { jniLibs.useLegacyPackaging = true }
     buildFeatures {
         viewBinding = true
         buildConfig = true
