@@ -65,7 +65,7 @@ internal class FirmwarePreparation(context: Context) {
         canceled: () -> Boolean = { false }, progress: (String) -> Unit = {}, installLogo: () -> Unit) {
         val identity = FirmwareMetadata.identity(manifest)
         require(identity.accepts(container.device)) { "固件目标设备与容器不符" }
-        val work = File(repository.home(container), "preparation").apply { mkdirs() }
+        val work = File(repository.home(container), "preparation")
         PosixFiles.delete(work)
         check(work.mkdirs())
         val tool = FirmwareTools(context, work, canceled)

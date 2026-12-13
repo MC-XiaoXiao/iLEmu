@@ -29,8 +29,8 @@ target_compile_definitions(dynarmic PUBLIC
 add_library(ilemu SHARED android_main.cpp android_touch_timing.cpp android_host.cpp android_sensors.cpp firmware_metadata.cpp firmware_files.cpp)
 target_link_libraries(ilemu PRIVATE
     iLEmu::app_commands iLEmu::app_control iLEmu::app_sdl
-    SDL2::SDL2 android log)
-target_link_libraries(ilemu PRIVATE iLEmu::foundation iLEmu::plist iLEmu::graphics)
+    SDL2::SDL2 android log
+    iLEmu::foundation iLEmu::plist iLEmu::graphics)
 target_compile_options(ilemu PRIVATE -Wall -Wextra -Wpedantic)
 # Core and host implementations share this native module. Bind strong function
 # definitions locally while retaining weak interposition and external exports.

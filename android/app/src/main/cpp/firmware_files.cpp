@@ -111,15 +111,6 @@ Java_com_xxiao_ilemu_containers_FirmwareFiles_remove(
         [&] { ilemu::FirmwareStorage::remove(String { env, root }.get()); });
 }
 extern "C" JNIEXPORT void JNICALL
-Java_com_xxiao_ilemu_containers_FirmwareFiles_copy(
-    JNIEnv* env, jobject, jstring source, jstring destination)
-{
-    invoke(env, [&] {
-        ilemu::FirmwareStorage::copy(
-            String { env, source }.get(), String { env, destination }.get());
-    });
-}
-extern "C" JNIEXPORT void JNICALL
 Java_com_xxiao_ilemu_containers_FirmwareFiles_unpack(
     JNIEnv* env, jobject, jobject stream, jstring root)
 {

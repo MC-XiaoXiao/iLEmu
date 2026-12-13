@@ -1,6 +1,5 @@
 package com.xxiao.ilemu.firmware
 
-import com.xxiao.ilemu.containers.PosixFiles
 import java.io.File
 import java.security.MessageDigest
 import java.util.zip.ZipFile

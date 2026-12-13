@@ -10,11 +10,6 @@ internal class FirmwareImporter(context: Context) {
     private val context = context.applicationContext
     private val repository = ContainerRepository(context)
 
-    fun importLocal(container: Container, source: File) {
-        require(source.isDirectory) { "请选择已准备的固件目录" }
-        installPrepared(container) { target -> PosixFiles.copy(source, target) }
-    }
-
     fun importTree(container: Container, uri: Uri) {
         val source = DocumentFile.fromTreeUri(context, uri) ?: error("固件目录不可用")
         val storage = ContainerStorage(context)

@@ -40,8 +40,7 @@ internal class FirmwareCatalog(context: Context) {
             connection.readTimeout = 30000
             try {
                 check(connection.responseCode == 200) { "固件目录请求失败：HTTP ${connection.responseCode}" }
-                val bytes = connection.inputStream.use { com.xxiao.ilemu.containers.PosixFiles.readLimited(it, 4 * 1024 * 1024) }
-                require(bytes.size <= 4 * 1024 * 1024)
+                val bytes = com.xxiao.ilemu.containers.PosixFiles.readLimited(connection.inputStream, 4 * 1024 * 1024)
                 JSONObject(bytes.toString(Charsets.UTF_8)).also {
                     val output = file.startWrite()
                     try { output.write(bytes); file.finishWrite(output) } catch (e: Exception) { file.failWrite(output); throw e }
