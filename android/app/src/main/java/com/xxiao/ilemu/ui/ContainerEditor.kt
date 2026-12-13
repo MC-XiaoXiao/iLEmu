@@ -160,7 +160,7 @@ internal class ContainerEditor(private val activity: AppCompatActivity, private 
     fun setRuntimeOptions(coreCount: Int, jitSize: Int, jitSizes: List<Int>) {
         cores = coreCount
         jitCacheMiB = jitSize
-        cpuSummary = ui.numberPreference(runtime, "CPU 核数", (1..8).toList(), cores) { value ->
+        cpuSummary = ui.numberPreference(runtime, activity.getString(R.string.session_jit_cores), (1..8).toList(), cores) { value ->
             cores = value
             onChange { it.copy(cores = value) }
         }

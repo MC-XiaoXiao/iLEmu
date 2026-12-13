@@ -48,7 +48,7 @@ internal class AppSettingsContent(private val activity: AppCompatActivity, body:
                     dialog.dismiss()
                 }.setNegativeButton("取消", null).show()
         }
-        ui.numberPreference(defaults, "CPU 核数", (1..8).toList(), prefs.defaultCores) { prefs.defaultCores = it }
+        ui.numberPreference(defaults, activity.getString(R.string.session_jit_cores), (1..8).toList(), prefs.defaultCores) { prefs.defaultCores = it }
         ui.numberPreference(defaults, "每执行器 JIT 缓存", listOf(8,16,32,64,128), prefs.defaultJit, " MiB") { prefs.defaultJit = it }
 
         val downloads = ui.section(body, "下载")

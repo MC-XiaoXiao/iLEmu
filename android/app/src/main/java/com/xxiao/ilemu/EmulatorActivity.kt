@@ -143,9 +143,12 @@ class EmulatorActivity : SDLActivity() {
                             add(entry?.device ?: "诊断会话")
                             entry?.let {
                                 add("iOS ${it.version} (${it.build})")
-                                add(if (executor == SessionExecutor.JIT) "${it.cores} 核 · JIT ${it.jitCacheMiB} MiB" else "${it.cores} 核")
+                                if (executor == SessionExecutor.JIT)
+                                    add("${it.cores} 核 · JIT ${it.jitCacheMiB} MiB")
                             }
                             add(getString(R.string.session_executor_active, getString(executor.label)))
+                            if (executor == SessionExecutor.NATIVE_A32)
+                                add(getString(R.string.session_native_scheduling))
                         }.joinToString("\n")
                         MaterialAlertDialogBuilder(this).setTitle("运行配置").setMessage(configuration)
                             .setPositiveButton("关闭", null).show()
