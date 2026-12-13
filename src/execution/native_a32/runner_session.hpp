@@ -337,13 +337,9 @@ public:
         const auto page = pages_.find(base);
         if (page == pages_.end() || (page->second.permissions & ILEMU_A32_EXEC) == 0)
             return {};
-        const auto read = [offset = pc - base](const NativePageBytes& bytes) {
-            std::uint32_t word = 0;
-            for (unsigned i = 0; i < 4; ++i)
-                word |= std::to_integer<std::uint32_t>(bytes[offset + i]) << (8U * i);
-            return word;
-        };
-        return page->second.dirty ? read(runner.pull(base)) : read(page->second.bytes);
+        if (page->second.dirty)
+            return arm_word(runner.pull(base), pc - base);
+        return arm_word(page->second.bytes, pc - base);
     }
 
     std::optional<MemoryFault> load(NativeMemoryLease& memory,
@@ -523,12 +519,12 @@ public:
         const CpuThreadState& thread, std::uint64_t incarnation)
     {
         if (!exclusive_hint_ || exclusive_hint_->incarnation != incarnation)
-            return {};
+            return page_tail_exclusive_window(memory, thread);
         auto& pending = *exclusive_hint_;
         if (!pending.window.accepts_entry(thread)) {
             if (--pending.remaining_entries == 0)
                 exclusive_hint_.reset();
-            return {};
+            return page_tail_exclusive_window(memory, thread);
         }
         const auto hint = *std::exchange(exclusive_hint_, std::nullopt);
         // The interrupted store's writeback can legitimately advance the
@@ -660,6 +656,46 @@ private:
         unsigned remaining_entries = 8;
     };
 
+    static std::uint32_t arm_word(const NativePageBytes& bytes, std::uint32_t offset)
+    {
+        std::uint32_t word = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            word |= std::to_integer<std::uint32_t>(bytes[offset + i]) << (8U * i);
+        return word;
+    }
+
+    // A fetch fault on the next code page can lose a native reservation
+    // before the store even reaches its data guard. When resuming at a
+    // page-tail LDREX (possibly through a short taken branch), run the
+    // original instructions under the lease. Never synthesize STREX success
+    // or fault in the following page speculatively.
+    std::optional<InstructionRegion> page_tail_exclusive_window(
+        NativeMemoryLease& memory, const CpuThreadState& thread)
+    {
+        constexpr auto span = GuardedExclusiveWindow::Signature::bytes_before_store;
+        const auto pc = thread.registers[15];
+        const auto base = page_base(pc);
+        if (pc - base < native_page_size - span || (pc & 3U) || (thread.cpsr & 0x220U))
+            return {};
+        const auto code = pages_.find(base);
+        if (code == pages_.end() || code->second.dirty || code->second.shared_storage ||
+            code->second.permissions != (ILEMU_A32_READ | ILEMU_A32_EXEC) ||
+            !memory.is_page_current(base, code->second))
+            return {};
+        auto inst = arm::decode_a32(arm_word(code->second.bytes, pc - base));
+        if (inst.kind == arm::InstructionKind::Branch && !inst.link && !inst.exchange &&
+            arm::condition_passed(inst.condition, thread.cpsr)) {
+            const auto target = pc + 8U + inst.immediate;
+            if (target <= pc || page_base(target) != base || (target & 3U))
+                return {};
+            inst = arm::decode_a32(arm_word(code->second.bytes, target - base));
+        }
+        if (inst.kind != arm::InstructionKind::ExclusiveTransfer || !inst.load ||
+            !arm::condition_passed(inst.condition, thread.cpsr))
+            return {};
+        return InstructionRegion { pc, std::uint64_t { pc } + span + 4U };
+    }
+
     // Only inspect readable, executable, non-writable code mirrors whose
     // canonical identities are still current under the address space lease.
     std::optional<GuardedExclusiveWindow::Signature> inspect_exclusive_code(NativeMemoryLease& memory,
@@ -683,9 +719,7 @@ private:
                 base = pc_base;
                 code.code_storage[code_page++] = page->storage;
             }
-            for (unsigned byte = 0; byte < 4; ++byte)
-                code.words[index] |= std::to_integer<std::uint32_t>(
-                    page->bytes[pc - base + byte]) << (8U * byte);
+            code.words[index] = arm_word(page->bytes, pc - base);
         }
         return code;
     }
