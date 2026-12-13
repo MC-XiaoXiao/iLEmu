@@ -168,6 +168,11 @@ class FirmwareDownloadService : Service() {
                 initialized = true
             }
         }
+        internal fun clearBreakpoint(context: Context, url: String, parentPath: String, filename: String) {
+            initializeDownloader(context.applicationContext)
+            val task = DownloadTask.Builder(url, parentPath, filename).build()
+            OkDownload.with().breakpointStore().remove(task.id)
+        }
         fun start(context: Context, id: String) = ContextCompat.startForegroundService(context,
             Intent(context, FirmwareDownloadService::class.java).putExtra("id", id))
         fun pause(context: Context) = context.startService(Intent(context, FirmwareDownloadService::class.java).setAction(PAUSE))

@@ -8,13 +8,20 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.color.DynamicColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.textview.MaterialTextView
 import com.xxiao.ilemu.AppSettings
 import com.xxiao.ilemu.BuildConfig
+import com.xxiao.ilemu.FirmwareManagerActivity
 import com.xxiao.ilemu.R
+import com.xxiao.ilemu.firmware.DownloadedFirmwareStore
+import java.util.concurrent.Executors
 
 /** Preference content shared with the main settings destination. */
-internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayout) {
+internal class AppSettingsContent(private val activity: AppCompatActivity, body: LinearLayout) {
     private val ui = ScreenUi(activity)
+    private val executor = Executors.newSingleThreadExecutor()
+    private val firmwareSummary: MaterialTextView
+
     init {
         ui.settingsBody(body)
         val prefs = AppSettings(activity)
@@ -28,6 +35,11 @@ internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayou
 
         val downloads = ui.section(body, "下载")
         ui.numberPreference(downloads, "下载线程数", (1..8).toList(), prefs.downloadThreads) { prefs.downloadThreads = it }
+
+        firmwareSummary = ui.preference(downloads, "固件管理", "正在读取…") {
+            activity.startActivity(Intent(activity, FirmwareManagerActivity::class.java))
+        }
+        refresh()
 
         val appearance = ui.section(body, "外观")
         val modes = listOf(-1, 1, 2)
@@ -55,5 +67,21 @@ internal class AppSettingsContent(activity: AppCompatActivity, body: LinearLayou
                 Toast.makeText(activity, "没有可用的浏览器", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    fun refresh() {
+        if (executor.isShutdown) return
+        executor.execute {
+            val (count, totalBytes) = DownloadedFirmwareStore(activity).summary()
+            val summary = if (count == 0) "暂无已下载固件"
+                else "共 $count 个固件 (${DownloadedFirmwareStore.formatSize(totalBytes)})"
+            activity.runOnUiThread {
+                if (!activity.isDestroyed) firmwareSummary.text = summary
+            }
+        }
+    }
+
+    fun destroy() {
+        executor.shutdown()
     }
 }
