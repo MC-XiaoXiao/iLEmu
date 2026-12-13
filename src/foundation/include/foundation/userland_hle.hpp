@@ -577,7 +577,8 @@ private:
     };
     void park_call(UserlandHleCall& call);
     void invoke(UserlandHleCall& call, const Registration& registration);
-    execution::RegisterCallBatch* register_calls(const Registration& registration);
+    execution::RegisterCallBatch* register_calls(
+        const Registration& registration, std::uint32_t entry);
     bool finish_call(UserlandHleCall& call);
     std::map<std::string, std::function<void(UserlandHleCall&, Handler)>>
         call_gates_;

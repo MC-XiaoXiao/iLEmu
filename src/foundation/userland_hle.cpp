@@ -2827,7 +2827,7 @@ bool UserlandHleRegistry::dispatch(Cpu& cpu, std::uint32_t process_id,
     if (eligible && call.allow_register_calls_ && !call.pending_ready_ &&
         !call.tail_call_address_ && !call.resume_original_ &&
         !call.resume_original_persistently_ && deferred_guest_calls_.empty())
-        *calls = register_calls(*registration);
+        *calls = register_calls(*registration, entry);
     return finish_call(call);
 }
 
@@ -2862,30 +2862,34 @@ void UserlandHleRegistry::invoke(UserlandHleCall& call,
 }
 
 execution::RegisterCallBatch* UserlandHleRegistry::register_calls(
-    const Registration& registration)
+    const Registration& registration, std::uint32_t entry)
 {
+    auto& entries = register_calls_.entries;
     if (register_calls_image_ != registration.image_suffix) {
         register_calls_image_ = registration.image_suffix;
-        register_calls_.entries = {};
-        unsigned count = 0;
-        for (const auto& [entry, installed] : installed_calls_) {
-            if (!entry || installed.thumb || installed.prefix_arguments ||
-                installed.original.size() != sizeof(std::uint32_t) ||
-                installed.original_entry || installed.argument_guard_patch)
-                continue;
-            const auto* target = find_registration(installed.id);
-            if (!target || !target->register_only || target->prefix ||
-                target->kind != RoutineKind::Bridge || target->patch != EntryPatch::Memory ||
-                target->image_suffix != register_calls_image_ ||
-                target->symbol != installed.symbol)
-                continue;
-            register_calls_.entries[count++] = { entry,
-                arm_svc_opcode | userland_hle_svc_namespace | target->id };
-            if (count == register_calls_.entries.size())
-                break;
+        entries = {};
+    }
+    // The fixed wire table can be smaller than the set of installed
+    // setters. Learn exact ARM entries from ordinary calls, so unused
+    // exports cannot permanently displace a setter on the hot path.
+    if (entry && registration.register_only && !registration.prefix &&
+        registration.kind == RoutineKind::Bridge && registration.patch == EntryPatch::Memory &&
+        std::none_of(entries.begin(), entries.end(),
+            [entry](const auto& item) { return item.address == entry; })) {
+        const auto found = installed_calls_.find(entry);
+        if (found != installed_calls_.end()) {
+            const auto& installed = found->second;
+            if (installed.id == registration.id && installed.symbol == registration.symbol &&
+                !installed.thumb && !installed.prefix_arguments &&
+                installed.original.size() == sizeof(std::uint32_t) &&
+                !installed.original_entry && !installed.argument_guard_patch) {
+                std::move_backward(entries.begin(), entries.end() - 1, entries.end());
+                entries.front() = { entry,
+                    arm_svc_opcode | userland_hle_svc_namespace | registration.id };
+            }
         }
     }
-    return register_calls_.entries.front().address ? &register_calls_ : nullptr;
+    return entries.front().address ? &register_calls_ : nullptr;
 }
 
 void UserlandHleRegistry::replay_register_calls(Cpu& cpu,

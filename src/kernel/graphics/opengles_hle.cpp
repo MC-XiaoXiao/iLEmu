@@ -3393,7 +3393,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         call.set_return(resources_.has_buffer(call.argument(0)) ? 1U : 0U);
     });
 
-    add("_glBindTexture", [this](UserlandHleCall& call) {
+    state("_glBindTexture", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -3628,7 +3628,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     };
-    add("_glTexParameteri", [set_texture_parameter](UserlandHleCall& call) {
+    state("_glTexParameteri", [set_texture_parameter](UserlandHleCall& call) {
         const auto raw = call.argument(2);
         const auto value =
             call.argument(1) == gles_abi::texture_max_anisotropy
