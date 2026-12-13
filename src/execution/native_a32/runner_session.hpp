@@ -17,7 +17,6 @@
 #include <filesystem>
 #include <map>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <csignal>
 #include <string>
@@ -35,6 +34,13 @@ static_assert(unsigned(NativeAccess::Execute) == ILEMU_A32_EXEC);
 inline constexpr std::uint32_t page_base(std::uint32_t address)
 {
     return address & ~(ILEMU_A32_PAGE_SIZE - 1U);
+}
+
+inline constexpr std::uint64_t low_page_bit(std::uint32_t address)
+{
+    static_assert(low_address_limit <= 64U * native_page_size);
+    return address < low_address_limit
+        ? std::uint64_t { 1 } << (address / native_page_size) : 0;
 }
 
 enum class WriteGuard { Writable, PrivateSwap };
@@ -124,7 +130,7 @@ public:
         hot_page_count_ = 0;
         recent_canonical_.fill(0);
         has_mapped_data_alias_ = false;
-        blocked_pages_.clear();
+        blocked_low_pages_mask_ = 0;
         exclusive_hint_.reset();
         read_shadows_.clear();
         probed_image_.reset();
@@ -250,9 +256,14 @@ public:
         probed_image_ = base;
     }
 
+    [[nodiscard]] std::uint64_t blocked_low_pages_mask() const noexcept
+    {
+        return blocked_low_pages_mask_;
+    }
+
     bool requires_assist(std::uint32_t address) const
     {
-        return blocked_pages_.contains(page_base(address));
+        return (blocked_low_pages_mask_ & low_page_bit(address)) != 0;
     }
 
     void refresh_read_shadows(NativeMemoryLease& memory)
@@ -867,7 +878,7 @@ private:
             if (base >= low_address_limit ||
                 (code != EPERM && code != EACCES && code != EADDRNOTAVAIL))
                 throw;
-            blocked_pages_.insert(base);
+            blocked_low_pages_mask_ |= low_page_bit(base);
             return false;
         }
     }
@@ -1090,7 +1101,7 @@ private:
     std::array<std::uint32_t, canonical_page_limit> hot_pages_;
     std::size_t hot_page_count_ = 0;
     bool has_mapped_data_alias_ = false;
-    std::set<std::uint32_t> blocked_pages_;
+    std::uint64_t blocked_low_pages_mask_ { };
     std::array<NativeHostLoad, ILEMU_A32_MAX_HOST_LOADS> private_loads_ {};
     std::size_t private_load_count_ {};
     std::optional<std::uint32_t> probed_image_;

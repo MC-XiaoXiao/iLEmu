@@ -112,6 +112,7 @@ NativeAccess fault_access(const IlemuA32RunResult& result)
 
 struct LowAddressTrap {
     std::optional<std::uint32_t> fetch_page;
+    std::uint64_t blocked_low_pages_mask;
 };
 enum class ArmAssist { LegacySwap, UnalignedMultiple };
 struct ArmInstructionTrap {
@@ -132,7 +133,7 @@ GuestExit run_guest(CpuThreadState& thread,
     if (const auto reason = checkpoint(allow_setup_overrun); reason != StopReason::None)
         return stopped(reason, entry);
     if (session.requires_assist(entry))
-        return LowAddressTrap { page_base(entry) };
+        return LowAddressTrap { page_base(entry), session.blocked_low_pages_mask() };
     if (const auto reason = session.refresh(memory,
             [&] { return checkpoint(allow_setup_overrun); });
         reason != StopReason::None)
@@ -145,7 +146,7 @@ GuestExit run_guest(CpuThreadState& thread,
         if (const auto fault = session.load(memory, entry, NativeAccess::Execute))
             return memory_fault(entry, NativeAccess::Execute, *fault);
         if (session.requires_assist(entry))
-            return LowAddressTrap { page_base(entry) };
+            return LowAddressTrap { page_base(entry), session.blocked_low_pages_mask() };
     }
     RunnerSession::FaultRepair repair;
     for (unsigned attempts = 0;;) {
@@ -228,13 +229,18 @@ GuestExit run_guest(CpuThreadState& thread,
             return stopped(StopReason::UnsupportedInstruction, result.exception_pc);
 
         const auto access = fault_access(result);
-        const LowAddressTrap low_trap {
-            access == NativeAccess::Execute && thread.registers[15] == result.fault_address
-                ? std::optional { page_base(result.fault_address) } : std::nullopt };
+        // A failed load below may add the faulting page to the blocked set.
+        const auto low_trap = [&] {
+            const auto fetch = access == NativeAccess::Execute &&
+                               thread.registers[15] == result.fault_address;
+            return LowAddressTrap {
+                fetch ? std::optional { page_base(result.fault_address) } : std::nullopt,
+                session.blocked_low_pages_mask() };
+        };
         if (session.requires_assist(result.fault_address)) {
             if (session.prepare_read_shadow(memory, result, thread))
                 continue;
-            return low_trap;
+            return low_trap();
         }
         if (access == NativeAccess::Write && result.signal_number == SIGSEGV) {
             if ((thread.cpsr & 0x20U) == 0 && thread.registers[15] == result.exception_pc)
@@ -249,7 +255,7 @@ GuestExit run_guest(CpuThreadState& thread,
             if (session.requires_assist(result.fault_address)) {
                 if (session.prepare_read_shadow(memory, result, thread))
                     continue;
-                return low_trap;
+                return low_trap();
             }
             if (access == NativeAccess::Write)
                 session.permit_write(result.fault_address, WriteGuard::Writable, &repair);
@@ -494,18 +500,27 @@ RunResult NativeA32Executor::run(CpuThreadState& thread, InstructionSource& sour
                 allow_setup_overrun && before_step >= step_deadline;
             if (single_step_overrun)
                 step_deadline = before_step + native_quantum;
-            const auto fetch_page = std::get<LowAddressTrap>(outcome).fetch_page;
-            if (software_lease && fetch_page && !single_step_overrun) {
-                const InstructionRegion region {
-                    *fetch_page, std::uint64_t { *fetch_page } + native_page_size };
-                do {
+            const auto& trap = std::get<LowAddressTrap>(outcome);
+            if (software_lease && trap.fetch_page && !single_step_overrun) {
+                auto current_page = *trap.fetch_page;
+                for (;;) {
+                    const InstructionRegion region {
+                        current_page, std::uint64_t { current_page } + native_page_size };
                     auto result = low_address_assist_->run_page(
                         thread, source, region, step_deadline, stop_);
                     assisted += result.low_address_assisted_instructions;
                     result.ticks_consumed = 0;
                     if (result.reason != StopReason::None)
                         return finish(result);
-                } while (page_base(thread.registers[15]) == *fetch_page);
+                    const auto next_page = page_base(thread.registers[15]);
+                    if (next_page != current_page &&
+                        (trap.blocked_low_pages_mask & native_a32::low_page_bit(next_page)) == 0)
+                        break;
+                    if (const auto reason = checkpoint(allow_setup_overrun);
+                        reason != StopReason::None)
+                        return finish(stopped(reason, thread.registers[15]));
+                    current_page = next_page;
+                }
                 continue;
             }
             // A low data operand alone only authorizes the faulted instruction.
