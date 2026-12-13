@@ -33,6 +33,16 @@ class ContainerActivity : AppCompatActivity() {
     private lateinit var operation: ContainerOperation
     private val jitSizes = listOf(8, 16, 32, 64, 128)
 
+    private val logoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val entry = original ?: return@registerForActivityResult
+        if (uri != null && !working) {
+            val model = models.first { it.identifier == entry.device }
+            val logo = ContainerLogo(repository.home(entry))
+            val resolver = applicationContext.contentResolver
+            binding.status.text = ""
+            operation.start(entry.id, { logo.select(resolver, uri, model.width, model.height) })
+        }
+    }
     private val sourcePicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             try {
@@ -93,6 +103,20 @@ class ContainerActivity : AppCompatActivity() {
             if (entry?.firmware == null) loadCatalog()
         }
         binding.importDirectory.setOnClickListener { sourcePicker.launch(sourceUri) }
+        binding.onAdvancedOpened = { original?.let(::refreshLogo) }
+        binding.onSelectLogo = { if (!working) logoPicker.launch("image/*") }
+        binding.onResetLogo = {
+            if (!working && entry != null) {
+                val logo = ContainerLogo(repository.home(entry))
+                val recover = entry.ready && logo.canRecover
+                val app = applicationContext
+                binding.status.text = ""
+                operation.start(entry.id, {
+                    if (recover) FirmwarePreparation(app).recoverLogo(entry)
+                    logo.reset()
+                })
+            }
+        }
         binding.onStorage = { if (!working) chooseStorage() }
         binding.onChange = ::update
         binding.onRename = {
@@ -121,8 +145,14 @@ class ContainerActivity : AppCompatActivity() {
             if (working) Toast.makeText(this@ContainerActivity, "正在保存，请稍候", Toast.LENGTH_SHORT).show()
             else finish()
         }
+        var restoreLogoDialog = savedInstanceState?.getBoolean("logoDialog") == true
         operation.state.observe(this) { state ->
             working = state.working
+            original?.let {
+                refreshLogo(it)
+                if (restoreLogoDialog && !working) binding.openLogoDialog()
+                restoreLogoDialog = false
+            }
             binding.prepare.isEnabled = !working
             if (state.completed) {
                 finish()
@@ -146,6 +176,25 @@ class ContainerActivity : AppCompatActivity() {
                     }
                 }
                 state.error?.let { showError("保存失败：${it.message}") }
+            }
+        }
+    }
+
+    private var previewGeneration = 0
+
+    private fun refreshLogo(entry: Container) {
+        val logo = ContainerLogo(repository.home(entry))
+        binding.showLogo(logo, entry.ready, working)
+        if (working || !binding.advancedExpanded) return
+        val generation = ++previewGeneration
+        val model = models.firstOrNull { it.identifier == entry.device } ?: return
+        val thumbnailSize = (48 * resources.displayMetrics.density).toInt()
+        executor.execute {
+            val result = runCatching { logo.thumbnail(model, thumbnailSize) }
+            runOnUiThread {
+                if (isDestroyed || generation != previewGeneration) return@runOnUiThread
+                binding.showLogoPreview(result.getOrNull())
+                if (result.isFailure) showError("无法预览启动 Logo")
             }
         }
     }
@@ -296,6 +345,7 @@ class ContainerActivity : AppCompatActivity() {
         outState.putInt("coreCount", binding.cores)
         outState.putInt("jitCacheMiB", binding.jitCacheMiB)
         outState.putBoolean("advancedExpanded", binding.advancedExpanded)
+        outState.putBoolean("logoDialog", binding.logoDialogOpen)
         outState.putInt("device", binding.device.selectedIndex)
         releases.getOrNull(binding.firmware.selectedIndex)?.let { outState.putString("releaseBuild", it.build) }
         outState.putString("storage", storageTree)

@@ -5,6 +5,10 @@ import android.view.Gravity
 import android.view.View
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.view.ViewCompat
@@ -14,6 +18,7 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textview.MaterialTextView
 import com.xxiao.ilemu.R
 import com.xxiao.ilemu.containers.Container
+import com.xxiao.ilemu.containers.ContainerLogo
 
 internal class ContainerEditor(private val activity: AppCompatActivity, private val editing: Boolean) {
     private val ui = ScreenUi(activity)
@@ -53,6 +58,60 @@ internal class ContainerEditor(private val activity: AppCompatActivity, private 
     val headless = ui.switchPreference(extra, "无画面诊断", null, false) { checked ->
         if (!restoring) onChange { it.copy(headless = checked) }
     }
+    var onAdvancedOpened: () -> Unit = {}
+    var onSelectLogo: () -> Unit = {}
+    var onResetLogo: () -> Unit = {}
+    private val thumbnail = if (editing) ImageView(activity).apply {
+        layoutParams = LinearLayout.LayoutParams(ui.dp(48), ui.dp(48))
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        val inset = ui.dp(6)
+        setPadding(inset, inset, inset, inset)
+        background = GradientDrawable().apply {
+            setColor(Color.BLACK)
+            cornerRadius = ui.dp(8).toFloat()
+        }
+        clipToOutline = true
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    } else null
+    private val logoRow = if (editing) ui.settingsRow(extra, "启动 Logo", "", thumbnail) else null
+    private var logoDialog: AlertDialog? = null
+    val logoDialogOpen get() = logoDialog?.isShowing == true
+    private var canResetLogo = false
+
+    fun openLogoDialog() {
+        if (logoDialogOpen) return
+        val actions = ui.column()
+        val select = ui.settingsRow(actions, "选择本地图像")
+        val reset = ui.settingsRow(actions, "重置")
+        reset.root.isEnabled = canResetLogo
+        reset.root.alpha = if (canResetLogo) 1f else 0.5f
+        select.root.setOnClickListener {
+            logoDialog?.dismiss()
+            onSelectLogo()
+        }
+        reset.root.setOnClickListener {
+            logoDialog?.dismiss()
+            onResetLogo()
+        }
+        logoDialog = MaterialAlertDialogBuilder(activity).setTitle("启动 Logo")
+            .setView(actions).setOnDismissListener { logoDialog = null }.show()
+    }
+
+    fun showLogo(logo: ContainerLogo, ready: Boolean, busy: Boolean) {
+        logoRow?.root?.isEnabled = !busy
+        logoRow?.settingSummary?.text = when {
+            logo.custom.isFile -> "自定义图像"
+            logo.firmware.isFile -> "固件原图"
+            ready -> "内置图像"
+            else -> "准备固件时自动提取"
+        }
+        canResetLogo = logo.custom.isFile || (ready && logo.canRecover)
+    }
+
+    fun showLogoPreview(bitmap: Bitmap?) {
+        thumbnail?.setImageBitmap(bitmap)
+    }
+
     val advancedExpanded get() = extra.visibility == View.VISIBLE
     var decryptionKey: TextInputEditText? = null
         private set
@@ -62,6 +121,7 @@ internal class ContainerEditor(private val activity: AppCompatActivity, private 
         if (!editing) activity.findViewById<MaterialToolbar>(R.id.host_toolbar).addView(
             prepare, Toolbar.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL)
         )
+        logoRow?.root?.setOnClickListener { openLogoDialog() }
         disclosure.setOnClickListener { setAdvancedExpanded(!advancedExpanded) }
         advanced.addView(extra)
         setAdvancedExpanded(false)
@@ -69,6 +129,7 @@ internal class ContainerEditor(private val activity: AppCompatActivity, private 
 
     fun setAdvancedExpanded(expanded: Boolean) {
         extra.visibility = if (expanded) View.VISIBLE else View.GONE
+        if (expanded) onAdvancedOpened()
         arrow.rotation = if (expanded) 180f else 0f
         ViewCompat.setStateDescription(disclosure, if (expanded) "已展开" else "已收起")
     }
