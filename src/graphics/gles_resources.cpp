@@ -1239,11 +1239,9 @@ std::uint32_t GlesResourceStore::update_buffer(AddressSpace& memory,
         size > buffer->second.bytes.size() - offset || data == 0) {
         return gles_abi::invalid_value;
     }
-    const auto source = memory.read_bytes(data, size);
-    if (!source)
+    auto destination = std::span { buffer->second.bytes }.subspan(offset, size);
+    if (!memory.copy_out(data, destination))
         return gles_abi::invalid_value;
-    std::copy(
-        source->begin(), source->end(), buffer->second.bytes.begin() + offset);
     return gles_abi::no_error;
 }
 
