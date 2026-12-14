@@ -16,6 +16,7 @@
 
 #include "../support.hpp"
 
+#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -646,8 +647,19 @@ namespace {
 } // namespace
 
 const DyldSharedCache* CompatibilityKernel::dyld_shared_cache_for(
-    const std::filesystem::path& path)
+    const std::filesystem::path& path, int descriptor)
 {
+    // Only exclude the container format. Standalone image registration,
+    // catalog notifications and ABI detection must still run, even for RO
+    // data. Read offset zero on the pinned mapping on every call, so a
+    // rewrite, nonzero segment offset or descriptor reuse cannot poison it.
+    if (descriptor >= 0 && !dyld_shared_cache_attempted_) {
+        std::array<char, 7> magic;
+        if (::pread(descriptor, magic.data(), magic.size(), 0) == 7 &&
+            std::string_view { magic.data(), magic.size() } != "dyld_v1")
+            return nullptr;
+    }
+
     if (dyld_shared_cache_attempted_ && dyld_shared_cache_path_ != path) {
         std::error_code equivalent_error;
         if (!std::filesystem::equivalent(

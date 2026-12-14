@@ -8,6 +8,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/vfs/vfs_syscalls.c
 
 #include "kernel/kernel.hpp"
+#include "foundation/open_path_cache.hpp"
 #include "filesystem/fsevent_info.hpp"
 #include "filesystem/hfs_path_configuration.hpp"
 #include "filesystem/mounted_volume.hpp"
@@ -464,7 +465,11 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, 2); // ENOENT
             return;
         }
-        const auto host = resolve_guest_path(cpu, *path);
+        const auto ordinary = number == 5U && flags == 0U &&
+            path->front() == '/' && !path->starts_with("/dev/") &&
+            !path->ends_with("/..namedfork/rsrc");
+        const auto host = ordinary ? resolve_read_only_open(rootfs_, *path)
+                                   : resolve_guest_path(cpu, *path);
         std::shared_ptr<bsd::baseband_device::OpenDescription>
             baseband_description;
         if (*path == "/dev/fsevents") {
@@ -1221,6 +1226,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         shared_state_->mounts.erase(found);
+        invalidate_open_paths();
         bsd_success(cpu, 0);
         return;
     }
@@ -1257,6 +1263,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             shared_state_->mounts.push_back(entry);
         else
             *existing = entry;
+        invalidate_open_paths();
         output_.write(
             "[vfs] mount " + *type + " " + source + " on " + *path + "\n");
         bsd_success(cpu, 0);

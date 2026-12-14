@@ -812,7 +812,7 @@ private:
     [[nodiscard]] bool dispatch_bsd_shared_region(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const DyldSharedCache* dyld_shared_cache_for(
-        const std::filesystem::path& path);
+        const std::filesystem::path& path, int descriptor = -1);
     [[nodiscard]] bool dispatch_bsd_debug(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool dispatch_bsd_security(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_csr(Cpu& cpu);
@@ -980,7 +980,7 @@ private:
         const std::filesystem::path& image_path, std::uint32_t mapping_address,
         std::uint32_t mapping_size, std::uint64_t file_offset,
         bool shared_cache_mapping = false,
-        std::shared_ptr<const MachOImage> parsed_image = { });
+        std::shared_ptr<const MachOImage> parsed_image = { }, int descriptor = -1);
     void install_commpage();
     void configure_darwin_notify_state();
     struct PendingMachSend {

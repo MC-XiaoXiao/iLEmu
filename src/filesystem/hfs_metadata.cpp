@@ -11,6 +11,8 @@
 
 #include "filesystem/hfs_metadata.hpp"
 
+#include "foundation/open_path_cache.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <charconv>
@@ -19,6 +21,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string_view>
@@ -30,6 +33,42 @@
 
 namespace ilemu::hfs {
 namespace {
+
+    // Store only derived fields. Never retain a descriptor, path object,
+    // mount override or guest timestamp override in the stat cache.
+    struct StatRecord {
+        std::uint64_t epoch { };
+        std::string root;
+        std::string path;
+        struct stat host { };
+        std::uint32_t mode, owner, group, flags, catalog_id;
+        Timestamp creation;
+
+        bool matches(std::uint64_t current, const std::filesystem::path& volume,
+            const std::filesystem::path& name, const struct stat& status) const
+        {
+            return epoch == current && root == volume.native() &&
+                path == name.native() && host.st_dev == status.st_dev &&
+                host.st_ino == status.st_ino && host.st_size == status.st_size &&
+                host.st_nlink == status.st_nlink && host.st_mode == status.st_mode &&
+                host.st_ctim.tv_sec == status.st_ctim.tv_sec &&
+                host.st_ctim.tv_nsec == status.st_ctim.tv_nsec &&
+                host.st_mtim.tv_sec == status.st_mtim.tv_sec &&
+                host.st_mtim.tv_nsec == status.st_mtim.tv_nsec;
+        }
+    };
+
+    std::mutex stat_mutex;
+    std::array<StatRecord, 128> stat_records;
+
+    struct InheritedIdentity {
+        std::uint64_t epoch { };
+        std::string root;
+        std::string parent;
+        std::optional<std::uint32_t> owner;
+        std::optional<std::uint32_t> group;
+    };
+    InheritedIdentity inherited;
 
     constexpr std::uint32_t hfs_root_catalog_id = 2;
     constexpr std::uint32_t hfs_root_parent_id = 1;
@@ -469,44 +508,91 @@ std::optional<Metadata> MetadataProvider::query(
                          : S_ISLNK(status.st_mode) ? 5U
                                                    : 1U;
     result.mode = static_cast<std::uint32_t>(status.st_mode);
-    bool check_record = true;
-    if (needs_common(attribute::common_access_mask)) {
-        if (const auto mode = numeric_xattr(path, "user.hfsfuse.record.file_mode",
-                follow_symlink, host_descriptor)) {
-            result.mode = *mode;
-        } else if (fields == MetadataQueryFields::Stat && !attributes) {
-            check_record = !lacks_record_attributes(
-                path, follow_symlink, host_descriptor);
+    const auto epoch = host_descriptor >= 0 && S_ISREG(status.st_mode) &&
+            follow_symlink && !attributes && is_descendant &&
+            (fields == MetadataQueryFields::Stat ||
+                fields == MetadataQueryFields::Identity) &&
+            path.native().size() <= 512
+        ? watched_parent_epoch(root_, path, host_descriptor,
+              result.host_identity[0], result.host_identity[1])
+        : 0;
+    auto& record = stat_records[status.st_ino % stat_records.size()];
+    bool cached = false;
+    if (epoch) {
+        const std::lock_guard lock { stat_mutex };
+        if (record.matches(epoch, root_, path, status)) {
+            cached = true;
+            result.catalog_id = record.catalog_id;
+            if (fields == MetadataQueryFields::Stat) {
+                result.mode = record.mode;
+                result.owner = record.owner;
+                result.group = record.group;
+                result.flags = record.flags;
+                result.creation_time = record.creation;
+            }
         }
     }
-    // An unrequested identity is already resolved for this partial query, so
-    // the shared parent walk visits only missing, requested owner/group data.
-    const auto identity = [&](std::uint32_t mask, const char* name)
-        -> std::optional<std::uint32_t> {
-        if (!needs_common(mask))
-            return 0U;
-        if (!check_record)
-            return std::nullopt;
-        return numeric_xattr(path, name, follow_symlink, host_descriptor);
-    };
-    auto owner = identity(attribute::common_owner_id, "user.hfsfuse.record.owner_id");
-    auto group = identity(attribute::common_group_id, "user.hfsfuse.record.group_id");
-    if ((!owner || !group) && is_descendant)
-        inherit_identity(normalized_root, normalized_path,
-            static_cast<std::size_t>(std::distance(relative.begin(), relative.end())),
-            owner, group);
-    result.owner = owner.value_or(0);
-    result.group = group.value_or(0);
-    if (check_record && needs_common(attribute::common_flags))
-        result.flags = numeric_xattr(path, "user.hfsfuse.record.bsd_flags",
-            follow_symlink, host_descriptor).value_or(0);
+    bool check_record = !cached;
+    if (!cached) {
+        if (needs_common(attribute::common_access_mask)) {
+            if (const auto mode = numeric_xattr(path, "user.hfsfuse.record.file_mode",
+                    follow_symlink, host_descriptor)) {
+                result.mode = *mode;
+            } else if (fields == MetadataQueryFields::Stat && !attributes) {
+                check_record = !lacks_record_attributes(
+                    path, follow_symlink, host_descriptor);
+            }
+        }
+        // An unrequested identity is already resolved for this partial query, so
+        // the shared parent walk visits only missing, requested owner/group data.
+        const auto identity = [&](std::uint32_t mask, const char* name)
+            -> std::optional<std::uint32_t> {
+            if (!needs_common(mask))
+                return 0U;
+            if (!check_record)
+                return std::nullopt;
+            return numeric_xattr(path, name, follow_symlink, host_descriptor);
+        };
+        auto owner = identity(attribute::common_owner_id, "user.hfsfuse.record.owner_id");
+        auto group = identity(attribute::common_group_id, "user.hfsfuse.record.group_id");
+        if ((!owner || !group) && is_descendant) {
+            // A batch often visits each vnode only once. Share the ancestor
+            // walk across siblings, including an absent inherited attribute.
+            const bool both = epoch && !owner && !group;
+            const auto parent = both ? path.parent_path().string() : std::string { };
+            bool hit = false;
+            if (both) {
+                const std::lock_guard lock { stat_mutex };
+                if (inherited.epoch == epoch && inherited.root == root_.native() &&
+                    inherited.parent == parent) {
+                    owner = inherited.owner;
+                    group = inherited.group;
+                    hit = true;
+                }
+            }
+            if (!hit) {
+                inherit_identity(normalized_root, normalized_path,
+                    static_cast<std::size_t>(std::distance(relative.begin(), relative.end())),
+                    owner, group);
+                if (both) {
+                    const std::lock_guard lock { stat_mutex };
+                    inherited = { epoch, root_.native(), parent, owner, group };
+                }
+            }
+        }
+        result.owner = owner.value_or(0);
+        result.group = group.value_or(0);
+        if (check_record && needs_common(attribute::common_flags))
+            result.flags = numeric_xattr(path, "user.hfsfuse.record.bsd_flags",
+                follow_symlink, host_descriptor).value_or(0);
+        result.catalog_id = catalog_id(root_, path, status, follow_symlink,
+            is_root, host_descriptor, check_record);
+    }
     result.link_count = static_cast<std::uint32_t>(status.st_nlink);
     // Extracted HFS volumes preserve the guest catalog ID as an xattr. Use
     // that identity for ordinary vnodes; only true hard links need the host
     // inode to share one identity across multiple catalog names.
     const auto hardlinked_file = !result.directory && status.st_nlink > 1;
-    result.catalog_id = catalog_id(root_, path, status, follow_symlink,
-        is_root, host_descriptor, check_record);
     result.permanent_id = hardlinked_file
         ? inode_catalog_id(status) : result.catalog_id;
     if (is_root || is_descendant)
@@ -527,13 +613,20 @@ std::optional<Metadata> MetadataProvider::query(
             static_cast<std::int32_t>(status.st_atim.tv_nsec) };
     result.host_modification_time = result.modification_time;
     result.host_change_time = result.change_time;
-    result.creation_time = result.change_time;
+    if (!cached || fields == MetadataQueryFields::Identity)
+        result.creation_time = result.change_time;
     if (check_record && needs_common(attribute::common_creation_time))
         result.creation_time =
             parse_hfs_time(read_xattr(path, "user.hfsfuse.record.date_created",
                                follow_symlink, host_descriptor)
                                .value_or(std::vector<std::byte> { }))
                 .value_or(result.change_time);
+    if (epoch && !cached && fields == MetadataQueryFields::Stat) {
+        const std::lock_guard lock { stat_mutex };
+        record = { epoch, root_.native(), path.native(), status, result.mode,
+            result.owner, result.group, result.flags, result.catalog_id,
+            result.creation_time };
+    }
     // stat/stat64 consume only the fields above. Keep vnode index publication,
     // descriptor identity and host timestamps before skipping extended HFS data.
     if (fields == MetadataQueryFields::Stat ||

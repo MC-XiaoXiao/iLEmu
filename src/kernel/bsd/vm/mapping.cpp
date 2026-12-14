@@ -286,13 +286,14 @@ void CompatibilityKernel::complete_bsd_mapping(
     }
     if ((flags & darwin::map_flag::anonymous) == 0) {
         if (!memory_.map_file_backing(address, mapped_size, permissions,
-                std::move(backing), mapping.cache, mapping.mode,
+                backing, mapping.cache, mapping.mode,
                 mapping.attributes)) {
             bsd_error(cpu, darwin::error::no_memory);
             return;
         }
         static_cast<void>(install_mapped_user_image(
-            cpu, mapping.path, address, mapped_size, range->file_offset));
+            cpu, mapping.path, address, mapped_size, range->file_offset,
+            false, { }, backing->io_state->file_descriptor));
         if (mapping_trace_count_ < 64U) {
             output_.write("[mmap] pid=" + std::to_string(process_.pid) +
                           " address=" + std::to_string(address) +

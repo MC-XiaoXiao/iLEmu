@@ -1319,7 +1319,8 @@ void CompatibilityKernel::prepare_exec(std::size_t processor_id)
 std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
     const std::filesystem::path& image_path, std::uint32_t mapping_address,
     std::uint32_t mapping_size, std::uint64_t file_offset,
-    bool shared_cache_mapping, std::shared_ptr<const MachOImage> prepared_image)
+    bool shared_cache_mapping, std::shared_ptr<const MachOImage> prepared_image,
+    int descriptor)
 {
     const auto diagnostics_enabled =
         performance_counters().cpu_source_diagnostics_enabled();
@@ -1453,7 +1454,7 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
             }
         };
     std::size_t installed = 0;
-    const auto* cache = dyld_shared_cache_for(image_path);
+    const auto* cache = dyld_shared_cache_for(image_path, descriptor);
     if (cache != nullptr) {
         if (mapping_size == 0U ||
             file_offset >
