@@ -3,7 +3,9 @@ package com.xxiao.ilemu
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import android.content.Intent
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.color.MaterialColors
 import com.xxiao.ilemu.containers.*
 import com.xxiao.ilemu.firmware.FirmwareDownloadService
 import java.io.File
@@ -31,7 +33,11 @@ internal class ContainerActions(private val activity: AppCompatActivity, private
                 .setMessage("结束当前运行并保存容器数据。")
                 .setNegativeButton("继续运行", null).setPositiveButton("关闭") { _, _ ->
                     NativeBridge.command(File(activity.filesDir, "control.fifo").path, "quit", true)
-                }.show()
+                }.show().also { dialog ->
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(
+                        MaterialColors.getColor(activity, androidx.appcompat.R.attr.colorError, 0xffba1a1a.toInt())
+                    )
+                }
             else -> message("正在同步数据，请稍候")
         }
     }
@@ -45,11 +51,15 @@ internal class ContainerActions(private val activity: AppCompatActivity, private
     fun delete(entry: Container) = attempt {
         check(!ContainerTasks.isBusy(entry.id)) { "请等待当前操作完成" }
         MaterialAlertDialogBuilder(activity).setTitle("删除“${entry.name}”？")
-            .setMessage(if (entry.legacy) "移除列表项，保留原有固件目录。" else "此容器的固件、下载文件和数据将被删除。")
+            .setMessage(if (entry.legacy) "移除列表项，保留原有固件目录。" else "此容器的运行固件和数据将被删除，已下载的固件包会保留。")
             .setNegativeButton("取消", null).setPositiveButton("删除") { _, _ -> attempt {
                 ContainerTasks.run(entry.id, { ContainerStorage(activity).delete(entry); repository.removeOwned(entry.id) }, { error -> activity.runOnUiThread {
                     message(error?.let { "删除失败：${it.message}" } ?: "已删除 ${entry.name}")
                 } })
-            } }.show()
+            } }.show().also { dialog ->
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(
+                    MaterialColors.getColor(activity, androidx.appcompat.R.attr.colorError, 0xffba1a1a.toInt())
+                )
+            }
     }
 }
