@@ -126,6 +126,7 @@ public:
         tracked_generation_.reset();
         pages_.clear();
         canonical_pages_.clear();
+        released_since_trim_ = 0;
         canonical_observer_stamp_.reset();
         hot_page_count_ = 0;
         recent_canonical_.fill(0);
@@ -141,6 +142,11 @@ public:
         return true;
     }
 
+    bool has_canonical_page(std::uint32_t base) const noexcept override
+    {
+        return canonical_pages_.contains(base);
+    }
+
     StopReason refresh(NativeMemoryLease& memory, const auto& checkpoint)
     {
         if (!canonical_pages_.empty()) {
@@ -149,38 +155,52 @@ public:
             const auto stamp = memory.canonical_observer_stamp();
             if (!stamp || stamp != canonical_observer_stamp_) {
                 const auto previous = std::exchange(canonical_observer_stamp_, std::nullopt);
-                memory.refresh_unobserved_canonical_pages(canonical_pages_, previous);
-                for (auto page = canonical_pages_.begin(); page != canonical_pages_.end();) {
-                    if (page->permitted) {
-                        ++page;
-                        continue;
+                const auto changes = memory.canonical_changes(previous);
+                // Both sources are sorted. Keep pins through the corresponding
+                // UNMAP even when only part of a range has lost permission.
+                revoked_.clear();
+                const auto validate = [&](auto& mapping) {
+                    memory.validate_unobserved_canonical_pages({ &mapping, 1 });
+                    if (!mapping.permitted)
+                        revoked_.push_back(mapping.base);
+                };
+                if (changes) {
+                    for (const auto base : *changes) {
+                        auto page = canonical_pages_.find(base);
+                        if (page != canonical_pages_.end())
+                            validate(page->second);
                     }
+                } else {
+                    for (auto& [base, mapping] : canonical_pages_)
+                        validate(mapping);
+                }
+                for (std::size_t i = 0; i < revoked_.size();) {
                     if (const auto reason = checkpoint(); reason != StopReason::None)
                         return reason;
-                    // Only fold consecutive revoked pages that no longer
-                    // need a mirror. Keep every pin until UNMAP succeeds.
-                    auto end = page + 1;
-                    auto size = ILEMU_A32_PAGE_SIZE;
-                    while (end != canonical_pages_.end() && !end->permitted &&
-                           size < ILEMU_A32_MAX_RANGE && end->base == page->base + size) {
+                    auto end = i + 1;
+                    while (end < revoked_.size() &&
+                           end - i < ILEMU_A32_MAX_RANGE / ILEMU_A32_PAGE_SIZE &&
+                           revoked_[end] == revoked_[end - 1] + ILEMU_A32_PAGE_SIZE)
+                        ++end;
+                    runner.unmap(revoked_[i], static_cast<std::uint32_t>(end - i) * ILEMU_A32_PAGE_SIZE);
+                    for (auto j = i; j < end; ++j) {
+                        const auto base = revoked_[j];
+                        canonical_pages_.erase(base);
+                        recent_canonical(base) = base;
+                    }
+                    released_since_trim_ += end - i;
+                    for (; i < end; ++i) {
                         if (const auto reason = checkpoint(); reason != StopReason::None)
                             return reason;
-                        if (memory.refresh_page(end->base))
-                            break;
-                        ++end;
-                        size += ILEMU_A32_PAGE_SIZE;
+                        rebuild_canonical_mirror(memory, revoked_[i]);
                     }
-                    runner.unmap(page->base, size);
-                    recent_canonical(page->base) = page->base;
-                    rebuild_canonical_mirror(memory, page->base);
-                    for (auto item = page + 1; item != end; ++item) {
-                        recent_canonical(item->base) = item->base;
-                        pages_.erase(item->base);
-                    }
-                    page = canonical_pages_.erase(page, end);
                 }
                 canonical_observer_stamp_ = stamp;
             }
+        }
+        if (released_since_trim_ >= 32) {
+            memory.reclaim_canonical_storage();
+            released_since_trim_ = 0;
         }
         const auto descriptor_generation = memory.descriptor_write_generation();
         const auto tracked_generation = shared_pages_.empty()
@@ -238,7 +258,7 @@ public:
         const auto base = page_base(*address);
         if (probed_image_ == base)
             return;
-        if (!pages_.contains(base) && !requires_assist(base)) {
+        if (!pages_.contains(base) && !has_canonical_page(base) && !requires_assist(base)) {
             bool mapping_probe = true;
             try {
                 const bool mapped = map(base, ILEMU_A32_READ | ILEMU_A32_EXEC);
@@ -328,7 +348,9 @@ public:
     bool permits(std::uint32_t address, NativeAccess access)
     {
         const auto page = pages_.find(page_base(address));
-        return page != pages_.end() && (page->second.permissions & unsigned(access)) != 0;
+        if (page != pages_.end())
+            return (page->second.permissions & unsigned(access)) != 0;
+        return access != NativeAccess::Execute && has_canonical_page(page_base(address));
     }
 
     std::optional<std::uint32_t> arm_instruction_at(std::uint32_t pc)
@@ -365,14 +387,14 @@ public:
                 std::string("native-a32 memory: ") + result.incompatibility);
         if (result.fault)
             return result.fault;
+        if (has_canonical_page(base))
+            throw std::logic_error("native-a32 canonical mapping changed during a lease");
         if (!result.page)
             throw std::runtime_error("native-a32 cannot mirror this guest page");
         if ((result.page->permissions & unsigned(access)) == 0)
             throw std::runtime_error("native-a32 memory source returned a page without the requested access");
 
         if (existing != pages_.end()) {
-            if (existing->second.canonical)
-                throw std::logic_error("native-a32 canonical mapping changed during a lease");
             replace(memory, existing, std::move(*result.page));
             acknowledge_page(base);
             return {};
@@ -396,7 +418,7 @@ public:
         if (grant_write && result.page->private_write_safe && !alias &&
             !result.page->shared_storage && base >= low_address_limit &&
             runner.supports_canonical_pages() && canonical_pages_.size() < canonical_page_limit &&
-            prefer_direct_mapping(base) && promote_canonical_page(memory, base, &*result.page))
+            prefer_direct_mapping(base) && promote_canonical_page(memory, base, true))
             return {};
         const auto access_mode = mirror_access(*result.page, alias);
         const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
@@ -437,7 +459,7 @@ public:
         const auto base = page_base(address);
         const auto page = pages_.find(base);
         if (page == pages_.end() || (page->second.permissions & ILEMU_A32_WRITE) == 0 ||
-            page->second.dirty || page->second.canonical)
+            page->second.dirty)
             return false;
         if (guard == WriteGuard::PrivateSwap &&
             (!page->second.private_write_safe || page->second.shared_storage || page->second.alias ||
@@ -501,7 +523,7 @@ public:
         if (!incarnation || !GuardedExclusiveWindow::valid_fault_site(address, pc))
             return;
         const auto data = pages_.find(page_base(address));
-        if (data == pages_.end() || data->second.dirty || data->second.canonical ||
+        if (data == pages_.end() || data->second.dirty ||
             !data->second.private_write_safe ||
             data->second.storage == 0 || data->second.shared_storage ||
             mirror_access(data->second).armed != (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD) ||
@@ -558,7 +580,7 @@ public:
     {
         for (const auto base : pages) {
             const auto page = pages_.find(base);
-            if (page == pages_.end() || page->second.dirty || page->second.canonical ||
+            if (page == pages_.end() || page->second.dirty ||
                 !mirror_access(page->second).guarded())
                 throw std::runtime_error("native-a32 runner reported an unauthorized dirty page");
             record_dirty(base, page->second);
@@ -789,8 +811,7 @@ private:
                 return reason;
             const auto current = page++;
             const auto base = current->first;
-            // Live canonical data has its own admission check above.
-            if (current->second.canonical || memory.is_page_current(base, current->second)) {
+            if (memory.is_page_current(base, current->second)) {
                 unmap();
                 continue;
             }
@@ -842,26 +863,20 @@ private:
 
     void rebuild_canonical_mirror(NativeMemoryLease& memory, std::uint32_t base)
     {
-        auto page = pages_.find_uncached(base);
-        if (page == pages_.end())
-            throw std::logic_error("native-a32 canonical mirror has no parent record");
         auto updated = memory.refresh_page(base);
-        if (!updated) {
-            pages_.erase(page);
+        if (!updated)
             return;
-        }
+        if (dirty_pages_.capacity() <= pages_.size())
+            dirty_pages_.reserve(std::max(std::size_t { 16 }, pages_.size() * 2));
         auto alias = ensure_data_alias(memory, base, *updated);
         if (alias) {
             runner.map_data_alias(base, alias->fd);
-            if (alias_writers_.capacity() < pages_.size())
+            if (alias_writers_.capacity() <= pages_.size())
                 alias_writers_.reserve(std::max(std::size_t { 16 }, pages_.size() * 2));
         } else {
             runner.map_and_push(base, mirror_access(*updated, alias).armed, updated->bytes);
         }
-        auto& mirror = page->second;
-        mirror.canonical = false;
-        mirror.alias = std::move(alias);
-        static_cast<NativePage&>(mirror) = std::move(*updated);
+        auto page = pages_.emplace(base, MirrorPage { std::move(*updated), std::move(alias) }).first;
         update_shared_page(page);
         acknowledge_page(base);
     }
@@ -886,33 +901,31 @@ private:
     }
 
     bool promote_canonical_page(NativeMemoryLease& memory, std::uint32_t base,
-        NativePage* initial = nullptr)
+        bool initial = false)
     {
         auto page = pages_.find_uncached(base);
         if (!initial &&
-            (page == pages_.end() || page->second.canonical || page->second.dirty ||
+            (page == pages_.end() || page->second.dirty ||
              page->second.alias || !page->second.private_write_safe ||
              page->second.writebacks != required_writebacks))
             return false;
         auto mapping = memory.offer_unobserved_canonical_page(base);
         if (!mapping || !mapping->pin || !mapping->storage || mapping->base != base)
             return false;
-        if (initial)
-            page = pages_.emplace(base, MirrorPage { std::move(*initial) }).first;
-        // Retain the slot even when MAP loses its reply. Retiring the session
-        // kills and reaps the runner before the vector releases any pin.
-        auto& pending = canonical_pages_.emplace_back(std::move(*mapping));
+        // Pin before sending. Ambiguous replies retire the runner before
+        // session destruction releases any borrowed physical storage.
+        auto& pending = canonical_pages_.emplace(base, std::move(*mapping)).first->second;
+        if (!initial)
+            pages_.erase(page);
         try {
             runner.map_canonical_page(base, pending.descriptor, pending.offset,
                 initial ? RunnerClient::CanonicalTarget::Empty
                         : RunnerClient::CanonicalTarget::PrivateMirror);
         } catch (const RunnerResponseError&) {
+            canonical_pages_.erase(base);
             rebuild_canonical_mirror(memory, base);
-            canonical_pages_.pop_back();
             return true;
         }
-        page->second.storage = pending.storage;
-        page->second.canonical = true;
         // A permitted offer already validated this pin under the current
         // lease. Retain the previous stamp for the other pages so the next
         // refresh can still check changes since their last validation.
@@ -1147,7 +1160,10 @@ private:
     std::optional<std::uint64_t> tracked_generation_;
     std::vector<std::uint32_t> dirty_pages_;
     std::vector<std::uint32_t> alias_writers_;
-    std::vector<NativeMemoryLease::CanonicalPage> canonical_pages_;
+    // Disjoint from pages_: canonical pages never retain a 4 KiB snapshot.
+    std::map<std::uint32_t, NativeMemoryLease::CanonicalPage> canonical_pages_;
+    std::vector<std::uint32_t> revoked_;
+    std::size_t released_since_trim_ = 0;
     std::optional<NativeMemoryLease::CanonicalObserverStamp> canonical_observer_stamp_;
     // Direct-mapped history. A collision only delays promotion until the
     // normal writeback threshold. Zero cannot name an eligible page.

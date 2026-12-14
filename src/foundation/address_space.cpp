@@ -2528,16 +2528,22 @@ void AddressSpace::advance_canonical_epoch_locked() const noexcept
 void AddressSpace::note_canonical_page_change_locked(std::uint32_t base) const noexcept
 {
     if (native_canonical_tracked_pages_.contains(base)) {
-        mark_canonical_dirty_group_locked(base);
+        mark_canonical_dirty_locked(base);
         advance_canonical_epoch_locked();
     }
 }
 
-void AddressSpace::mark_canonical_dirty_group_locked(std::uint32_t base) const noexcept
+void AddressSpace::mark_canonical_dirty_locked(std::uint32_t base) const noexcept
 {
-    const auto group = canonical_dirty_group(base);
-    native_canonical_dirty_groups_[group / 64U].fetch_or(
-        std::uint64_t { 1 } << (group % 64U), std::memory_order_relaxed);
+    // Writers can share the memory gate. Each publishes to a distinct slot,
+    // consumed only after the native lease takes that gate exclusively.
+    if (native_canonical_dirty_all_.load(std::memory_order_relaxed))
+        return;
+    const auto index = native_canonical_change_count_.fetch_add(1, std::memory_order_relaxed);
+    if (index < native_canonical_changes_.size())
+        native_canonical_changes_[index] = base;
+    else
+        native_canonical_dirty_all_.store(true, std::memory_order_relaxed);
 }
 
 void AddressSpace::note_canonical_range_change_locked(
@@ -2551,7 +2557,7 @@ void AddressSpace::note_canonical_range_change_locked(
             native_canonical_dirty_all_.store(true, std::memory_order_relaxed);
             break;
         }
-        mark_canonical_dirty_group_locked(static_cast<std::uint32_t>(page));
+        mark_canonical_dirty_locked(static_cast<std::uint32_t>(page));
         page = native_canonical_tracked_pages_.next(page + page_size, end);
     }
     advance_canonical_epoch_locked();

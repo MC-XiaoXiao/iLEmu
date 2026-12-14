@@ -238,8 +238,8 @@ public:
         if (file && !detached_private_file(*file, *page))
             return {};
         if (!page->backing->native_slot()) {
-            auto slot = allocate_canonical_slot();
-            if (!slot)
+            std::shared_ptr<NativeCanonicalSlot> slot;
+            if (!allocate_slots({ &slot, 1 }))
                 return {};
             std::ranges::copy(page->backing->bytes(), slot->bytes().begin());
             auto backing = std::make_shared<GuestPageBacking>(std::move(slot));
@@ -277,44 +277,32 @@ public:
             mapping.permitted = enabled && validate_canonical_page(mapping, file_copy_revision);
     }
 
-    void refresh_unobserved_canonical_pages(std::span<CanonicalPage> pages,
+    std::optional<std::span<const std::uint32_t>> canonical_changes(
         std::optional<CanonicalObserverStamp> previous) override
     {
         const auto current = canonical_observer_stamp();
-        if (!current) {
-            validate_unobserved_canonical_pages(pages);
-            return;
-        }
-
-        // Take the groups under the exclusive memory gate. Concurrent
-        // reservation lookups can set bits while sharing that gate, but no
-        // lookup can race this consumption or the actual RUN.
-        std::array<std::uint64_t, canonical_dirty_words> changed;
-        std::uint64_t any = 0;
-        for (std::size_t i = 0; i < changed.size(); ++i) {
-            auto& word = memory_.native_canonical_dirty_groups_[i];
-            changed[i] = word.load(std::memory_order_relaxed);
-            if (changed[i])
-                word.store(0, std::memory_order_relaxed);
-            any |= changed[i];
-        }
-        const auto all = memory_.native_canonical_dirty_all_.load(std::memory_order_relaxed);
-        if (all)
-            memory_.native_canonical_dirty_all_.store(false, std::memory_order_relaxed);
+        if (!current)
+            return {};
+        const auto count = memory_.native_canonical_change_count_.exchange(0, std::memory_order_relaxed);
+        const auto all = memory_.native_canonical_dirty_all_.exchange(false, std::memory_order_relaxed);
         const auto checked = std::exchange(memory_.native_canonical_checked_epoch_, (*current)[0]);
-        if (all || !any || !previous || (*previous)[0] != checked ||
-            (*previous)[1] != (*current)[1]) {
-            validate_unobserved_canonical_pages(pages);
-            return;
-        }
+        if (all || !count || count > memory_.native_canonical_changes_.size() ||
+            !previous || (*previous)[0] != checked || (*previous)[1] != (*current)[1])
+            return {};
+        auto changes = std::span(memory_.native_canonical_changes_).first(count);
+        std::ranges::sort(changes);
+        return changes.first(static_cast<std::size_t>(std::ranges::unique(changes).begin() - changes.begin()));
+    }
 
-        // Colliding addresses cause extra validation; all other groups keep
-        // their previous results. The runner only reuses an exact stamp once
-        // every denied alias has been unmapped.
-        for (auto& mapping : pages) {
-            const auto group = canonical_dirty_group(mapping.base);
-            if (changed[group / 64U] & (std::uint64_t { 1 } << (group % 64U)))
-                mapping.permitted = validate_canonical_page(mapping, (*current)[1]);
+    void reclaim_canonical_storage() override
+    {
+        for (auto& arena : memory_.native_canonical_arenas_) {
+            if (!arena)
+                continue;
+            if (arena.use_count() == 1)
+                arena.reset();
+            else
+                arena->reclaim();
         }
     }
 
@@ -449,17 +437,18 @@ private:
                !page.backing->shared_vnode_;
     }
 
-    std::shared_ptr<NativeCanonicalSlot> allocate_canonical_slot()
+    std::size_t allocate_slots(std::span<std::shared_ptr<NativeCanonicalSlot>> slots,
+        std::size_t min_count = 1)
     {
         for (auto& arena : memory_.native_canonical_arenas_) {
             if (!arena)
                 arena = NativeCanonicalArena::create();
             if (!arena)
-                break;
-            if (auto slot = arena->allocate())
-                return slot;
+                return 0;
+            if (const auto count = arena->allocate_contiguous(slots, min_count))
+                return count;
         }
-        return {};
+        return 0;
     }
 
     bool canonical_enabled() const noexcept

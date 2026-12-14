@@ -47,29 +47,83 @@ NativeCanonicalArena::~NativeCanonicalArena()
         close(descriptor_);
 }
 
-std::shared_ptr<NativeCanonicalSlot> NativeCanonicalArena::allocate()
+std::size_t NativeCanonicalArena::allocate_contiguous(
+    std::span<std::shared_ptr<NativeCanonicalSlot>> slots,
+    std::size_t min_count)
 {
-    std::size_t index = 0;
+    std::size_t first = 0, count = 0;
     {
         std::lock_guard lock(mutex_);
-        if (occupied_.all())
-            return {};
-        while (index < slot_count && occupied_.test(index))
-            ++index;
-        occupied_.set(index);
+        if (!min_count || slots.size() < min_count || occupied_.all())
+            return 0;
+        for (std::size_t i = 0; i < slot_count && count < slots.size();) {
+            if (occupied_[i]) {
+                ++i;
+                continue;
+            }
+            const auto start = i;
+            while (i < slot_count && !occupied_[i] && i - start < slots.size())
+                ++i;
+            if (i - start > count) {
+                first = start;
+                count = i - start;
+            }
+        }
+        if (count < min_count)
+            return 0;
+        for (std::size_t i = first; i < first + count; ++i) {
+            occupied_.set(i);
+            released_.reset(i);
+        }
     }
-    std::unique_ptr<NativeCanonicalSlot> slot;
+    // Create independent pins outside the lock. A failed shared_ptr allocation
+    // destroys its object, which takes this same lock to release the slot.
+    std::size_t claimed = 0;
     try {
-        slot.reset(new NativeCanonicalSlot(shared_from_this(), index));
+        while (claimed < count) {
+            auto* slot = new NativeCanonicalSlot(shared_from_this(), first + claimed);
+            ++claimed;
+            slots[claimed - 1].reset(slot);
+            new (data_ + slot->offset()) GuestPageBytes {};
+        }
     } catch (...) {
         std::lock_guard lock(mutex_);
-        occupied_.reset(index);
+        for (auto i = first + claimed; i < first + count; ++i)
+            occupied_.reset(i);
         throw;
     }
-    // Reuse an offset only after the backing and every runner mapping pin
-    // released it. Start its C++ byte array lifetime with fresh zero data.
-    new (data_ + slot->offset()) GuestPageBytes {};
-    return std::shared_ptr<NativeCanonicalSlot>(std::move(slot));
+    return count;
+}
+
+void NativeCanonicalArena::reclaim()
+{
+#if defined(__linux__)
+    std::lock_guard lock(mutex_);
+    if (!discard_supported_ || released_.none())
+        return;
+    // Keep short-lived holes available for reuse. An empty arena can discard
+    // its entire high-water mark with one syscall, including scattered holes.
+    if (occupied_.none())
+        released_.set();
+    for (std::size_t i = 0; i < slot_count;) {
+        if (!released_[i]) {
+            ++i;
+            continue;
+        }
+        const auto first = i;
+        while (i < slot_count && released_[i])
+            ++i;
+        if (i - first < 16)
+            continue;
+        if (madvise(data_ + first * guest_memory_page_size,
+                (i - first) * guest_memory_page_size, MADV_REMOVE) != 0) {
+            discard_supported_ = false;
+            return;
+        }
+        for (auto j = first; j < i; ++j)
+            released_.reset(j);
+    }
+#endif
 }
 
 GuestPageBytes& NativeCanonicalSlot::bytes() const noexcept
@@ -81,5 +135,6 @@ NativeCanonicalSlot::~NativeCanonicalSlot()
 {
     std::lock_guard lock(arena_->mutex_);
     arena_->occupied_.reset(index_);
+    arena_->released_.set(index_);
 }
 }

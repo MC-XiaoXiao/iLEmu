@@ -6,6 +6,7 @@
 #include <bitset>
 #include <memory>
 #include <mutex>
+#include <span>
 
 namespace ilemu {
 
@@ -22,7 +23,9 @@ public:
     NativeCanonicalArena(const NativeCanonicalArena&) = delete;
     NativeCanonicalArena& operator=(const NativeCanonicalArena&) = delete;
 
-    std::shared_ptr<NativeCanonicalSlot> allocate();
+    std::size_t allocate_contiguous(std::span<std::shared_ptr<NativeCanonicalSlot>> slots,
+        std::size_t min_count = 1);
+    void reclaim();
 
 private:
     friend class NativeCanonicalSlot;
@@ -32,6 +35,8 @@ private:
     std::byte* data_ = nullptr;
     std::mutex mutex_;
     std::bitset<slot_count> occupied_;
+    std::bitset<slot_count> released_;
+    bool discard_supported_ = true;
 };
 
 class NativeCanonicalSlot final {

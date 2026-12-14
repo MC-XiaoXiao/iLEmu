@@ -761,13 +761,7 @@ private:
     void note_canonical_range_change_locked(std::uint32_t first, std::uint64_t end) const noexcept;
     void invalidate_canonical_validation_locked() const noexcept;
     void advance_canonical_epoch_locked() const noexcept;
-    static constexpr std::size_t canonical_dirty_words = 8;
-    static std::uint32_t canonical_dirty_group(std::uint32_t base) noexcept
-    {
-        const auto page = base / page_size;
-        return (page ^ (page >> 9U) ^ (page >> 18U)) & (canonical_dirty_words * 64U - 1U);
-    }
-    void mark_canonical_dirty_group_locked(std::uint32_t base) const noexcept;
+    void mark_canonical_dirty_locked(std::uint32_t base) const noexcept;
     void note_native_page_change_locked(std::uint32_t base) noexcept;
     void note_native_range_change_locked(std::uint32_t first, std::uint64_t end) noexcept;
     void invalidate_native_mirrors_locked() const noexcept;
@@ -883,8 +877,8 @@ private:
     NativeTrackedPages<page_size> native_canonical_tracked_pages_;
     // Physical reservation lookup can publish under a shared memory lock.
     mutable std::atomic<std::uint64_t> native_canonical_epoch_ { 1 };
-    mutable std::array<std::atomic<std::uint64_t>, canonical_dirty_words>
-        native_canonical_dirty_groups_ {};
+    mutable std::array<std::uint32_t, 128> native_canonical_changes_ {};
+    mutable std::atomic<unsigned> native_canonical_change_count_ {};
     mutable std::atomic<bool> native_canonical_dirty_all_ { true };
     std::uint64_t native_canonical_checked_epoch_ {};
     std::optional<std::uint32_t> native_image_probe_address_;

@@ -66,9 +66,10 @@ public:
 
     // Notify only while the address space owns the memory gate. Bound the
     // change list so notification after a guest write cannot fail allocation.
+    virtual bool has_canonical_page(std::uint32_t) const noexcept { return false; }
     void record_changed_page(std::uint32_t base) noexcept
     {
-        if (full_refresh_ || (changed_count_ != 0 &&
+        if (full_refresh_ || has_canonical_page(base) || (changed_count_ != 0 &&
                 changed_pages_[changed_count_ - 1] == base))
             return;
         if (changed_count_ == changed_pages_.size()) {
@@ -179,13 +180,11 @@ public:
         for (auto& page : pages)
             page.permitted = false;
     }
-    // Recheck already validated aliases using their previous stamp when the
-    // implementation can prove which mappings could have changed.
-    virtual void refresh_unobserved_canonical_pages(std::span<CanonicalPage> pages,
-        std::optional<CanonicalObserverStamp>)
-    {
-        validate_unobserved_canonical_pages(pages);
-    }
+    // Under the exclusive lease, return the exact addresses invalidated since
+    // the previous scan. A missing journal requires a complete validation.
+    virtual std::optional<std::span<const std::uint32_t>> canonical_changes(
+        std::optional<CanonicalObserverStamp>) { return {}; }
+    virtual void reclaim_canonical_storage() {}
     virtual bool is_page_current(std::uint32_t, const NativePage&) const
     {
         return false;
