@@ -320,7 +320,8 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
             }
             case arm::InstructionKind::MultipleTransfer: {
                 auto& memory = *source.data_memory();
-                const auto offset = memory.direct_memory().pc_store_offset;
+                const auto direct = memory.direct_memory();
+                const auto offset = direct.pc_store_offset;
                 if (!inst.load && (inst.registers & 0x8000U) != 0 &&
                     offset != 8 && offset != 12) {
                     result.reason = StopReason::UnsupportedInstruction;
@@ -328,12 +329,16 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 }
                 const auto transfer =
                     arm_memory::prepare_multiple(state, inst, offset);
-                lease.reset();
-                const auto completion =
-                    arm_memory::complete_multiple(state, memory, transfer);
-                if (completion.reason != StopReason::None) {
-                    result.reason = completion.reason;
-                    result.memory_fault = completion.fault;
+                auto completion = page && lease && inst.load
+                    ? arm_memory::try_direct_load_multiple(state, direct, transfer)
+                    : std::nullopt;
+                if (!completion) {
+                    lease.reset();
+                    completion = arm_memory::complete_multiple(state, memory, transfer);
+                }
+                if (completion->reason != StopReason::None) {
+                    result.reason = completion->reason;
+                    result.memory_fault = completion->fault;
                     return result;
                 }
                 break;

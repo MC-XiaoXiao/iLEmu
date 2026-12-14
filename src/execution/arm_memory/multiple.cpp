@@ -22,12 +22,12 @@ MultipleTransfer prepare_multiple(const CpuThreadState& state,
         inst.add ? base + length : base - length,
         state.registers[15] + pc_store_offset, multiple_control(inst) };
 }
-Completion complete_multiple(CpuThreadState& state, MemoryAccess& memory,
-    const MultipleTransfer& transfer, MultipleAlignment alignment)
+template <bool load, typename Access>
+static Completion transfer_words(CpuThreadState& state,
+    const MultipleTransfer& transfer, MultipleAlignment alignment, Access access)
 {
     const auto registers = transfer.control & 0xffffU;
     const auto rn = (transfer.control >> 20U) & 15U;
-    const bool load = (transfer.control & multiple_load) != 0;
     const bool big = (state.cpsr & (1U << 9U)) != 0;
     const auto pc = state.registers[15];
     const auto abort = [&](MemoryFault fault) {
@@ -41,11 +41,10 @@ Completion complete_multiple(CpuThreadState& state, MemoryAccess& memory,
         return abort({ transfer.address, 1U | (load ? 0U : 1U << 11U) });
     auto address = transfer.address;
     std::uint32_t target = pc;
-    for (unsigned reg = 0; reg < 16; ++reg) {
-        if ((registers & (1U << reg)) == 0)
-            continue;
-        if (load) {
-            const auto result = memory.read(address, AccessSize::Word);
+    for (auto pending = registers; pending; pending &= pending - 1U) {
+        const auto reg = static_cast<unsigned>(std::countr_zero(pending));
+        if constexpr (load) {
+            const auto result = access(address);
             if (result.fault)
                 return abort(*result.fault);
             const auto value = endian(result.value, big);
@@ -60,8 +59,7 @@ Completion complete_multiple(CpuThreadState& state, MemoryAccess& memory,
         } else {
             const auto value =
                 reg == 15 ? transfer.pc_value : state.registers[reg];
-            if (const auto fault =
-                    memory.write(address, AccessSize::Word, endian(value, big)))
+            if (const auto fault = access(address, endian(value, big)))
                 return abort(*fault);
         }
         address += 4U;
@@ -74,5 +72,43 @@ Completion complete_multiple(CpuThreadState& state, MemoryAccess& memory,
     } else
         state.registers[15] = pc + ((transfer.control >> 24U) & 7U);
     return { };
+}
+
+Completion complete_multiple(CpuThreadState& state, MemoryAccess& memory,
+    const MultipleTransfer& transfer, MultipleAlignment alignment)
+{
+    if ((transfer.control & multiple_load) != 0)
+        return transfer_words<true>(state, transfer, alignment,
+            [&](std::uint32_t address) { return memory.read(address, AccessSize::Word); });
+    return transfer_words<false>(state, transfer, alignment,
+        [&](std::uint32_t address, std::uint32_t value) {
+            return memory.write(address, AccessSize::Word, value);
+        });
+}
+
+std::optional<Completion> try_direct_load_multiple(CpuThreadState& state,
+    const DirectMemory& memory, const MultipleTransfer& transfer)
+{
+    if constexpr (sizeof(std::uintptr_t) < sizeof(std::uint64_t))
+        return {};
+    const auto registers = transfer.control & 0xffffU;
+    if (!memory.read || (transfer.control & multiple_load) == 0 || !registers ||
+        (transfer.address & 3U) != 0)
+        return {};
+    // Leave cross-page transfers to checked memory so a fault on the second
+    // page still commits exactly the prefix read from the first.
+    const auto bytes = 4U * static_cast<unsigned>(std::popcount(registers));
+    if ((transfer.address & 4095U) + bytes > 4096U)
+        return {};
+    const auto* bias = memory.read[transfer.address >> 12U];
+    if (!bias)
+        return {};
+    return transfer_words<true>(state, transfer, MultipleAlignment::RequireWord,
+        [bias](std::uint32_t address) {
+            const auto* p = reinterpret_cast<const std::uint8_t*>(
+                reinterpret_cast<std::uintptr_t>(bias) + address);
+            return MemoryRead { p[0] | (std::uint32_t { p[1] } << 8U) |
+                (std::uint32_t { p[2] } << 16U) | (std::uint32_t { p[3] } << 24U), {} };
+        });
 }
 }

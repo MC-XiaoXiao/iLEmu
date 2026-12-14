@@ -24,4 +24,7 @@ enum class MultipleAlignment { RequireWord, CheckedMemory };
 Completion complete_multiple(
     CpuThreadState&, MemoryAccess&, const MultipleTransfer&,
     MultipleAlignment = MultipleAlignment::RequireWord);
+// Only use a leased translation if it covers the entire register list.
+std::optional<Completion> try_direct_load_multiple(
+    CpuThreadState&, const DirectMemory&, const MultipleTransfer&);
 }
