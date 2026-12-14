@@ -58,6 +58,12 @@ internal class ScreenUi(val context: Context) {
         text = label; minHeight = dp(48)
         setOnClickListener { action() }
     }
+    fun tonalButton(label: String, action: () -> Unit) = MaterialButton(
+        context, null, R.attr.ilemuTonalButtonStyle
+    ).apply {
+        text = label; minHeight = dp(48)
+        setOnClickListener { action() }
+    }
     fun iconButton(resource: Int, label: String, action: () -> Unit) = MaterialButton(context, null, R.attr.ilemuIconButtonStyle).apply {
         setIconResource(resource); contentDescription = label; tooltipText = label
         setOnClickListener { action() }
@@ -76,11 +82,12 @@ internal class ScreenUi(val context: Context) {
     }
 
     fun section(parent: LinearLayout, label: String): LinearLayout {
+        val isFirst = parent.childCount == 0
         parent.addView(text(label, Type.SECTION).apply {
             ViewCompat.setAccessibilityHeading(this, true)
             setTextColor(MaterialColors.getColor(context, MaterialR.attr.colorPrimary, ink))
         }, LinearLayout.LayoutParams(-1, -2).apply {
-            setMargins(settingsInset, if (parent.childCount == 0) 0 else dp(20), settingsInset, dp(4))
+            setMargins(settingsInset, if (isFirst) dp(4) else dp(20), settingsInset, dp(4))
         })
         return group(parent)
     }
@@ -149,7 +156,7 @@ internal class ScreenUi(val context: Context) {
         parent.addView(heading(title, Type.SUBTITLE))
         if (description.isNotEmpty()) parent.addView(text(description, Type.BODY, true), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
     }
-    fun field(parent: LinearLayout, label: String, view: View) {
+    fun field(parent: LinearLayout, label: String, view: View): View {
         val field = when (view) {
             is TextInputEditText -> TextInputLayout(context).apply {
                 placeholderText = view.hint; view.hint = null
@@ -164,6 +171,7 @@ internal class ScreenUi(val context: Context) {
             topMargin = if (parent.childCount == 0) 0 else dp(12)
             bottomMargin = dp(4)
         })
+        return field
     }
     fun choices() = ChoiceField(context)
     fun edit(hint: String, max: Int) = TextInputEditText(
