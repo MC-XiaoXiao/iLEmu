@@ -146,13 +146,16 @@ namespace {
 
     std::uint32_t catalog_id(const std::filesystem::path& root,
         const std::filesystem::path& path, const struct stat& status,
-        bool follow_symlink, bool is_root, int descriptor = -1)
+        bool follow_symlink, bool is_root, int descriptor = -1,
+        bool check_record = true)
     {
         if (is_root)
             return hfs_root_catalog_id;
-        if (const auto original = numeric_xattr(
-                path, "user.hfsfuse.record.cnid", follow_symlink, descriptor))
-            return *original;
+        if (check_record) {
+            if (const auto original = numeric_xattr(path,
+                    "user.hfsfuse.record.cnid", follow_symlink, descriptor))
+                return *original;
+        }
         if (!S_ISDIR(status.st_mode) && status.st_nlink > 1)
             return path_catalog_id(root, path);
         return inode_catalog_id(status);
@@ -162,6 +165,32 @@ namespace {
     {
         return !relative.empty() && relative != "." &&
                *relative.begin() != "..";
+    }
+
+    // Host-created files and their parents often have no HFS attributes.
+    // Only a complete list can rule them out for this query. A large list
+    // (ERANGE) or any other error falls back to individual lookups.
+    bool lacks_record_attributes(const std::filesystem::path& path,
+        bool follow = true, int descriptor = -1)
+    {
+        std::array<char, 128> names;
+        const auto reader = follow ? ::listxattr : ::llistxattr;
+        const auto size = descriptor >= 0
+            ? ::flistxattr(descriptor, names.data(), names.size())
+            : reader(path.c_str(), names.data(), names.size());
+        if (size < 0 || static_cast<std::size_t>(size) > names.size())
+            return false;
+        // listxattr returns a sequence of NUL-terminated names, not one
+        // string. An empty list is conclusive, a malformed entry is not.
+        std::string_view remaining { names.data(), static_cast<std::size_t>(size) };
+        while (!remaining.empty()) {
+            const auto end = remaining.find('\0');
+            if (end == 0 || end == std::string_view::npos ||
+                remaining.substr(0, end).starts_with("user.hfsfuse.record."))
+                return false;
+            remaining.remove_prefix(end + 1);
+        }
+        return true;
     }
 
     void inherit_identity(const std::filesystem::path& root,
@@ -176,6 +205,8 @@ namespace {
         // so relative roots (including ".") retain their correct spelling.
         while ((!owner || !group) && parent_count != 0U) {
             current = --parent_count == 0U ? root : current.parent_path();
+            if (!owner && !group && lacks_record_attributes(current))
+                continue;
             if (!owner)
                 owner = numeric_xattr(
                     current, "user.hfsfuse.record.owner_id", true);
@@ -438,26 +469,35 @@ std::optional<Metadata> MetadataProvider::query(
                          : S_ISLNK(status.st_mode) ? 5U
                                                    : 1U;
     result.mode = static_cast<std::uint32_t>(status.st_mode);
-    if (needs_common(attribute::common_access_mask))
-        result.mode = numeric_xattr(path, "user.hfsfuse.record.file_mode",
-            follow_symlink, host_descriptor).value_or(result.mode);
+    bool check_record = true;
+    if (needs_common(attribute::common_access_mask)) {
+        if (const auto mode = numeric_xattr(path, "user.hfsfuse.record.file_mode",
+                follow_symlink, host_descriptor)) {
+            result.mode = *mode;
+        } else if (fields == MetadataQueryFields::Stat && !attributes) {
+            check_record = !lacks_record_attributes(
+                path, follow_symlink, host_descriptor);
+        }
+    }
     // An unrequested identity is already resolved for this partial query, so
     // the shared parent walk visits only missing, requested owner/group data.
-    auto owner = needs_common(attribute::common_owner_id)
-        ? numeric_xattr(path, "user.hfsfuse.record.owner_id",
-              follow_symlink, host_descriptor)
-        : std::optional<std::uint32_t> { 0U };
-    auto group = needs_common(attribute::common_group_id)
-        ? numeric_xattr(path, "user.hfsfuse.record.group_id",
-              follow_symlink, host_descriptor)
-        : std::optional<std::uint32_t> { 0U };
+    const auto identity = [&](std::uint32_t mask, const char* name)
+        -> std::optional<std::uint32_t> {
+        if (!needs_common(mask))
+            return 0U;
+        if (!check_record)
+            return std::nullopt;
+        return numeric_xattr(path, name, follow_symlink, host_descriptor);
+    };
+    auto owner = identity(attribute::common_owner_id, "user.hfsfuse.record.owner_id");
+    auto group = identity(attribute::common_group_id, "user.hfsfuse.record.group_id");
     if ((!owner || !group) && is_descendant)
         inherit_identity(normalized_root, normalized_path,
             static_cast<std::size_t>(std::distance(relative.begin(), relative.end())),
             owner, group);
     result.owner = owner.value_or(0);
     result.group = group.value_or(0);
-    if (needs_common(attribute::common_flags))
+    if (check_record && needs_common(attribute::common_flags))
         result.flags = numeric_xattr(path, "user.hfsfuse.record.bsd_flags",
             follow_symlink, host_descriptor).value_or(0);
     result.link_count = static_cast<std::uint32_t>(status.st_nlink);
@@ -465,8 +505,8 @@ std::optional<Metadata> MetadataProvider::query(
     // that identity for ordinary vnodes; only true hard links need the host
     // inode to share one identity across multiple catalog names.
     const auto hardlinked_file = !result.directory && status.st_nlink > 1;
-    result.catalog_id =
-        catalog_id(root_, path, status, follow_symlink, is_root, host_descriptor);
+    result.catalog_id = catalog_id(root_, path, status, follow_symlink,
+        is_root, host_descriptor, check_record);
     result.permanent_id = hardlinked_file
         ? inode_catalog_id(status) : result.catalog_id;
     if (is_root || is_descendant)
@@ -488,7 +528,7 @@ std::optional<Metadata> MetadataProvider::query(
     result.host_modification_time = result.modification_time;
     result.host_change_time = result.change_time;
     result.creation_time = result.change_time;
-    if (needs_common(attribute::common_creation_time))
+    if (check_record && needs_common(attribute::common_creation_time))
         result.creation_time =
             parse_hfs_time(read_xattr(path, "user.hfsfuse.record.date_created",
                                follow_symlink, host_descriptor)
