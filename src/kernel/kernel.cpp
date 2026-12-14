@@ -1937,16 +1937,19 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
     if (pending_mach_sends_.contains(processor)) {
         delivered = complete_pending_mach_send(cpu);
         note_timer_deadline_transition();
-    } else if (pending_mach_receives_.contains(processor) &&
+    } else if (const auto pending = pending_mach_receives_.find(processor);
+        pending != pending_mach_receives_.end() && pending->second.hid_callback_allowed &&
         [&] {
-            auto& receive = pending_mach_receives_.at(processor);
+            auto& receive = pending->second;
             // A register-state replacement can make a parked trap unsafe
             // to replay. Never promote a send/receive RPC into a retry.
-            if (receive.hid_callback_allowed &&
-                !HidEventSystemHle::can_retry_receive(cpu)) {
+            if (!HidEventSystemHle::can_retry_receive(cpu)) {
                 receive.hid_callback_allowed = false;
                 note_timer_deadline_transition();
+                return false;
             }
+            // Only a retryable HID callback can preempt the ordinary receive
+            // below. Check for a committed delivery before invoking it.
             if (!mach_receive_poll_required_locked(receive, shared_state_->clock.now()))
                 return false;
             std::lock_guard mach_lock { shared_state_->mach_mutex };
@@ -1959,8 +1962,7 @@ bool CompatibilityKernel::deliver_pending_event(Cpu& cpu,
         // before a firmware callback can retire or retry its receive boundary.
         note_timer_deadline_transition();
         delivered = true;
-    } else if (const auto parked = pending_mach_receives_.find(processor);
-        parked != pending_mach_receives_.end() && parked->second.hid_callback_allowed &&
+    } else if (pending != pending_mach_receives_.end() && pending->second.hid_callback_allowed &&
         hid_event_system_hle_.prepare_pending_event(
             memory_, cpu, process_.pid, 0x80U) &&
         userland_hle_.dispatch(cpu, process_.pid, 0x80U)) {

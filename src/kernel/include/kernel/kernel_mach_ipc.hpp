@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "kernel/kernel_shared_state.hpp"
@@ -17,7 +18,7 @@
 namespace ilemu::mach_ipc {
 
 struct ReceivedMessage {
-    std::vector<std::byte> bytes;
+    std::span<std::byte> bytes; // Borrows the caller's copyout storage.
     std::uint32_t caller_header_size { };
     std::uint32_t message_id { };
     std::size_t message_size { };
@@ -35,7 +36,7 @@ struct ReceivedMessage {
 // whose address cannot be known until mach_msg() supplies its receive address.
 [[nodiscard]] bool apply_receive_pointer_fixups(
     const KernelSharedState::MachMessage& message,
-    std::uint32_t receive_address, std::vector<std::byte>& received_bytes);
+    std::uint32_t receive_address, std::span<std::byte> received_bytes);
 
 // Allocation-free counterpart used when assigning a message to a waiter.
 [[nodiscard]] std::size_t receive_buffer_size(std::size_t message_size,
@@ -45,7 +46,8 @@ struct ReceivedMessage {
 // format-0 trailer requested through MACH_RCV_TRAILER_ELEMENTS.
 [[nodiscard]] std::optional<ReceivedMessage> prepare_received_message(
     const KernelSharedState::MachMessage& message,
-    std::uint32_t destination_name, std::uint32_t receive_options,
+    std::span<std::byte> storage, std::uint32_t destination_name,
+    std::uint32_t receive_options,
     std::uint32_t sequence_number = 0, std::uint64_t context = 0,
     DarwinVersion version = { });
 

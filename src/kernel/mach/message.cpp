@@ -73,7 +73,6 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
-#include <map>
 #include <span>
 #include <sstream>
 #include <string_view>
@@ -285,11 +284,13 @@ void CompatibilityKernel::dispatch_mach_message(
             return;
         }
     }
-    const bool port_query_request = port_mig::Queries::handles(*message_id);
-    const bool port_notification_request = port_mig::Notifications::handles(*message_id);
-    const bool port_rights_request = port_mig::Rights::handles(*message_id);
-    const bool port_lifecycle_request = port_mig::Lifecycle::handles(*message_id);
-    const bool port_attributes_request = port_mig::Attributes::handles(*message_id);
+    const bool port_request = *message_id >= xnu::mig::mach_port::subsystem_base &&
+        *message_id <= xnu::mig::mach_port::id(xnu::mig::mach_port::Routine::mach_port_unguard);
+    const bool port_query_request = port_request && port_mig::Queries::handles(*message_id);
+    const bool port_notification_request = port_request && port_mig::Notifications::handles(*message_id);
+    const bool port_rights_request = port_request && port_mig::Rights::handles(*message_id);
+    const bool port_lifecycle_request = port_request && port_mig::Lifecycle::handles(*message_id);
+    const bool port_attributes_request = port_request && port_mig::Attributes::handles(*message_id);
     if (port_attributes_request && (pending_mach_receives_.empty() ||
             *message_id == xnu::mig::mach_port::id(
                 xnu::mig::mach_port::Routine::mach_port_get_attributes))) {
@@ -369,7 +370,7 @@ void CompatibilityKernel::dispatch_mach_message(
             return;
         }
     }
-    const bool port_membership_request = port_mig::Membership::handles(*message_id);
+    const bool port_membership_request = port_request && port_mig::Membership::handles(*message_id);
     if (port_membership_request && pending_mach_receives_.empty()) {
         std::optional<port_mig::Membership::SynchronousReply> reply;
         {
@@ -384,7 +385,7 @@ void CompatibilityKernel::dispatch_mach_message(
             return;
         }
     }
-    const bool port_context_request = port_mig::Context::handles(*message_id);
+    const bool port_context_request = port_request && port_mig::Context::handles(*message_id);
     if (port_context_request && pending_mach_receives_.empty()) {
         const std::lock_guard lock { shared_state_->mach_mutex };
         const auto result = port_mig::Context::try_synchronous_locked(memory_,
@@ -410,8 +411,7 @@ void CompatibilityKernel::dispatch_mach_message(
     // voucher preflight off those hot paths, but before the legacy providers
     // and before ordinary IPC commits any destination or reply rights.
     if (wants_send && (*bits & 0x001f0000U) != 0U) {
-        const auto voucher_name = memory_.read32(
-            message_address + darwin::mig_wire::header_voucher_offset);
+        const auto voucher_name = word(darwin::mig_wire::header_voucher_offset);
         std::uint32_t error = darwin::mach_message::send_invalid_data;
         if (voucher_name) {
             const std::lock_guard lock { shared_state_->mach_mutex };
@@ -425,10 +425,14 @@ void CompatibilityKernel::dispatch_mach_message(
             return;
         }
     }
-    if (!separate_receive && !clock_service_request && !host_service_request && !host_information_request &&
-        !task_service_request && !vm_memory_request && !thread_policy_request && !thread_information_request && !port_query_request &&
+    std::optional<std::vector<std::byte>> bytes;
+    const bool guarded_request = port_request && port_mig::Guarded::handles(*message_id);
+    if (!separate_receive && !clock_service_request && !host_service_request &&
+        !host_information_request && !task_service_request && !vm_memory_request &&
+        !thread_policy_request && !thread_information_request && !port_query_request &&
         !port_notification_request && !port_lifecycle_request && !port_rights_request &&
-        !port_mig::Guarded::handles(*message_id) && !port_attributes_request && !port_membership_request && !port_context_request && !task_information_request) {
+        !guarded_request && !port_attributes_request && !port_membership_request &&
+        !port_context_request && !task_information_request) {
         const auto is_bootstrap_port = [&] {
             std::lock_guard lock { shared_state_->mach_mutex };
             const auto task = mach_task_identity::control_port_locked(*shared_state_, process_);
@@ -438,13 +442,12 @@ void CompatibilityKernel::dispatch_mach_message(
         };
         const MachMessageRequest request { message_address, *bits, *remote_port,
             *local_port, *message_id };
-        const auto kernel_destination = [&] {
-            if (!wants_send) return false;
+        const auto resolution = [&] {
             const std::lock_guard lock { shared_state_->mach_mutex };
-            return mach_transport::KernelDestination::matches_locked(
+            return mach_transport::KernelDestination::classify_locked(
                 *shared_state_, process_.pid, request.remote_port, request.bits);
         }();
-        if (kernel_destination && (dispatch_mach_host_message(cpu, request) ||
+        if (resolution.kernel_owned && (dispatch_mach_host_message(cpu, request) ||
             dispatch_mach_host_special_port_message(cpu, request) ||
             dispatch_mach_voucher_message(cpu, request) ||
             dispatch_mach_processor_message(cpu, request) ||
@@ -479,9 +482,9 @@ void CompatibilityKernel::dispatch_mach_message(
             const auto available = valid_log_shape ? count : 0U;
             std::string message;
             if (available != 0) {
-                if (const auto bytes = memory_.read_bytes(
+                if (const auto log_bytes = memory_.read_bytes(
                         message_address + arguments[3].request_offset, available)) {
-                    for (const auto byte : *bytes) {
+                    for (const auto byte : *log_bytes) {
                         const auto character = std::to_integer<unsigned char>(byte);
                         if (character == 0)
                             break;
@@ -572,7 +575,10 @@ void CompatibilityKernel::dispatch_mach_message(
                 registers[2], registers[3], *remote_port, *local_port,
                 IOKitMachCallSite { registers[15], registers[14], registers[7] },
                 surface_store_.get(),
-                iokit_method_hle_.current(cpu.processor_id()))) {
+                iokit_method_hle_.current(cpu.processor_id()),
+                // A kernel handler may have changed the namespace. Ordinary
+                // IOKit requests can use the same lookup as classification.
+                resolution.kernel_owned ? std::nullopt : resolution.object)) {
             // A flattened UIKit client may establish its display timing after its
             // event route, with no LayerKit context to provide another callback.
             // The common readiness helper validates process identity, launch
@@ -710,9 +716,11 @@ void CompatibilityKernel::dispatch_mach_message(
         if (wants_send && local_port && *local_port != xnu::ipc::null_name &&
             registers[2] >= darwin::mig_wire::message_header_size &&
             registers[2] <= 64U * 1024U &&
-            registers[3] >= darwin::mig_wire::simple_reply_payload_base) {
-            if (const auto bytes = memory_.read_bytes(message_address, registers[2]);
-                bytes) {
+            registers[3] >= darwin::mig_wire::simple_reply_payload_base &&
+            celestial_volume_protocol::observation(*message_id) ==
+                celestial_volume_protocol::Observation::SourceProperty) {
+            bytes = memory_.read_bytes(message_address, registers[2]);
+            if (bytes) {
                 const auto property = celestial_volume_protocol::
                     decode_source_float_property_request(*message_id, *bytes);
                 if (property && !property->source && property->property == "rate" &&
@@ -759,18 +767,21 @@ void CompatibilityKernel::dispatch_mach_message(
         }
     }
     if (wants_send && registers[2] >= 24 && registers[2] <= 64U * 1024U) {
-        auto bytes = memory_.read_bytes(message_address, registers[2]);
+        if (!bytes) {
+            if (have_header && registers[2] == header.size())
+                bytes.emplace(header.begin(), header.end());
+            else
+                bytes = memory_.read_bytes(message_address, registers[2]);
+        }
         if (!bytes) {
             registers[0] = darwin::mach_message::send_invalid_data;
             return;
         }
         std::uint32_t remote_object = 0;
         const auto caller_header_size =
-            memory_
-                .read32(message_address + darwin::mig_wire::header_size_offset)
-                .value_or(0);
+            read_little_word(*bytes, darwin::mig_wire::header_size_offset);
         bool routable = false;
-        if (bytes && mach_ipc::normalize_send_header(*bytes, registers[2], *bits)) {
+        if (mach_ipc::normalize_send_header(*bytes, registers[2], *bits)) {
             const auto descriptor_table = mach_transport::preflight_copyin_descriptors(*bytes);
             const auto& descriptors = descriptor_table.descriptors;
             std::unique_lock mach_lock { shared_state_->mach_mutex };
@@ -831,17 +842,16 @@ void CompatibilityKernel::dispatch_mach_message(
             // a receive right may be temporarily in transit.
             routable =
                 destination_object &&
-                (shared_state_->mach_port_objects.contains(remote_object) ||
+                (destination_port ||
                     shared_state_->mach_port_set_links_by_member.contains(
                         remote_object));
-            const auto immediate_send_timeout = [&] {
+            const auto immediate_send_timeout = [&](const auto& port) {
                 if (!routable || destination_right == xnu::ipc::Right::SendOnce ||
                     (registers[1] & darwin::mach_message::option_send_timeout) == 0 ||
                     registers[5] != 0)
                     return false;
-                const auto port = shared_state_->mach_port_objects.lookup(remote_object);
-                const auto depth = shared_state_->mach_message_count_locked(remote_object);
-                return port && depth >= port->queue_limit;
+                return port && shared_state_->mach_message_count_locked(remote_object) >=
+                                   port->queue_limit;
             };
             const auto arm_send_possible = [&] {
                 if ((registers[1] & darwin::mach_message::option_send_notify) == 0U)
@@ -860,8 +870,8 @@ void CompatibilityKernel::dispatch_mach_message(
             const auto simple_copy_send =
                 *bits == darwin::mig_wire::disposition_copy_send &&
                 *local_port == xnu::ipc::null_name &&
-                read_little_word(*bytes, darwin::mig_wire::header_voucher_offset) == 0U;
-            if (simple_copy_send && immediate_send_timeout()) {
+                voucher_name == 0U;
+            if (simple_copy_send && immediate_send_timeout(destination_port)) {
                 // Admission just validated the live destination under mach_mutex.
                 const auto name = shared_state_->mach_namespaces.copyout(
                     process_.pid, remote_object, xnu::ipc::type_mask(xnu::ipc::Right::Send));
@@ -893,11 +903,7 @@ void CompatibilityKernel::dispatch_mach_message(
                 const mach_transport::PortCopyin copyin {
                     *shared_state_, process_.pid };
 
-                const auto reply_name =
-                    memory_
-                        .read32(message_address +
-                                darwin::mig_wire::header_local_port_offset)
-                        .value_or(0);
+                const auto reply_name = *local_port;
                 // NULL and DEAD are literal header values, not namespace
                 // lookups (ipc_kmsg_copyin_header's no-reply branch).
                 if (reply_name != xnu::ipc::null_name &&
@@ -931,9 +937,24 @@ void CompatibilityKernel::dispatch_mach_message(
                 // Destination and reply copyin is atomic. Body rights are
                 // deliberately excluded: native copyin consumes them in order.
                 if (routable) {
-                    std::map<std::pair<std::uint32_t, std::uint32_t>,
-                        std::uint32_t>
-                        moved_references;
+                    // At most one MOVE per header slot, including dead names.
+                    // Coalesce aliases before consuming any sender references.
+                    struct Move {
+                        std::uint32_t name;
+                        xnu::ipc::Right source;
+                        std::uint32_t count;
+                    };
+                    std::array<Move, 3> moves;
+                    std::size_t used = 0;
+                    const auto add_move = [&](std::uint32_t name, xnu::ipc::Right source) {
+                        for (auto& move : std::span(moves).first(used)) {
+                            if (move.name == name && move.source == source) {
+                                ++move.count;
+                                return;
+                            }
+                        }
+                        moves[used++] = { name, source, 1U };
+                    };
                     const auto count_move = [&](std::uint32_t name,
                                                 std::uint32_t disposition) {
                         if (disposition != 16U && disposition != 17U &&
@@ -944,8 +965,7 @@ void CompatibilityKernel::dispatch_mach_message(
                             source_right_for_disposition(disposition);
                         if (!source)
                             return false;
-                        ++moved_references[{
-                            name, static_cast<std::uint32_t>(*source) }];
+                        add_move(name, *source);
                         return true;
                     };
                     if (reply_object &&
@@ -959,9 +979,7 @@ void CompatibilityKernel::dispatch_mach_message(
                     for (const auto& transfer : dead_transfers) {
                         if (transfer.disposition == 17U ||
                             transfer.disposition == 18U) {
-                            ++moved_references[{ transfer.sender_name,
-                                static_cast<std::uint32_t>(
-                                    xnu::ipc::Right::DeadName) }];
+                            add_move(transfer.sender_name, xnu::ipc::Right::DeadName);
                         }
                     }
                     const auto destination_move_disposition = *bits & 0xffU;
@@ -973,12 +991,10 @@ void CompatibilityKernel::dispatch_mach_message(
                         routable = false;
                     }
                     if (routable) {
-                        for (const auto& [key, count] : moved_references) {
-                            const auto source =
-                                static_cast<xnu::ipc::Right>(key.second);
+                        for (const auto& [name, source, count] : std::span(moves).first(used)) {
                             const auto entry =
                                 shared_state_->mach_namespaces.lookup(
-                                    process_.pid, key.first);
+                                    process_.pid, name);
                             if (!entry || (entry->type & xnu::ipc::type_mask(
                                                              source)) == 0) {
                                 routable = false;
@@ -1218,8 +1234,10 @@ void CompatibilityKernel::dispatch_mach_message(
                             registers[0] = darwin::mach::success;
                         return;
                     }
-                    // Simple COPY_SEND cannot change the queue during copyin.
-                    if (!simple_copy_send && immediate_send_timeout()) {
+                    // Simple copyin cannot change the destination under this lock.
+                    const auto send_destination = simple_copy_send ? destination_port :
+                        shared_state_->mach_port_objects.lookup(remote_object);
+                    if (!simple_copy_send && immediate_send_timeout(send_destination)) {
                         cleanup.commit();
                         mach_transport::PseudoCopyout copyout {
                             *shared_state_, memory_, process_.pid };
@@ -1236,10 +1254,7 @@ void CompatibilityKernel::dispatch_mach_message(
                     queued.qos = mach_transport::copyin_message_qos(
                         *shared_state_, queued, registers[1], registers[6]);
                     mach_transport::copyin_message_importance(
-                        *shared_state_, process_, queued, registers[1]);
-                    // Simple copyin cannot change the destination under this lock.
-                    const auto send_destination = simple_copy_send ? destination_port :
-                        shared_state_->mach_port_objects.lookup(remote_object);
+                        *shared_state_, process_, queued, registers[1], send_destination);
                     if (send_destination && !kernel_service && !clock_service &&
                         *destination_right != xnu::ipc::Right::SendOnce &&
                         shared_state_->mach_message_count_locked(remote_object) >=

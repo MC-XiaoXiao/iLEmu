@@ -11,6 +11,7 @@
 #include "kernel/kernel_mach_ipc.hpp"
 #include "mach/mig_wire_abi.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -18,7 +19,7 @@ namespace ilemu::mach_ipc {
 namespace {
 
     std::uint32_t read_word(
-        const std::vector<std::byte>& bytes, std::size_t offset)
+        std::span<const std::byte> bytes, std::size_t offset)
     {
         std::uint32_t value = 0;
         for (std::size_t byte = 0; byte < 4; ++byte) {
@@ -29,7 +30,7 @@ namespace {
     }
 
     void write_word(
-        std::vector<std::byte>& bytes, std::size_t offset, std::uint32_t value)
+        std::span<std::byte> bytes, std::size_t offset, std::uint32_t value)
     {
         for (std::size_t byte = 0; byte < 4; ++byte) {
             bytes[offset + byte] = static_cast<std::byte>(value >> (byte * 8U));
@@ -73,7 +74,7 @@ bool normalize_send_header(std::vector<std::byte>& bytes, std::size_t send_size,
 }
 
 bool apply_receive_pointer_fixups(const KernelSharedState::MachMessage& message,
-    std::uint32_t receive_address, std::vector<std::byte>& received_bytes)
+    std::uint32_t receive_address, std::span<std::byte> received_bytes)
 {
     for (const auto& fixup : message.receive_pointer_fixups) {
         const auto value_end = static_cast<std::uint64_t>(fixup.value_offset) +
@@ -101,7 +102,8 @@ std::size_t receive_buffer_size(std::size_t message_size,
 
 std::optional<ReceivedMessage> prepare_received_message(
     const KernelSharedState::MachMessage& message,
-    std::uint32_t destination_name, std::uint32_t receive_options,
+    std::span<std::byte> storage, std::uint32_t destination_name,
+    std::uint32_t receive_options,
     std::uint32_t sequence_number, std::uint64_t context, DarwinVersion version)
 {
     if (message.bytes.size() < darwin::mig_wire::message_header_size) {
@@ -112,10 +114,12 @@ std::optional<ReceivedMessage> prepare_received_message(
     result.message_size = message.bytes.size();
     result.trailer_size = requested_trailer_size(receive_options, version);
     const auto aligned_size = (result.message_size + 3U) & ~std::size_t { 3U };
-    result.bytes.reserve(aligned_size + result.trailer_size);
-    result.bytes.insert(
-        result.bytes.end(), message.bytes.begin(), message.bytes.end());
-    result.bytes.resize(aligned_size + result.trailer_size, std::byte { 0 });
+    const auto size = aligned_size + result.trailer_size;
+    if (storage.size() < size)
+        return std::nullopt;
+    result.bytes = storage.first(size);
+    std::ranges::copy(message.bytes, result.bytes.begin());
+    std::ranges::fill(result.bytes.subspan(result.message_size), std::byte { });
 
     const auto send_bits =
         read_word(result.bytes, darwin::mig_wire::header_bits_offset);

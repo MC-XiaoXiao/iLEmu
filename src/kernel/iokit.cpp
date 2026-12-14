@@ -1121,14 +1121,21 @@ std::optional<std::uint32_t> handle_iokit_mach_request(AddressSpace& memory,
     std::uint32_t send_size, std::uint32_t receive_size,
     std::uint32_t remote_port, std::uint32_t local_port,
     IOKitMachCallSite call_site, SurfaceStore* surfaces,
-    IOKitMethodHle::Call* native_call)
+    IOKitMethodHle::Call* native_call, std::optional<std::uint32_t> resolved_object)
 {
-    std::uint32_t remote_object = 0;
-    {
+    // Include private extensions beyond the generated device.defs table.
+    // Keep the unhandled-object trace when explicitly requested.
+    constexpr auto last = static_cast<std::uint32_t>(
+        iokit_abi::Message::ServiceGetMatchingServiceAfterVariableOutput);
+    if ((message_id < device_mig::subsystem_base || message_id > last) &&
+        !output.enabled("[iokit]"))
+        return std::nullopt;
+
+    if (!resolved_object) {
         std::lock_guard mach_lock { shared_state.mach_mutex };
-        remote_object =
-            resolve_task_name_locked(shared_state, process.pid, remote_port);
+        resolved_object = resolve_task_name_locked(shared_state, process.pid, remote_port);
     }
+    const auto remote_object = *resolved_object;
     if (remote_object == xnu::ipc::null_name) {
         if (message_id == static_cast<std::uint32_t>(
                               iokit_abi::Message::ConnectSetNotificationPort) ||

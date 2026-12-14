@@ -12,6 +12,7 @@ if(ANDROID)
     # Takes the path to a compatible ARMv7 helper on the device.
     add_vm_check(vm_runner_check iLEmu::native_a32)
 else()
+    add_vm_check(mach_ipc_check "iLEmu::core;iLEmu::media")
     # The file page cache calls back into the foundation path resolver.
     add_vm_check(vm_session_check "$<LINK_GROUP:RESCAN,iLEmu::foundation,iLEmu::foundation_memory>")
 endif()
