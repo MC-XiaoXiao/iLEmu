@@ -2582,9 +2582,11 @@ void EmulatorSession::run()
         const auto activity_generation = polled_host_activity_generation;
         if (delay <= std::chrono::nanoseconds::zero())
             return;
-        // A headless host can cancel without publishing a display or FIFO
-        // event. Keep that stop visible while all native guests are blocked.
-        if (native_a32 && !display_presenter) {
+        // A headless host can cancel without a display or FIFO event.
+        // With no adapter the delay may also be nanoseconds::max(), which
+        // would overflow a relative condition-variable wait.
+        if (!display_presenter &&
+            (native_a32 || !live_control || live_control->closed())) {
             delay = std::min(delay,
                 std::chrono::nanoseconds { NativeProcessRuntime::headless_stop_poll });
         }
