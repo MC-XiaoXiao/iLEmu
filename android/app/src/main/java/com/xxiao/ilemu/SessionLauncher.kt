@@ -5,12 +5,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
 import com.xxiao.ilemu.containers.*
 
 /** Owns permission and process-wide session reservation, independent of screen layout. */
-internal class SessionLauncher(private val activity: AppCompatActivity) {
+internal class SessionLauncher(private val activity: ComponentActivity) {
     private var pendingArguments: Array<String>? = null
     private var pendingId: String? = null
     private val permission = activity.registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {

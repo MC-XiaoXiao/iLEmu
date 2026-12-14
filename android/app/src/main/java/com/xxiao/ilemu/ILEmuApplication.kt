@@ -17,7 +17,7 @@ class ILEmuApplication : Application() {
         val settings = AppSettings(this)
         settings.applyAppearance()
         val colors = DynamicColorsOptions.Builder()
-            .setPrecondition { _, _ -> settings.followSystemColors }
+            .setPrecondition { activity, _ -> activity !is MainActivity && settings.followSystemColors }
             .build()
         DynamicColors.applyToActivitiesIfAvailable(this, colors)
     }
