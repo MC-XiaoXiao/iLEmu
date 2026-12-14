@@ -1,5 +1,6 @@
 package com.xxiao.ilemu
 
+import android.content.res.ColorStateList
 import android.os.Bundle
 import android.text.TextUtils
 import android.util.TypedValue
@@ -8,13 +9,16 @@ import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import com.google.android.material.R as MaterialR
 import com.google.android.material.checkbox.MaterialCheckBox
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.xxiao.ilemu.databinding.ActivityFirmwareManagerBinding
 import com.xxiao.ilemu.firmware.DownloadedFirmware
@@ -27,7 +31,8 @@ import java.util.concurrent.Executors
 class FirmwareManagerActivity : AppCompatActivity() {
     private lateinit var binding: ActivityFirmwareManagerBinding
     private lateinit var ui: ScreenUi
-    private lateinit var action: MenuItem
+    private lateinit var selectAllAction: MenuItem
+    private lateinit var manageAction: MenuItem
     private val rowBackground by lazy {
         val value = TypedValue()
         theme.resolveAttribute(android.R.attr.selectableItemBackground, value, true)
@@ -38,7 +43,7 @@ class FirmwareManagerActivity : AppCompatActivity() {
     private var items = emptyList<DownloadedFirmware>()
     private var managing = false
     private var deleting = false
-    private val selectedPaths = mutableSetOf<String>()
+    private val selectedIds = mutableSetOf<String>()
     private val checks = mutableMapOf<String, MaterialCheckBox>()
     private var bottomInset = 0
 
@@ -51,17 +56,31 @@ class FirmwareManagerActivity : AppCompatActivity() {
         ui = ScreenUi(this)
         ui.systemBars(this)
         managing = savedInstanceState?.getBoolean("managing") == true
-        selectedPaths.addAll(savedInstanceState?.getStringArrayList("selectedPaths").orEmpty())
+        selectedIds.addAll(savedInstanceState?.getStringArrayList("selectedIds").orEmpty())
 
         binding.firmwareToolbar.apply {
             setNavigationIconTint(ui.ink)
             setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
-            action = menu.add("全选").apply {
+            manageAction = menu.add("批量选择").apply {
+                icon = ContextCompat.getDrawable(this@FirmwareManagerActivity, R.drawable.ic_checklist)?.mutate()?.apply {
+                    setTint(ui.ink)
+                }
+                contentDescription = "批量选择"
+                tooltipText = "批量选择"
+                setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                setOnMenuItemClickListener {
+                    managing = true
+                    selectedIds.clear()
+                    renderRows()
+                    true
+                }
+            }
+            selectAllAction = menu.add("全选").apply {
                 setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                 setOnMenuItemClickListener {
                     val available = items.filterNot { it.busy }
-                    if (selectedPaths.size == available.size) selectedPaths.clear()
-                    else available.mapTo(selectedPaths) { it.relativePath }
+                    if (selectedIds.size == available.size) selectedIds.clear()
+                    else available.mapTo(selectedIds) { it.id }
                     updateSelection()
                     true
                 }
@@ -73,7 +92,7 @@ class FirmwareManagerActivity : AppCompatActivity() {
                     deleting -> toast("正在删除，请稍候")
                     managing -> {
                         managing = false
-                        selectedPaths.clear()
+                        selectedIds.clear()
                         renderRows()
                     }
                     else -> finish()
@@ -111,11 +130,14 @@ class FirmwareManagerActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isDestroyed || deleting) return@runOnUiThread
                 items = loaded
-                binding.firmwarePath.text = directory
-                binding.firmwareSummary.text = if (items.isEmpty()) "暂无已下载固件"
-                    else "共 ${items.size} 个固件 (${formatSize(items.sumOf { it.sizeBytes })})"
-                val available = items.filterNot { it.busy }.map { it.relativePath }
-                selectedPaths.retainAll(available.toSet())
+                binding.firmwarePath.text = "存放目录：$directory"
+                binding.firmwareSummary.text = if (items.isEmpty()) {
+                    "暂无已下载固件"
+                } else {
+                    "共 ${items.size} 个固件（${formatSize(items.sumOf { it.sizeBytes })}）"
+                }
+                val available = items.filterNot { it.busy }.map { it.id }
+                selectedIds.retainAll(available.toSet())
                 if (available.isEmpty()) managing = false
                 renderRows()
             }
@@ -124,26 +146,28 @@ class FirmwareManagerActivity : AppCompatActivity() {
 
     private fun enterManagement(item: DownloadedFirmware) {
         managing = true
-        selectedPaths.add(item.relativePath)
+        selectedIds.add(item.id)
         renderRows()
     }
 
-    private fun selectedItems() = items.filter { it.relativePath in selectedPaths }
+    private fun selectedItems() = items.filter { it.id in selectedIds }
 
     private fun updateSelection() {
-        val count = selectedPaths.size
+        val count = selectedIds.size
         val available = items.count { !it.busy }
         binding.firmwareToolbar.apply {
             title = if (managing) "已选 $count 项" else "固件管理"
             setNavigationIcon(if (managing) R.drawable.ic_close else R.drawable.ic_back)
             navigationContentDescription = if (managing) "退出管理" else "返回"
         }
-        action.isVisible = managing && available > 0
-        action.isEnabled = !deleting
-        action.title = if (count == available) "取消全选" else "全选"
-        checks.forEach { (key, box) -> box.isChecked = key in selectedPaths }
+        manageAction.isVisible = !managing && available > 0
+        manageAction.isEnabled = !deleting
+        selectAllAction.isVisible = managing && available > 0
+        selectAllAction.isEnabled = !deleting
+        selectAllAction.title = if (count == available) "取消全选" else "全选"
+        checks.forEach { (key, box) -> box.isChecked = key in selectedIds }
         binding.selectionBar.isVisible = managing
-        binding.selectionSummary.text = "已选 $count 项 (${formatSize(selectedItems().sumOf { it.sizeBytes })})"
+        binding.selectionSummary.text = "已选 $count 项（${formatSize(selectedItems().sumOf { it.sizeBytes })}）"
         binding.deleteSelected.isEnabled = count > 0 && !deleting
         updateClearance()
     }
@@ -159,10 +183,12 @@ class FirmwareManagerActivity : AppCompatActivity() {
 
     private fun addRow(item: DownloadedFirmware) {
         val enabled = !item.busy && !deleting
+        val errorColor = MaterialColors.getColor(this, androidx.appcompat.R.attr.colorError, 0xffba1a1a.toInt())
+        val primaryColor = MaterialColors.getColor(this, androidx.appcompat.R.attr.colorPrimary, ui.ink)
         val row = ui.row().apply {
             minimumHeight = ui.dp(64)
             setBackgroundResource(rowBackground)
-            setPaddingRelative(ui.settingsInset, ui.dp(12), ui.dp(if (managing) 16 else 12), ui.dp(12))
+            setPaddingRelative(ui.settingsInset, ui.dp(14), ui.dp(if (managing) 16 else 12), ui.dp(14))
         }
         val details = ui.column()
         details.addView(ui.text(item.filename).apply {
@@ -171,14 +197,23 @@ class FirmwareManagerActivity : AppCompatActivity() {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.MIDDLE
         })
+        details.addView(
+            ui.text(formatSize(item.sizeBytes), Type.BODY, true),
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = ui.dp(2) }
+        )
         val status = when {
-            item.partial && item.busy -> "（未完成下载，使用中）"
-            item.partial -> "（未完成下载）"
-            item.busy -> "（使用中）"
-            else -> ""
+            item.partial && item.busy -> "下载中" to primaryColor
+            item.busy -> "使用中" to primaryColor
+            item.partial -> "未完成下载" to ui.muted
+            else -> null
         }
-        details.addView(ui.text(formatSize(item.sizeBytes) + status, Type.BODY, true),
-            LinearLayout.LayoutParams(-1, -2).apply { topMargin = ui.dp(2) })
+        if (status != null) {
+            details.addView(
+                ui.text(status.first, Type.CAPTION).apply { setTextColor(status.second) },
+                LinearLayout.LayoutParams(-1, -2).apply { topMargin = ui.dp(2) }
+            )
+        }
+
         row.addView(details, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = ui.dp(12) })
         if (managing) {
             val box = MaterialCheckBox(this).apply {
@@ -186,14 +221,15 @@ class FirmwareManagerActivity : AppCompatActivity() {
                 isClickable = false
                 isFocusable = false
             }
-            checks[item.relativePath] = box
+            checks[item.id] = box
             row.addView(box)
             if (enabled) row.setOnClickListener {
-                if (!selectedPaths.add(item.relativePath)) selectedPaths.remove(item.relativePath)
+                if (!selectedIds.add(item.id)) selectedIds.remove(item.id)
                 updateSelection()
             }
         } else {
             row.addView(ui.iconButton(R.drawable.ic_delete, "删除 ${item.filename}") { confirmDelete(listOf(item)) }.apply {
+                iconTint = ColorStateList.valueOf(errorColor)
                 isEnabled = enabled
                 if (!enabled) alpha = 0.3f
             })
@@ -207,23 +243,20 @@ class FirmwareManagerActivity : AppCompatActivity() {
         val size = formatSize(targets.sumOf { it.sizeBytes })
         val single = targets.singleOrNull()
         val message = if (single != null) {
-            val impact = when {
-                !single.hasContainer -> "此文件未关联容器。"
-                single.containerReady -> "容器已就绪，删除固件包不影响运行。"
-                else -> "容器尚未就绪，删除后需重新下载固件。"
-            }
-            "${single.filename} ($size)\n\n$impact"
+            "将删除 ${single.filename}，释放 $size。"
         } else {
-            val impact = if (targets.any { it.hasContainer && !it.containerReady })
-                "尚未就绪的容器需重新下载固件。" else "不影响已就绪容器的运行。"
-            "将释放 $size。$impact"
+            "将删除所选 ${targets.size} 个固件文件，共释放 $size。"
         }
+        val errorColor = MaterialColors.getColor(this, androidx.appcompat.R.attr.colorError, 0xffba1a1a.toInt())
         MaterialAlertDialogBuilder(this)
-            .setTitle(if (single != null) "删除固件？" else "删除所选的 ${targets.size} 个固件？")
+            .setTitle(if (single != null) "删除固件？" else "删除 ${targets.size} 个固件？")
             .setMessage(message)
             .setNegativeButton("取消", null)
             .setPositiveButton("删除") { _, _ -> delete(targets) }
             .show()
+            .also { dialog ->
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(errorColor)
+            }
     }
 
     private fun delete(targets: List<DownloadedFirmware>) {
@@ -247,7 +280,7 @@ class FirmwareManagerActivity : AppCompatActivity() {
                 if (isDestroyed) return@runOnUiThread
                 deleting = false
                 managing = false
-                selectedPaths.clear()
+                selectedIds.clear()
                 toast(if (error == null) "已删除 $removed 个固件，释放 ${formatSize(bytes)}"
                     else "已删除 $removed 个，${targets.size - removed} 个失败：$error")
                 reload()
@@ -259,7 +292,7 @@ class FirmwareManagerActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("managing", managing)
-        outState.putStringArrayList("selectedPaths", ArrayList(selectedPaths))
+        outState.putStringArrayList("selectedIds", ArrayList(selectedIds))
         super.onSaveInstanceState(outState)
     }
 

@@ -17,7 +17,7 @@ internal class FirmwarePreparation(context: Context) {
     private val context = context.applicationContext
     private val repository = ContainerRepository(context)
 
-    fun prepare(container: Container, archive: File, canceled: () -> Boolean, progress: (String) -> Unit) {
+    fun prepare(container: Container, archive: File, canceled: () -> Boolean, progress: (String, Int?) -> Unit) {
         ZipFile(archive).use { zip ->
             val entry = zip.getEntry("BuildManifest.plist") ?: zip.getEntry("Restore.plist") ?: error("IPSW 缺少固件 plist")
             val manifest = FirmwareMetadata.document(zip.getInputStream(entry))
@@ -30,13 +30,21 @@ internal class FirmwarePreparation(context: Context) {
     }
 
     fun recoverLogo(container: Container) {
-        ZipFile(File(repository.home(container), "firmware.ipsw")).use { zip ->
-            val entry = zip.getEntry("BuildManifest.plist") ?: zip.getEntry("Restore.plist") ?: error("IPSW 缺少固件 plist")
-            val manifest = FirmwareMetadata.document(zip.getInputStream(entry))
-            val identity = FirmwareMetadata.identity(manifest)
-            require(identity.accepts(container.device) && identity.build == container.build) { "固件与容器不符" }
-            installArchiveLogo(container, manifest, zip)
-            check(ContainerLogo(repository.home(container)).firmware.isFile) { "未能提取固件 Logo，请检查网络或固件格式" }
+        val archive = DownloadedFirmwareStore(context).firmwareFile(container)?.takeIf { it.isFile }
+            ?: error("未找到已下载的固件文件")
+        val lockName = archive.name
+        check(DownloadedFirmwareStore.reserve(lockName)) { "固件文件正在使用中，请稍候" }
+        try {
+            ZipFile(archive).use { zip ->
+                val entry = zip.getEntry("BuildManifest.plist") ?: zip.getEntry("Restore.plist") ?: error("IPSW 缺少固件 plist")
+                val manifest = FirmwareMetadata.document(zip.getInputStream(entry))
+                val identity = FirmwareMetadata.identity(manifest)
+                require(identity.accepts(container.device) && identity.build == container.build) { "固件与容器不符" }
+                installArchiveLogo(container, manifest, zip)
+                check(ContainerLogo(repository.home(container), archive).firmware.isFile) { "未能提取固件 Logo，请检查网络或固件格式" }
+            }
+        } finally {
+            DownloadedFirmwareStore.release(lockName)
         }
     }
 
@@ -62,7 +70,7 @@ internal class FirmwarePreparation(context: Context) {
     }
 
     fun prepareImage(container: Container, manifest: JSONObject, size: Long, open: () -> InputStream,
-        canceled: () -> Boolean = { false }, progress: (String) -> Unit = {}, installLogo: () -> Unit) {
+        canceled: () -> Boolean = { false }, progress: (String, Int?) -> Unit = { _, _ -> }, installLogo: () -> Unit) {
         val identity = FirmwareMetadata.identity(manifest)
         require(identity.accepts(container.device)) { "固件目标设备与容器不符" }
         val work = File(repository.home(container), "preparation")
@@ -70,9 +78,11 @@ internal class FirmwarePreparation(context: Context) {
         check(work.mkdirs())
         val tool = FirmwareTools(context, work, canceled)
         try {
-            progress("提取系统镜像")
+            progress("提取系统镜像", if (size > 0) 0 else null)
             val source = File(work, "system.dmg")
             require(size >= 0 && work.usableSpace > size + RESERVE) { "系统镜像所需空间不足" }
+            var written = 0L
+            var lastCopyPercent = -1
             open().use { input -> source.outputStream().use { output ->
                 val buffer = ByteArray(256 * 1024)
                 while (true) {
@@ -81,40 +91,66 @@ internal class FirmwarePreparation(context: Context) {
                     if (count < 0) break
                     check(work.usableSpace > count + RESERVE) { "存储空间不足" }
                     output.write(buffer, 0, count)
+                    written += count
+                    if (size > 0) {
+                        val percent = ((written * 100L) / size).toInt().coerceIn(0, 100)
+                        if (percent != lastCopyPercent) {
+                            lastCopyPercent = percent
+                            progress("提取系统镜像", percent)
+                        }
+                    }
                 }
             } }
             var decoded = source
             if (signature(source, 0, 8) == "encrcdsa" || signature(source, (source.length() - 8).coerceAtLeast(0), 8) == "cdsaencr") {
-                progress("获取系统镜像解密信息")
+                progress("获取系统镜像解密信息", null)
                 val key = rootKey(container, rootImage(manifest, container.device))
-                progress("解密系统镜像")
+                val expected = (source.length() - 4096L).coerceAtLeast(1L)
+                var lastDecryptPercent = 0
+                progress("解密系统镜像", 0)
                 decoded = File(work, "decrypted.dmg")
-                tool.run("firmware_decrypt", listOf("-i", source.path, "-o", decoded.path, "-k", key))
+                tool.run("firmware_decrypt", listOf("-i", source.path, "-o", decoded.path, "-k", key)) {
+                    val percent = ((decoded.length() * 99L) / expected).toInt().coerceIn(0, 99)
+                    if (percent > lastDecryptPercent) {
+                        lastDecryptPercent = percent
+                        progress("解密系统镜像", percent)
+                    }
+                }
                 check(decoded.length() > 0) { "系统镜像解密失败" }
+                progress("解密系统镜像", 100)
                 source.delete()
             }
             var volume = decoded
             if (decoded.length() >= 512 && signature(decoded, decoded.length() - 512, 4) == "koly") {
-                progress("展开 DMG 分区")
+                progress("展开 DMG 分区", null)
                 val listing = tool.run("firmware_dmg", listOf("-l", decoded.path))
                 val partitions = Regex("(?m)^\\s*partition (\\d+):.*Apple_HFSX?").findAll(listing).map { it.groupValues[1] }.toList()
                 require(partitions.size == 1) { "系统镜像未包含唯一 HFS+ 系统分区" }
                 volume = File(work, "system.hfs")
-                tool.run("firmware_dmg", listOf("-s", "-p", partitions.single(), decoded.path, volume.path))
+                var lastDmgPercent = 0
+                progress("展开 DMG 分区", 0)
+                tool.run("firmware_dmg", listOf("-p", partitions.single(), decoded.path, volume.path)) {
+                    val percent = tool.readDmgPercent()?.coerceIn(0, 99) ?: return@run
+                    if (percent > lastDmgPercent) {
+                        lastDmgPercent = percent
+                        progress("展开 DMG 分区", percent)
+                    }
+                }
+                progress("展开 DMG 分区", 100)
                 decoded.delete()
             }
             val magic = signature(volume, 1024, 2)
             require(magic == "H+" || magic == "HX") { "系统镜像不是工具支持的 HFS+ 格式" }
-            progress("解包运行固件")
+            progress("解包运行固件", null)
             FirmwareImporter(context).installPrepared(container, onValidated = {
-                progress("提取启动 Logo")
+                progress("提取启动 Logo", null)
                 installLogo()
                 check(!canceled()) { "已暂停固件准备" }
             }) { target ->
-                tool.extract(volume, target)
+                tool.extract(volume, target) { percent -> progress("解包运行固件", percent) }
                 check(!canceled()) { "已暂停固件准备" }
             }
-            progress("固件已就绪")
+            progress("固件已就绪", null)
         } finally { PosixFiles.delete(work) }
     }
 

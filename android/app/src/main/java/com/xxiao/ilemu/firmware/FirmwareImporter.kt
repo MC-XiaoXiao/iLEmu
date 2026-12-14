@@ -10,15 +10,17 @@ internal class FirmwareImporter(context: Context) {
     private val context = context.applicationContext
     private val repository = ContainerRepository(context)
 
-    fun importTree(container: Container, uri: Uri) {
+    fun importTree(container: Container, uri: Uri, progress: (String, Int?) -> Unit = { _, _ -> }) {
         val source = DocumentFile.fromTreeUri(context, uri) ?: error("固件目录不可用")
         val storage = ContainerStorage(context)
         if (storage.snapshot(source) != null) {
+            progress("恢复容器快照", null)
             installPrepared(container) { storage.restore(source, it) }
             return
         }
         val root = findRoot(source)
         if (root != null) {
+            progress("复制运行固件", null)
             installPrepared(container) { target -> copy(root, target, 0) }
             return
         }
@@ -29,7 +31,7 @@ internal class FirmwareImporter(context: Context) {
         val preparation = FirmwarePreparation(context)
         val image = descend(directory, preparation.rootImage(manifest, entry.device).split('/'))
             ?: error("目录缺少 plist 指定的系统镜像")
-        preparation.prepareImage(entry, manifest, image.length(), { context.contentResolver.openInputStream(image.uri)!! }) {
+        preparation.prepareImage(entry, manifest, image.length(), { context.contentResolver.openInputStream(image.uri)!! }, progress = progress) {
             preparation.installLogo(entry, manifest, { prefix ->
                 descend(directory, prefix.trimEnd('/').split('/'))?.listFiles().orEmpty().map { prefix + it.name }
             }) { path -> descend(directory, path.split('/'))?.let { context.contentResolver.openInputStream(it.uri) } }
