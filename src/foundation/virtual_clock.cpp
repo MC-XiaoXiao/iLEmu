@@ -41,9 +41,42 @@ VirtualClock::VirtualClock(std::uint64_t initial_time)
 {
 }
 
-void VirtualClock::set_counter_source(CounterSource source)
+void VirtualClock::set_counter_source(CounterSource source,
+    std::optional<execution::ClockOrigin> origin)
 {
     counter_source_ = std::move(source);
+    origin_ = counter_source_ ? origin : std::nullopt;
+}
+
+std::optional<execution::ClockOrigin> VirtualClock::counter_origin() const
+{
+    auto origin = origin_;
+    if (!origin)
+        return std::nullopt;
+    // advance_to() can put the counter ahead of the host. Move both sides
+    // of the origin by the same amount, preserving the monotonic floor.
+    const auto floor = now_.load(std::memory_order_relaxed);
+    if (floor > origin->value_ns) {
+        const auto delta = floor - origin->value_ns;
+        if (delta > std::numeric_limits<std::uint64_t>::max() - origin->host_ns)
+            return std::nullopt;
+        origin->host_ns += delta;
+        origin->value_ns = floor;
+    }
+    return origin;
+}
+
+std::optional<execution::ClockOrigin> VirtualClock::wall_time_origin() const
+{
+    auto origin = counter_origin();
+    const auto offset = wall_time_offset_.load(std::memory_order_relaxed);
+    // Leave negative adjustments on the owner: clamping at zero and
+    // saturation of the underlying counter precede the calendar offset.
+    if (!origin || offset < 0)
+        return std::nullopt;
+    origin->value_ns += std::min(static_cast<std::uint64_t>(offset),
+        std::numeric_limits<std::uint64_t>::max() - origin->value_ns);
+    return origin;
 }
 
 std::uint64_t VirtualClock::now() const

@@ -4345,7 +4345,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
                 if (shared_state_->darwin_version < DarwinGeneration::Ios10) {
                     results.sample = { 116, [this] {
                         return bsd_support::get_time_of_day(shared_state_->clock);
-                    } };
+                    }, shared_state_->clock.wall_time_origin() };
                 }
                 cpu.offer_svc_results(std::move(results), [this](std::uint32_t count) {
                     const std::lock_guard lock { mutex_ };

@@ -65,6 +65,7 @@ enum {
     ILEMU_A32_RUN_SLOTS = 28,
     ILEMU_A32_RUN_SVC_RESULTS = 29,
     ILEMU_A32_RUN_SVC_SAMPLE = 30,
+    ILEMU_A32_RUN_SVC_CLOCK = 31,
 };
 
 enum {
@@ -108,6 +109,7 @@ enum {
     ILEMU_A32_CAP_RUN_SVC_RESULTS = 1U << 25,
     ILEMU_A32_CAP_RUN_SVC_SAMPLE = 1U << 26,
     ILEMU_A32_CAP_RUN_MACH_SAMPLE = 1U << 27,
+    ILEMU_A32_CAP_RUN_SVC_CLOCK = 1U << 28,
 };
 
 enum {
@@ -270,6 +272,12 @@ typedef struct {
     uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES_V2];
 } IlemuA32InlineBatchRequestV2;
 
+/* Two little-endian nanosecond counters, on a word-aligned wire boundary. */
+typedef struct {
+    uint32_t host[2];
+    uint32_t value[2];
+} IlemuA32ClockOrigin;
+
 typedef struct {
     uint32_t address;
     uint32_t rearm_status;
@@ -310,6 +318,10 @@ typedef struct {
  * requires a fresh r0:r1 pair from the owner via the frame exchange.
  * A negative sampled r12 requires CAP_RUN_MACH_SAMPLE and preserves
  * carry. Other sampled calls clear carry as for fixed results.
+ * RUN_SVC_CLOCK appends an IlemuA32ClockOrigin to SAMPLE. Only r12=-3
+ * (nanoseconds) or 116 (seconds, microseconds) may use the local 1:1
+ * monotonic clock. Each sample adds max(0, now - host) to value with
+ * saturation. An unavailable sample returns to ordinary dispatch.
  * The optional sampling window ends with this RUN and cannot be used
  * in a repair or a group. All forms share MAX_SVC_COMPLETIONS.
  *

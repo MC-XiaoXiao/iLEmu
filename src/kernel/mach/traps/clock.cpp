@@ -35,7 +35,7 @@ void CompatibilityKernel::dispatch_mach_clock_trap(Cpu& cpu, std::uint32_t trap)
             // No BSD results or task entry charge belong to this fast trap.
             // Each accepted read still takes its own virtual clock sample.
             execution::SvcBatch::Results results {};
-            results.sample = { 0U - trap, sample };
+            results.sample = { 0U - trap, sample, shared_state_->clock.counter_origin() };
             cpu.offer_svc_results(std::move(results), [](std::uint32_t) {});
         }
     }

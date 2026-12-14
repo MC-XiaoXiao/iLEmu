@@ -2952,10 +2952,21 @@ void EmulatorSession::run()
         realtime_pacer.emplace(
             initial_runtime->kernel->current_absolute_time(),
             options.time_dilation);
+        std::optional<execution::ClockOrigin> origin;
+        if (native_a32 && options.time_dilation == 1) {
+            // Evaluate both domains at the very same instant. Subtracting
+            // consecutive host and device samples would accumulate skew.
+            const auto instant = std::chrono::steady_clock::now();
+            const auto host_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                instant.time_since_epoch()).count();
+            if (host_ns >= 0)
+                origin = execution::ClockOrigin { static_cast<std::uint64_t>(host_ns),
+                    realtime_pacer->device_time_at(instant) };
+        }
         initial_runtime->kernel->set_absolute_time_source(
             [pacer = *realtime_pacer] {
                 return pacer.allowed_device_monotonic_time();
-            });
+            }, origin);
         const auto host_wall_time =
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::system_clock::now().time_since_epoch())

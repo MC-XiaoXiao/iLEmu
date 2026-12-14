@@ -2,6 +2,7 @@
 #pragma once
 
 #include "execution/arm_state.hpp"
+#include "execution/clock_origin.hpp"
 #include "execution/instruction_profile.hpp"
 #include "execution/memory.hpp"
 
@@ -75,6 +76,9 @@ struct SvcBatch {
         // A negative signed r12 selects the Mach calling convention.
         std::uint32_t number = 0;
         std::function<std::array<std::uint32_t, 2>()> read;
+        // Only a serial owner with a fixed 1:1 time source can authorize
+        // independent samples. The mapping expires with the offer.
+        std::optional<ClockOrigin> clock {};
     };
     struct Results {
         std::array<Result, 5> fixed;

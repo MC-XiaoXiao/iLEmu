@@ -122,6 +122,7 @@ static struct {
         struct {
             uint32_t fixed[ILEMU_A32_MAX_SVC_RESULTS][2];
             uint32_t sampled_number;
+            IlemuA32ClockOrigin origin;
         } results;
     } inline_data;
 } run_request;
@@ -177,6 +178,9 @@ extern const unsigned char runner_canonical_syscall_return[];
 extern long runner_worker_syscall(long number, uintptr_t a, uintptr_t b, uintptr_t c);
 extern const unsigned char runner_worker_syscall_return[];
 static struct stat64 canonical_stat;
+// The ARM EABI clock_gettime syscall writes two 32-bit words. No guest
+// address or clock selector is passed to the host.
+static struct { int32_t seconds, nanoseconds; } monotonic_stamp;
 extern const unsigned char runner_sigreturn_return[];
 
 #define CALL(number, a, b, c) \
@@ -534,7 +538,9 @@ static size_t inline_limit(uint32_t opcode)
 
 static size_t svc_results_size(uint32_t opcode)
 {
-    return opcode == ILEMU_A32_RUN_SVC_SAMPLE ? sizeof(run_request.inline_data.results)
+    return opcode == ILEMU_A32_RUN_SVC_CLOCK ? sizeof(run_request.inline_data.results)
+        : opcode == ILEMU_A32_RUN_SVC_SAMPLE ?
+            sizeof(run_request.inline_data.results.fixed) + sizeof(uint32_t)
         : opcode == ILEMU_A32_RUN_SVC_RESULTS ? sizeof(run_request.inline_data.results.fixed) : 0;
 }
 
@@ -621,9 +627,13 @@ static bool next_shared_run(struct Carrier *carrier)
             return false;
         __builtin_memcpy_inline(run_request.inline_data.results.fixed, tail,
                                 sizeof(run_request.inline_data.results.fixed));
-        if (header.opcode == ILEMU_A32_RUN_SVC_SAMPLE)
+        if (header.opcode == ILEMU_A32_RUN_SVC_SAMPLE || header.opcode == ILEMU_A32_RUN_SVC_CLOCK)
             __builtin_memcpy_inline(&run_request.inline_data.results.sampled_number,
                 tail + sizeof(run_request.inline_data.results.fixed), sizeof(uint32_t));
+        if (header.opcode == ILEMU_A32_RUN_SVC_CLOCK)
+            __builtin_memcpy_inline(&run_request.inline_data.results.origin,
+                tail + sizeof(run_request.inline_data.results.fixed) + sizeof(uint32_t),
+                sizeof(IlemuA32ClockOrigin));
     } else if (header.opcode == ILEMU_A32_RUN_SVC_COPYOUT) {
         if (extra_bytes != sizeof(uint32_t))
             return false;
@@ -811,6 +821,32 @@ static bool sample_svc(mcontext_t *context)
     return accepted;
 }
 
+static bool sample_clock(mcontext_t *context)
+{
+    const uint32_t number = context->arm_ip;
+    if (parallel_run || (number != 0U - 3U && number != 116U))
+        return false;
+    if (CALL(__NR_clock_gettime, CLOCK_MONOTONIC, &monotonic_stamp, 0) ||
+        monotonic_stamp.seconds < 0 || (uint32_t)monotonic_stamp.nanoseconds >= 1000000000U)
+        return false;
+    const uint64_t now = (uint64_t)monotonic_stamp.seconds * 1000000000U +
+        (uint32_t)monotonic_stamp.nanoseconds;
+    const IlemuA32ClockOrigin *origin = &run_request.inline_data.results.origin;
+    uint64_t host, value;
+    __builtin_memcpy_inline(&host, origin->host, sizeof(host));
+    __builtin_memcpy_inline(&value, origin->value, sizeof(value));
+    const uint64_t elapsed = now > host ? now - host : 0;
+    value = elapsed > UINT64_MAX - value ? UINT64_MAX : value + elapsed;
+    if (number == 116U) {
+        context->arm_r0 = (uint32_t)(value / 1000000000U);
+        context->arm_r1 = (uint32_t)(value % 1000000000U) / 1000U;
+    } else {
+        context->arm_r0 = (uint32_t)value;
+        context->arm_r1 = (uint32_t)(value >> 32);
+    }
+    return true;
+}
+
 static bool serve_svc_batch(mcontext_t *context)
 {
     if ((uint32_t)svc_count >= ILEMU_A32_MAX_SVC_COMPLETIONS || (context->arm_cpsr & 0x200U))
@@ -825,10 +861,11 @@ static bool serve_svc_batch(mcontext_t *context)
     if (instruction != (thumb ? 0xdf80U : 0xef000080U))
         return false;
 
-    const bool sampled = svc_batch_opcode == ILEMU_A32_RUN_SVC_SAMPLE && context->arm_ip &&
+    const bool local_clock = svc_batch_opcode == ILEMU_A32_RUN_SVC_CLOCK;
+    const bool sampled = (local_clock || svc_batch_opcode == ILEMU_A32_RUN_SVC_SAMPLE) && context->arm_ip &&
         context->arm_ip == run_request.inline_data.results.sampled_number;
     if (sampled) {
-        if (!sample_svc(context))
+        if (!(local_clock ? sample_clock(context) : sample_svc(context)))
             return false;
     } else if (svc_results_size((uint32_t)svc_batch_opcode)) {
         unsigned i = 0;
@@ -1101,6 +1138,11 @@ static int install_svc_filter(const struct Carrier *carrier)
         ALLOW_NUMBER(__NR_timer_gettime),
         ALLOW_NUMBER(__ARM_NR_set_tls),
         ALLOW_NUMBER(__ARM_NR_cacheflush),
+
+        MATCH(__NR_clock_gettime, 0, 7),
+        REQUIRE_WORD(args[0], CLOCK_MONOTONIC),
+        REQUIRE_WORD(args[1], (uintptr_t)&monotonic_stamp),
+        ACCEPT,
 
         MATCH(__NR_tgkill, 0, 8),
         LOAD_WORD(args[0]), MATCH(process_id, 0, 5),
@@ -1972,7 +2014,8 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
                                                 : sizeof(run_request.run) + request_extra)) {
         finish(1);
     }
-    if (header->opcode == ILEMU_A32_RUN_SVC_SAMPLE && (!exchange_active || repair))
+    if ((header->opcode == ILEMU_A32_RUN_SVC_SAMPLE || header->opcode == ILEMU_A32_RUN_SVC_CLOCK) &&
+        (!exchange_active || repair))
         finish(1);
     if (!read_all(&run_request, request_size))
         finish(1);
@@ -2358,7 +2401,7 @@ int main(void)
             (have_host_load_layout ? ILEMU_A32_CAP_HOST_LOAD_LAYOUT : 0) |
             (exchange ? ILEMU_A32_CAP_RUN_EXCHANGE | ILEMU_A32_CAP_STREAM_RUN_REPLY |
                         ILEMU_A32_CAP_STREAM_PUSH_REPLY | ILEMU_A32_CAP_RUN_SVC_SAMPLE |
-                        ILEMU_A32_CAP_RUN_MACH_SAMPLE : 0) |
+                        ILEMU_A32_CAP_RUN_MACH_SAMPLE | ILEMU_A32_CAP_RUN_SVC_CLOCK : 0) |
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
             (alias_channel_available ?
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE : 0),
@@ -2398,6 +2441,7 @@ static _Noreturn void command_loop(struct Carrier *owner)
         case ILEMU_A32_RUN_SVC_COPYOUT:
         case ILEMU_A32_RUN_SVC_RESULTS:
         case ILEMU_A32_RUN_SVC_SAMPLE:
+        case ILEMU_A32_RUN_SVC_CLOCK:
         case ILEMU_A32_RUN_REGISTER_CALLS:
         case ILEMU_A32_RUN_GUARDED:
         case ILEMU_A32_RUN_INLINE:

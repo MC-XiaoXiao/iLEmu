@@ -209,6 +209,7 @@ private:
     bool svc_results_supported_ = false;
     bool svc_sample_supported_ = false;
     bool mach_sample_supported_ = false;
+    bool svc_clock_supported_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;
     bool host_load_layout_supported_ {};

@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <utility>
 
@@ -34,6 +35,20 @@ constexpr auto transport_timeout = 2s;
 constexpr auto receive_wait = 20ms;
 constexpr unsigned required_capabilities = ILEMU_A32_CAP_VFP |
     ILEMU_A32_CAP_TLS | ILEMU_A32_CAP_SVC | ILEMU_A32_CAP_TIMEOUT;
+
+bool shared_monotonic_epoch()
+{
+    // The C++ steady-clock epoch is implementation-defined. Only use the
+    // runner's Linux counter if it agrees with the pacer's clock.
+    timespec stamp {};
+    const auto before = std::chrono::steady_clock::now().time_since_epoch();
+    if (::clock_gettime(CLOCK_MONOTONIC, &stamp))
+        return false;
+    const auto after = std::chrono::steady_clock::now().time_since_epoch();
+    const auto point = std::chrono::seconds { stamp.tv_sec } +
+        std::chrono::nanoseconds { stamp.tv_nsec };
+    return before <= point && point <= after;
+}
 
 [[noreturn]] void system_error(std::string operation, int error)
 {
@@ -453,6 +468,8 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         svc_sample_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_SAMPLE) != 0;
         mach_sample_supported_ = svc_sample_supported_ &&
             (hello.capabilities & ILEMU_A32_CAP_RUN_MACH_SAMPLE) != 0;
+        svc_clock_supported_ = mach_sample_supported_ &&
+            (hello.capabilities & ILEMU_A32_CAP_RUN_SVC_CLOCK) != 0 && shared_monotonic_epoch();
         read_shadow_supported_ = (hello.capabilities & ILEMU_A32_CAP_READ_SHADOW) != 0;
         reset_image_supported_ = (hello.capabilities & ILEMU_A32_CAP_RESET_IMAGE) != 0;
         host_load_layout_supported_ = (hello.capabilities & ILEMU_A32_CAP_HOST_LOAD_LAYOUT) != 0;
@@ -1043,16 +1060,32 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         std::memcpy(command_body.previous_pages, batch->entries.data(), sizeof(batch->entries));
         body = bytes_of(command_body);
     } else if (results) {
-        opcode = sample ? ILEMU_A32_RUN_SVC_SAMPLE : ILEMU_A32_RUN_SVC_RESULTS;
         constexpr auto size = sizeof(results->fixed);
         static_assert(size == 2 * sizeof(std::uint32_t) * ILEMU_A32_MAX_SVC_RESULTS);
-        static_assert(size + sizeof(std::uint32_t) <= sizeof(command_body.previous_pages));
+        static_assert(size + sizeof(std::uint32_t) + sizeof(IlemuA32ClockOrigin) <=
+            sizeof(command_body.previous_pages));
         std::memcpy(command_body.previous_pages, results->fixed.data(), size);
+        opcode = ILEMU_A32_RUN_SVC_RESULTS;
+        auto length = sizeof(request) + size;
         if (sample) {
-            command_body.previous_pages[2 * ILEMU_A32_MAX_SVC_RESULTS] = sample->number;
-            exchange_->reset_sample();
+            auto* tail = command_body.previous_pages + 2 * ILEMU_A32_MAX_SVC_RESULTS;
+            *tail++ = sample->number;
+            length += sizeof(std::uint32_t);
+            if (svc_clock_supported_ && sample->clock &&
+                (sample->number == 0U - 3U || sample->number == 116U)) {
+                opcode = ILEMU_A32_RUN_SVC_CLOCK;
+                IlemuA32ClockOrigin origin;
+                std::memcpy(origin.host, &sample->clock->host_ns, sizeof(origin.host));
+                std::memcpy(origin.value, &sample->clock->value_ns, sizeof(origin.value));
+                std::memcpy(tail, &origin, sizeof(origin));
+                length += sizeof(origin);
+                sample = nullptr;
+            } else {
+                opcode = ILEMU_A32_RUN_SVC_SAMPLE;
+                exchange_->reset_sample();
+            }
         }
-        body = bytes_of(command_body).first(sizeof(request) + size + (sample ? sizeof(std::uint32_t) : 0));
+        body = bytes_of(command_body).first(length);
     } else if (repeat) {
         opcode = ILEMU_A32_RUN_SVC_COPYOUT;
         command_body.previous_pages[0] = copyout->value;

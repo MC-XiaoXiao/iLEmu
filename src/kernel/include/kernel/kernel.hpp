@@ -489,9 +489,10 @@ public:
         return attempt.phase == KernelSharedState::ApplicationLaunchPhase::Launching
             ? process : std::nullopt;
     }
-    void set_absolute_time_source(VirtualClock::CounterSource source)
+    void set_absolute_time_source(VirtualClock::CounterSource source,
+        std::optional<execution::ClockOrigin> origin = std::nullopt)
     {
-        shared_state_->clock.set_counter_source(std::move(source));
+        shared_state_->clock.set_counter_source(std::move(source), origin);
     }
     [[nodiscard]] std::uint64_t current_absolute_time() const
     {
