@@ -149,6 +149,7 @@ dependencies {
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.core.ktx)
     implementation(libs.material)
+    implementation("androidx.viewpager2:viewpager2:1.0.0")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("com.liulishuo.okdownload:okdownload:1.0.7")
     implementation("com.liulishuo.okdownload:sqlite:1.0.7")

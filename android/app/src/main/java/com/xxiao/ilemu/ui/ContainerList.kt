@@ -1,5 +1,6 @@
 package com.xxiao.ilemu.ui
 
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -18,33 +19,44 @@ internal class ContainerList(
 ) : RecyclerView.Adapter<ContainerList.Holder>() {
     private data class Row(val container: Container, val presentation: ContainerCard.Presentation,
         val savedState: String)
-    private var rows = emptyList<Row>()
+    // null keeps only the header until the first successful read.
+    private var rows: List<Row>? = null
 
     open class Holder(view: View) : RecyclerView.ViewHolder(view)
     private inner class CardHolder(body: LinearLayout) : Holder(body) {
         val card = ContainerCard(ui, body, actions)
     }
 
-    override fun getItemCount() = 1 + rows.size.coerceAtLeast(1)
+    private fun listSize(items: List<Row>?) = when {
+        items == null -> 1
+        items.isEmpty() -> 2
+        else -> 1 + items.size
+    }
+
+    override fun getItemCount() = listSize(rows)
     override fun getItemViewType(position: Int) = when {
         position == 0 -> 0
-        rows.isEmpty() -> 1
+        rows?.isEmpty() == true -> 1
         else -> 2
     }
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
         val body = if (viewType == 0) header else ui.column()
-        body.layoutParams = RecyclerView.LayoutParams(-1, -2)
+        body.layoutParams = RecyclerView.LayoutParams(-1, if (viewType == 1) -1 else -2)
         return when (viewType) {
             0 -> Holder(body)
             1 -> Holder(body).also {
-                ui.label(ui.card(body), "从一部 iPhone 开始", "点击右下角的加号，选择固件或导入已准备的固件目录。")
+                body.gravity = Gravity.CENTER
+                body.setPadding(0, 0, 0, ui.dp(64))
+                body.addView(ui.text("暂无容器", ScreenUi.Type.BODY, true).apply {
+                    gravity = Gravity.CENTER
+                }, LinearLayout.LayoutParams(-2, -2))
             }
             else -> CardHolder(body)
         }
     }
     override fun onBindViewHolder(holder: Holder, position: Int) {
         if (holder is CardHolder) {
-            val row = rows[position - 1]
+            val row = checkNotNull(rows)[position - 1]
             holder.card.update(row.container, row.presentation)
         }
     }
@@ -67,9 +79,14 @@ internal class ContainerList(
         val next = entries.map {
             Row(it, ContainerCard.presentation(it, repository), it.json().toString())
         }
+        if (previous == null) {
+            rows = next
+            notifyItemRangeInserted(1, listSize(next) - 1)
+            return
+        }
         val changes = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
-            override fun getOldListSize() = 1 + previous.size.coerceAtLeast(1)
-            override fun getNewListSize() = 1 + next.size.coerceAtLeast(1)
+            override fun getOldListSize() = listSize(previous)
+            override fun getNewListSize() = listSize(next)
             override fun areItemsTheSame(oldPosition: Int, newPosition: Int): Boolean {
                 if (oldPosition == 0 || newPosition == 0) return oldPosition == newPosition
                 return previous.getOrNull(oldPosition - 1)?.container?.id ==
