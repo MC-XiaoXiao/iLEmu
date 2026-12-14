@@ -3,6 +3,7 @@
 #include "arm/integer_semantics.hpp"
 #include "endian.hpp"
 #include "dual_transfer.hpp"
+#include <bit>
 
 namespace ilemu::execution::arm_memory {
 Transfer prepare(const CpuThreadState& state, const arm::Instruction& inst,
@@ -91,6 +92,23 @@ std::optional<Completion> try_direct_load(CpuThreadState& state,
         value |= std::uint32_t { bytes[1] } << 8U;
     if (size == 4)
         value |= (std::uint32_t { bytes[2] } << 16U) | (std::uint32_t { bytes[3] } << 24U);
+    return retire_scalar(state, transfer, value);
+}
+
+std::optional<Completion> try_leased_store(CpuThreadState& state,
+    MemoryAccess& memory, const Transfer& transfer)
+{
+    if constexpr (std::endian::native != std::endian::little)
+        return {};
+    const auto size = transfer.control & 7U;
+    if ((transfer.control & (load_bit | dual_bit | table_branch_bit)) != 0 ||
+        (size != 1 && size != 2 && size != 4) || (transfer.address & (size - 1U)) != 0)
+        return {};
+    const auto value = (state.cpsr & (1U << 9U)) != 0
+        ? reverse(transfer.value, size) : transfer.value;
+    if (!memory.try_write_leased(transfer.address,
+            std::as_bytes(std::span { &value, 1U }).first(size)))
+        return {};
     return retire_scalar(state, transfer, value);
 }
 

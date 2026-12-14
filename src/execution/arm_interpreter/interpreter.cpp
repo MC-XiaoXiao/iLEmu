@@ -329,9 +329,11 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 }
                 const auto transfer =
                     arm_memory::prepare_multiple(state, inst, offset);
-                auto completion = page && lease && inst.load
-                    ? arm_memory::try_direct_load_multiple(state, direct, transfer)
-                    : std::nullopt;
+                std::optional<arm_memory::Completion> completion;
+                if (page && lease)
+                    completion = inst.load
+                        ? arm_memory::try_direct_load_multiple(state, direct, transfer)
+                        : arm_memory::try_leased_store(state, memory, transfer);
                 if (!completion) {
                     lease.reset();
                     completion = arm_memory::complete_multiple(state, memory, transfer);
@@ -356,11 +358,13 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 }
                 const auto transfer =
                     arm_memory::prepare(state, inst, direct.pc_store_offset);
-                // Page assists own a stable VM view. Keep the bounded code
-                // lease for resident loads, but drop it before checked I/O.
-                auto completion = page && lease && inst.load
-                    ? arm_memory::try_direct_load(state, direct, transfer)
-                    : std::nullopt;
+                // Page assists own a stable VM view. Drop the bounded code
+                // lease before any checked access that can change the view.
+                std::optional<arm_memory::Completion> completion;
+                if (page && lease)
+                    completion = inst.load
+                        ? arm_memory::try_direct_load(state, direct, transfer)
+                        : arm_memory::try_leased_store(state, memory, transfer);
                 if (!completion) {
                     lease.reset();
                     completion = arm_memory::complete(state, memory, transfer);

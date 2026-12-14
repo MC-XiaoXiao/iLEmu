@@ -39,4 +39,6 @@ Completion complete(CpuThreadState&, MemoryAccess&, const Transfer&);
 // lease if the adapter has already published a direct read translation.
 std::optional<Completion> try_direct_load(
     CpuThreadState&, const DirectMemory&, const Transfer&);
+std::optional<Completion> try_leased_store(
+    CpuThreadState&, MemoryAccess&, const Transfer&);
 }

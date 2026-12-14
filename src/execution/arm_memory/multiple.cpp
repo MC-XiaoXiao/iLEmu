@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "arm_memory/multiple.hpp"
+#include <array>
 #include <bit>
 
 namespace ilemu::execution::arm_memory {
@@ -22,6 +23,20 @@ MultipleTransfer prepare_multiple(const CpuThreadState& state,
         inst.add ? base + length : base - length,
         state.registers[15] + pc_store_offset, multiple_control(inst) };
 }
+static Completion retire_multiple(CpuThreadState& state,
+    const MultipleTransfer& transfer, std::uint32_t target)
+{
+    const auto pc = state.registers[15];
+    if ((transfer.control & multiple_writeback) != 0)
+        state.registers[(transfer.control >> 20U) & 15U] = transfer.updated_base;
+    if ((transfer.control & (multiple_load | 0x8000U)) == (multiple_load | 0x8000U)) {
+        state.cpsr = (state.cpsr & ~0x20U) | ((target & 1U) << 5U);
+        state.registers[15] = target & ((target & 1U) ? ~1U : ~3U);
+    } else
+        state.registers[15] = pc + ((transfer.control >> 24U) & 7U);
+    return { };
+}
+
 template <bool load, typename Access>
 static Completion transfer_words(CpuThreadState& state,
     const MultipleTransfer& transfer, MultipleAlignment alignment, Access access)
@@ -64,14 +79,7 @@ static Completion transfer_words(CpuThreadState& state,
         }
         address += 4U;
     }
-    if ((transfer.control & multiple_writeback) != 0)
-        state.registers[rn] = transfer.updated_base;
-    if (load && (registers & 0x8000U) != 0) {
-        state.cpsr = (state.cpsr & ~0x20U) | ((target & 1U) << 5U);
-        state.registers[15] = target & ((target & 1U) ? ~1U : ~3U);
-    } else
-        state.registers[15] = pc + ((transfer.control >> 24U) & 7U);
-    return { };
+    return retire_multiple(state, transfer, target);
 }
 
 Completion complete_multiple(CpuThreadState& state, MemoryAccess& memory,
@@ -110,5 +118,27 @@ std::optional<Completion> try_direct_load_multiple(CpuThreadState& state,
             return MemoryRead { p[0] | (std::uint32_t { p[1] } << 8U) |
                 (std::uint32_t { p[2] } << 16U) | (std::uint32_t { p[3] } << 24U), {} };
         });
+}
+
+std::optional<Completion> try_leased_store(CpuThreadState& state,
+    MemoryAccess& memory, const MultipleTransfer& transfer)
+{
+    if constexpr (std::endian::native != std::endian::little)
+        return {};
+    auto pending = transfer.control & 0xffffU;
+    if ((transfer.control & multiple_load) != 0 || !pending || (transfer.address & 3U) != 0)
+        return {};
+    const bool big = (state.cpsr & (1U << 9U)) != 0;
+    std::array<std::uint32_t, 16> words;
+    unsigned count = 0;
+    for (; pending; pending &= pending - 1U) {
+        const auto reg = static_cast<unsigned>(std::countr_zero(pending));
+        const auto value = reg == 15 ? transfer.pc_value : state.registers[reg];
+        words[count++] = endian(value, big);
+    }
+    if (!memory.try_write_leased(transfer.address,
+            std::as_bytes(std::span { words }.first(count))))
+        return {};
+    return retire_multiple(state, transfer, 0);
 }
 }

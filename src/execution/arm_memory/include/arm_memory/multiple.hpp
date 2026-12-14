@@ -27,4 +27,6 @@ Completion complete_multiple(
 // Only use a leased translation if it covers the entire register list.
 std::optional<Completion> try_direct_load_multiple(
     CpuThreadState&, const DirectMemory&, const MultipleTransfer&);
+std::optional<Completion> try_leased_store(
+    CpuThreadState&, MemoryAccess&, const MultipleTransfer&);
 }

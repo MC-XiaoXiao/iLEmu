@@ -1197,6 +1197,33 @@ bool AddressSpace::direct_private_data_range_locked(std::uint32_t address,
     return true;
 }
 
+bool AddressSpace::try_write_leased_locked(
+    std::uint32_t address, std::span<const std::byte> bytes)
+{
+    const auto base = page_base(address);
+    const auto offset = address - base;
+    if (exclusive_write_observer_ ||
+        !owns_exclusive_access() || !jit_write_page_table_enabled_ ||
+        bytes.empty() || bytes.size() > page_size - offset)
+        return false;
+
+    // Unlike a raw JIT store we can notify the native mirror. Keep all
+    // other translation, protection, COW and reservation checks intact.
+    const auto index = base / page_size;
+    auto* page = find_page_locked(base);
+    if (!allows_direct_write_locked(base, page,
+            page_permission_locked(index), vm_translation_locked(index), false) ||
+        page->shared_writable || page->copy_may_observe_shared ||
+        page->backing.use_count() != 1 || page->backing->file_backed() ||
+        page->backing->has_immutable_bytes())
+        return false;
+    std::memcpy(page->backing->writable_bytes().data() + offset,
+        bytes.data(), bytes.size());
+    mark_shared_backing_written_locked(*page, offset, bytes.size());
+    mark_scalar_written_locked(address, bytes.size(), *page);
+    return true;
+}
+
 bool AddressSpace::try_direct_preceding_store_locked(const CopyInOperation& store)
 {
     if (store.data.empty())

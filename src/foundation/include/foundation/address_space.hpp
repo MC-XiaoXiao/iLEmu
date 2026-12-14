@@ -681,6 +681,8 @@ private:
         std::size_t size, MemoryPermission access) const;
     [[nodiscard]] bool direct_private_data_range_locked(std::uint32_t address,
         std::size_t size, MemoryPermission access) const;
+    [[nodiscard]] bool try_write_leased_locked(
+        std::uint32_t address, std::span<const std::byte> bytes);
     [[nodiscard]] bool try_direct_preceding_store_locked(
         const CopyInOperation& store);
     [[nodiscard]] bool range_accessible_locked(
