@@ -343,9 +343,10 @@ static int set_timer(const struct Carrier *carrier, uint32_t timeout_ms)
 
 static void shorten_timer(const struct Carrier *carrier)
 {
-    const struct itimerspec soon = { .it_value = { .tv_nsec = 50000 } };
-    if (carrier->request->timeout_ms > 1 &&
-        CALL(__NR_timer_settime, carrier->timer_id, 0, &soon) < 0)
+    // Expire even a 1 ms watchdog promptly. Zero would disarm the timer.
+    // Keep SI_TIMER delivery and the stale-notification check in the handler.
+    const struct itimerspec soon = { .it_value = { .tv_nsec = 1 } };
+    if (CALL(__NR_timer_settime, carrier->timer_id, 0, &soon) < 0)
         finish(1);
 }
 

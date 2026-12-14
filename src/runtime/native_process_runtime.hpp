@@ -75,7 +75,11 @@ public:
             thread = dispatch_policy.choose_native_thread(scheduler, observation);
         if (!thread)
             return;
-        if (!admit_one(scheduler, *thread, batch) || observation.debugger_thread ||
+        // The commpage advertises UP atomics on a single guest processor.
+        // Reserve only the selected thread, even across independent VMs, so
+        // shared mappings never see two guest instruction streams at once.
+        if (!admit_one(scheduler, *thread, batch) || processor_threads_.size() == 1 ||
+            observation.debugger_thread ||
             scheduler.runnable_count() == 0)
             return;
 
@@ -307,7 +311,9 @@ private:
         if (!scheduled)
             return false;
         auto& dispatch = dispatch_.emplace_back();
-        dispatch.slot = thread.thread;
+        // A serial VM can retain the carrier across Mach thread switches.
+        // The guest registers and TLS still come from the scheduled thread.
+        dispatch.slot = processor_threads_.size() == 1 ? 0 : thread.thread;
         dispatch.background = info->scheduled_priority < xnu::scheduler::default_base_priority;
         next_processor_ = (processor + 1U) % processor_threads_.size();
         batch.push_back(*scheduled);
