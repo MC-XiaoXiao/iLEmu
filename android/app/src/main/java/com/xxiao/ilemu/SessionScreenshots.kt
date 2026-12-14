@@ -59,7 +59,7 @@ internal class SessionScreenshots(context: Context, private val command: (String
                 output.use { target -> file.inputStream().use { it.copyTo(target) } }
                 resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
             } catch (error: Exception) { resolver.delete(uri, null, null); throw error }
-            return "截图已保存到相册 · iLEmu"
+            return "截图已保存到相册 iLEmu"
         }
         // Legacy Android can save without asking for broad storage access.
         val directory = app.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: File(app.filesDir, "pictures")

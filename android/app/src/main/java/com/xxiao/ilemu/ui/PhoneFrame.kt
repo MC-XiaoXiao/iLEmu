@@ -3,18 +3,23 @@ package com.xxiao.ilemu.ui
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
 import com.xxiao.ilemu.SessionControls
-import kotlin.math.min
 import kotlin.math.abs
+import kotlin.math.min
 
-/** Model-specific vector front panel around an unchanged SDL display surface. */
+/** Model-specific vector front panel (with optional borderless full-fit mode) around SDL surface. */
 @SuppressLint("ViewConstructor")
 internal class PhoneFrame(context: Context, private val surface: View, private val aspect: Float,
     private val controls: SessionControls, private val chassis: DeviceChassis) : ViewGroup(context) {
     private val renderer = ChassisRenderer(chassis)
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xff2a303a.toInt()
+    }
     private val shell = RectF()
     private val screen = RectF()
     private val density = resources.displayMetrics.density
@@ -26,20 +31,50 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
         if ((chassis.volumeDown?.x ?: 0f) > .5f) -1f else 1f)
     private val ringer = RingerSwitch(context, controls, (chassis.ringer?.x ?: 0f) > .5f)
     private val buttons = listOf(home, lock, up, down)
+
+    var borderless: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (value) releaseButtons()
+            updateChromeVisibility()
+            requestLayout()
+            invalidate()
+        }
+
     init {
         setWillNotDraw(false); clipChildren = false
         addView(surface); buttons.forEach(::addView); addView(ringer)
-        up.visibility = if (chassis.volumeUp == null) GONE else VISIBLE
-        down.visibility = if (chassis.volumeDown == null) GONE else VISIBLE
-        ringer.visibility = if (chassis.ringer == null) GONE else VISIBLE
+        updateChromeVisibility()
         controls.onRingerChanged = ringer::update
         controls.onRingerChanged?.invoke(controls.ringerSilent)
     }
+
+    private fun updateChromeVisibility() {
+        val showChrome = !borderless
+        home.visibility = if (showChrome) VISIBLE else GONE
+        lock.visibility = if (showChrome) VISIBLE else GONE
+        up.visibility = if (showChrome && chassis.volumeUp != null) VISIBLE else GONE
+        down.visibility = if (showChrome && chassis.volumeDown != null) VISIBLE else GONE
+        ringer.visibility = if (showChrome && chassis.ringer != null) VISIBLE else GONE
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec); val h = MeasureSpec.getSize(heightMeasureSpec)
         setMeasuredDimension(w, h)
-        val availableWidth = (w - 52 * density).coerceAtLeast(1f)
-        val availableHeight = (h - 52 * density).coerceAtLeast(1f)
+        if (borderless) {
+            val pad = 6 * density
+            val availableWidth = (w - pad * 2).coerceAtLeast(1f)
+            val availableHeight = (h - pad * 2).coerceAtLeast(1f)
+            val sw = min(availableWidth, availableHeight * aspect)
+            val sh = sw / aspect
+            screen.set((w - sw) / 2, (h - sh) / 2, (w + sw) / 2, (h + sh) / 2)
+            shell.set(screen)
+            surface.measure(exact(screen.width().toInt()), exact(screen.height().toInt()))
+            return
+        }
+        val availableWidth = (w - 32 * density).coerceAtLeast(1f)
+        val availableHeight = (h - 24 * density).coerceAtLeast(1f)
         val bodyWidth = min(availableWidth, availableHeight / chassis.height)
         val bodyHeight = bodyWidth * chassis.height
         val sw = bodyWidth * chassis.screenWidth
@@ -69,9 +104,12 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
             ringer.measure(exact((48 * density).toInt()), exact(targetHeight(it)))
         }
     }
+
     private fun exact(value: Int) = MeasureSpec.makeMeasureSpec(value.coerceAtLeast(1), MeasureSpec.EXACTLY)
+
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         surface.layout(screen.left.toInt(), screen.top.toInt(), screen.right.toInt(), screen.bottom.toInt())
+        if (borderless) return
         place(home, shell.centerX(), (screen.bottom + shell.bottom) / 2)
         fun position(view: View, key: ChassisKey) = place(view,
             shell.left + shell.width() * key.x, shell.top + shell.width() * key.y)
@@ -80,17 +118,26 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
         chassis.volumeDown?.let { position(down, it) }
         chassis.ringer?.let { position(ringer, it) }
     }
+
     private fun place(view: View, cx: Float, cy: Float) {
         val l = (cx - view.measuredWidth / 2).toInt(); val t = (cy - view.measuredHeight / 2).toInt()
         view.layout(l, t, l + view.measuredWidth, t + view.measuredHeight)
     }
+
     override fun dispatchDraw(canvas: Canvas) {
         val time = drawingTime
+        if (borderless) {
+            drawChild(canvas, surface, time)
+            borderPaint.strokeWidth = density
+            canvas.drawRect(screen, borderPaint)
+            return
+        }
         // The enclosure masks the inner halves, giving side/top keys a straight root.
         listOf(lock, up, down, ringer).forEach { if (it.visibility == VISIBLE) drawChild(canvas, it, time) }
         renderer.draw(canvas, shell, screen)
         drawChild(canvas, surface, time)
         drawChild(canvas, home, time)
     }
+
     fun releaseButtons() { buttons.forEach { it.release() } }
 }
