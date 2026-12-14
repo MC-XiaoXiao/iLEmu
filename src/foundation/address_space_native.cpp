@@ -260,6 +260,65 @@ public:
             file ? memory_.native_file_copy_revision_ : 0 };
     }
 
+    std::size_t offer_anonymous_range(std::uint32_t base, std::span<CanonicalPage> result) override
+    {
+        constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
+        auto* first = memory_.find_page_locked(base);
+        if (result.size() < 2 || !canonical_enabled() || base < 0x10000U ||
+            base != native_page_base(base) || !canonical_eligible_page(base, first) ||
+            first->backing->native_slot() || memory_.find_file_mapping_locked(base))
+            return 0;
+        const auto region = memory_.vm_map_.region_at_or_after(base);
+        if (!region || region->address > base || region->permissions != rw ||
+            region->inheritance != VmInheritance::Copy)
+            return 0;
+
+        std::array<std::shared_ptr<NativeCanonicalSlot>, 16> slots;
+        std::size_t count = 1;
+        while (count < std::min(result.size(), slots.size())) {
+            const auto address = std::uint64_t { base } + count * page_size;
+            if (address + page_size > region->end || address + page_size > UINT32_MAX)
+                break;
+            const auto next = static_cast<std::uint32_t>(address);
+            // Only virgin private anonymous holes. Never pre-detach COW,
+            // populate a file or grant an observed/exclusive write.
+            if (memory_.find_page_locked(next) || memory_.find_file_mapping_locked(next) ||
+                memory_.vm_translation_locked(next / page_size) ||
+                memory_.write_tracked_pages_.contains(next) ||
+                memory_.exclusive_write_tracked_pages_.contains(next))
+                break;
+            ++count;
+        }
+        if (count < 2)
+            return 0;
+        count = allocate_slots(std::span(slots).first(count), 2);
+        if (count < 2)
+            return 0;
+        std::ranges::copy(first->backing->bytes(), slots[0]->bytes().begin());
+        first->backing = std::make_shared<GuestPageBacking>(slots[0]);
+        memory_.note_native_page_change_locked(base);
+        memory_.refresh_jit_page_locked(base);
+        // Charge translations and residency now, even if the guest never
+        // touches the end of this cluster. No guest runs until every pin is
+        // certified under the same memory gate as the faulting store.
+        TaskVmEvents::Scope actor { memory_.task_vm_events() };
+        memory_.account_vm_access_locked(base + page_size, (count - 1) * page_size,
+            MemoryPermission::Write, true);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto address = static_cast<std::uint32_t>(base + i * page_size);
+            if (i) {
+                auto* page = memory_.ensure_page_locked(address);
+                page->backing = std::make_shared<GuestPageBacking>(slots[i]);
+                memory_.record_resident_page_locked();
+                memory_.native_write_tracked_pages_.insert(address);
+                memory_.note_native_page_change_locked(address);
+                memory_.refresh_jit_page_locked(address);
+            }
+            result[i] = offer_unobserved_canonical_page(address).value();
+        }
+        return count;
+    }
+
     std::optional<CanonicalObserverStamp> canonical_observer_stamp() const noexcept override
     {
         const auto epoch = memory_.native_canonical_epoch_.load(std::memory_order_relaxed);

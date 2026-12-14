@@ -111,10 +111,14 @@ public:
     {
         return canonical_page_supported_ && alias_channel_ >= 0;
     }
+    [[nodiscard]] bool supports_canonical_ranges() const noexcept
+    {
+        return canonical_range_supported_ && supports_canonical_pages();
+    }
     enum class CanonicalTarget { Empty, PrivateMirror };
     // Stopped runner, under the lease that pins the authorized canonical slot.
     void map_canonical_page(std::uint32_t base, int backing_fd, std::size_t byte_offset,
-        CanonicalTarget target = CanonicalTarget::Empty);
+        CanonicalTarget target = CanonicalTarget::Empty, std::uint32_t count = 1);
     // Synchronously retire, including when a protocol exchange is ambiguous.
     void retire() noexcept { stop(); }
     void map(std::uint32_t base, unsigned permissions);
@@ -193,6 +197,7 @@ private:
     int alias_channel_ = -1;
     int reply_pipe_ = -1;
     bool canonical_page_supported_ = false;
+    bool canonical_range_supported_ = false;
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;
     const std::atomic_bool* start_cancelled_ = nullptr;

@@ -24,6 +24,7 @@
 #define ILEMU_A32_SLOT_BYTES (3U * ILEMU_A32_PAGE_SIZE / 2U)
 #define ILEMU_A32_MAX_HOST_LOADS 8U
 #define ILEMU_A32_CANONICAL_SLOTS UINT32_C(128)
+#define ILEMU_A32_MAX_CANONICAL_RANGE UINT32_C(16)
 #define ILEMU_A32_CANONICAL_BYTES (ILEMU_A32_CANONICAL_SLOTS * ILEMU_A32_PAGE_SIZE)
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
 #define ILEMU_A32_MAX_THREADS 4U
@@ -66,6 +67,7 @@ enum {
     ILEMU_A32_RUN_SVC_RESULTS = 29,
     ILEMU_A32_RUN_SVC_SAMPLE = 30,
     ILEMU_A32_RUN_SVC_CLOCK = 31,
+    ILEMU_A32_MAP_CANONICAL_RANGE = 32,
 };
 
 enum {
@@ -110,6 +112,7 @@ enum {
     ILEMU_A32_CAP_RUN_SVC_SAMPLE = 1U << 26,
     ILEMU_A32_CAP_RUN_MACH_SAMPLE = 1U << 27,
     ILEMU_A32_CAP_RUN_SVC_CLOCK = 1U << 28,
+    ILEMU_A32_CAP_CANONICAL_RANGE = 1U << 29,
 };
 
 enum {
@@ -231,14 +234,15 @@ typedef struct {
     uint32_t token;
 } IlemuA32DataAlias;
 
-/* One fixed RW/NX page from a sealed canonical arena. Transfer its FD and
+/* Fixed RW/NX pages from a sealed canonical arena. Transfer its FD and
  * matching nonzero token before the command. Only UNMAP or image retirement
- * ends this mapping. Slot allocation and lifetime belong to the parent. */
+ * ends this mapping. Slot allocation and lifetime belong to the parent.
+ * RANGE grants the same access to every slot in one contiguous run. */
 typedef struct {
     uint32_t base;
     uint32_t token;
     uint32_t byte_offset;
-    uint32_t reserved;
+    uint32_t page_count; /* Zero for legacy MAP_CANONICAL_PAGE. */
 } IlemuA32CanonicalPage;
 
 /* INSTALL uses a denied, page-aligned low guest base followed by exactly

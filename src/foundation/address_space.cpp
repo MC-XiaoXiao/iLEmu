@@ -827,6 +827,8 @@ std::optional<std::uint32_t> AddressSpace::map_native_anonymous_anywhere(
                     !admit_native_mapping_locked(*selected, end))
                     return {};
                 map_range_locked(*selected, end, permissions, attributes);
+                if (native_memory_session_)
+                    native_memory_session_->anonymous_allocation(*selected, end);
                 return selected;
             }
         }
@@ -863,6 +865,8 @@ bool AddressSpace::map_anonymous(std::uint32_t address, std::uint32_t size,
         }
     }
     map_range_locked(first, end, permissions, attributes);
+    if (mode == AnonymousMappingMode::Anywhere && native_memory_session_)
+        native_memory_session_->anonymous_allocation(first, end);
     return true;
 }
 
@@ -2584,6 +2588,8 @@ void AddressSpace::note_native_range_change_locked(
 {
     note_canonical_range_change_locked(first, end);
     auto* session = native_memory_session_.get();
+    if (session)
+        session->mapping_changed(first, end);
     if (!session || session->needs_full_refresh())
         return;
     for (auto page = native_write_tracked_pages_.next(first, end); page < end;

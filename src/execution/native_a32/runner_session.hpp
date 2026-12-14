@@ -130,6 +130,7 @@ public:
         canonical_observer_stamp_.reset();
         hot_page_count_ = 0;
         recent_canonical_.fill(0);
+        allocations_.fill({});
         last_private_store_ = 0;
         consecutive_private_stores_ = 0;
         has_mapped_data_alias_ = false;
@@ -140,6 +141,20 @@ public:
         descriptor_generation_.reset();
         invalidate_mirrors();
         return true;
+    }
+
+    void anonymous_allocation(std::uint32_t base, std::uint64_t end) noexcept override
+    {
+        allocations_[next_allocation_++ % allocations_.size()] = { base, end };
+    }
+
+    void mapping_changed(std::uint32_t base, std::uint64_t end) noexcept override
+    {
+        if (last_private_store_ >= base && last_private_store_ < end)
+            consecutive_private_stores_ = 0;
+        for (auto& extent : allocations_)
+            if (extent.base < end && extent.end > base)
+                extent = {};
     }
 
     bool has_canonical_page(std::uint32_t base) const noexcept override
@@ -417,9 +432,12 @@ public:
         // this lease before mapping the page that actually faulted.
         if (grant_write && result.page->private_write_safe && !alias &&
             !result.page->shared_storage && base >= low_address_limit &&
-            runner.supports_canonical_pages() && canonical_pages_.size() < canonical_page_limit &&
-            prefer_direct_mapping(base) && promote_canonical_page(memory, base, true))
-            return {};
+            runner.supports_canonical_pages() && canonical_pages_.size() < canonical_page_limit) {
+            const bool direct = prefer_direct_mapping(base);
+            if (try_anonymous_range(memory, base) ||
+                (direct && promote_canonical_page(memory, base, true)))
+                return {};
+        }
         const auto access_mode = mirror_access(*result.page, alias);
         const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
         const bool needs_data = result.page->bytes != zero_page;
@@ -888,16 +906,70 @@ private:
 
     bool prefer_direct_mapping(std::uint32_t base)
     {
-        // Streaming stores can dirty hundreds of pages in a single slice,
-        // faster than refresh can promote them. Admit only the faulting page
-        // after a run of adjacent first writes. Leave half of the slots for
-        // repeated writebacks and recycled mappings, even for a long stream.
+        // Keep half the slots for repeated writebacks and recycled mappings.
+        // Outside known allocation boundaries, admit only the faulting page.
         consecutive_private_stores_ = last_private_store_ + native_page_size == base
             ? consecutive_private_stores_ + 1 : 1;
         last_private_store_ = base;
         return recent_canonical(base) == base ||
             (consecutive_private_stores_ >= 8 &&
                 canonical_pages_.size() + hot_page_count_ < canonical_page_limit / 2);
+    }
+
+    bool try_anonymous_range(NativeMemoryLease& memory, std::uint32_t base)
+    {
+        if (consecutive_private_stores_ < 2 || !runner.supports_canonical_ranges() ||
+            canonical_pages_.size() + hot_page_count_ >= canonical_page_limit / 2)
+            return false;
+        const auto extent = std::ranges::find_if(allocations_, [base](const auto& allocation) {
+            return allocation.base < base && base < allocation.end;
+        });
+        if (extent == allocations_.end())
+            return false;
+        constexpr auto max_pages = ILEMU_A32_MAX_CANONICAL_RANGE;
+        const auto limit = extent->end - extent->base <= max_pages * native_page_size ? max_pages : 8U;
+        const auto count = std::min<std::size_t>({ limit, (extent->end - base) / native_page_size,
+            canonical_page_limit / 2 - canonical_pages_.size() - hot_page_count_ });
+        std::size_t available = 1;
+        while (available < count) {
+            const auto next = static_cast<std::uint32_t>(base + available * native_page_size);
+            if (pages_.contains(next) || has_canonical_page(next))
+                break;
+            ++available;
+        }
+        if (available < 2)
+            return false;
+        std::array<NativeMemoryLease::CanonicalPage, ILEMU_A32_MAX_CANONICAL_RANGE> offer;
+        const auto length = memory.offer_anonymous_range(base, std::span(offer).first(available));
+        if (!length)
+            return false;
+        if (length < 2 || length > available)
+            throw std::logic_error("invalid native canonical range length");
+        for (std::size_t i = 0; i < length; ++i) {
+            const auto& page = offer[i];
+            if (!page.pin || page.base != base + i * native_page_size ||
+                page.descriptor != offer.front().descriptor ||
+                page.offset != offer.front().offset + i * native_page_size ||
+                !page.storage || !page.permitted)
+                throw std::logic_error("invalid native canonical range offer");
+        }
+        for (std::size_t i = 0; i < length; ++i)
+            canonical_pages_.emplace(offer[i].base, std::move(offer[i]));
+        const auto& first = canonical_pages_.at(base);
+        try {
+            runner.map_canonical_page(base, first.descriptor, first.offset,
+                RunnerClient::CanonicalTarget::Empty, static_cast<std::uint32_t>(length));
+        } catch (const RunnerResponseError&) {
+            for (std::size_t i = 0; i < length; ++i)
+                canonical_pages_.erase(static_cast<std::uint32_t>(base + i * native_page_size));
+            rebuild_canonical_mirror(memory, base);
+            return true;
+        }
+        // Stores within this writable run no longer fault. Continue at its end.
+        last_private_store_ = static_cast<std::uint32_t>(base + (length - 1) * native_page_size);
+        for (std::size_t i = 0; i < length; ++i)
+            acknowledge_page(static_cast<std::uint32_t>(base + i * native_page_size));
+        return true;
     }
 
     bool promote_canonical_page(NativeMemoryLease& memory, std::uint32_t base,
@@ -1168,6 +1240,9 @@ private:
     // Direct-mapped history. A collision only delays promotion until the
     // normal writeback threshold. Zero cannot name an eligible page.
     std::array<std::uint32_t, 128> recent_canonical_ {};
+    struct Allocation { std::uint32_t base; std::uint64_t end; };
+    std::array<Allocation, 64> allocations_ {};
+    std::size_t next_allocation_ = 0;
     std::uint32_t last_private_store_ = 0;
     unsigned consecutive_private_stores_ = 0;
     std::array<std::uint32_t, canonical_page_limit> hot_pages_;

@@ -491,6 +491,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
             (hello.capabilities & ILEMU_A32_CAP_TRACKED_WRITE_GUARD) != 0;
         if ((hello.capabilities & ILEMU_A32_CAP_DATA_ALIAS) != 0)
             alias_channel_ = alias_channel.release();
+        canonical_range_supported_ = (hello.capabilities & ILEMU_A32_CAP_CANONICAL_RANGE) != 0;
         canonical_page_supported_ =
             (hello.capabilities & ILEMU_A32_CAP_CANONICAL_PAGE) != 0;
     } catch (...) {
@@ -653,16 +654,20 @@ void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
 }
 
 void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
-    std::size_t byte_offset, CanonicalTarget target)
+    std::size_t byte_offset, CanonicalTarget target, std::uint32_t count)
 {
+    if (!count || count > ILEMU_A32_MAX_CANONICAL_RANGE ||
+        (count > 1 && (!supports_canonical_ranges() || target != CanonicalTarget::Empty)))
+        throw std::invalid_argument("invalid native-a32 canonical range");
+    const auto size = count * ILEMU_A32_PAGE_SIZE;
     if (!supports_canonical_pages() || backing_fd < 0 ||
         base < ILEMU_A32_ALIAS_MIN_ADDRESS || base % ILEMU_A32_PAGE_SIZE ||
-        base > UINT32_MAX - ILEMU_A32_PAGE_SIZE ||
-        byte_offset >= ILEMU_A32_CANONICAL_BYTES || byte_offset % ILEMU_A32_PAGE_SIZE)
+        base > UINT32_MAX - size ||
+        byte_offset > ILEMU_A32_CANONICAL_BYTES - size || byte_offset % ILEMU_A32_PAGE_SIZE)
         throw std::invalid_argument("invalid native-a32 canonical page mapping");
 
     IlemuA32CanonicalPage request { base, next_alias_token(),
-        static_cast<std::uint32_t>(byte_offset), 0 };
+        static_cast<std::uint32_t>(byte_offset), count > 1 ? count : 0 };
     try {
         send_alias_fd(request.token, backing_fd);
         if (target == CanonicalTarget::PrivateMirror) {
@@ -693,7 +698,8 @@ void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
                 return;
             }
         }
-        command(ILEMU_A32_MAP_CANONICAL_PAGE, bytes_of(request), {}, {});
+        command(count > 1 ? ILEMU_A32_MAP_CANONICAL_RANGE : ILEMU_A32_MAP_CANONICAL_PAGE,
+            bytes_of(request), {}, {});
     } catch (const RunnerResponseError&) {
         // A matched helper reply proves that the transfer FD was closed.
         throw;

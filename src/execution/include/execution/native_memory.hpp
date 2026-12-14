@@ -64,6 +64,11 @@ public:
     // Exec can retain the owned host process after revoking its old mappings.
     virtual bool reset_for_exec() noexcept { return false; }
 
+    // VmMap coalesces adjacent mappings. Keep a bounded history of original
+    // allocation boundaries, invalidating a whole hint on any overlap.
+    virtual void anonymous_allocation(std::uint32_t, std::uint64_t) noexcept {}
+    virtual void mapping_changed(std::uint32_t, std::uint64_t) noexcept {}
+
     // Notify only while the address space owns the memory gate. Bound the
     // change list so notification after a guest write cannot fail allocation.
     virtual bool has_canonical_page(std::uint32_t) const noexcept { return false; }
@@ -166,6 +171,9 @@ public:
     {
         return {};
     }
+    // The first page faulted on a store. Prefault eligible zero-fill neighbors
+    // under the same lease and return an independent RW/NX pin for each page.
+    virtual std::size_t offer_anonymous_range(std::uint32_t, std::span<CanonicalPage>) { return 0; }
     // Opt in when an equal stamp certifies previously validated aliases.
     // An unknown stamp requires exact validation under the current lease.
     virtual std::optional<CanonicalObserverStamp> canonical_observer_stamp() const noexcept
