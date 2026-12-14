@@ -180,6 +180,12 @@ public:
             result.private_read_safe = private_read_safe(*page, base, permissions);
             if (shares_writes)
                 result.shared_storage = result.storage;
+            const auto& release = memory_.native_release_store_;
+            if (release && native_page_base(release->entry) == base &&
+                !shares_writes && permissions == unsigned(
+                    MemoryPermission::Read | MemoryPermission::Execute) &&
+                !memory_.range_accessible_locked(base, page_size, MemoryPermission::Write))
+                prepare_release_store(result.bytes, *release);
         } else if (memory_.find_file_mapping_locked(base)) {
             return {};
         }
@@ -401,6 +407,25 @@ public:
     }
 
 private:
+    static void prepare_release_store(execution::NativePageBytes& bytes,
+        const NativeReleaseStore& release)
+    {
+        // Verify the actual page on each fresh mirror. This keeps mapping
+        // lazy and rechecks the firmware after a COW or protection change.
+        auto routine = std::span { bytes }.subspan(
+            release.entry % page_size, release.routine.size);
+        if (!release.routine.matches(routine))
+            return;
+        // On AArch32 under an ARMv8 host, STL r1, [r0] publishes the critical
+        // section before another core takes the lock. Only replace the
+        // corresponding STR in a read-only copy that cannot be dirtied.
+        auto* instruction = routine.data() + release.offset;
+        constexpr std::uint32_t str = 0xe5801000U;
+        constexpr std::uint32_t stl = 0xe180fc91U;
+        if (std::memcmp(instruction, &str, sizeof(str)) == 0)
+            std::memcpy(instruction, &stl, sizeof(stl));
+    }
+
     static bool can_track_external_writes(const GuestPageBacking& backing)
     {
         const auto& file = backing.file_writeback_;
@@ -550,6 +575,25 @@ void AddressSpace::set_native_image_probe_address(std::uint32_t address)
     auto lock = write_lock();
     native_image_probe_address_ = address;
     native_layout_staging_exec_ = false;
+}
+
+void AddressSpace::set_native_release_store(std::uint32_t entry,
+    const FirmwareRoutine& routine, std::uint32_t offset)
+{
+    if (((entry | offset) & 3U) || routine.size > page_size - entry % page_size ||
+        std::uint64_t { offset } + sizeof(std::uint32_t) > routine.size)
+        return;
+    auto lock = write_lock();
+    const auto base = native_page_base(entry);
+    if (native_release_store_ ||
+        !range_accessible_locked(base, page_size,
+            MemoryPermission::Read | MemoryPermission::Execute) ||
+        range_accessible_locked(base, page_size, MemoryPermission::Write))
+        return;
+    native_release_store_ = NativeReleaseStore { entry, offset, routine };
+    // An image can be identified after its header has already been mirrored.
+    note_native_page_change_locked(base);
+    native_write_tracked_pages_.erase_range(base, std::uint64_t { base } + page_size);
 }
 
 std::unique_ptr<execution::NativeMemoryLease> AddressSpace::acquire_native_memory(

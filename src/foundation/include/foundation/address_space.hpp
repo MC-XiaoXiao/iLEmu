@@ -30,6 +30,7 @@
 
 #include "foundation/file_page_cache.hpp"
 #include "foundation/file_read_ahead.hpp"
+#include "foundation/firmware_routine.hpp"
 #include "foundation/guest_memory_gate.hpp"
 #include "foundation/jit_page_table.hpp"
 #include "foundation/memory_permission.hpp"
@@ -90,6 +91,10 @@ public:
     ~AddressSpace();
     // The native runner checks this fixed image address on session startup.
     void set_native_image_probe_address(std::uint32_t address);
+    // Strengthen the verified ARMv6 unlock store in the runner's RX copy.
+    // The firmware, checked reads and the software CPU keep the original STR.
+    void set_native_release_store(std::uint32_t entry,
+        const FirmwareRoutine& routine, std::uint32_t offset);
     // A task with a potentially writable alias takes a serial native lease.
     [[nodiscard]] bool native_has_writable_aliases() const noexcept
     {
@@ -881,6 +886,12 @@ private:
     mutable std::atomic<bool> native_canonical_dirty_all_ { true };
     std::uint64_t native_canonical_checked_epoch_ {};
     std::optional<std::uint32_t> native_image_probe_address_;
+    struct NativeReleaseStore {
+        std::uint32_t entry;
+        std::uint32_t offset;
+        FirmwareRoutine routine;
+    };
+    std::optional<NativeReleaseStore> native_release_store_;
     bool native_exec_after_worker_ = false;
     bool native_layout_staging_exec_ = false;
     std::atomic<bool> native_has_writable_aliases_ { };

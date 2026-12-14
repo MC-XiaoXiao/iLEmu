@@ -55,6 +55,7 @@
 #include "kernel/mach_scheduler_abi.hpp"
 #include "kernel/mach_thread_policy_abi.hpp"
 #include "foundation/macho.hpp"
+#include "foundation/firmware_routine.hpp"
 #include "foundation/memory_routine_hle.hpp"
 #include "foundation/dyld_cache_lookup_hle.hpp"
 #include "kernel/mbx_connect_hle.hpp"
@@ -110,6 +111,17 @@ namespace {
     // touching the cache; keep the check in 64-bit arithmetic so host-side
     // address overflow cannot turn an invalid range into a valid wrapped one.
     constexpr std::uint64_t arm_user_vm_max_address = 0x80000000ULL;
+
+    constexpr std::string_view legacy_system_image { "/usr/lib/libSystem.B.dylib" };
+    constexpr std::string_view legacy_spin_lock { "_OSSpinLockLock" };
+    // The single-core ARMv6 Lock, Try and Unlock routines are contiguous.
+    // Check all three before strengthening the plain STR in Unlock.
+    constexpr std::uint32_t legacy_unlock_store_offset = 72U;
+    constexpr FirmwareRoutine legacy_spin_routines { 80U,
+        { 0xee, 0x92, 0x25, 0x8f, 0x05, 0xbc, 0x56, 0xdd,
+          0xc2, 0x76, 0xa9, 0x03, 0x4f, 0xd5, 0x15, 0xbb,
+          0x3c, 0x1a, 0x58, 0xb6, 0x47, 0x92, 0x81, 0x7f,
+          0xad, 0x00, 0xa5, 0x87, 0xbb, 0x82, 0x2e, 0x6e } };
 
     constexpr std::string_view gt_racing_executable {
         "/GTRacing.app/GTRacing"
@@ -637,6 +649,11 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
     register_bluetooth_manager_hle(userland_hle_);
     register_core_crypto_hle(userland_hle_);
     const auto architecture = arm_architecture_for_model(device_model_.processor.model);
+    if (architecture == ArmArchitectureVersion::Armv6K &&
+        routine_policy == UserlandHleRegistry::RoutinePolicy::PreferFirmware) {
+        userland_hle_.register_guest_function(
+            std::string { legacy_system_image }, std::string { legacy_spin_lock });
+    }
     if (architecture == ArmArchitectureVersion::Armv7) {
         register_core_graphics_resample_hle(userland_hle_);
         register_vimage_tent_hle(userland_hle_);
@@ -1346,6 +1363,19 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
             std::optional<ContentIdentity> source_identity,
             std::shared_ptr<const MachOImage> parsed_image = { }) {
             const auto path = std::string { logical_image_path };
+            if (path.ends_with(legacy_system_image) &&
+                architecture == ArmArchitectureVersion::Armv6K &&
+                userland_hle_.routine_policy() ==
+                    UserlandHleRegistry::RoutinePolicy::PreferFirmware) {
+                const auto entry = userland_hle_.symbol_address(legacy_spin_lock);
+                if (entry && *entry >= mapping_address &&
+                    std::uint64_t { *entry } + legacy_spin_routines.size <=
+                        std::uint64_t { mapping_address } + mapping_size) {
+                    memory_.set_native_release_store(*entry,
+                        legacy_spin_routines, legacy_unlock_store_offset);
+                }
+                return;
+            }
             if (path.ends_with(uikit_image)) {
                 std::lock_guard mach_lock { shared_state_->mach_mutex };
                 if (const auto process =

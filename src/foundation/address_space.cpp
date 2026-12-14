@@ -962,6 +962,9 @@ std::shared_ptr<FileWritebackRequest> AddressSpace::flush_shared_file_pages_lock
 void AddressSpace::invalidate_mapping_leases_locked(
     std::uint32_t address, std::uint64_t end)
 {
+    if (native_release_store_ && native_release_store_->entry >= address &&
+        native_release_store_->entry < end)
+        native_release_store_.reset();
     std::erase_if(mapping_leases_, [address, end](const auto& entry) {
         const auto overlaps =
             static_cast<std::uint64_t>(entry.second.begin) < end &&
@@ -3556,6 +3559,7 @@ std::unique_ptr<AddressSpace> AddressSpace::clone() const
     result->file_pager_ = file_pager_;
     result->shared_file_writer_ = shared_file_writer_;
     result->native_image_probe_address_ = native_image_probe_address_;
+    result->native_release_store_ = native_release_store_;
     result->native_has_writable_aliases_.store(
         native_has_writable_aliases(), std::memory_order_release);
     result->exclusive_write_tracked_pages_ = exclusive_write_tracked_pages_;
