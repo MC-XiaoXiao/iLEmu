@@ -145,6 +145,9 @@ public:
         // Assigned by the shared registry at publication time so reused
         // process or transport identifiers still describe distinct surfaces.
         std::uint64_t publication_sequence { };
+        // Client-owned images can be rewritten through the original mapping
+        // without a writable CoreSurface lock.
+        bool client_memory { };
     };
 
     struct Backing {
@@ -196,6 +199,11 @@ public:
     [[nodiscard]] std::optional<Backing> find(std::uint32_t id) const;
     [[nodiscard]] std::shared_ptr<HostSurface> host_surface(
         std::uint32_t id) const;
+    struct TextureSource {
+        std::shared_ptr<HostSurface> surface;
+        bool client_written { };
+    };
+    [[nodiscard]] TextureSource texture_source(std::uint32_t id) const;
     [[nodiscard]] std::optional<std::vector<std::uint32_t>> read_argb(
         AddressSpace& memory, std::uint32_t id) const;
     struct CpuReadResult {

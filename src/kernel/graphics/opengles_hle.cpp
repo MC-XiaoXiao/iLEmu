@@ -1628,16 +1628,17 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             const auto level = texture->levels.find(0U);
             if (context->client_api == 1U && level != texture->levels.end())
                 raster_unit.base_format = level->second.base_format();
-            const auto source = level == texture->levels.end() ? nullptr
+            const auto [source, client_written] = level == texture->levels.end()
+                ? SurfaceStore::TextureSource { }
                 : level->second.surface_id
-                    ? surface_store_->host_surface(*level->second.surface_id)
-                    : level->second.host_surface;
+                    ? surface_store_->texture_source(*level->second.surface_id)
+                    : SurfaceStore::TextureSource { level->second.host_surface };
             // A retained pixmap can sample the same texture name for many
             // draws while a separate producer rewrites its CoreSurface.
             // The destination's reload boundary says nothing about that source.
             if (source && level->second.surface_id) {
                 const auto& image = level->second;
-                refresh_shared_image =
+                refresh_shared_image = client_written ||
                     surface_is_yuv422(source->descriptor().pixel_format) ||
                     source != image.host_surface ||
                     image.host_generation != std::max(source->cpu_generation(),

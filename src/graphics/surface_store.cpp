@@ -425,10 +425,9 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
         backings_.insert_or_assign(backing.id, std::move(backing));
         backing_references_.insert_or_assign(published_id, 1U);
     }
-    // The initial read populates both the host image and guest snapshot.
+    // Keep the page stamps captured by the initial read with its pixels.
+    // Sampling again here could acknowledge a later alias write.
     static_cast<void>(read_argb(memory, published_id));
-    if (const auto published = find(published_id))
-        update_guest_sync_generation(memory, *published);
     return true;
 }
 
@@ -561,6 +560,34 @@ std::shared_ptr<HostSurface> SurfaceStore::host_surface(std::uint32_t id) const
                                             : found->second.host_surface;
 }
 
+SurfaceStore::TextureSource SurfaceStore::texture_source(std::uint32_t id) const
+{
+    const auto registry = registry_;
+    std::lock_guard lock { registry->mutex };
+    const auto found = registry->objects.find(id);
+    if (found == registry->objects.end())
+        return { };
+    const auto& object = found->second;
+    if (!object.metadata.provenance.client_memory)
+        return { object.host_surface };
+
+    // A retained, read-locked client image may have changed in another
+    // task. Inspect its physical page stamps without copying the pixels or
+    // forcing direct stores through the individual write tracking path.
+    // Imports can hold the sync lock while looking up a registry object.
+    // Never wait here in the opposite order. A busy image needs revalidation.
+    auto& sync = *object.sync_state;
+    std::unique_lock sync_lock { sync.mutex, std::try_to_lock };
+    if (!sync_lock || sync.shared_page_generations.size() != object.pages.size())
+        return { object.host_surface, true };
+    for (std::size_t i = 0; i < object.pages.size(); ++i) {
+        if (object.pages[i]->shared_write_generation() !=
+            sync.shared_page_generations[i])
+            return { object.host_surface, true };
+    }
+    return { object.host_surface };
+}
+
 std::shared_ptr<SurfaceStore::SyncState> SurfaceStore::shared_sync_state(
     std::uint32_t id) const
 {
@@ -606,11 +633,13 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
                                  : CpuReadResult::State::PendingGpu, { }, 0 };
     if (surface && surface->gpu_generation() > surface->cpu_generation())
         return { CpuReadResult::State::PendingGpu, { }, 0 };
+    // Sample before reading. A concurrent write through a shared alias must
+    // remain visible to the next texture lookup even if this read missed it.
+    auto generations = memory.shared_write_generation_changes(
+        backing->base, backing->allocation_size);
     auto pixels = read_guest_argb(memory, *backing);
     if (!pixels)
         return { };
-    const auto generations = memory.shared_write_generation_changes(
-        backing->base, backing->allocation_size);
     std::uint64_t gpu_generation = 0;
     if (surface) {
         auto& baseline = sync->guest_pixel_snapshot;
@@ -654,7 +683,7 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         sync->guest_pixel_snapshot = *pixels;
     }
     if (generations)
-        sync->shared_page_generations = generations->page_generations;
+        sync->shared_page_generations = std::move(generations->page_generations);
     return { CpuReadResult::State::Completed, std::move(*pixels),
         gpu_generation };
 }

@@ -600,6 +600,7 @@ std::uint32_t CoreSurfaceHle::create_buffer(UserlandHleCall& call,
     auto backing = SurfaceStore::Backing { id, base, size, width, height,
         bytes_per_row, pixel_format, { }, planes };
     backing.provenance.producer_process_id = call.process_id();
+    backing.provenance.client_memory = !owns_memory;
     // Only the legacy continuously scanned display surface needs per-store
     // generations. Ordinary CoreSurface/IOSurface buffers publish completed
     // CPU writes at their explicit synchronization boundary instead.
