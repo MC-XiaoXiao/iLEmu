@@ -2168,9 +2168,6 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
         immutable_file_view ? immutable_file_view->backing_path().string()
         : reusable          ? reusable->cache_path
                             : stable_path(path);
-    const auto namespace_key = immutable_file_view || reusable
-                                   ? std::string { }
-                                   : namespace_path(path);
     std::shared_ptr<GuestFileGenerationRegistry> generation_registry;
     std::uint64_t generation_revision = 0;
     {
@@ -2189,9 +2186,9 @@ std::shared_ptr<FileMappingPreparation> FilePageCache::prepare_mapping(
             if (observed->generation == generation)
                 generation_revision = observed->revision;
         } else {
-            generation_revision =
-                generation_registry->observe_normalized(namespace_key, generation)
-                    .revision;
+            const auto observed = generation_registry->observe_normalized(
+                namespace_path(path), generation);
+            generation_revision = observed.revision;
         }
     }
     std::optional<ContentIdentity> content_identity;

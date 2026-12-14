@@ -640,7 +640,6 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         std::error_code error;
-        bool exists = false;
         bool created = false;
         bool truncated = false;
         const auto previous_metadata = hfs_volumes_.quotas.active(
@@ -648,7 +647,11 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             ? query_hfs_metadata(host, true, false) : std::nullopt;
         {
             std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
-            exists = std::filesystem::exists(host, error);
+            auto status = std::filesystem::status(host, error);
+            const auto exists = std::filesystem::exists(status);
+            // Match exists(path, error) for a known not_found status.
+            if (std::filesystem::status_known(status))
+                error.clear();
             if (error && error != std::errc::no_such_file_or_directory) {
                 bsd_error(cpu, error == std::errc::permission_denied
                                    ? darwin::error::permission_denied
@@ -685,7 +688,6 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                     bsd_error(cpu, darwin::error::io);
                     return;
                 }
-                exists = true;
                 created = true;
                 static_cast<void>(
                     shared_state_->guest_file_generation_registry->publish(
@@ -693,7 +695,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 output_.write("[vfs] create " + *path + " mode=" +
                               std::to_string(mode & 07777U) + "\n");
             }
-            const auto status = std::filesystem::status(host, error);
+            if (created)
+                status = std::filesystem::status(host, error);
             if (error || (!std::filesystem::is_regular_file(status) &&
                              !std::filesystem::is_directory(status))) {
                 bsd_error(cpu, error == std::errc::permission_denied
