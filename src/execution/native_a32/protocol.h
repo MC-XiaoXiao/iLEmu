@@ -33,6 +33,7 @@
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
 #define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
 #define ILEMU_A32_MAX_SVC_COMPLETIONS UINT32_C(32)
+#define ILEMU_A32_MAX_COPYOUT_COMPLETIONS UINT32_C(256)
 #define ILEMU_A32_MAX_SVC_RESULTS UINT32_C(5)
 #define ILEMU_A32_MAX_INLINE_PAGES UINT32_C(8)
 #define ILEMU_A32_MAX_INLINE_PAGES_V2 UINT32_C(32)
@@ -68,6 +69,7 @@ enum {
     ILEMU_A32_RUN_SVC_SAMPLE = 30,
     ILEMU_A32_RUN_SVC_CLOCK = 31,
     ILEMU_A32_MAP_CANONICAL_RANGE = 32,
+    ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED = 33,
 };
 
 enum {
@@ -113,6 +115,7 @@ enum {
     ILEMU_A32_CAP_RUN_MACH_SAMPLE = 1U << 27,
     ILEMU_A32_CAP_RUN_SVC_CLOCK = 1U << 28,
     ILEMU_A32_CAP_CANONICAL_RANGE = 1U << 29,
+    ILEMU_A32_CAP_RUN_SVC_COPYOUT_EXTENDED = 1U << 30,
 };
 
 enum {
@@ -327,7 +330,9 @@ typedef struct {
  * monotonic clock. Each sample adds max(0, now - host) to value with
  * saturation. An unavailable sample returns to ordinary dispatch.
  * The optional sampling window ends with this RUN and cannot be used
- * in a repair or a group. All forms share MAX_SVC_COMPLETIONS.
+ * in a repair or a group. All forms stop at MAX_SVC_COMPLETIONS
+ * except RUN_SVC_COPYOUT_EXTENDED, which uses the same wire format as
+ * RUN_SVC_COPYOUT but allows MAX_COPYOUT_COMPLETIONS.
  *
  * RUN_INLINE uses IlemuA32InlineRunRequest and the same result layout. A
  * successful SVC or TIMEOUT may append one IlemuA32InlineDirtyPage after the

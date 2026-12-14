@@ -210,7 +210,7 @@ private:
     std::vector<IlemuA32RunRequest> thread_requests_;
     std::optional<bool> requested_background_;
     bool register_calls_supported_ = false;
-    bool svc_copyout_supported_ = false;
+    std::uint8_t svc_copyout_opcode_ = 0;
     bool svc_results_supported_ = false;
     bool svc_sample_supported_ = false;
     bool mach_sample_supported_ = false;

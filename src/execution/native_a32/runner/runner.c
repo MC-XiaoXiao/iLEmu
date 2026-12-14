@@ -546,9 +546,14 @@ static size_t svc_results_size(uint32_t opcode)
         : opcode == ILEMU_A32_RUN_SVC_RESULTS ? sizeof(run_request.inline_data.results.fixed) : 0;
 }
 
+static bool is_svc_copyout(uint32_t opcode)
+{
+    return opcode == ILEMU_A32_RUN_SVC_COPYOUT || opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED;
+}
+
 static bool is_svc_batch(uint32_t opcode)
 {
-    return opcode == ILEMU_A32_RUN_SVC_COPYOUT || svc_results_size(opcode);
+    return is_svc_copyout(opcode) || svc_results_size(opcode);
 }
 
 static void begin_run(uint32_t opcode)
@@ -636,7 +641,7 @@ static bool next_shared_run(struct Carrier *carrier)
             __builtin_memcpy_inline(&run_request.inline_data.results.origin,
                 tail + sizeof(run_request.inline_data.results.fixed) + sizeof(uint32_t),
                 sizeof(IlemuA32ClockOrigin));
-    } else if (header.opcode == ILEMU_A32_RUN_SVC_COPYOUT) {
+    } else if (is_svc_copyout(header.opcode)) {
         if (extra_bytes != sizeof(uint32_t))
             return false;
         __builtin_memcpy_inline(&run_request.inline_data.copyout_value, tail, sizeof(uint32_t));
@@ -851,7 +856,9 @@ static bool sample_clock(mcontext_t *context)
 
 static bool serve_svc_batch(mcontext_t *context)
 {
-    if ((uint32_t)svc_count >= ILEMU_A32_MAX_SVC_COMPLETIONS || (context->arm_cpsr & 0x200U))
+    const uint32_t limit = svc_batch_opcode == ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED
+        ? ILEMU_A32_MAX_COPYOUT_COMPLETIONS : ILEMU_A32_MAX_SVC_COMPLETIONS;
+    if ((uint32_t)svc_count >= limit || (context->arm_cpsr & 0x200U))
         return false;
     const bool thumb = (context->arm_cpsr & THUMB) != 0;
     const uint32_t pc = context->arm_pc - (thumb ? 2U : 4U);
@@ -2400,6 +2407,7 @@ int main(void)
         ILEMU_A32_PAGE_SIZE,
         ILEMU_A32_CAP_VFP | ILEMU_A32_CAP_TLS | ILEMU_A32_CAP_SVC |
             ILEMU_A32_CAP_TIMEOUT | ILEMU_A32_CAP_WRITE_GUARDS | ILEMU_A32_CAP_RUN_SVC_COPYOUT |
+            ILEMU_A32_CAP_RUN_SVC_COPYOUT_EXTENDED |
             ILEMU_A32_CAP_RUN_SVC_RESULTS | ILEMU_A32_CAP_RUN_REGISTER_CALLS |
             ILEMU_A32_CAP_TRACKED_WRITE_GUARD |
             ILEMU_A32_CAP_INLINE_DIRTY_PAGE | ILEMU_A32_CAP_RESET_IMAGE |
@@ -2449,6 +2457,7 @@ static _Noreturn void command_loop(struct Carrier *owner)
             break;
         case ILEMU_A32_RUN:
         case ILEMU_A32_RUN_SVC_COPYOUT:
+        case ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED:
         case ILEMU_A32_RUN_SVC_RESULTS:
         case ILEMU_A32_RUN_SVC_SAMPLE:
         case ILEMU_A32_RUN_SVC_CLOCK:
