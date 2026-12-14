@@ -42,15 +42,23 @@ internal enum class SessionExecutor(val argument: String, @get:StringRes val lab
                 0L
             }
             return when {
+                "armeabi-v7a" !in Build.SUPPORTED_32_BIT_ABIS ->
+                    context.getString(
+                        if ("arm64-v8a" in Build.SUPPORTED_64_BIT_ABIS)
+                            R.string.session_executor_native_a32_arm64_only
+                        else
+                            R.string.session_executor_native_a32_unsupported
+                    )
                 pageSize != 4096L ->
                     context.getString(R.string.session_executor_native_a32_page_size, pageSize / 1024L)
-                "armeabi-v7a" !in Build.SUPPORTED_32_BIT_ABIS ->
-                    context.getString(R.string.session_executor_native_a32_unsupported)
                 !nativeRunner(context).canExecute() ->
                     context.getString(R.string.session_executor_native_a32_missing)
                 else -> null
             }
         }
+
+        fun nativeStatusDescription(context: Context): String =
+            nativeUnavailableReason(context) ?: context.getString(R.string.session_executor_native_a32_supported)
     }
 }
 
