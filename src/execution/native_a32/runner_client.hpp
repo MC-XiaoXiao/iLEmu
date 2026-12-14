@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <exception>
 #include <filesystem>
@@ -122,7 +123,12 @@ public:
     // Synchronously retire, including when a protocol exchange is ambiguous.
     void retire() noexcept { stop(); }
     void map(std::uint32_t base, unsigned permissions);
-    void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes&);
+    void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes& bytes)
+    {
+        try_map_and_push(base, permissions, bytes);
+    }
+    bool try_map_and_push(std::uint32_t base, unsigned permissions, std::span<const std::byte>);
+    std::uint64_t layout_generation() const noexcept { return layout_generation_; }
     void protect(std::uint32_t base, unsigned permissions);
     void unmap(std::uint32_t base, std::uint32_t size = ILEMU_A32_PAGE_SIZE);
     bool reset_image();
@@ -205,6 +211,8 @@ private:
     bool write_guards_ = false;
     bool tracked_write_guards_ = false;
     bool threads_supported_ = false;
+    std::uint64_t layout_generation_ = 0;
+    std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> active_slots_ { 1 };
     bool thread_slots_supported_ = false;
     std::uint32_t run_slot_flags_ = 0;
     std::vector<IlemuA32RunRequest> thread_requests_;

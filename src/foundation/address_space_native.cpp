@@ -146,9 +146,36 @@ public:
 
     std::optional<execution::NativePage> refresh_page(std::uint32_t base) override
     {
+        return mirror_page(base, false);
+    }
+
+    std::optional<execution::NativePage> mirror_page(std::uint32_t base, bool speculative,
+        std::shared_ptr<GuestPageBacking> cached = {})
+    {
         if (base != native_page_base(base) ||
             !memory_.range_accessible_locked(base, 1, MemoryPermission::None))
             return {};
+        // Take the physical read lock before publishing a speculative
+        // translation. A concurrent descriptor writer can decline the offer.
+        std::shared_lock<std::shared_mutex> lock;
+        if (cached) {
+            lock = cached->try_lock_instruction_read();
+            if (!lock)
+                return {};
+            auto [entry, inserted] = memory_.pages_->try_emplace(base);
+            if (!inserted)
+                return {};
+            auto& resident = entry->second;
+            resident.backing = std::move(cached);
+            resident.file_cached = true;
+            resident.copy_on_write_possible = true;
+            memory_.cache_page_locked(base, resident);
+            memory_.record_resident_page_locked();
+            // Read-only until the actual first store prepares COW. Do not
+            // report a guest fault for an already-resident cache hit.
+            memory_.set_vm_translation_locked(base / page_size, unsigned(MemoryPermission::Read));
+            memory_.refresh_jit_page_locked(base);
+        }
         const auto* page = memory_.find_page_locked(base);
         if (page && page->instructions)
             return {};
@@ -166,7 +193,10 @@ public:
                 const auto changed = backing.enable_shared_write_tracking();
                 memory_.finish_shared_write_tracking_locked(epoch, changed ? 1U : 0U, true);
             }
-            auto lock = backing.lock_instruction_read();
+            if (!lock)
+                lock = speculative ? backing.try_lock_instruction_read() : backing.lock_instruction_read();
+            if (!lock || (speculative && backing.has_immutable_bytes()))
+                return {};
             if (shares_writes && can_track_external_writes(backing)) {
                 result.external_write_token = backing.pin_shared_write_generation();
                 result.external_write_generation = result.external_write_token->load(
@@ -192,6 +222,48 @@ public:
         if (memory_.native_write_tracked_pages_.insert(base))
             memory_.refresh_jit_page_locked(base);
         return result;
+    }
+
+    std::optional<execution::NativePage> read_ahead_page(std::uint32_t first,
+        std::uint32_t base, unsigned permissions, bool sequential) override
+    {
+        if (permissions != unsigned(MemoryPermission::Read) || base <= first ||
+            base != native_page_base(base))
+            return {};
+        const auto* mapping = memory_.find_file_mapping_locked(first);
+        if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
+            mapping->needs_copy || mapping->transform || base >= mapping->end)
+            return {};
+        const auto region = memory_.vm_map_.region_at_or_after(first);
+        if (!region || region->address > first || std::uint64_t { base } + page_size > region->end ||
+            !memory_.range_accessible_locked(base, page_size, MemoryPermission::Read))
+            return {};
+        const auto start = std::prev(memory_.file_mappings_.upper_bound(first))->first;
+        if (!sequential && mapping->end - start > 16 * page_size)
+            return {};
+        const auto eligible = [&](std::uint32_t address, bool speculative) {
+            const auto* page = memory_.find_page_locked(address);
+            return page && page->backing && page->file_cached && !page->instructions &&
+                   (!speculative || !page->backing->has_immutable_bytes()) &&
+                   !has_writable_aliases(*page) && !page->backing->shared_write_tracking_enabled() &&
+                   translated_permissions(address, page) == permissions;
+        };
+        if (!eligible(first, false))
+            return {};
+        if (memory_.find_page_locked(base))
+            return eligible(base, true) ? mirror_page(base, true) : std::nullopt;
+        // Never clone a fork-shared page map for a speculative read.
+        if (memory_.pages_.use_count() != 1 || memory_.vm_translation_locked(base / page_size))
+            return {};
+        const auto offset = mapping->file_offset + (base - start);
+        if (offset >= mapping->backing->end_offset)
+            return {};
+        const auto count = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(page_size, mapping->backing->end_offset - offset));
+        auto cached = mapping->cache->try_resident_private_page(*mapping->backing, offset, count);
+        if (!cached || cached->shared_write_tracking_enabled())
+            return {};
+        return mirror_page(base, true, std::move(cached));
     }
 
     bool is_page_current(

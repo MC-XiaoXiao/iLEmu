@@ -1940,6 +1940,27 @@ void FilePageCache::maintain_pages_locked()
     evict_locked();
 }
 
+std::shared_ptr<GuestPageBacking> FilePageCache::try_resident_private_page(
+    const GuestFileBacking& mapping, std::uint64_t file_offset, std::uint32_t byte_count)
+{
+    const auto key = file_page_key(mapping, file_offset, byte_count, false);
+    std::unique_lock cache_lock { mutex_, std::try_to_lock };
+    if (!cache_lock)
+        return {};
+    const auto entry = pages_.find(key);
+    if (entry == pages_.end())
+        return {};
+    auto page = entry->second.page;
+    cache_lock.unlock();
+
+    // Stronger than !needs_file_read(): exclude lazy immutable views too.
+    // Once materialized, a pinned page cannot revert to a lazy file source.
+    std::unique_lock page_lock { page->mutex_, std::try_to_lock };
+    if (!page_lock || page->file_backing_ || page->has_immutable_bytes())
+        return {};
+    return page;
+}
+
 bool FilePageCache::needs_file_read(const std::shared_ptr<GuestFileBacking>& mapping,
     std::uint64_t file_offset, std::uint32_t byte_count, bool shared_vnode)
 {

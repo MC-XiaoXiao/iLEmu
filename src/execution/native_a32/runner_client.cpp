@@ -515,6 +515,7 @@ bool RunnerClient::reset_image()
 {
     if (!reset_image_supported_)
         return false;
+    ++layout_generation_;
     command(ILEMU_A32_RESET_IMAGE, {}, {}, {});
     return true;
 }
@@ -719,13 +720,18 @@ void RunnerClient::map(std::uint32_t base, unsigned permissions)
     range_command(ILEMU_A32_MAP, { base, ILEMU_A32_PAGE_SIZE, permissions });
 }
 
-void RunnerClient::map_and_push(std::uint32_t base, unsigned permissions,
-    const NativePageBytes& bytes)
+bool RunnerClient::try_map_and_push(std::uint32_t base, unsigned permissions,
+    std::span<const std::byte> bytes)
 {
+    if (bytes.empty() || bytes.size() > ILEMU_A32_MAX_RANGE || bytes.size() % native_page_size)
+        throw std::invalid_argument("invalid native mirror range");
+    const auto size = static_cast<std::uint32_t>(bytes.size());
     std::array frames {
         range_frame(ILEMU_A32_MAP, base, permissions),
-        range_frame(ILEMU_A32_PUSH, base, 0, ILEMU_A32_PAGE_SIZE)
+        range_frame(ILEMU_A32_PUSH, base, 0, size)
     };
+    for (auto& frame : frames)
+        frame.range.size = size;
     iovec segments[] {
         { frames.data(), sizeof(frames) },
         { const_cast<std::byte*>(bytes.data()), bytes.size() }
@@ -741,9 +747,14 @@ void RunnerClient::map_and_push(std::uint32_t base, unsigned permissions,
             receive_reply(ILEMU_A32_PUSH, {}, deadline);
         } catch (const RunnerResponseError&) {
         }
+        // A refused speculative MAP installed nothing. Retry only the
+        // demand page. A PUSH failure after a successful MAP is fatal.
+        if (size > native_page_size)
+            return false;
         throw;
     }
     receive_reply(ILEMU_A32_PUSH, {}, deadline);
+    return true;
 }
 
 void RunnerClient::protect(std::uint32_t base, unsigned permissions)
@@ -982,12 +993,18 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
             if (slot >= occupied.size() || occupied[slot])
                 return std::nullopt;
             occupied.set(slot);
+        } else {
+            occupied.set(i);
         }
         if (thread_slots_supported_ ? slot == 0 : i == 0)
             set_leader_background(background[i]);
         export_run(requests[i], *threads[i], timeout_ms, slot_flags(slot, background[i]));
     }
     prepare_run_exchange();
+    // Worker creation can install private VMAs even on partial failure.
+    // Only a successful group reply proves all requested slots exist.
+    if ((occupied & ~active_slots_).any())
+        ++layout_generation_;
     const auto opcode = thread_slots_supported_ ? ILEMU_A32_RUN_SLOTS : ILEMU_A32_RUN_THREADS;
     const auto deadline = send_command(opcode, std::as_bytes(requests), {});
     IlemuA32Header header;
@@ -1012,6 +1029,7 @@ std::optional<RunnerClient::RunOutcome> RunnerClient::run_threads(
     receive_bytes(std::as_writable_bytes(results), deadline);
     receive_bytes(writable_bytes_of(outcome.dirty_pages).first(dirty_bytes), deadline);
     outcome.dirty_count = dirty_bytes / sizeof(std::uint32_t);
+    active_slots_ |= occupied;
     outcome.result = results.front();
     return outcome;
 }
@@ -1025,6 +1043,9 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
 
     IlemuA32InlineBatchRequestV2 command_body;
     auto& request = command_body.run;
+    // A singleton can silently fall back to the owner if creation fails.
+    if (!active_slots_[run_slot_flags_ >> 1U])
+        ++layout_generation_;
     export_run(request, thread, timeout_ms, run_slot_flags_);
     RunOutcome outcome {};
     if (batch)
@@ -1345,6 +1366,8 @@ IlemuA32Header RunnerClient::receive_header(std::uint32_t opcode, Clock::time_po
     if (repair_applied)
         *repair_applied = !repair_failed;
     if (header.status != 0) {
+        if (header.status == EEXIST || header.status == EADDRNOTAVAIL)
+            ++layout_generation_;
         const auto operation = opcode == ILEMU_A32_HELLO
             ? std::string("initialize runner")
             : "runner command " + std::to_string(header.opcode);
