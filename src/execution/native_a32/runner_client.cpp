@@ -940,7 +940,8 @@ void RunnerClient::set_leader_background(bool background) noexcept
 void RunnerClient::prepare_run_exchange()
 {
 #if defined(__ANDROID__)
-    if (exchange_ && !exchange_active_ && ExchangeScope::current()) {
+    if (auto* scope = ExchangeScope::current(); exchange_ && !exchange_active_ && scope) {
+        scope->place_runner(pid_);
         command(ILEMU_A32_BEGIN_EXCHANGE, {}, {}, {});
         exchange_active_ = true;
     }

@@ -3307,7 +3307,10 @@ void EmulatorSession::run()
         const bool headless = native_a32 && !display_presenter && !live_control;
         const auto execution_scope = independent_event_owner || headless
             ? options.executor_factory.enter_control(execution_channel_count,
-                  headless ? ControlMode::Headless : ControlMode::Interactive)
+                  headless ? ControlMode::Headless
+                      : native_a32 && guest_processor_count == 1
+                          ? ControlMode::InteractiveUniprocessor
+                          : ControlMode::Interactive)
             : nullptr;
         if (native_a32) {
             output.marker("[native-a32] initial-host-channels=" +
