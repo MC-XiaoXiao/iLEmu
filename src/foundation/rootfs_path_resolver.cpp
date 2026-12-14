@@ -7,9 +7,11 @@
 
 #include "foundation/rootfs_path_resolver.hpp"
 
+#include <cerrno>
 #include <string>
 #include <sys/stat.h>
 #include <system_error>
+#include <unistd.h>
 
 namespace ilemu {
 namespace {
@@ -64,20 +66,40 @@ std::filesystem::path RootfsPathResolver::resolve(std::string_view guest_path,
                 // and a components vector for every component and redirect.
                 const auto saved = host[prefix_length];
                 host[prefix_length] = '\0';
-                struct stat status { };
-                const auto symlink = ::lstat(host.c_str(), &status) == 0 &&
-                    S_ISLNK(status.st_mode);
+                // A non-link reports EINVAL. For a short link the same
+                // syscall also returns the target, with no separate lstat.
+                std::string target;
+                char buffer[512];
+                const auto size =
+                    ::readlink(host.c_str(), buffer, sizeof(buffer));
+                if (size > 0 &&
+                    static_cast<std::size_t>(size) < sizeof(buffer)) {
+                    target.assign(buffer, static_cast<std::size_t>(size));
+                } else if (size >= 0 ||
+                           (errno != EINVAL && errno != ENOENT &&
+                               errno != ENOTDIR)) {
+                    // A full buffer may have been truncated. Preserve the
+                    // original error handling on unusual or inaccessible nodes.
+                    struct stat status { };
+                    if (::lstat(host.c_str(), &status) == 0 &&
+                        S_ISLNK(status.st_mode)) {
+                        std::error_code error;
+                        target = std::filesystem::read_symlink(
+                            host.c_str(), error).native();
+                        if (error) {
+                            host[prefix_length] = saved;
+                            return relative.empty()
+                                       ? rootfs_
+                                       : std::filesystem::path { host };
+                        }
+                    }
+                }
                 host[prefix_length] = saved;
-                if (symlink) {
-                    std::error_code error;
-                    const auto target = std::filesystem::read_symlink(
-                        std::filesystem::path { std::string_view { host.data(), prefix_length } }, error);
-                    if (error)
-                        return relative.empty() ? rootfs_ : std::filesystem::path { host };
+                if (!target.empty()) {
                     std::string redirected;
-                    if (!target.is_absolute() && begin != 0U)
+                    if (target.front() != '/' && begin != 0U)
                         redirected.assign(relative, 0U, begin - 1U);
-                    append_normalized(redirected, target.native());
+                    append_normalized(redirected, target);
                     if (!final_component) {
                         if (!redirected.empty())
                             redirected += '/';
