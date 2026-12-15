@@ -249,6 +249,8 @@ void CompatibilityKernel::dispatch_bsd_events(Cpu& cpu, std::uint32_t number)
                     bsd_error(cpu, bsd_support::invalid_argument);
                     return;
                 }
+                if (poll_gate_.attached())
+                    shared_state_->note_io_event_transition();
             } else parameters = shared_state_->compass.parameters();
             for (std::size_t index = 0; index < parameters.size(); ++index) {
                 if (!memory_.write32(registers[2] + static_cast<std::uint32_t>(index * 4), parameters[index])) {

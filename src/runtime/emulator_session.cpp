@@ -651,6 +651,8 @@ void EmulatorSession::run()
             shutdown_gles_renderer();
         }
     } renderer_lifetime { gles_renderer, display_presenter.get() };
+    if (!native_a32)
+        enable_jit_gles_worker();
     if (const auto path = options.frame_output) {
         frame_file_presenter = std::make_unique<FrameFilePresenter>(*path);
     }
@@ -3239,9 +3241,12 @@ void EmulatorSession::run()
                         edge += step * (1 + (now - edge) / step);
                 }
                 const auto anchor = valid_edge ? realtime_pacer->device_time_at(edge) : 0;
-                if (!native_a32)
+                if (!native_a32) {
                     initial_runtime->kernel->set_jit_panel_cadence(period, anchor);
-                else if (valid_edge || last_panel_period)
+                    if (display_presenter && observed.period_ns != last_panel_period)
+                        display_presenter->set_measured_display_period(
+                            std::chrono::nanoseconds { observed.period_ns });
+                } else if (valid_edge || last_panel_period)
                     initial_runtime->kernel->set_panel_cadence(period, anchor);
                 if ((last_panel_period != observed.period_ns || !panel_clock_reports) &&
                     panel_clock_reports < 6) {
@@ -3509,6 +3514,7 @@ void EmulatorSession::run()
         PhysicalInput::Binding input_binding { physical_input,
             [execution = guest_execution_coordinator.get()] {
                 execution->notify_host_completion();
+                interrupt_gles_host_wait();
             } };
         // With no frontend to service, a native boot owns the caller for
         // this loop. The control scope restores its affinity on return.
@@ -4057,6 +4063,9 @@ void EmulatorSession::run()
         // during the traversal, including the shared socket commit below.
         const auto poll_epoch = initial_runtime->kernel->poll_epoch();
         const bool io_changed = !previous_poll_epoch || previous_poll_epoch->io != poll_epoch.io;
+        const bool vnode_changed = !previous_poll_epoch || previous_poll_epoch->vnode != poll_epoch.vnode;
+        const bool process_changed = !previous_poll_epoch || previous_poll_epoch->process != poll_epoch.process;
+        const bool fsevents_changed = !previous_poll_epoch || previous_poll_epoch->fsevents != poll_epoch.fsevents;
         const bool hid_changed = !previous_poll_epoch || previous_poll_epoch->hid != poll_epoch.hid;
         const bool file_changed = !native_a32 &&
             (!previous_poll_epoch || previous_poll_epoch->file != poll_epoch.file);
@@ -4077,7 +4086,6 @@ void EmulatorSession::run()
         // is published. In that gap visit every task regardless of the bits.
         const bool full_poll = native_a32 || poll_list_changed || receivers_changed ||
             polled_runtime_count > PollDirtySet::capacity ||
-            polled_mach_generation - mach_since > 16U ||
             !initial_runtime->kernel->mach_notification_complete_for(polled_mach_generation) ||
             initial_runtime->kernel->mach_topology_changed_since(mach_since);
         if (!native_a32) {
@@ -4087,8 +4095,7 @@ void EmulatorSession::run()
                     runtimes[slot]->kernel->set_event_poll_slot(slot);
             }
             poll_index.begin(*poll_dirty, full_poll, io_changed, hid_changed, file_changed,
-                display_scanout_owner ? display_scanout_owner->kernel->event_poll_slot()
-                                      : PollDirtySet::capacity);
+                vnode_changed, process_changed, fsevents_changed);
             if (!full_poll) {
                 poll_index.include_deadlines([&](std::size_t slot) {
                     return runtimes[slot]->kernel->needs_event_poll(poll_now, poll_host_now_ns);
@@ -4709,7 +4716,24 @@ void EmulatorSession::run()
             dispatch.reason == GuestDispatchReason::ExplicitHandoff)
             static_cast<void>(guest_execution_policy.host_continuation(
                 scheduler, dispatch_now, true));
-        const auto preferred_thread = dispatch.preferred_thread;
+        auto preferred_thread = dispatch.preferred_thread;
+        const auto urgent_receiver = [&](XnuThreadId thread) {
+            return input_preferred_thread == thread || queued_input_thread == thread ||
+                (display_receive_pending && display_urgent_receiver_thread == thread) ||
+                (dispatch.preferred_thread == thread &&
+                    dispatch.reason == GuestDispatchReason::RealtimeReceiver);
+        };
+        // After two exclusions give the skipped thread the first lane, never
+        // a concurrent lease on the same address space. Urgent handoffs win.
+        if (!native_a32 && deferred_same_vm_thread && deferred_same_vm_skips >= 2U &&
+            dispatch.reason != GuestDispatchReason::Debugger &&
+            dispatch.reason != GuestDispatchReason::ExplicitHandoff &&
+            (!preferred_thread || (!urgent_receiver(*preferred_thread) &&
+                !guest_parallelism_policy.should_serialize(*preferred_thread)))) {
+            const auto info = scheduler.info(*deferred_same_vm_thread);
+            if (info && info->state == XnuThreadState::Runnable)
+                preferred_thread = deferred_same_vm_thread;
+        }
         const auto is_interactive_or_essential_process = [&](const Runtime& runtime) {
             const auto& task = runtime.kernel->process();
             const auto pid = task.pid;
@@ -4756,14 +4780,27 @@ void EmulatorSession::run()
             }
         }
         const auto requires_serial_slice = [&](XnuThreadId thread) {
-            if (guest_parallelism_policy.should_serialize(thread))
+            if (debugger_only || urgent_receiver(thread) ||
+                guest_parallelism_policy.should_serialize(thread))
                 return true;
             if (!interaction_throttle_active && !display_callback_work_active &&
                 !input_preferred_thread)
                 return false;
             const auto* runtime = runtime_index.find(thread.process);
-            return preferred_thread == thread ||
-                (runtime && is_interactive_or_essential_process(*runtime));
+            return runtime && is_interactive_or_essential_process(*runtime);
+        };
+        const auto has_ui_peer = [&](const AddressSpace* memory) {
+            if (!scheduler.runnable_count())
+                return false;
+            const auto peer = [&](XnuThreadId thread) {
+                const auto* runtime = runtime_index.find(thread.process);
+                return runtime && runtime->memory.get() != memory &&
+                    is_interactive_or_essential_process(*runtime);
+            };
+            for (std::size_t processor = 0; processor < guest_processor_count; ++processor)
+                if (scheduler.peek_matching_for_processor(processor, peer))
+                    return true;
+            return false;
         };
         auto reservable_ticks = remaining_ticks;
         std::optional<XnuThreadId> skipped_same_vm;
@@ -4775,31 +4812,41 @@ void EmulatorSession::run()
             // its processor. Visit the remaining processors in queue order.
             const auto processor = lane == 0U ? preferred_processor
                 : lane <= preferred_processor ? lane - 1U : lane;
-            const auto hint = processor == preferred_processor
-                                  ? preferred_thread
-                                  : std::nullopt;
+            auto hint = processor == preferred_processor ? preferred_thread : std::nullopt;
             const bool cpu_diagnostics =
                 performance_counters().cpu_source_diagnostics_enabled();
             const auto ordinary_head = cpu_diagnostics || !scheduled_batch.empty()
                 ? scheduler.peek_next_for_processor(processor) : std::nullopt;
-            if (!scheduled_batch.empty() && ordinary_head) {
-                if (requires_serial_slice(*ordinary_head))
-                    break;
-                // Prefer exclusive VM access, but XNU may never demote the
-                // first lane when runnable threads fit on the guest CPUs.
-                if ((ordinary_head != deferred_same_vm_thread || deferred_same_vm_skips < 2U) &&
-                    std::any_of(scheduled_batch.begin(), scheduled_batch.end(),
-                        [&](const auto& selected) {
-                            return selected.thread.process == ordinary_head->process;
-                        })) {
-                    skipped_same_vm = ordinary_head;
-                    break;
-                }
+            if (!scheduled_batch.empty()) {
+                if (!ordinary_head)
+                    continue;
+                const auto eligible = [&](XnuThreadId thread) {
+                    const auto* runtime = runtime_index.find(thread.process);
+                    if (!runtime || requires_serial_slice(thread) ||
+                        (interaction_throttle_active &&
+                            !is_interactive_or_essential_process(*runtime)))
+                        return false;
+                    for (const auto& selected : scheduled_batch) {
+                        const auto* owner = runtime_index.find(selected.thread.process);
+                        if (!owner || owner->memory.get() == runtime->memory.get()) {
+                            if (thread == ordinary_head && !skipped_same_vm)
+                                skipped_same_vm = thread;
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                // Look past an ineligible head without dequeuing it. A bound
+                // thread on a later processor may still own an independent VM.
+                hint = eligible(*ordinary_head) ? ordinary_head :
+                    scheduler.peek_matching_for_processor(processor, eligible);
+                if (!hint)
+                    continue;
             }
             const auto ordinary_info = cpu_diagnostics && ordinary_head
                 ? scheduler.info(*ordinary_head) : std::nullopt;
             auto scheduled = scheduler.choose_next(processor, hint);
-            if (!scheduled && hint && !debugger_only)
+            if (!scheduled && hint && !debugger_only && scheduled_batch.empty())
                 scheduled = scheduler.choose_next(processor);
             if (scheduled) {
                 if (scheduler_handoff_thread &&
@@ -4923,10 +4970,18 @@ void EmulatorSession::run()
                 break;
         }
         if (!native_a32) {
-            if (!skipped_same_vm || deferred_same_vm_thread != skipped_same_vm)
+            // A singleton input turn cannot consume a deferred grant.
+            if (deferred_same_vm_thread && !scheduled_batch.empty() &&
+                scheduled_batch.front().thread != deferred_same_vm_thread &&
+                requires_serial_slice(scheduled_batch.front().thread)) {
+                const auto deferred = scheduler.info(*deferred_same_vm_thread);
+                if (deferred && deferred->state == XnuThreadState::Runnable)
+                    skipped_same_vm = deferred_same_vm_thread;
+            }
+            if (deferred_same_vm_thread != skipped_same_vm)
                 deferred_same_vm_skips = 0;
             deferred_same_vm_thread = skipped_same_vm;
-            if (skipped_same_vm)
+            if (skipped_same_vm && deferred_same_vm_skips < 2U)
                 ++deferred_same_vm_skips;
         }
 
@@ -5081,9 +5136,8 @@ void EmulatorSession::run()
                 return guest_parallelism_policy.should_serialize(
                     prepared.scheduled.thread);
             });
-        // Already selected threads in different VMs can run to their next SVC
-        // concurrently. Keep a compute lane active while syscall-heavy peers
-        // approach the same ordered kernel commit.
+        // Check the final batch again before granting exclusive VM leases.
+        // An SVC-dense thread always uses the immediate serial path.
         const auto independent_memory = [&] {
             for (auto current = prepared_slices.begin();
                 current != prepared_slices.end(); ++current) {
@@ -5098,8 +5152,7 @@ void EmulatorSession::run()
         // A recovery step, like a debugger step, runs without a parallel
         // memory lease. Keep it out of concurrent JIT batches.
         const auto parallel_guest_batch = prepared_slices.size() > 1U &&
-            !progress_step_pending && (native_a32 || serial_lanes == 0 ||
-                (serial_lanes < std::ssize(prepared_slices) && independent_memory()));
+            !progress_step_pending && (native_a32 || (serial_lanes == 0 && independent_memory()));
         if (physical_input && parallel_guest_batch)
             guest_execution_coordinator->arm_host_completions(true);
         if (!native_a32 && parallel_guest_batch) {
@@ -5199,6 +5252,12 @@ void EmulatorSession::run()
                 prepared.host_continuation.emplace(*prepared.runtime->kernel,
                     scheduler, prepared.scheduled.thread,
                     prepared.execution.continue_until_host_deadline);
+                if (!native_a32) {
+                    prepared.host_continuation->jit_peer_runnable =
+                        [&has_ui_peer, memory = prepared.runtime->memory.get()] {
+                            return has_ui_peer(memory);
+                        };
+                }
                 prepared.execution.continuation = &*prepared.host_continuation;
             }
         }
@@ -5269,6 +5328,7 @@ void EmulatorSession::run()
                                 realtime_pacer->host_deadline_for(*next));
                     }
                 }
+                GlesCopyAssist assist { execution.continuation != nullptr && independent_event_owner };
                 std::array<GuestExecutionRequest*, 1> request { &execution };
                 if (independent_event_owner) {
                     // Preserve the coordinator's own signal whenever armed.

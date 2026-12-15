@@ -26,6 +26,11 @@ public:
     struct DependencyMask {
         std::array<std::uint64_t, bucket_count / 64> words { };
 
+        void merge(const DependencyMask& other) noexcept
+        {
+            for (std::size_t i = 0; i < words.size(); ++i)
+                words[i] |= other.words[i];
+        }
         void reset() noexcept { words.fill(0); }
         void set(std::size_t index) noexcept
         {
@@ -173,6 +178,18 @@ public:
     {
         return std::max(topology_.load(std::memory_order_acquire),
             objects_[bucket(object)].load(std::memory_order_acquire));
+    }
+
+    [[nodiscard]] std::uint64_t latest(const DependencyMask& mask) const noexcept
+    {
+        auto latest = topology_.load(std::memory_order_acquire);
+        for (std::size_t w = 0; w < mask.words.size(); ++w) {
+            for (auto bits = mask.words[w]; bits; bits &= bits - 1U) {
+                const auto i = w * 64 + static_cast<std::size_t>(std::countr_zero(bits));
+                latest = std::max(latest, objects_[i].load(std::memory_order_acquire));
+            }
+        }
+        return latest;
     }
 
     static void add_dependency(DependencyMask& mask, std::uint32_t object)

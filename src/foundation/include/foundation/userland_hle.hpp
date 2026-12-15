@@ -249,7 +249,7 @@ public:
         std::string symbol, std::vector<FirmwareRoutine> sites,
         Handler handler, RoutineKind kind = RoutineKind::Bridge);
     void register_call_gate(std::string image_suffix,
-        std::function<void(UserlandHleCall&, Handler)> gate);
+        std::function<void(UserlandHleCall&, const Handler&)> gate);
     void register_prefix(std::string image_suffix, std::string symbol_prefix,
         Handler handler, SymbolLookup lookup = SymbolLookup::Image,
         EntryPatch patch = EntryPatch::Memory,
@@ -582,7 +582,7 @@ private:
     execution::RegisterCallBatch* register_calls(
         const Registration& registration, std::uint32_t entry);
     bool finish_call(UserlandHleCall& call);
-    std::map<std::string, std::function<void(UserlandHleCall&, Handler)>>
+    std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>>
         call_gates_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
     std::map<std::size_t, std::uint64_t> host_call_thread_generations_;

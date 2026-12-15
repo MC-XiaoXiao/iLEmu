@@ -89,6 +89,12 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
             registration.deferred_delete = found->deferred_delete;
             registration.workqueue_servicer = found->workqueue_servicer;
         }
+        if (poll_gate_.attached() && signed_filter == darwin::kqueue::filter_signal) {
+            if (!ident || ident >= darwin::signal::count)
+                return bsd_support::invalid_argument;
+            registration.data = found == queue->second.end() ? 0 : found->data;
+            registration.flags |= darwin::kqueue::event_clear;
+        }
         if (signed_filter == darwin::kqueue::filter_timer) {
             registration.timer = KeventTimer::create(data, filter_flags,
                 shared_state_->clock,

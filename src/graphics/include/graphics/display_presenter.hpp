@@ -32,7 +32,11 @@ public:
     vulkan_presenter_configuration() const = 0;
     virtual void set_host_graphics(
         std::shared_ptr<HostGraphicsDevice> graphics) = 0;
+    // Zero restores the frontend's nominal refresh interval.
+    virtual void set_measured_display_period(std::chrono::nanoseconds) { }
     virtual void present(DisplayFrame frame) = 0;
+    // Direct admission can hand a frame to the presenter without an owner poll.
+    [[nodiscard]] virtual bool needs_event_pump_after_present() const { return true; }
     virtual void flush_presentation() = 0;
     // A Guest submission can arrive just before the scheduler enters its
     // interactive idle wait.  The scheduler must poll again before sleeping

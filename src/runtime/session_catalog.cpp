@@ -170,8 +170,13 @@ bool CatalogMaintenance::collect_mutations(
 {
     constexpr std::size_t maximum_mutations_per_poll = 128;
     watcher_.poll();
-    const auto host_changes = watcher_.publish_stable(host_resources_,
-        *kernel.guest_file_generation_registry(), 64, true);
+    const bool host_pending = !kernel.event_poll_gate().attached() || watcher_.publication_pending();
+    if (!host_pending && !kernel.guest_file_mutations_pending())
+        return false;
+    const auto host_changes = host_pending
+        ? watcher_.publish_stable(host_resources_,
+              *kernel.guest_file_generation_registry(), 64, true)
+        : HostFileWatchDrain { };
     for (const auto& path : host_changes.changed_paths) {
         if (const auto known = host_changes.stable_identities.find(path);
             known != host_changes.stable_identities.end()) {
@@ -339,12 +344,17 @@ void CatalogMaintenance::schedule()
 void CatalogMaintenance::poll(
     CompatibilityKernel& kernel, bool idle, PollMode mode)
 {
-    accept_completion();
+    if (task_ || !kernel.event_poll_gate().attached())
+        accept_completion();
     if (mode == PollMode::Drain)
         return;
     structural_pending_ |= collect_mutations(kernel);
-    if (mode != PollMode::Boundary && watcher_.registration_pending()) {
-        watcher_.advance_registration(16, std::chrono::microseconds { 100 });
+    const bool jit = kernel.event_poll_gate().attached();
+    if ((jit || mode != PollMode::Boundary) && watcher_.registration_pending()) {
+        if (jit && mode != PollMode::Quiet)
+            watcher_.advance_active_registration(HostResourceController::Clock::now());
+        else
+            watcher_.advance_registration(16, std::chrono::microseconds { 100 });
         if (!registration_reported_ && !watcher_.registration_pending()) {
             output_.line("[host-watch] registration=complete watches=" +
                          std::to_string(watcher_.watch_count()));

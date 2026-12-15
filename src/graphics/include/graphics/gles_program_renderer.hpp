@@ -107,7 +107,11 @@ public:
 // A retained host-owned result is also a queue credit: completed readbacks
 // remain accounted until the core consumes or cancels their observer.
 struct GlesWorkResult {
+    struct Credits;
+
 private:
+    std::shared_ptr<Credits> credits_;
+    std::size_t credit_bytes_ { };
     std::shared_ptr<GlesWorkCompletion> completion_ {
         std::make_shared<GlesWorkCompletion>()
     };
@@ -117,12 +121,7 @@ public:
     GlesWorkResult(const GlesWorkResult&) = delete;
     GlesWorkResult& operator=(const GlesWorkResult&) = delete;
     DisplayFrame frame;
-    std::function<void()> release_credit;
-    ~GlesWorkResult()
-    {
-        if (release_credit)
-            release_credit();
-    }
+    ~GlesWorkResult();
     [[nodiscard]] std::uint64_t sequence() const
     {
         return completion_->sequence();
@@ -135,6 +134,13 @@ public:
     }
     // Producer-only. Admission assigns identity before releasing the queue
     // lock; execution publishes once after writing all owned output.
+    // Retain the credit only after FIFO admission, even if the result
+    // outlives the executor.
+    void arm_credit(const std::shared_ptr<Credits>& credits, std::size_t bytes) noexcept
+    {
+        credits_ = credits;
+        credit_bytes_ = bytes;
+    }
     void assign_sequence(std::uint64_t sequence) noexcept
     {
         completion_->sequence_ = sequence;
@@ -203,9 +209,13 @@ private:
     std::size_t payload_bytes);
 [[nodiscard]] std::uint64_t gles_completion_generation();
 void set_gles_completion_wake(std::function<void()> wake);
-// Only a session's idle wait uses this, never a graphics call continuation.
-void wait_gles_host_activity(
-    std::uint64_t observed, std::chrono::nanoseconds timeout);
+// Physical input can interrupt a serial JIT ticket without publishing a
+// spurious graphics completion. The predicate must only read atomics.
+void interrupt_gles_host_wait();
+void wait_gles_host_activity(std::uint64_t observed,
+    std::chrono::nanoseconds timeout, bool (*interrupted)() = nullptr);
+// Opt in before the session's first worker submission. Shutdown resets it.
+void enable_jit_gles_worker();
 void shutdown_gles_program_worker();
 
 // Core-facing command publisher. The executor above remains a host-only API;

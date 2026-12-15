@@ -336,7 +336,12 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         {
             const auto node_path = resolve_guest_path(cpu, *path, false).generic_string();
             std::lock_guard socket_lock { shared_state_->socket_mutex };
-            if (shared_state_->unix_socket_nodes.erase(node_path) != 0) {
+            if (const auto node = shared_state_->unix_socket_nodes.find(node_path);
+                node != shared_state_->unix_socket_nodes.end()) {
+                const auto object = node->second.io_object_id;
+                shared_state_->unix_socket_nodes.erase(node);
+                if (object)
+                    shared_state_->note_io_object_transition(object);
                 // Existing connections and the listening open description
                 // remain alive, but new pathname lookups must stop now.
                 shared_state_->unix_listeners.erase(node_path);

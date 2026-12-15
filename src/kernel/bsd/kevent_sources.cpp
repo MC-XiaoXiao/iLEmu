@@ -64,6 +64,11 @@ CompatibilityKernel::kevent_source_state(
             .available = 0U,
         };
     }
+    case filter_signal:
+        if (poll_gate_.attached())
+            return KeventSourceState { .ready = registration.data > 0,
+                .available = static_cast<std::uint32_t>(registration.data) };
+        return KeventSourceState { };
     case filter_timer: {
         const auto deadline = registration.timer
             ? registration.timer->deadline() : std::nullopt;

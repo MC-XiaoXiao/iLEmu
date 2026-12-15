@@ -27,7 +27,7 @@ class JitEventPollIndex {
 
 public:
     void begin(DirtySet& dirty, bool full, bool io_changed, bool hid_changed,
-        bool file_changed, std::size_t scanout_slot)
+        bool file_changed, bool vnode_changed, bool process_changed, bool fsevents_changed)
     {
         word_ = 0;
         for (std::size_t w = 0; w < ready_.size(); ++w) {
@@ -40,14 +40,21 @@ public:
                 ready_[w] |= hid_[w];
             if (file_changed)
                 ready_[w] |= file_[w];
+            if (vnode_changed)
+                ready_[w] |= vnode_[w];
+            if (process_changed)
+                ready_[w] |= process_[w];
+            if (fsevents_changed)
+                ready_[w] |= fsevents_[w];
         }
         if (full) {
             armed_.fill(0);
             io_.fill(0);
             hid_.fill(0);
             file_.fill(0);
-        } else if (scanout_slot < DirtySet::capacity) {
-            set(ready_, scanout_slot, true);
+            vnode_.fill(0);
+            process_.fill(0);
+            fsevents_.fill(0);
         }
     }
 
@@ -83,10 +90,14 @@ public:
         set(io_, slot, gate.interested(EventPollGate::Io));
         set(hid_, slot, gate.interested(EventPollGate::Hid));
         set(file_, slot, gate.interested(EventPollGate::File));
+        set(vnode_, slot, gate.interested(EventPollGate::Vnode));
+        set(process_, slot, gate.interested(EventPollGate::Process));
+        set(fsevents_, slot, gate.interested(EventPollGate::Fsevents));
     }
 
 private:
     Mask ready_ { }, armed_ { }, io_ { }, hid_ { }, file_ { };
+    Mask vnode_ { }, process_ { }, fsevents_ { };
     std::size_t word_ { };
 };
 

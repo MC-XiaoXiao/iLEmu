@@ -220,6 +220,10 @@ public:
     {
         return shared_state_->guest_file_generation_registry;
     }
+    [[nodiscard]] bool guest_file_mutations_pending() const noexcept
+    {
+        return shared_state_->guest_file_generation_registry->mutations_pending();
+    }
     [[nodiscard]] std::vector<GuestFileMutationEvent> take_guest_file_mutations(
         std::size_t maximum_events);
     void clear_thread_io_policy(std::size_t processor_id);
@@ -1141,6 +1145,7 @@ private:
         std::uint32_t object;
         std::uint64_t generation;
     };
+    using MachPollDependencies = boost::container::small_vector<MachPollDependency, 4>;
     [[nodiscard]] bool mach_poll_clean_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
         std::uint64_t io_generation) const;
@@ -1151,13 +1156,26 @@ private:
         std::size_t processor, std::uint64_t io_generation);
     [[nodiscard]] std::uint64_t io_event_generation_snapshot_locked() const;
     void note_local_io_event_transition_locked() noexcept;
+    [[nodiscard]] std::uint32_t socket_io_object_locked(std::uint32_t fd) const;
+    [[nodiscard]] std::uint8_t descriptor_interest_locked(std::uint32_t fd,
+        IoObjectGeneration::Mask& objects) const;
+    [[nodiscard]] std::uint8_t wait_interest_locked(std::size_t processor,
+        IoObjectGeneration::Mask& objects) const;
+    struct IoSample {
+        std::uint64_t local, io, vnode, process, fsevents, objects;
+        [[nodiscard]] std::uint64_t scoped(std::uint8_t interest) const;
+    };
+    [[nodiscard]] IoSample sample_io_locked() const;
+    [[nodiscard]] bool published_io_current_locked() const;
+    [[nodiscard]] bool snapshot_io_current_locked() const;
+    [[nodiscard]] std::uint64_t scoped_io_generation_locked(std::uint8_t interest) const;
     [[nodiscard]] bool pending_io_poll_required_locked(
         std::size_t processor);
     [[nodiscard]] bool pending_io_mach_observation_current_locked(
         std::size_t processor, std::uint64_t observed,
-        std::vector<MachPollDependency>* dependencies = nullptr) const;
+        MachPollDependencies* dependencies = nullptr) const;
     void remember_pending_io_not_ready_locked(std::size_t processor,
-        std::uint64_t io_generation, std::uint64_t mach_generation);
+        std::uint64_t io_generation, std::uint64_t mach_generation, const IoSample& before);
     struct HostSocketWatch {
         std::uint32_t fd;
         std::shared_ptr<HostSocket> socket;
@@ -1186,6 +1204,11 @@ private:
     pending_io_deadline_locked(std::size_t processor) const;
     [[nodiscard]] bool is_descriptor_only_io_wait_locked(
         std::size_t processor) const noexcept;
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    descriptor_host_probe_deadline_locked(std::uint32_t fd,
+        bool want_read, bool want_write) const;
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    pending_io_host_probe_deadline_locked(std::size_t processor) const;
     [[nodiscard]] bool pending_io_requires_host_poll_locked(
         std::size_t processor) const;
     [[nodiscard]] bool has_pending_event_locked(
@@ -1303,13 +1326,15 @@ private:
     [[nodiscard]] bool workqueue_kevent_poll_required(
         std::span<const KeventRegistration> registrations,
         std::optional<std::uint64_t>& sampled_guest_time,
-        std::uint64_t io_generation,
-        bool io_changed) const;
+        std::uint64_t io_generation, bool io_changed,
+        const IoSample* probe_start = nullptr) const;
     void note_workqueue_kevent_transition();
     [[nodiscard]] bool mach_kevent_observation_current(
         const KeventRegistration& registration) const;
+    void consider_queue_deadline_locked(std::uint32_t fd,
+        std::optional<std::uint64_t>& deadline) const;
     [[nodiscard]] bool kevent_mach_poll_required(std::uint32_t queue_fd,
-        std::vector<MachPollDependency>* dependencies = nullptr) const;
+        MachPollDependencies* dependencies = nullptr) const;
     [[nodiscard]] std::optional<std::uint32_t> socket_pending_byte_count(
         std::uint32_t fd, std::uint32_t& darwin_error) const;
     [[nodiscard]] std::shared_ptr<bsd::baseband_device::OpenDescription>
@@ -1421,6 +1446,13 @@ private:
         std::uint64_t generation { };
         xnu::ipc::ReceiveQueueGeneration::DependencyMask dependencies;
         std::size_t mach_count { };
+        std::uint64_t local_generation { };
+        std::uint8_t interest { };
+        std::uint64_t scoped_generation { };
+        IoObjectGeneration::Mask io_objects { };
+        std::uint64_t object_generation { };
+        std::chrono::steady_clock::time_point host_probe {
+            std::chrono::steady_clock::time_point::max() };
         const KeventRegistration* registrations { };
         std::size_t registration_count { };
         boost::container::small_vector<std::size_t, 16> other_indices;
@@ -1649,6 +1681,18 @@ private:
         std::chrono::steady_clock::time_point next_host_probe;
         bool host_probe_required { };
         bool descriptor_only_wait { };
+        std::uint8_t interest { EventPollGate::SharedIo };
+        std::uint64_t scoped_generation { };
+        IoObjectGeneration::Mask io_objects { };
+        std::uint64_t object_generation { };
+        bool mach_cached { }, mach_untracked { };
+        MachPollDependencies mach_dependencies { };
+
+        [[nodiscard]] bool tracks_mach(std::uint64_t local, std::uint64_t topology) const
+        {
+            return mach_cached && !mach_untracked && local_io_generation == local &&
+                topology_generation == topology;
+        }
     };
     // Knote changes affect this process's descriptor namespace. Shared I/O
     // producers retain their independent cross-process generation.
@@ -1670,11 +1714,11 @@ private:
             if (processor < slots.size())
                 slots[processor].reset();
         }
-        void store(std::size_t processor, const PendingIoPollCache& value)
+        void store(std::size_t processor, PendingIoPollCache&& value)
         {
             if (processor >= slots.size())
                 slots.resize(processor + 1);
-            slots[processor] = value;
+            slots[processor] = std::move(value);
         }
     } pending_io_poll_cache_;
     std::vector<std::uint32_t> select_read_scratch_, select_write_scratch_;
@@ -1683,10 +1727,16 @@ private:
     // Zero forces a poll. Only the serial poller may publish a future deadline.
     EventPollGate poll_gate_;
     void poll_candidates_locked(std::vector<std::size_t>& processors,
-        PollMode mode);
+        PollMode mode, const IoSample& before);
     std::uint64_t pending_event_topology_generation_ { 1 };
     std::uint64_t pending_event_poll_topology_generation_ { };
     std::uint64_t pending_event_poll_io_generation_ { };
+    IoObjectGeneration::Subscription io_subscription_;
+    std::uint64_t published_object_generation_ { };
+    std::uint64_t published_io_generation_ { };
+    std::uint8_t published_io_interest_ { };
+    bool published_io_valid_ { };
+    IoSample previous_poll_io_ { };
     std::uint64_t pending_event_poll_hid_generation_ { };
     std::uint64_t pending_event_poll_mach_generation_ { };
     std::optional<std::uint64_t> pending_event_poll_deadline_;
@@ -1699,11 +1749,15 @@ private:
     // processors for delivery. Other readiness domains retain their own gates.
     xnu::ipc::ReceiveQueueGeneration::Subscription pending_mach_subscription_;
     mutable xnu::ipc::ReceiveQueueGeneration::Subscription workqueue_mach_subscription_;
-    std::vector<MachPollDependency> pending_event_mach_dependencies_;
+    MachPollDependencies pending_event_mach_dependencies_;
     xnu::ipc::ReceiveQueueGeneration::DependencyMask pending_event_mach_dependency_mask_;
     std::vector<std::size_t> pending_event_mach_candidates_;
     std::uint64_t pending_event_mach_snapshot_receiver_generation_ { };
     bool pending_event_mach_snapshot_valid_ { };
+    // Parked waits only. Publication also includes workqueue and file interests.
+    std::uint8_t snapshot_io_interest_ { };
+    std::uint64_t snapshot_io_generation_ { }, snapshot_object_generation_ { };
+    IoObjectGeneration::Mask snapshot_io_objects_ { };
     struct PendingIoDeadlineCache {
         std::uint64_t generation { };
         std::optional<std::uint64_t> deadline;

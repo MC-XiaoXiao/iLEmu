@@ -131,7 +131,7 @@ void OpenGlesHle::cancel_pending_work(std::optional<std::size_t> processor)
 }
 
 void OpenGlesHle::enter_graphics_call(
-    UserlandHleCall& call, UserlandHleRegistry::Handler handler)
+    UserlandHleCall& call, const UserlandHleRegistry::Handler& handler)
 {
     // All public GL wrappers resolve TLS before their prefixed driver entry,
     // including programmable and query calls. GLI entries already name their
@@ -144,17 +144,19 @@ void OpenGlesHle::enter_graphics_call(
         return;
     }
     if (call.symbol() == "_glReadPixels") {
+        std::shared_ptr<ReadPixelsOutput> output;
         try {
-            const auto output = capture_read_pixels_output(call);
-            handler = [this, output](UserlandHleCall& ready) {
-                read_pixels(ready, output);
-            };
+            output = capture_read_pixels_output(call);
         } catch (const std::bad_alloc&) {
             set_gl_error(call, gles_abi::out_of_memory);
             return;
         }
+        await_graphics_call(call, [this, output](UserlandHleCall& ready) {
+            read_pixels(ready, output);
+        });
+    } else {
+        await_graphics_call(call, handler);
     }
-    await_graphics_call(call, std::move(handler));
     // A context switch, draw, resource access or query always traps. The
     // registered setters only update CPU-side state between those stops.
     if (!call.has_pending_completion() && !sync_lease_ &&
@@ -206,19 +208,25 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
         framebuffer->second.color_texture, 0U, writable);
 }
 
-void OpenGlesHle::await_graphics_call(
-    UserlandHleCall& call, UserlandHleRegistry::Handler handler)
+bool OpenGlesHle::graphics_call_ready(
+    UserlandHleCall& call, const GraphicsHandler& handler)
 {
+    if (jit_draws_ && renderer_lifetime_->active() && !needs_completion_poll() &&
+        !pending_program_target_ && call.symbol() != "_glGetError" &&
+        !should_wait_for_target_allocation(call)) {
+        return !prepare_pixmap_surface(call, handler) &&
+               !prepare_texture_target(call, handler);
+    }
     if (!renderer_lifetime_->activate()) {
         call.suspend_for_host(
             [this] {
                 return renderer_lifetime_->active() ||
                        GlesRendererOwner::capacity();
             },
-            [this, handler = std::move(handler)](UserlandHleCall& resumed) {
+            [this, handler = handler.retain()](UserlandHleCall& resumed) {
                 await_graphics_call(resumed, handler);
             });
-        return;
+        return false;
     }
     service_graphics_completions();
     if (sync_lease_ && !sync_lease_->consumed) {
@@ -226,11 +234,11 @@ void OpenGlesHle::await_graphics_call(
         // lease. Other guest threads, devices and processes keep executing.
         const auto lease = sync_lease_;
         call.suspend_for_host([lease] { return lease->ready(); },
-            [this, handler = std::move(handler)](UserlandHleCall& resumed) {
+            [this, handler = handler.retain()](UserlandHleCall& resumed) {
                 await_graphics_call(resumed, handler);
             },
             lease->result ? lease->result->sequence() : 0);
-        return;
+        return false;
     }
     sync_lease_.reset();
     // Native draws own their inputs, so CPU state commands may continue.
@@ -243,7 +251,7 @@ void OpenGlesHle::await_graphics_call(
         if (indexed_draw || symbol == "_glDrawArrays") {
             if (const auto predecessor = frame_draw_predecessor(call)) {
                 draw(call, indexed_draw, &*predecessor);
-                return;
+                return false;
             }
         }
         const auto target_access = flush_boundary(symbol) ||
@@ -266,10 +274,10 @@ void OpenGlesHle::await_graphics_call(
             service_frame_draw(true);
         } else if (dependency) {
             call.suspend_for_host([dependency] { return dependency->ready(); },
-                [this, handler = std::move(handler)](UserlandHleCall& resumed) {
+                [this, handler = handler.retain()](UserlandHleCall& resumed) {
                     await_graphics_call(resumed, handler);
                 }, dependency->sequence());
-            return;
+            return false;
         }
     }
     if (should_wait_for_target_allocation(call)) {
@@ -282,11 +290,11 @@ void OpenGlesHle::await_graphics_call(
                 return GlesRendererOwner::capacity() ||
                        !GlesRendererOwner::retirement_pending();
             },
-            [this, lease, handler = std::move(handler)](UserlandHleCall& resumed) {
+            [this, lease, handler = handler.retain()](UserlandHleCall& resumed) {
                 lease->consume();
                 await_graphics_call(resumed, handler);
             });
-        return;
+        return false;
     }
     if (symbol == "_glGetError" && program_renderer_ &&
         !program_renderer_->issuer_ready(call.cpu().processor_id())) {
@@ -297,18 +305,17 @@ void OpenGlesHle::await_graphics_call(
                 return !program_renderer_ ||
                        program_renderer_->issuer_ready(issuer, boundary);
             },
-            [handler = std::move(handler)](
+            [handler = handler.retain()](
                 UserlandHleCall& resumed) { handler(resumed); },
             boundary);
-        return;
+        return false;
     }
     if (pending_program_target_ && flush_boundary(symbol)) {
-        await_program_flush(call, std::move(handler));
-        return;
+        await_program_flush(call, handler.retain());
+        return false;
     }
-    if (!prepare_pixmap_surface(call, handler) &&
-        !prepare_texture_target(call, handler))
-        handler(call);
+    return !prepare_pixmap_surface(call, handler) &&
+           !prepare_texture_target(call, handler);
 }
 
 void OpenGlesHle::await_program_flush(

@@ -29,6 +29,15 @@ struct OpenGlesHle::FrameDraw {
     bool indexed { };
 };
 
+void OpenGlesHle::recycle_vertices(FrameDraw& draw)
+{
+    if (!jit_draws_)
+        return;
+    auto& a = vertex_scratch_.front();
+    auto& b = vertex_scratch_.back();
+    draw.host->recycle_vertices(a.capacity() <= b.capacity() ? a : b, scratch_limit);
+}
+
 void OpenGlesHle::service_frame_draw(bool process_live)
 {
     auto& front = pending_frame_draws_.front();
@@ -36,6 +45,7 @@ void OpenGlesHle::service_frame_draw(bool process_live)
         const auto pending =
             std::exchange(front, std::move(pending_frame_draws_.back()));
         const auto succeeded = pending->host->complete();
+        recycle_vertices(*pending);
         if (!process_live || pending->owner != renderer_owner_)
             continue;
         if (succeeded && pending->binding.framebuffer_texture != 0U &&
@@ -244,6 +254,7 @@ try {
     pending->lease->result = pending->result;
     const auto result = pending->result;
     auto complete = [this, pending](UserlandHleCall& resumed) {
+        recycle_vertices(*pending);
         try {
             if (pending->owner != renderer_owner_ ||
                 !binding_live(pending->binding) ||

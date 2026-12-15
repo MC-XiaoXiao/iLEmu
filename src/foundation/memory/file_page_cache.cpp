@@ -1242,6 +1242,49 @@ void GuestFileGenerationRegistry::erase_entry_locked(
     entries_.erase(iterator);
 }
 
+void GuestFileGenerationRegistry::set_watch_notifier(
+    std::function<void(std::uint32_t)> notify)
+{
+    std::lock_guard lock { mutex_ };
+    notify_watch_ = std::move(notify);
+}
+
+std::shared_ptr<const VnodeWatchHandle> GuestFileGenerationRegistry::acquire_watch(
+    const std::string& normalized_path, GuestFileGenerationSnapshot& initial)
+{
+    std::lock_guard lock { mutex_ };
+    if (!notify_watch_)
+        return { }; // Native polling retains the existing mutation epoch.
+    const auto it = entries_.find(normalized_path);
+    if (it == entries_.end())
+        return { };
+    auto& entry = it->second;
+    initial = entry.snapshot;
+    if (auto watch = entry.watch.lock())
+        return watch;
+    // Always leave room for an unpinned LRU victim, even with a full
+    // registry of knotes. Overflow falls back to the shared vnode epoch.
+    if (entries_.size() >= maximum_tracked_paths &&
+        std::none_of(entries_.begin(), entries_.end(), [&](const auto& other) {
+            return &other.second != &entry && other.second.watch.expired();
+        }))
+        return { };
+    auto watch = std::make_shared<VnodeWatchHandle>();
+    if (!entry.needs_reobserve)
+        watch->revision.store(entry.snapshot.revision, std::memory_order_release);
+    entry.watch = watch;
+    return watch;
+}
+
+void GuestFileGenerationRegistry::invalidate_watch_locked(Entry& entry)
+{
+    entry.needs_reobserve = true;
+    if (const auto watch = entry.watch.lock()) {
+        watch->revision.store(0, std::memory_order_release);
+        notify_watch_(watch->io_object_id);
+    }
+}
+
 void GuestFileGenerationRegistry::set_snapshot_locked(
     EntryMap::iterator iterator, GuestFileGenerationSnapshot snapshot)
 {
@@ -1260,7 +1303,7 @@ void GuestFileGenerationRegistry::set_snapshot_locked(
             aliases != vnode_aliases_.end()) {
             for (const auto alias : aliases->second) {
                 if (alias != iterator)
-                    alias->second.needs_reobserve = true;
+                    invalidate_watch_locked(alias->second);
             }
         }
     };
@@ -1279,12 +1322,43 @@ void GuestFileGenerationRegistry::set_snapshot_locked(
                 vnode_aliases_.erase(*previous);
         }
     }
+    const auto watch = iterator->second.watch.lock();
+    if (watch && previous) {
+        auto& changes = watch->changes;
+        const auto& before = *iterator->second.snapshot.generation;
+        const auto kind = snapshot.last_mutation;
+        if (previous != next) {
+            auto& terminal = kind == GuestFileMutationKind::Rename
+                ? changes.renamed : changes.removed;
+            terminal = snapshot.revision;
+            // Existing observers own the frozen history. The pathname can
+            // now be reused, or evicted, independently of those observers.
+            iterator->second.watch.reset();
+        } else {
+            const auto& after = *snapshot.generation;
+            if (before.file_size != after.file_size ||
+                before.modified_seconds != after.modified_seconds ||
+                before.modified_nanoseconds != after.modified_nanoseconds ||
+                kind == GuestFileMutationKind::Write || kind == GuestFileMutationKind::Truncate ||
+                kind == GuestFileMutationKind::SharedWriteback)
+                changes.write = snapshot.revision;
+            if (after.file_size > before.file_size)
+                changes.extend = snapshot.revision;
+            if (before.changed_seconds != after.changed_seconds ||
+                before.changed_nanoseconds != after.changed_nanoseconds)
+                changes.attrib = snapshot.revision;
+        }
+    }
     iterator->second.snapshot = std::move(snapshot);
     iterator->second.needs_reobserve = false;
+    if (watch) {
+        watch->revision.store(iterator->second.snapshot.revision, std::memory_order_release);
+        notify_watch_(watch->io_object_id);
+    }
 }
 
 void GuestFileGenerationRegistry::erase_subtree_entries_locked(
-    const std::string& normalized_path)
+    const std::string& normalized_path, GuestFileMutationKind mutation)
 {
     const std::filesystem::path subtree { normalized_path };
     for (auto iterator = entries_.begin(); iterator != entries_.end();) {
@@ -1299,7 +1373,17 @@ void GuestFileGenerationRegistry::erase_subtree_entries_locked(
             continue;
         }
         const auto path = iterator->first;
-        erase_entry_locked(iterator++);
+        if (iterator->second.watch.expired()) {
+            erase_entry_locked(iterator++);
+        } else if (mutation != GuestFileMutationKind::SubtreeCreate) {
+            // Preserve the terminal event even if a hard link to the same
+            // inode is installed at this path before the next knote probe.
+            set_snapshot_locked(iterator++, { next_revision_++, std::nullopt,
+                mutation, std::nullopt });
+        } else {
+            // Retain the handle and aliases until the new namespace is probed.
+            invalidate_watch_locked((iterator++)->second);
+        }
         invalidate_global_identity(path);
     }
 }
@@ -1307,7 +1391,11 @@ void GuestFileGenerationRegistry::erase_subtree_entries_locked(
 void GuestFileGenerationRegistry::evict_entries_locked()
 {
     while (entries_.size() > maximum_tracked_paths && !entry_lru_.empty()) {
-        erase_entry_locked(entries_.find(entry_lru_.front()));
+        const auto victim = entries_.find(entry_lru_.front());
+        if (victim->second.watch.expired())
+            erase_entry_locked(victim);
+        else
+            touch_entry_locked(victim);
     }
 }
 
@@ -1333,6 +1421,8 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::record_normalized(
     if (!force_revision && entry.snapshot.revision != 0 &&
         entry.snapshot.generation == generation) {
         entry.needs_reobserve = false;
+        if (const auto watch = entry.watch.lock())
+            watch->revision.store(entry.snapshot.revision, std::memory_order_release);
         return entry.snapshot;
     }
     set_snapshot_locked(iterator, { next_revision_++,
@@ -1359,7 +1449,7 @@ void GuestFileGenerationRegistry::enqueue_mutation_locked(
         if (parent != normalized_path) {
             if (const auto parent_entry = entries_.find(parent);
                 parent_entry != entries_.end()) {
-                parent_entry->second.needs_reobserve = true;
+                invalidate_watch_locked(parent_entry->second);
             }
         }
     }
@@ -1386,6 +1476,7 @@ void GuestFileGenerationRegistry::enqueue_mutation_locked(
     pending_mutations_.push_back(
         GuestFileMutationEvent { next_mutation_sequence_++,
             std::filesystem::path { normalized_path }, mutation });
+    mutations_pending_.store(true, std::memory_order_release);
 }
 
 GuestFileGenerationSnapshot GuestFileGenerationRegistry::observe_normalized(
@@ -1467,15 +1558,40 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::observe(
 }
 
 GuestFileGenerationSnapshot GuestFileGenerationRegistry::observe_watch(
-    const std::string& normalized_path, const std::filesystem::path& path)
+    const std::string& normalized_path, const std::filesystem::path& path,
+    const VnodeWatchHandle* handle, VnodeWatchHandle::Changes& changes)
 {
     {
         std::lock_guard lock { mutex_ };
+        if (handle && (handle->changes.removed || handle->changes.renamed)) {
+            changes = handle->changes;
+            return { }; // Never resolve a detached watch against a replacement.
+        }
         if (const auto iterator = entries_.find(normalized_path);
             iterator != entries_.end() &&
-            iterator->second.snapshot.revision != 0 &&
-            !iterator->second.needs_reobserve) {
-            return iterator->second.snapshot;
+            iterator->second.snapshot.revision != 0) {
+            auto& entry = iterator->second;
+            if (const auto watch = entry.watch.lock()) {
+                if (!entry.needs_reobserve) {
+                    changes = watch->changes;
+                    return entry.snapshot;
+                }
+                // A second publisher must not be overwritten by a stale stat
+                // after it has already signalled this handle.
+                const auto generation = read_generation(path);
+                if (entry.snapshot.generation != generation) {
+                    set_snapshot_locked(iterator, { next_revision_++, generation,
+                        GuestFileMutationKind::Observation, std::nullopt });
+                    invalidate_global_identity(normalized_path);
+                } else {
+                    entry.needs_reobserve = false;
+                    watch->revision.store(entry.snapshot.revision, std::memory_order_release);
+                }
+                changes = watch->changes;
+                return entry.snapshot;
+            }
+            if (!entry.needs_reobserve)
+                return entry.snapshot;
         }
     }
     return record_normalized(normalized_path, read_generation(path),
@@ -1520,7 +1636,7 @@ void GuestFileGenerationRegistry::publish_subtree_create(
     const auto normalized = normalize_path(path);
     {
         std::lock_guard lock { mutex_ };
-        erase_subtree_entries_locked(normalized);
+        erase_subtree_entries_locked(normalized, GuestFileMutationKind::SubtreeCreate);
     }
     static_cast<void>(publish(path, GuestFileMutationKind::SubtreeCreate));
 }
@@ -1531,7 +1647,7 @@ void GuestFileGenerationRegistry::publish_subtree_remove(
     const auto normalized = normalize_path(path);
     {
         std::lock_guard lock { mutex_ };
-        erase_subtree_entries_locked(normalized);
+        erase_subtree_entries_locked(normalized, GuestFileMutationKind::SubtreeRemove);
     }
     static_cast<void>(publish(path, GuestFileMutationKind::SubtreeRemove));
 }
@@ -1540,7 +1656,19 @@ void GuestFileGenerationRegistry::publish_subtree_rename(
     const std::filesystem::path& source,
     const std::filesystem::path& destination)
 {
-    publish_subtree_remove(source);
+    const auto key = normalize_path(source);
+    bool watched;
+    {
+        std::lock_guard lock { mutex_ };
+        erase_subtree_entries_locked(key, GuestFileMutationKind::Rename);
+        // The root knote has already recorded Rename. Keep the catalog's
+        // subtree boundary without overwriting that descriptor observation.
+        watched = entries_.contains(key);
+        if (watched)
+            enqueue_mutation_locked(key, GuestFileMutationKind::SubtreeRemove);
+    }
+    if (!watched)
+        static_cast<void>(publish(source, GuestFileMutationKind::SubtreeRemove));
     publish_subtree_create(destination);
 }
 
@@ -1557,6 +1685,7 @@ std::vector<GuestFileMutationEvent> GuestFileGenerationRegistry::take_mutations(
         result.push_back(std::move(pending_mutations_.front()));
         pending_mutations_.pop_front();
     }
+    mutations_pending_.store(!pending_mutations_.empty(), std::memory_order_release);
     return result;
 }
 
@@ -1572,7 +1701,8 @@ std::optional<GuestFileGenerationSnapshot> GuestFileGenerationRegistry::current(
     const auto key = normalize_path(path);
     std::lock_guard lock { mutex_ };
     const auto entry = entries_.find(key);
-    if (entry == entries_.end())
+    if (entry == entries_.end() ||
+        (entry->second.needs_reobserve && !entry->second.watch.expired()))
         return std::nullopt;
     return entry->second.snapshot;
 }

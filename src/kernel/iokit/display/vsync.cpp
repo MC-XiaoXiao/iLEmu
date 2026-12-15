@@ -157,8 +157,18 @@ namespace {
                    message.display_vsync_registration_generation ==
                        registration_generation;
         });
-        if (messages.size() != old_size)
+        if (messages.size() == old_size)
+            return;
+        if (!state.io_object_generation) {
             state.note_mach_queue_topology_change_locked();
+            return;
+        }
+        state.note_mach_queue_topology_change_locked(notification_port);
+        if (const auto links = state.mach_port_set_links_by_member.find(notification_port);
+            links != state.mach_port_set_links_by_member.end()) {
+            for (const auto& link : links->second)
+                state.note_mach_queue_topology_change_locked(link.set_object);
+        }
     }
 
     KernelSharedState::MachMessage make_vsync_message(

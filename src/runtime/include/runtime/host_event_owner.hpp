@@ -52,6 +52,8 @@ class HostEventOwner {
         DisplayPresenter* native_display { };
         ControlChannel* native_control { };
         NativeWait owner_wait { NativeWait::None };
+        bool owner_sleeping { };
+        std::size_t guest_waiters { };
         bool guest_waiting { }, display_wait_unflushed { };
         std::uint64_t guest_wait_generation { };
         std::chrono::steady_clock::time_point guest_wait_deadline;
@@ -99,14 +101,17 @@ class HostEventOwner {
         {
             DisplayPresenter* display_wake { };
             ControlChannel* control_wake { };
+            bool wake_cv;
             {
                 std::lock_guard lock { mutex };
+                wake_cv = !jit_control_input || owner_sleeping;
                 if (owner_wait == NativeWait::Display)
                     display_wake = native_display;
                 else if (owner_wait == NativeWait::Control)
                     control_wake = native_control;
             }
-            owner_changed.notify_one();
+            if (wake_cv)
+                owner_changed.notify_one();
             // The adapter is armed under mutex before unlocking to enter its
             // wait. Its existing retained wake covers that crossing window.
             if (display_wake)
@@ -114,21 +119,34 @@ class HostEventOwner {
             if (control_wake)
                 control_wake->wake_event_wait();
         }
-        void wake_owner()
+        void wake_owner(bool display_wait_only = false)
         {
             {
                 std::lock_guard lock { mutex };
+                if (display_wait_only && owner_wait != NativeWait::Display)
+                    return;
                 ++owner_generation;
             }
             notify_owner();
         }
-        void wake_guest() noexcept
+        void wake_guest(bool host_completion = false) noexcept
         {
+            bool wake, interrupt_owner;
             {
                 std::lock_guard lock { mutex };
                 ++event_generation;
+                wake = !jit_control_input || guest_waiters != 0;
+                // Changing the generation also disarms a native wait that
+                // hasn't started yet. Only interrupt one already armed.
+                interrupt_owner = host_completion && (!jit_control_input ||
+                    !active.load(std::memory_order_acquire) || owner_wait != NativeWait::None);
+                if (interrupt_owner)
+                    ++owner_generation;
             }
-            guest_changed.notify_all();
+            if (wake)
+                guest_changed.notify_all();
+            if (interrupt_owner)
+                notify_owner();
         }
         void wait_guest(std::chrono::nanoseconds timeout, std::uint64_t polled)
         {
@@ -140,6 +158,19 @@ class HostEventOwner {
             const auto maximum = std::chrono::steady_clock::time_point::max();
             guest_wait_deadline = timeout == std::chrono::nanoseconds::max()
                     || timeout >= maximum - now ? maximum : now + timeout;
+            struct GuestWaiter {
+                std::size_t& count;
+                explicit GuestWaiter(std::size_t& waiters) : count { waiters } { ++count; }
+                ~GuestWaiter() { --count; }
+            };
+            // Short JIT deadlines do not close direct frame admission. The
+            // generation retains completions arriving before the CV is armed.
+            if (jit_control_input && timeout <= std::chrono::milliseconds { 20 } &&
+                !display_wait_unflushed) {
+                GuestWaiter waiter { guest_waiters };
+                guest_changed.wait_until(lock, guest_wait_deadline, ready);
+                return;
+            }
             guest_wait_generation = polled;
             guest_waiting = true;
             ++owner_generation;
@@ -148,6 +179,7 @@ class HostEventOwner {
             lock.lock();
             std::exception_ptr error;
             try {
+                GuestWaiter waiter { guest_waiters };
                 if (guest_wait_deadline == maximum)
                     guest_changed.wait(lock, ready);
                 else
@@ -163,6 +195,7 @@ class HostEventOwner {
             // SDL idle wait closes direct admission. Rejoin the owner's first
             // poll before resuming Guest execution, just as the original
             // single-owner wait/poll loop did. Active turns never do this.
+            GuestWaiter waiter { guest_waiters };
             guest_changed.wait(lock, [&] {
                 return !display_wait_unflushed || ui_error || stopping.load();
             });
@@ -208,15 +241,22 @@ class HostEventOwner {
         {
             state_->invoke([this, graphics = std::move(graphics)]() mutable { real_->set_host_graphics(std::move(graphics)); });
         }
+        void set_measured_display_period(std::chrono::nanoseconds period) override
+        {
+            real_->set_measured_display_period(period);
+        }
         void present(DisplayFrame frame) override
         {
             // SdlDisplay admission already owns its frame mutex. Native direct
             // admission is closed by its owner before orientation/window work.
             // A full mailbox can block present, so wake an idle native owner
             // before submission as well as after a frame becomes visible.
-            state_->wake_owner();
+            const bool jit = state_->active.load(std::memory_order_acquire) &&
+                state_->jit_control_input;
+            state_->wake_owner(/* display_wait_only */ jit);
             real_->present(std::move(frame));
-            state_->wake_owner();
+            if (!jit || real_->needs_event_pump_after_present())
+                state_->wake_owner();
         }
         void flush_presentation() override
         {
@@ -235,8 +275,7 @@ class HostEventOwner {
         bool supports_completion_wake() const noexcept override { return completion_wake_; }
         void wake_event_wait() noexcept override
         {
-            state_->wake_guest();
-            state_->wake_owner();
+            state_->wake_guest(/* host_completion */ true);
             if (!state_->active.load())
                 real_->wake_event_wait();
         }
@@ -275,14 +314,16 @@ class HostEventOwner {
             auto touch = real_->take_touch_events();
             auto buttons = real_->take_button_events();
             auto ringer = real_->take_ringer_switch_events();
-            bool changed = !text.empty() || !touch.empty() || !buttons.empty() || !ringer.empty();
+            const bool input = !text.empty() || !touch.empty() || !buttons.empty() || !ringer.empty();
+            bool changed = input;
+            bool wake;
             {
                 std::lock_guard lock { state_->mutex };
                 const auto resumed = state_->display_wait_unflushed;
                 state_->display_wait_unflushed = false;
-                if (resumed)
-                    state_->guest_changed.notify_all();
-                if (changed)
+                if (input && state_->jit_control_input)
+                    state_->physical_input.generation.notify();
+                else if (input)
                     state_->physical_input.publish();
                 changed |= state_->running != running;
                 state_->running = running;
@@ -294,9 +335,15 @@ class HostEventOwner {
                 State::append(state_->ringer, std::move(ringer));
                 if (changed)
                     ++state_->event_generation;
+                wake = (changed || resumed) &&
+                    (!state_->jit_control_input || state_->guest_waiters != 0);
             }
-            if (changed)
+            if (wake)
                 state_->guest_changed.notify_all();
+            // GLES completion can hold its wake lock while entering this
+            // mailbox. Never take that lock from inside the mailbox.
+            if (input && state_->jit_control_input)
+                state_->physical_input.interrupt_wait();
         }
     };
     class Control final : public ControlChannel {
@@ -364,8 +411,7 @@ class HostEventOwner {
         bool supports_completion_wake() const noexcept override { return completion_wake_; }
         void wake_event_wait() noexcept override
         {
-            state_->wake_guest();
-            state_->wake_owner();
+            state_->wake_guest(/* host_completion */ true);
             if (!state_->active.load())
                 real_->wake_event_wait();
         }
@@ -400,18 +446,22 @@ class HostEventOwner {
             const bool input = state_->jit_control_input &&
                 std::any_of(commands.begin(), commands.end(), interactive);
             bool changed = !commands.empty();
+            bool wake;
             {
                 std::lock_guard lock { state_->mutex };
                 if (input)
-                    state_->physical_input.publish();
+                    state_->physical_input.generation.notify();
                 changed |= closed != state_->closed;
                 state_->closed = closed;
                 State::append(state_->commands, std::move(commands));
                 if (changed)
                     ++state_->event_generation;
+                wake = changed && (!state_->jit_control_input || state_->guest_waiters != 0);
             }
-            if (changed)
+            if (wake)
                 state_->guest_changed.notify_all();
+            if (input)
+                state_->physical_input.interrupt_wait();
             return changed;
         }
     };
@@ -484,7 +534,7 @@ public:
             throw;
         }
         bool external_stop_forwarded { };
-        constexpr auto service_period = std::chrono::milliseconds { 1 };
+        const auto service_period = std::chrono::milliseconds { jit_control_input ? 4 : 1 };
         auto service_deadline = std::chrono::steady_clock::now();
         auto control_deadline = service_deadline;
         for (;;) {
@@ -534,7 +584,7 @@ public:
                     state_->wake_guest();
                 }
             }
-            // Activity keeps its independent absolute 1ms cadence. Only an
+            // Activity keeps its independent absolute cadence. Only an
             // actual Guest wait can transfer that wait to the native owner.
             const auto now = std::chrono::steady_clock::now();
             if (service_deadline <= now)
@@ -545,6 +595,11 @@ public:
                 break;
             }
             auto deadline = service_deadline;
+            // A busy control channel still gets its 1 ms follow-up. A full
+            // mailbox is rearmed by Control::poll when the guest drains it.
+            if (jit_control_input && !failed && state_->control && !state_->closed &&
+                state_->commands.size() < max_queued_commands)
+                deadline = std::min(deadline, control_deadline);
             auto native_wait = NativeWait::None;
             if (!failed && state_->guest_waiting && !state_->pending_locked()
                 && state_->event_generation == state_->guest_wait_generation
@@ -573,7 +628,9 @@ public:
                         state_->control_input_pending.load(std::memory_order_acquire));
             };
             if (native_wait == NativeWait::None || changed()) {
+                state_->owner_sleeping = true;
                 state_->owner_changed.wait_until(lock, deadline, changed);
+                state_->owner_sleeping = false;
                 continue;
             }
             state_->owner_wait = native_wait;

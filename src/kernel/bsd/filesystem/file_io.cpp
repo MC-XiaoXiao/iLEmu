@@ -206,8 +206,12 @@ void CompatibilityKernel::service_file_io()
         // A read or failed admission can still drop the last fileglob after
         // close(2). Publish its final-close effects after releasing the reference.
         const auto& file = operation.description;
-        const bool shared = !accelerated || mutation ||
-            (file && file.use_count() == 1 && (file->written() ||
+        // Regular writes publish their own registry mutation. Final close
+        // publishes its own filesystem events. Only lock release and opaque
+        // host calls also need to wake unrelated descriptor waiters.
+        const bool shared = !accelerated ||
+            (mutation && (!poll_gate_.attached() || operation.kind != FileIoOperation::Kind::Write)) ||
+            (file && file.use_count() == 1 && ((!poll_gate_.attached() && file->written()) ||
                 shared_state_->advisory_file_locks->has_locks_for_close(*file)));
         operation.description.reset();
         return shared;

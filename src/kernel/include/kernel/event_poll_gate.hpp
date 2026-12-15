@@ -11,14 +11,58 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 
 namespace ilemu {
+
+// Socket teardown, VFS publication and subscription changes have different
+// outer locks. Serialize writers here, with no callbacks except atomic signals.
+// Readers use the same lock-free stamps as Mach receives.
+class IoObjectGeneration {
+    using Source = xnu::ipc::ReceiveQueueGeneration;
+public:
+    using Mask = Source::DependencyMask;
+    using Subscription = Source::Subscription;
+    static void add_dependency(Mask& mask, std::uint32_t id)
+    {
+        Source::add_dependency(mask, id);
+    }
+    void note_enqueue(std::uint32_t id)
+    {
+        std::lock_guard lock { writers_ };
+        source_.note_enqueue(id);
+    }
+    void subscribe(Subscription& task, const Mask& mask)
+    {
+        if (task.source == &source_ && task.mask == mask)
+            return;
+        std::lock_guard lock { writers_ };
+        source_.update_subscription(task, mask);
+        // Include a transition racing first registration, but do not count
+        // unrelated writes between the negative observation and this lock.
+        task.dirty->generation.store(source_.latest(mask), std::memory_order_release);
+    }
+    [[nodiscard]] bool dirty_since(const Subscription& task, std::uint64_t observed) const
+    {
+        return source_.dirty_since(task, observed);
+    }
+    [[nodiscard]] std::uint64_t snapshot() const { return source_.snapshot(); }
+    [[nodiscard]] std::uint64_t latest(const Mask& mask) const { return source_.latest(mask); }
+
+private:
+    std::mutex writers_;
+    Source source_;
+};
 
 // One serial scheduler publishes negative observations. Any producer may
 // invalidate one, including while the scheduler is assembling the snapshot.
 class EventPollGate {
 public:
-    enum Interest : std::uint8_t { Io = 1, Hid = 2, File = 4, All = Io | Hid | File };
+    enum Interest : std::uint8_t {
+        Io = 1, Hid = 2, File = 4, Vnode = 8, Process = 16, Fsevents = 32,
+        SharedIo = Io | Vnode | Process | Fsevents,
+        All = SharedIo | Hid | File
+    };
     static constexpr auto never = std::numeric_limits<std::uint64_t>::max();
     static constexpr auto no_probe = std::numeric_limits<std::int64_t>::max();
 
@@ -50,6 +94,7 @@ public:
         std::atomic_size_t slot { DirtySet::capacity };
     };
 
+    [[nodiscard]] bool attached() const noexcept { return bool(signal_); }
     void attach(const std::shared_ptr<Signal>& signal) noexcept { signal_ = signal; }
     void reindex(std::size_t slot) noexcept
     {
@@ -68,6 +113,7 @@ public:
 
     struct Epoch {
         std::uint64_t io, hid, receivers, file;
+        std::uint64_t vnode { }, process { }, fsevents { };
         bool operator==(const Epoch&) const = default;
     };
 

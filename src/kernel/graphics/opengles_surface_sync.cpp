@@ -63,7 +63,7 @@ try {
 }
 
 bool OpenGlesHle::prepare_pixmap_surface(
-    UserlandHleCall& call, const UserlandHleRegistry::Handler& handler)
+    UserlandHleCall& call, const GraphicsHandler& handler)
 {
     const auto symbol = call.symbol();
     if (symbol != "_glClear" && symbol != "_glDrawArrays" &&
@@ -88,7 +88,7 @@ bool OpenGlesHle::prepare_pixmap_surface(
         return false;
     }
     reload_surface_async(call, thread(call).draw_surface,
-        [this, handler](UserlandHleCall& resumed, bool succeeded) {
+        [this, handler = handler.retain()](UserlandHleCall& resumed, bool succeeded) {
             if (succeeded)
                 await_graphics_call(resumed, handler);
             else

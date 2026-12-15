@@ -71,7 +71,9 @@ public:
     // budget and a wall-clock budget, including during active rendering.
     void advance_registration(std::size_t maximum_entries = 256,
         std::chrono::steady_clock::duration budget = std::chrono::milliseconds {
-            1 });
+            1 }, std::size_t maximum_directories = 256);
+    // JIT active frames share a single rate limit across all poll sites.
+    void advance_active_registration(std::chrono::steady_clock::time_point now);
 
     // Publishes only stable paths. Dirty subtrees from an overflow are drained
     // only when requested by an idle/background caller.
@@ -84,6 +86,12 @@ public:
     [[nodiscard]] std::size_t pending_count() const noexcept;
     [[nodiscard]] std::size_t watch_count() const noexcept;
     [[nodiscard]] bool registration_pending() const noexcept;
+    [[nodiscard]] bool publication_pending() const noexcept
+    {
+        return !pending_.empty() || !structural_events_.empty() ||
+            !confirmed_paths_.empty() || !dirty_subtrees_.empty() || overflow_ ||
+            stats_.scheduled != stats_.completed;
+    }
     [[nodiscard]] HostFileWatchStats stats() const noexcept;
 
 private:
@@ -152,6 +160,8 @@ private:
     std::unique_ptr<ActiveRegistration> active_registration_;
     bool rebuilding_watches_{};
     bool pending_overflow_reconcile_{};
+    bool deferred_reconcile_ { };
+    std::optional<std::chrono::steady_clock::time_point> last_active_registration_;
     std::map<std::filesystem::path, PendingPath> pending_;
     std::shared_ptr<AsyncState> async_state_ { std::make_shared<AsyncState>() };
     std::deque<std::filesystem::path> confirmed_paths_;

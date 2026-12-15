@@ -373,6 +373,7 @@ struct SdlDisplay::Impl {
     std::thread presentation_thread;
     std::thread cpu_presentation_thread;
     std::atomic<std::uint64_t> presented_frames { };
+    std::atomic<std::int64_t> measured_period_ns { };
     std::size_t queued_frame_count { };
     bool presentation_stopping { };
     bool presentation_draining { };
@@ -1141,7 +1142,12 @@ struct SdlDisplay::Impl {
 #if defined(__ANDROID__)
             using Clock = std::chrono::steady_clock;
             Clock::time_point next_dequeue { };
-            std::chrono::nanoseconds paced_period { };
+            std::chrono::nanoseconds paced_period { }, paced_nominal { };
+            const auto panel_interval = [&](std::chrono::nanoseconds nominal) {
+                const auto measured = measured_period_ns.load(std::memory_order_acquire);
+                return measured > 0 ? std::chrono::nanoseconds { measured } :
+                    display_period.count() ? display_period : nominal;
+            };
 #else
             static_cast<void>(display_period);
 #endif
@@ -1156,6 +1162,16 @@ struct SdlDisplay::Impl {
                 if (presentation_stopping)
                     return;
 #if defined(__ANDROID__)
+                // Keep the guest's nominal stream identity separate from the
+                // live panel interval. Retarget an armed slot on clock changes.
+                if (paced_period.count() > 0) {
+                    const auto interval = panel_interval(paced_nominal);
+                    if (interval != paced_period) {
+                        next_dequeue += (interval - interval / 6) -
+                            (paced_period - paced_period / 6);
+                        paced_period = interval;
+                    }
+                }
                 // Only a lone live tail can still be superseded. wait_until
                 // releases frame_mutex and admission may even remove the tail
                 // for event processing. Never retain a reference across it.
@@ -1169,7 +1185,8 @@ struct SdlDisplay::Impl {
                     return !tail.ordering_barrier && !tail.panel_refresh &&
                            !tail.black_panel && tail.backlight_level != 0 &&
                            tail.sequence != 0 &&
-                           tail.nominal_period == paced_period;
+                           tail.nominal_period == paced_nominal &&
+                           panel_interval(paced_nominal) == paced_period;
                 };
                 if (paced_period.count() > 0 && pace_live_tail() &&
                     Clock::now() < next_dequeue) {
@@ -1241,20 +1258,21 @@ struct SdlDisplay::Impl {
                     period <= std::chrono::milliseconds(34) &&
                     !frame.panel_refresh && !frame.black_panel &&
                     frame.backlight_level != 0 && frame.sequence != 0) {
-                    const auto interval =
-                        display_period.count() ? display_period : period;
+                    const auto interval = panel_interval(period);
                     // Advance an absolute cadence, never sleep a full period
                     // after present returns. Start 1/6 refresh early for
                     // wakeup, acquire and recording. Rebase on an unpaced
                     // transition or a stall instead of banking future slots
                     // or spending missed slots on a catch-up burst.
-                    if (paced_period == period && submitted_at >= next_dequeue &&
+                    if (paced_nominal == period && paced_period.count() > 0 &&
+                        submitted_at >= next_dequeue &&
                         submitted_at - next_dequeue <= interval / 2) {
                         next_dequeue += interval;
                     } else {
                         next_dequeue = submitted_at + interval - interval / 6;
                     }
-                    paced_period = period;
+                    paced_period = interval;
+                    paced_nominal = period;
                 } else if (result != HostGraphicsDevice::PresentResult::Skipped) {
                     paced_period = { };
                 }
@@ -1494,6 +1512,17 @@ SdlDisplay::vulkan_presenter_configuration() const
 #endif
 }
 
+void SdlDisplay::set_measured_display_period(std::chrono::nanoseconds period)
+{
+    // Pair the update with the wait predicate so a shorter interval cannot
+    // leave a live frame sleeping on the old deadline.
+    {
+        std::lock_guard lock { impl_->frame_mutex };
+        impl_->measured_period_ns.store(period.count(), std::memory_order_release);
+    }
+    impl_->presentation_available.notify_one();
+}
+
 void SdlDisplay::set_host_graphics(std::shared_ptr<HostGraphicsDevice> graphics)
 {
     flush_presentation();
@@ -1636,6 +1665,12 @@ void SdlDisplay::present(DisplayFrame submitted)
 #else
     static_cast<void>(submitted);
 #endif
+}
+
+bool SdlDisplay::needs_event_pump_after_present() const
+{
+    std::lock_guard lock { impl_->frame_mutex };
+    return !impl_->pending_frames.empty();
 }
 
 bool SdlDisplay::has_pending_presentation()

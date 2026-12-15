@@ -33,7 +33,7 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
             file != regular_file_open_descriptions_.end()) {
             const auto& description = file->second;
             local_only = description.use_count() == 1 &&
-                description->is_regular_file() && !description->written() &&
+                description->is_regular_file() && (poll_gate_.attached() || !description->written()) &&
                 !virtual_block_descriptors_.contains(descriptor) &&
                 !shared_state_->advisory_file_locks->has_locks_for_close(
                     *description, process_.pid);
@@ -44,6 +44,7 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
             local_only = kqueues_.contains(descriptor);
         }
     }
+    const auto object = poll_gate_.attached() ? socket_io_object_locked(descriptor) : 0U;
     release_record_locks_for_descriptor(descriptor);
     if (host_sockets_.contains(descriptor))
         close_host_socket_waits(descriptor);
@@ -85,10 +86,17 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     bound_socket_names_.erase(descriptor);
     listening_sockets_.erase(descriptor);
     socket_options_.erase(descriptor);
-    if (erased != 0 && local_only) {
+    if (erased != 0 && object) {
+        note_local_io_event_transition_locked();
+        shared_state_->note_io_object_transition(object);
+    } else if (erased != 0 && local_only) {
         note_local_io_event_transition_locked();
     } else if (erased != 0) {
-        ++host_poll_descriptor_generation_;
+        // Closing a watched descriptor can detach even a vnode-only knote.
+        if (poll_gate_.attached())
+            note_local_io_event_transition_locked();
+        else
+            ++host_poll_descriptor_generation_;
         shared_state_->note_io_event_transition();
     }
     return erased != 0;

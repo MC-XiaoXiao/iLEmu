@@ -12,6 +12,7 @@
 #pragma once
 
 #include "kernel/process_execution_policy.hpp"
+#include "kernel/event_poll_gate.hpp"
 #include "crypto/host_uuid.hpp"
 #include <mach/xnu_mig_reference.hpp>
 #include <kernel/credential_groups.hpp>
@@ -462,10 +463,13 @@ struct PendingTimer {
 struct SocketReceiveQueue;
 
 struct SocketPairLifetime {
-    explicit SocketPairLifetime(std::uint32_t type = darwin::socket::stream)
-        : socket_type { type } {}
+    explicit SocketPairLifetime(std::uint32_t type = darwin::socket::stream,
+        std::shared_ptr<IoObjectGeneration> events = { })
+        : socket_type { type }, io_events { std::move(events) } { }
 
     const std::uint32_t socket_type;
+    const std::shared_ptr<IoObjectGeneration> io_events;
+    const std::uint32_t io_object_id { io_events ? allocate_io_object_id() : 0U };
 
     std::array<std::atomic_bool, 2> read_open { true, true };
     std::array<std::atomic_bool, 2> write_open { true, true };
@@ -492,6 +496,9 @@ struct SocketPairOpenDescription {
             return;
         lifetime->read_open[side].store(false, std::memory_order_release);
         lifetime->write_open[side].store(false, std::memory_order_release);
+        // The last reference may live in SCM_RIGHTS or a pending accept.
+        if (lifetime->io_events)
+            lifetime->io_events->note_enqueue(lifetime->io_object_id);
     }
 };
 
@@ -500,6 +507,11 @@ struct SocketPairEndpoint {
     std::uint32_t side { };
     std::shared_ptr<SocketPairOpenDescription> description;
     std::optional<bsd::LocalSocketCredentials> peer_credentials { };
+
+    [[nodiscard]] std::uint32_t io_object_id() const noexcept
+    {
+        return description && description->lifetime ? description->lifetime->io_object_id : 0U;
+    }
 
     void note_sender(std::uint32_t pid) const
     {
@@ -561,9 +573,10 @@ struct SocketPairEndpoint {
 
 [[nodiscard]] inline std::pair<SocketPairEndpoint, SocketPairEndpoint>
 make_socket_pair_endpoints(std::uint32_t pair,
-    std::uint32_t type = darwin::socket::stream)
+    std::uint32_t type = darwin::socket::stream,
+    const std::shared_ptr<IoObjectGeneration>& events = { })
 {
-    auto lifetime = std::make_shared<SocketPairLifetime>(type);
+    auto lifetime = std::make_shared<SocketPairLifetime>(type, events);
     return { SocketPairEndpoint { pair, 0,
                  std::make_shared<SocketPairOpenDescription>(lifetime, 0) },
         SocketPairEndpoint { pair, 1,
@@ -1662,8 +1675,12 @@ struct KernelSharedState {
     struct IoGenerations {
         std::atomic_uint64_t io { 1 };
         std::atomic_uint64_t file { 1 };
+        std::atomic_uint64_t process { 1 };
     };
     std::shared_ptr<IoGenerations> io_generations { std::make_shared<IoGenerations>() };
+    // Installed once before the first JIT task starts. Native keeps the
+    // original aggregate producer and allocates no reverse index.
+    std::shared_ptr<IoObjectGeneration> io_object_generation;
     Fsevents fsevents;
 
     // The caller holds mach_mutex. Centralizing enqueue makes it impossible for
@@ -1791,6 +1808,14 @@ struct KernelSharedState {
         return local_device_timer_generation.load(std::memory_order_acquire);
     }
 
+    void note_io_object_transition(std::uint32_t id)
+    {
+        if (id && io_object_generation)
+            io_object_generation->note_enqueue(id);
+        else
+            note_io_event_transition();
+    }
+
     void note_io_event_transition()
     {
         io_generations->io.fetch_add(1, std::memory_order_release);
@@ -1801,9 +1826,21 @@ struct KernelSharedState {
         io_generations->file.fetch_add(1, std::memory_order_release);
     }
 
+    void note_process_event_transition()
+    {
+        io_generations->process.fetch_add(1, std::memory_order_release);
+    }
+
+    [[nodiscard]] std::uint64_t descriptor_generation() const
+    {
+        return io_generations->io.load(std::memory_order_acquire) +
+               HostSocketEvents::instance().committed_generation();
+    }
+
     [[nodiscard]] std::uint64_t io_event_generation_snapshot() const
     {
         return io_generations->io.load(std::memory_order_acquire) +
+               (io_object_generation ? io_object_generation->snapshot() : 0U) +
                fsevents.generation() +
                HostSocketEvents::instance().committed_generation() +
                guest_file_generation_registry->mutation_generation();

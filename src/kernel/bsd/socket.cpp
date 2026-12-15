@@ -218,7 +218,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                       " bytes=" + std::to_string(total) +
                       " control=" + std::to_string(control_size) +
                       " rights=" + std::to_string(transfer_count) + "\n");
-        shared_state_->note_io_event_transition();
+        shared_state_->note_io_object_transition(endpoint->second.io_object_id());
         bsd_success(cpu, total);
         return;
     }
@@ -441,6 +441,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             file_status_flags_[*fd] = darwin::open_flag::read_write;
             descriptor_flags_[*fd] = 0;
             socket_options_[*fd] = std::make_shared<SocketOptions>();
+            if (poll_gate_.attached())
+                socket_options_[*fd]->unix_io_object_id = allocate_io_object_id();
             bsd_success(cpu, *fd);
             return;
         }
@@ -688,7 +690,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             return;
         }
         const auto pair = shared_state_->next_socket_pair++;
-        auto endpoints = make_socket_pair_endpoints(pair);
+        auto endpoints = make_socket_pair_endpoints(pair, darwin::socket::stream,
+            shared_state_->io_object_generation);
         endpoints.first.note_sender(process_.pid);
         endpoints.second.note_sender(listener->owner_pid);
         endpoints.first.peer_credentials = listener->credentials;
@@ -698,7 +701,13 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         listener->pending_endpoints.push_back({ std::move(endpoints.second),
             listener->options->accepted_snapshot(
                 shared_state_->darwin_version) });
-        shared_state_->note_io_event_transition();
+        shared_state_->note_io_object_transition(listener->options->unix_io_object_id);
+        if (poll_gate_.attached()) {
+            // Replace the unconnected socket subscription with the new pair.
+            shared_state_->note_io_object_transition(socket_options_.at(fd)->unix_io_object_id);
+            shared_state_->note_io_object_transition(socket_pair_endpoints_.at(fd).io_object_id());
+            note_local_io_event_transition_locked();
+        }
         output_.write("[network] connected pair=" + std::to_string(pair) +
                       " listener-pid=" + std::to_string(listener->owner_pid) +
                       "\n");
@@ -847,12 +856,16 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 bsd_error(cpu, bsd_support::invalid_argument);
                 return;
             }
+            const auto object = poll_gate_.attached() && socket_options_.contains(registers[0])
+                ? socket_options_.at(registers[0])->unix_io_object_id : 0U;
             if (!shared_state_->unix_socket_nodes.try_emplace(node_path,
                     process_.effective_uid, process_.effective_gid,
-                    0777U & ~process_.file_creation_mask).second) {
+                    0777U & ~process_.file_creation_mask, object).second) {
                 bsd_error(cpu, bsd_support::address_in_use);
                 return;
             }
+            if (object)
+                shared_state_->note_io_object_transition(object);
         }
         bound_socket_names_[registers[0]] = name;
         output_.write("[network] bind fd=" + std::to_string(registers[0]) +
@@ -1003,6 +1016,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 // listening socket. Do not resurrect the pathname.
                 if (linked)
                     shared_state_->unix_listeners[node_path] = existing;
+                if (poll_gate_.attached())
+                    shared_state_->note_io_object_transition(existing->options->unix_io_object_id);
                 unix_listener_states_[registers[0]] = std::move(existing);
                 listening_sockets_.insert(registers[0]);
                 output_.write(
@@ -1364,7 +1379,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
             endpoint->second.note_sender(process_.pid);
-            shared_state_->note_io_event_transition();
+            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
         }
@@ -1431,7 +1446,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
                 how == darwin::socket::shutdown_read_write) {
                 endpoint->second.shutdown_write();
             }
-            shared_state_->note_io_event_transition();
+            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
             bsd_success(cpu, 0);
         } else {
             bsd_error(cpu, virtual_descriptors_.contains(fd)
@@ -1468,7 +1483,8 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
         file_status_flags_[*second] = darwin::open_flag::read_write;
         descriptor_flags_[*second] = 0;
         const auto pair = shared_state_->next_socket_pair++;
-        auto endpoints = make_socket_pair_endpoints(pair, registers[1]);
+        auto endpoints = make_socket_pair_endpoints(pair, registers[1],
+            shared_state_->io_object_generation);
         endpoints.first.note_sender(process_.pid);
         endpoints.second.note_sender(process_.pid);
         socket_options_[*first] = std::make_shared<SocketOptions>();

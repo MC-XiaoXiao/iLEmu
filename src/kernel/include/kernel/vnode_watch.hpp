@@ -24,11 +24,16 @@ public:
 
     [[nodiscard]] std::uint32_t pending(
         GuestFileGenerationRegistry& files) const;
+    [[nodiscard]] std::uint32_t io_object_id() const noexcept
+    {
+        return handle_ ? handle_->io_object_id : 0;
+    }
     void acknowledge(std::uint32_t flags) const;
 
 private:
     std::filesystem::path path_;
     std::string normalized_path_;
+    std::shared_ptr<const VnodeWatchHandle> handle_;
     mutable GuestFileGenerationSnapshot observed_;
     mutable std::uint64_t mutation_generation_ { };
     mutable std::uint32_t pending_ { };

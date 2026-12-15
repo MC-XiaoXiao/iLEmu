@@ -25,6 +25,9 @@ namespace ilemu {
 // Per-socket locking keeps unrelated sockets independent across processes.
 class SocketOptions {
 public:
+    // Published before descriptor installation. dup/fork/SCM_RIGHTS retain
+    // the same Unix socket identity even before bind or after unlink.
+    std::uint32_t unix_io_object_id { };
     using Value = std::vector<std::byte>;
 
     // sooptcopyin rejects short fixed values before touching user memory
