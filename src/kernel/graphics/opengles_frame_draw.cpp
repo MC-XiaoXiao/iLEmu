@@ -122,7 +122,7 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
         (reader && !reader->ready()))
         return std::nullopt;
     for (const auto& unit : context->texture_units) {
-        for (const auto name : { unit.bound_texture_2d, unit.bound_texture_rectangle }) {
+        for (const auto name : { context->texture_2d(unit), unit.bound_texture_rectangle }) {
             if (!name)
                 continue;
             if (const auto* texture = resources_.texture(name)) {

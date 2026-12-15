@@ -186,6 +186,17 @@ private:
         };
         std::array<TextureUnitState, gles_abi::programmable_texture_unit_count>
             texture_units;
+        // Zero bindings share a default object across units, never across contexts.
+        std::uint32_t default_texture_2d { };
+        std::uint32_t default_texture_cube { };
+        std::uint32_t texture_2d(const TextureUnitState& unit) const
+        {
+            return unit.bound_texture_2d ? unit.bound_texture_2d : default_texture_2d;
+        }
+        std::uint32_t texture_cube(const TextureUnitState& unit) const
+        {
+            return unit.bound_texture_cube ? unit.bound_texture_cube : default_texture_cube;
+        }
         OpenGlesGuestCapabilitySet guest_capabilities {
             OpenGlesGuestCapabilitySet::MbxLiteLegacy
         };
@@ -329,6 +340,9 @@ private:
     [[nodiscard]] ContextState* eagl_context(UserlandHleCall& call);
     [[nodiscard]] ContextState default_context_state(
         std::uint32_t client_api = 1U) const;
+    bool destroy_context(std::uint32_t handle);
+    [[nodiscard]] std::uint32_t active_texture(
+        ContextState& context, std::uint32_t target);
     void set_gl_error(UserlandHleCall& call, std::uint32_t error);
     void set_array_pointer(UserlandHleCall& call, std::uint32_t array);
     [[nodiscard]] GlesMatrix* current_matrix(ContextState& context);
