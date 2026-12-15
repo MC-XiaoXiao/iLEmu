@@ -153,6 +153,8 @@ private:
     std::shared_ptr<AudioService> service_;
     CallbackThreadLayoutQuery callback_thread_layout_;
     std::shared_ptr<AudioOutputGain> output_gain_;
+    std::uint32_t codec_device_ { };
+    std::uint32_t fallback_output_device_ { };
     std::uint32_t buffer_frame_size_ { 1024 };
     struct StreamFormatState {
         double sample_rate { };

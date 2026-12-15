@@ -42,6 +42,10 @@ namespace {
     constexpr std::uint32_t baseband_output_stream = 5;
     constexpr std::uint32_t baseband_input_device = 6;
     constexpr std::uint32_t baseband_input_stream = 7;
+    constexpr std::uint32_t system_object = 1;
+    constexpr std::uint32_t device_uid_property = 0x75696420; // 'uid '
+    constexpr std::uint32_t device_for_uid_property = 0x64756964; // 'duid'
+    constexpr std::uint32_t default_output_property = 0x644f7574; // 'dOut'
     constexpr std::uint32_t device_name_property = 0x6e616d65; // 'name'
     constexpr std::uint32_t device_streams_property = 0x73746d23; // 'stm#'
     constexpr std::uint32_t nominal_sample_rate_property = 0x6e737274; // 'nsrt'
@@ -104,11 +108,57 @@ namespace {
             AudioStopMode::Immediate },
     };
 
+    // The 32-bit HAL uses constant CFStrings for lookup keys and inline
+    // single-byte strings for the UIDs returned by IOAudio2 devices.
+    bool matches_uid(const AddressSpace& memory, std::uint32_t string,
+        std::string_view expected)
+    {
+        if (!string || string > UINT32_MAX - 16U)
+            return false;
+        const auto flags = memory.read32(string + 4U).value_or(0);
+        const auto data = string + 8U;
+        const bool inline_string = (flags & 0x60U) == 0;
+        const bool length_byte = (flags & 0x04U) != 0;
+        if ((flags & 0x10U) || inline_string != length_byte)
+            return false;
+        if (inline_string ? memory.read8(data) != expected.size()
+                          : memory.read32(data + 4U) != expected.size())
+            return false;
+        const auto bytes =
+            inline_string ? data + 1U : memory.read32(data).value_or(0);
+        if (!bytes)
+            return false;
+        const auto value = memory.read_bytes(bytes, expected.size());
+        return value && std::memcmp(value->data(), expected.data(),
+                            expected.size()) == 0;
+    }
+
+    // AudioValueTranslation contains two pointer/size pairs. The translated
+    // AudioDeviceID belongs in the output cell, not in the structure itself.
+    std::uint32_t virtual_device_output(
+        const AddressSpace& memory, std::uint32_t translation)
+    {
+        if (translation > UINT32_MAX - 16U ||
+            memory.read32(translation + 4U) != 4U ||
+            memory.read32(translation + 12U) != 4U)
+            return 0;
+        const auto input = memory.read32(translation).value_or(0);
+        if (!input || !matches_uid(memory, memory.read32(input).value_or(0),
+                          "Virtual Audio Device"))
+            return 0;
+        return memory.read32(translation + 8U).value_or(0);
+    }
+
     const DeviceDescription* find_device(std::uint32_t identifier)
     {
         const auto result = std::ranges::find(
             devices, identifier, &DeviceDescription::identifier);
         return result == devices.end() ? nullptr : &*result;
+    }
+
+    bool host_owns_io_proc(std::uint32_t device, std::uint32_t fallback_output)
+    {
+        return find_device(device) || (device && device == fallback_output);
     }
 
     const DeviceDescription* find_stream(std::uint32_t identifier)
@@ -331,6 +381,8 @@ void CoreAudioHle::set_output_gain(
 
 void CoreAudioHle::reset()
 {
+    codec_device_ = 0;
+    fallback_output_device_ = 0;
     io_procs_.clear();
     native_io_procs_.clear();
     next_native_io_proc_id_ = 0x70000000U;
@@ -987,14 +1039,53 @@ void CoreAudioHle::stream_set_property(UserlandHleCall& call)
 
 void CoreAudioHle::object_property(UserlandHleCall& call)
 {
-    // The firmware owns the HAL system object and its plug-in object tree.
-    // In particular, device UID translation must reach that native registry.
-    if (find_device(call.argument(0)) == nullptr) {
+    const auto object = call.argument(0);
+    const auto property = call.memory().read32(call.argument(1)).value_or(0);
+    if (!find_device(object)) {
+        const auto size = call.argument(4);
+        const auto buffer = call.argument(5);
+        // VirtualAudio enumerates the physical devices during the first
+        // system lookup. Remember the native ID assigned to the built-in
+        // codec in this HAL instance, including during a nested lookup.
+        if (object && property == device_uid_property && buffer) {
+            call.resume_original_persistently(
+                [this, object, size, buffer](UserlandHleCall& done) {
+                    const auto& memory = done.memory();
+                    if (!done.argument(0) && memory.read32(size) == 4U &&
+                        matches_uid(
+                            memory, memory.read32(buffer).value_or(0), "Codec"))
+                        codec_device_ = object;
+                });
+            return;
+        }
+        // Some HALs publish the physical codec but return kAudioObjectUnknown
+        // for the virtual endpoint. Prefer any route the firmware resolves.
+        if (object == system_object && buffer &&
+            (property == default_output_property ||
+                property == device_for_uid_property)) {
+            call.resume_original_persistently([this, property, size, buffer](
+                                                  UserlandHleCall& done) {
+                if (done.argument(0) || !codec_device_)
+                    return;
+                const auto& memory = done.memory();
+                const bool translate = property == device_for_uid_property;
+                if (memory.read32(size) != (translate ? 16U : 4U))
+                    return;
+                const auto output =
+                    translate ? virtual_device_output(memory, buffer) : buffer;
+                if (!output || memory.read32(output) != 0U)
+                    return;
+                if (!done.write32(output, codec_device_)) {
+                    done.set_return(parameter_error);
+                    return;
+                }
+                fallback_output_device_ = codec_device_;
+            });
+            return;
+        }
         call.resume_original_persistently();
         return;
     }
-    const auto address = call.argument(1);
-    const auto property = call.memory().read32(address).value_or(0);
     if (property == jack_connected_property) {
         std::array<std::byte, sizeof(std::uint32_t)> data { };
         store32(data, 0, 0); // The emulator has no wired headset attached.
@@ -1067,9 +1158,10 @@ void CoreAudioHle::create_native_io_proc(UserlandHleCall& call)
         call.set_return(parameter_error);
         return;
     }
-    // HAL objects retain their native IOProc registration: route and stream
-    // usage queries depend on it. The host only schedules the saved callback.
-    if (find_device(device) == nullptr) {
+    // The physical codec lacks the virtual device's IOProc registration.
+    // Supply an opaque handle for that fallback only. Format queries still
+    // use the native stream, and other HAL devices own their registrations.
+    if (!host_owns_io_proc(device, fallback_output_device_)) {
         call.resume_original_persistently(
             [this, device, callback, client_data, output_id](
                 UserlandHleCall& completed) {
@@ -1116,8 +1208,8 @@ void CoreAudioHle::record_native_io_proc(UserlandHleCall& call,
 
 void CoreAudioHle::destroy_native_io_proc(UserlandHleCall& call)
 {
-    dispose_native_io_proc(
-        call, call.argument(1), find_device(call.argument(0)) == nullptr);
+    dispose_native_io_proc(call, call.argument(1),
+        !host_owns_io_proc(call.argument(0), fallback_output_device_));
 }
 
 void CoreAudioHle::dispose_native_io_proc(
