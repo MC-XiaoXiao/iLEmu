@@ -4330,6 +4330,12 @@ void EmulatorSession::run()
                       debug_request->thread->thread - 1U } }
                 : std::nullopt;
         const auto dispatch_now = std::chrono::steady_clock::now();
+        // A queued VSync can outlive its receiver's scheduling lease when
+        // the run loop is busy waiting for another guest thread. Keep the
+        // receiver identity until delivery, but stop preferring it through
+        // either the frame dependency or the realtime dispatch path.
+        const bool display_lease_expired = display_urgent_lease_deadline &&
+            dispatch_now >= *display_urgent_lease_deadline;
         auto transition_process =
             initial_runtime->kernel->launching_application_process_id();
         if (transition_process) {
@@ -4378,6 +4384,8 @@ void EmulatorSession::run()
         const auto prefer_display_dependency = [&](Runtime& runtime,
                                                     bool follow_inflight) {
             const auto process = runtime.kernel->process().pid;
+            if (display_lease_expired && display_urgent_process == process)
+                return;
             const auto prefer_runnable = [&](std::optional<std::size_t> processor) {
                 if (!processor)
                     return;
@@ -4478,8 +4486,10 @@ void EmulatorSession::run()
             .debugger_thread = debugger_thread,
             .explicit_handoff_thread = scheduler_handoff_thread,
             .realtime_process = display_urgent_process,
-            .realtime_callback_thread = display_urgent_thread,
-            .realtime_receiver_thread = display_urgent_receiver_thread,
+            .realtime_callback_thread =
+                display_lease_expired ? std::nullopt : display_urgent_thread,
+            .realtime_receiver_thread =
+                display_lease_expired ? std::nullopt : display_urgent_receiver_thread,
             .realtime_yielded_thread = native_a32
                 ? native_event_yielded_thread : display_yielded_thread,
             .realtime_inflight_thread = display_inflight_callback_thread,

@@ -1099,7 +1099,10 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
         record.info.computation_metered =
             saturating_add(record.info.computation_metered, charge.quantum_ticks);
     }
-    if (record.info.remaining_quantum == 0 && !record.info.timeshare &&
+    // Yield discards the remaining quantum but does not end a runnable
+    // computation. Check the accumulated cost even for repeated short yields.
+    if ((record.info.remaining_quantum == 0 || completion == XnuSliceCompletion::Yield) &&
+        !record.info.timeshare &&
         record.info.computation_metered >
             xnu::scheduler::maximum_unsafe_quanta * quantum_ticks_) {
         apply_failsafe(thread, record);
@@ -1200,9 +1203,6 @@ bool XnuScheduler::complete_slice(XnuThreadId thread,
         begin_runnable_generation(record);
         enqueue(record, QueuePosition::Back);
     } else if (completion == XnuSliceCompletion::Yield || quantum_expired) {
-        if (completion == XnuSliceCompletion::Yield) {
-            record.info.computation_metered = 0;
-        }
         record.info.remaining_quantum = quantum_for(record);
         recompute_priority(thread, record);
         transition_state(thread, record, XnuThreadState::Runnable);
