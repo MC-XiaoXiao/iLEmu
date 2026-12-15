@@ -1550,6 +1550,22 @@ static int transfer_page(uint32_t address, uint8_t *buffer, bool push)
     return 0;
 }
 
+// Only for fresh private mirrors. Never expose the temporary RW/NX mapping
+// to a guest or acknowledge a failed final protection with a partial range.
+static int map_data(const IlemuA32Range *range)
+{
+    const IlemuA32Range writable = { range->address, range->size, ILEMU_A32_READ | ILEMU_A32_WRITE };
+    int error = map_range(&writable);
+    if (error)
+        return error;
+    memcpy((void *)(uintptr_t)range->address, transfer, range->size);
+    if (range->protection != writable.protection)
+        error = change_range(range, ILEMU_A32_PROTECT);
+    if (error && change_range(range, ILEMU_A32_UNMAP))
+        finish(1);
+    return error;
+}
+
 static void handle_range(const IlemuA32Header *header)
 {
     if (header->payload_size < sizeof(IlemuA32Range))
@@ -1559,20 +1575,23 @@ static void handle_range(const IlemuA32Header *header)
         finish(1);
 
     const uint32_t opcode = header->opcode;
-    const bool push = opcode == ILEMU_A32_PUSH;
+    const bool initialize = opcode == ILEMU_A32_MAP_DATA;
+    const bool map = opcode == ILEMU_A32_MAP || initialize;
+    const bool push = opcode == ILEMU_A32_PUSH || initialize;
     const uint32_t transfer_size = header->payload_size - sizeof(range);
     if (transfer_size != (push ? range.size : 0) ||
         (push && !read_all(transfer, transfer_size)))
         finish(1);
 
-    const bool changes_permissions = opcode == ILEMU_A32_MAP || opcode == ILEMU_A32_PROTECT;
+    const bool changes_permissions = map || opcode == ILEMU_A32_PROTECT;
     const bool valid_permissions = range.protection <= (ILEMU_A32_READ | ILEMU_A32_WRITE | ILEMU_A32_EXEC) ||
         range.protection == (PRIVATE_RO_PAGE & ~GUEST_MAPPED) ||
         range.protection == (PRIVATE_RW_PAGE & ~GUEST_MAPPED) ||
         range.protection == (TRACKED_RO_PAGE & ~GUEST_MAPPED) ||
         range.protection == (TRACKED_RW_PAGE & ~GUEST_MAPPED);
     int error = EINVAL;
-    if (valid_range(&range) && (!changes_permissions || valid_permissions)) {
+    if (valid_range(&range) && (!initialize || range.address >= READ_SHADOW_LOW_LIMIT) &&
+        (!changes_permissions || valid_permissions)) {
         error = 0;
         for (uint32_t offset = 0; offset < range.size; offset += ILEMU_A32_PAGE_SIZE) {
             const uint8_t flags = page_flags(range.address + offset);
@@ -1582,14 +1601,14 @@ static void handle_range(const IlemuA32Header *header)
                 break;
             }
             const bool mapped = (flags & GUEST_MAPPED) != 0;
-            if (mapped == (opcode == ILEMU_A32_MAP)) {
+            if (mapped == map) {
                 error = mapped ? EALREADY : ENOENT;
                 break;
             }
         }
         if (!error) {
-            if (opcode == ILEMU_A32_MAP)
-                error = map_range(&range);
+            if (map)
+                error = initialize ? map_data(&range) : map_range(&range);
             else if (opcode == ILEMU_A32_UNMAP || opcode == ILEMU_A32_PROTECT)
                 error = change_range(&range, opcode);
             else {
@@ -1974,10 +1993,10 @@ static size_t inline_batch_to_publish(uint32_t *bases, size_t previous_count, si
     return count;
 }
 
-static int repair_run_page(const IlemuA32RunRepair *repair)
+static int repair_run_page(const IlemuA32RunRepair *repair, uint32_t data_size)
 {
-    const IlemuA32Range range = { repair->base, ILEMU_A32_PAGE_SIZE, repair->protection };
-    const bool initialize = repair->operation == ILEMU_A32_REPAIR_MAP_DATA;
+    const IlemuA32Range range = { repair->base, data_size ? data_size : ILEMU_A32_PAGE_SIZE,
+                                  repair->protection };
     if (!valid_range(&range) || range.address < READ_SHADOW_LOW_LIMIT)
         return EINVAL;
 
@@ -1992,29 +2011,24 @@ static int repair_run_page(const IlemuA32RunRepair *repair)
         return change_range(&range, ILEMU_A32_PROTECT);
     }
 
-    if (flags & GUEST_MAPPED)
-        return EALREADY;
+    for (uint32_t offset = 0; offset < range.size; offset += ILEMU_A32_PAGE_SIZE) {
+        if (page_flags(range.address + offset) & GUEST_MAPPED)
+            return EALREADY;
+    }
     if (range.protection != ILEMU_A32_READ && range.protection != ILEMU_A32_EXEC &&
         range.protection != (ILEMU_A32_READ | ILEMU_A32_EXEC) &&
         range.protection != (ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD))
         return EINVAL;
 
-    int error = map_range(&range);
-    if (error || !initialize)
-        return error;
-    error = transfer_page(range.address, transfer, true);
-    // Report a matched failure only after restoring the old mapping state.
-    // Losing the transport retires the helper if rollback fails.
-    if (error && change_range(&range, ILEMU_A32_UNMAP))
-        finish(1);
-    return error;
+    return data_size ? map_data(&range) : map_range(&range);
 }
 
 static uint32_t pending_opcode;
 static size_t pending_previous_count;
 
 static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
-                       const IlemuA32RunRepair *repair, const IlemuA32CanonicalPage *canonical)
+                       const IlemuA32RunRepair *repair, const IlemuA32CanonicalPage *canonical,
+                       uint32_t data_size)
 {
     last_pair_peer = NULL;
     const bool single_inline = header->opcode == ILEMU_A32_RUN_INLINE;
@@ -2049,10 +2063,9 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
             return;
         }
     } else if (repair) {
-        if (repair->operation == ILEMU_A32_REPAIR_MAP_DATA &&
-            !read_all(transfer, ILEMU_A32_PAGE_SIZE))
+        if (data_size && !read_all(transfer, data_size))
             finish(1);
-        const int error = repair_run_page(repair);
+        const int error = repair_run_page(repair, data_size);
         if (error) {
             reply(ILEMU_A32_RUN_AFTER_REPAIR, error, NULL, 0);
             return;
@@ -2160,6 +2173,7 @@ static void handle_run_after_repair(struct Carrier *owner, const IlemuA32Header 
     IlemuA32Header run = *header;
     IlemuA32RunRepair repair;
     IlemuA32CanonicalRun range;
+    uint32_t data_size = 0;
     const bool canonical = header->opcode == ILEMU_A32_RUN_AFTER_CANONICAL;
     if (canonical) {
         if (owner->phase != IDLE || !alias_channel_available ||
@@ -2170,10 +2184,20 @@ static void handle_run_after_repair(struct Carrier *owner, const IlemuA32Header 
     } else {
         if (run.payload_size < sizeof(repair) || !read_all(&repair, sizeof(repair)) ||
             repair.operation < ILEMU_A32_REPAIR_MAP_ZERO ||
-            repair.operation > ILEMU_A32_REPAIR_PROTECT)
+            repair.operation > ILEMU_A32_REPAIR_MAP_RANGE)
             finish(1);
-        const size_t prefix = sizeof(repair) +
-            (repair.operation == ILEMU_A32_REPAIR_MAP_DATA ? ILEMU_A32_PAGE_SIZE : 0);
+        size_t prefix = sizeof(repair);
+        if (repair.operation == ILEMU_A32_REPAIR_MAP_RANGE) {
+            uint32_t count;
+            prefix += sizeof(count);
+            if (run.payload_size < prefix || !read_all(&count, sizeof(count)) ||
+                count < 2 || count > ILEMU_A32_MAX_READ_AHEAD)
+                finish(1);
+            data_size = count * ILEMU_A32_PAGE_SIZE;
+        } else if (repair.operation == ILEMU_A32_REPAIR_MAP_DATA) {
+            data_size = ILEMU_A32_PAGE_SIZE;
+        }
+        prefix += data_size;
         if (run.payload_size < prefix)
             finish(1);
         run.opcode = repair.run_opcode;
@@ -2182,7 +2206,7 @@ static void handle_run_after_repair(struct Carrier *owner, const IlemuA32Header 
     if (run.opcode != ILEMU_A32_RUN_GUARDED && run.opcode != ILEMU_A32_RUN_INLINE &&
         run.opcode != ILEMU_A32_RUN_INLINE_BATCH && run.opcode != ILEMU_A32_RUN_INLINE_BATCH_V2)
         finish(1);
-    handle_run(owner, &run, canonical ? NULL : &repair, canonical ? &range.mapping : NULL);
+    handle_run(owner, &run, canonical ? NULL : &repair, canonical ? &range.mapping : NULL, data_size);
 }
 
 static int revoke_read_shadow(unsigned index)
@@ -2377,6 +2401,8 @@ int main(void)
         address.sa_family != AF_UNIX)
         return 1;
 
+    const char *hello_mode = getenv(ILEMU_A32_HELLO_V2_ENV);
+    const bool extended_hello = hello_mode && strcmp(hello_mode, "1") == 0;
     const char *reply_pipe_setting = getenv(ILEMU_A32_REPLY_PIPE_ENV);
     if (reply_pipe_setting && strcmp(reply_pipe_setting, "1") == 0) {
         struct stat reply_stat;
@@ -2444,7 +2470,8 @@ int main(void)
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE |
                     ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
-    reply(ILEMU_A32_HELLO, error, &hello, sizeof(hello));
+    const IlemuA32HelloV2 greeting = { hello, ILEMU_A32_EXT_MAP_DATA };
+    reply(ILEMU_A32_HELLO, error, &greeting, extended_hello ? sizeof(greeting) : sizeof(hello));
     if (error)
         finish(1);
 
@@ -2468,6 +2495,7 @@ static _Noreturn void command_loop(struct Carrier *owner)
             finish(1);
 
         switch (header.opcode) {
+        case ILEMU_A32_MAP_DATA:
         case ILEMU_A32_MAP:
         case ILEMU_A32_UNMAP:
         case ILEMU_A32_PROTECT:
@@ -2486,7 +2514,7 @@ static _Noreturn void command_loop(struct Carrier *owner)
         case ILEMU_A32_RUN_INLINE:
         case ILEMU_A32_RUN_INLINE_BATCH:
         case ILEMU_A32_RUN_INLINE_BATCH_V2:
-            handle_run(owner, &header, NULL, NULL);
+            handle_run(owner, &header, NULL, NULL, 0);
             break;
         case ILEMU_A32_RUN_THREADS:
         case ILEMU_A32_RUN_SLOTS:

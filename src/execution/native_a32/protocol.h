@@ -16,6 +16,9 @@
  * peers must stay on the version-independent stream transport. */
 #define ILEMU_A32_EXCHANGE_ENV "ILEMU_A32_FRAME_EXCHANGE_V2"
 #define ILEMU_A32_REPLY_PIPE_ENV "ILEMU_A32_REPLY_PIPE"
+/* Only clients accepting both HELLO sizes pass this spawn option. */
+#define ILEMU_A32_HELLO_V2_ENV "ILEMU_A32_HELLO_V2"
+#define ILEMU_A32_MAX_READ_AHEAD 8U
 #define ILEMU_A32_ALIAS_MAP_FD 0
 #define ILEMU_A32_ALIAS_MIN_ADDRESS UINT32_C(0x10000)
 #define ILEMU_A32_PAGE_SIZE UINT32_C(4096)
@@ -71,6 +74,7 @@ enum {
     ILEMU_A32_MAP_CANONICAL_RANGE = 32,
     ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED = 33,
     ILEMU_A32_RUN_AFTER_CANONICAL = 34,
+    ILEMU_A32_MAP_DATA = 35, /* Range followed by size bytes, one atomic receipt. */
 };
 
 enum {
@@ -169,6 +173,13 @@ typedef struct {
     uint32_t capabilities;
 } IlemuA32Hello;
 
+typedef struct {
+    IlemuA32Hello hello;
+    uint32_t extensions;
+} IlemuA32HelloV2;
+
+enum { ILEMU_A32_EXT_MAP_DATA = 1 }; /* MAP_DATA and REPAIR_MAP_RANGE */
+
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
  * PULL returns size bytes in the reply. MAP and PROTECT use protection bits.
  * READ | WRITE_GUARD maps an authorized private writable page read-only
@@ -223,6 +234,8 @@ enum {
     ILEMU_A32_REPAIR_MAP_ZERO = 1,
     ILEMU_A32_REPAIR_MAP_DATA = 2,
     ILEMU_A32_REPAIR_PROTECT = 3,
+    /* Append a uint32_t page count after the prefix, then RUN and 2..8 pages. */
+    ILEMU_A32_REPAIR_MAP_RANGE = 4,
 };
 
 typedef struct {

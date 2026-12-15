@@ -63,7 +63,7 @@ public:
         std::uint32_t operation;
         std::uint32_t base;
         unsigned permissions;
-        const NativePageBytes* data = nullptr;
+        std::span<const std::byte> data {};
         bool applied = false;
         int canonical_fd = -1;
         std::uint32_t offset = 0;
@@ -102,6 +102,10 @@ public:
     [[nodiscard]] bool has_write_guards() const noexcept { return write_guards_; }
     [[nodiscard]] bool has_tracked_write_guards() const noexcept { return tracked_write_guards_; }
     [[nodiscard]] bool supports_read_shadow() const noexcept { return read_shadow_supported_; }
+    [[nodiscard]] bool supports_range_repair() const noexcept
+    {
+        return map_data_supported_ && supports_run_repair();
+    }
     [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
     [[nodiscard]] bool supports_threads() const noexcept { return threads_supported_; }
     void set_thread_slot(std::uint32_t slot, bool background) noexcept;
@@ -175,7 +179,7 @@ private:
     void range_command(std::uint32_t opcode, const IlemuA32Range& range);
     [[nodiscard]] int receive_channel() const noexcept;
     void wait_ready(int fd, short events, Clock::time_point deadline);
-    enum class StreamFallback { Allow, Separate };
+    enum class StreamFallback { Allow, Separate, StreamReply };
     // Separate returns false without sending if the batch cannot use the
     // shared exchange. The caller then issues individual stream commands.
     bool send_frames(std::span<iovec>, Clock::time_point deadline,
@@ -213,6 +217,7 @@ private:
     int reply_pipe_ = -1;
     bool canonical_page_supported_ = false;
     bool canonical_range_supported_ = false;
+    bool map_data_supported_ = false;
     bool canonical_run_supported_ = false;
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;

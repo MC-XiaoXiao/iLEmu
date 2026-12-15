@@ -429,8 +429,9 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     char alias_environment[] = "ILEMU_DATA_ALIAS_CHANNEL=1";
     char reply_pipe_environment[] = ILEMU_A32_REPLY_PIPE_ENV "=1";
     char exchange_environment[] = ILEMU_A32_EXCHANGE_ENV "=" ILEMU_A32_EXCHANGE_WAIT_MODE;
-    char* environment[4] {};
-    std::size_t environment_count = 0;
+    char hello_environment[] = ILEMU_A32_HELLO_V2_ENV "=1";
+    char* environment[5] { hello_environment };
+    std::size_t environment_count = 1;
     if (alias_channel.get() >= 0)
         environment[environment_count++] = alias_environment;
     if (use_reply_pipe)
@@ -448,8 +449,14 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
     reply_peer.reset();
 
     try {
-        IlemuA32Hello hello {};
-        receive_reply(ILEMU_A32_HELLO, writable_bytes_of(hello), transport_deadline());
+        IlemuA32HelloV2 greeting {};
+        const auto deadline = transport_deadline();
+        const auto size = receive_header(ILEMU_A32_HELLO, deadline).payload_size;
+        if (size != sizeof(IlemuA32Hello) && size != sizeof(greeting))
+            protocol_error("returned an invalid HELLO size");
+        receive_bytes(writable_bytes_of(greeting).first(size), deadline);
+        const auto& hello = greeting.hello;
+        map_data_supported_ = (greeting.extensions & ILEMU_A32_EXT_MAP_DATA) != 0;
         start_cancelled_ = nullptr;
         if (hello.page_size != ILEMU_A32_PAGE_SIZE ||
             (hello.capabilities & required_capabilities) != required_capabilities)
@@ -732,34 +739,27 @@ bool RunnerClient::try_map_and_push(std::uint32_t base, unsigned permissions,
     if (bytes.empty() || bytes.size() > ILEMU_A32_MAX_RANGE || bytes.size() % native_page_size)
         throw std::invalid_argument("invalid native mirror range");
     const auto size = static_cast<std::uint32_t>(bytes.size());
-    std::array frames {
-        range_frame(ILEMU_A32_MAP, base, permissions),
-        range_frame(ILEMU_A32_PUSH, base, 0, size)
-    };
-    for (auto& frame : frames)
-        frame.range.size = size;
-    iovec segments[] {
-        { frames.data(), sizeof(frames) },
-        { const_cast<std::byte*>(bytes.data()), bytes.size() }
-    };
-    const auto deadline = Clock::now() + transport_timeout;
-    send_frames(segments, deadline, 2);
-    try {
-        receive_range_reply(ILEMU_A32_MAP, base, deadline);
-    } catch (const RunnerResponseError&) {
-        // Both commands have already been queued. Consume the second reply
-        // before reporting the first command's failure.
+    const IlemuA32Range range { base, size, permissions };
+    if (map_data_supported_) {
         try {
-            receive_reply(ILEMU_A32_PUSH, {}, deadline);
-        } catch (const RunnerResponseError&) {
+            command(ILEMU_A32_MAP_DATA, bytes_of(range), bytes, {});
+            return true;
+        } catch (const RunnerResponseError& error) {
+            if (size > native_page_size)
+                return false;
+            range_error(ILEMU_A32_MAP, base, error);
         }
-        // A refused speculative MAP installed nothing. Retry only the
-        // demand page. A PUSH failure after a successful MAP is fatal.
+    }
+    // A legacy PUSH could overwrite existing pages if MAP refused the range.
+    try {
+        range_command(ILEMU_A32_MAP, range);
+    } catch (const RunnerResponseError&) {
         if (size > native_page_size)
             return false;
         throw;
     }
-    receive_reply(ILEMU_A32_PUSH, {}, deadline);
+    const IlemuA32Range push_range { base, size, 0 };
+    command(ILEMU_A32_PUSH, bytes_of(push_range), bytes, {});
     return true;
 }
 
@@ -1157,7 +1157,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
             if (!repair)
                 return send_command(opcode, body, {}, sample);
             if (canonical_repair) {
-                if (!supports_canonical_run() || repair->count < 2 || repair->data)
+                if (!supports_canonical_run() || repair->count < 2 || !repair->data.empty())
                     throw std::invalid_argument("invalid native-a32 canonical RUN");
                 const IlemuA32CanonicalRun range { opcode, canonical_request(repair->base,
                     repair->canonical_fd, repair->offset, CanonicalTarget::Empty, repair->count) };
@@ -1168,18 +1168,29 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
             IlemuA32RunRepair prefix {
                 opcode, repair->operation, repair->base, repair->permissions
             };
-            const auto data_size = repair->data ? repair->data->size() : 0;
+            const bool range = repair->operation == ILEMU_A32_REPAIR_MAP_RANGE;
+            const auto data_size = repair->data.size();
+            if (range ? !supports_range_repair() || repair->count < 2 ||
+                    repair->count > ILEMU_A32_MAX_READ_AHEAD ||
+                    data_size != repair->count * native_page_size
+                : data_size != (repair->operation == ILEMU_A32_REPAIR_MAP_DATA ? native_page_size : 0))
+                throw std::invalid_argument("invalid native-a32 repair data");
+            const auto extra = range ? sizeof(repair->count) : 0;
             IlemuA32Header frame { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
                 ILEMU_A32_RUN_AFTER_REPAIR,
-                static_cast<std::uint32_t>(sizeof(prefix) + body.size() + data_size), 0 };
+                static_cast<std::uint32_t>(sizeof(prefix) + extra + body.size() + data_size), 0 };
             iovec segments[] {
                 { &frame, sizeof(frame) },
                 { &prefix, sizeof(prefix) },
+                { &repair->count, extra },
                 { const_cast<std::byte*>(body.data()), body.size() },
-                { repair->data ? const_cast<std::byte*>(repair->data->data()) : nullptr, data_size },
+                { const_cast<std::byte*>(repair->data.data()), data_size },
             };
             const auto end = Clock::now() + transport_timeout;
-            send_frames(segments, end);
+            // Multi-page repairs exceed the request slot. Block on their
+            // stream reply instead of spinning while the helper reads and
+            // populates the range. Single-page repairs retain the fast slot.
+            send_frames(segments, end, 1, range ? StreamFallback::StreamReply : StreamFallback::Allow);
             return end;
         }();
         header = receive_header(opcode, deadline, repair);

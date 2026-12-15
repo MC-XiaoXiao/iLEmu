@@ -43,8 +43,20 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState&, std::uint32_t,
         ++retries;
         return {};
     }
-    assert(repair->operation == ILEMU_A32_RUN_AFTER_CANONICAL);
-    assert(repair->count == 4 && repair->canonical_fd >= 0 && !repair->applied);
+    assert(!repair->applied);
+    if (repair->operation == ILEMU_A32_REPAIR_MAP_RANGE) {
+        assert(repair->count == 3 && repair->permissions == ILEMU_A32_READ);
+        assert(repair->data.size() == 3 * page && repair->data[page] == std::byte{42});
+    } else if (repair->operation == ILEMU_A32_REPAIR_MAP_DATA) {
+        assert(reply == Reply::Reject && repair->data.size() == page);
+        assert(repair->data.front() == std::byte{42});
+        ++retries;
+        repair->applied = true;
+        return {};
+    } else {
+        assert(repair->operation == ILEMU_A32_RUN_AFTER_CANONICAL);
+        assert(repair->count == 4 && repair->canonical_fd >= 0);
+    }
     if (reply == Reply::Lost)
         throw std::runtime_error("lost reply");
     repair->applied = reply != Reply::Reject;
@@ -374,8 +386,43 @@ int main()
         assert(!vm->vm_translation_locked(base / page + 1));
         done.set_value();
         writer.join();
-        assert(!session.load(*lease, base, NativeAccess::Read));
-        assert(pushed == 3 * page && session.pages_.size() == 3);
+        {
+            RunnerSession legacy("test");
+            RunnerSession::FaultRepair pending;
+            assert(!legacy.load(*lease, base, NativeAccess::Read, &pending));
+            assert(pushed == 3 * page && legacy.pages_.size() == 3 && !pending.command.operation);
+        }
+        for (auto mode : { Reply::Reject, Reply::AppliedError, Reply::Lost, Reply::Success }) {
+            RunnerSession scratch("test");
+            auto& test = mode == Reply::Success ? session : scratch;
+            test.runner.map_data_supported_ = test.runner.run_repair_supported_ = true;
+            {
+                RunnerSession::FaultRepair cancelled;
+                assert(!test.load(*lease, base, NativeAccess::Read, &cancelled));
+                assert(cancelled.command.operation == ILEMU_A32_REPAIR_MAP_RANGE);
+            }
+            assert(test.pages_.size() == 0);
+            RunnerSession::FaultRepair pending;
+            assert(!test.load(*lease, base, NativeAccess::Read, &pending));
+            assert(pending.command.operation == ILEMU_A32_REPAIR_MAP_RANGE && test.pages_.size() == 0);
+            reply = mode;
+            const auto before = retirements;
+            retries = 0;
+            try {
+                test.run({}, 1, pending);
+                assert(mode == Reply::Success || mode == Reply::Reject);
+            } catch (const RunnerResponseError&) {
+                assert(mode == Reply::AppliedError);
+            } catch (const std::runtime_error&) {
+                assert(mode == Reply::Lost && retirements == before + 1);
+                continue;
+            }
+            assert(!pending.command.operation && test.dirty_pages_.empty());
+            assert(retries == (mode == Reply::Reject ? 1U : 0U));
+            assert(test.pages_.size() == (mode == Reply::Reject ? 1U : 3U));
+            assert(test.pages_.at(base).bytes.front() == std::byte{42});
+        }
+        std::cout << "PASS range repair, cancellation, demand retry, applied error and lost reply\n";
         assert(vm->task_vm_events()->snapshot().faults == faults);
         assert(vm->find_page_locked(base + page)->backing == backing);
         assert(vm->find_page_locked(base + 2 * page)->backing == last);

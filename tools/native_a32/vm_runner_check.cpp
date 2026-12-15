@@ -26,9 +26,35 @@ int main(int argc, char** argv)
     std::array<std::byte, 8 * page> bytes {};
     for (unsigned i = 0; i < 8; ++i)
         bytes[i * page] = std::byte(i + 1);
+    const auto expect_map_error = [&](unsigned address, int expected) {
+        try {
+            runner.map_and_push(address, ILEMU_A32_READ, NativePageBytes {});
+            assert(false);
+        } catch (const RunnerResponseError& error) {
+            assert(error.code().value() == expected);
+        }
+    };
+    if (runner.supports_range_repair()) {
+        expect_map_error(0, EINVAL);
+        expect_map_error(page, EINVAL);
+        std::puts("PASS MAP_DATA rejects zero and low pages with EINVAL");
+    }
+
     assert(runner.try_map_and_push(base, ILEMU_A32_READ, bytes));
-    for (unsigned i = 0; i < 8; ++i)
-        assert(runner.pull(base + i * page)[0] == std::byte(i + 1));
+    const auto check_contents = [&] {
+        for (unsigned i = 0; i < 8; ++i)
+            assert(std::memcmp(runner.pull(base + i * page).data(),
+                bytes.data() + i * page, page) == 0);
+    };
+    check_contents();
+    expect_map_error(base, EALREADY);
+    check_contents();
+    const std::array<std::byte, 2 * page> zeros {};
+    assert(!runner.try_map_and_push(base, ILEMU_A32_READ, zeros));
+    check_contents();
+    assert(!runner.try_map_and_push(base + 7 * page, ILEMU_A32_READ, zeros));
+    check_contents();
+    std::puts("PASS single-page EALREADY and full/partial range overlap preserve bytes");
     runner.unmap(base, bytes.size());
 
     const auto layout = runner.query_host_load_layout();
@@ -45,16 +71,17 @@ int main(int argc, char** argv)
     session.sync_layout();
     assert(session.clear_ranges_.empty());
     assert(!session.find_anywhere_range(occupied, page, occupied + page));
-    // Refuse speculative continuation into a private load. Both pipelined
-    // replies must be drained before falling back to the demand page.
+    // Refuse speculative continuation into a private load, then retry the demand page.
     bool retried = false;
     for (unsigned i = 0; i < layout.count; ++i) {
         const auto first = layout.loads[i].first_page * page;
         if (first <= low_address_limit ||
             !session.find_anywhere_range(first - page, page, first))
             continue;
+        const auto before = runner.layout_generation();
         assert(!runner.try_map_and_push(first - page, ILEMU_A32_READ,
             std::span(bytes).first(2 * page)));
+        assert(runner.layout_generation() != before);
         runner.map_and_push(first - page, ILEMU_A32_READ, NativePageBytes {});
         runner.unmap(first - page);
         retried = true;
@@ -70,17 +97,82 @@ int main(int argc, char** argv)
     state.cpsr = 0x10;
     state.registers[15] = base;
     const auto data = base + page;
+    if (runner.supports_range_repair()) {
+        RunnerClient::Repair mirrors { ILEMU_A32_REPAIR_MAP_RANGE, data, ILEMU_A32_READ, bytes };
+        mirrors.count = 8;
+        runner.map(data + 7 * page, ILEMU_A32_READ);
+        assert(!runner.try_map_and_push(data, ILEMU_A32_READ, bytes));
+        try {
+            runner.run(state, 100, {}, &mirrors);
+            assert(false);
+        } catch (const RunnerResponseError& error) {
+            assert(error.code().value() == EALREADY && !mirrors.applied);
+        }
+        assert(runner.pull(data + 7 * page)[0] == std::byte{});
+        runner.unmap(data + 7 * page);
+        assert(runner.run(state, 100, {}, &mirrors).result.reason == ILEMU_A32_SVC);
+        assert(mirrors.applied);
+        for (unsigned i = 0; i < 8; ++i)
+            assert(runner.pull(data + i * page)[0] == std::byte(i + 1));
+        runner.unmap(data, bytes.size());
+        mirrors.count = 2;
+        mirrors.applied = false;
+        try {
+            runner.run(state, 100, {}, &mirrors);
+            assert(false);
+        } catch (const std::invalid_argument&) {
+            assert(!mirrors.applied);
+        }
+        mirrors.data = std::span(bytes).first(2 * page);
+        try {
+            runner.run(state, 0, {}, &mirrors);
+            assert(false);
+        } catch (const RunnerResponseError& error) {
+            assert(error.code().value() == EINVAL && mirrors.applied);
+        }
+        assert(runner.pull(data + page)[0] == std::byte{2});
+        runner.unmap(data, 2 * page);
+        std::puts("PASS range repair, partial overlap, size validation and applied RUN error");
+    } else {
+        std::puts("PASS legacy MAP/PUSH negotiation");
+    }
     const int fd = static_cast<int>(syscall(SYS_memfd_create, "vm-check",
         MFD_CLOEXEC | MFD_ALLOW_SEALING));
     assert(fd >= 0 && ftruncate(fd, ILEMU_A32_CANONICAL_BYTES) == 0);
     assert(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK) == 0);
-    RunnerClient::Repair range { ILEMU_A32_RUN_AFTER_CANONICAL, data, 0, nullptr,
+    RunnerClient::Repair range { ILEMU_A32_RUN_AFTER_CANONICAL, data, 0, {},
         false, fd, 2 * page, 2 };
     const unsigned store[] { 0xe5801000, svc }; // str r1, [r0]
     std::memcpy(code.data(), store, sizeof(store));
     runner.push(base, code);
     state.registers[0] = data + page;
     state.registers[1] = 0x456789ab;
+    if (runner.supports_range_repair()) {
+        RunnerClient::Repair ro { ILEMU_A32_REPAIR_MAP_RANGE, data, ILEMU_A32_READ,
+            std::span(bytes).first(2 * page) };
+        ro.count = 2;
+        const auto fault = runner.run(state, 100, {}, &ro);
+        assert(ro.applied && fault.result.reason == ILEMU_A32_FAULT);
+        assert(fault.result.fault_address == data + page && !fault.dirty_count);
+        assert(runner.pull(data + page)[0] == std::byte{2});
+        runner.unmap(data, 2 * page);
+        ro.applied = false;
+        ro.permissions |= ILEMU_A32_WRITE;
+        try {
+            runner.run(state, 100, {}, &ro);
+            assert(false);
+        } catch (const RunnerResponseError& error) {
+            assert(error.code().value() == EINVAL && !ro.applied);
+        }
+        std::puts("PASS read-only range store fault and permission rejection");
+    }
+    RunnerClient::Repair guarded { ILEMU_A32_REPAIR_MAP_DATA, data + page,
+        ILEMU_A32_READ | ILEMU_A32_WRITE_GUARD, std::span(bytes).first(page) };
+    const auto written = runner.run(state, 100, {}, &guarded);
+    assert(guarded.applied && written.result.reason == ILEMU_A32_SVC);
+    assert(written.dirty_count == 1 && written.dirty_pages[0] == data + page);
+    assert(runner.pull(data + page)[0] == std::byte{0xab});
+    runner.unmap(data + page);
     if (runner.supports_canonical_run()) {
         assert(is_run_frame(ILEMU_A32_RUN_AFTER_CANONICAL));
         assert(runner.run(state, 100, {}, &range).result.reason == ILEMU_A32_SVC);

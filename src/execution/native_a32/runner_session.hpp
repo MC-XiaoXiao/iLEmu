@@ -492,7 +492,7 @@ public:
         const auto permissions = grant_write ? access_mode.granted : access_mode.armed;
         if (access == NativeAccess::Read && base >= low_address_limit &&
             !result.page->shared_storage && !alias &&
-            try_read_ahead(memory, base, *result.page, permissions))
+            try_read_ahead(memory, base, *result.page, permissions, repair))
             return {};
         const bool needs_data = result.page->bytes != zero_page;
         if (repair && runner.supports_run_repair() && base >= low_address_limit &&
@@ -557,6 +557,37 @@ public:
         if (!repair.command.operation)
             return runner.run(thread, timeout_ms, inline_request(), nullptr, svc_batch, calls);
         const auto base = repair.command.base;
+        if (repair.command.operation == ILEMU_A32_REPAIR_MAP_RANGE) {
+            const auto count = repair.command.count;
+            const auto complete = [&] {
+                for (unsigned i = 0; i < count; ++i) {
+                    last_read_ = base + i * ILEMU_A32_PAGE_SIZE;
+                    acknowledge_page(last_read_);
+                }
+                repair.command = {};
+            };
+            // Establish all records before RUN. On a confirmed rejection
+            // retain only the demand snapshot for a single-page retry.
+            for (unsigned i = 0; i < count; ++i)
+                pages_.emplace(base + i * ILEMU_A32_PAGE_SIZE, MirrorPage { std::move(read_ahead_[i]) });
+            try {
+                auto outcome = runner.run(thread, timeout_ms, inline_request(), &repair.command);
+                complete();
+                return outcome;
+            } catch (const RunnerResponseError&) {
+                if (repair.command.applied) {
+                    complete();
+                    throw;
+                }
+                repair.mapping = std::move(static_cast<NativePage&>(pages_.at(base)));
+                for (unsigned i = 0; i < count; ++i)
+                    pages_.erase(base + i * ILEMU_A32_PAGE_SIZE);
+                repair.command = { ILEMU_A32_REPAIR_MAP_DATA, base, ILEMU_A32_READ };
+            } catch (...) {
+                runner.retire();
+                throw;
+            }
+        }
         if (repair.range) {
             const auto count = repair.command.count;
             install_range(std::span(repair.range->pages).first(count));
@@ -592,7 +623,7 @@ public:
             // store to the new page. The lease keeps the snapshot current.
             const auto page = pages_.emplace(base, MirrorPage { std::move(*repair.mapping) }).first;
             if (repair.command.operation == ILEMU_A32_REPAIR_MAP_DATA)
-                repair.command.data = &page->second.bytes;
+                repair.command.data = page->second.bytes;
         } else {
             // Inline selection must include the newly writable page. Its
             // journal entry is undone on a matched, unapplied repair error.
@@ -1001,9 +1032,9 @@ private:
     }
 
     bool try_read_ahead(NativeMemoryLease& memory, std::uint32_t base,
-        const NativePage& demand, unsigned armed)
+        const NativePage& demand, unsigned armed, FaultRepair* repair)
     {
-        constexpr std::size_t max_pages = 8;
+        constexpr std::size_t max_pages = ILEMU_A32_MAX_READ_AHEAD;
         static_assert(max_pages * native_page_size <= ILEMU_A32_MAX_RANGE);
         const bool sequential = last_read_ + native_page_size == base;
         last_read_ = base;
@@ -1032,6 +1063,13 @@ private:
         read_bytes_.reserve(max_pages * native_page_size);
         for (const auto& page : read_ahead_)
             read_bytes_.insert(read_bytes_.end(), page.bytes.begin(), page.bytes.end());
+        // One outstanding fault per lease. No mirror is installed until the
+        // retry checkpoint passes. Cancellation just discards the command.
+        if (repair && runner.supports_range_repair() && armed == ILEMU_A32_READ) {
+            repair->command = { ILEMU_A32_REPAIR_MAP_RANGE, base, armed, read_bytes_ };
+            repair->command.count = static_cast<std::uint32_t>(read_ahead_.size());
+            return true;
+        }
         if (!runner.try_map_and_push(base, armed, read_bytes_))
             return false;
         for (auto& page : read_ahead_) {
@@ -1087,7 +1125,7 @@ private:
                 throw std::logic_error("invalid native canonical range offer");
         }
         if (repair && runner.supports_canonical_run()) {
-            repair->command = { ILEMU_A32_RUN_AFTER_CANONICAL, base, 0, nullptr, false,
+            repair->command = { ILEMU_A32_RUN_AFTER_CANONICAL, base, 0, {}, false,
                 offer.front().descriptor, offer.front().offset, static_cast<std::uint32_t>(length) };
             auto& pending = repair->range.emplace();
             pending.memory = &memory;
