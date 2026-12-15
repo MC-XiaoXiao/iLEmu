@@ -28,6 +28,8 @@ public:
     void note_execution(Clock::time_point now) noexcept;
     void note_full_retirement(Clock::time_point now) noexcept;
     [[nodiscard]] Clock::duration idle_for(Clock::time_point now) const noexcept;
+    [[nodiscard]] bool suspended_retirement_due(
+        Clock::time_point now, bool suspended) const noexcept;
     [[nodiscard]] bool full_retirement_due(Clock::time_point now) const noexcept;
 
 private:

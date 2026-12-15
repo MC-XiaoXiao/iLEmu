@@ -5969,13 +5969,26 @@ void EmulatorSession::run()
                 pressure_trim.reset();
             }
 
-            if (!pending_retirement &&
-                (memory_pressured || runtime_code > budget)) {
+            const bool over_budget = memory_pressured || runtime_code > budget;
+#if defined(__ANDROID__)
+            const bool check_suspended = !hid_queue.has_pending_events() &&
+                live_touch_scheduler.empty() && live_button_scheduler.empty() &&
+                (!physical_input || physical_input->generation.generation() == input_observed);
+#else
+            constexpr bool check_suspended = false;
+#endif
+            if (!pending_retirement && (over_budget || check_suspended)) {
                 Runtime* victim = nullptr;
                 std::size_t victim_bytes { };
                 bool victim_segment_only { };
                 bool victim_suspended { };
                 for (const auto& runtime : runtimes) {
+                    const bool cold_suspended = check_suspended &&
+                        runtime->jit_cache_class == JitCodeCacheClass::Background &&
+                        runtime->jit_cache_activity.suspended_retirement_due(
+                            quota_now, runtime->task_suspended);
+                    if (!over_budget && !cold_suspended)
+                        continue;
                     const auto& process = runtime->kernel->process();
                     if (!runtime->jit_cache_reservation ||
                         !runtime->cpus->has_execution_resources() ||
@@ -5987,8 +6000,10 @@ void EmulatorSession::run()
                         scheduler.process_runnable_count(process.pid) != 0U) {
                         continue;
                     }
-                    const auto bytes = jit_code_cache_governor.reclaimable_bytes(
-                        *runtime->jit_cache_reservation);
+                    const auto bytes = cold_suspended
+                        ? runtime->cpus->jit_code_cache_bytes()
+                        : jit_code_cache_governor.reclaimable_bytes(
+                              *runtime->jit_cache_reservation);
                     if (bytes == 0U ||
                         std::ranges::any_of(runtime->precompile_tasks,
                             [](const auto& task) { return !task.finished(); })) {
@@ -5997,7 +6012,10 @@ void EmulatorSession::run()
                     const auto full_retirement =
                         runtime->jit_cache_activity.full_retirement_due(
                             quota_now);
-                    const auto segment_bytes = runtime->cpus->reclaimable_jit_code_segment_bytes();
+                    // A suspended app cannot execute its private slab. Retire it
+                    // with its indexes on the reaper, preserving shared code.
+                    const auto segment_bytes = cold_suspended ? 0U :
+                        runtime->cpus->reclaimable_jit_code_segment_bytes();
                     const auto segment_only = segment_bytes != 0U;
                     if (!segment_only && !full_retirement)
                         continue;

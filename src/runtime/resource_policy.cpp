@@ -39,6 +39,15 @@ JitCacheActivity::Clock::duration JitCacheActivity::idle_for(
     return last_execution_ ? now - *last_execution_ : Clock::duration::max();
 }
 
+bool JitCacheActivity::suspended_retirement_due(
+    Clock::time_point now, bool suspended) const noexcept
+{
+    // Preserve fast app switching across the longest refault grace period.
+    // A freshly prepared image has no execution history and is still warming.
+    return suspended && last_execution_ && !last_full_retirement_ &&
+           idle_for(now) >= maximum_grace;
+}
+
 bool JitCacheActivity::full_retirement_due(Clock::time_point now) const noexcept
 {
     return idle_for(now) >= grace_;
