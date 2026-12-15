@@ -37,11 +37,16 @@ struct GlesProgramDraw {
     };
     std::uint32_t program { };
     std::uint32_t vertex_count { };
-    std::array<std::uint32_t, gles_abi::programmable_texture_unit_count>
+    // The first bank holds 2D bindings, the second cube maps.
+    std::array<std::uint32_t, 2 * gles_abi::programmable_texture_unit_count>
         textures { };
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;
     const GlesProgramState::Program* state { };
+    bool stencil_attachment { };
+    std::uint32_t stencil_clear { };
+    std::uint32_t stencil_mask { };
+    std::uint64_t stencil_generation { };
     bool depth_test { };
     bool depth_write { true };
     std::uint32_t depth_function { 0x0201U };

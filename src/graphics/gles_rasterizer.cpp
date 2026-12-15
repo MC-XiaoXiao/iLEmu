@@ -321,17 +321,26 @@ namespace {
         const auto destination = unpack_color(destination_pixel);
         auto source_factor =
             blend_factor(state.blend_source, source, destination);
-        const auto destination_factor =
+        auto destination_factor =
             blend_factor(state.blend_destination, source, destination);
         if (!source_factor || !destination_factor)
             return source_pixel;
         // Composited premultiplied targets retain coverage when drawing
         // straight-alpha source-over content into their backing image.
-        if (state.render_target_premultiplied &&
-            state.blend_equation_rgb == gles_abi::func_add &&
-            state.blend_equation_alpha == gles_abi::func_add &&
-            state.blend_source == gles_abi::source_alpha &&
-            state.blend_destination == gles_abi::one_minus_source_alpha)
+        if (state.blend_alpha) {
+            const auto src =
+                blend_factor((*state.blend_alpha)[0], source, destination);
+            const auto dst =
+                blend_factor((*state.blend_alpha)[1], source, destination);
+            if (!src || !dst)
+                return source_pixel;
+            (*source_factor)[3] = (*src)[3];
+            (*destination_factor)[3] = (*dst)[3];
+        } else if (state.render_target_premultiplied &&
+                   state.blend_equation_rgb == gles_abi::func_add &&
+                   state.blend_equation_alpha == gles_abi::func_add &&
+                   state.blend_source == gles_abi::source_alpha &&
+                   state.blend_destination == gles_abi::one_minus_source_alpha)
             (*source_factor)[3] = 1.0F;
         Color result;
         for (std::size_t channel = 0; channel < result.size(); ++channel) {

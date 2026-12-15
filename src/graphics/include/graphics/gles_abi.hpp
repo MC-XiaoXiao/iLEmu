@@ -17,6 +17,14 @@ inline constexpr std::uint32_t invalid_value = 0x0501U;
 inline constexpr std::uint32_t invalid_operation = 0x0502U;
 inline constexpr std::uint32_t out_of_memory = 0x0505U;
 
+inline constexpr std::uint32_t texture_cube_map = 0x8513U;
+inline constexpr std::uint32_t cube_positive_x = 0x8515U;
+inline constexpr std::uint32_t cube_negative_z = 0x851aU;
+inline constexpr std::uint32_t texture_binding_cube_map = 0x8514U;
+inline constexpr std::uint32_t maximum_cube_map_texture_size = 0x851cU;
+inline constexpr std::uint32_t polygon_offset_fill = 0x8037U;
+// One mip chain per cube face in the texture's level map.
+inline constexpr std::uint32_t cube_face_stride = 32U;
 inline constexpr std::uint32_t texture_2d = 0x0de1U;
 inline constexpr std::uint32_t texture_rectangle_apple = 0x84f5U;
 inline constexpr std::uint32_t texture_min_filter = 0x2801U;

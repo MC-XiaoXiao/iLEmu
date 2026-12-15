@@ -176,6 +176,7 @@ private:
         }
         struct TextureUnitState {
             std::uint32_t bound_texture_2d { };
+            std::uint32_t bound_texture_cube { };
             std::uint32_t bound_texture_rectangle { };
             GlesTextureEnvironment texture_environment;
             GlesMatrix texture_matrix;
@@ -211,6 +212,11 @@ private:
         std::array<std::uint32_t, 4> clear_color { };
         std::uint32_t clear_argb { 0xff000000U };
         std::set<std::uint32_t> enabled_capabilities;
+        std::optional<std::array<std::uint32_t, 2>> blend_alpha;
+        float polygon_factor { };
+        float polygon_units { };
+        std::uint32_t stencil_clear { };
+        std::uint64_t stencil_generation { };
         std::uint32_t blend_source { gles_abi::one };
         std::uint32_t blend_destination { gles_abi::zero };
         std::uint32_t blend_equation_rgb { gles_abi::func_add };
@@ -514,6 +520,11 @@ private:
     std::map<std::uint32_t, SurfaceState> surfaces_;
     SurfaceState compatibility_display_surface_;
     std::uint32_t compatibility_display_process_id_ { };
+    // Guest texture names and private renderbuffer backing images share the
+    // resource store, but only guest names may be bound or deleted by GL.
+    std::map<std::uint32_t, std::uint32_t> texture_names_;
+    std::uint32_t next_texture_name_ { 1 };
+    [[nodiscard]] std::uint32_t guest_texture_name(std::uint32_t image) const;
     GlesResourceStore resources_;
     GlesProgramState programs_;
     std::unique_ptr<GlesProgramWorker> program_renderer_;

@@ -252,8 +252,12 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
     auto* prepared = programs_.program(name);
     prepared->native_execution = false;
     prepared->info_log.clear();
+    // The compositor adapter does not provide general GLSL reflection.
+    // Link ordinary attribute interfaces through the host compiler.
     if (!prepared->linked ||
-        !prepared->interface_profile.requires_glsl_execution)
+        (!prepared->interface_profile.requires_glsl_execution &&
+            prepared->interface_profile.position_attribute ==
+                "vertex_position"))
         return;
     // Until a host link is actually accepted/completed, an abandoned call
     // must not leave a successful guest executable with no native program.

@@ -104,6 +104,9 @@ struct GlesRasterState {
     bool scissor_enabled { };
     std::array<std::int32_t, 4> scissor_box { };
     std::array<bool, 4> color_mask { true, true, true, true };
+    std::optional<std::array<std::uint32_t, 2>> blend_alpha;
+    float polygon_factor { };
+    float polygon_units { };
     std::uint32_t blend_source { };
     std::uint32_t blend_destination { };
     std::uint32_t blend_equation_rgb { gles_abi::func_add };

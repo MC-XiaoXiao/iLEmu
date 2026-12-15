@@ -62,10 +62,8 @@ namespace {
         texture_anisotropy_limit,
     };
 
-    // The 7A341 SGX535 driver exposes both ES 1.1 and ES 2.0 strings. The HLE
-    // implements the fixed-function ES 1.1 ABI today, so keep the ES 2.0 shader
-    // capability private until that ABI is implemented instead of advertising a
-    // path that would fail after context creation.
+    // The profile supplies the ES 1 version. ES 2 contexts select their
+    // programmable version and extensions at query time.
     constexpr OpenGlesGuestCapabilities sgx535 {
         "sgx535-fixed-function",
         common_vendor,

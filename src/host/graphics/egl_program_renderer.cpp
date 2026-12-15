@@ -87,6 +87,8 @@ namespace {
         struct Target {
             GLuint framebuffer { }, color { }, depth { };
             std::uint32_t width { }, height { };
+            bool stencil { };
+            std::uint64_t stencil_generation { };
             std::uint64_t depth_generation {
                 std::numeric_limits<std::uint64_t>::max()
             };
@@ -464,8 +466,9 @@ namespace {
             auto& target = targets_[key];
             target.inverted_vertical = state.render_target_inverted_vertical;
             target.last_used = ++use_sequence_;
-            const bool replaced =
-                target.width != frame.width || target.height != frame.height;
+            const bool replaced = target.width != frame.width ||
+                                  target.height != frame.height ||
+                                  target.stencil != draw.stencil_attachment;
             const bool captured = static_cast<bool>(input);
             if (replaced) {
                 destroy(target);
@@ -490,7 +493,10 @@ namespace {
                         GL_UNSIGNED_BYTE, nullptr);
                 glGenRenderbuffers(1, &target.depth);
                 glBindRenderbuffer(GL_RENDERBUFFER, target.depth);
-                glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16,
+                target.stencil = draw.stencil_attachment;
+                glRenderbufferStorage(GL_RENDERBUFFER,
+                    target.stencil ? GL_DEPTH24_STENCIL8_OES
+                                   : GL_DEPTH_COMPONENT16,
                     static_cast<GLsizei>(frame.width),
                     static_cast<GLsizei>(frame.height));
                 glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
@@ -498,6 +504,9 @@ namespace {
                     GL_TEXTURE_2D, target.color, 0);
                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                     GL_RENDERBUFFER, target.depth);
+                if (target.stencil)
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER,
+                        GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, target.depth);
             }
             const auto replace_color = [&] {
                 glDeleteTextures(1, &target.color);
@@ -573,7 +582,20 @@ namespace {
             glScissor(state.scissor_box[0], state.scissor_box[1],
                 state.scissor_box[2], state.scissor_box[3]);
             set_enabled(GL_BLEND, state.blend_enabled);
-            glBlendFunc(state.blend_source, state.blend_destination);
+            const auto alpha = state.blend_alpha.value_or(
+                std::array { state.blend_source, state.blend_destination });
+            glBlendFuncSeparate(state.blend_source, state.blend_destination,
+                alpha[0], alpha[1]);
+            set_enabled(GL_POLYGON_OFFSET_FILL,
+                state.polygon_factor != 0 || state.polygon_units != 0);
+            glPolygonOffset(state.polygon_factor, state.polygon_units);
+            if (target.stencil &&
+                target.stencil_generation != draw.stencil_generation) {
+                glStencilMask(draw.stencil_mask);
+                glClearStencil(static_cast<GLint>(draw.stencil_clear));
+                glClear(GL_STENCIL_BUFFER_BIT);
+                target.stencil_generation = draw.stencil_generation;
+            }
             glBlendEquationSeparate(
                 state.blend_equation_rgb, state.blend_equation_alpha);
             set_enabled(GL_CULL_FACE, state.cull_enabled);
@@ -585,8 +607,10 @@ namespace {
             glDepthFunc(draw.depth_function);
             set_enabled(GL_DEPTH_TEST, draw.depth_test);
             if (target.depth_generation != draw.depth_generation) {
+                glDepthMask(GL_TRUE);
                 glClearDepthf(draw.depth_clear);
                 glClear(GL_DEPTH_BUFFER_BIT);
+                glDepthMask(draw.depth_write);
                 target.depth_generation = draw.depth_generation;
             }
             for (const auto& [location, uniform] : draw.state->uniforms) {
@@ -597,20 +621,26 @@ namespace {
                 upload_uniform(active->second, uniform);
             }
             for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
-                glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
+                constexpr auto units =
+                    gles_abi::programmable_texture_unit_count;
+                const bool cube = unit >= units;
+                const GLenum texture_target =
+                    cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+                glActiveTexture(
+                    GL_TEXTURE0 + static_cast<GLenum>(unit % units));
                 const auto* texture =
                     state.resources
                         ? state.resources->texture(draw.textures[unit])
                         : nullptr;
                 if (!texture) {
-                    glBindTexture(GL_TEXTURE_2D, 0);
+                    glBindTexture(texture_target, 0);
                     continue;
                 }
                 auto& host = textures_[texture->name];
                 host.last_used = use_sequence_;
                 if (!host.object)
                     glGenTextures(1, &host.object);
-                glBindTexture(GL_TEXTURE_2D, host.object);
+                glBindTexture(texture_target, host.object);
                 for (const auto& [level, image] : texture->levels) {
                     if (image.pixels().size() !=
                         static_cast<std::size_t>(image.width) * image.height)
@@ -621,7 +651,13 @@ namespace {
                         continue;
                     const auto* pixels = upload_pixels(image.pixels(),
                         texture_rgba_, image.width, image.height, false);
-                    glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(level),
+                    const auto face =
+                        cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X +
+                                   level / gles_abi::cube_face_stride
+                             : GL_TEXTURE_2D;
+                    const auto mip =
+                        cube ? level % gles_abi::cube_face_stride : level;
+                    glTexImage2D(face, static_cast<GLint>(mip),
                         static_cast<GLint>(texture_format_),
                         static_cast<GLsizei>(image.width),
                         static_cast<GLsizei>(image.height), 0, texture_format_,
@@ -636,8 +672,7 @@ namespace {
                     const auto value = texture->parameters.find(
                         static_cast<std::uint32_t>(parameter));
                     if (value != texture->parameters.end())
-                        glTexParameteri(GL_TEXTURE_2D,
-                            static_cast<GLenum>(parameter),
+                        glTexParameteri(texture_target, static_cast<GLenum>(parameter),
                             static_cast<GLint>(value->second));
                 }
             }

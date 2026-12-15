@@ -487,7 +487,9 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
         const auto target = call.argument(0);
         const auto attachment = call.argument(1);
         const auto texture_target = call.argument(2);
-        const auto texture = call.argument(3);
+        const auto name = call.argument(3);
+        const auto found = texture_names_.find(name);
+        const auto texture = found == texture_names_.end() ? 0U : found->second;
         const auto level = call.argument(4);
         if (target != gles_abi::framebuffer ||
             attachment != gles_abi::color_attachment0 ||
@@ -497,7 +499,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             return;
         }
         if (context->bound_framebuffer == 0U || level != 0U ||
-            (texture != 0U && !resources_.has_texture(texture))) {
+            (name != 0U && !resources_.has_texture(texture))) {
             set_gl_error(call, level != 0U ? gles_abi::invalid_value
                                            : gles_abi::invalid_operation);
             return;
@@ -554,7 +556,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
         case gles_abi::color_attachment0:
             renderbuffer = state.color_renderbuffer;
             if (renderbuffer == 0U)
-                texture = state.color_texture;
+                texture = guest_texture_name(state.color_texture);
             break;
         case gles_abi::depth_attachment:
             renderbuffer = state.depth_renderbuffer;
