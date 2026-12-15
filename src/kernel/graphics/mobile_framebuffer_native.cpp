@@ -31,6 +31,7 @@ struct MobileFramebufferHle::NativeSubmission {
             std::shared_ptr<HostSurface> source;
             std::shared_ptr<SurfaceTransportLease> transport;
             HostRectangle source_rectangle, destination_rectangle, clip;
+            HostRotation rotation;
         };
         std::vector<Copy> copies;
         std::vector<HostRectangle> damage;
@@ -87,7 +88,7 @@ struct MobileFramebufferHle::NativeSubmission {
                 if (!encoder->copy(copy.source, target, copy.source_rectangle,
                         copy.destination_rectangle,
                         HostCompositeMode::PremultipliedSourceOver, 0xffU,
-                        HostFilter::Nearest, HostRotation::Identity, copy.clip))
+                        HostFilter::Nearest, copy.rotation, copy.clip))
                     return false;
             return encoder->submit(PerfSubmitReason::Compositor);
         }
@@ -144,6 +145,7 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         HostRectangle source_rectangle;
         HostRectangle destination_rectangle;
         std::uint64_t generation { };
+        HostRotation rotation { };
     };
     std::vector<PreparedLayer> prepared_layers;
     prepared_layers.reserve(layers_.size());
@@ -240,10 +242,21 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
             destination_rectangle->height > display_->height()) {
             return SubmissionResult::Failed;
         }
-        prepared_layers.push_back(
-            { layer, effective_state, source, *source_rectangle,
-                *destination_rectangle,
-                std::max(source->cpu_generation(), source->gpu_generation()) });
+        // QuartzCore submits portrait panel coordinates for a landscape
+        // drawable. The low flag bits give the clockwise quarter turns.
+        auto rotation = HostRotation::Identity;
+        if (source_rectangle->width == destination_rectangle->height &&
+            source_rectangle->height == destination_rectangle->width &&
+            source_rectangle->width != source_rectangle->height) {
+            if ((state.flags & 3U) == 1U)
+                rotation = HostRotation::Clockwise90;
+            else if ((state.flags & 3U) == 3U)
+                rotation = HostRotation::Clockwise270;
+        }
+        prepared_layers.push_back({ layer, effective_state, source,
+            *source_rectangle, *destination_rectangle,
+            std::max(source->cpu_generation(), source->gpu_generation()),
+            rotation });
     }
 
     if (debug_submission) {
@@ -402,6 +415,10 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
                 }
                 add_damage(current->destination_rectangle);
             } else if (current->generation != submitted.generation) {
+                if (current->rotation != HostRotation::Identity) {
+                    add_damage(current->destination_rectangle);
+                    continue;
+                }
                 const auto source_damage =
                     current->source->damage_since(submitted.generation);
                 for (const auto rectangle : source_damage) {
@@ -491,8 +508,9 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
                              layer.generation });
         for (const auto rectangle : work->damage) {
             if (const auto clip = intersection(rectangle, layer.destination_rectangle))
-                work->copies.push_back({ layer.source, transport,
-                    layer.source_rectangle, layer.destination_rectangle, *clip });
+                work->copies.push_back(
+                    { layer.source, transport, layer.source_rectangle,
+                        layer.destination_rectangle, *clip, layer.rotation });
         }
     }
     pending->result = enqueue_gles_surface_write(work->target,
