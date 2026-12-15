@@ -1057,10 +1057,14 @@ OpenGlesHle::resolve_render_target(UserlandHleCall& call, ContextState& context,
         const bool display_oriented =
             renderbuffer != context.sharegroup->renderbuffers.end() &&
             renderbuffer->second.display_oriented;
+        // A texture attachment stores independent RGBA channels. Even with
+        // zero alpha its RGB may be sampled by a later pass.
+        const bool premultiplied = framebuffer->second.color_renderbuffer != 0U;
         return RenderTargetBinding { RenderTargetKind::Framebuffer,
             host_surface->key(), std::nullopt, nullptr, texture,
             std::move(host_surface),
-            level->render_target_inverted_vertical && !display_oriented, true };
+            level->render_target_inverted_vertical && !display_oriented,
+            premultiplied };
     }
     if (auto* pixmap = current_pixmap_surface(call)) {
         const auto host_surface =
@@ -3062,7 +3066,24 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         const auto reference = static_cast<std::int32_t>(call.argument(1));
         alpha_function(call, static_cast<float>(reference) / 65536.0F);
     });
-    const auto get_integer_state = [this](UserlandHleCall& call, bool as_float) {
+    const auto client_array = [](ContextState& context, std::uint32_t name)
+        -> ContextState::ArrayPointer* {
+        auto& arrays = context.vertex_arrays();
+        switch (name) {
+        case gles_abi::vertex_array:
+            return &arrays.vertex_array;
+        case gles_abi::normal_array:
+            return &arrays.normal_array;
+        case gles_abi::color_array:
+            return &arrays.color_array;
+        case gles_abi::texture_coord_array:
+            return &arrays.texture_arrays[context.client_active_texture_unit];
+        default:
+            return nullptr;
+        }
+    };
+    const auto get_integer_state = [this, client_array](
+        UserlandHleCall& call, bool as_float) {
         const auto name = call.argument(0);
         const bool enumerated = name == gl_compressed_texture_formats ||
             name == gles_abi::alpha_test_function ||
@@ -3187,8 +3208,11 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         case gles_abi::vertex_array_binding_oes:
             values[0] = context->bound_vertex_array;
             break;
+        case gles_abi::vertex_array:
         case gles_abi::normal_array:
-            values[0] = context->vertex_arrays().normal_array.enabled;
+        case gles_abi::color_array:
+        case gles_abi::texture_coord_array:
+            values[0] = client_array(*context, name)->enabled;
             break;
         case gles_abi::array_buffer_binding:
             values[0] = context->bound_array_buffer;
@@ -3828,14 +3852,14 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             context->enabled_capabilities.erase(call.argument(0));
         }
     });
-    add("_glIsEnabled", [this](UserlandHleCall& call) {
-        const auto* context = current_context(call);
+    add("_glIsEnabled", [this, client_array](UserlandHleCall& call) {
+        auto* context = current_context(call);
         if (context == nullptr) {
             call.set_return(0);
             return;
         }
-        if (call.argument(0) == gles_abi::normal_array) {
-            call.set_return(context->vertex_arrays().normal_array.enabled);
+        if (const auto* array = client_array(*context, call.argument(0))) {
+            call.set_return(array->enabled);
             return;
         }
         const auto& unit = context->texture_units[context->active_texture_unit];
@@ -4693,23 +4717,14 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     state("_glTexCoordPointer", [this](UserlandHleCall& call) {
         set_array_pointer(call, gles_abi::texture_coord_array);
     });
-    const auto set_client_array = [this](UserlandHleCall& call) {
+    const auto set_client_array = [this, client_array](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
-        auto& arrays = context->vertex_arrays();
-        ContextState::ArrayPointer* array { };
-        if (call.argument(0) == gles_abi::vertex_array) {
-            array = &arrays.vertex_array;
-        } else if (call.argument(0) == gles_abi::normal_array) {
-            array = &arrays.normal_array;
-        } else if (call.argument(0) == gles_abi::color_array) {
-            array = &arrays.color_array;
-        } else if (call.argument(0) == gles_abi::texture_coord_array) {
-            array = &arrays.texture_arrays[context->client_active_texture_unit];
-        } else {
+        auto* array = client_array(*context, call.argument(0));
+        if (!array) {
             set_gl_error(call, gles_abi::invalid_enum);
             return;
         }
