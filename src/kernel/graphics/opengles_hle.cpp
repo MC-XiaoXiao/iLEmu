@@ -1890,61 +1890,135 @@ void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
                 call.set_return(0U);
                 return;
             }
-            GuestDrawableGeometryReader::read(call, drawable,
-                [this, context = context->identity,
-                    renderbuffer = renderbuffer->second.identity,
-                    renderbuffer_name, geometry](UserlandHleCall& completed,
-                    std::optional<GuestDrawableGeometry> drawable_geometry) {
-                    const auto pixels = drawable_geometry
-                                            ? drawable_geometry->pixels
-                                            : geometry;
-                    std::optional<DisplayViewport> viewport;
-                    if (drawable_geometry && display_) {
-                        const auto scale =
-                            shared_state_
-                                ? display_scale_factor(
-                                      shared_state_->display_geometry,
-                                      shared_state_->user_interface_geometry)
-                                : 1U;
-                        const auto bounds = drawable_geometry->bounds;
-                        viewport = fit_display_viewport(
-                            { bounds.width * scale, bounds.height * scale },
-                            display_->geometry());
-                    }
-                    const auto finish = [this, context, renderbuffer,
-                                            renderbuffer_name, pixels,
-                                            viewport](UserlandHleCall& done,
-                                            std::uint32_t window,
-                                            std::uint32_t surface) {
-                        const auto identifier =
-                            core_surface_identifier(done, surface);
-                        const auto backing =
-                            identifier ? surface_store_->find(*identifier)
-                                       : std::nullopt;
-                        complete_drawable_storage(done, context, renderbuffer,
-                            renderbuffer_name, pixels, viewport, window,
-                            surface,
-                            backing ? backing->provenance.publication_sequence
-                                    : 0U);
-                    };
-                    const auto window = GuestEaglWindow::open(completed,
-                        drawable_geometry ? drawable_geometry->native_window
-                                          : 0U);
-                    if (!window) {
-                        finish(completed, 0U, 0U);
+            const auto context_id = context->identity;
+            const auto renderbuffer_id = renderbuffer->second.identity;
+            const auto previous_window = renderbuffer->second.native_window;
+            if (previous_window != 0U) {
+                renderbuffer->second.native_window = 0U;
+                renderbuffer->second.pending_drawable_surface = 0U;
+                renderbuffer->second.drawable_surface_id.reset();
+            }
+            const auto attach_drawable =
+                [this, context_id, renderbuffer_id, renderbuffer_name, geometry,
+                    drawable](UserlandHleCall& ready) {
+                    if (drawable == 0U) {
+                        enter_graphics_call(ready,
+                            [this, context_id, renderbuffer_id,
+                                renderbuffer_name](UserlandHleCall& detached) {
+                                const auto found = std::ranges::find_if(
+                                    contexts_, [&](const auto& entry) {
+                                        return entry.second.identity ==
+                                               context_id;
+                                    });
+                                if (found != contexts_.end()) {
+                                    auto& target_context = found->second;
+                                    const auto buffer =
+                                        target_context.renderbuffers.find(
+                                            renderbuffer_name);
+                                    if (buffer !=
+                                            target_context.renderbuffers.end() &&
+                                        buffer->second.identity ==
+                                            renderbuffer_id) {
+                                        for (auto& [framebuffer_name,
+                                                 framebuffer] :
+                                            target_context.framebuffers) {
+                                            static_cast<void>(framebuffer_name);
+                                            if (framebuffer.color_renderbuffer ==
+                                                renderbuffer_name)
+                                                framebuffer.color_texture = 0U;
+                                        }
+                                        if (buffer->second.color_texture !=
+                                            0U) {
+                                            resources_.erase_texture(
+                                                buffer->second.color_texture);
+                                            buffer->second.color_texture = 0U;
+                                        }
+                                        buffer->second.width = 0U;
+                                        buffer->second.height = 0U;
+                                        buffer->second.depth.reset();
+                                        buffer->second.display_oriented = false;
+                                        buffer->second.drawable_viewport
+                                            .reset();
+                                        buffer->second.native_window = 0U;
+                                        buffer->second
+                                            .pending_drawable_surface = 0U;
+                                        buffer->second.drawable_surface_id
+                                            .reset();
+                                    }
+                                }
+                                detached.set_return(1U);
+                            });
                         return;
                     }
-                    window->configure(
-                        completed, [finish, address = window->address()](
-                                       UserlandHleCall& configured,
-                                       bool succeeded, std::uint32_t surface) {
-                            if (!succeeded) {
-                                configured.set_return(0U);
+                    GuestDrawableGeometryReader::read(ready, drawable,
+                        [this, context = context_id,
+                            renderbuffer = renderbuffer_id, renderbuffer_name,
+                            geometry](UserlandHleCall& completed,
+                            std::optional<GuestDrawableGeometry>
+                                drawable_geometry) {
+                            const auto pixels = drawable_geometry
+                                                    ? drawable_geometry->pixels
+                                                    : geometry;
+                            std::optional<DisplayViewport> viewport;
+                            if (drawable_geometry && display_) {
+                                const auto scale =
+                                    shared_state_
+                                        ? display_scale_factor(
+                                              shared_state_->display_geometry,
+                                              shared_state_
+                                                  ->user_interface_geometry)
+                                        : 1U;
+                                const auto bounds = drawable_geometry->bounds;
+                                viewport = fit_display_viewport(
+                                    { bounds.width * scale,
+                                        bounds.height * scale },
+                                    display_->geometry());
+                            }
+                            const auto finish =
+                                [this, context, renderbuffer, renderbuffer_name,
+                                    pixels, viewport](UserlandHleCall& done,
+                                    std::uint32_t window,
+                                    std::uint32_t surface) {
+                                    const auto identifier =
+                                        core_surface_identifier(done, surface);
+                                    const auto backing =
+                                        identifier
+                                            ? surface_store_->find(*identifier)
+                                            : std::nullopt;
+                                    complete_drawable_storage(done, context,
+                                        renderbuffer, renderbuffer_name, pixels,
+                                        viewport, window, surface,
+                                        backing
+                                            ? backing->provenance
+                                                  .publication_sequence
+                                            : 0U);
+                                };
+                            const auto window = GuestEaglWindow::open(completed,
+                                drawable_geometry
+                                    ? drawable_geometry->native_window
+                                    : 0U);
+                            if (!window) {
+                                finish(completed, 0U, 0U);
                                 return;
                             }
-                            finish(configured, address, surface);
+                            window->configure(completed,
+                                [finish, address = window->address()](
+                                    UserlandHleCall& configured, bool succeeded,
+                                    std::uint32_t surface) {
+                                    if (!succeeded) {
+                                        configured.set_return(0U);
+                                        return;
+                                    }
+                                    finish(configured, address, surface);
+                                });
                         });
-                });
+                };
+            if (const auto previous =
+                    GuestEaglWindow::open(call, previous_window)) {
+                previous->release(call, attach_drawable);
+                return;
+            }
+            attach_drawable(call);
         });
     registry.register_objc_instance_method(std::string { opengles_image },
         "EAGLContext",
