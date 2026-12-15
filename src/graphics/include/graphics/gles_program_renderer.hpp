@@ -278,6 +278,7 @@ public:
         const std::shared_ptr<PreparedDraw>& draw);
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
+    [[nodiscard]] bool has_pending_work() const noexcept;
     [[nodiscard]] std::vector<std::size_t> collect_errors();
     // Guest thread-slot reuse must not inherit a retired issuer's errors.
     // Accepted commands still execute; only their now-absent observer retires.

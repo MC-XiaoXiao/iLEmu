@@ -329,13 +329,27 @@ void CoreAudioHle::set_output_gain(
     output_gain_ = std::move(output_gain);
 }
 
+void CoreAudioHle::set_schedule_change_handler(ScheduleChangeHandler handler)
+{
+    schedule_change_handler_ = std::move(handler);
+}
+
+void CoreAudioHle::note_schedule_change() const
+{
+    if (schedule_change_handler_)
+        schedule_change_handler_();
+}
+
 void CoreAudioHle::reset()
 {
+    const bool had_procs = !io_procs_.empty() || !native_io_procs_.empty();
     io_procs_.clear();
     native_io_procs_.clear();
     next_native_io_proc_id_ = 0x70000000U;
     retired_io_proc_threads_.clear();
     stream_formats_.clear();
+    if (had_procs)
+        note_schedule_change();
 }
 
 float CoreAudioHle::device_output_gain(std::uint32_t device) const
@@ -426,6 +440,7 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
         registration.output_buffers == 0 || registration.output_samples == 0 ||
         registration.stack == 0) {
         registration.running = false;
+        note_schedule_change();
         return std::nullopt;
     }
 
@@ -474,6 +489,7 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
             stack_pointer + 8U, registration.client_data);
     if (!memory_ready) {
         registration.running = false;
+        note_schedule_change();
         return std::nullopt;
     }
 
@@ -505,6 +521,7 @@ std::optional<CoreAudioHle::ScheduledIoProc> CoreAudioHle::take_due_io_proc(
     callback.period_nanoseconds = period;
     registration.next_deadline += period;
     registration.in_flight = true;
+    note_schedule_change();
     if (registration.output != nullptr && registration.callback_count < 2U) {
         registration.output->line(
             "[coreaudio-device] io-proc schedule pid=" +
@@ -525,6 +542,7 @@ void CoreAudioHle::io_proc_schedule_failed(
             registration->second.process_id == process_id) {
             registration->second.in_flight = false;
             registration->second.processor.reset();
+            note_schedule_change();
         }
         return;
     }
@@ -532,6 +550,7 @@ void CoreAudioHle::io_proc_schedule_failed(
         registration != io_procs_.end()) {
         registration->second.in_flight = false;
         registration->second.processor.reset();
+        note_schedule_change();
     }
 }
 
@@ -566,6 +585,7 @@ void CoreAudioHle::complete_io_proc(UserlandHleCall& call,
     if (registration == nullptr)
         return;
     registration->in_flight = false;
+    note_schedule_change();
     if (!registration->running) {
         retire_io_proc_thread(*registration);
         return;
@@ -667,7 +687,10 @@ void CoreAudioHle::retire_io_proc_thread(IoProcRegistration& registration)
 void CoreAudioHle::stop_io_proc(UserlandHleCall& call,
     IoProcRegistration& registration, IoProcContinuation completion)
 {
-    registration.running = false;
+    if (registration.running) {
+        registration.running = false;
+        note_schedule_change();
+    }
     retire_io_proc_thread(registration);
     if (!registration.in_flight ||
         registration.processor == call.cpu().processor_id()) {
@@ -1168,6 +1191,8 @@ void CoreAudioHle::dispose_native_io_proc(
                     } else {
                         found->second.running = was_running;
                         found->second.disposing = false;
+                        if (was_running)
+                            note_schedule_change();
                     }
                 });
         });
@@ -1369,6 +1394,7 @@ void CoreAudioHle::start_io(UserlandHleCall& call)
     state.running = true;
     state.in_flight = false;
     state.next_deadline = 0;
+    note_schedule_change();
     state.sample_time = 0;
     state.callback_count = 0;
     state.peak_since_report = 0;

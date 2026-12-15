@@ -150,7 +150,7 @@ namespace {
         throw std::invalid_argument { "unsupported ARM architecture version" };
     }
 
-    constexpr std::size_t jit_link_cell_count = 9U;
+    constexpr std::size_t jit_link_cell_count = 10U;
 #if defined(__aarch64__) || defined(_M_ARM64)
     using NativeA32JitState = Dynarmic::Backend::Arm64::A32JitState;
     constexpr std::size_t fast_dispatch_table_size =
@@ -621,6 +621,7 @@ class JitCallbacks final : public Dynarmic::A32::UserCallbacks
 public:
 #if defined(__aarch64__) || defined(_M_ARM64)
     bool single_stepping{};
+    const SharedImmutableCodeCache* bound_immutable_cache{};
 
     State ObserveState() const noexcept override
     {
@@ -800,6 +801,23 @@ public:
     {
     }
 
+    // Established after lease activation and unwound before lease teardown,
+    // including exceptions and early returns from Dynarmic.
+    class MemoryScope {
+    public:
+        explicit MemoryScope(JitCallbacks& callbacks) noexcept
+            : context_ { callbacks.memory_ }
+            , active_ { callbacks.memory_context_ }
+            , previous_ { std::exchange(active_, &context_) }
+        {
+        }
+        ~MemoryScope() { active_ = previous_; }
+    private:
+        AddressSpace::ExecutionMemoryContext context_;
+        const AddressSpace::ExecutionMemoryContext*& active_;
+        const AddressSpace::ExecutionMemoryContext* previous_;
+    };
+
     bool tiered_execution = false;
     std::function<bool(Dynarmic::IR::Block&, std::uint64_t, std::uint64_t)> deferred_emission;
     bool DeferCodeEmission(Dynarmic::IR::Block& block,
@@ -887,30 +905,48 @@ public:
     NativeCodeTemplateLookup(
         std::uint64_t location_descriptor) noexcept override
     {
+        const auto miss = [&]() noexcept -> std::shared_ptr<const Dynarmic::A32::NativeCodeTemplate> {
+            // Avoid starting an expensive cold IR+ARM64 translation when a
+            // cooperative slice (such as a throttled background daemon) has
+            // already exhausted its host budget or been preempted. Require at
+            // least some forward progress in this slice to prevent livelock.
+            if (cooperative_execution_ && !host_yield_requested_ &&
+                !portable_generation_location_ && !explicit_artifact_publication_ &&
+                (consumed_ != 0U || translated_code_)) {
+                maybe_check_host_yield(0U, true);
+            }
+            return {};
+        };
         const auto diagnostics = performance_counters().cpu_source_diagnostics_enabled();
         PerformanceLatencyScope latency {
             PerfLatencyKind::JitNativeTemplateLookup, diagnostics };
         native_template_import_started_ = {};
         native_template_lookup_ = {};
         if (!artifact_store_ || !jit_artifact_producer_fingerprint_available)
-            return {};
+            return miss();
         try {
             const auto key = make_artifact_key(location_descriptor, ArtifactKeyUse::NativeLookup);
             if (!key)
-                return {};
+                return miss();
             if (!native_template_lookup_receipt_)
                 native_template_lookup_receipt_ =
                     std::make_shared<JitArtifactLookupToken>();
+            bool admit_native_pack = true;
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (bound_immutable_cache && DescriptorEligible(location_descriptor) &&
+                !bound_immutable_cache->slab->immutable_sealed())
+                admit_native_pack = false;
+#endif
             auto lookup = artifact_store_->lookup(
                 *key, artifact_retention_, false,
-                native_template_lookup_receipt_);
+                native_template_lookup_receipt_, admit_native_pack);
             if (!lookup || !lookup.artifact->data.native_template ||
                 lookup.artifact->data.native_template->LocationDescriptor() !=
                     location_descriptor)
-                return {};
+                return miss();
 #if defined(__aarch64__) || defined(_M_ARM64)
             if (!native_entry_covered(key->guest_pc, lookup.artifact->data))
-                return {};
+                return miss();
             native_template_vm_generation_ = memory_.executable_content_generation();
 #endif
             if (!dependencies_match(*lookup.artifact)) {
@@ -927,14 +963,14 @@ public:
                     !MemoryReadCode(
                         static_cast<std::uint32_t>(location_descriptor) & ~3U) ||
                     !dependencies_match(*lookup.artifact))
-                    return {};
+                    return miss();
             }
             native_template_lookup_ = std::move(lookup);
             if (diagnostics)
                 native_template_import_started_ = std::chrono::steady_clock::now();
             return native_template_lookup_.artifact->data.native_template;
         } catch (...) {
-            return {};
+            return miss();
         }
     }
 
@@ -957,9 +993,17 @@ public:
                     translation_recorder_->record(location_descriptor));
             }
         }
-        if (native_template_lookup_ && artifact_store_)
+        if (native_template_lookup_ && artifact_store_) {
+            bool immutable_resident = false;
+#if defined(__aarch64__) || defined(_M_ARM64)
+            immutable_resident = imported && bound_immutable_cache &&
+                native_template_lookup_.artifact->key.location_descriptor == location_descriptor &&
+                IsValidatedSharedEntryFast(location_descriptor) &&
+                bound_immutable_cache->contains_block(location_descriptor);
+#endif
             artifact_store_->record_native_template_completed(
-                native_template_lookup_, imported, newly_emitted);
+                native_template_lookup_, imported, newly_emitted, immutable_resident);
+        }
         native_template_lookup_ = {};
         maybe_check_host_yield(0U, true);
     }
@@ -1670,7 +1714,7 @@ public:
 
     void MemoryReadExclusive(std::uint32_t address, std::size_t size) override
     {
-        memory_.track_exclusive_access(address, size);
+        memory_.track_exclusive_access(address, size, memory_context_);
     }
 
     std::uint8_t MemorySwap8(std::uint32_t address, std::uint8_t value) override
@@ -1683,8 +1727,13 @@ public:
         return swap(address, value, &AddressSpace::exchange32);
     }
 
-    void MemoryExecutionSuspend() override { memory_.suspend_parallel_access(); }
-    void MemoryExecutionResume() override { memory_.resume_parallel_access(); }
+    void MemoryExecutionSuspend() override
+    {
+        if (jit_)
+            jit_->ClearFastExclusiveState();
+        memory_.suspend_parallel_access(memory_context_);
+    }
+    void MemoryExecutionResume() override { memory_.resume_parallel_access(memory_context_); }
 
     bool MemoryWriteExclusive8(std::uint32_t address, std::uint8_t value,
         std::uint8_t expected) override
@@ -1727,6 +1776,8 @@ public:
 
     void CallSVC(std::uint32_t immediate) override
     {
+        if (jit_)
+            jit_->ClearFastExclusiveState();
         performance_counters().record_svc();
         ++svc_calls_;
         svc_ = immediate;
@@ -1769,6 +1820,8 @@ public:
     void ExceptionRaised(
         std::uint32_t pc, Dynarmic::A32::Exception exception) override
     {
+        if (jit_)
+            jit_->ClearFastExclusiveState();
         if (exception == Dynarmic::A32::Exception::Yield) {
             // ARM YIELD is a scheduler hint, not a guest fault.  The
             // translator has already advanced the guest PC before invoking
@@ -1932,6 +1985,10 @@ public:
     [[nodiscard]] std::uint8_t** jit_write_page_table()
     {
         return memory_.jit_write_page_table();
+    }
+    [[nodiscard]] const std::uint8_t* jit_private_exclusive_bitmap()
+    {
+        return memory_.jit_private_exclusive_bitmap();
     }
     void set_translation_profile(std::shared_ptr<JitTranslationProfile> profile,
         bool record,
@@ -2323,11 +2380,13 @@ private:
     template <typename T, typename Member>
     T read(std::uint32_t address, Member member, bool executing = true)
     {
-        const TaskVmEvents::Scope actor {
-            executing ? memory_.task_vm_events() : nullptr };
+        const auto* context = executing ? memory_context_ : nullptr;
+        std::optional<TaskVmEvents::Scope> actor;
+        if (!context)
+            actor.emplace(executing ? memory_.task_vm_events() : nullptr);
         if (!prepare_file_access(address, sizeof(T), MemoryPermission::Read))
             return 0;
-        const auto value = (memory_.*member)(address, MemoryPermission::Read);
+        const auto value = (memory_.*member)(address, MemoryPermission::Read, context);
         if (!value) {
             memory_fault(address, sizeof(T), MemoryPermission::Read);
             return 0;
@@ -2340,13 +2399,17 @@ private:
     template <typename Member, typename... Args>
     auto guest_memory(Member member, Args... args)
     {
+        if (memory_context_)
+            return (memory_.*member)(args..., memory_context_);
         const TaskVmEvents::Scope actor { memory_.task_vm_events() };
-        return (memory_.*member)(args...);
+        return (memory_.*member)(args..., nullptr);
     }
 
     template <typename T, typename Member>
     void write(std::uint32_t address, T value, Member member)
     {
+        if (jit_)
+            jit_->ClearFastExclusiveState();
         if (!prepare_file_access(address, sizeof(T), MemoryPermission::Write))
             return;
         if (!guest_memory(member, address, value)) {
@@ -2359,6 +2422,8 @@ private:
     template <typename T, typename Member>
     T swap(std::uint32_t address, T value, Member member)
     {
+        if (jit_)
+            jit_->ClearFastExclusiveState();
         if (!prepare_file_access(address, sizeof(T),
                 MemoryPermission::Read | MemoryPermission::Write))
             return 0;
@@ -2403,7 +2468,7 @@ private:
     bool prepare_file_access(std::uint32_t address, std::size_t size,
         MemoryPermission access)
     {
-        if (memory_.prepare_file_access(address, size, access))
+        if (memory_.prepare_file_access(address, size, access, memory_context_))
             return true;
         // Dynarmic's checked-memory abort preserves the faulting PC and
         // suppresses retirement of the failed access. No C++ unwind crosses JIT.
@@ -2436,6 +2501,7 @@ private:
 
     JitCompilationMode compilation_mode_ { JitCompilationMode::Optimized };
     AddressSpace& memory_;
+    const AddressSpace::ExecutionMemoryContext* memory_context_ { };
     mutable std::optional<AddressSpace::ImmutableExecutablePage> immutable_code_page_;
     const ArmCpuModel& cpu_model_;
     Cpu* owner_ { };
@@ -2686,6 +2752,12 @@ public:
         exclusive_monitor_values_link_cell_address_ =
             execution_context_->link_cell_address(
                 exclusive_monitor_values_link_cell_);
+        fast_exclusive_bitmap_link_cell_ =
+            execution_context_->create_link_cell();
+        execution_context_->link(fast_exclusive_bitmap_link_cell_, 0);
+        fast_exclusive_bitmap_link_cell_address_ =
+            execution_context_->link_cell_address(
+                fast_exclusive_bitmap_link_cell_);
     }
 
     ~JitExecutor()
@@ -2704,6 +2776,7 @@ public:
         execution_context_->unlink(exclusive_monitor_lock_link_cell_);
         execution_context_->unlink(exclusive_monitor_addresses_link_cell_);
         execution_context_->unlink(exclusive_monitor_values_link_cell_);
+        execution_context_->unlink(fast_exclusive_bitmap_link_cell_);
         performance_counters().record_jit_executor_memory_usage(
             execution_context_->context_id(), process_id_,
             static_cast<std::uint32_t>(execution_slot_), 0);
@@ -2744,7 +2817,9 @@ public:
         service_pending_shared_invalidation();
         observe_shared_invalidation_epoch();
         diagnostics.checkpoint(PerfLatencyKind::CpuRunInvalidation);
-        load_state(cpu);
+        const bool allow_fast_exclusive =
+            !single_step && ticks >= 64U && !cpu.memory_write_watch_address_;
+        load_state(cpu, allow_fast_exclusive);
         diagnostics.record_entry(cpu);
         diagnostics.checkpoint(PerfLatencyKind::CpuRunLoadState);
         const auto effective_host_slice_budget =
@@ -2779,7 +2854,7 @@ public:
                 !single_step && !cpu.memory_write_watch_address_) {
                 parallel_access.emplace(
                     memory_, execution_slot_, cpu.processor_id());
-                bind_memory_tables();
+                bind_memory_tables(false);
                 jit_->PrepareRun();
             }
             memory_yield_requested_.store(false, std::memory_order_relaxed);
@@ -2794,7 +2869,7 @@ public:
             const auto jit_started = std::chrono::steady_clock::now();
             Dynarmic::HaltReason reason { };
             bool memory_pause_seen { };
-            for (;;) {
+            for (JitCallbacks::MemoryScope memory_scope { *callbacks_ };;) {
                 memory_yield_requested_.store(false, std::memory_order_relaxed);
                 reason = single_step ? jit_->Step() : jit_->Run();
                 if (!memory_yield_requested_.load(std::memory_order_relaxed) ||
@@ -2931,14 +3006,8 @@ public:
         const auto& cache = execution_context_->immutable_code_cache;
         if (jit_ ? !immutable_bound_ : immutable_binding_rejected_)
             return false;
-        if (cache && cache->slab && callbacks_->DescriptorEligible(descriptor)) {
-            Dynarmic::A32::NativeCodeSlab::BlockDescriptor block;
-            const auto& slab = *cache->slab;
-            if (slab.find_block(descriptor, slab.generation_snapshot(), block)) {
-                // Speculative probes never initiate demand I/O.
-                return callbacks_->ValidateSharedEntry(descriptor);
-            }
-        }
+        if (cache && callbacks_->DescriptorEligible(descriptor) && cache->contains_block(descriptor))
+            return callbacks_->ValidateSharedEntry(descriptor);
 #else
         static_cast<void>(descriptor);
 #endif
@@ -3724,6 +3793,8 @@ private:
             exclusive_monitor_addresses_link_cell_address_;
         config.exclusive_monitor_values_link =
             exclusive_monitor_values_link_cell_address_;
+        config.fast_exclusive_bitmap_link =
+            fast_exclusive_bitmap_link_cell_address_;
         config.processor_id = processor_id_;
         config.global_monitor = &monitor_;
         config.arch_version = dynarmic_architecture_version(
@@ -3774,6 +3845,8 @@ private:
         jit_ = std::make_unique<Dynarmic::A32::Jit>(config);
 #if defined(__aarch64__) || defined(_M_ARM64)
         immutable_bound_ = jit_->ImmutableSlabBound();
+        callbacks_->bound_immutable_cache = immutable_bound_
+            ? execution_context_->immutable_code_cache.get() : nullptr;
         if (config.immutable_code_slab)
             immutable_binding_rejected_ = !immutable_bound_;
 #endif
@@ -3803,7 +3876,7 @@ private:
         record_code_cache_usage();
     }
 
-    void bind_memory_tables()
+    void bind_memory_tables(bool allow_fast_exclusive = true)
     {
         // Select serial, leased parallel, or checked views at entry. Reuse
         // emitted code; the memory gate protects view revocation and backing
@@ -3816,9 +3889,13 @@ private:
             page_table_link_cell_address_->store(
                 reinterpret_cast<std::uintptr_t>(write_table), std::memory_order_release);
         }
+        const auto* exclusive_bitmap = allow_fast_exclusive
+            ? callbacks_->jit_private_exclusive_bitmap() : nullptr;
+        fast_exclusive_bitmap_link_cell_address_->store(
+            reinterpret_cast<std::uintptr_t>(exclusive_bitmap), std::memory_order_release);
     }
 
-    void load_state(Cpu& cpu)
+    void load_state(Cpu& cpu, bool allow_fast_exclusive = true)
     {
         // A slot's local monitor and saved exclusive value belong to its last
         // owner. Clear both on a new owner or migration, including a return to
@@ -3828,7 +3905,7 @@ private:
             cpu.last_native_execution_slot_ != execution_slot_)
             clear_exclusive_state();
         cpu.last_native_execution_slot_ = execution_slot_;
-        bind_memory_tables();
+        bind_memory_tables(allow_fast_exclusive);
         clear_halt();
         jit_->Regs() = cpu.state_.registers;
         jit_->ExtRegs() = cpu.state_.extension_registers;
@@ -4031,6 +4108,9 @@ private:
     std::size_t exclusive_monitor_values_link_cell_ { };
     const std::atomic<std::uint64_t>*
         exclusive_monitor_values_link_cell_address_ { };
+    std::size_t fast_exclusive_bitmap_link_cell_ { };
+    std::atomic<std::uint64_t>*
+        fast_exclusive_bitmap_link_cell_address_ { };
     std::unique_ptr<Dynarmic::A32::Jit> jit_;
     JitHostExecutionBudget host_execution_budget_;
 #if defined(__aarch64__) || defined(_M_ARM64)

@@ -281,9 +281,9 @@ VkResult VulkanPresentTiming::present(VkQueue queue,
         // the earliest safe first pixel and let FIFO quantize to scanout.
         // Keep the resulting nominal phase through ordinary submit jitter.
         const auto now = std::chrono::steady_clock::now();
-        const auto earliest = now + period / 6;
+        const auto earliest = now + period / 8;
         const auto latest = now + period + period / 2;
-        auto next = now + period / 3;
+        auto next = now + period / 4;
         if (period == period_ &&
             last_submission_ != std::chrono::steady_clock::time_point { } &&
             now - last_submission_ <= 2 * period) {

@@ -1189,6 +1189,12 @@ ImmutableSnapshotStats immutable_snapshot_stats()
         immutable_snapshot_evictions };
 }
 
+std::string GuestFileGenerationRegistry::normalize_watch_path(
+    const std::filesystem::path& path)
+{
+    return normalize_path(path);
+}
+
 std::string GuestFileGenerationRegistry::normalize_path(
     const std::filesystem::path& path)
 {
@@ -1206,7 +1212,7 @@ std::optional<GuestFileGeneration> GuestFileGenerationRegistry::read_generation(
     return generation_from_stat(file_stat);
 }
 
-std::map<std::string, GuestFileGenerationRegistry::Entry>::iterator
+GuestFileGenerationRegistry::EntryMap::iterator
 GuestFileGenerationRegistry::ensure_entry_locked(
     const std::string& normalized_path)
 {
@@ -1221,7 +1227,7 @@ GuestFileGenerationRegistry::ensure_entry_locked(
 }
 
 void GuestFileGenerationRegistry::touch_entry_locked(
-    std::map<std::string, Entry>::iterator iterator)
+    EntryMap::iterator iterator)
 {
     entry_lru_.splice(
         entry_lru_.end(), entry_lru_, iterator->second.lru_position);
@@ -1229,7 +1235,7 @@ void GuestFileGenerationRegistry::touch_entry_locked(
 }
 
 void GuestFileGenerationRegistry::erase_entry_locked(
-    std::map<std::string, Entry>::iterator iterator)
+    EntryMap::iterator iterator)
 {
     set_snapshot_locked(iterator, { });
     entry_lru_.erase(iterator->second.lru_position);
@@ -1247,6 +1253,22 @@ void GuestFileGenerationRegistry::set_snapshot_locked(
     };
     const auto previous = identity(iterator->second.snapshot.generation);
     const auto next = identity(snapshot.generation);
+    const auto mark_other_aliases = [&](const std::optional<VnodeIdentity>& vnode) {
+        if (!vnode)
+            return;
+        if (const auto aliases = vnode_aliases_.find(*vnode);
+            aliases != vnode_aliases_.end()) {
+            for (const auto alias : aliases->second) {
+                if (alias != iterator)
+                    alias->second.needs_reobserve = true;
+            }
+        }
+    };
+    if (snapshot.last_mutation != GuestFileMutationKind::Observation) {
+        mark_other_aliases(previous);
+        if (next != previous)
+            mark_other_aliases(next);
+    }
     if (previous != next) {
         if (next)
             vnode_aliases_[*next].insert(iterator);
@@ -1258,6 +1280,7 @@ void GuestFileGenerationRegistry::set_snapshot_locked(
         }
     }
     iterator->second.snapshot = std::move(snapshot);
+    iterator->second.needs_reobserve = false;
 }
 
 void GuestFileGenerationRegistry::erase_subtree_entries_locked(
@@ -1294,12 +1317,22 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::record(
     GuestFileMutationKind mutation, bool force_revision,
     std::optional<ContentIdentity> content_identity)
 {
-    const auto key = normalize_path(path);
+    return record_normalized(normalize_path(path), std::move(generation),
+        mutation, force_revision, std::move(content_identity));
+}
+
+GuestFileGenerationSnapshot GuestFileGenerationRegistry::record_normalized(
+    const std::string& key,
+    std::optional<GuestFileGeneration> generation,
+    GuestFileMutationKind mutation, bool force_revision,
+    std::optional<ContentIdentity> content_identity)
+{
     std::lock_guard lock { mutex_ };
     const auto iterator = ensure_entry_locked(key);
     auto& entry = iterator->second;
     if (!force_revision && entry.snapshot.revision != 0 &&
         entry.snapshot.generation == generation) {
+        entry.needs_reobserve = false;
         return entry.snapshot;
     }
     set_snapshot_locked(iterator, { next_revision_++,
@@ -1316,6 +1349,20 @@ void GuestFileGenerationRegistry::enqueue_mutation_locked(
     if (mutation == GuestFileMutationKind::Observation)
         return;
     mutation_generation_.fetch_add(1U, std::memory_order_release);
+    std::string_view trimmed = normalized_path;
+    while (trimmed.size() > 1U && trimmed.back() == '/')
+        trimmed.remove_suffix(1U);
+    if (const auto slash = trimmed.rfind('/');
+        slash != std::string_view::npos) {
+        const std::string_view parent =
+            slash == 0U ? std::string_view { "/" } : trimmed.substr(0U, slash);
+        if (parent != normalized_path) {
+            if (const auto parent_entry = entries_.find(parent);
+                parent_entry != entries_.end()) {
+                parent_entry->second.needs_reobserve = true;
+            }
+        }
+    }
     for (auto event = pending_mutations_.rbegin();
         event != pending_mutations_.rend(); ++event) {
         if (event->path.string() != normalized_path)
@@ -1417,6 +1464,22 @@ GuestFileGenerationSnapshot GuestFileGenerationRegistry::observe(
 {
     return record(
         path, read_generation(path), GuestFileMutationKind::Observation, false);
+}
+
+GuestFileGenerationSnapshot GuestFileGenerationRegistry::observe_watch(
+    const std::string& normalized_path, const std::filesystem::path& path)
+{
+    {
+        std::lock_guard lock { mutex_ };
+        if (const auto iterator = entries_.find(normalized_path);
+            iterator != entries_.end() &&
+            iterator->second.snapshot.revision != 0 &&
+            !iterator->second.needs_reobserve) {
+            return iterator->second.snapshot;
+        }
+    }
+    return record_normalized(normalized_path, read_generation(path),
+        GuestFileMutationKind::Observation, false);
 }
 
 GuestFileGenerationSnapshot GuestFileGenerationRegistry::publish(

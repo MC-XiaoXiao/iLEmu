@@ -7,6 +7,7 @@
 
 #include "foundation/jit_artifact.hpp"
 #include "foundation/jit_native_cache.hpp"
+#include "foundation/shared_immutable_code.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,20 @@
 #include "jit_backend_capabilities.hpp"
 
 namespace ilemu {
+
+bool SharedImmutableCodeCache::contains_block(std::uint64_t descriptor) const noexcept
+{
+    if (!slab)
+        return false;
+    try {
+        Dynarmic::A32::NativeCodeSlab::BlockDescriptor block;
+        return slab->find_block(descriptor, slab->generation_snapshot(), block);
+    } catch (...) {
+        // A failed cache probe must never discard a reusable template.
+        return false;
+    }
+}
+
 namespace {
 
     constexpr std::array<char, 8> artifact_magic { 'i', 'L', 'J', 'A', 'R', 'T',
@@ -2491,6 +2506,7 @@ JitArtifactStore::JitArtifactStore(
     // Runtime template misses probe this table while holding the store mutex.
     // Shorter chains reduce random key/record loads across the shared hot set.
     artifacts_.max_load_factor(0.5F);
+    artifacts_.reserve(4096U);
     boot_lru_begin_ = lru_.end();
     bool persistence_ready = false;
     if (!persistence_path_.empty() && limits_.persistence_enabled) {
@@ -2584,7 +2600,8 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
 
 JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
     JitArtifactRetention retention, bool allow_disk_payload,
-    const std::shared_ptr<JitArtifactLookupToken>& receipt) const
+    const std::shared_ptr<JitArtifactLookupToken>& receipt,
+    bool admit_native_pack_to_resident) const
 {
     const ResidentKey resident_key { &key };
     const auto record_disk_hit = [this, &resident_key] {
@@ -2689,6 +2706,11 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
                     ++stats_.memory_hits;
                     touch_locked(resident);
                     return make_lookup(resident->second.artifact, Provenance::MemoryPublished);
+                }
+                if (!admit_native_pack_to_resident) {
+                    auto result = make_lookup(std::move(artifact), Provenance::NativePack);
+                    result.transient_native_pack = true;
+                    return result;
                 }
                 const auto bytes = serialized_artifact_bytes(artifact->data);
                 if (bytes) {
@@ -3173,6 +3195,16 @@ void JitArtifactStore::promote_resident_retention_locked(
     }
 }
 
+void JitArtifactStore::erase_resident_locked(ArtifactMap::iterator iterator) const
+{
+    const auto position = iterator->second.lru_position;
+    if (position == boot_lru_begin_)
+        boot_lru_begin_ = std::next(position);
+    lru_.erase(position);
+    resident_bytes_ -= iterator->second.resident_bytes;
+    artifacts_.erase(iterator);
+}
+
 void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
 {
     if (limits_.resident_bytes == 0U)
@@ -3367,13 +3399,7 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
             }
             if (existing->second.boot_working_set)
                 retention = JitArtifactRetention::BootWorkingSet;
-            if (existing->second.lru_position == boot_lru_begin_)
-                boot_lru_begin_ = std::next(boot_lru_begin_);
-            lru_.erase(existing->second.lru_position);
-            resident_bytes_ -= existing->second.resident_bytes;
-            artifacts_.erase(existing);
-            if (lru_.empty())
-                boot_lru_begin_ = lru_.end();
+            erase_resident_locked(existing);
         }
         if (const auto pending = pending_writebacks_.find(resident_key);
             pending != pending_writebacks_.end()) {
@@ -3415,7 +3441,8 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
     if (notify_writeback)
         writeback_condition_.notify_one();
     if (result && result->data.native_only() && native_persistent_cache_)
-        native_persistent_cache_->offer(result);
+        native_persistent_cache_->offer(
+            result, retention != JitArtifactRetention::Background);
     return result;
 }
 
@@ -3594,8 +3621,26 @@ void JitArtifactStore::record_native_imported(
     record_native_imported_locked(lookup);
 }
 
+void JitArtifactStore::admit_transient_native_locked(
+    const JitArtifactLookup& lookup) const noexcept
+{
+    // A process-slab fallback can still benefit other processes. Never
+    // replace a concurrent publication or enqueue a decoded pack for signing.
+    const ResidentKey key { &lookup.artifact->key };
+    if (artifacts_.contains(key) || pending_writebacks_.contains(key))
+        return;
+    try {
+        if (const auto bytes = serialized_artifact_bytes(lookup.artifact->data))
+            insert_absent_locked(lookup.artifact, key.hash(), *bytes,
+                disk_artifacts_.end(), false, false, JitArtifactRetention::Normal);
+    } catch (...) {
+        // Admission is optional, and import has already succeeded.
+    }
+}
+
 void JitArtifactStore::record_native_template_completed(
-    const JitArtifactLookup& lookup, bool imported, bool newly_emitted) const noexcept
+    const JitArtifactLookup& lookup, bool imported, bool newly_emitted,
+    bool immutable_resident) const noexcept
 {
     if (!lookup.artifact)
         return;
@@ -3603,10 +3648,27 @@ void JitArtifactStore::record_native_template_completed(
         imported && newly_emitted && claim_native_import(lookup);
     const std::lock_guard lock { mutex_ };
     ++stats_.validation_successes;
+    if (!imported)
+        return;
+    if (!newly_emitted)
+        ++stats_.already_present;
+    if (immutable_resident) {
+        if (first_import)
+            ++stats_.native_imported;
+        // Transient pack hits have no resident owner. For a RAM hit, only
+        // release the exact original object, never a same-key replacement.
+        if (lookup.artifact->data.native_only() && !lookup.transient_native_pack) {
+            const auto resident = artifacts_.find(ResidentKey { &lookup.artifact->key });
+            if (resident != artifacts_.end() &&
+                resident->second.artifact.get() == lookup.artifact.get())
+                erase_resident_locked(resident);
+        }
+        return;
+    }
+    if (lookup.transient_native_pack)
+        admit_transient_native_locked(lookup);
     if (first_import)
         record_native_imported_locked(lookup);
-    else if (imported && !newly_emitted)
-        ++stats_.already_present;
 }
 
 void JitArtifactStore::record_native_imported_locked(

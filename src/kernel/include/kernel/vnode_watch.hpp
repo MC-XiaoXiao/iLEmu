@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 namespace ilemu {
 
@@ -27,6 +28,7 @@ public:
 
 private:
     std::filesystem::path path_;
+    std::string normalized_path_;
     mutable GuestFileGenerationSnapshot observed_;
     mutable std::uint64_t mutation_generation_ { };
     mutable std::uint32_t pending_ { };

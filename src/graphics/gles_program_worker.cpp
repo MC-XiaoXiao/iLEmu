@@ -1208,6 +1208,10 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
         throw;
     }
 }
+bool GlesProgramWorker::has_pending_work() const noexcept
+{
+    return state_ && (!state_->pending.empty() || !state_->errors.empty());
+}
 std::vector<std::size_t> GlesProgramWorker::collect_errors()
 {
     state_->reap();

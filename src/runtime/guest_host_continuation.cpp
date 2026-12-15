@@ -58,6 +58,7 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
             if (GlesCopyAssist::pending())
                 GlesCopyAssist::run(kernel_.host_wait_sequence(thread_.thread));
             completed = kernel_.deliver_pending_event(cpu);
+            kernel_.invalidate_event_poll();
         }
         result.host_execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(

@@ -102,7 +102,7 @@ void OpenGlesHle::service_graphics_completions(bool process_live)
     // Poll every producer at the serial core boundary, including processes
     // with no ready guest observer. Ready draws must not pin the global result
     // budget merely because their producer has stopped making GL calls.
-    if (program_renderer_) {
+    if (program_renderer_ && program_renderer_->has_pending_work()) {
         if (process_live)
             collect_program_draw_errors();
         else

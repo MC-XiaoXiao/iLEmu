@@ -107,13 +107,13 @@ void CompatibilityKernel::begin_mach_receive(
             registers[0] = darwin::mach_message::receive_invalid_name;
             return;
         }
-        pending_mach_receives_[cpu.processor_id()] =
+        pending_mach_receives_.insert_or_assign(
             PendingMachReceive { receive_address.value_or(message_address),
                 registers[3], registers[4], registers[1], cpu.processor_id(),
                 deadline, receive_object,
                 shared_state_->mach_port_sets.contains(*receive_object),
                 HidEventSystemHle::can_retry_receive(cpu), 0,
-                shared_state_->allocate_mach_wait_queue_sequence_locked() };
+                shared_state_->allocate_mach_wait_queue_sequence_locked() });
         process_.waiting_for_events = true;
         if (deliver_pending_mach_locked(cpu, false))
             return;
@@ -361,9 +361,8 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         wake_receiver = shared_state_->enqueue_mach_message_locked(
             remote_object, std::move(queued));
     }
-    remote_owner = shared_state_->mach_port_objects.lookup(remote_object)
-                       .value_or(xnu::ipc::PortObject { })
-                       .receive_owner;
+    if (const auto port = shared_state_->mach_port_objects.lookup(remote_object))
+        remote_owner = port->receive_owner;
     const auto response_queue = shared_state_->mach_queues.find(remote_object);
     remote_queue_depth = response_queue == shared_state_->mach_queues.end()
                              ? 0U

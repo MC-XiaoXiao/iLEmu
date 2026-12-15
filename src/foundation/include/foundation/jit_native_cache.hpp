@@ -33,7 +33,10 @@ public:
     [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
         const JitArtifactKey& key) noexcept;
     // Only compiler-produced native artifacts may enter the signing queue.
-    void offer(std::shared_ptr<const BlockArtifact> artifact) noexcept;
+    // Low-priority (background daemon) offers yield the top 24 MiB of a
+    // >=64 MiB pack quota so BootCritical and Foreground UI blocks persist.
+    void offer(std::shared_ptr<const BlockArtifact> artifact,
+        bool high_priority = true) noexcept;
     void cancel_writeback() noexcept;
     // Persistence-worker operations: retire optional native files before a
     // portable payload takes the shared disk budget. Cached groups remain

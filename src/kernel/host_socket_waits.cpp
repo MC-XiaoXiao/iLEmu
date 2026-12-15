@@ -13,7 +13,7 @@ namespace ilemu {
 
 void CompatibilityKernel::collect_host_socket_requests(std::uint32_t fd,
     std::uint8_t events, HostSocketRequests& requests,
-    std::set<std::uint32_t>& visited) const
+    VisitedDescriptors& visited) const
 {
     if (const auto socket = host_sockets_.find(fd); socket != host_sockets_.end()) {
         auto& request = requests[fd];
@@ -43,7 +43,7 @@ CompatibilityKernel::HostSocketRequests CompatibilityKernel::host_readiness_requ
     const std::array<std::uint32_t, 16>& registers, std::uint32_t number) const
 {
     HostSocketRequests requests;
-    std::set<std::uint32_t> visited;
+    VisitedDescriptors visited;
     const auto add = [&](std::uint32_t fd, std::uint8_t events) {
         collect_host_socket_requests(fd, events, requests, visited);
     };
@@ -134,7 +134,7 @@ void CompatibilityKernel::refresh_host_socket_watches(std::size_t processor)
         (host_sockets_.empty() && !host_socket_watches_.contains(processor)))
         return;
     HostSocketRequests requests;
-    std::set<std::uint32_t> visited;
+    VisitedDescriptors visited;
     const auto add = [&](std::uint32_t fd, std::uint8_t events) {
         collect_host_socket_requests(fd, events, requests, visited);
     };

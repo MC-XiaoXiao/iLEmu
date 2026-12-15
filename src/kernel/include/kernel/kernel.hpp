@@ -481,15 +481,31 @@ public:
         std::lock_guard lock { shared_state_->mach_mutex };
         return shared_state_->foreground_application_attempt_process_id;
     }
-    [[nodiscard]] std::optional<std::uint32_t> launching_application_process_id() const
+    struct ForegroundActivity {
+        std::optional<std::uint32_t> process;
+        bool launching { };
+        bool transitioning { };
+    };
+    [[nodiscard]] ForegroundActivity foreground_activity() const
     {
         std::lock_guard lock { shared_state_->mach_mutex };
         const auto process = shared_state_->foreground_application_attempt_process_id;
-        if (!process)
-            return std::nullopt;
-        const auto& attempt = shared_state_->application_launch_attempts.at(*process);
-        return attempt.phase == KernelSharedState::ApplicationLaunchPhase::Launching
-            ? process : std::nullopt;
+        const auto& transition = shared_state_->foreground_transition_snapshot;
+        const auto& attempts = shared_state_->application_launch_attempts;
+        const auto attempt = process ? attempts.find(*process) : attempts.end();
+        const bool launching = attempt != attempts.end() &&
+            attempt->second.phase == KernelSharedState::ApplicationLaunchPhase::Launching;
+        return { process, launching, launching || (transition && transition->terminal_state ==
+            KernelSharedState::ForegroundTransitionTerminalState::Pending) };
+    }
+    [[nodiscard]] bool system_ui_process() const noexcept
+    {
+        return process_image_.ends_with("/SpringBoard") || process_image_.ends_with("/backboardd");
+    }
+    [[nodiscard]] std::optional<std::uint32_t> launching_application_process_id() const
+    {
+        const auto activity = foreground_activity();
+        return activity.launching ? activity.process : std::nullopt;
     }
     void set_absolute_time_source(VirtualClock::CounterSource source)
     {
@@ -589,6 +605,7 @@ public:
     [[nodiscard]] std::optional<std::size_t> pending_mach_receiver_processor(
         std::uint32_t object);
     [[nodiscard]] std::vector<std::uint32_t> queued_mach_dependency_providers();
+    void queued_mach_dependency_providers(std::vector<std::uint32_t>& providers);
     // Scheduler-facing event dispatch. A guest thread can block in only one
     // syscall at a time, so this avoids probing every unrelated pending table.
     // The optional sequence identifies graphics work whose HLE resumed here.
@@ -605,6 +622,11 @@ public:
     using PollEpoch = EventPollGate::Epoch;
     [[nodiscard]] PollEpoch poll_epoch() const;
     void service_shared_events();
+    // Attach once during runtime configuration, before any guest dispatch.
+    void attach_event_poll_signal(const std::shared_ptr<EventPollGate::DirtySet>& dirty);
+    void set_event_poll_slot(std::size_t slot) noexcept { poll_gate_.reindex(slot); }
+    [[nodiscard]] std::size_t event_poll_slot() const noexcept { return poll_gate_.slot(); }
+    [[nodiscard]] const EventPollGate& event_poll_gate() const noexcept { return poll_gate_; }
     void invalidate_event_poll() noexcept { poll_gate_.invalidate(); }
     [[nodiscard]] bool needs_event_poll(std::uint64_t now, std::int64_t host_ns) const noexcept
     {
@@ -618,11 +640,13 @@ public:
     {
         return poll_gate_.interested(EventPollGate::Hid);
     }
-    // Only the serial scheduler reads or replaces this dependency snapshot.
-    [[nodiscard]] bool poll_mach_changed(std::uint64_t observed) const
+    [[nodiscard]] bool mach_topology_changed_since(std::uint64_t observed) const noexcept
     {
-        return shared_state_->mach_queue_generation.changed_since(
-            observed, poll_mach_dependencies_, 16);
+        return shared_state_->mach_queue_generation.topology_changed_since(observed);
+    }
+    [[nodiscard]] bool mach_notification_complete_for(std::uint64_t sampled) const noexcept
+    {
+        return shared_state_->mach_queue_generation.notification_complete_for(sampled);
     }
     enum class PollMode { Local, Shared, Jit };
     void pending_event_poll_candidates(std::vector<std::size_t>& processors,
@@ -692,18 +716,34 @@ public:
     // process-local. The boot scheduler calls this for sibling kernels after
     // advancing the shared clock through one representative kernel.
     void service_time_dependent_devices(std::uint64_t deadline);
+    [[nodiscard]] std::uint64_t local_device_timer_generation_snapshot() const noexcept
+    {
+        return shared_state_->local_device_timer_generation_snapshot();
+    }
     // The serial JIT scheduler shares one snapshot across siblings. A local
     // timer mutation or a shared publication still takes the full path.
-    void service_jit_sibling_devices(std::uint64_t now, TimerDeadlineSnapshot& shared)
+    // Returns this sibling's earliest next local device deadline (interval/audio).
+    [[nodiscard]] std::optional<std::uint64_t> service_jit_sibling_devices(
+        std::uint64_t now, TimerDeadlineSnapshot& shared)
     {
         if (shared.generation != shared_state_->kernel_event_generation_snapshot())
             shared = shared_timer_deadline_snapshot();
-        const auto& local = local_device_timer_deadlines_;
+        const bool stale =
+            local_device_timer_generation_ != local_device_timer_state_generation_;
+        const auto& local = stale ? local_device_timer_deadlines()
+                                  : local_device_timer_deadlines_;
         if ((shared.deadline && *shared.deadline <= now) ||
-            local_device_timer_generation_ != local_timer_deadline_generation_ ||
             (local.interval && *local.interval <= now) ||
-            (local.audio && *local.audio <= now))
+            (local.audio && *local.audio <= now)) {
             service_time_dependent_devices(now);
+            const auto& updated = local_device_timer_deadlines();
+            if (updated.interval && updated.audio)
+                return std::min(*updated.interval, *updated.audio);
+            return updated.interval ? updated.interval : updated.audio;
+        }
+        if (local.interval && local.audio)
+            return std::min(*local.interval, *local.audio);
+        return local.interval ? local.interval : local.audio;
     }
     [[nodiscard]] std::string wait_reason(std::size_t processor) const;
 
@@ -1117,10 +1157,16 @@ private:
         std::uint8_t events;
         std::shared_ptr<HostSocketEvents::Subscription> subscription;
     };
-    using HostSocketRequests = std::map<std::uint32_t,
+    using HostSocketRequests = boost::container::flat_map<std::uint32_t,
         std::pair<std::shared_ptr<HostSocket>, std::uint8_t>>;
+    using VisitedDescriptors = boost::container::flat_set<std::uint32_t>;
+    HostSocketRequests workqueue_socket_requests_;
+    VisitedDescriptors workqueue_visited_, workqueue_observed_buckets_;
+    std::vector<std::uint32_t> workqueue_qos_buckets_;
+    boost::container::flat_map<std::uint32_t, std::optional<std::int32_t>>
+        workqueue_overrides_;
     void collect_host_socket_requests(std::uint32_t fd, std::uint8_t events,
-        HostSocketRequests& requests, std::set<std::uint32_t>& visited) const;
+        HostSocketRequests& requests, VisitedDescriptors& visited) const;
     [[nodiscard]] HostSocketRequests host_readiness_requests(
         const std::array<std::uint32_t, 16>& registers, std::uint32_t number) const;
     void update_host_socket_watches(std::size_t processor,
@@ -1131,6 +1177,8 @@ private:
     void close_host_socket_waits(std::uint32_t fd);
     [[nodiscard]] std::optional<std::uint64_t>
     pending_io_deadline_locked(std::size_t processor) const;
+    [[nodiscard]] bool is_descriptor_only_io_wait_locked(
+        std::size_t processor) const noexcept;
     [[nodiscard]] bool pending_io_requires_host_poll_locked(
         std::size_t processor) const;
     [[nodiscard]] bool has_pending_event_locked(
@@ -1142,6 +1190,7 @@ private:
     void refresh_pending_event_processor_locked(std::size_t processor,
         const BsdSyscallContext* entry = nullptr);
     void note_timer_deadline_transition() noexcept;
+    void note_local_device_timer_transition() noexcept;
     [[nodiscard]] bool socket_defunct(std::uint32_t fd) const;
     [[nodiscard]] std::optional<std::uint32_t> defunct_socket_send_error(
         std::uint32_t fd, std::uint32_t flags) const;
@@ -1499,7 +1548,40 @@ private:
     std::map<std::size_t, PendingWait> pending_waits_;
     std::map<std::size_t, BsdSyscallContext> pending_bsd_entries_;
     std::map<std::size_t, PendingMachSend> pending_mach_sends_;
-    std::map<std::size_t, PendingMachReceive> pending_mach_receives_;
+    // The original receive object is immutable through rename and membership
+    // changes. Index it even before registration and after ticket completion.
+    class PendingMachReceives {
+        using Receives = std::map<std::size_t, PendingMachReceive>;
+        Receives receives_;
+        boost::container::flat_set<std::pair<std::uint32_t, std::size_t>> by_object_;
+
+    public:
+        bool empty() const { return receives_.empty(); }
+        bool contains(std::size_t slot) const { return receives_.contains(slot); }
+        auto begin() const { return receives_.begin(); }
+        auto end() const { return receives_.end(); }
+        auto end() { return receives_.end(); }
+        auto find(std::size_t slot) { return receives_.find(slot); }
+        auto find(std::size_t slot) const { return receives_.find(slot); }
+        auto& at(std::size_t slot) { return receives_.at(slot); }
+
+        void insert_or_assign(const PendingMachReceive& receive);
+        void erase(Receives::iterator it);
+        void erase(std::size_t slot) { erase(receives_.find(slot)); }
+        void clear()
+        {
+            by_object_.clear();
+            receives_.clear();
+        }
+
+        template <class Visit>
+        void visit(std::uint32_t object, Visit visit_receive) const
+        {
+            for (auto it = by_object_.lower_bound({ object, 0 });
+                it != by_object_.end() && it->first == object; ++it)
+                visit_receive(receives_.at(it->second));
+        }
+    } pending_mach_receives_;
     std::map<std::size_t, GraphicsInputWake> last_delivered_graphics_inputs_;
     std::map<std::size_t, PendingKevent> pending_kevents_;
     std::map<std::size_t, PendingRecvmsg> pending_recvmsgs_;
@@ -1554,17 +1636,44 @@ private:
     struct PendingIoPollCache {
         std::uint64_t io_generation { };
         std::uint64_t mach_generation { };
+        std::uint64_t local_io_generation { };
+        std::uint64_t topology_generation { };
+        std::uint64_t descriptor_generation { };
         std::chrono::steady_clock::time_point next_host_probe;
         bool host_probe_required { };
+        bool descriptor_only_wait { };
     };
     // Knote changes affect this process's descriptor namespace. Shared I/O
     // producers retain their independent cross-process generation.
     std::uint64_t local_io_event_generation_ { };
+    std::uint64_t host_poll_descriptor_generation_ { 1 };
     bool scoped_semaphore_polling_ { };
-    std::map<std::size_t, PendingIoPollCache> pending_io_poll_cache_;
+    // CPU numbers are dense cluster slots. Keep storage through cancellation
+    // and reuse, but never retain an observation across wait replacement.
+    struct PendingIoPollSlots {
+        std::vector<std::optional<PendingIoPollCache>> slots;
+        void clear() noexcept { slots.clear(); }
+        [[nodiscard]] PendingIoPollCache* find(std::size_t processor)
+        {
+            return processor < slots.size() && slots[processor]
+                ? &*slots[processor] : nullptr;
+        }
+        void erase(std::size_t processor)
+        {
+            if (processor < slots.size())
+                slots[processor].reset();
+        }
+        void store(std::size_t processor, const PendingIoPollCache& value)
+        {
+            if (processor >= slots.size())
+                slots.resize(processor + 1);
+            slots[processor] = value;
+        }
+    } pending_io_poll_cache_;
+    std::vector<std::uint32_t> select_read_scratch_, select_write_scratch_;
+    std::vector<std::uint16_t> poll_revents_scratch_;
     boost::container::flat_set<std::size_t> pending_event_processors_;
     // Zero forces a poll. Only the serial poller may publish a future deadline.
-    xnu::ipc::ReceiveQueueGeneration::DependencyMask poll_mach_dependencies_;
     EventPollGate poll_gate_;
     void poll_candidates_locked(std::vector<std::size_t>& processors,
         PollMode mode);
@@ -1594,6 +1703,7 @@ private:
     };
     mutable std::vector<PendingIoDeadlineCache> pending_io_deadline_cache_;
     std::uint64_t local_timer_deadline_generation_ { 1 };
+    std::uint64_t local_device_timer_state_generation_ { 1 };
     std::uint64_t pending_graphics_generation_ { };
     mutable std::optional<std::uint64_t> local_timer_deadline_cache_;
     mutable bool local_timer_deadline_cache_valid_ { };

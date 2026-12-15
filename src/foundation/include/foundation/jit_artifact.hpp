@@ -54,6 +54,7 @@ enum class JitHostIsa : std::uint8_t {
 };
 
 enum class JitArtifactRetention : std::uint8_t {
+    Background,
     Normal,
     BootWorkingSet,
 };
@@ -353,6 +354,8 @@ struct JitArtifactLookup {
     };
     std::shared_ptr<JitArtifactLookupToken> token;
     bool transient_failure { };
+    // Successful pack lookup deliberately left out of the resident LRU.
+    bool transient_native_pack { };
 
     [[nodiscard]] explicit operator bool() const noexcept
     {
@@ -431,7 +434,8 @@ public:
     // completed. Independent lookups retain their own accounting state.
     [[nodiscard]] JitArtifactLookup lookup(const JitArtifactKey& key,
         JitArtifactRetention retention, bool allow_disk_payload,
-        const std::shared_ptr<JitArtifactLookupToken>& receipt) const;
+        const std::shared_ptr<JitArtifactLookupToken>& receipt,
+        bool admit_native_pack_to_resident = true) const;
     // Guest execution only submits and polls this bounded queue. The existing
     // low-priority persistence worker performs payload I/O and IR
     // deserialization, then publishes a one-shot prepared block for a later
@@ -451,7 +455,7 @@ public:
     // A successful native-template lookup is paired with completion even when
     // import fails. Account for validation and its outcome under one lock.
     void record_native_template_completed(const JitArtifactLookup& lookup,
-        bool imported, bool newly_emitted) const noexcept;
+        bool imported, bool newly_emitted, bool immutable_resident = false) const noexcept;
     void record_already_present(const JitArtifactLookup& lookup) const noexcept;
     void record_demand_native_emitted() const noexcept;
     void record_demand_emit_failed() const noexcept;
@@ -666,6 +670,8 @@ private:
     };
 
     void touch_locked(ArtifactMap::iterator iterator) const;
+    void erase_resident_locked(ArtifactMap::iterator iterator) const;
+    void admit_transient_native_locked(const JitArtifactLookup& lookup) const noexcept;
     [[nodiscard]] std::uint64_t next_disk_generation_locked() const noexcept;
     [[nodiscard]] std::uint64_t next_benefit_generation_locked() const noexcept;
     void note_artifact_consumed_locked(

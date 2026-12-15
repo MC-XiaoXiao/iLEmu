@@ -20,7 +20,7 @@ public:
         std::uint32_t task;
         Receive receive;
         State state { State::Waiting };
-        std::optional<Message> message;
+        std::optional<Message> message { };
         std::uint32_t destination { };
         std::uint32_t sequence_number { };
         std::uint32_t message_size { };

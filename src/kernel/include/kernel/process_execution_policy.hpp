@@ -49,9 +49,18 @@ public:
     {
         return role_.load(std::memory_order_relaxed);
     }
+    // Installed once before dispatch. Remote role changes are serialized
+    // with installation by the process table lock.
+    void set_policy_dirty_flag(const std::shared_ptr<std::atomic_bool>& flag)
+    {
+        policy_dirty_ = flag;
+        if (type() == DarwinProcessType::AdaptiveDaemon)
+            importance_->set_boost_dirty_flag(flag);
+    }
     void set_role(DarwinProcessRole role) noexcept
     {
-        role_.store(role, std::memory_order_relaxed);
+        if (role_.exchange(role, std::memory_order_relaxed) != role && policy_dirty_)
+            policy_dirty_->store(true, std::memory_order_release);
     }
     void set_spawn_policy(DarwinProcessType type, XnuQosTier clamp,
         DarwinVersion version) noexcept
@@ -79,6 +88,12 @@ public:
         }
         if (clamp != XnuQosTier::Unspecified)
             clamp_.store(clamp, std::memory_order_relaxed);
+        if (policy_dirty_) {
+            if (type != DarwinProcessType::Unspecified)
+                importance_->set_boost_dirty_flag(
+                    type == DarwinProcessType::AdaptiveDaemon ? policy_dirty_ : nullptr);
+            policy_dirty_->store(true, std::memory_order_release);
+        }
     }
     [[nodiscard]] const std::shared_ptr<xnu::ipc::TaskImportance>& importance() const
     {
@@ -137,6 +152,7 @@ public:
 private:
     std::shared_ptr<xnu::ipc::TaskImportance> importance_ {
         std::make_shared<xnu::ipc::TaskImportance>() };
+    std::shared_ptr<std::atomic_bool> policy_dirty_;
     std::atomic<DarwinProcessRole> role_ { DarwinProcessRole::Default };
     std::atomic<DarwinProcessType> type_ { DarwinProcessType::Unspecified };
     std::atomic<XnuQosTier> clamp_ { XnuQosTier::Unspecified };

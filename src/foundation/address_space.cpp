@@ -218,10 +218,33 @@ void AddressSpace::trim_vm_translations_locked(std::uint32_t address,
     }
 }
 
-void AddressSpace::account_vm_access_locked(std::uint32_t address,
-    std::size_t size, MemoryPermission access, bool execution)
+inline void AddressSpace::account_scalar_access_locked(std::uint32_t address,
+    std::size_t size, MemoryPermission access, TaskVmEvents* actor)
 {
-    auto* actor = TaskVmEvents::current();
+    if (!actor)
+        return;
+    // Scalar callers supply sizeof(uint8/16/32/64). Staying on one page
+    // also proves the range cannot wrap past the end of the guest map.
+    if (!has_permission(access, MemoryPermission::Execute) &&
+        (address & (page_size - 1U)) <= page_size - size) {
+        const auto index = address / page_size;
+        const auto required = permission_bits(access);
+        const auto mapped = mapped_page_flag | required;
+        if ((page_permission_locked(index) & mapped) == mapped &&
+            (vm_translation_locked(index) & required) == required) {
+            const auto* page = find_page_locked(address);
+            if (page && page->backing && !page->file_cached &&
+                !page->copy_on_write_possible && !page->file_writeback_capable)
+                return;
+        }
+    }
+    account_vm_access_locked(address, size, access, false, actor);
+}
+
+void AddressSpace::account_vm_access_locked(std::uint32_t address,
+    std::size_t size, MemoryPermission access, bool execution, TaskVmEvents* actor,
+    bool failed_exclusive)
+{
     if ((!actor && !execution) || size == 0 || access == MemoryPermission::None)
         return;
     if (range_overflows(address, size)) {
@@ -249,9 +272,10 @@ void AddressSpace::account_vm_access_locked(std::uint32_t address,
                 (page->file_cached || page->copy_on_write_possible)) ||
             ((!page || !page->backing) && file &&
                 (file->mode == PageMappingMode::CopyOnWrite || file->needs_copy));
-        if ((required & permission_bits(MemoryPermission::Write)) == 0U && copy_protected)
-            installed &= static_cast<std::uint8_t>(
-                ~permission_bits(MemoryPermission::Write));
+        constexpr auto write = permission_bits(MemoryPermission::Write);
+        const bool preserve_read_only = failed_exclusive && (translation & write) == 0U;
+        if ((required & write) == 0U && (copy_protected || preserve_read_only))
+            installed &= static_cast<std::uint8_t>(~write);
         set_vm_translation_locked(index, installed);
         refresh_jit_page_locked(static_cast<std::uint32_t>(base));
     }
@@ -454,6 +478,24 @@ std::uint8_t** AddressSpace::jit_write_page_table()
     return jit_write_page_table_->entries();
 }
 
+const std::uint8_t* AddressSpace::jit_private_exclusive_bitmap()
+{
+    const auto* scope = parallel_scope();
+    if (scope && (scope->enabled_ || (scope->lease_ && scope->lease_->held())))
+        return nullptr;
+    auto lock = metadata_lock();
+    if (!jit_page_table_enabled_ || !jit_write_page_table_enabled_ ||
+        exclusive_write_observer_ || private_reservation_.token != 0U)
+        return nullptr;
+    bool direct_writes = !parallel_access_;
+    if constexpr (JitBackendCapabilities::runtime_memory_table_links)
+        direct_writes = !lock.owns_lock();
+    if (!direct_writes)
+        return nullptr;
+    ensure_jit_page_tables_locked();
+    return jit_private_exclusive_bitmap_ ? jit_private_exclusive_bitmap_->bytes() : nullptr;
+}
+
 void AddressSpace::disable_jit_page_table()
 {
     auto lock = write_lock();
@@ -468,6 +510,8 @@ void AddressSpace::disable_jit_write_page_table()
     jit_write_page_table_enabled_ = false;
     if (jit_write_page_table_)
         jit_write_page_table_->clear();
+    if (jit_private_exclusive_bitmap_)
+        jit_private_exclusive_bitmap_->clear();
     clear_parallel_views_locked();
     direct_jit_write_pages_.clear();
     direct_shared_jit_write_pages_.clear();
@@ -514,12 +558,14 @@ void AddressSpace::guard_exclusive_jit_page_locked(std::uint32_t address)
     if (entry == nullptr)
         return;
     entry = nullptr;
+    if (jit_private_exclusive_bitmap_)
+        jit_private_exclusive_bitmap_->set_bit(base / page_size, false);
     direct_jit_write_pages_.erase(base);
     direct_shared_jit_write_pages_.erase(base);
 }
 
 void AddressSpace::track_exclusive_access(
-    std::uint32_t address, std::size_t size)
+    std::uint32_t address, std::size_t size, const ExecutionMemoryContext* context)
 {
     if (size == 0 || range_overflows(address, size))
         return;
@@ -528,7 +574,7 @@ void AddressSpace::track_exclusive_access(
     // Private scalar reservations revoke only this page's native views. Reuse
     // the checked-store conflict boundary; shared, COW and cross-page ranges
     // still drain every native channel before inspecting aliases.
-    auto lock = scalar_access_lock(address, size, true);
+    auto lock = scalar_access_lock(address, size, true, context);
     if (!jit_write_page_table_enabled_)
         return;
     for (std::uint64_t base = first; base < end; base += page_size) {
@@ -676,11 +722,11 @@ void AddressSpace::synchronize_shared_write_tracking()
         target, std::memory_order_release);
 }
 
-AddressSpace::WriteLock AddressSpace::metadata_lock() const
+AddressSpace::WriteLock AddressSpace::metadata_lock(const ExecutionMemoryContext* context) const
 {
     WriteLock lock { mutex_, std::defer_lock };
-    if (parallel_access_ && !owns_exclusive_access()) {
-        mutex_.lock_metadata();
+    if (parallel_access_ && !(context ? context->exclusive_ : owns_exclusive_access())) {
+        mutex_.lock_metadata(context ? context->lease_ : mutex_.current_lease());
         lock = WriteLock { mutex_, std::adopt_lock };
     }
     return lock;
@@ -2209,12 +2255,14 @@ void AddressSpace::rebuild_page_lookup_locked()
 
 void AddressSpace::ensure_jit_page_tables_locked()
 {
-    if (jit_read_page_table_ && jit_write_page_table_)
+    if (jit_read_page_table_ && jit_write_page_table_ && jit_private_exclusive_bitmap_)
         return;
     if (!jit_read_page_table_)
         jit_read_page_table_ = std::make_unique<JitPageTableStorage>();
     if (!jit_write_page_table_)
         jit_write_page_table_ = std::make_unique<JitPageTableStorage>();
+    if (!jit_private_exclusive_bitmap_)
+        jit_private_exclusive_bitmap_ = std::make_unique<JitPageBitmapStorage>();
     direct_jit_write_pages_.clear();
     direct_shared_jit_write_pages_.clear();
     for (const auto& [address, page] : *pages_) {
@@ -2256,6 +2304,8 @@ void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
     auto* write_entry = jit_write_page_table_ ? &jit_write_page_table_->entries()[index] : nullptr;
     if (write_entry && *write_entry) {
         *write_entry = nullptr;
+        if (jit_private_exclusive_bitmap_)
+            jit_private_exclusive_bitmap_->set_bit(index, false);
         direct_jit_write_pages_.erase(base);
         direct_shared_jit_write_pages_.erase(base);
     }
@@ -2288,6 +2338,8 @@ void AddressSpace::refresh_jit_page_locked(std::uint32_t address,
         return;
     }
     *write_entry = jit_page_pointer(page->backing->writable_bytes().data(), base);
+    if (jit_private_exclusive_bitmap_ && !page->shared_writable)
+        jit_private_exclusive_bitmap_->set_bit(index, true);
     direct_jit_write_pages_.insert(base);
     if (page->shared_writable)
         direct_shared_jit_write_pages_.insert(base);
@@ -2335,6 +2387,8 @@ void AddressSpace::invalidate_shared_write_jit_pages_locked()
         if (page && page->backing &&
             page->backing->shared_write_tracking_enabled()) {
             entries[*address / page_size] = nullptr;
+            if (jit_private_exclusive_bitmap_)
+                jit_private_exclusive_bitmap_->set_bit(*address / page_size, false);
             direct_shared_jit_write_pages_.erase(*address);
             address = direct_jit_write_pages_.erase(address);
         } else {
@@ -2366,6 +2420,8 @@ void AddressSpace::clear_jit_page_table_locked()
         jit_read_page_table_->clear();
     if (jit_write_page_table_)
         jit_write_page_table_->clear();
+    if (jit_private_exclusive_bitmap_)
+        jit_private_exclusive_bitmap_->clear();
     clear_parallel_views_locked();
     direct_jit_write_pages_.clear();
     direct_shared_jit_write_pages_.clear();
@@ -2379,7 +2435,8 @@ std::byte AddressSpace::read_byte_locked(const Page* page, std::uint32_t offset)
 }
 
 GuestPageBacking& AddressSpace::writable_backing_locked(
-    Page& page, bool* jit_eligibility_changed, bool guest_write)
+    Page& page, bool* jit_eligibility_changed, bool guest_write,
+    const ExecutionMemoryContext* context)
 {
     const bool eligibility_changed =
         !page.backing || page.file_cached || page.copy_on_write_possible;
@@ -2395,7 +2452,7 @@ GuestPageBacking& AddressSpace::writable_backing_locked(
                     1, std::memory_order_relaxed);
             page.backing = std::make_shared<GuestPageBacking>(*page.backing);
             if (guest_write)
-                if (auto* actor = TaskVmEvents::current())
+                if (auto* actor = access_actor(context))
                     actor->copy_on_write();
         }
     }
@@ -2664,14 +2721,14 @@ bool AddressSpace::range_accessible_locked(
 
 template <typename T>
 std::optional<T> AddressSpace::read_integer(
-    std::uint32_t address, MemoryPermission access) const
+    std::uint32_t address, MemoryPermission access, const ExecutionMemoryContext* context) const
 {
     static_assert(std::is_unsigned_v<T>);
     for (;;) {
         {
-            auto lock = scalar_access_lock(address, sizeof(T), false);
-            const_cast<AddressSpace*>(this)->account_vm_access_locked(
-                address, sizeof(T), access);
+            auto lock = scalar_access_lock(address, sizeof(T), false, context);
+            const_cast<AddressSpace*>(this)->account_scalar_access_locked(
+                address, sizeof(T), access, access_actor(context));
             if (!range_accessible_locked(address, sizeof(T), access)) {
                 return std::nullopt;
             }
@@ -2690,7 +2747,7 @@ std::optional<T> AddressSpace::read_integer(
                             << (index * 8U));
                     }
                     const_cast<AddressSpace*>(this)->grant_parallel_page_locked(
-                        address, false);
+                        address, false, context);
                     return value;
                 }
                 if (find_file_mapping_locked(address) == nullptr)
@@ -2720,11 +2777,13 @@ std::optional<T> AddressSpace::read_integer(
 }
 
 template <typename T>
-bool AddressSpace::write_integer(std::uint32_t address, T value)
+bool AddressSpace::write_integer(std::uint32_t address, T value,
+    const ExecutionMemoryContext* context)
 {
     static_assert(std::is_unsigned_v<T>);
-    auto lock = scalar_access_lock(address, sizeof(T), true);
-    account_vm_access_locked(address, sizeof(T), MemoryPermission::Write);
+    auto lock = scalar_access_lock(address, sizeof(T), true, context);
+    account_scalar_access_locked(address, sizeof(T), MemoryPermission::Write,
+        access_actor(context));
     if (!range_accessible_locked(address, sizeof(T), MemoryPermission::Write)) {
         return false;
     }
@@ -2735,7 +2794,8 @@ bool AddressSpace::write_integer(std::uint32_t address, T value)
             return false;
         auto& page = *initialized;
         bool jit_eligibility_changed = false;
-        auto& backing = writable_backing_locked(page, &jit_eligibility_changed, true);
+        auto& backing = writable_backing_locked(
+            page, &jit_eligibility_changed, true, context);
         auto instruction_write =
             backing.lock_instruction_write(page.shared_writable);
         if (jit_eligibility_changed)
@@ -2750,7 +2810,7 @@ bool AddressSpace::write_integer(std::uint32_t address, T value)
         // page guard. The refresh can then restore only an otherwise eligible
         // direct-write entry without a second AddressSpace pass.
         release_exclusive_write_tracking_locked(address, sizeof(T));
-        grant_parallel_page_locked(address, true);
+        grant_parallel_page_locked(address, true, context);
         return true;
     }
     for (std::size_t i = 0; i < sizeof(T); ++i) {
@@ -2760,7 +2820,8 @@ bool AddressSpace::write_integer(std::uint32_t address, T value)
             return false;
         auto& page = *initialized;
         bool jit_eligibility_changed = false;
-        auto& backing = writable_backing_locked(page, &jit_eligibility_changed, true);
+        auto& backing = writable_backing_locked(
+            page, &jit_eligibility_changed, true, context);
         auto instruction_write =
             backing.lock_instruction_write(page.shared_writable);
         if (jit_eligibility_changed)
@@ -2777,22 +2838,34 @@ bool AddressSpace::write_integer(std::uint32_t address, T value)
 
 template <typename T, bool Reserved>
 bool AddressSpace::compare_exchange_integer(
-    std::uint32_t address, T expected, T value, ExclusiveAttempt* attempt)
+    std::uint32_t address, T expected, T value, ExclusiveAttempt* attempt,
+    const ExecutionMemoryContext* context)
 {
     static_assert(std::is_unsigned_v<T>);
-    auto lock = scalar_access_lock(address, sizeof(T), true);
-    account_vm_access_locked(address, sizeof(T), MemoryPermission::Read);
+    auto lock = scalar_access_lock(address, sizeof(T), true, context);
+    auto* actor = access_actor(context);
+    // A first read may install all mapped permissions. Defer it until both
+    // the physical reservation (if any) and the value have been validated.
+    const auto failed = [&] {
+        account_vm_access_locked(address, sizeof(T), MemoryPermission::Read,
+            false, actor, true);
+        return false;
+    };
+    const auto account_store = [&] {
+        account_scalar_access_locked(address, sizeof(T), MemoryPermission::Read, actor);
+        account_scalar_access_locked(address, sizeof(T), MemoryPermission::Write, actor);
+    };
     if (!range_accessible_locked(address, sizeof(T),
             MemoryPermission::Read | MemoryPermission::Write)) {
         if constexpr (!Reserved)
             release_exclusive_write_tracking_locked(address, sizeof(T));
-        return false;
+        return failed();
     }
     const auto offset = address & (page_size - 1U);
     if (offset <= page_size - sizeof(T)) {
         auto* initialized = ensure_page_locked(address);
         if (!initialized)
-            return false;
+            return failed();
         auto& page = *initialized;
         if constexpr (Reserved)
             attempt->accessible = true;
@@ -2808,13 +2881,13 @@ bool AddressSpace::compare_exchange_integer(
             if (key & 1U) {
                 if (private_reservation_.token != key ||
                     private_reservation_.address != address || page.shared_writable)
-                    return false;
+                    return failed();
                 key = private_reservation_.physical;
                 private_reservation_ = {};
             }
             if (!page.backing ||
                 backing_reservation_key(*page.backing, address) != key)
-                return false;
+                return failed();
         }
         T current_value = 0;
         for (std::size_t index = 0; index < sizeof(T); ++index) {
@@ -2826,11 +2899,12 @@ bool AddressSpace::compare_exchange_integer(
         if (current_value != expected) {
             if constexpr (!Reserved)
                 release_exclusive_write_tracking_locked(address, sizeof(T));
-            return false;
+            return failed();
         }
-        account_vm_access_locked(address, sizeof(T), MemoryPermission::Write);
+        account_store();
         bool jit_eligibility_changed = false;
-        auto& backing = writable_backing_locked(page, &jit_eligibility_changed, true);
+        auto& backing = writable_backing_locked(
+            page, &jit_eligibility_changed, true, context);
         if (jit_eligibility_changed)
             refresh_jit_page_locked(address);
         for (std::size_t index = 0; index < sizeof(T); ++index) {
@@ -2843,13 +2917,13 @@ bool AddressSpace::compare_exchange_integer(
         return true;
     }
     if constexpr (Reserved)
-        return false;
+        return failed();
     T current_value = 0;
     for (std::size_t i = 0; i < sizeof(T); ++i) {
         const auto current = address + static_cast<std::uint32_t>(i);
         auto* initialized = ensure_page_locked(current);
         if (!initialized)
-            return false;
+            return failed();
         auto& page = *initialized;
         current_value |= static_cast<T>(std::to_integer<T>(read_byte_locked(
                                             &page, current & (page_size - 1U)))
@@ -2857,9 +2931,9 @@ bool AddressSpace::compare_exchange_integer(
     }
     if (current_value != expected) {
         release_exclusive_write_tracking_locked(address, sizeof(T));
-        return false;
+        return failed();
     }
-    account_vm_access_locked(address, sizeof(T), MemoryPermission::Write);
+    account_store();
     for (std::size_t i = 0; i < sizeof(T); ++i) {
         const auto current = address + static_cast<std::uint32_t>(i);
         auto* initialized = ensure_page_locked(current);
@@ -2867,7 +2941,8 @@ bool AddressSpace::compare_exchange_integer(
             return false;
         auto& page = *initialized;
         bool jit_eligibility_changed = false;
-        auto& backing = writable_backing_locked(page, &jit_eligibility_changed, true);
+        auto& backing = writable_backing_locked(
+            page, &jit_eligibility_changed, true, context);
         auto instruction_write =
             backing.lock_instruction_write(page.shared_writable);
         if (jit_eligibility_changed)
@@ -2919,11 +2994,13 @@ std::optional<bool> AddressSpace::store_exclusive(std::uint32_t address,
 }
 
 template <typename T>
-std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value)
+std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value,
+    const ExecutionMemoryContext* context)
 {
     static_assert(std::is_unsigned_v<T>);
-    auto lock = scalar_access_lock(address, sizeof(T), true);
-    account_vm_access_locked(address, sizeof(T), MemoryPermission::Read | MemoryPermission::Write);
+    auto lock = scalar_access_lock(address, sizeof(T), true, context);
+    account_scalar_access_locked(address, sizeof(T), MemoryPermission::Read | MemoryPermission::Write,
+        access_actor(context));
     if (!range_accessible_locked(address, sizeof(T),
             MemoryPermission::Read | MemoryPermission::Write)) {
         return std::nullopt;
@@ -2946,7 +3023,8 @@ std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value)
                                << (index * 8U));
         }
         bool jit_eligibility_changed = false;
-        auto& backing = writable_backing_locked(page, &jit_eligibility_changed, true);
+        auto& backing = writable_backing_locked(
+            page, &jit_eligibility_changed, true, context);
         if (jit_eligibility_changed)
             refresh_jit_page_locked(address);
         for (std::size_t index = 0; index < sizeof(T); ++index) {
@@ -2976,7 +3054,8 @@ std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value)
             return std::nullopt;
         auto& page = *initialized;
         bool jit_eligibility_changed = false;
-        auto& backing = writable_backing_locked(page, &jit_eligibility_changed, true);
+        auto& backing = writable_backing_locked(
+            page, &jit_eligibility_changed, true, context);
         auto instruction_write =
             backing.lock_instruction_write(page.shared_writable);
         if (jit_eligibility_changed)
@@ -2992,41 +3071,49 @@ std::optional<T> AddressSpace::exchange_integer(std::uint32_t address, T value)
 }
 
 std::optional<std::uint8_t> AddressSpace::read8(
-    std::uint32_t address, MemoryPermission access) const
+    std::uint32_t address, MemoryPermission access,
+    const ExecutionMemoryContext* context) const
 {
-    return read_integer<std::uint8_t>(address, access);
+    return read_integer<std::uint8_t>(address, access, context);
 }
 std::optional<std::uint16_t> AddressSpace::read16(
-    std::uint32_t address, MemoryPermission access) const
+    std::uint32_t address, MemoryPermission access,
+    const ExecutionMemoryContext* context) const
 {
-    return read_integer<std::uint16_t>(address, access);
+    return read_integer<std::uint16_t>(address, access, context);
 }
 std::optional<std::uint32_t> AddressSpace::read32(
-    std::uint32_t address, MemoryPermission access) const
+    std::uint32_t address, MemoryPermission access,
+    const ExecutionMemoryContext* context) const
 {
-    return read_integer<std::uint32_t>(address, access);
+    return read_integer<std::uint32_t>(address, access, context);
 }
 std::optional<std::uint64_t> AddressSpace::read64(
-    std::uint32_t address, MemoryPermission access) const
+    std::uint32_t address, MemoryPermission access,
+    const ExecutionMemoryContext* context) const
 {
-    return read_integer<std::uint64_t>(address, access);
+    return read_integer<std::uint64_t>(address, access, context);
 }
 
-bool AddressSpace::write8(std::uint32_t address, std::uint8_t value)
+bool AddressSpace::write8(std::uint32_t address, std::uint8_t value,
+    const ExecutionMemoryContext* context)
 {
-    return write_integer(address, value);
+    return write_integer(address, value, context);
 }
-bool AddressSpace::write16(std::uint32_t address, std::uint16_t value)
+bool AddressSpace::write16(std::uint32_t address, std::uint16_t value,
+    const ExecutionMemoryContext* context)
 {
-    return write_integer(address, value);
+    return write_integer(address, value, context);
 }
-bool AddressSpace::write32(std::uint32_t address, std::uint32_t value)
+bool AddressSpace::write32(std::uint32_t address, std::uint32_t value,
+    const ExecutionMemoryContext* context)
 {
-    return write_integer(address, value);
+    return write_integer(address, value, context);
 }
-bool AddressSpace::write64(std::uint32_t address, std::uint64_t value)
+bool AddressSpace::write64(std::uint32_t address, std::uint64_t value,
+    const ExecutionMemoryContext* context)
 {
-    return write_integer(address, value);
+    return write_integer(address, value, context);
 }
 
 bool AddressSpace::accessible(
@@ -3223,36 +3310,42 @@ AddressSpace::translation_profile_mapping_generation() const noexcept
 }
 
 bool AddressSpace::compare_exchange8(
-    std::uint32_t address, std::uint8_t expected, std::uint8_t value)
+    std::uint32_t address, std::uint8_t expected, std::uint8_t value,
+    const ExecutionMemoryContext* context)
 {
-    return compare_exchange_integer(address, expected, value);
+    return compare_exchange_integer(address, expected, value, nullptr, context);
 }
 bool AddressSpace::compare_exchange16(
-    std::uint32_t address, std::uint16_t expected, std::uint16_t value)
+    std::uint32_t address, std::uint16_t expected, std::uint16_t value,
+    const ExecutionMemoryContext* context)
 {
-    return compare_exchange_integer(address, expected, value);
+    return compare_exchange_integer(address, expected, value, nullptr, context);
 }
 bool AddressSpace::compare_exchange32(
-    std::uint32_t address, std::uint32_t expected, std::uint32_t value)
+    std::uint32_t address, std::uint32_t expected, std::uint32_t value,
+    const ExecutionMemoryContext* context)
 {
-    return compare_exchange_integer(address, expected, value);
+    return compare_exchange_integer(address, expected, value, nullptr, context);
 }
 bool AddressSpace::compare_exchange64(
-    std::uint32_t address, std::uint64_t expected, std::uint64_t value)
+    std::uint32_t address, std::uint64_t expected, std::uint64_t value,
+    const ExecutionMemoryContext* context)
 {
-    return compare_exchange_integer(address, expected, value);
+    return compare_exchange_integer(address, expected, value, nullptr, context);
 }
 
 std::optional<std::uint8_t> AddressSpace::exchange8(
-    std::uint32_t address, std::uint8_t value)
+    std::uint32_t address, std::uint8_t value,
+    const ExecutionMemoryContext* context)
 {
-    return exchange_integer(address, value);
+    return exchange_integer(address, value, context);
 }
 
 std::optional<std::uint32_t> AddressSpace::exchange32(
-    std::uint32_t address, std::uint32_t value)
+    std::uint32_t address, std::uint32_t value,
+    const ExecutionMemoryContext* context)
 {
-    return exchange_integer(address, value);
+    return exchange_integer(address, value, context);
 }
 
 bool AddressSpace::mapped(std::uint32_t address, std::size_t size) const

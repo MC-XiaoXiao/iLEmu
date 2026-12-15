@@ -16,6 +16,7 @@ namespace ilemu {
 VnodeWatch::VnodeWatch(
     std::filesystem::path path, GuestFileGenerationRegistry& files)
     : path_ { std::move(path) }
+    , normalized_path_ { GuestFileGenerationRegistry::normalize_watch_path(path_) }
 {
     mutation_generation_ = files.mutation_generation();
     observed_ = files.observe(path_);
@@ -27,7 +28,7 @@ std::uint32_t VnodeWatch::pending(GuestFileGenerationRegistry& files) const
     if (detached_ || generation == mutation_generation_)
         return pending_;
     mutation_generation_ = generation;
-    const auto current = files.observe(path_);
+    const auto current = files.observe_watch(normalized_path_, path_);
     const auto& before = observed_.generation;
     const auto& after = current.generation;
     using namespace darwin::kqueue;

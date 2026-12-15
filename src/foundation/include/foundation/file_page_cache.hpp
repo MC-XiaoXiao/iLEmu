@@ -26,6 +26,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -158,8 +159,12 @@ struct GuestFileMutationEvent {
 // revision even when coarse host timestamps do not change.
 class GuestFileGenerationRegistry {
 public:
+    [[nodiscard]] static std::string normalize_watch_path(
+        const std::filesystem::path& path);
     [[nodiscard]] GuestFileGenerationSnapshot observe(
         const std::filesystem::path& path);
+    [[nodiscard]] GuestFileGenerationSnapshot observe_watch(
+        const std::string& normalized_path, const std::filesystem::path& path);
     [[nodiscard]] GuestFileGenerationSnapshot publish(
         const std::filesystem::path& path, GuestFileMutationKind mutation);
     [[nodiscard]] GuestFileGenerationSnapshot publish_descriptor(
@@ -195,8 +200,9 @@ private:
     struct Entry {
         GuestFileGenerationSnapshot snapshot;
         std::list<std::string>::iterator lru_position;
+        bool needs_reobserve { };
     };
-    using EntryMap = std::map<std::string, Entry>;
+    using EntryMap = std::map<std::string, Entry, std::less<>>;
     using VnodeIdentity = std::pair<std::uint64_t, std::uint64_t>;
     struct EntryPathLess {
         bool operator()(EntryMap::iterator left, EntryMap::iterator right) const
@@ -214,16 +220,21 @@ private:
         std::optional<GuestFileGeneration> generation,
         GuestFileMutationKind mutation, bool force_revision,
         std::optional<ContentIdentity> content_identity = std::nullopt);
+    [[nodiscard]] GuestFileGenerationSnapshot record_normalized(
+        const std::string& normalized_path,
+        std::optional<GuestFileGeneration> generation,
+        GuestFileMutationKind mutation, bool force_revision,
+        std::optional<ContentIdentity> content_identity = std::nullopt);
     [[nodiscard]] GuestFileGenerationSnapshot observe_normalized(
         std::string normalized_path, const GuestFileGeneration& generation);
     [[nodiscard]] GuestFileGenerationSnapshot record_descriptor(
         const std::filesystem::path& path,
         const GuestFileGeneration& generation, GuestFileMutationKind mutation,
         std::optional<ContentIdentity> content_identity = std::nullopt);
-    [[nodiscard]] std::map<std::string, Entry>::iterator ensure_entry_locked(
+    [[nodiscard]] EntryMap::iterator ensure_entry_locked(
         const std::string& normalized_path);
-    void touch_entry_locked(std::map<std::string, Entry>::iterator iterator);
-    void erase_entry_locked(std::map<std::string, Entry>::iterator iterator);
+    void touch_entry_locked(EntryMap::iterator iterator);
+    void erase_entry_locked(EntryMap::iterator iterator);
     void set_snapshot_locked(EntryMap::iterator iterator,
         GuestFileGenerationSnapshot snapshot);
     void erase_subtree_entries_locked(const std::string& normalized_path);

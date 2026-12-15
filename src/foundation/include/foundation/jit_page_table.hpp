@@ -32,4 +32,34 @@ private:
     void* mapping_ { };
 };
 
+// Demand-backed 1-bit-per-4KiB-page bitmap (128 KiB virtual) identifying
+// private direct-writable pages eligible for inline ARM64 LDREX/STREX.
+class JitPageBitmapStorage {
+public:
+    static constexpr std::size_t bit_count = std::size_t { 1 } << 20U;
+    static constexpr std::size_t byte_size = bit_count / 8U;
+    JitPageBitmapStorage();
+    ~JitPageBitmapStorage();
+    JitPageBitmapStorage(const JitPageBitmapStorage&) = delete;
+    JitPageBitmapStorage& operator=(const JitPageBitmapStorage&) = delete;
+    [[nodiscard]] const std::uint8_t* bytes() const noexcept
+    {
+        return static_cast<const std::uint8_t*>(mapping_);
+    }
+    void set_bit(std::size_t index, bool value) noexcept
+    {
+        auto& slot = static_cast<std::uint8_t*>(mapping_)[index >> 3U];
+        const auto mask = static_cast<std::uint8_t>(1U << (index & 7U));
+        if (value) {
+            if ((slot & mask) == 0U)
+                slot = static_cast<std::uint8_t>(slot | mask);
+        } else if ((slot & mask) != 0U) {
+            slot = static_cast<std::uint8_t>(slot & ~mask);
+        }
+    }
+    void clear();
+private:
+    void* mapping_ { };
+};
+
 } // namespace ilemu

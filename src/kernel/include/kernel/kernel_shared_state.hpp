@@ -1565,6 +1565,10 @@ struct KernelSharedState {
     // conservative generation separate from descriptor readiness: ordinary
     // syscalls must not invalidate every unrelated blocked kqueue.
     std::atomic_uint64_t kernel_event_generation { 1 };
+    // Monotonic mutation stamp for process-local interval/audio device timers
+    // and runtime lifecycle changes. Lets the serial JIT scheduler skip the
+    // sibling device loop in O(1) when neither shared nor local timers are due.
+    std::atomic_uint64_t local_device_timer_generation { 1 };
     // Process-local deadline trees are cached by their owning kernel. The
     // shared half is computed once per conservative generation instead of
     // making every process rescan the same Mach/device timer collections.
@@ -1693,6 +1697,16 @@ struct KernelSharedState {
     [[nodiscard]] std::uint64_t kernel_event_generation_snapshot() const
     {
         return kernel_event_generation.load(std::memory_order_acquire);
+    }
+
+    void note_local_device_timer_transition() noexcept
+    {
+        local_device_timer_generation.fetch_add(1, std::memory_order_release);
+    }
+
+    [[nodiscard]] std::uint64_t local_device_timer_generation_snapshot() const noexcept
+    {
+        return local_device_timer_generation.load(std::memory_order_acquire);
     }
 
     void note_io_event_transition()

@@ -15,7 +15,6 @@
 #include <chrono>
 #include <sstream>
 #include <algorithm>
-#include <set>
 #include <limits>
 
 namespace ilemu {
@@ -342,7 +341,7 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     if (workqueue_mach_subscription_.source != &queues ||
         workqueue_mach_subscription_.mask != candidate.dependencies) {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
-        queues.subscribe(workqueue_mach_subscription_, candidate.dependencies);
+        queues.update_subscription(workqueue_mach_subscription_, candidate.dependencies);
     }
     cached = std::move(candidate);
     return false;
@@ -358,15 +357,18 @@ void CompatibilityKernel::note_workqueue_kevent_transition()
 bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
 {
     workqueue_kevent_redrive_ = false;
-    HostSocketRequests requests;
+    auto& requests = workqueue_socket_requests_;
+    requests.clear();
     // Nested queues and duplicates cannot resolve a host socket when the
     // process owns none. Still refresh watches below to remove stale ones.
     if (!host_sockets_.empty()) {
-        std::set<std::uint32_t> visited;
+        auto& visited = workqueue_visited_;
+        visited.clear();
         collect_host_socket_requests(darwin::kqueue::workqueue_descriptor,
             SocketReadable, requests, visited);
     }
     update_host_socket_watches(std::numeric_limits<std::size_t>::max(), requests);
+    requests.clear(); // Retain capacity without keeping sockets alive.
     if (!pthread_runtime_.workqueue_open() ||
         !kqueues_.contains(darwin::kqueue::workqueue_descriptor)) {
         return true;
@@ -382,9 +384,11 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         cached->registration_count == registrations.size() &&
         !shared_state_->mach_queue_generation.changed_since(
             cached->generation, cached->dependencies, cached->mach_count);
-    std::set<std::uint32_t> observed_buckets;
-    std::map<std::uint32_t, std::optional<std::int32_t>> overrides;
-    WorkqueueQosProbe qos_probe;
+    auto& observed_buckets = workqueue_observed_buckets_;
+    auto& overrides = workqueue_overrides_;
+    observed_buckets.clear();
+    overrides.clear();
+    WorkqueueQosProbe qos_probe { workqueue_qos_buckets_ };
     for (const auto& registration : registrations) {
         MachMessageQos message_qos;
         bool mach_ready = false;

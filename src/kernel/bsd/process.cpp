@@ -173,6 +173,7 @@ void CompatibilityKernel::release_process_descriptors()
     route_socket_states_.clear();
     socket_pair_endpoints_.clear();
     kqueues_.clear();
+    ++host_poll_descriptor_generation_;
 }
 
 void CompatibilityKernel::notify_orphaned_process_groups(
@@ -237,6 +238,7 @@ void CompatibilityKernel::exit_process(
     }
     shared_state_->note_io_event_transition();
     kernel_bsd::interval_timer::retire_process(*shared_state_, process_.pid);
+    note_local_device_timer_transition();
     shared_state_->advisory_file_locks->release_process_record_locks(
         process_.pid);
     apple80211_hle_.reset(process_.pid);
@@ -289,6 +291,8 @@ void CompatibilityKernel::dispatch_bsd_process(Cpu& cpu, std::uint32_t number)
         return;
     if (kernel_bsd::interval_timer::dispatch(
             cpu, memory_, output_, *shared_state_, process_, number)) {
+        if (number == kernel_bsd::interval_timer::set_syscall)
+            note_local_device_timer_transition();
         return;
     }
 

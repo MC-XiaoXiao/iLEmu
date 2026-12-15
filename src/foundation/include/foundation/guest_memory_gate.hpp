@@ -82,9 +82,10 @@ public:
     // or mutation. Until then, existing native users run but cannot re-enter.
     // Return whether any existing leases might need quiescing. A lease
     // registered later starts blocked until this transaction unlocks.
-    bool lock_metadata()
+    bool lock_metadata() { return lock_metadata(current_lease()); }
+
+    bool lock_metadata(Lease* lease)
     {
-        auto* lease = current_lease();
         if (lease)
             lease->suspend();
         try {
@@ -163,7 +164,7 @@ public:
             lease->resume();
     }
 
-private:
+    // Capture once at a lane boundary, after its lease has been activated.
     [[nodiscard]] Lease* current_lease() noexcept
     {
         for (auto* lease = current_; lease; lease = lease->previous_)
@@ -171,6 +172,8 @@ private:
                 return lease;
         return nullptr;
     }
+
+private:
     inline static thread_local Lease* current_ { };
     Lease* transaction_lease_ { };
     std::mutex mutex_;

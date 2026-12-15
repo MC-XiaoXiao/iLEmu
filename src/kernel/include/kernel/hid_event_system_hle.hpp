@@ -8,6 +8,7 @@
 
 #include "kernel/hid_accelerometer.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -31,6 +32,10 @@ public:
         std::function<bool()> ringer_switch_active);
     void set_shared_state(std::shared_ptr<KernelSharedState> state);
     void reset(std::uint32_t process);
+    void set_interactive_counter(const std::shared_ptr<std::atomic_size_t>& counter)
+    {
+        interactive_counter_ = counter;
+    }
     [[nodiscard]] bool enqueue_touch(const TouchInput& input,
         std::optional<std::uint64_t> timestamp,
         std::uint64_t* input_sequence = nullptr);
@@ -66,6 +71,9 @@ private:
     std::size_t consumer_processor_ { };
     std::unordered_map<std::uint32_t, EventSystemClient> event_clients_;
     std::unordered_set<std::size_t> delivering_processors_;
+    void begin_interactive(std::size_t processor);
+    void finish_interactive(std::size_t processor);
+    std::shared_ptr<std::atomic_size_t> interactive_counter_;
     std::unordered_set<std::size_t> interactive_processors_;
     std::vector<HidEventQueue::Contact> previous_contacts_;
     HidAccelerometer accelerometer_;
