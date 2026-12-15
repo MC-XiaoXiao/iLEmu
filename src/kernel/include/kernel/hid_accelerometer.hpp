@@ -7,6 +7,7 @@
 #pragma once
 
 #include "kernel/hid_event_queue.hpp"
+#include "foundation/display_geometry.hpp"
 #include "foundation/sensor_input.hpp"
 
 namespace ilemu {
@@ -22,7 +23,8 @@ public:
     }
 
     [[nodiscard]] std::optional<HidEventQueue::Event> sample(
-        std::uint64_t now, const SensorInput* input = nullptr)
+        std::uint64_t now, const SensorInput* input = nullptr,
+        DisplayOrientation orientation = DisplayOrientation::Portrait)
     {
         if (!next_sample_ || now < *next_sample_)
             return std::nullopt;
@@ -36,9 +38,23 @@ public:
             return HidEventQueue::Event { HidEventQueue::Acceleration {
                 sample->value[0], sample->value[1], sample->value[2] }, now };
         }
-        return HidEventQueue::Event {
-            HidEventQueue::Acceleration { 0.0F, -1.0F, 0.0F }, now
-        };
+        // The stationary virtual device follows the displayed panel. HID
+        // axes remain in native portrait coordinates, even in landscape.
+        HidEventQueue::Acceleration gravity { 0.0F, -1.0F, 0.0F };
+        switch (orientation) {
+        case DisplayOrientation::Portrait:
+            break;
+        case DisplayOrientation::PortraitUpsideDown:
+            gravity.y = 1.0F;
+            break;
+        case DisplayOrientation::LandscapeLeft:
+            gravity = { 1.0F, 0.0F, 0.0F };
+            break;
+        case DisplayOrientation::LandscapeRight:
+            gravity = { -1.0F, 0.0F, 0.0F };
+            break;
+        }
+        return HidEventQueue::Event { gravity, now };
     }
 
 private:

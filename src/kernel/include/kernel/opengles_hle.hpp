@@ -121,6 +121,27 @@ private:
             height = new_height;
         }
     };
+    using Vec3 = std::array<float, 3>;
+    using Vec4 = std::array<float, 4>;
+    struct LightState {
+        Vec4 ambient { 0, 0, 0, 1 };
+        Vec4 diffuse { 0, 0, 0, 1 };
+        Vec4 specular { 0, 0, 0, 1 };
+        Vec4 position { 0, 0, 1, 0 };
+        Vec3 spot_direction { 0, 0, -1 };
+        float spot_exponent { };
+        float spot_cutoff { 180 };
+        float constant_attenuation { 1 };
+        float linear_attenuation { };
+        float quadratic_attenuation { };
+    };
+    struct MaterialState {
+        Vec4 ambient { 0.2F, 0.2F, 0.2F, 1 };
+        Vec4 diffuse { 0.8F, 0.8F, 0.8F, 1 };
+        Vec4 specular { 0, 0, 0, 1 };
+        Vec4 emission { 0, 0, 0, 1 };
+        float shininess { };
+    };
     struct ContextState {
         ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
         std::uint32_t client_api { 1U };
@@ -140,6 +161,7 @@ private:
             std::uint32_t internal_format { };
             std::uint32_t color_texture { };
             std::optional<DepthBufferState> depth;
+            std::uint32_t samples { };
             bool display_oriented { };
             std::optional<DisplayViewport> drawable_viewport;
             std::uint32_t native_window { };
@@ -178,15 +200,28 @@ private:
         }
         struct TextureUnitState {
             std::uint32_t bound_texture_2d { };
+            std::uint32_t bound_texture_cube { };
             std::uint32_t bound_texture_rectangle { };
             GlesTextureEnvironment texture_environment;
             GlesMatrix texture_matrix;
             std::vector<GlesMatrix> texture_stack;
             bool texture_2d_enabled { };
             bool texture_rectangle_enabled { };
+            bool coordinate_replace { };
         };
         std::array<TextureUnitState, gles_abi::programmable_texture_unit_count>
             texture_units;
+        // Zero bindings share a default object across units, never across contexts.
+        std::uint32_t default_texture_2d { };
+        std::uint32_t default_texture_cube { };
+        std::uint32_t texture_2d(const TextureUnitState& unit) const
+        {
+            return unit.bound_texture_2d ? unit.bound_texture_2d : default_texture_2d;
+        }
+        std::uint32_t texture_cube(const TextureUnitState& unit) const
+        {
+            return unit.bound_texture_cube ? unit.bound_texture_cube : default_texture_cube;
+        }
         OpenGlesGuestCapabilitySet guest_capabilities {
             OpenGlesGuestCapabilitySet::MbxLiteLegacy
         };
@@ -198,16 +233,38 @@ private:
         std::map<std::uint32_t, std::optional<VertexArrayState>>
             vertex_array_objects;
         std::uint32_t bound_framebuffer { };
+        std::uint32_t read_framebuffer { };
+        [[nodiscard]] std::uint32_t framebuffer_binding(std::uint32_t target) const
+        {
+            return target == gles_abi::read_framebuffer_apple
+                       ? read_framebuffer : bound_framebuffer;
+        }
+        [[nodiscard]] std::uint32_t framebuffer_samples(std::uint32_t name) const;
+        [[nodiscard]] bool matching_samples(std::uint32_t name) const;
+        [[nodiscard]] std::array<std::int32_t, 4> raster_box(
+            std::array<std::int32_t, 4> box) const;
         std::uint32_t bound_renderbuffer { };
-        std::uint32_t next_framebuffer { 1U };
         std::map<std::uint32_t, FramebufferState> framebuffers;
-        std::map<std::uint32_t, RenderbufferState> renderbuffers;
+        struct Sharegroup {
+            std::uint32_t object { };
+            std::map<std::uint32_t, RenderbufferState> renderbuffers;
+        };
+        std::shared_ptr<Sharegroup> sharegroup { std::make_shared<Sharegroup>() };
         GlesPixelUnpack unpack;
         bool unpack_client_storage { };
         std::uint32_t pack_alignment { gles_abi::default_pixel_alignment };
         std::array<std::int32_t, 4> viewport { };
         std::array<std::int32_t, 4> scissor_box { };
         std::array<float, 4> current_color { 1.0F, 1.0F, 1.0F, 1.0F };
+        Vec3 current_normal { 0, 0, 1 };
+        Vec4 light_model_ambient { 0.2F, 0.2F, 0.2F, 1 };
+        bool light_model_two_side { };
+        MaterialState material;
+        std::array<LightState, gles_abi::light_count> lights = [] {
+            std::array<LightState, gles_abi::light_count> result { };
+            result[0].diffuse = result[0].specular = { 1, 1, 1, 1 };
+            return result;
+        }();
         float line_width { 1.0F };
         std::array<bool, 4> color_mask { true, true, true, true };
         std::array<std::uint32_t, 4> clear_color { };
@@ -225,6 +282,11 @@ private:
             default: return 0U;
             }
         }
+        std::optional<std::array<std::uint32_t, 2>> blend_alpha;
+        float polygon_factor { };
+        float polygon_units { };
+        std::uint32_t stencil_clear { };
+        std::uint64_t stencil_generation { };
         std::uint32_t blend_source { gles_abi::one };
         std::uint32_t blend_destination { gles_abi::zero };
         std::uint32_t blend_equation_rgb { gles_abi::func_add };
@@ -235,6 +297,8 @@ private:
         std::uint32_t front_face { gles_abi::counter_clockwise };
         std::uint32_t stencil_mask { 0xffffffffU };
         bool depth_mask { true };
+        float depth_range_near { };
+        float depth_range_far { 1.0F };
         std::uint32_t depth_function { 0x0201U };
         float depth_clear { 1.0F };
         std::uint64_t depth_generation { };
@@ -338,6 +402,9 @@ private:
     [[nodiscard]] ContextState* eagl_context(UserlandHleCall& call);
     [[nodiscard]] ContextState default_context_state(
         std::uint32_t client_api = 1U) const;
+    bool destroy_context(std::uint32_t handle);
+    [[nodiscard]] std::uint32_t active_texture(
+        ContextState& context, std::uint32_t target);
     void set_gl_error(UserlandHleCall& call, std::uint32_t error);
     void set_array_pointer(UserlandHleCall& call, std::uint32_t array);
     [[nodiscard]] GlesMatrix* current_matrix(ContextState& context);
@@ -348,9 +415,32 @@ private:
         const ContextState::ArrayPointer& array, std::uint32_t index,
         std::span<float> destination, bool normalized,
         std::span<std::byte, 4 * sizeof(std::uint32_t)> client_bytes) const;
+    void register_lighting(UserlandHleRegistry& registry);
+    struct LightingDraw {
+        explicit LightingDraw(const ContextState& context, std::uint32_t mode);
+        void shade(GlesRasterVertex& vertex, Vec3 normal);
+        void select_faces(std::vector<GlesRasterVertex>& vertices,
+            std::uint32_t& mode) const;
+
+        const ContextState& context;
+        std::array<Vec3, 3> normal_matrix;
+        bool normalize;
+        bool color_material;
+        bool two_side;
+        struct ActiveLight {
+            const LightState* light;
+            Vec3 position;
+            Vec3 direction;
+            float cutoff;
+            bool specular;
+        };
+        std::array<ActiveLight, gles_abi::light_count> active;
+        std::size_t count { };
+        std::vector<Vec4> back_colors;
+    };
     [[nodiscard]] std::optional<GlesRasterVertex> read_vertex(
         UserlandHleCall& call, const ContextState& context, std::uint32_t index,
-        const ProgrammableDrawState* programmable = nullptr) const;
+        const ProgrammableDrawState* programmable, LightingDraw* lighting) const;
     [[nodiscard]] std::optional<ProgrammableDrawState> programmable_draw_state(
         const ContextState& context) const;
     [[nodiscard]] std::optional<std::uint32_t> core_surface_identifier(
@@ -374,13 +464,20 @@ private:
     [[nodiscard]] bool prepare_pixmap_surface(UserlandHleCall& call,
         const GraphicsHandler& handler);
     [[nodiscard]] const GlesResourceStore::TextureLevel*
-    current_framebuffer_level(const ContextState& context) const;
+    current_framebuffer_level(const ContextState& context) const
+    {
+        return framebuffer_level(context, context.bound_framebuffer);
+    }
+    [[nodiscard]] const GlesResourceStore::TextureLevel* framebuffer_level(
+        const ContextState& context, std::uint32_t name) const;
+    void resolve_multisample(UserlandHleCall& call);
     [[nodiscard]] DepthBufferState* current_depth_buffer(
         UserlandHleCall& call, ContextState& context);
     void record_depth_clear(DepthBufferState& depth, const ContextState& context);
     [[nodiscard]] std::uint32_t ensure_renderbuffer_storage(
         ContextState& context, std::uint32_t name, std::uint32_t width,
-        std::uint32_t height, std::uint32_t internal_format);
+        std::uint32_t height, std::uint32_t internal_format,
+        std::uint32_t samples = 0);
     [[nodiscard]] bool attach_eagl_window_surface(UserlandHleCall& call,
         ContextState& context, std::uint32_t renderbuffer, std::uint32_t window,
         std::uint32_t surface);
@@ -392,7 +489,8 @@ private:
         std::shared_ptr<TextureTargetInput> pending,
         UserlandHleRegistry::Handler handler);
     [[nodiscard]] std::optional<RenderTargetBinding> resolve_render_target(
-        UserlandHleCall& call, ContextState& context, bool writable = false);
+        UserlandHleCall& call, ContextState& context, bool writable = false,
+        std::optional<std::uint32_t> framebuffer_name = std::nullopt);
     [[nodiscard]] GlesRenderTargetKey render_target_key(
         std::uint32_t surface) const;
     void release_renderer_resources();
@@ -427,9 +525,9 @@ private:
         std::array<bool, 4> color_mask,
         std::optional<std::array<std::int32_t, 4>> scissor);
     struct NativeClear;
-    void clear_native_async(UserlandHleCall& call,
+    void write_native_async(UserlandHleCall& call,
         const RenderTargetBinding& binding, HostRectangle rectangle,
-        std::uint32_t color);
+        std::uint32_t color, const RenderTargetBinding* source = nullptr);
     void await_native_clear(
         UserlandHleCall& call, std::shared_ptr<NativeClear> pending);
     void draw_frame_async(UserlandHleCall& call,
@@ -554,6 +652,11 @@ private:
     std::map<std::uint32_t, SurfaceState> surfaces_;
     SurfaceState compatibility_display_surface_;
     std::uint32_t compatibility_display_process_id_ { };
+    // Guest texture names and private renderbuffer backing images share the
+    // resource store, but only guest names may be bound or deleted by GL.
+    std::map<std::uint32_t, std::uint32_t> texture_names_;
+    std::uint32_t next_texture_name_ { 1 };
+    [[nodiscard]] std::uint32_t guest_texture_name(std::uint32_t image) const;
     GlesResourceStore resources_;
     GlesProgramState programs_;
     std::unique_ptr<GlesProgramWorker> program_renderer_;

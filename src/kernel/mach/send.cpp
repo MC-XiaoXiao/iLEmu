@@ -432,7 +432,9 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
                          " path=" + path->string());
         }
     }
-    if (property) {
+    // A forwarded current-player rate change belongs to the guest. Retrying
+    // the fallback here could start a second player after a failed host start.
+    if (property && (property->source || property->property != "rate")) {
         if (audio_service_->observe_service_source_property(
                 property->source, property->property, property->value)) {
             output_.line(

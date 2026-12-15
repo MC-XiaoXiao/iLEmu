@@ -76,6 +76,7 @@ enum class HostRotation : std::uint8_t {
     Clockwise90,
     Rotate180,
     Clockwise270,
+    FlipVertical,
 };
 
 class GlesWorkCompletion;

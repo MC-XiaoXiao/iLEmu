@@ -304,9 +304,32 @@ void MobileFramebufferHle::apply_application_display(
         return;
     const auto profile = application_display_for_process(
         shared_state_, producer_process_id);
-    if (!profile || profile->kind == ApplicationDisplayMode::Native)
+    if (!profile)
         return;
     const auto output = display_->geometry();
+    if (profile->kind == ApplicationDisplayMode::Native) {
+        // An explicitly rotated full-panel layer also tells older firmware
+        // frontends how to orient the panel and the corresponding input.
+        if (shared_state_ && (state.flags & 1U) &&
+            source_width == output.height && source_height == output.width &&
+            state.source.x == 0 && state.source.y == 0 &&
+            state.source.width == static_cast<float>(source_width) &&
+            state.source.height == static_cast<float>(source_height) &&
+            state.destination == Rectangle { 0, 0,
+                                     static_cast<float>(output.width),
+                                     static_cast<float>(output.height) }) {
+            std::lock_guard lock { shared_state_->mach_mutex };
+            const auto process =
+                shared_state_->processes.find(producer_process_id);
+            if (process != shared_state_->processes.end() &&
+                is_application_path(process->second.executable_path))
+                process->second.display_orientation =
+                    (state.flags & 3U) == 1U
+                        ? DisplayOrientation::LandscapeRight
+                        : DisplayOrientation::LandscapeLeft;
+        }
+        return;
+    }
     const auto logical = application_display_geometry(*profile, output);
     if (!logical.valid() || source_width == 0U || source_height == 0U)
         return;

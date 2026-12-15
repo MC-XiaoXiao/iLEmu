@@ -137,10 +137,8 @@ void GuestDrawableGeometryReader::read_bounds(UserlandHleCall& call)
                     self->complete(read, std::nullopt);
                     return;
                 }
-                self->bounds_ = {
-                    static_cast<std::uint32_t>(std::lround(width_value)),
-                    static_cast<std::uint32_t>(std::lround(height_value))
-                };
+                self->width_ = width_value;
+                self->height_ = height_value;
                 self->read_scale(read);
             });
     });
@@ -152,69 +150,77 @@ void GuestDrawableGeometryReader::read_scale(UserlandHleCall& call)
     property(call, "contentsScale", [self](UserlandHleCall& boxed,
                                        std::uint32_t value) {
         if (!value) {
-            self->read_window(boxed, 1U);
+            self->read_window(boxed, 1.0F);
             return;
         }
-        self->message(boxed, value, "integerValue", 0U,
-            [self](UserlandHleCall& read, std::uint32_t scale) {
-                if (scale == 0U || scale > 4U ||
-                    self->bounds_.width > maximum_drawable_extent / scale ||
-                    self->bounds_.height > maximum_drawable_extent / scale) {
-                    self->complete(read, std::nullopt);
-                    return;
-                }
-                self->read_window(read, scale);
+        self->message(boxed, value, "floatValue", 0U,
+            [self](UserlandHleCall& read, std::uint32_t bits) {
+                self->read_window(read, std::bit_cast<float>(bits));
             });
     });
 }
 
 void GuestDrawableGeometryReader::complete_with_window(
-    UserlandHleCall& call, std::uint32_t scale, std::uint32_t window)
+    UserlandHleCall& call, DisplayGeometry pixels, std::uint32_t window)
 {
-    complete(call, GuestDrawableGeometry {
-        bounds_,
-        { bounds_.width * scale, bounds_.height * scale },
-        window
-    });
+    const DisplayGeometry bounds {
+        static_cast<std::uint32_t>(std::lround(width_)),
+        static_cast<std::uint32_t>(std::lround(height_))
+    };
+    complete(call, GuestDrawableGeometry { bounds, pixels, window });
 }
 
 void GuestDrawableGeometryReader::read_window(
-    UserlandHleCall& call, std::uint32_t scale)
+    UserlandHleCall& call, float scale)
 {
+    // A drawable can be rendered below the layer's point resolution.
+    // Apply contentsScale before rounding either extent to whole pixels.
+    const auto width = width_ * scale;
+    const auto height = height_ * scale;
+    if (!std::isfinite(scale) || scale <= 0.0F ||
+        width < 1.0F || height < 1.0F ||
+        width > maximum_drawable_extent || height > maximum_drawable_extent) {
+        complete(call, std::nullopt);
+        return;
+    }
+    const DisplayGeometry pixels {
+        static_cast<std::uint32_t>(std::lround(width)),
+        static_cast<std::uint32_t>(std::lround(height))
+    };
     const auto name = call.intern_string("nativeWindow");
     if (!name) {
-        complete_with_window(call, scale, 0U);
+        complete_with_window(call, pixels, 0U);
         return;
     }
     auto self = shared_from_this();
     call.cpu().registers()[0] = name;
     if (!call.call_guest_function("_sel_registerName",
-            [self, scale](UserlandHleCall& selected) {
+            [self, pixels](UserlandHleCall& selected) {
                 const auto selector = selected.cpu().registers()[0];
                 if (!selector) {
-                    self->complete_with_window(selected, scale, 0U);
+                    self->complete_with_window(selected, pixels, 0U);
                     return;
                 }
                 self->message(selected, self->drawable_,
                     "respondsToSelector:", selector,
-                    [self, selector, scale](UserlandHleCall& tested,
+                    [self, selector, pixels](UserlandHleCall& tested,
                         std::uint32_t responds) {
                         if (!responds) {
-                            self->complete_with_window(tested, scale, 0U);
+                            self->complete_with_window(tested, pixels, 0U);
                             return;
                         }
                         tested.cpu().registers()[0] = self->drawable_;
                         tested.cpu().registers()[1] = selector;
                         if (!tested.call_guest_function("_objc_msgSend",
-                                [self, scale](UserlandHleCall& returned) {
-                                    self->complete_with_window(returned, scale,
+                                [self, pixels](UserlandHleCall& returned) {
+                                    self->complete_with_window(returned, pixels,
                                         returned.cpu().registers()[0]);
                                 })) {
-                            self->complete_with_window(tested, scale, 0U);
+                            self->complete_with_window(tested, pixels, 0U);
                         }
                     });
             })) {
-        complete_with_window(call, scale, 0U);
+        complete_with_window(call, pixels, 0U);
     }
 }
 

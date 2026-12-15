@@ -69,7 +69,7 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
             }
             const auto handle = found->second.host_context;
             release_shared(found->second.shared);
-            owner_.contexts_.erase(handle);
+            owner_.destroy_context(handle);
             std::erase_if(owner_.eagl_contexts_,
                 [&](const auto& entry) { return entry.second == handle; });
             contexts_.erase(found);
@@ -540,20 +540,17 @@ std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,
             return bad_value;
     }
     auto& context = found->second;
-    auto& unit = context.texture_units[context.active_texture_unit];
     std::uint32_t texture { };
-    if (target == gles_abi::texture_2d)
-        texture = unit.bound_texture_2d;
-    else if (target == gles_abi::texture_rectangle_apple)
-        texture = unit.bound_texture_rectangle;
+    if (target == gles_abi::texture_2d || target == gles_abi::texture_rectangle_apple)
+        texture = owner_.active_texture(context, target);
     else if (target == gles_abi::renderbuffer) {
         if (attach && owner_.ensure_renderbuffer_storage(context,
                           context.bound_renderbuffer, words[3], words[4],
                           words[2]) != gles_abi::no_error)
             return bad_value;
         const auto buffer =
-            context.renderbuffers.find(context.bound_renderbuffer);
-        if (buffer != context.renderbuffers.end())
+            context.sharegroup->renderbuffers.find(context.bound_renderbuffer);
+        if (buffer != context.sharegroup->renderbuffers.end())
             texture = buffer->second.color_texture;
     }
     if (texture == 0U)

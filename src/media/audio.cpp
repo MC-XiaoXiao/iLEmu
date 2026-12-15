@@ -28,6 +28,20 @@
 namespace ilemu {
 namespace {
 
+    // Only take over known audio files. A decoder can extract audio from a
+    // movie, but the guest still owns its video clock and finish notification.
+    bool is_audio_source(const std::filesystem::path& path)
+    {
+        auto extension = path.extension().string();
+        std::ranges::transform(extension, extension.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        constexpr std::string_view formats[] = { ".aac", ".ac3", ".aif",
+            ".aifc", ".aiff", ".alac", ".amr", ".au", ".caf", ".flac",
+            ".m4a", ".m4b", ".m4p", ".m4r", ".mp3", ".oga", ".opus",
+            ".wav" };
+        return std::ranges::find(formats, extension) != std::end(formats);
+    }
+
     constexpr std::array<std::byte, 4> caf_signature { std::byte { 'c' },
         std::byte { 'a' }, std::byte { 'f' }, std::byte { 'f' } };
     constexpr std::array<std::byte, 4> description_chunk { std::byte { 'd' },
@@ -402,17 +416,18 @@ bool AudioService::observe_service_source_property(
                 gain = *state.user_volume;
             }
         } else if (property == "rate") {
+            if (!is_audio_source(state.path))
+                return false;
             state.rate = value;
             if (value <= 0.0F) {
-                if (playing_service_source_id_ == *source_id) {
-                    stop_mode = state.stop_mode;
-                    playing_service_source_id_.reset();
-                    playing_service_source_.reset();
-                    sink = sink_;
-                    stop = true;
-                }
-            } else if (!state.path.empty() &&
-                       playing_service_source_id_ != *source_id) {
+                if (playing_service_source_id_ != *source_id)
+                    return false;
+                stop_mode = state.stop_mode;
+                playing_service_source_id_.reset();
+                playing_service_source_.reset();
+                sink = sink_;
+                stop = true;
+            } else if (playing_service_source_id_ != *source_id) {
                 if (playing_service_source_id_) {
                     const auto active =
                         service_sources_.find(*playing_service_source_id_);
@@ -445,6 +460,7 @@ bool AudioService::observe_service_source_property(
                 playing_service_source_id_.reset();
                 playing_service_source_.reset();
             }
+            return false;
         }
     } else if (sink && gain) {
         sink->set_gain(*gain);

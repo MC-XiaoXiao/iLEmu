@@ -392,7 +392,9 @@ std::optional<MethodResult> dispatch_connect_method(KernelSharedState& state,
 
     if (selector ==
         static_cast<std::uint32_t>(AcceleratorSelector::TransferSurface)) {
-        if (inband_input.size() != 0x30U)
+        // IOSurfaceAccelerator appends a client word to the original
+        // CoreSurface transfer. The two surface IDs and options stay put.
+        if (inband_input.size() != 0x30U && inband_input.size() != 0x34U)
             return MethodResult { iokit_abi::bad_argument, { } };
         constexpr std::array<std::size_t, 7> option_offsets { 0U, 4U, 8U, 12U,
             16U, 20U, 44U };

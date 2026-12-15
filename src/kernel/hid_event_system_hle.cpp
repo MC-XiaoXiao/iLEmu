@@ -508,8 +508,16 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
     }
     if (!event) {
         const auto previous_deadline = accelerometer_.next_deadline();
-        event =
-            accelerometer_.sample(state_->clock.now(), state_->sensors.get());
+        const auto now = state_->clock.now();
+        if (previous_deadline && now >= *previous_deadline) {
+            DisplayOrientation orientation;
+            {
+                std::lock_guard lock { state_->mach_mutex };
+                orientation = state_->system_interface_orientation.value_or(
+                    DisplayOrientation::Portrait);
+            }
+            event = accelerometer_.sample(now, state_->sensors.get(), orientation);
+        }
         // An available sensor can lack a fresh reading. Its next deadline
         // still advances and the scheduler must retire the old wakeup.
         if (accelerometer_.next_deadline() != previous_deadline)

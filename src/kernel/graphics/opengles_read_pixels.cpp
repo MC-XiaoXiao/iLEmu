@@ -81,7 +81,13 @@ try {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    const auto binding = resolve_render_target(call, *context);
+    if (context->read_framebuffer &&
+        !framebuffer_level(*context, context->read_framebuffer))
+        return set_gl_error(call, gles_abi::invalid_framebuffer_operation);
+    if (context->framebuffer_samples(context->read_framebuffer))
+        return set_gl_error(call, gles_abi::invalid_operation);
+    const auto binding = resolve_render_target(
+        call, *context, false, context->read_framebuffer);
     if (!binding) {
         set_gl_error(call, gles_abi::invalid_operation);
         return;

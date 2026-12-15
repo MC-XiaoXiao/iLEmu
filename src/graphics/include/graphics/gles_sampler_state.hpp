@@ -23,6 +23,7 @@ struct GlesSamplerState {
     std::uint32_t wrap_t { gles_abi::repeat };
 
     float max_anisotropy { 1.0F };
+    float lod_bias { };
 
     auto operator<=>(const GlesSamplerState&) const = default;
 

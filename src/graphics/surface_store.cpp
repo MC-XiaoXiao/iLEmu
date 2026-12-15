@@ -154,6 +154,67 @@ namespace {
         };
     }
 
+    constexpr auto video_range_420 = surface_fourcc('4', '2', '0', 'v');
+
+    // NV12 plane offsets include any CoreVideo header and row padding.
+    bool valid_video_planes(const SurfaceStore::Backing& backing)
+    {
+        if (backing.planes.size() != 2 || !backing.width || !backing.height ||
+            (backing.width & 1U) || (backing.height & 1U))
+            return false;
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& plane = backing.planes[i];
+            if (!plane.fits(backing.allocation_size) ||
+                plane.width < (backing.width >> i) ||
+                plane.height < (backing.height >> i) ||
+                plane.bytes_per_element != (1U << i) ||
+                plane.element_width != 1 || plane.element_height != 1 ||
+                plane.bytes_per_row < backing.width)
+                return false;
+        }
+        return true;
+    }
+
+    bool write_video_planes(AddressSpace& memory,
+        const SurfaceStore::Backing& backing,
+        std::span<const std::uint32_t> pixels)
+    {
+        if (!valid_video_planes(backing))
+            return false;
+        const auto& luma = backing.planes[0];
+        const auto& chroma = backing.planes[1];
+        const auto width = backing.width;
+        std::vector<std::byte> top_y(width), bottom_y(width), uv_row(width);
+        for (std::uint32_t y = 0; y < backing.height; y += 2) {
+            const auto top = pixels.subspan(std::size_t(y) * width, width);
+            const auto bottom =
+                pixels.subspan(std::size_t(y + 1) * width, width);
+            for (std::uint32_t x = 0; x < width; x += 2) {
+                const auto a = encode_yuv(top[x]);
+                const auto b = encode_yuv(top[x + 1]);
+                const auto c = encode_yuv(bottom[x]);
+                const auto d = encode_yuv(bottom[x + 1]);
+                top_y[x] = std::byte { a.y };
+                top_y[x + 1] = std::byte { b.y };
+                bottom_y[x] = std::byte { c.y };
+                bottom_y[x + 1] = std::byte { d.y };
+                uv_row[x] =
+                    static_cast<std::byte>((a.u + b.u + c.u + d.u + 2) / 4);
+                uv_row[x + 1] =
+                    static_cast<std::byte>((a.v + b.v + c.v + d.v + 2) / 4);
+            }
+            const auto row =
+                backing.base + luma.offset + y * luma.bytes_per_row;
+            const auto uv =
+                backing.base + chroma.offset + y / 2 * chroma.bytes_per_row;
+            if (!memory.copy_to_user(row, top_y) ||
+                !memory.copy_to_user(row + luma.bytes_per_row, bottom_y) ||
+                !memory.copy_to_user(uv, uv_row))
+                return false;
+        }
+        return true;
+    }
+
     void encode_yuv_row(std::span<const std::uint32_t> source,
         std::span<std::byte> row, bool uyvy)
     {
@@ -593,7 +654,8 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
     const auto backing = find(id);
     if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
                         !surface_is_32bit(backing->pixel_format) &&
-                        !surface_is_yuv422(backing->pixel_format)))
+                        !surface_is_yuv422(backing->pixel_format) &&
+                        backing->pixel_format != video_range_420))
         return { };
     const auto sync = shared_sync_state(id);
     if (!sync)
@@ -671,6 +733,30 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
 std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
     AddressSpace& memory, const Backing& backing) const
 {
+    if (backing.pixel_format == video_range_420) {
+        if (!valid_video_planes(backing))
+            return std::nullopt;
+        const auto source =
+            memory.read_bytes(backing.base, backing.allocation_size);
+        if (!source)
+            return std::nullopt;
+        const auto& luma = backing.planes[0];
+        const auto& chroma = backing.planes[1];
+        std::vector<std::uint32_t> result(
+            std::size_t(backing.width) * backing.height);
+        for (std::uint32_t y = 0; y < backing.height; ++y) {
+            const auto* row =
+                source->data() + luma.offset + y * luma.bytes_per_row;
+            const auto* uv =
+                source->data() + chroma.offset + y / 2 * chroma.bytes_per_row;
+            for (std::uint32_t x = 0; x < backing.width; ++x)
+                result[std::size_t(y) * backing.width + x] =
+                    decode_yuv(std::to_integer<std::uint8_t>(row[x]),
+                        std::to_integer<std::uint8_t>(uv[x & ~1U]),
+                        std::to_integer<std::uint8_t>(uv[x | 1U]));
+        }
+        return result;
+    }
     const auto yuv = surface_is_yuv422(backing.pixel_format);
     const auto packed_555 = surface_is_packed_555(backing.pixel_format);
     if (!surface_is_32bit(backing.pixel_format) && !packed_555 && !yuv)
@@ -1443,7 +1529,8 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
     const auto backing = find(id);
     if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
                         !surface_is_32bit(backing->pixel_format) &&
-                        !surface_is_yuv422(backing->pixel_format))) {
+                        !surface_is_yuv422(backing->pixel_format) &&
+                        backing->pixel_format != video_range_420)) {
         return false;
     }
     const auto pixel_count =
@@ -1451,7 +1538,10 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
     if (pixel_count != pixels.size()) {
         return false;
     }
-    if (surface_is_yuv422(backing->pixel_format)) {
+    if (backing->pixel_format == video_range_420) {
+        if (!write_video_planes(memory, *backing, pixels))
+            return false;
+    } else if (surface_is_yuv422(backing->pixel_format)) {
         packed_pixels.resize(pixels.size());
         if (!pack_yuv422(
                 memory, &*backing, packed_pixels, [&](unsigned x, unsigned y) {

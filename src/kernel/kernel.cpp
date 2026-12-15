@@ -651,16 +651,15 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
         [this] { return dyld_shared_cache_; });
     register_unicode_search_hle(userland_hle_, architecture);
     register_mbx_connect_hle(userland_hle_);
-    userland_hle_.register_function(
-        "/BackBoardServices.framework/BackBoardServices",
-        "_BKSHIDServicesSetDeviceInterfaceOrientation",
-        [this](UserlandHleCall& call) {
+    const auto record_system_interface_orientation =
+        [this](UserlandHleCall& call, std::uint32_t value) {
             // UIKit's landscape values are the opposite of UIDeviceOrientation.
             constexpr std::array interface_orientations {
-                DisplayOrientation::Portrait, DisplayOrientation::PortraitUpsideDown,
-                DisplayOrientation::LandscapeRight, DisplayOrientation::LandscapeLeft
+                DisplayOrientation::Portrait,
+                DisplayOrientation::PortraitUpsideDown,
+                DisplayOrientation::LandscapeRight,
+                DisplayOrientation::LandscapeLeft
             };
-            const auto value = call.argument(0);
             if (value >= 1U && value <= interface_orientations.size()) {
                 std::lock_guard lock { shared_state_->mach_mutex };
                 const auto process =
@@ -669,13 +668,27 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 if (process != shared_state_->processes.end() &&
                     process->second.executable_path.ends_with(
                         "/SpringBoard.app/SpringBoard") &&
-                    shared_state_->system_interface_orientation != orientation) {
+                    shared_state_->system_interface_orientation !=
+                        orientation) {
                     shared_state_->system_interface_orientation = orientation;
                     output_.line("[display] system interface orientation=" +
                         std::string { display_orientation_name(orientation) });
                 }
             }
             call.resume_original_persistently();
+        };
+    userland_hle_.register_function(
+        "/BackBoardServices.framework/BackBoardServices",
+        "_BKSHIDServicesSetDeviceInterfaceOrientation",
+        [record_system_interface_orientation](UserlandHleCall& call) {
+            record_system_interface_orientation(call, call.argument(0));
+        });
+    userland_hle_.register_objc_instance_method(
+        "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+        "SpringBoard", "noteInterfaceOrientationChanged:",
+        "-[SpringBoard noteInterfaceOrientationChanged:]",
+        [record_system_interface_orientation](UserlandHleCall& call) {
+            record_system_interface_orientation(call, call.argument(2));
         });
     if (supports_gt_racing_status_bar_sync(
             device_model_, shared_state_->darwin_kernel_identity))
@@ -1593,16 +1606,6 @@ void CompatibilityKernel::set_process_image(std::string_view guest_path,
             std::string { ca_transaction_flush });
     }
     process_image_ = guest_path;
-    if (is_application_path(guest_path) &&
-        guest_working_directory_ == std::filesystem::path { "/" }) {
-        guest_working_directory_ =
-            std::filesystem::path { guest_path }
-                .parent_path()
-                .lexically_normal();
-        output_.write(
-            "[vfs] application-cwd " +
-            guest_working_directory_.string() + "\n");
-    }
     auto name = std::filesystem::path { guest_path }.filename().string();
     if (name.empty())
         name = "unknown";

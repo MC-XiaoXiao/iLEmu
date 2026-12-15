@@ -20,6 +20,9 @@ internal class AppSettings(context: Context) {
     var haptics: Boolean
         get() = preferences.getBoolean("haptics", true)
         set(value) { preferences.edit().putBoolean("haptics", value).apply() }
+    var bindVolumeKeys: Boolean
+        get() = preferences.getBoolean("bindVolumeKeys", false)
+        set(value) { preferences.edit().putBoolean("bindVolumeKeys", value).apply() }
     var sessionExecutor: SessionExecutor
         get() {
             val selected = preferences.getString("sessionExecutor", null)

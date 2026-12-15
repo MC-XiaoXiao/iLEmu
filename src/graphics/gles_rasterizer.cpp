@@ -321,17 +321,26 @@ namespace {
         const auto destination = unpack_color(destination_pixel);
         auto source_factor =
             blend_factor(state.blend_source, source, destination);
-        const auto destination_factor =
+        auto destination_factor =
             blend_factor(state.blend_destination, source, destination);
         if (!source_factor || !destination_factor)
             return source_pixel;
         // Composited premultiplied targets retain coverage when drawing
         // straight-alpha source-over content into their backing image.
-        if (state.render_target_premultiplied &&
-            state.blend_equation_rgb == gles_abi::func_add &&
-            state.blend_equation_alpha == gles_abi::func_add &&
-            state.blend_source == gles_abi::source_alpha &&
-            state.blend_destination == gles_abi::one_minus_source_alpha)
+        if (state.blend_alpha) {
+            const auto src =
+                blend_factor((*state.blend_alpha)[0], source, destination);
+            const auto dst =
+                blend_factor((*state.blend_alpha)[1], source, destination);
+            if (!src || !dst)
+                return source_pixel;
+            (*source_factor)[3] = (*src)[3];
+            (*destination_factor)[3] = (*dst)[3];
+        } else if (state.render_target_premultiplied &&
+                   state.blend_equation_rgb == gles_abi::func_add &&
+                   state.blend_equation_alpha == gles_abi::func_add &&
+                   state.blend_source == gles_abi::source_alpha &&
+                   state.blend_destination == gles_abi::one_minus_source_alpha)
             (*source_factor)[3] = 1.0F;
         Color result;
         for (std::size_t channel = 0; channel < result.size(); ++channel) {
@@ -731,13 +740,15 @@ namespace {
                 float depth { };
                 float* stored_depth = nullptr;
                 if (!depth_buffer.empty()) {
-                    // Window depth is already divided by clip W. Interpolate
-                    // it linearly in screen space, unlike color and UVs.
+                    // Interpolate normalized depth in screen space. Clip before
+                    // mapping it into a possibly reversed or collapsed range.
                     const auto base = triangle[2].depth;
                     depth = base + (triangle[0].depth - base) * w0 +
                             (triangle[1].depth - base) * w1;
                     if (!(depth >= 0.0F && depth <= 1.0F))
                         continue;
+                    depth = std::lerp(
+                        state.depth.range_near, state.depth.range_far, depth);
                     // The color target may be inverted independently of the
                     // bound depth attachment's guest-coordinate storage.
                     const auto guest_y = state.render_target_inverted_vertical

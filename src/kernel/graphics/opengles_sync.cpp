@@ -21,11 +21,14 @@ namespace {
     // MakeCurrent park at their validated preparation boundaries instead.
     bool flush_boundary(std::string_view symbol)
     {
-        return symbol == "_gliSetInteger" ||
-               symbol == "_glFinish" || symbol == "_glFlush" ||
-               symbol == "_glReadPixels" || symbol == "_glClear" ||
+        return symbol == "_gliSetInteger" || symbol == "_glFinish" ||
+               symbol == "_glFlush" || symbol == "_glReadPixels" ||
+               symbol == "_glClear" || symbol == "_glGenerateMipmap" ||
+               symbol == "_glGenerateMipmapOES" ||
                symbol == "_glRenderbufferStorage" ||
                symbol == "_glRenderbufferStorageOES" ||
+               symbol == "_glRenderbufferStorageMultisampleAPPLE" ||
+               symbol == "_glResolveMultisampleFramebufferAPPLE" ||
                symbol == "_eglSwapBuffers" || symbol == "_eglDestroySurface" ||
                symbol == "_eglDestroyContext" ||
                symbol == "_glDeleteTextures" || symbol == "_glDeleteBuffers" ||
@@ -170,6 +173,7 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
     const auto present = symbol == "-[EAGLContext presentRenderbuffer:]";
     if (!present && symbol != "_glClear" && symbol != "_glDrawArrays" &&
         symbol != "_glDrawElements" && symbol != "_glReadPixels" &&
+        symbol != "_glResolveMultisampleFramebufferAPPLE" &&
         symbol != "_glFinish" && symbol != "_glFlush")
         return false;
     if (GlesRendererOwner::capacity() || !GlesRendererOwner::retirement_pending())
@@ -177,7 +181,8 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
     const auto* context = present ? eagl_context(call) : current_context(call);
     if (!context)
         return false;
-    auto framebuffer = context->framebuffers.find(context->bound_framebuffer);
+    auto framebuffer = context->framebuffers.find(symbol == "_glReadPixels"
+        ? context->read_framebuffer : context->bound_framebuffer);
     if (present) {
         if (call.argument(2) != gles_abi::renderbuffer ||
             !context->bound_renderbuffer)
@@ -202,7 +207,8 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
     if (image.surface_id || !image.width || !image.height ||
         image.pixels().size() != static_cast<std::uint64_t>(image.width) * image.height)
         return false;
-    const auto writable = symbol == "_glClear" || symbol == "_glDrawArrays" ||
+    const auto writable = symbol == "_glResolveMultisampleFramebufferAPPLE" ||
+                          symbol == "_glClear" || symbol == "_glDrawArrays" ||
                           symbol == "_glDrawElements";
     return resources_.needs_texture_render_target(
         framebuffer->second.color_texture, 0U, writable);

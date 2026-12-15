@@ -360,6 +360,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::uint32_t blend_source { };
         std::uint32_t blend_destination { };
         std::uint8_t color_mask { };
+        std::optional<std::array<std::uint32_t, 2>> blend_alpha { };
+        bool depth_bias { };
         bool ordered_quad { };
         std::uint32_t depth_function { };
         bool depth_write { };
@@ -2487,6 +2489,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     state.min_filter == gles_abi::linear_mipmap_linear
                 ? VK_SAMPLER_MIPMAP_MODE_LINEAR
                 : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        info.mipLodBias = state.lod_bias;
         info.addressModeU = wrap(state.wrap_s);
         info.addressModeV = wrap(state.wrap_t);
         info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -3149,7 +3152,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         const auto source = blend_factor(key.blend_source);
         const auto destination = blend_factor(key.blend_destination);
-        if (key.blend_enabled && (!source || !destination)) {
+        const auto alpha_source =
+            key.blend_alpha ? blend_factor((*key.blend_alpha)[0]) : source;
+        const auto alpha_destination =
+            key.blend_alpha ? blend_factor((*key.blend_alpha)[1]) : destination;
+        if (key.blend_enabled &&
+            (!source || !destination || !alpha_source || !alpha_destination)) {
             return VK_NULL_HANDLE;
         }
 
@@ -3222,6 +3230,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         rasterization.cullMode = VK_CULL_MODE_NONE;
         rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rasterization.lineWidth = 1.0F;
+        rasterization.depthBiasEnable = key.depth_bias;
         auto multisample =
             make_vulkan_structure<VkPipelineMultisampleStateCreateInfo>(
                 VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
@@ -3256,11 +3265,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         blend.dstColorBlendFactor =
             key.blend_enabled ? *destination : VK_BLEND_FACTOR_ZERO;
         blend.colorBlendOp = key.color_blend_op;
-        blend.srcAlphaBlendFactor = key.straight_source_over
-            ? VK_BLEND_FACTOR_ONE
-            : alpha_blend_factor(blend.srcColorBlendFactor);
-        blend.dstAlphaBlendFactor =
-            alpha_blend_factor(blend.dstColorBlendFactor);
+        blend.srcAlphaBlendFactor =
+            key.straight_source_over ? VK_BLEND_FACTOR_ONE
+                                     : alpha_blend_factor(alpha_source.value_or(
+                                           VK_BLEND_FACTOR_ONE));
+        blend.dstAlphaBlendFactor = alpha_blend_factor(
+            alpha_destination.value_or(VK_BLEND_FACTOR_ZERO));
         blend.alphaBlendOp = key.alpha_blend_op;
         blend.colorWriteMask = 0;
         if ((key.color_mask & 0x01U) != 0) {
@@ -3282,7 +3292,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         blend_state.pAttachments = &blend;
         constexpr std::array dynamic_states { VK_DYNAMIC_STATE_VIEWPORT,
             VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-            VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+            VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
         auto dynamic = make_vulkan_structure<VkPipelineDynamicStateCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
         dynamic.dynamicStateCount =
@@ -5201,6 +5211,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         vkCmdSetScissor(commands.command, 0, 1, &vulkan_scissor);
         const auto alpha = static_cast<float>(global_alpha) / 255.0F;
         const std::array blend_constant { alpha, alpha, alpha, alpha };
+        vkCmdSetDepthBias(commands.command, 0, 0, 0);
         vkCmdSetBlendConstants(commands.command, blend_constant.data());
         // A negative origin denotes already normalized texture coordinates.
         std::array<float, 4> bounds { -1.0F };
@@ -5232,9 +5243,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::uint8_t global_alpha, HostFilter filter, HostRotation rotation,
         std::optional<HostRectangle> clip)
     {
+        const bool flip = rotation == HostRotation::FlipVertical;
         if (source.key() == destination.key() ||
+            (flip && (mode != HostCompositeMode::Copy || clip ||
+                         filter != HostFilter::Linear)) ||
             ((mode != HostCompositeMode::Copy ||
-                 rotation != HostRotation::Identity) &&
+                 (rotation != HostRotation::Identity && !flip)) &&
                 filter == HostFilter::Linear)) {
             return false;
         }
@@ -5309,7 +5323,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 const bool draw_partial_copy =
                     same_size && !whole_resource_copy && filter == HostFilter::Nearest;
                 if (mode != HostCompositeMode::Copy ||
-                    rotation != HostRotation::Identity || draw_partial_copy ||
+                    (rotation != HostRotation::Identity && !flip) || draw_partial_copy ||
                     scissor_rectangle != destination_rectangle) {
                     constexpr auto vertex_count = 6U;
                     const auto u0 = static_cast<float>(source_rectangle.x) /
@@ -5484,6 +5498,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                             source_rectangle.y + static_cast<std::int32_t>(
                                                      source_rectangle.height),
                             1 };
+                        if (flip)
+                            std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
                         blit.dstSubresource.aspectMask =
                             VK_IMAGE_ASPECT_COLOR_BIT;
                         blit.dstSubresource.layerCount = 1;
@@ -5893,8 +5909,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                static_cast<float>(state.viewport_height);
         viewport.width = static_cast<float>(state.viewport_width);
         viewport.height = static_cast<float>(state.viewport_height);
-        viewport.minDepth = 0.0F;
-        viewport.maxDepth = 1.0F;
+        viewport.minDepth = state.depth.range_near;
+        viewport.maxDepth = state.depth.range_far;
         VkRect2D scissor { };
         scissor.offset.x = static_cast<std::int32_t>(scissor_left);
         scissor.offset.y = static_cast<std::int32_t>(
@@ -5912,6 +5928,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return true;
         PipelineKey pipeline_key;
         pipeline_key.blend_enabled = state.blend_enabled;
+        pipeline_key.blend_alpha = state.blend_alpha;
+        pipeline_key.depth_bias =
+            !primitive->ignores_culling() &&
+            (state.polygon_factor != 0 || state.polygon_units != 0);
         pipeline_key.blend_source = state.blend_source;
         pipeline_key.blend_destination = state.blend_destination;
         if (state.blend_enabled) {
@@ -5919,7 +5939,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             pipeline_key.alpha_blend_op = blend_op(state.blend_equation_alpha);
         }
         pipeline_key.straight_source_over =
-            state.blend_enabled &&
+            state.blend_enabled && !state.blend_alpha &&
             (blend_to_premultiplied || state.render_target_premultiplied) &&
             pipeline_key.color_blend_op == VK_BLEND_OP_ADD &&
             pipeline_key.alpha_blend_op == VK_BLEND_OP_ADD &&
@@ -6287,9 +6307,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 if (unit.enabled && state.resources) {
                     if (const auto* texture =
                             state.resources->texture(unit.texture)) {
-                        sampler =
-                            texture_sampler(GlesSamplerState::from_parameters(
-                                texture->parameters, unit.rectangle));
+                        auto sampling = GlesSamplerState::from_parameters(
+                            texture->parameters, unit.rectangle);
+                        sampling.lod_bias = unit.environment.lod_bias;
+                        sampler = texture_sampler(sampling);
                     }
                 }
                 image_infos[index] = { sampler, image.view,
@@ -6553,6 +6574,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 &descriptor, 0, nullptr);
             vkCmdSetViewport(commands.command, 0, 1, &viewport);
             vkCmdSetScissor(commands.command, 0, 1, &scissor);
+            vkCmdSetDepthBias(
+                commands.command, state.polygon_units, 0, state.polygon_factor);
             vkCmdSetBlendConstants(
                 commands.command, state.blend_constant.data());
             vkCmdDraw(commands.command,
