@@ -68,8 +68,7 @@ public:
     void poll();
 
     // Installs recursive watches incrementally. The caller supplies an entry
-    // budget and a strict wall-clock budget. The caller should run this only
-    // after the first frame in idle/background maintenance windows.
+    // budget and a wall-clock budget, including during active rendering.
     void advance_registration(std::size_t maximum_entries = 256,
         std::chrono::steady_clock::duration budget = std::chrono::milliseconds {
             1 });
@@ -125,14 +124,10 @@ private:
         std::deque<AsyncCompletion> completions;
     };
 
-    struct ActiveRegistration {
-        std::filesystem::path directory;
-        std::filesystem::directory_iterator iterator;
-        std::filesystem::directory_iterator end;
-    };
-
+    struct ActiveRegistration;
+    void register_roots();
     void queue_watch_tree(const std::filesystem::path& directory);
-    void add_watch(const std::filesystem::path& directory);
+    bool add_watch(const std::filesystem::path& directory, int pinned = -1);
     void remove_watch(int watch_descriptor);
     void queue_path(
         const std::filesystem::path& path, GuestFileMutationKind mutation);
@@ -150,11 +145,13 @@ private:
     std::size_t maximum_pending_ { };
     int notification_descriptor_ { -1 };
     std::map<int, std::filesystem::path> watches_;
-    std::set<std::filesystem::path> watched_directories_;
+    std::map<std::filesystem::path, int> watched_directories_;
     std::deque<std::filesystem::path> registration_queue_;
     std::set<std::filesystem::path> queued_registrations_;
     std::set<std::filesystem::path> completed_registrations_;
-    std::optional<ActiveRegistration> active_registration_;
+    std::unique_ptr<ActiveRegistration> active_registration_;
+    bool rebuilding_watches_{};
+    bool pending_overflow_reconcile_{};
     std::map<std::filesystem::path, PendingPath> pending_;
     std::shared_ptr<AsyncState> async_state_ { std::make_shared<AsyncState>() };
     std::deque<std::filesystem::path> confirmed_paths_;

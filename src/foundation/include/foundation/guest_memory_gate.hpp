@@ -95,6 +95,7 @@ public:
             throw;
         }
         std::lock_guard lock { leases_mutex_ };
+        transaction_lease_ = lease;
         transaction_active_ = true;
         for (auto* reader = leases_; reader; reader = reader->next_)
             reader->blocked_ = true;
@@ -123,6 +124,15 @@ public:
         });
     }
 
+    // Requires a metadata transaction. Suspended callbacks may otherwise
+    // return directly into generated code after their execution was revoked.
+    void interrupt_all_leases()
+    {
+        std::lock_guard lock { leases_mutex_ };
+        for (auto* reader = leases_; reader; reader = reader->next_)
+            reader->interrupt_(reader->context_);
+    }
+
     void lock()
     {
         if (!lock_metadata())
@@ -146,8 +156,10 @@ public:
         }
         if (readers)
             leases_changed_.notify_all();
+        // Capture before releasing ownership to the next metadata transaction.
+        auto* lease = transaction_lease_;
         mutex_.unlock();
-        if (auto* lease = current_lease())
+        if (lease)
             lease->resume();
     }
 
@@ -160,6 +172,7 @@ private:
         return nullptr;
     }
     inline static thread_local Lease* current_ { };
+    Lease* transaction_lease_ { };
     std::mutex mutex_;
     std::mutex leases_mutex_;
     std::condition_variable leases_changed_;

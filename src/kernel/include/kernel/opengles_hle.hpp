@@ -55,6 +55,10 @@ public:
 
     void reset();
     void retire_thread(std::size_t processor);
+    [[nodiscard]] bool needs_completion_poll() const noexcept
+    {
+        return program_renderer_ || pending_frame_draws_.front() || sync_lease_ != nullptr;
+    }
     void service_graphics_completions(bool process_live = true);
     void cancel_pending_work(std::optional<std::size_t> processor = std::nullopt);
     [[nodiscard]] bool fork_preparation_required() const;

@@ -190,6 +190,7 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
     // XNU psignal selects one uthread, coalesces duplicates, and cancels
     // opposing stop/continue bits on that uthread, even when held.
     signal_state_.queue(*processor, bit);
+    invalidate_event_poll();
     // kern_sig.c keeps ordinary sender information on the process, not in
     // a fabricated per-signal FIFO. Held signals do not overwrite it.
     if (handler > darwin::signal::ignore_action &&

@@ -47,7 +47,11 @@ struct JitBackendCapabilities {
     // need room for their prelude and the 1 MiB emission reserve, but multiply
     // capacity (and block metadata) across every initialized executor.
     static constexpr std::size_t minimum_native_cache_bytes =
+#if defined(__aarch64__) || defined(_M_ARM64)
+        32U * 1024U * 1024U; // Eight 4 MiB demand-paged segments.
+#else
         (shared_native_cache ? 64U : 2U) * 1024U * 1024U;
+#endif
 };
 
 } // namespace ilemu

@@ -81,6 +81,8 @@ public:
     [[nodiscard]] std::shared_ptr<JitCodeCacheReservation> reserve(
         std::size_t processor_count,
         JitCodeCacheClass cache_class = JitCodeCacheClass::Background);
+    [[nodiscard]] std::shared_ptr<JitCodeCacheReservation> reserve_immutable(
+        std::size_t capacity);
     [[nodiscard]] std::optional<std::size_t> reclassify(
         JitCodeCacheReservation& reservation, JitCodeCacheClass cache_class,
         bool slab_can_resize) noexcept;

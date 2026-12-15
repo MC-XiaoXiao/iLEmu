@@ -6,6 +6,7 @@
 // and IPC services.
 
 #pragma once
+#include "kernel/event_poll_gate.hpp"
 #include "kernel/task_memory_statistics.hpp"
 
 #include "kernel/darwin_file_guard.hpp"
@@ -15,6 +16,7 @@
 #include <boost/container/flat_set.hpp>
 #include <boost/container/small_vector.hpp>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -599,14 +601,36 @@ public:
     // kernel owns the topology/generation/deadline gate so an idle frontend has
     // an O(1) fast path and never rediscovers wait state by scanning CPUs.
     // Caller storage retains capacity and remains independent of kernel state
-    // while delivering candidates changes the pending wait topology. The first
-    // process in each pass services the shared event sources.
+    // while delivering candidates changes the pending wait topology.
+    using PollEpoch = EventPollGate::Epoch;
+    [[nodiscard]] PollEpoch poll_epoch() const;
+    void service_shared_events();
+    void invalidate_event_poll() noexcept { poll_gate_.invalidate(); }
+    [[nodiscard]] bool needs_event_poll(std::uint64_t now, std::int64_t host_ns) const noexcept
+    {
+        return poll_gate_.due(now, host_ns);
+    }
+    [[nodiscard]] bool poll_interested_in_io() const noexcept
+    {
+        return poll_gate_.interested(EventPollGate::Io);
+    }
+    [[nodiscard]] bool poll_interested_in_hid() const noexcept
+    {
+        return poll_gate_.interested(EventPollGate::Hid);
+    }
+    // Only the serial scheduler reads or replaces this dependency snapshot.
+    [[nodiscard]] bool poll_mach_changed(std::uint64_t observed) const
+    {
+        return shared_state_->mach_queue_generation.changed_since(
+            observed, poll_mach_dependencies_, 16);
+    }
+    enum class PollMode { Local, Shared, Jit };
     void pending_event_poll_candidates(std::vector<std::size_t>& processors,
-        bool service_shared_events);
+        PollMode mode);
     // Bound frontend sleeps while host work is pending, independently of
     // guest timer deadlines. Reuse the indexed readiness/polling state.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
-    next_host_event_poll_deadline();
+    next_host_event_poll_deadline(bool use_poll_interest = false);
     [[nodiscard]] std::uint64_t mach_message_generation() const
     {
         return shared_state_->mach_queue_generation_snapshot();
@@ -640,6 +664,7 @@ public:
     [[nodiscard]] std::optional<std::uint64_t>
     next_display_vsync_deadline() const;
     void set_panel_cadence(std::uint64_t period, std::uint64_t anchor);
+    void set_jit_panel_cadence(std::uint64_t period, std::uint64_t anchor);
     // Owner of the earliest registered pulse, independent of this kernel task.
     [[nodiscard]] std::optional<std::uint32_t> next_display_vsync_process() const;
     [[nodiscard]] std::optional<std::size_t> display_vsync_receiver_processor();
@@ -667,6 +692,19 @@ public:
     // process-local. The boot scheduler calls this for sibling kernels after
     // advancing the shared clock through one representative kernel.
     void service_time_dependent_devices(std::uint64_t deadline);
+    // The serial JIT scheduler shares one snapshot across siblings. A local
+    // timer mutation or a shared publication still takes the full path.
+    void service_jit_sibling_devices(std::uint64_t now, TimerDeadlineSnapshot& shared)
+    {
+        if (shared.generation != shared_state_->kernel_event_generation_snapshot())
+            shared = shared_timer_deadline_snapshot();
+        const auto& local = local_device_timer_deadlines_;
+        if ((shared.deadline && *shared.deadline <= now) ||
+            local_device_timer_generation_ != local_timer_deadline_generation_ ||
+            (local.interval && *local.interval <= now) ||
+            (local.audio && *local.audio <= now))
+            service_time_dependent_devices(now);
+    }
     [[nodiscard]] std::string wait_reason(std::size_t processor) const;
 
 private:
@@ -1056,6 +1094,7 @@ private:
         std::uint32_t object;
         std::uint64_t generation;
     };
+    [[nodiscard]] bool mach_poll_clean_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
         std::uint64_t io_generation) const;
     [[nodiscard]] std::optional<std::uint64_t> pending_hid_sample_deadline() const;
@@ -1524,6 +1563,11 @@ private:
     bool scoped_semaphore_polling_ { };
     std::map<std::size_t, PendingIoPollCache> pending_io_poll_cache_;
     boost::container::flat_set<std::size_t> pending_event_processors_;
+    // Zero forces a poll. Only the serial poller may publish a future deadline.
+    xnu::ipc::ReceiveQueueGeneration::DependencyMask poll_mach_dependencies_;
+    EventPollGate poll_gate_;
+    void poll_candidates_locked(std::vector<std::size_t>& processors,
+        PollMode mode);
     std::uint64_t pending_event_topology_generation_ { 1 };
     std::uint64_t pending_event_poll_topology_generation_ { };
     std::uint64_t pending_event_poll_io_generation_ { };
@@ -1537,6 +1581,8 @@ private:
     bool suppressed_kqueue_read_ {};
     // Negative observations can absorb unrelated IPC while retaining eligible
     // processors for delivery. Other readiness domains retain their own gates.
+    xnu::ipc::ReceiveQueueGeneration::Subscription pending_mach_subscription_;
+    mutable xnu::ipc::ReceiveQueueGeneration::Subscription workqueue_mach_subscription_;
     std::vector<MachPollDependency> pending_event_mach_dependencies_;
     xnu::ipc::ReceiveQueueGeneration::DependencyMask pending_event_mach_dependency_mask_;
     std::vector<std::size_t> pending_event_mach_candidates_;

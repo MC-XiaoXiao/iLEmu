@@ -35,6 +35,7 @@
 #include "foundation/native_tracked_pages.hpp"
 #include "foundation/vm_map.hpp"
 #include "foundation/shared_memory_identity.hpp"
+#include "foundation/shared_immutable_code.hpp"
 
 namespace ilemu {
 class NativeCanonicalArena;
@@ -92,6 +93,17 @@ public:
 
     AddressSpace();
     ~AddressSpace();
+    // Set once before starting execution or compilation.
+    void set_immutable_code_cache(std::shared_ptr<SharedImmutableCodeCache> cache);
+    [[nodiscard]] const SharedImmutableCodeGuard* immutable_guard() const noexcept
+    {
+        return immutable_guard_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool immutable_domain_contains(std::uint32_t pc) const noexcept;
+    [[nodiscard]] bool verify_canonical_immutable_domain();
+    void disable_immutable_execution();
+    [[nodiscard]] bool immutable_debug_disabled() const noexcept { return immutable_debug_disabled_.load(); }
+
     // The native runner checks this fixed image address on session startup.
     void set_native_image_probe_address(std::uint32_t address);
     // A task with a potentially writable alias takes a serial native lease.
@@ -607,7 +619,7 @@ private:
     void grant_parallel_page_locked(std::uint32_t address, bool writing);
     void invalidate_parallel_page_locked(std::uint32_t address);
     void clear_parallel_views_locked();
-    [[nodiscard]] std::uint8_t** parallel_table_locked(bool writing);
+    [[nodiscard]] std::uint8_t** parallel_table_locked(const ParallelAccess* scope, bool writing);
 
     struct Page {
         std::shared_ptr<GuestPageBacking> backing;
@@ -638,6 +650,13 @@ private:
         std::shared_ptr<const FilePageTransform> transform { };
         FileReadAhead read_ahead { };
     };
+    std::shared_ptr<SharedImmutableCodeCache> immutable_cache_;
+    std::unique_ptr<SharedImmutableCodeGuard> guard_storage_;
+    std::atomic<SharedImmutableCodeGuard*> immutable_guard_{};
+    std::atomic<bool> immutable_debug_disabled_{};
+    void observe_immutable_mapping_locked(std::uint32_t address, const FileMapping& mapping,
+        MemoryPermission permissions, const std::shared_ptr<const DyldSharedCache>& generation);
+    void immutable_change_locked(std::uint32_t first, std::uint64_t end, bool exclude = false);
     struct TrackedWriteRange {
         std::uint32_t begin { };
         std::uint64_t end { };
@@ -849,6 +868,13 @@ private:
     // counts avoid clustering the naturally page-aligned address keys.
     tsl::robin_pg_map<std::uint32_t, std::uint64_t>
         exclusive_write_tracked_pages_;
+    // Physical keys are granule aligned. Odd tokens identify a single
+    // serial monitor, including replacements on the very same granule.
+    struct PrivateReservation {
+        std::uint64_t token { }, physical { };
+        std::uint32_t address { };
+    } private_reservation_;
+    std::uint64_t private_sequence_ { };
     // Latest independent guard stamp per private granule. Retiring a stale
     // monitor must not remove a newer monitor's guard. Bounded by live slots.
     tsl::robin_pg_map<std::uint32_t, std::uint64_t> exclusive_guard_stamps_;

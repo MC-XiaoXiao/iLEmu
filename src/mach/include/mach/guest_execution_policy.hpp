@@ -23,6 +23,7 @@ struct GuestExecutionBudgetRequest {
     std::optional<std::chrono::nanoseconds> guest_realtime_deadline_delay;
     bool latency_sensitive { };
     std::chrono::steady_clock::time_point now { std::chrono::steady_clock::now() };
+    bool interacting { };
 };
 
 // Core host-execution policy for an XNU-selected guest thread. It chooses only

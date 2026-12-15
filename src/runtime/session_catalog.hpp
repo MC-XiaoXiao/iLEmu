@@ -71,8 +71,9 @@ public:
     CatalogMaintenance(const CatalogMaintenance&) = delete;
     CatalogMaintenance& operator=(const CatalogMaintenance&) = delete;
 
-    void poll(CompatibilityKernel& kernel, bool refresh_when_idle,
-        bool allow_schedule = true);
+    enum class PollMode { Boundary, Quiet, Interactive, Drain };
+    void poll(CompatibilityKernel& kernel, bool idle,
+        PollMode mode = PollMode::Boundary);
     void publish_stable(CompatibilityKernel& kernel);
     void report_watch_stats() const;
     void report_refresh_stats() const;
@@ -98,8 +99,7 @@ private:
         std::optional<ExecutableCatalogKnownIdentity> known_identity =
             std::nullopt);
     void accept_completion();
-    [[nodiscard]] bool collect_mutations(
-        CompatibilityKernel& kernel, bool refresh_when_idle);
+    [[nodiscard]] bool collect_mutations(CompatibilityKernel& kernel);
     void schedule();
 
     SessionCatalog& catalog_;
@@ -111,6 +111,8 @@ private:
     HostFileWatcher watcher_;
     bool registration_reported_ { };
     bool refresh_pending_ { };
+    bool structural_pending_ { };
+    std::optional<HostResourceController::Clock::time_point> refresh_deadline_;
     std::set<std::filesystem::path> refresh_paths_;
     std::map<std::filesystem::path, ExecutableCatalogKnownIdentity>
         refresh_identities_;

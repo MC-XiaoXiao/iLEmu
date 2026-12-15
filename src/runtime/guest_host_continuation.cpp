@@ -5,10 +5,15 @@
 #include "graphics/gles_program_renderer.hpp"
 #include "kernel/kernel.hpp"
 
+#include <algorithm>
+
 namespace ilemu {
 
 bool GuestHostContinuation::eligible() const
 {
+    if (Cpu::serial_input && Cpu::serial_input->signal->generation() !=
+            Cpu::serial_input->observed)
+        return false;
     const auto info = scheduler_.info(thread_);
     if (!info || info->state != XnuThreadState::Running || !info->last_processor)
         return false;
@@ -36,8 +41,12 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
         // The coordinator admits file completion only with exclusive memory
         // ownership. Input stays detached until this serial CPU turn commits
         // it; an unfinished ticket retains the ordinary kernel wait path.
+        const auto checkpoint = Cpu::serial_input
+            ? std::min(deadline, std::chrono::steady_clock::now() +
+                  std::chrono::microseconds { 500 })
+            : deadline;
         if (result.file_page_fault &&
-            !result.file_page_fault->read->wait_until(deadline))
+            !result.file_page_fault->read->wait_until(checkpoint))
             return false;
         const auto started = std::chrono::steady_clock::now();
         bool completed;
@@ -64,7 +73,9 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
             if (eligible() && std::chrono::steady_clock::now() < deadline)
                 return true;
             result.reason = Dynarmic::HaltReason::UserDefined2;
-            result.host_yielded = std::chrono::steady_clock::now() >= deadline;
+            result.host_yielded = std::chrono::steady_clock::now() >= deadline ||
+                (Cpu::serial_input && Cpu::serial_input->signal->generation() !=
+                    Cpu::serial_input->observed);
             return false;
         }
         if (!kernel_.thread_awaits_host(thread_.thread) || !eligible())
@@ -73,7 +84,7 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
         if (GlesCopyAssist::pending())
             continue;
         const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            deadline - std::chrono::steady_clock::now());
+            checkpoint - std::chrono::steady_clock::now());
         if (remaining > std::chrono::nanoseconds::zero())
             wait_gles_host_activity(observed, remaining);
     }

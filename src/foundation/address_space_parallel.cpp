@@ -111,9 +111,8 @@ void AddressSpace::leave_parallel_access()
     scope->enabled_ = false;
 }
 
-std::uint8_t** AddressSpace::parallel_table_locked(bool writing)
+std::uint8_t** AddressSpace::parallel_table_locked(const ParallelAccess* scope, bool writing)
 {
-    const auto* scope = parallel_scope();
     if (!scope || !scope->enabled_)
         return nullptr;
     auto& view = *scope->view_;

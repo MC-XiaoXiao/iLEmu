@@ -45,6 +45,7 @@ class Block;
 namespace ilemu {
 
 class JitNativeCache;
+struct SharedImmutableCodeCache;
 
 enum class JitHostIsa : std::uint8_t {
     Unknown,
@@ -782,6 +783,7 @@ private:
 // supplies context identity and writable link cells for immutable artifacts.
 class ExecutionContext {
 public:
+    std::shared_ptr<SharedImmutableCodeCache> immutable_code_cache;
     ExecutionContext();
     explicit ExecutionContext(std::uint32_t process_id);
     ~ExecutionContext();

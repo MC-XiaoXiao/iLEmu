@@ -624,6 +624,18 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
             performance_counters().record_display_vsync_coalesced();
         }
         registration.next_deadline = frame_time + period;
+        if (state.jit_panel_phase) {
+            // Keep the delivered edge immutable. Slew the following interval
+            // toward the nearest observed edge within the accepted panel
+            // range. Identical frame times always produce identical deadlines.
+            const auto forward = (*state.jit_panel_phase + period - frame_time % period) % period;
+            const auto interval = forward <= period / 2
+                ? std::min<std::uint64_t>(17'200'000, period + forward)
+                : std::max<std::uint64_t>(16'000'000, forward);
+            if (frame_time + interval > deadline)
+                registration.next_deadline = frame_time + interval;
+            state.display_anchor_ns = *registration.next_deadline;
+        }
         index_vsync_deadline_locked(state, connection_object);
     }
     state.note_kernel_event_transition();

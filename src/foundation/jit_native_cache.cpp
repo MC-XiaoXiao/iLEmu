@@ -19,6 +19,7 @@
 #include <list>
 #include <lz4.h>
 #include <mutex>
+#include <shared_mutex>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -40,6 +41,7 @@ using Tag = std::array<std::byte, 32>;
 using Authenticate = std::optional<Tag> (*)(std::span<const std::byte>);
 constexpr std::size_t maximum_pack_bytes = 128U * 1024U * 1024U;
 constexpr std::uint64_t maximum_directory_bytes = 384ULL * 1024ULL * 1024ULL;
+constexpr std::size_t maximum_index_bytes = 16U * 1024U * 1024U;
 constexpr std::size_t maximum_queue_bytes = 16U * 1024U * 1024U;
 constexpr std::size_t maximum_record_bytes = 512U * 1024U;
 constexpr std::size_t group_target_bytes = 128U * 1024U;
@@ -221,15 +223,27 @@ struct JitNativeCache::Impl {
         bool rejected{};
     };
     struct IndexedRecord { std::size_t hash; Record record; };
-    struct Group { std::size_t offset, bytes, expanded; };
+    struct Group { std::uint32_t offset, bytes, expanded; Tag hash; };
+    // This fixed-width format excludes padding, pointers and transient rejection state.
+    using IndexEntry = std::array<std::uint32_t, 5>;
+    static_assert(sizeof(Group) == 44 && sizeof(IndexEntry) == 20);
+    static bool before(const IndexedRecord& a, const IndexedRecord& b) {
+        if (a.hash != b.hash) return a.hash < b.hash;
+        if (a.record.group != b.record.group) return a.record.group > b.record.group;
+        return a.record.offset > b.record.offset;
+    }
     struct CachedGroup { std::shared_ptr<const Bytes> bytes; std::list<std::size_t>::iterator position; };
     struct Pending { std::shared_ptr<const BlockArtifact> artifact; std::size_t charge; };
     Fd directory, ownership, reservation, pack;
-    std::string pack_name, commit_name;
+    std::string pack_name, commit_name, index_name, index_temp_name;
     ContentIdentity namespace_id;
     Authenticate authenticate;
     std::size_t quota, group_budget, logical_limit, written{}, committed{}, record_count{}, queue_bytes{}, logical_bytes{};
-    Bytes authenticated_bytes;
+    std::size_t disk_limit{};
+    std::optional<Tag> unseeded_digest;
+    // Writer-only additions. Readers never see uncommitted data or moving vectors.
+    std::vector<Group> additions;
+    std::vector<IndexedRecord> new_records;
     std::vector<Group> groups;
     std::unordered_map<std::size_t, CachedGroup> expanded_groups;
     std::list<std::size_t> group_lru;
@@ -237,6 +251,11 @@ struct JitNativeCache::Impl {
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest{EVP_MD_CTX_new(), &EVP_MD_CTX_free};
     std::mutex mutex;
     std::mutex retirement_mutex;
+    std::shared_mutex pack_readers;
+    std::atomic<bool> retiring{};
+    std::mutex publication_mutex;
+    bool invalidated{};
+    std::unordered_set<std::size_t> quarantined;
     std::condition_variable condition;
     // Loaded metadata never moves after initialization. Hash collisions are
     // resolved against the full key in the authenticated, expanded record.
@@ -261,10 +280,14 @@ struct JitNativeCache::Impl {
     Impl(const std::filesystem::path& path, Authenticate service,
         const std::filesystem::path& hint, std::size_t limit, std::size_t resident_budget)
         : authenticate{service}, quota{std::min(limit ? limit : maximum_pack_bytes, maximum_pack_bytes)},
-          group_budget{resident_budget ? std::clamp(resident_budget / 8U, std::size_t{1024U * 1024U}, std::size_t{16U * 1024U * 1024U}) : 16U * 1024U * 1024U},
+          group_budget{resident_budget ? std::clamp(resident_budget / 4U, std::size_t{8U * 1024U * 1024U}, std::size_t{32U * 1024U * 1024U}) : 32U * 1024U * 1024U},
           logical_limit{} {
         if (resident_budget && resident_budget < maximum_pack_bytes / 2U)
             quota = std::min(quota, std::max(std::size_t{16U * 1024U * 1024U}, resident_budget * 2U));
+        disk_limit = std::min<std::size_t>(
+            static_cast<std::size_t>(maximum_directory_bytes - 80U),
+            quota + maximum_index_bytes);
+        if (limit) disk_limit = std::min(disk_limit, limit);
         logical_limit = std::min(maximum_logical_bytes, quota * 4U);
         if (!digest || quota < maximum_record_bytes || header().empty()) throw std::runtime_error{"native cache quota or backend"};
         // The platform supplies an existing private parent. Android's cache
@@ -284,6 +307,8 @@ struct JitNativeCache::Impl {
         namespace_id = sha256(std::as_bytes(std::span{namespace_text.data(), namespace_text.size()}));
         pack_name = "native-" + namespace_id.hex() + ".pack";
         commit_name = "native-" + namespace_id.hex() + ".commit";
+        index_name = pack_name + ".idx";
+        index_temp_name = index_name + ".tmp";
         const auto ownership_name = "native-" + namespace_id.hex() + ".lock";
         ownership.value = ::openat(directory.value, ownership_name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (!private_file(ownership.value) || ::flock(ownership.value, LOCK_EX | LOCK_NB) != 0)
@@ -295,19 +320,20 @@ struct JitNativeCache::Impl {
         if (!private_file(pack.value) || ::flock(pack.value, LOCK_EX | LOCK_NB) != 0) throw std::runtime_error{"native cache file"};
         reserve_directory_quota();
         if (!load()) {
-            authenticated_bytes = header();
+            const auto& initial = header();
+            written = initial.size();
+            ::unlinkat(directory.value, index_name.c_str(), 0);
             records.clear(); groups.clear(); record_count = 0; logical_bytes = 0;
-            if (::ftruncate(pack.value, 0) != 0 || !write_at(pack.value, authenticated_bytes)) throw std::runtime_error{"native cache initialize"};
+            if (::ftruncate(pack.value, 0) != 0 || !write_at(pack.value, initial)) throw std::runtime_error{"native cache initialize"};
             ::unlinkat(directory.value, commit_name.c_str(), 0);
             if (EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1 ||
-                EVP_DigestUpdate(digest.get(), authenticated_bytes.data(), authenticated_bytes.size()) != 1)
+                EVP_DigestUpdate(digest.get(), initial.data(), initial.size()) != 1)
                 throw std::runtime_error{"native cache digest"};
         }
-        written = committed = authenticated_bytes.size();
+        committed = written;
         if (written + sizeof(JitArtifactKey) + 32U >= quota || record_count >= maximum_records || logical_bytes >= logical_limit)
             writable = false;
-        // Successful load retains the digest of the exact authenticated memory
-        // bytes. Reset seeds only our new header; no path rehashes mutable I/O.
+        // Only a verified commit can authorize retaining an existing prefix.
         if (::ftruncate(pack.value, static_cast<off_t>(written)) != 0)
             throw std::runtime_error{"native cache truncate"};
         struct statvfs space{};
@@ -315,7 +341,7 @@ struct JitNativeCache::Impl {
             static_cast<std::uint64_t>(space.f_bavail) * space.f_frsize < 128ULL * 1024ULL * 1024ULL)
             writable = false;
         std::fprintf(stderr, "[jit-native-cache] loaded=%zu authenticated-bytes=%zu logical-bytes=%zu quota-bytes=%zu group-budget=%zu auth-rejected=%llu incompatible=%llu index-bytes=%zu write=%u\n",
-            records.size(), authenticated_bytes.size(), logical_bytes, quota, group_budget,
+            records.size(), written, logical_bytes, quota, group_budget,
             static_cast<unsigned long long>(authentication_failures), static_cast<unsigned long long>(incompatible_packs),
             records.capacity() * sizeof(IndexedRecord) + sizeof(bucket_offsets), writable ? 1U : 0U);
         worker = std::thread{[this] { run(); }};
@@ -339,7 +365,7 @@ struct JitNativeCache::Impl {
         return result;
     }
     void reserve_directory_quota() {
-        const auto other_limit = maximum_directory_bytes - quota - 80U;
+        const auto other_limit = maximum_directory_bytes - disk_limit - 80U;
         struct Candidate { std::string name; std::uint64_t bytes; std::int64_t modified; };
         std::vector<Candidate> candidates;
         std::uint64_t other_bytes{};
@@ -347,14 +373,24 @@ struct JitNativeCache::Impl {
         if (!entries) throw std::runtime_error{"native cache directory scan"};
         while (const auto* entry = ::readdir(entries.get())) {
             const std::string name{entry->d_name};
-            if (name == pack_name || name.size() != 76U || !name.starts_with("native-") || !name.ends_with(".pack") ||
+            if (name.size() < 76U || !name.starts_with("native-") ||
                 !std::all_of(name.begin() + 7, name.begin() + 71, [](char c) {
                     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
                 })) continue;
+            if (name.compare(71, std::string::npos, ".pack.idx.tmp") == 0) {
+                // The directory lease excludes every active index publisher.
+                if (!remove_private_file(directory.value, name))
+                    throw std::runtime_error{"native cache stale index"};
+                continue;
+            }
+            if (name == pack_name || name.size() != 76U || !name.ends_with(".pack")) continue;
             Fd file{::openat(directory.value, name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
             struct stat status{};
             if (!private_file(file.value) || ::fstat(file.value, &status) != 0 || status.st_size < 0) continue;
-            const auto bytes = static_cast<std::uint64_t>(status.st_size) + 80U;
+            auto bytes = static_cast<std::uint64_t>(status.st_size) + 80U;
+            if (::fstatat(directory.value, (name + ".idx").c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISREG(status.st_mode) && status.st_size > 0)
+                bytes += static_cast<std::uint64_t>(status.st_size);
             if (bytes > std::numeric_limits<std::uint64_t>::max() - other_bytes)
                 throw std::runtime_error{"native cache directory quota"};
             other_bytes += bytes;
@@ -370,10 +406,154 @@ struct JitNativeCache::Impl {
             if (::unlinkat(directory.value, candidate.name.c_str(), 0) != 0) continue;
             const auto manifest = candidate.name.substr(0, candidate.name.size() - 5U) + ".commit";
             static_cast<void>(::unlinkat(directory.value, manifest.c_str(), 0));
+            ::unlinkat(directory.value, (candidate.name + ".idx").c_str(), 0);
+            ::unlinkat(directory.value, (candidate.name + ".idx.tmp").c_str(), 0);
             other_bytes -= candidate.bytes;
         }
         if (other_bytes > other_limit)
             throw std::runtime_error{"native cache directory full"};
+    }
+    Bytes index_message(std::size_t length, const Tag& hash, std::span<const std::byte> payload) const {
+        auto result = message(length, hash);
+        append(result, "/index/v1");
+        append(result, sha256(header()).digest);
+        append(result, sha256(payload).digest);
+        return result;
+    }
+    bool load_index(std::size_t length, const Tag& hash) {
+        Fd file{::openat(directory.value, index_name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+        struct stat status{};
+        if (!private_file(file.value) || ::fstat(file.value, &status) != 0 || status.st_size < 40 ||
+            static_cast<std::size_t>(status.st_size) > std::min(maximum_index_bytes, disk_limit - length))
+            return false;
+        Bytes data(static_cast<std::size_t>(status.st_size));
+        if (!read_at(file.value, data)) return false;
+        const auto payload = std::span{data}.first(data.size() - sizeof(Tag));
+        const auto tag = authenticate(index_message(length, hash, payload));
+        if (!tag || CRYPTO_memcmp(tag->data(), data.data() + payload.size(), tag->size())) return false;
+        Reader input{payload};
+        std::uint64_t ng{}, nr{};
+        if (!input.integer(ng, 4) || !input.integer(nr, 4) || ng > nr || nr > maximum_records ||
+            input.bytes.size() != ng * sizeof(Group) + nr * sizeof(IndexEntry)) return false;
+        std::vector<Group> sources(static_cast<std::size_t>(ng));
+        if (!input.take(std::as_writable_bytes(std::span{sources}))) return false;
+        std::size_t position = header().size(), logical{};
+        for (const auto& g : sources) {
+            if (g.offset != position + 8U || g.offset > length || !g.bytes || g.bytes > length - g.offset ||
+                g.bytes > static_cast<unsigned>(LZ4_compressBound(static_cast<int>(maximum_group_bytes))) ||
+                !g.expanded || g.expanded > maximum_group_bytes || g.expanded > logical_limit - logical) return false;
+            logical += g.expanded;
+            position = g.offset + g.bytes;
+        }
+        if (position != length) return false;
+        std::vector<IndexedRecord> entries;
+        entries.reserve(static_cast<std::size_t>(nr));
+        for (std::size_t i = 0; i < nr; ++i) {
+            IndexEntry e{};
+            if (!input.object(e) || e[2] >= ng || e[3] < 4 || e[3] > sources[e[2]].expanded ||
+                !e[4] || e[4] > maximum_record_bytes || e[4] > sources[e[2]].expanded - e[3]) return false;
+            const auto key = static_cast<std::size_t>((std::uint64_t{e[1]} << 32U) | e[0]);
+            entries.push_back({key, {e[2], e[3], e[4], false}});
+        }
+        if (!std::is_sorted(entries.begin(), entries.end(), before)) return false;
+        groups.swap(sources);
+        records.swap(entries);
+        logical_bytes = logical;
+        record_count = records.size();
+        return true;
+    }
+    // Until rename both sidecars occupy space. Charge the old file's actual
+    // allocation (including preallocation) and round up the temporary file.
+    bool index_space_available(std::size_t pack_bytes, std::size_t temporary_bytes) const {
+        if (pack_bytes > disk_limit || temporary_bytes > maximum_index_bytes)
+            return false;
+        auto remaining = disk_limit - pack_bytes;
+        struct stat status{};
+        if (::fstatat(directory.value, index_name.c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISREG(status.st_mode) || status.st_blocks < 0 ||
+                static_cast<std::uint64_t>(status.st_blocks) > remaining / 512U)
+                return false;
+            remaining -= static_cast<std::size_t>(status.st_blocks) * 512U;
+        } else if (errno != ENOENT) {
+            return false;
+        }
+        if (!temporary_bytes)
+            return true;
+        if (::fstat(directory.value, &status) != 0 || status.st_blksize <= 0)
+            return false;
+        const auto block = static_cast<std::size_t>(status.st_blksize);
+        return (temporary_bytes - 1U) / block < remaining / block;
+    }
+    void save_index(const Tag& hash) {
+        const auto count = groups.size() + additions.size();
+        const auto size = 40U + count * sizeof(Group) + record_count * sizeof(IndexEntry);
+        if (!index_space_available(written, size)) {
+            // The authenticated pack and commit suffice for a later rebuild.
+            ::unlinkat(directory.value, index_name.c_str(), 0);
+            return;
+        }
+        Bytes data;
+        data.reserve(size);
+        append_u64(data, count, 4);
+        append_u64(data, record_count, 4);
+        append(data, std::as_bytes(std::span{groups}));
+        append(data, std::as_bytes(std::span{additions}));
+        std::sort(new_records.begin(), new_records.end(), before);
+        auto base = records.cbegin();
+        auto extra = new_records.cbegin();
+        while (base != records.cend() || extra != new_records.cend()) {
+            const auto& item = extra == new_records.cend() ||
+                (base != records.cend() && before(*base, *extra)) ? *base++ : *extra++;
+            append_object(data, IndexEntry{static_cast<std::uint32_t>(item.hash),
+                static_cast<std::uint32_t>(std::uint64_t{item.hash} >> 32U),
+                item.record.group, item.record.offset, item.record.bytes});
+        }
+        if (data.size() + sizeof(Tag) != size) return;
+        const auto tag = authenticate(index_message(written, hash, data));
+        if (!tag) return;
+        append(data, *tag);
+        // Namespace and directory leases serialize publishers. An interrupted
+        // publication leaves the v1 commit authoritative and fully recoverable.
+        const auto& temp = index_temp_name;
+        ::unlinkat(directory.value, temp.c_str(), 0);
+        Fd file{::openat(directory.value, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
+        if (!private_file(file.value) || !write_at(file.value, data) || ::fsync(file.value) ||
+            ::renameat(directory.value, temp.c_str(), directory.value, index_name.c_str()))
+            ::unlinkat(directory.value, temp.c_str(), 0);
+    }
+    // Serialize invalidation with publication, independently of worker join.
+    // Once poisoned, no later append can republish this prefix.
+    void invalidate_prefix() {
+        const std::lock_guard lock{publication_mutex};
+        if (invalidated || retiring.load()) return;
+        invalidated = true;
+        ::unlinkat(directory.value, commit_name.c_str(), 0);
+        ::unlinkat(directory.value, index_name.c_str(), 0);
+        static_cast<void>(::fsync(directory.value));
+    }
+    bool seed_writer() {
+        if (!unseeded_digest) return true;
+        // Reconstruct the incremental SHA state only on first append, off the
+        // boot path. Never sign an extension of an unverified mutable prefix.
+        if (EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) return false;
+        Bytes buffer(256U * 1024U);
+        for (std::size_t pos = 0; pos < written;) {
+            const auto part = std::span{buffer}.first(std::min(buffer.size(), written - pos));
+            if (!read_at(pack.value, part, pos) || EVP_DigestUpdate(digest.get(), part.data(), part.size()) != 1)
+                return false;
+            pos += part.size();
+        }
+        Tag actual{};
+        if (!finish_digest(digest.get(), actual)) return false;
+        if (CRYPTO_memcmp(actual.data(), unseeded_digest->data(), actual.size())) {
+            invalidate_prefix();
+            // A whole-prefix mismatch cannot identify one bad group. Keep
+            // verified hot snapshots, but retire all further cold reads.
+            retiring.store(true);
+            return false;
+        }
+        unseeded_digest.reset();
+        return true;
     }
     bool load() {
         Fd manifest{::openat(directory.value, commit_name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
@@ -390,16 +570,33 @@ struct JitNativeCache::Impl {
         Tag expected_hash{}, expected_tag{};
         if (!reader.integer(length) || length > quota || length < header().size() ||
             !reader.object(expected_hash) || !reader.object(expected_tag)) return reject();
-        Bytes exact(static_cast<std::size_t>(length));
+        written = static_cast<std::size_t>(length);
+        const auto tag = authenticate(message(written, expected_hash));
+        if (!tag) throw std::runtime_error{"native cache authentication temporarily unavailable"};
+        if (CRYPTO_memcmp(tag->data(), expected_tag.data(), expected_tag.size()) != 0) return reject();
+        Bytes pack_header(header().size());
+        if (::fstat(pack.value, &status) != 0 || status.st_size < static_cast<off_t>(length) ||
+            !read_at(pack.value, pack_header)) return reject();
+        if (pack_header != header()) {
+            ++incompatible_packs;
+            return false;
+        }
+        if (load_index(written, expected_hash)) {
+            unseeded_digest = expected_hash;
+            build_buckets();
+            return true;
+        }
+        // A stale or oversized sidecar cannot count against a new, smaller
+        // budget while the verified prefix is being reindexed.
+        ::unlinkat(directory.value, index_name.c_str(), 0);
+        // Legacy or stale sidecar. Authenticate one immutable snapshot before
+        // deriving any metadata or per-group digests from it.
+        Bytes exact(written);
         if (!read_at(pack.value, exact)) return reject();
         Tag hash{};
         if (EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1 ||
-            EVP_DigestUpdate(digest.get(), exact.data(), exact.size()) != 1 || !finish_digest(digest.get(), hash))
-            return reject();
-        if (CRYPTO_memcmp(hash.data(), expected_hash.data(), hash.size()) != 0) return reject();
-        const auto tag = authenticate(message(exact.size(), hash));
-        if (!tag) throw std::runtime_error{"native cache authentication temporarily unavailable"};
-        if (CRYPTO_memcmp(tag->data(), expected_tag.data(), expected_tag.size()) != 0) return reject();
+            EVP_DigestUpdate(digest.get(), exact.data(), exact.size()) != 1 || !finish_digest(digest.get(), hash) ||
+            CRYPTO_memcmp(hash.data(), expected_hash.data(), hash.size())) return reject();
         const auto expected_header = header();
         if (std::memcmp(exact.data(), expected_header.data(), expected_header.size()) != 0) {
             ++incompatible_packs;
@@ -419,7 +616,8 @@ struct JitNativeCache::Impl {
                     reinterpret_cast<char*>(expanded.data()), static_cast<int>(stored_bytes), static_cast<int>(raw_bytes)) !=
                 static_cast<int>(raw_bytes)) return reject();
             const auto group = groups.size();
-            groups.push_back({offset + 8U, static_cast<std::size_t>(stored_bytes), expanded.size()});
+            groups.push_back({static_cast<std::uint32_t>(offset + 8U), static_cast<std::uint32_t>(stored_bytes),
+                static_cast<std::uint32_t>(expanded.size()), sha256(chunk.bytes.first(static_cast<std::size_t>(stored_bytes))).digest});
             std::size_t item{};
             while (item < expanded.size()) {
                 Reader prefix{std::span{expanded}.subspan(item)};
@@ -435,13 +633,13 @@ struct JitNativeCache::Impl {
             logical_bytes += expanded.size();
             offset += 8U + static_cast<std::size_t>(stored_bytes);
         }
-        std::sort(records.begin(), records.end(), [](const IndexedRecord& left, const IndexedRecord& right) {
-            if (left.hash != right.hash) return left.hash < right.hash;
-            // A later compiler record supersedes an earlier copy of its key.
-            if (left.record.group != right.record.group) return left.record.group > right.record.group;
-            return left.record.offset > right.record.offset;
-        });
+        std::sort(records.begin(), records.end(), before);
         records.shrink_to_fit();
+        build_buckets();
+        save_index(hash);
+        return true;
+    }
+    void build_buckets() {
         // The hash prefix bounds the search without changing collision order.
         std::size_t record = 0;
         for (std::size_t bucket = 0; bucket < bucket_count; ++bucket) {
@@ -450,25 +648,42 @@ struct JitNativeCache::Impl {
                 ++record;
         }
         bucket_offsets.back() = static_cast<std::uint32_t>(record);
-        authenticated_bytes = std::move(exact);
-        return true;
     }
     std::shared_ptr<const Bytes> expanded_group(std::size_t group) {
         Group source{};
         {
             const std::lock_guard lock{mutex};
+            if (quarantined.contains(group)) return {};
             if (const auto found = expanded_groups.find(group); found != expanded_groups.end()) {
                 group_lru.splice(group_lru.end(), group_lru, found->second.position);
                 return found->second.bytes;
             }
-            if (group >= groups.size()) return {};
+            if (group >= groups.size() || retiring.load()) return {};
             source = groups[group];
         }
+        Bytes compressed(source.bytes);
+        {
+            // Serialize descriptor lifetime with discard, never hold the
+            // lookup mutex across disk I/O or decompression.
+            const std::shared_lock reader{pack_readers};
+            if (retiring.load() || pack.value < 0 || !read_at(pack.value, compressed, source.offset)) return {};
+        }
+        const auto actual = sha256(compressed);
+        if (CRYPTO_memcmp(source.hash.data(), actual.digest.data(), source.hash.size())) {
+            {
+                const std::lock_guard lock{mutex};
+                quarantined.insert(group);
+                writable = false;
+            }
+            invalidate_prefix();
+            return {};
+        }
         auto bytes = std::make_shared<Bytes>(source.expanded);
-        if (LZ4_decompress_safe(reinterpret_cast<const char*>(authenticated_bytes.data() + source.offset),
+        if (LZ4_decompress_safe(reinterpret_cast<const char*>(compressed.data()),
                 reinterpret_cast<char*>(bytes->data()), static_cast<int>(source.bytes), static_cast<int>(source.expanded)) !=
             static_cast<int>(source.expanded)) return {};
         const std::lock_guard lock{mutex};
+        if (quarantined.contains(group)) return {};
         ++group_inflations;
         if (const auto found = expanded_groups.find(group); found != expanded_groups.end()) {
             group_lru.splice(group_lru.end(), group_lru, found->second.position);
@@ -505,10 +720,16 @@ struct JitNativeCache::Impl {
             if (file.value < 0 && errno != EEXIST) return false;
         }
         if (!private_file(file.value)) return false;
+        const std::lock_guard publish{publication_mutex};
+        if (invalidated || retiring.load()) {
+            ::unlinkat(directory.value, temporary.c_str(), 0);
+            return false;
+        }
         const bool saved_manifest = write_at(file.value, manifest) && ::fsync(file.value) == 0 &&
             ::renameat(directory.value, temporary.c_str(), directory.value, commit_name.c_str()) == 0;
         if (!saved_manifest) { ::unlinkat(directory.value, temporary.c_str(), 0); return false; }
         static_cast<void>(::fsync(directory.value));
+        save_index(hash);
         committed = written; ++commits; last_commit = std::chrono::steady_clock::now();
         return true;
     }
@@ -552,6 +773,8 @@ struct JitNativeCache::Impl {
                 }
                 if (!bytes.empty()) {
                     Bytes compressed;
+                    const auto old_groups = additions.size();
+                    const auto old_records = new_records.size();
                     for (std::size_t first = 0; first < encoded.size();) {
                         const auto begin = encoded[first].offset - 4U;
                         auto last = first + 1U;
@@ -566,13 +789,28 @@ struct JitNativeCache::Impl {
                             reinterpret_cast<char*>(output.data()), static_cast<int>(count), static_cast<int>(output.size()));
                         if (size <= 0) throw std::runtime_error{"native cache compression"};
                         append_u64(compressed, count, 4); append_u64(compressed, static_cast<unsigned>(size), 4);
-                        append(compressed, std::span{output}.first(static_cast<std::size_t>(size)));
+                        const auto payload = std::span{output}.first(static_cast<std::size_t>(size));
+                        const auto id = static_cast<std::uint32_t>(groups.size() + additions.size());
+                        additions.push_back({static_cast<std::uint32_t>(written + compressed.size()),
+                            static_cast<std::uint32_t>(size), static_cast<std::uint32_t>(count), sha256(payload).digest});
+                        for (auto i = first; i < last; ++i) {
+                            const auto& entry = encoded[i];
+                            new_records.push_back({JitArtifactKeyHash{}(batch[entry.item].artifact->key),
+                                {id, static_cast<std::uint32_t>(entry.offset - begin),
+                                    static_cast<std::uint32_t>(entry.bytes), false}});
+                        }
+                        append(compressed, payload);
                         first = last;
                     }
-                    if (compressed.size() > quota - written) {
+                    // The previous index remains live during append. Admission
+                    // for the optional replacement happens at publication.
+                    if (compressed.size() > quota - written ||
+                        !index_space_available(written + compressed.size(), 0)) {
+                        additions.resize(old_groups);
+                        new_records.resize(old_records);
                         full = true; encoded.clear();
                     } else {
-                        if (!write_at(pack.value, compressed, written) ||
+                        if (!seed_writer() || !write_at(pack.value, compressed, written) ||
                             EVP_DigestUpdate(digest.get(), compressed.data(), compressed.size()) != 1)
                             throw std::runtime_error{"native cache append"};
                         written += compressed.size(); bytes_written += compressed.size(); logical_bytes += bytes.size();
@@ -620,9 +858,9 @@ std::shared_ptr<JitNativeCache> JitNativeCache::open(const std::filesystem::path
         const auto name = hint.lexically_normal().string();
         if (const auto found = config.owners.find(name); found != config.owners.end()) {
             if (auto owner = found->second.lock()) {
-                const auto requested = std::min(quota ? quota : maximum_pack_bytes, maximum_pack_bytes);
+                const auto requested = quota ? quota : maximum_pack_bytes + maximum_index_bytes;
                 lock.unlock();
-                if (owner->impl_->quota > requested && !owner->discard_persistence()) return {};
+                if (owner->impl_->disk_limit > requested && !owner->discard_persistence()) return {};
                 return owner;
             }
         }
@@ -703,6 +941,7 @@ void JitNativeCache::cancel_writeback() noexcept {
 bool JitNativeCache::discard_persistence() noexcept {
     const std::lock_guard retirement{impl_->retirement_mutex};
     if (impl_->persistence_discarded) return true;
+    impl_->retiring.store(true);
     {
         const std::lock_guard lock{impl_->mutex};
         impl_->writable = false; impl_->stopping = true;
@@ -716,10 +955,16 @@ bool JitNativeCache::discard_persistence() noexcept {
             return false;
         }
     }
-    if (impl_->pack.value >= 0) ::close(std::exchange(impl_->pack.value, -1));
+    {
+        const std::unique_lock readers{impl_->pack_readers};
+        if (impl_->pack.value >= 0) ::close(std::exchange(impl_->pack.value, -1));
+    }
+    const std::lock_guard publish{impl_->publication_mutex};
     const bool removed_pack = remove_private_file(impl_->directory.value, impl_->pack_name);
     if (!removed_pack) return false;
     const bool removed_commit = remove_private_file(impl_->directory.value, impl_->commit_name);
+    if (!remove_private_file(impl_->directory.value, impl_->index_name) ||
+        !remove_private_file(impl_->directory.value, impl_->index_temp_name)) return false;
     if (!removed_commit || ::flock(impl_->ownership.value, LOCK_SH | LOCK_NB) != 0) return false;
     if (impl_->reservation.value >= 0) ::close(std::exchange(impl_->reservation.value, -1));
     impl_->persistence_discarded = true;
@@ -752,7 +997,8 @@ std::optional<std::shared_ptr<void>> JitNativeCache::reserve_portable_namespace(
         const bool removed_pack = remove_private_file(directory.value, name + ".pack");
         if (!removed_pack) return {};
         const bool removed_commit = remove_private_file(directory.value, name + ".commit");
-        if (!removed_commit) return {};
+        if (!removed_commit || !remove_private_file(directory.value, name + ".pack.idx") ||
+            !remove_private_file(directory.value, name + ".pack.idx.tmp")) return {};
         static_cast<void>(::fsync(directory.value));
         return std::static_pointer_cast<void>(reservation);
     } catch (...) { return {}; }

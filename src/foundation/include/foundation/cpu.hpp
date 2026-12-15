@@ -24,6 +24,7 @@
 
 #include "foundation/address_space.hpp"
 #include "execution/arm_state.hpp"
+#include "execution/cooperation.hpp"
 #include "execution/factory.hpp"
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/guest_exclusive_address_resolver.hpp"
@@ -154,6 +155,7 @@ struct JitPrecompileMemoryStats {
 
 class JitTranslationProfile;
 class JitArtifactStore;
+struct SharedImmutableCodeCache;
 class JitTieredExecution;
 enum class JitArtifactRetention : std::uint8_t;
 
@@ -220,6 +222,13 @@ public:
     CpuRunResult run_cooperatively(std::uint64_t ticks,
         std::chrono::nanoseconds host_slice_budget,
         std::size_t execution_slot = 0);
+    // Only for a singleton on the frontend control owner, with neither
+    // coordinator completion nor parallel commit signals installed.
+    struct SerialInput {
+        const execution::GuestCooperationSignal* signal;
+        std::uint64_t observed;
+    };
+    inline static thread_local const SerialInput* serial_input { };
     CpuRunResult step(std::size_t execution_slot = 0);
     void reset();
     void clear_cache();
@@ -371,6 +380,7 @@ public:
     }
     [[nodiscard]] std::optional<std::size_t> add_cpu();
     void set_process_id(std::uint32_t process_id);
+    void set_immutable_code_cache(std::shared_ptr<SharedImmutableCodeCache> cache);
     void set_jit_code_cache_size(std::size_t bytes);
     void set_tiered_execution(std::shared_ptr<JitTieredExecution> service);
     // Select an independent backend before the first Guest run. Slots retain

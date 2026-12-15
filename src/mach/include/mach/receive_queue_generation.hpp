@@ -10,6 +10,9 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
 
 namespace ilemu::xnu::ipc {
 
@@ -21,6 +24,39 @@ class ReceiveQueueGeneration {
 public:
     static constexpr std::size_t bucket_count = 1024;
     using DependencyMask = std::bitset<bucket_count>;
+    // A task can receive through multiple names and port sets. Subscribe
+    // its negative readiness snapshot to the actual observed IPC objects.
+    // Only the IPC writer lock modifies the reverse index. The task can
+    // retire its subscription independently, even during process teardown.
+    struct Subscription {
+        DependencyMask mask;
+        std::shared_ptr<std::atomic_uint64_t> dirty;
+        const ReceiveQueueGeneration* source { };
+    };
+
+    void subscribe(Subscription& task, const DependencyMask& mask)
+    {
+        // Seed at publication time: any enqueue between the caller's earlier
+        // observation and registration forces validation on the next pass.
+        auto dirty = std::make_shared<std::atomic_uint64_t>(snapshot());
+        for (std::size_t index = 0; index < bucket_count; ++index) {
+            if (!mask.test(index))
+                continue;
+            auto& listeners = subscribers_[index];
+            std::erase_if(listeners, [](const auto& item) { return item.expired(); });
+            listeners.emplace_back(dirty);
+        }
+        task = { mask, std::move(dirty), this };
+    }
+
+    [[nodiscard]] bool dirty_since(const Subscription& task,
+        std::uint64_t observed) const
+    {
+        return task.source != this || !task.dirty ||
+            topology_.load(std::memory_order_acquire) > observed ||
+            task.dirty->load(std::memory_order_acquire) > observed;
+    }
+
     void note_enqueue(std::uint32_t object)
     {
         const auto next = global_.load(std::memory_order_relaxed) + 1U;
@@ -30,6 +66,10 @@ public:
         changes_[next % journal_size].store(
             (next << bucket_bits) | changed_bucket, std::memory_order_release);
         objects_[changed_bucket].store(next, std::memory_order_release);
+        for (auto& listener : subscribers_[changed_bucket]) {
+            if (auto dirty = listener.lock())
+                dirty->store(next, std::memory_order_release);
+        }
         // Publish the scoped change before waking outer scheduler caches.
         global_.store(next, std::memory_order_release);
     }
@@ -98,6 +138,8 @@ private:
         return (object ^ (object >> 8U) ^ (object >> 18U)) & (bucket_count - 1U);
     }
 
+    std::array<std::vector<std::weak_ptr<std::atomic_uint64_t>>, bucket_count>
+        subscribers_;
     std::atomic_uint64_t global_ { 1 };
     std::atomic_uint64_t topology_ { 1 };
     std::array<std::atomic_uint64_t, bucket_count> objects_ { };

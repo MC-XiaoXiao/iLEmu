@@ -45,6 +45,7 @@ struct GuestDispatchObservation {
     bool realtime_work_pending { };
     bool realtime_inflight { };
     bool realtime_lease_active { };
+    bool boost_ui { };
 };
 
 enum class GuestDispatchReason : std::uint8_t {
@@ -105,7 +106,7 @@ private:
     std::vector<std::vector<PreferenceTurn>> preference_turns_;
     [[nodiscard]] GuestDispatchDecision decide_interactive_process(
         const XnuScheduler& scheduler, std::uint32_t process,
-        GuestDispatchReason reason);
+        GuestDispatchReason reason, bool boost_ui = false);
 
     static constexpr std::size_t preferred_process_burst_limit = 3U;
 
@@ -123,6 +124,7 @@ private:
     std::size_t preferred_process_burst_ { };
     std::size_t input_target_burst_ { };
     std::size_t frame_dependency_burst_ { };
+    std::size_t ui_dispatches_ { };
     std::size_t native_bypasses_ { };
     std::size_t native_fifo_bypasses_ { };
 };

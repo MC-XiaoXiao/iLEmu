@@ -4,6 +4,7 @@
 #pragma once
 
 #include "debug/control_channel.hpp"
+#include "runtime/physical_input.hpp"
 #include "graphics/display.hpp"
 #include "graphics/display_presenter.hpp"
 #include <algorithm>
@@ -50,6 +51,7 @@ class HostEventOwner {
         std::uint64_t guest_wait_generation { };
         std::chrono::steady_clock::time_point guest_wait_deadline;
 
+        PhysicalInput physical_input;
         std::vector<TextInput> text;
         std::vector<TouchInput> touch;
         std::vector<SystemButtonInput> buttons;
@@ -275,6 +277,8 @@ class HostEventOwner {
                 state_->display_wait_unflushed = false;
                 if (resumed)
                     state_->guest_changed.notify_all();
+                if (changed)
+                    state_->physical_input.publish();
                 changed |= state_->running != running;
                 state_->running = running;
                 if (!running)
@@ -339,7 +343,7 @@ class HostEventOwner {
             std::lock_guard lock { state_->mutex };
             return state_->closed;
         }
-        void collect()
+        bool collect()
         {
             auto commands = real_->poll();
             const auto closed = real_->closed();
@@ -354,15 +358,20 @@ class HostEventOwner {
             }
             if (changed)
                 state_->guest_changed.notify_all();
+            return changed;
         }
     };
     std::shared_ptr<State> state_ { std::make_shared<State>() };
 
 public:
     bool stop_requested() const noexcept { return state_->stopping.load(); }
-    // The control pipe and window are independent wait sources. Wake the
-    // owner to collect newly queued input before notifying the guest.
-    void notify_display_input() { state_->wake_owner(); }
+    // Interrupt current execution at admission. Collection publishes again
+    // under the mailbox lock if the control thread beat the owner to the drain.
+    void notify_display_input()
+    {
+        state_->physical_input.publish();
+        state_->wake_owner();
+    }
     std::unique_ptr<DisplayPresenter> wrap_display(std::unique_ptr<DisplayPresenter> real)
     {
         return std::make_unique<Display>(state_, std::move(real));
@@ -389,9 +398,11 @@ public:
             state_->ui_error = { };
             state_->active.store(true);
         }
+        name_runtime_thread("ilemu-events");
         std::thread guest;
         try {
             guest = std::thread([&, state = state_] {
+                PhysicalInput::current = &state->physical_input;
                 std::exception_ptr error;
                 try {
                     control(true);
@@ -413,6 +424,7 @@ public:
         bool external_stop_forwarded { };
         constexpr auto service_period = std::chrono::milliseconds { 1 };
         auto service_deadline = std::chrono::steady_clock::now();
+        auto control_deadline = service_deadline;
         for (;;) {
             std::deque<std::function<void()>> tasks;
             std::uint64_t observed;
@@ -437,8 +449,11 @@ public:
                     }
                     if (state_->display)
                         state_->display->collect();
-                    if (state_->control)
-                        state_->control->collect();
+                    if (state_->control && std::chrono::steady_clock::now() >= control_deadline) {
+                        const bool busy = state_->control->collect();
+                        control_deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds { busy ? 1 : 12 };
+                    }
                 } catch (...) {
                     {
                         std::lock_guard lock { state_->mutex };
@@ -467,6 +482,7 @@ public:
                 deadline = state_->guest_wait_deadline;
                 const auto fallback_deadline = now + std::chrono::milliseconds { 4 };
                 if (state_->native_control && !state_->closed) {
+                    deadline = std::min(deadline, control_deadline);
                     // SDL and FIFO are separate physical sources. Keep their
                     // original bounded mixed-source probe even for an
                     // unbounded Guest deadline; neither wake hides the other.
@@ -507,6 +523,8 @@ public:
                 state_->stopping.store(true);
                 state_->wake_guest();
             }
+            if (native_wait == NativeWait::Control)
+                control_deadline = std::chrono::steady_clock::now();
             lock.lock();
             state_->owner_wait = NativeWait::None;
 

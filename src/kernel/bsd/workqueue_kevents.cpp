@@ -284,10 +284,10 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
     auto& cached = workqueue_mach_poll_cache_;
     if (cached && cached->registrations == registrations.data() &&
         cached->registration_count == registrations.size() &&
-        !shared_state_->mach_queue_generation.changed_since(
-            cached->generation, cached->dependencies, cached->mach_count)) {
+        !shared_state_->mach_queue_generation.dirty_since(
+            workqueue_mach_subscription_, cached->generation)) {
         // Non-Mach sources retain their readiness, deadline and bucket checks.
-        // The captured generation precedes the journal query so a racing
+        // The captured generation precedes the dirty check so a racing
         // publication remains visible to the next poll.
         cached->generation = generation;
         diagnostics.mach_batch();
@@ -337,6 +337,12 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         }
         candidate.other_indices.push_back(static_cast<std::size_t>(
             &registration - registrations.data()));
+    }
+    auto& queues = shared_state_->mach_queue_generation;
+    if (workqueue_mach_subscription_.source != &queues ||
+        workqueue_mach_subscription_.mask != candidate.dependencies) {
+        std::lock_guard mach_lock { shared_state_->mach_mutex };
+        queues.subscribe(workqueue_mach_subscription_, candidate.dependencies);
     }
     cached = std::move(candidate);
     return false;

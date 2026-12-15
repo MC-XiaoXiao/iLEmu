@@ -84,6 +84,9 @@ std::chrono::nanoseconds GuestExecutionPolicy::budget(
     if (request.latency_sensitive)
         policy_cap = std::min(policy_cap, latency_budget_);
 
+    if (request.interacting)
+        policy_cap = std::min(policy_cap, std::chrono::nanoseconds { 1'750'000 });
+
     const auto adaptive_target = std::min(throughput_budget_,
         initial_budget_ * static_cast<std::int64_t>(saturation_level + 1U));
     const auto translation_floor = translation_active

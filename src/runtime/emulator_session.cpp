@@ -25,10 +25,13 @@
 #include "runtime_reaper.hpp"
 #include "resource_policy.hpp"
 #include "runtime/live_button_scheduler.hpp"
+#include "runtime/physical_input.hpp"
 #include "runtime/live_touch_scheduler.hpp"
 #include "runtime/realtime_pacer.hpp"
 #if defined(__ANDROID__)
 #include "foundation/android_display_clock.hpp"
+#include <android/choreographer.h>
+#include <android/looper.h>
 #endif
 #include "runtime/session_host.hpp"
 #include "sensor_control.hpp"
@@ -85,6 +88,10 @@
 #include "foundation/host_resource_controller.hpp"
 #include "foundation/jit_tiered_execution.hpp"
 #include "foundation/jit_artifact.hpp"
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include "foundation/shared_immutable_code.hpp"
+#include <dynarmic/interface/A32/a32.h>
+#endif
 #include "foundation/jit_code_cache_governor.hpp"
 #include "foundation/jit_translation_profile.hpp"
 #include "foundation/jit_work_scheduler.hpp"
@@ -116,6 +123,48 @@ namespace ilemu {
 using namespace runtime_detail;
 namespace {
 #if defined(__ANDROID__)
+    // The Activity registers its own source only for native-a32. JIT owns
+    // a separate looper and estimator for the lifetime of this paced session.
+    class JitPanelObserver {
+    public:
+        explicit JitPanelObserver(bool enabled)
+        {
+            if (enabled)
+                thread_ = std::thread { [this] {
+                    if (!ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS))
+                        return;
+                    source_ = AChoreographer_getInstance();
+                    if (!source_)
+                        return;
+                    AChoreographer_postFrameCallback(source_, frame, this);
+                    while (!stop_.load(std::memory_order_acquire))
+                        if (ALooper_pollOnce(50, nullptr, nullptr, nullptr) == ALOOPER_POLL_ERROR)
+                            break;
+                } };
+        }
+        ~JitPanelObserver()
+        {
+            stop_.store(true, std::memory_order_release);
+            if (thread_.joinable())
+                thread_.join();
+        }
+        AndroidDisplayClock clock;
+    private:
+        static void frame(long timestamp, void* context)
+        {
+            auto& self = *static_cast<JitPanelObserver*>(context);
+            if (self.stop_.load(std::memory_order_acquire))
+                return;
+            const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const auto delay = self.clock.observe(timestamp, now);
+            AChoreographer_postFrameCallbackDelayed(self.source_, frame, context, delay);
+        }
+        std::atomic_bool stop_ { };
+        AChoreographer* source_ { };
+        std::thread thread_;
+    };
+
     [[nodiscard]] std::size_t native_session_retention_budget(
         const HostMemoryBudgetSnapshot& memory,
         std::optional<std::size_t> configured_jit_budget,
@@ -132,11 +181,13 @@ namespace {
         // would steadily shrink that same pool. Live pressure remains a veto.
         // Respect a smaller artifact cache configuration without allowing
         // multiplication of a user-supplied size to overflow the cap.
-        auto bytes = std::min<std::uint64_t>(artifact_budget, 128U * mib) * 3U;
+        const auto cap = *limit < 5U * 1024U * mib ? 48U :
+            *limit <= 7U * 1024U * mib ? 128U : 192U;
+        auto bytes = std::min<std::uint64_t>(artifact_budget, cap * mib);
         if (configured_jit_budget)
             bytes = std::min(bytes,
                 static_cast<std::uint64_t>(*configured_jit_budget) / 2U);
-        return bytes < 64U * mib ? 0U
+        return bytes < 16U * mib ? 0U
                                 : static_cast<std::size_t>(bytes / mib * mib);
     }
 #endif
@@ -217,6 +268,7 @@ void EmulatorSession::run()
     if (started_)
         throw std::logic_error { "an emulator session can only run once" };
     started_ = true;
+    name_runtime_thread("ilemu-control");
     const auto& options = options_;
     auto& host = host_;
     auto& output = output_;
@@ -422,13 +474,20 @@ void EmulatorSession::run()
     }
     const auto initial_host_memory = native_a32
         ? HostMemoryBudgetSnapshot { } : host.memory_budget_snapshot();
-    const auto configured_jit_code_cache_size = native_a32 ? 0U
+    auto configured_jit_code_cache_size = native_a32 ? 0U
         : options.jit_cache_bytes
             ? *options.jit_cache_bytes
             : adaptive_jit_code_cache_size(initial_host_memory);
-    const auto jit_cache_budget = native_a32 ? JitCodeCacheBudget { }
+    auto jit_cache_budget = native_a32 ? JitCodeCacheBudget { }
         : jit_code_cache_budget(options.jit_cache_budget_bytes,
             initial_host_memory, device.memory.ram_bytes);
+#if defined(__ANDROID__)
+    constexpr std::size_t android_mib = 1024U * 1024U;
+    const auto host_mib = effective_host_memory_limit(initial_host_memory).value_or(0) / android_mib;
+    const auto live_cap = host_mib < 5120 ? 384U : host_mib <= 7168 ? 576U : 896U;
+    configured_jit_code_cache_size = std::min(configured_jit_code_cache_size, 64U * android_mib);
+    jit_cache_budget.total_bytes = std::min(jit_cache_budget.total_bytes, live_cap * android_mib);
+#endif
     if (!native_a32) {
         output.line("[jit] code-cache-mib=" +
                     std::to_string(configured_jit_code_cache_size / 1024U / 1024U));
@@ -467,9 +526,17 @@ void EmulatorSession::run()
             " total-budget-mib=" +
             std::to_string(jit_cache_budget.total_bytes / bytes_per_mebibyte));
     }
+    static thread_local bool control_owner;
     GuestExecutionCoordinator::CpuTimeSource thread_cpu_time;
     if (!native_a32 && device_time_policy == DeviceTimePolicy::HostMappedInteractive)
-        thread_cpu_time = [&host] { return host.thread_cpu_time_nanoseconds(); };
+        thread_cpu_time = [&host] {
+            static thread_local bool named;
+            if (!named && !control_owner) {
+                name_runtime_thread("ilemu-jit");
+                named = true;
+            }
+            return host.thread_cpu_time_nanoseconds();
+        };
     const auto execution_channel_count = native_a32
         ? NativeProcessRuntime::host_channels(guest_processor_count) : guest_processor_count;
     auto guest_execution_coordinator =
@@ -742,6 +809,15 @@ void EmulatorSession::run()
             " pressure-limited=" +
             std::to_string(jit_code_cache_governor.pressure_limited() ? 1 : 0));
     }
+#if defined(__aarch64__) || defined(_M_ARM64)
+    std::shared_ptr<SharedImmutableCodeCache> immutable_code_cache;
+    if (!native_a32 && !options.executor_factory && !gdb_enabled) {
+        immutable_code_cache = std::make_shared<SharedImmutableCodeCache>();
+        immutable_code_cache->slab = std::make_shared<Dynarmic::A32::NativeCodeSlab>();
+        immutable_code_cache->reservation = jit_code_cache_governor.reserve_immutable(
+            SharedImmutableCodeCache::capacity);
+    }
+#endif
     RuntimeReaper runtime_reaper;
     std::vector<std::unique_ptr<Runtime>> runtimes;
     std::optional<RuntimeJitMemoryAggregate> runtime_jit_memory;
@@ -872,9 +948,13 @@ void EmulatorSession::run()
         JitArtifactLimits jit_artifact_limits;
         jit_artifact_limits.resident_bytes = options.artifact_memory_bytes;
 #if defined(__ANDROID__)
+        const std::size_t artifact_cap = (host_mib < 5120 ? 64U :
+            host_mib <= 7168 ? 128U : 192U) * android_mib;
+        if (!jit_artifact_limits.resident_bytes || jit_artifact_limits.resident_bytes > artifact_cap)
+            jit_artifact_limits.resident_bytes = artifact_cap;
         jit_artifact_limits.native_session_bytes =
             native_session_retention_budget(initial_host_memory,
-                options.jit_cache_budget_bytes, options.artifact_memory_bytes);
+                jit_cache_budget.total_bytes, jit_artifact_limits.resident_bytes);
 #endif
         constexpr auto minimum_artifact_free_bytes =
             std::uintmax_t { 128U } * 1024U * 1024U;
@@ -1430,6 +1510,10 @@ void EmulatorSession::run()
             }
         };
     const auto configure_runtime_executor = [&](Runtime& runtime) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if (immutable_code_cache)
+            runtime.cpus->set_immutable_code_cache(immutable_code_cache);
+#endif
         if (runtime.jit_cache_reservation) {
             runtime.cpus->set_jit_code_cache_size(
                 runtime.jit_cache_reservation->shared_slab_bytes());
@@ -1952,8 +2036,10 @@ void EmulatorSession::run()
             });
         runtime.kernel->set_process_runnable_handler(
             [&scheduler, &runtime_index](std::uint32_t pid, bool runnable) {
-                if (auto* target = runtime_index.find(pid))
+                if (auto* target = runtime_index.find(pid)) {
                     target->task_suspended = !runnable;
+                    target->kernel->invalidate_event_poll();
+                }
                 if (runnable)
                     static_cast<void>(scheduler.resume_process(pid));
                 else
@@ -2009,9 +2095,7 @@ void EmulatorSession::run()
             -> std::optional<std::uint32_t> {
             const auto child_pid = next_pid++;
             auto child = std::make_unique<Runtime>();
-            // A child starts without an externally observed interactive role.
-            // Its full slab mapping remains available regardless; later
-            // lifecycle facts change only retention priority.
+            // Start lean. A fresh interactive image can grow before first execution.
             child->jit_cache_class = JitCodeCacheClass::Background;
             if (!native_a32) {
                 child->jit_cache_reservation = jit_code_cache_governor.reserve(
@@ -2201,7 +2285,10 @@ void EmulatorSession::run()
                     // Install the new image's frozen prediction only after the
                     // old native cache has been cleared. Otherwise the clear
                     // immediately restarts the same complete plan.
+                    const bool system_ui = path.ends_with("/backboardd") ||
+                        path.ends_with("/SpringBoard");
                     apply_jit_runtime_class(*child_runtime,
+                        system_ui ? JitCodeCacheClass::BootCritical :
                         interactive_activation ? JitCodeCacheClass::Foreground
                                                : JitCodeCacheClass::Background);
                     assign_jit_process_profile(*child_runtime, loaded,
@@ -2599,7 +2686,7 @@ void EmulatorSession::run()
             if (runtime->kernel->process().exited)
                 continue;
             if (const auto deadline =
-                    runtime->kernel->next_host_event_poll_deadline()) {
+                    runtime->kernel->next_host_event_poll_deadline(!native_a32)) {
                 if (*deadline <= now)
                     return;
                 delay = std::min(delay,
@@ -2972,11 +3059,26 @@ void EmulatorSession::run()
     auto last_device_service_time =
         initial_runtime->kernel->current_absolute_time();
 #if defined(__ANDROID__)
+    JitPanelObserver jit_panel { !native_a32 && realtime_pacer && options.time_dilation == 1 };
+    auto& panel_clock = native_a32 ? android_display_clock : jit_panel.clock;
     std::uint64_t next_panel_check {};
     std::int64_t last_panel_sample {};
     std::uint64_t last_panel_period {};
     unsigned panel_clock_reports {};
 #endif
+    const auto service_sibling_devices = [&](std::uint64_t now) {
+        CompatibilityKernel::TimerDeadlineSnapshot shared;
+        if (!native_a32)
+            shared = initial_runtime->kernel->shared_timer_deadline_snapshot();
+        for (auto& runtime : runtimes) {
+            if (runtime.get() == initial_runtime || runtime->kernel->process().exited)
+                continue;
+            if (native_a32)
+                runtime->kernel->service_time_dependent_devices(now);
+            else
+                runtime->kernel->service_jit_sibling_devices(now, shared);
+        }
+    };
     const auto synchronize_device_time_to_host = [&]() {
         const PerformanceLatencyScope latency { PerfLatencyKind::RuntimeDeviceService,
             performance_counters().cpu_source_diagnostics_enabled() };
@@ -3004,10 +3106,10 @@ void EmulatorSession::run()
         initial_runtime->kernel->advance_absolute_time(host_time);
         last_device_service_time = host_time;
 #if defined(__ANDROID__)
-        if (native_a32 && options.time_dilation == 1 && host_time >= next_panel_check) {
+        if (options.time_dilation == 1 && host_time >= next_panel_check) {
             next_panel_check = host_time + 40'000'000;
             const auto now = std::chrono::steady_clock::now();
-            const auto observed = android_display_clock.read(
+            const auto observed = panel_clock.read(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     now.time_since_epoch()).count());
             if (observed.frame_ns != last_panel_sample) {
@@ -3018,18 +3120,21 @@ void EmulatorSession::run()
                 // from before session start cannot clamp to the clock epoch.
                 auto edge = std::chrono::steady_clock::time_point {
                     std::chrono::nanoseconds { observed.frame_ns } };
-                if (observed.period_ns) {
+                const bool valid_edge = observed.period_ns || (!native_a32 && observed.frame_ns > 0);
+                if (valid_edge) {
                     const auto step = std::chrono::nanoseconds { period };
                     if (edge < now)
                         edge += step * (1 + (now - edge) / step);
                 }
-                if (observed.period_ns || last_panel_period)
-                    initial_runtime->kernel->set_panel_cadence(period,
-                        observed.period_ns ? realtime_pacer->device_time_at(edge) : 0);
+                const auto anchor = valid_edge ? realtime_pacer->device_time_at(edge) : 0;
+                if (!native_a32)
+                    initial_runtime->kernel->set_jit_panel_cadence(period, anchor);
+                else if (valid_edge || last_panel_period)
+                    initial_runtime->kernel->set_panel_cadence(period, anchor);
                 if ((last_panel_period != observed.period_ns || !panel_clock_reports) &&
                     panel_clock_reports < 6) {
                     ++panel_clock_reports;
-                    output.line("[native-a32] display-clock=" +
+                    output.line(std::string(native_a32 ? "[native-a32] display-clock=" : "[jit] display-clock=") +
                         std::string(observed.period_ns ? "choreographer" :
                             (observed.frame_ns ? "nominal" : "fallback")) +
                         " period-ns=" + std::to_string(period));
@@ -3038,12 +3143,7 @@ void EmulatorSession::run()
             }
         }
 #endif
-        for (auto& runtime : runtimes) {
-            if (runtime.get() != initial_runtime &&
-                !runtime->kernel->process().exited) {
-                runtime->kernel->service_time_dependent_devices(host_time);
-            }
-        }
+        service_sibling_devices(host_time);
     };
     const auto synchronize_scheduler_time = [&]() {
         const auto scheduler_time = duration_to_guest_ticks(
@@ -3189,6 +3289,11 @@ void EmulatorSession::run()
                     &precompile_blocks_by_phase, &precompile_blocks_by_target,
                     &record_precompile_outcomes,
                     jit_work_signal](const HostWorkToken& token) {
+                    static thread_local const bool named = [] {
+                        name_runtime_thread("ilemu-compile");
+                        return true;
+                    }();
+                    static_cast<void>(named);
                     const auto source = JitPrecompileSource::DemandProfile;
                     const auto result = runtime->cpus->precompile_pending(
                         decision.maximum_blocks, decision.budget_nanoseconds,
@@ -3226,6 +3331,7 @@ void EmulatorSession::run()
             }
         }
     };
+    auto next_catalog_poll = std::chrono::steady_clock::now();
     auto last_interactive_host_activity = std::chrono::steady_clock::now();
     std::uint64_t interaction_generation { };
     std::optional<std::uint32_t> input_receiver_process;
@@ -3268,6 +3374,9 @@ void EmulatorSession::run()
     execution_requests.reserve(execution_channel_count);
     std::vector<XnuThreadId> input_receivers;
     std::vector<std::size_t> pending_event_candidates;
+    std::optional<CompatibilityKernel::PollEpoch> previous_poll_epoch;
+    unsigned consecutive_poll_epoch_retries { };
+    std::uint64_t previous_mach_poll { };
     // Retain the type-erased callback as well as the batch buffers. Converting
     // its captured references to std::function on every run allocates a new
     // callback object at each CPU channel handoff.
@@ -3281,7 +3390,15 @@ void EmulatorSession::run()
                 pending_control_commands.push_back(std::move(command));
     };
 
+    std::vector<std::uint32_t> active_ui;
     host.run_guest_control([&](bool independent_event_owner) {
+        control_owner = true;
+        name_runtime_thread("ilemu-control");
+        auto* physical_input = native_a32 ? nullptr : PhysicalInput::current;
+        PhysicalInput::Binding input_binding { physical_input,
+            [execution = guest_execution_coordinator.get()] {
+                execution->notify_host_completion();
+            } };
         // With no frontend to service, a native boot owns the caller for
         // this loop. The control scope restores its affinity on return.
         using ControlMode = execution::ExecutorFactory::ControlMode;
@@ -3314,15 +3431,15 @@ void EmulatorSession::run()
                 performance_counters().cpu_source_diagnostics_enabled() };
             guest_execution_coordinator->poll_host_completions();
         }
+        // Sample before draining the mailbox. Never rebase at dispatch:
+        // publication after the drain must interrupt even an unstarted turn.
+        const auto input_observed = physical_input ? physical_input->generation.generation() : 0U;
         synchronize_device_time_to_host();
         synchronize_scheduler_time();
         serial_phase.detail("host-completions-and-clock");
         observe_transition_stability();
         serial_phase.detail("transition");
         std::optional<XnuThreadId> input_preferred_thread;
-        catalog_maintenance.poll(
-            *initial_runtime->kernel, scheduler.runnable_count() == 0);
-        serial_phase.detail("catalog");
         if (display_presenter && !display_presenter->poll_events()) {
             hard_stop = true;
             break;
@@ -3372,6 +3489,18 @@ void EmulatorSession::run()
             pending_button_input_completion.reset();
         }
         serial_phase.detail("frontend");
+        const auto catalog_now = std::chrono::steady_clock::now();
+        if (catalog_now >= next_catalog_poll) {
+            const bool quiet =
+                (!physical_input || physical_input->generation.generation() == input_observed) &&
+                catalog_now - std::max(last_display_submission,
+                    last_interactive_host_activity) >= std::chrono::seconds { 1 };
+            catalog_maintenance.poll(*initial_runtime->kernel,
+                scheduler.runnable_count() == 0, quiet ? CatalogMaintenance::PollMode::Quiet
+                                                       : CatalogMaintenance::PollMode::Interactive);
+            next_catalog_poll = catalog_now + std::chrono::milliseconds { 16 };
+        }
+        serial_phase.detail("catalog");
         if (live_control && !quit_after_snapshots) {
             auto commands = std::move(pending_control_commands);
             pending_control_commands.clear();
@@ -3813,18 +3942,44 @@ void EmulatorSession::run()
         // A completed syscall can publish a child runtime. Keep the current
         // poll batch fixed and retain heap pointers across vector growth.
         const auto polled_runtime_count = runtimes.size();
+        // Sample once BEFORE service. Never acknowledge an epoch published
+        // during the traversal, including the shared socket commit below.
+        const auto poll_epoch = initial_runtime->kernel->poll_epoch();
+        const bool io_changed = !previous_poll_epoch || previous_poll_epoch->io != poll_epoch.io;
+        const bool hid_changed = !previous_poll_epoch || previous_poll_epoch->hid != poll_epoch.hid;
+        // Registration may add a receiver to a previously uninterested task.
+        // Only these rare topology changes require rebuilding every mask.
+        const bool receivers_changed = !previous_poll_epoch ||
+            previous_poll_epoch->receivers != poll_epoch.receivers;
+        const auto mach_since = std::exchange(previous_mach_poll, polled_mach_generation);
+        previous_poll_epoch = poll_epoch;
+        if (!native_a32)
+            initial_runtime->kernel->service_shared_events();
+        const auto poll_now = initial_runtime->kernel->current_absolute_time();
+        const auto poll_host_now_ns = native_a32 ? 0 :
+            EventPollGate::host_ns(std::chrono::steady_clock::now());
         std::optional<std::pair<XnuThreadId, std::uint64_t>>
             completed_display_graphics;
         for (std::size_t runtime_slot = 0; runtime_slot < polled_runtime_count;
             ++runtime_slot) {
             auto* runtime = runtimes[runtime_slot].get();
+            if (!native_a32 && !receivers_changed &&
+                runtime != display_scanout_owner &&
+                !runtime->kernel->needs_event_poll(poll_now, poll_host_now_ns) &&
+                !(io_changed && runtime->kernel->poll_interested_in_io()) &&
+                !(hid_changed && runtime->kernel->poll_interested_in_hid()) &&
+                (mach_since == polled_mach_generation ||
+                    !runtime->kernel->poll_mach_changed(mach_since)))
+                continue;
             const auto display_vsync_receiver =
                 display_urgent_process && runtime->kernel->process().pid ==
                                               *display_urgent_process
                     ? runtime->kernel->display_vsync_receiver_processor()
                     : std::nullopt;
-            runtime->kernel->pending_event_poll_candidates(
-                pending_event_candidates, runtime_slot == 0);
+            using PollMode = CompatibilityKernel::PollMode;
+            runtime->kernel->pending_event_poll_candidates(pending_event_candidates,
+                !native_a32 ? PollMode::Jit :
+                runtime_slot == 0 ? PollMode::Shared : PollMode::Local);
             for (const auto processor : pending_event_candidates) {
                 if (processor >= runtime->cpus->size() ||
                     !runtime->allocated[processor]) {
@@ -3916,6 +4071,16 @@ void EmulatorSession::run()
         // advancing idle time or running a syscall without its copyout.
         if (initial_runtime->kernel->mach_message_generation() != polled_mach_generation)
             continue;
+        if (!native_a32 && initial_runtime->kernel->poll_epoch() != poll_epoch) {
+            if (consecutive_poll_epoch_retries < 2U) {
+                ++consecutive_poll_epoch_retries;
+                continue;
+            }
+            if (scheduler.runnable_count() == 0)
+                continue;
+            // Keep the sampled epoch so the next pass sees the pending change.
+        }
+        consecutive_poll_epoch_retries = 0;
         if (!native_a32 && realtime_pacer) {
             const auto display_urgent_runnable = [&]() {
                 const auto is_runnable = [&](const auto& thread) {
@@ -4234,11 +4399,18 @@ void EmulatorSession::run()
             if (!frame_dependency_thread && follow_inflight && display.inflight_callback)
                 prefer_runnable(display.inflight_callback->first);
         };
+        const bool interacting = interaction_generation != 0U &&
+            dispatch_now - last_interactive_host_activity < std::chrono::milliseconds { 300 };
+        const bool boost_ui = !native_a32 && darwin_version == DarwinGeneration::Ios6 &&
+            scheduler.runnable_count() > 1U && (interacting ||
+                display_callback_work_active || display_receive_pending ||
+                (observed_display_submissions != 0U &&
+                    dispatch_now - last_display_submission < std::chrono::milliseconds { 100 }));
         // A remote client can receive its own VSync without producing panel
         // pixels. Give the real scanout owner's pending receiver or callback
         // the existing bounded frame dependency turns while it services the
         // panel. Retain the active client's hint when the panel has no work.
-        if (native_a32 && display_scanout_owner &&
+        if ((native_a32 || boost_ui) && display_scanout_owner &&
             display_scanout_owner->kernel->process().pid != active_process &&
             !display_scanout_owner->kernel->process().exited &&
             initial_runtime->kernel->display_powered_on()) {
@@ -4248,6 +4420,19 @@ void EmulatorSession::run()
             if (auto* runtime = runtime_index.find(*active_process))
                 prefer_display_dependency(*runtime, false);
         }
+        active_ui.clear();
+        if (boost_ui) {
+            active_ui = foreground_processes;
+            const auto include = [&](std::optional<std::uint32_t> pid) {
+                if (pid && std::find(active_ui.begin(), active_ui.end(), *pid) == active_ui.end())
+                    active_ui.push_back(*pid);
+            };
+            if (display_scanout_owner)
+                include(display_scanout_owner->kernel->process().pid);
+            include(active_process);
+            if (interacting)
+                include(input_receiver_process);
+        }
         std::optional<XnuThreadId> ipc_dependency_thread;
         if (const auto client =
                 initial_runtime->kernel->foreground_application_process_id()) {
@@ -4256,6 +4441,13 @@ void EmulatorSession::run()
                 ipc_dependency_thread = scheduler.oldest_runnable_thread(
                     std::span<const std::uint32_t> { providers });
             }
+        }
+        if (boost_ui && !ipc_dependency_thread && display_scanout_owner &&
+            scheduler.process_runnable_count(
+                display_scanout_owner->kernel->process().pid) == 0U) {
+            const auto providers = display_scanout_owner->kernel->queued_mach_dependency_providers();
+            ipc_dependency_thread = scheduler.oldest_runnable_thread(
+                std::span<const std::uint32_t> { providers });
         }
         const auto host_continuation = native_a32
             ? std::nullopt : guest_execution_policy.host_continuation(scheduler, dispatch_now);
@@ -4298,7 +4490,7 @@ void EmulatorSession::run()
             .input_receiver_process = input_receiver_process,
             .foreground_transition_process = transition_process,
             .active_process = dispatch_active_process,
-            .foreground_processes = foreground_processes,
+            .foreground_processes = boost_ui ? active_ui : foreground_processes,
             .interaction_generation = interaction_generation,
             .realtime_notification_pending =
                 display_receive_pending || display_callback_pending,
@@ -4306,6 +4498,7 @@ void EmulatorSession::run()
             .realtime_inflight = display_inflight_callback_active,
             .realtime_lease_active = display_urgent_lease_deadline &&
                 dispatch_now < *display_urgent_lease_deadline,
+            .boost_ui = boost_ui,
         };
         const auto dispatch = native_a32 ? GuestDispatchDecision { }
             : guest_dispatch_policy.decide(scheduler, dispatch_observation,
@@ -4333,8 +4526,8 @@ void EmulatorSession::run()
         // receiver. Ownership is refreshed after guest execution and stale
         // identities are harmless because resolution still requires a live
         // matching runtime and a pending VSync receive.
-        guest_execution_coordinator->arm_host_completions(
-            scheduler.host_await_count() != 0);
+        const bool host_awaiting = scheduler.host_await_count() != 0;
+        guest_execution_coordinator->arm_host_completions(host_awaiting);
         if (native_a32) {
             native_process_runtime.admit(scheduler, scheduler_handoff_thread,
                 guest_dispatch_policy, dispatch_observation,
@@ -4568,6 +4761,7 @@ void EmulatorSession::run()
                         (input_preferred_thread &&
                             *input_preferred_thread == scheduled_value.thread),
                     budget_now,
+                    interacting,
                 });
             auto slice = native_a32 ? std::numeric_limits<std::uint64_t>::max()
                 : bounded_execution ? std::min(batch_ticks,
@@ -4648,6 +4842,8 @@ void EmulatorSession::run()
         const auto parallel_guest_batch = prepared_slices.size() > 1U &&
             (native_a32 || serial_lanes == 0 ||
                 (serial_lanes < std::ssize(prepared_slices) && independent_memory()));
+        if (physical_input && parallel_guest_batch)
+            guest_execution_coordinator->arm_host_completions(true);
         if (!native_a32 && parallel_guest_batch) {
             // A nearly exhausted Guest quantum must not leave its lane idle
             // for a full peer quantum before the kernel commit window closes.
@@ -4686,6 +4882,9 @@ void EmulatorSession::run()
             prepared.execution.cpu->set_parallel_memory_allowed(
                 (shared_vm || tiered_execution) &&
                 prepared.runtime->precompile_tasks.empty());
+            // A guest slice can acquire local asynchronous work even if it
+            // returns without parking a syscall or changing a wait set.
+            prepared.runtime->kernel->invalidate_event_poll();
             prepared.execution.cpu->set_svc_dispatch_mode(
                 prepared.deferred_svc ? SvcDispatchMode::Deferred
                                      : SvcDispatchMode::Immediate);
@@ -4808,9 +5007,21 @@ void EmulatorSession::run()
                     }
                 }
                 std::array<GuestExecutionRequest*, 1> request { &execution };
-                if (independent_event_owner)
+                if (independent_event_owner) {
+                    // Preserve the coordinator's own signal whenever armed.
+                    // Its absence permits serial graphics/file continuations.
+                    const Cpu::SerialInput serial_input {
+                        physical_input ? &physical_input->generation : nullptr, input_observed };
+                    struct RestoreInput {
+                        const Cpu::SerialInput* previous { Cpu::serial_input };
+                        ~RestoreInput() { Cpu::serial_input = previous; }
+                    } restore;
+                    if (physical_input && !host_awaiting && execution.continuation)
+                        Cpu::serial_input = &serial_input;
+                    else if (physical_input)
+                        guest_execution_coordinator->arm_host_completions(true);
                     guest_execution_coordinator->run_on_control_owner(execution, service_host);
-                else
+                } else
                     guest_execution_coordinator->run(request, service_host);
             }
         }
@@ -5265,13 +5476,7 @@ void EmulatorSession::run()
                         scheduler_round_ticks));
                 const auto advanced_time =
                     initial_runtime->kernel->current_absolute_time();
-                for (auto& runtime : runtimes) {
-                    if (runtime.get() != initial_runtime &&
-                        !runtime->kernel->process().exited) {
-                        runtime->kernel->service_time_dependent_devices(
-                            advanced_time);
-                    }
-                }
+                service_sibling_devices(advanced_time);
             }
         }
         if (scheduler_round_ticks != 0 || (native_a32 && ran_thread)) {
@@ -5343,6 +5548,11 @@ void EmulatorSession::run()
             }
 #endif
             jit_code_cache_governor.set_pressure_limited(memory_pressured);
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (immutable_code_cache && immutable_code_cache->loaded.load())
+                jit_code_cache_governor.refresh_actual(*immutable_code_cache->reservation,
+                    immutable_code_cache->slab->code_cache_used());
+#endif
             for (const auto& runtime : runtimes) {
                 if (runtime->jit_cache_reservation &&
                     runtime->cpus->has_execution_resources()) {
@@ -5428,18 +5638,16 @@ void EmulatorSession::run()
                     const auto full_retirement =
                         runtime->jit_cache_activity.full_retirement_due(
                             quota_now);
-                    const auto segment_bytes = runtime->task_suspended ? 0U
-                        : runtime->cpus->reclaimable_jit_code_segment_bytes();
+                    const auto segment_bytes = runtime->cpus->reclaimable_jit_code_segment_bytes();
                     const auto segment_only = segment_bytes != 0U;
                     if (!segment_only && !full_retirement)
                         continue;
                     const auto candidate_bytes =
                         segment_only ? segment_bytes : bytes;
-                    // Favor fully suspended tasks, then reclaim an older
-                    // segment while preserving the current working set.
-                    if (std::tuple { runtime->task_suspended, segment_only,
+                    // Exhaust cold segments across all idle tasks first.
+                    if (std::tuple { segment_only, runtime->task_suspended,
                             candidate_bytes } >
-                        std::tuple { victim_suspended, victim_segment_only,
+                        std::tuple { victim_segment_only, victim_suspended,
                             victim_bytes }) {
                         victim = runtime.get();
                         victim_bytes = candidate_bytes;
@@ -5854,13 +6062,7 @@ void EmulatorSession::run()
                     }
                 }
                 initial_runtime->kernel->advance_absolute_time(*next_deadline);
-                for (auto& runtime : runtimes) {
-                    if (runtime.get() != initial_runtime &&
-                        !runtime->kernel->process().exited) {
-                        runtime->kernel->service_time_dependent_devices(
-                            *next_deadline);
-                    }
-                }
+                service_sibling_devices(*next_deadline);
                 continue;
             }
             constexpr auto touch_replay_quiet_period =
@@ -5987,10 +6189,30 @@ void EmulatorSession::run()
     // instead of leaving it permanently ineligible behind a stale deadline.
     host_resources.set_next_deadline(std::nullopt);
     host_resources.wait_idle();
-    catalog_maintenance.poll(*initial_runtime->kernel, true, false);
+    catalog_maintenance.poll(*initial_runtime->kernel, true, CatalogMaintenance::PollMode::Drain);
     catalog_maintenance.publish_stable(*initial_runtime->kernel);
     host_resources.wait_idle();
     report_tiered_statistics();
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (immutable_code_cache) {
+        const auto& slab = *immutable_code_cache->slab;
+        std::fprintf(stderr,
+            "[jit-immutable-slab] used-bytes=%zu hits=%llu imports=%llu sealed=%u"
+            " domain-verified=%llu domain-retry=%llu domain-rejected=%llu"
+            " cert-failed=%llu excluded-pages-marked=%llu active-revoked=%llu excluded-already=%llu\n",
+            static_cast<std::size_t>(slab.code_cache_used()),
+            static_cast<unsigned long long>(slab.immutable_hit_count()),
+            static_cast<unsigned long long>(slab.immutable_import_count()),
+            static_cast<unsigned>(slab.immutable_sealed()),
+            static_cast<unsigned long long>(immutable_code_cache->domain_verified_count.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(immutable_code_cache->domain_retry_count.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(immutable_code_cache->domain_rejected_count.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(immutable_code_cache->cert_failed_count.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(immutable_code_cache->excluded_pages_marked.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(immutable_code_cache->active_revoked_count.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(immutable_code_cache->excluded_already_count.load(std::memory_order_relaxed)));
+    }
+#endif
     if (artifact_compaction_task && artifact_compaction_record &&
         artifact_compaction_record->state() ==
             ArtifactCompactionTaskState::Queued &&

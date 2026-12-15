@@ -291,6 +291,9 @@ public:
         std::uint64_t size) const;
 
     [[nodiscard]] DyldCacheFileRange files() const noexcept;
+    // Resolve only views already supplied by a live parsed generation.
+    [[nodiscard]] static std::shared_ptr<const DyldSharedCache>
+    generation_for_view(const ImmutableFileView& view);
     // Return the retained immutable, demand-paged backing for one cache file.
     // Shared-region mappings use this to avoid reopening and revalidating the
     // same cache member once per mapping entry during process startup.

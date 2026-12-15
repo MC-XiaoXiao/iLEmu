@@ -9,6 +9,7 @@ namespace ilemu {
 void CompatibilityKernel::notify_child_status(const ChildStatus& status)
 {
     using namespace darwin::signal;
+    invalidate_event_poll();
     if (process_.exited)
         return;
     const auto& action = signal_actions_[child];

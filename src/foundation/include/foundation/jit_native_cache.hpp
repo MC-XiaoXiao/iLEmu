@@ -28,16 +28,16 @@ public:
         const std::filesystem::path& namespace_hint, std::size_t quota_bytes,
         std::size_t resident_budget_bytes = 0);
     ~JitNativeCache();
-    // Lookup never performs file I/O or platform authentication. It only
-    // decodes a record from the exact, previously authenticated memory buffer.
+    // A cold group uses pread and SHA-256 over a private snapshot. Lookups
+    // never call the platform signing service.
     [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
         const JitArtifactKey& key) noexcept;
     // Only compiler-produced native artifacts may enter the signing queue.
     void offer(std::shared_ptr<const BlockArtifact> artifact) noexcept;
     void cancel_writeback() noexcept;
     // Persistence-worker operations: retire optional native files before a
-    // portable payload takes the shared disk budget. Authenticated memory
-    // remains valid for concurrent lookups.
+    // portable payload takes the shared disk budget. Cached groups remain
+    // valid. Uncached groups become misses when the descriptor is retired.
     [[nodiscard]] bool discard_persistence() noexcept;
     // An engaged result owns a shared namespace lease until portable writes
     // end; native writers require the exclusive form of the same lease.

@@ -166,12 +166,12 @@ void CatalogMaintenance::accept_completion()
 }
 
 bool CatalogMaintenance::collect_mutations(
-    CompatibilityKernel& kernel, bool refresh_when_idle)
+    CompatibilityKernel& kernel)
 {
     constexpr std::size_t maximum_mutations_per_poll = 128;
     watcher_.poll();
     const auto host_changes = watcher_.publish_stable(host_resources_,
-        *kernel.guest_file_generation_registry(), 64, refresh_when_idle);
+        *kernel.guest_file_generation_registry(), 64, true);
     for (const auto& path : host_changes.changed_paths) {
         if (const auto known = host_changes.stable_identities.find(path);
             known != host_changes.stable_identities.end()) {
@@ -317,6 +317,8 @@ void CatalogMaintenance::schedule()
         },
         std::chrono::milliseconds { 50 });
     if (task_) {
+        refresh_deadline_.reset();
+        structural_pending_ = false;
         ++scheduled_;
     } else {
         ++rejected_;
@@ -335,23 +337,28 @@ void CatalogMaintenance::schedule()
 }
 
 void CatalogMaintenance::poll(
-    CompatibilityKernel& kernel, bool refresh_when_idle, bool allow_schedule)
+    CompatibilityKernel& kernel, bool idle, PollMode mode)
 {
-    if (refresh_when_idle && kernel.display_submitted_frames() != 0U) {
-        watcher_.advance_registration(256);
+    accept_completion();
+    if (mode == PollMode::Drain)
+        return;
+    structural_pending_ |= collect_mutations(kernel);
+    if (mode != PollMode::Boundary && watcher_.registration_pending()) {
+        watcher_.advance_registration(16, std::chrono::microseconds { 100 });
         if (!registration_reported_ && !watcher_.registration_pending()) {
             output_.line("[host-watch] registration=complete watches=" +
                          std::to_string(watcher_.watch_count()));
             registration_reported_ = true;
         }
     }
-    accept_completion();
-    if (!allow_schedule)
+    if (!refresh_pending_ || refresh_paths_.empty())
         return;
-    const auto structural_boundary =
-        collect_mutations(kernel, refresh_when_idle);
-    if (!refresh_pending_ || refresh_paths_.empty() ||
-        (!refresh_when_idle && !structural_boundary))
+    const auto now = HostResourceController::Clock::now();
+    if (!refresh_deadline_)
+        refresh_deadline_ = now + std::chrono::seconds { 5 };
+    // New display submissions and mutations never extend this deadline.
+    if (now < *refresh_deadline_ &&
+        (mode == PollMode::Interactive || (!idle && !structural_pending_)))
         return;
     schedule();
 }

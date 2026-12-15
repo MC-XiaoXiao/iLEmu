@@ -240,6 +240,7 @@ std::optional<bool> CompatibilityKernel::deliver_host_readiness(Cpu& cpu)
     // without changing the processor's membership in the pending wait set.
     note_timer_deadline_transition();
     ++pending_event_topology_generation_;
+    invalidate_event_poll();
     return !has_pending_event_locked(processor);
 }
 

@@ -110,11 +110,33 @@ std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve(
     const auto mapping_count = layout_.mapping_count(processor_count);
     const auto emitter_bytes = mapping_count == 0 ? 0U
         : std::max(shared_slab_cap_ / mapping_count, layout_.minimum_bytes);
-    const auto mapped_bytes = saturating_multiply(emitter_bytes, mapping_count);
+    auto capacity = emitter_bytes;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (layout_.storage == execution::NativeCacheLayout::Storage::Shared) {
+        if (cache_class == JitCodeCacheClass::Background) {
+            capacity = std::min(capacity, std::max(layout_.minimum_bytes,
+                32U * bytes_per_mebibyte));
+        } else {
+            capacity = std::max(capacity, 64U * bytes_per_mebibyte);
+        }
+    }
+#endif
+    const auto mapped_bytes = saturating_multiply(capacity, mapping_count);
     auto reservation = std::shared_ptr<JitCodeCacheReservation> {
-        new JitCodeCacheReservation { *this, emitter_bytes, mapped_bytes, cache_class }
+        new JitCodeCacheReservation { *this, capacity, mapped_bytes, cache_class }
     };
     mapped_bytes_total_ = saturating_add(mapped_bytes_total_, mapped_bytes);
+    return reservation;
+}
+
+std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve_immutable(
+    std::size_t capacity)
+{
+    std::lock_guard lock { mutex_ };
+    auto reservation = std::shared_ptr<JitCodeCacheReservation> {
+        new JitCodeCacheReservation { *this, capacity, capacity, JitCodeCacheClass::BootCritical }
+    };
+    mapped_bytes_total_ = saturating_add(mapped_bytes_total_, capacity);
     return reservation;
 }
 
@@ -125,8 +147,17 @@ std::optional<std::size_t> JitCodeCacheGovernor::reclassify(
     std::lock_guard lock { mutex_ };
     static_cast<void>(slab_can_resize);
     reservation.cache_class_ = cache_class;
-    // Mapping capacity is a backend/host property, not a lifecycle quota.
-    // Returning it lets a not-yet-created emitter apply the same invariant.
+#if defined(__ANDROID__) && defined(__aarch64__)
+    // Only fresh images can grow. Live emitters own immutable mappings.
+    if (slab_can_resize && cache_class != JitCodeCacheClass::Background &&
+        layout_.storage == execution::NativeCacheLayout::Storage::Shared) {
+        const auto foreground_cap = std::max(shared_slab_cap_,
+            64U * bytes_per_mebibyte);
+        mapped_bytes_total_ = saturating_add(mapped_bytes_total_ - reservation.mapped_bytes_,
+            foreground_cap);
+        reservation.mapped_bytes_ = reservation.shared_slab_bytes_ = foreground_cap;
+    }
+#endif
     return reservation.shared_slab_bytes_;
 }
 

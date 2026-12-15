@@ -2216,7 +2216,7 @@ std::size_t JitArtifactKeyHash::operator()(
 // owns active recency/admission; this pool is consulted only after its miss.
 class JitNativeSessionPool {
 public:
-    static constexpr std::size_t maximum_bytes = 384U * 1024U * 1024U;
+    static constexpr std::size_t maximum_bytes = 128U * 1024U * 1024U;
 
     static void begin() noexcept
     {
@@ -2263,7 +2263,7 @@ public:
                 const auto generation = state.generation.load(std::memory_order_acquire);
                 if (state.pool && (budget == 0U || !state.pool->current() ||
                         state.container != container ||
-                        state.pool->retained_bytes() > budget || !state.pool->available())) {
+                        state.pool->budget_ > budget || !state.pool->available())) {
                     retired = std::move(state.pool);
                     lock.unlock();
                     retired->release();
@@ -2676,8 +2676,8 @@ JitArtifactLookup JitArtifactStore::lookup(const JitArtifactKey& key,
         }
 #endif
         if (!allow_disk_payload && native_persistent_cache_) {
-            // Authentication and pack I/O completed at construction. Decode
-            // outside the store lock; the caller still validates every live
+            // Read, authenticate and decode cold groups outside the store
+            // lock. The caller still validates every live
             // Guest dependency before importing the returned native template.
             const auto cache = native_persistent_cache_;
             lock.unlock();
@@ -2967,6 +2967,11 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::find(
 void JitArtifactStore::touch_locked(ArtifactMap::iterator iterator) const
 {
     const auto position = iterator->second.lru_position;
+    const auto end = iterator->second.boot_working_set ? lru_.end() : boot_lru_begin_;
+    // The two newest entries in each partition are already hot.
+    const auto successor = std::next(position);
+    if (successor == end || std::next(successor) == end)
+        return;
     if (iterator->second.boot_working_set) {
         const bool was_first_boot = position == boot_lru_begin_;
         const auto next = std::next(position);
@@ -3110,7 +3115,10 @@ JitArtifactStore::ArtifactMap::iterator JitArtifactStore::promote_retention_lock
     const ResidentKey& resident_key, JitArtifactRetention retention) const
 {
     const auto resident = artifacts_.find(resident_key);
-    if (retention != JitArtifactRetention::BootWorkingSet)
+    if (retention != JitArtifactRetention::BootWorkingSet ||
+        (resident != artifacts_.end() &&
+            (resident->second.boot_working_set || resident->second.artifact->data.native_only()) &&
+            disk_artifacts_.empty() && pending_writebacks_.empty()))
         return resident;
     bool changed = false;
     std::uint64_t membership_generation = 0U;
@@ -3169,6 +3177,9 @@ void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
 {
     if (limits_.resident_bytes == 0U)
         return;
+    // Bound second chances per admission. Each extra probe consumes a
+    // reuse credit and the next probe must free a record.
+    bool rotated = false;
     while (resident_bytes_ >
                limits_.resident_bytes -
                    std::min(limits_.resident_bytes, required_bytes) &&
@@ -3178,9 +3189,10 @@ void JitArtifactStore::evict_until_fit_locked(std::size_t required_bytes) const
         // A successful native import proves reuse across a cache miss. Give
         // that template one more turn before a stream of first translations
         // evicts it; the existing queue and byte budget remain authoritative.
-        if (iterator != artifacts_.end() && iterator->second.native_reused) {
+        if (!rotated && iterator != artifacts_.end() && iterator->second.native_reused) {
+            rotated = true;
             iterator.value().native_reused = false;
-            touch_locked(iterator);
+            lru_.splice(boot_lru_begin_, lru_, victim);
             continue;
         }
         if (victim == boot_lru_begin_) {

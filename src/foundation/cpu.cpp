@@ -613,8 +613,155 @@ namespace {
 
 } // namespace
 
-class JitCallbacks final : public Dynarmic::A32::UserCallbacks {
+class JitCallbacks final : public Dynarmic::A32::UserCallbacks
+#if defined(__aarch64__) || defined(_M_ARM64)
+    , public Dynarmic::A32::ImmutableCodeClient
+#endif
+{
 public:
+#if defined(__aarch64__) || defined(_M_ARM64)
+    bool single_stepping{};
+
+    State ObserveState() const noexcept override
+    {
+        const auto* guard = memory_.immutable_guard();
+        if (!guard)
+            return {};
+        return { !single_stepping && !memory_.immutable_debug_disabled() &&
+                     !guard->revoked.load() && guard->domain->page_count != 0,
+            guard->domain->domain_id, guard->epoch.load() };
+    }
+
+    bool DescriptorEligible(std::uint64_t descriptor) const noexcept override
+    {
+        return !single_stepping && !(descriptor & (1ULL << 33)) &&
+            memory_.immutable_domain_contains(static_cast<std::uint32_t>(descriptor));
+    }
+
+    bool IsValidatedSharedEntryFast(std::uint64_t descriptor) const noexcept override
+    {
+        if (single_stepping || (descriptor & (1ULL << 33)))
+            return false;
+        const auto* guard = memory_.immutable_guard();
+        if (!guard || guard->revoked.load(std::memory_order_acquire) ||
+            !guard->domain_verified.load(std::memory_order_acquire) ||
+            memory_.immutable_debug_disabled())
+            return false;
+        const auto* page = guard->domain->page(static_cast<std::uint32_t>(descriptor));
+        return page && !guard->test(guard->excluded_pages, page->bit) &&
+            !guard->cache.is_globally_excluded(page->bit);
+    }
+
+    bool ValidateSharedEntry(std::uint64_t descriptor) noexcept override
+    {
+        if (IsValidatedSharedEntryFast(descriptor))
+            return true;
+        try {
+            return DescriptorEligible(descriptor) && memory_.verify_canonical_immutable_domain() &&
+                IsValidatedSharedEntryFast(descriptor);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void NoteSharedHit(std::uint64_t) noexcept override {}
+
+    // A page-end Thumb decode may read four bytes. Only an explicit proof
+    // covering both halves can justify importing such a native template.
+    static bool native_entry_covered(std::uint32_t pc, const JitArtifactData& data) noexcept
+    {
+        constexpr auto page_size = AddressSpace::page_size;
+        if ((pc & (page_size - 1U)) <= page_size - 4U)
+            return true;
+        if (data.implicit_native_page_dependency || pc > UINT32_MAX - 3U)
+            return false;
+        unsigned covered = 0;
+        for (const auto& dep : data.code_dependencies) {
+            const auto end = std::uint64_t{dep.address} + dep.size;
+            if (!dep.size || end > (1ULL << 32))
+                return false;
+            for (unsigned i = 0; i < 4; ++i) {
+                if (dep.address <= pc + i && pc + i < end)
+                    covered |= 1U << i;
+            }
+        }
+        return covered == 0xFU;
+    }
+
+    bool CertifyCurrentTemplate(std::uint64_t descriptor) const noexcept override
+    {
+        if (certify_current_template(descriptor))
+            return true;
+        if (const auto* guard = memory_.immutable_guard())
+            guard->cache.cert_failed_count.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    bool certify_current_template(std::uint64_t descriptor) const noexcept
+    {
+        const auto& artifact = native_template_lookup_.artifact;
+        if (!DescriptorEligible(descriptor) || !artifact ||
+            artifact->key.location_descriptor != descriptor)
+            return false;
+        const auto& data = artifact->data;
+        if (!data.native_only() || data.native_template->IsBaseline() ||
+            (!data.implicit_native_page_dependency && data.code_dependencies.empty()))
+            return false;
+        const auto pc = static_cast<std::uint32_t>(descriptor);
+        constexpr auto page_size = AddressSpace::page_size;
+        if (!native_entry_covered(pc, data))
+            return false;
+        try {
+            if (!memory_.verify_canonical_immutable_domain())
+                return false;
+            const auto* guard = memory_.immutable_guard();
+            if (!guard)
+                return false;
+            // Preflight the entire template before reserving any page. Repeat
+            // the walk without allocating a page list on the import path.
+            const auto visit = [&](bool publish) {
+                const auto check_range = [&](std::uint32_t address, std::uint32_t size,
+                                             const ContentIdentity* identity) {
+                    const auto end = std::uint64_t{address} + size;
+                    if (!size || end > (1ULL << 32))
+                        return false;
+                    for (std::uint64_t base = address & ~(page_size - 1U);
+                         base < end; base += page_size) {
+                        const auto* page = guard->domain->page(static_cast<std::uint32_t>(base));
+                        if (!page || guard->test(guard->excluded_pages, page->bit) ||
+                            guard->cache.is_globally_excluded(page->bit))
+                            return false;
+                        // ExecutableIdentityCache hashes the source file digest.
+                        const auto& interval = guard->domain->intervals[page->interval - 1];
+                        if (identity && interval.executable_identity != *identity)
+                            return false;
+                        if (publish && !guard->cache.publish(page->bit))
+                            return false;
+                    }
+                    return true;
+                };
+                if (!check_range(pc, 1, &artifact->key.content_identity))
+                    return false;
+                for (const auto& dep : data.code_dependencies) {
+                    if (!check_range(dep.address, dep.size, &dep.content_identity))
+                        return false;
+                }
+                // NativeCodeTemplateLookup already checked the exact live values.
+                for (const auto& dep : data.constant_dependencies) {
+                    if (!check_range(dep.address, dep.size, nullptr))
+                        return false;
+                }
+                return true;
+            };
+            return visit(false) &&
+                native_template_vm_generation_ == memory_.executable_content_generation() &&
+                visit(true) && IsValidatedSharedEntryFast(descriptor) &&
+                native_template_vm_generation_ == memory_.executable_content_generation();
+        } catch (...) {
+            return false;
+        }
+    }
+#endif
     void set_compilation_mode(JitCompilationMode mode) noexcept
     {
         compilation_mode_ = mode;
@@ -697,7 +844,11 @@ public:
         // instructions on another page terminate the block above.
         performance_counters().record_translation_block();
         translation_code_page_ = page;
-        translation_block_ = (portable_generation_location_ ||
+        // The first Thumb instruction can itself straddle the page. Later
+        // instructions already stop at the boundary above. Never publish a
+        // one-page artifact for a potentially two-page decode.
+        const bool crosses = thumb && address % AddressSpace::page_size == AddressSpace::page_size - 2;
+        translation_block_ = !crosses && (portable_generation_location_ ||
             explicit_artifact_publication_ || native_template_reuse_enabled())
             ? &ir.block
             : nullptr;
@@ -744,7 +895,7 @@ public:
         if (!artifact_store_ || !jit_artifact_producer_fingerprint_available)
             return {};
         try {
-            const auto key = make_artifact_key(location_descriptor);
+            const auto key = make_artifact_key(location_descriptor, ArtifactKeyUse::NativeLookup);
             if (!key)
                 return {};
             if (!native_template_lookup_receipt_)
@@ -757,6 +908,11 @@ public:
                 lookup.artifact->data.native_template->LocationDescriptor() !=
                     location_descriptor)
                 return {};
+#if defined(__aarch64__) || defined(_M_ARM64)
+            if (!native_entry_covered(key->guest_pc, lookup.artifact->data))
+                return {};
+            native_template_vm_generation_ = memory_.executable_content_generation();
+#endif
             if (!dependencies_match(*lookup.artifact)) {
                 // A new VM can name this immutable page before its first code
                 // read makes it resident. Perform only the demand translator's
@@ -1579,6 +1735,9 @@ public:
             return;
         }
         if (owner_->svc_handler_) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            const auto before = ObserveState();
+#endif
             if (GuestExecutionCoordinator::in_execution_channel()) {
                 struct MemoryPause {
                     AddressSpace& memory;
@@ -1590,6 +1749,12 @@ public:
             } else {
                 owner_->svc_handler_(*owner_, immediate);
             }
+#if defined(__aarch64__) || defined(_M_ARM64)
+            const auto after = ObserveState();
+            if (before.enabled != after.enabled || before.domain_id != after.domain_id ||
+                before.process_epoch != after.process_epoch)
+                jit_->HaltExecution(Dynarmic::HaltReason::CacheInvalidation);
+#endif
             // Immediate HLE executes inside Dynarmic's callback and can spend
             // far longer in host wall time than the surrounding Guest block
             // accounts in instruction ticks.  Re-check the existing host-only
@@ -2038,11 +2203,21 @@ private:
         return memory_.executable_backing_identity(address, size, residency);
     }
 
+    enum class ArtifactKeyUse { Lookup, NativeLookup, Capture };
+
     [[nodiscard]] std::optional<JitArtifactKey> make_artifact_key(
-        std::uint64_t location_descriptor, bool full_primary_page = false) const noexcept
+        std::uint64_t location_descriptor, ArtifactKeyUse use = ArtifactKeyUse::Lookup) const noexcept
     {
         try {
             const auto pc = static_cast<std::uint32_t>(location_descriptor);
+            if ((pc & (AddressSpace::page_size - 1U)) > AddressSpace::page_size - 4U) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+                // Native lookup checks explicit coverage before handing off the template.
+                if (use != ArtifactKeyUse::NativeLookup || !DescriptorEligible(location_descriptor))
+#endif
+                    return std::nullopt;
+            }
+            const bool full_primary_page = use == ArtifactKeyUse::Capture;
             const auto backing = executable_backing_identity(
                 full_primary_page ? pc & ~(AddressSpace::page_size - 1U)
                                   : pc & ~std::uint32_t { 3 },
@@ -2107,7 +2282,7 @@ private:
             // A single-page identity has the same digest for the aligned PC
             // word and the full page. Query the complete dependency once here;
             // imports still revalidate the entire live resident page.
-            auto key = make_artifact_key(location_descriptor, true);
+            auto key = make_artifact_key(location_descriptor, ArtifactKeyUse::Capture);
             if (!key)
                 return false;
             JitArtifactData data;
@@ -2280,6 +2455,9 @@ private:
     bool explicit_artifact_publication_ { };
     std::shared_ptr<const Dynarmic::A32::NativeCodeTemplate> produced_native_template_;
     JitArtifactLookup native_template_lookup_;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    std::uint64_t native_template_vm_generation_{};
+#endif
     std::shared_ptr<JitArtifactLookupToken> native_template_lookup_receipt_;
     std::chrono::steady_clock::time_point native_template_import_started_;
     std::optional<std::uint64_t> portable_generation_location_;
@@ -2544,6 +2722,16 @@ public:
             static_cast<std::uint32_t>(execution_slot_),
             single_step ? 1U : ticks };
         const std::unique_lock lock { execution_mutex_ };
+#if defined(__aarch64__) || defined(_M_ARM64)
+        callbacks_->single_stepping = single_step;
+        // dyld can install its first shared region long after this executor
+        // was prepared. Rebind once at a stopped boundary, keeping the
+        // process slab and all of its translations alive.
+        if (jit_ && !immutable_bound_ && !immutable_binding_rejected_ &&
+            execution_context_->immutable_code_cache &&
+            callbacks_->ObserveState().enabled)
+            release_code_cache_locked();
+#endif
         diagnostics.checkpoint(PerfLatencyKind::CpuRunLockWait);
         memory_.synchronize_shared_write_tracking();
         diagnostics.checkpoint(PerfLatencyKind::CpuRunSharedWriteSync);
@@ -2737,6 +2925,26 @@ public:
     {
         return callbacks_->DeferCodeTranslation(state.registers[15]);
     }
+    bool immutable_ready(std::uint64_t descriptor)
+    {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        const auto& cache = execution_context_->immutable_code_cache;
+        if (jit_ ? !immutable_bound_ : immutable_binding_rejected_)
+            return false;
+        if (cache && cache->slab && callbacks_->DescriptorEligible(descriptor)) {
+            Dynarmic::A32::NativeCodeSlab::BlockDescriptor block;
+            const auto& slab = *cache->slab;
+            if (slab.find_block(descriptor, slab.generation_snapshot(), block)) {
+                // Speculative probes never initiate demand I/O.
+                return callbacks_->ValidateSharedEntry(descriptor);
+            }
+        }
+#else
+        static_cast<void>(descriptor);
+#endif
+        return false;
+    }
+
     bool native_ready(const CpuThreadState& state)
     {
         const std::lock_guard lock{execution_mutex_};
@@ -2744,6 +2952,8 @@ public:
             Dynarmic::A32::PSR{state.cpsr}, Dynarmic::A32::FPSCR{state.fpscr}};
         const auto descriptor =
             static_cast<Dynarmic::IR::LocationDescriptor>(location).Value();
+        if (immutable_ready(descriptor))
+            return true;
         if (jit_)
             return jit_->LookupCodeCache(descriptor).present;
         if constexpr (JitBackendCapabilities::shared_native_cache) {
@@ -2766,6 +2976,11 @@ public:
     void release_code_cache()
     {
         const std::lock_guard lock { execution_mutex_ };
+        release_code_cache_locked();
+    }
+
+    void release_code_cache_locked()
+    {
         if (!jit_)
             return;
         clear_exclusive_state();
@@ -2902,6 +3117,8 @@ public:
         memory_.synchronize_shared_write_tracking();
         service_pending_shared_invalidation();
         observe_shared_cache_state();
+        if (target == JitPrecompileTarget::NativeCode && immutable_ready(descriptor))
+            return PrecompileDisposition::SharedSlabHit;
         if (target == JitPrecompileTarget::NativeCode && !execution_demand && !optimize) {
             const auto policy =
                 JitWorkPolicy::native_prediction_policy(code_cache_size_);
@@ -3260,7 +3477,7 @@ private:
         // A live native block needs no optional artifact preparation; Run will
         // still revalidate any invalidation arriving after this stopped probe.
         const auto native = jit_->LookupCodeCache(location);
-        if (native.present)
+        if (native.present || immutable_ready(location))
             return false;
         const auto slab_generation = native.generation;
         if (callbacks_->demand_artifact_staged(location, slab_generation))
@@ -3478,6 +3695,14 @@ private:
         config.maximum_block_instructions =
             jit_compilation_block_limit(callbacks_->compilation_mode());
         config.native_code_slab = execution_context_->native_code_slab();
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if (const auto& cache = execution_context_->immutable_code_cache;
+            cache && callbacks_->ObserveState().enabled) {
+            config.immutable_code_slab = cache->slab.get();
+            config.immutable_code_client = callbacks_.get();
+            config.immutable_code_slab_size = SharedImmutableCodeCache::capacity;
+        }
+#endif
         config.enable_native_code_templates = native_code_versions_ || callbacks_->native_template_reuse_enabled();
         config.callbacks_link = runtime_link_cell_address_;
         if (performance_counters().native_lookup_diagnostics_enabled()) {
@@ -3547,6 +3772,11 @@ private:
                                  ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point { };
         jit_ = std::make_unique<Dynarmic::A32::Jit>(config);
+#if defined(__aarch64__) || defined(_M_ARM64)
+        immutable_bound_ = jit_->ImmutableSlabBound();
+        if (config.immutable_code_slab)
+            immutable_binding_rejected_ = !immutable_bound_;
+#endif
         demand_artifact_enabled_ =
             callbacks_->demand_artifact_catalog_nonempty();
         recorded_dispatch_counters_ = { };
@@ -3803,6 +4033,10 @@ private:
         exclusive_monitor_values_link_cell_address_ { };
     std::unique_ptr<Dynarmic::A32::Jit> jit_;
     JitHostExecutionBudget host_execution_budget_;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    bool immutable_bound_{};
+    bool immutable_binding_rejected_{};
+#endif
     bool memory_execution_scope_active_ { };
     std::atomic<bool> memory_yield_requested_ { };
     std::size_t code_cache_size_ { 64U * 1024U * 1024U };
@@ -4277,6 +4511,18 @@ public:
             executor->set_process_id(process_id);
         for (auto& executor : precompile_executors_)
             executor->set_process_id(process_id);
+    }
+
+    void set_immutable_code_cache(std::shared_ptr<SharedImmutableCodeCache> cache)
+    {
+        memory_.set_immutable_code_cache(cache);
+        execution_context_->immutable_code_cache = std::move(cache);
+    }
+
+    void disable_immutable_execution()
+    {
+        if (execution_context_->immutable_code_cache)
+            memory_.disable_immutable_execution();
     }
 
     void set_code_cache_size(std::size_t bytes)
@@ -5978,6 +6224,9 @@ CpuRunResult Cpu::run_cooperatively(std::uint64_t ticks,
     if (!execution_pool_) {
         throw std::logic_error { "CPU execution resources have been released" };
     }
+    std::optional<execution::GuestCooperationScope> input_scope;
+    if (serial_input)
+        input_scope.emplace(serial_input->signal, serial_input->observed);
     return run_with_file_faults([&] {
         return execution_pool_->run(
             *this, ticks, execution_slot, false, true, host_slice_budget);
@@ -6191,6 +6440,8 @@ void Cpu::set_memory_write_watchpoint(
 }
 void Cpu::set_debug_breakpoints_enabled(bool enabled)
 {
+    if (enabled && execution_pool_)
+        execution_pool_->disable_immutable_execution();
     debug_breakpoints_enabled_ = enabled;
 }
 void Cpu::set_translation_profile(
@@ -6345,6 +6596,11 @@ std::optional<std::size_t> CpuCluster::add_cpu()
 void CpuCluster::set_process_id(std::uint32_t process_id)
 {
     execution_pool_->set_process_id(process_id);
+}
+
+void CpuCluster::set_immutable_code_cache(std::shared_ptr<SharedImmutableCodeCache> cache)
+{
+    execution_pool_->set_immutable_code_cache(std::move(cache));
 }
 
 void CpuCluster::set_jit_code_cache_size(std::size_t bytes)

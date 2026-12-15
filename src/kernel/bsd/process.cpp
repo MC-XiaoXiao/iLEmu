@@ -250,6 +250,7 @@ void CompatibilityKernel::exit_process(
     display_state_->clear_if_owner(process_.pid);
     release_process_mach_rights();
     process_.exited = true;
+    invalidate_event_poll();
     notify_orphaned_process_groups(orphaned);
     if (child_status_handler_)
         child_status_handler_(process_.parent_pid,

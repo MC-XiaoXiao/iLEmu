@@ -8,6 +8,7 @@
 #include "foundation/host_file_watcher.hpp"
 
 #include "foundation/host_resource_controller.hpp"
+#include "foundation/application_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,7 @@
 #include <system_error>
 
 #if defined(__linux__)
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
@@ -29,6 +31,25 @@
 
 namespace ilemu {
 namespace {
+
+    // Watch ancestors non-recursively so installs also work on an initially
+    // empty data volume. Never follow the firmware /var symlink into the host.
+    template <class Watch>
+    void watch_application_roots(const std::filesystem::path& root_, Watch watch)
+    {
+        for (auto prefix : application_path_prefixes) {
+            const std::filesystem::path relative { prefix.substr(1, prefix.size() - 2) };
+            auto directory = root_;
+            for (const auto& component : relative) {
+                directory /= component;
+                std::error_code error;
+                if (!std::filesystem::is_directory(
+                        std::filesystem::symlink_status(directory, error)))
+                    break;
+                watch(directory, directory == root_ / relative);
+            }
+        }
+    }
 
     constexpr auto stable_delay = std::chrono::milliseconds { 50 };
     constexpr std::size_t maximum_watches = 16'384;
@@ -103,13 +124,59 @@ namespace {
         OwnedFileDescriptor& operator=(const OwnedFileDescriptor&) = delete;
 
         [[nodiscard]] int get() const noexcept { return descriptor_; }
+        int release() noexcept
+        {
+            const int result = descriptor_;
+            descriptor_ = -1;
+            return result;
+        }
 
     private:
         int descriptor_ { };
     };
+
+    // Open each component beneath the firmware root without following aliases,
+    // including ancestors that changed after their children were queued.
+    int open_directory(const std::filesystem::path& root,
+        const std::filesystem::path& directory)
+    {
+        constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        const auto relative = directory.lexically_relative(root);
+        if (relative.empty())
+            return -1;
+        int fd = ::open(root.c_str(), flags);
+        for (const auto& component : relative) {
+            if (fd < 0 || component == ".")
+                break;
+            const int next = component == ".." ? -1 : ::openat(fd, component.c_str(), flags);
+            ::close(fd);
+            fd = next;
+        }
+        return fd;
+    }
+
+    bool still_named(const std::filesystem::path& root,
+        const std::filesystem::path& directory, int pinned)
+    {
+        OwnedFileDescriptor current { open_directory(root, directory) };
+        struct stat before{}, after{};
+        return current.get() >= 0 && ::fstat(pinned, &before) == 0 &&
+            ::fstat(current.get(), &after) == 0 && before.st_dev == after.st_dev &&
+            before.st_ino == after.st_ino;
+    }
 #endif
 
 } // namespace
+
+struct HostFileWatcher::ActiveRegistration {
+    std::filesystem::path directory;
+#if defined(__linux__)
+    struct CloseDirectory {
+        void operator()(DIR* handle) const noexcept { ::closedir(handle); }
+    };
+    std::unique_ptr<DIR, CloseDirectory> stream;
+#endif
+};
 
 HostFileWatcher::HostFileWatcher(
     std::filesystem::path root, std::size_t maximum_pending)
@@ -123,26 +190,20 @@ HostFileWatcher::HostFileWatcher(
     notification_descriptor_ = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (notification_descriptor_ < 0)
         return;
-    add_watch(root_);
-    // Cover the high-value mutable roots immediately without walking them.
-    // Descriptor-generation validation remains the correctness fallback until
-    // idle registration reaches their descendants.
-    constexpr std::array<std::string_view, 4> mutable_roots { "Applications",
-        "private/var", "private/var/mobile/Applications",
-        "private/var/staging" };
-    for (const auto relative : mutable_roots) {
-        const auto directory = root_ / relative;
-        std::error_code directory_error;
-        if (std::filesystem::is_directory(directory, directory_error) &&
-            !directory_error) {
-            add_watch(directory);
-            queue_watch_tree(directory);
-        }
-    }
-    queue_watch_tree(root_);
+    register_roots();
 #else
     static_cast<void>(root);
 #endif
+}
+
+void HostFileWatcher::register_roots()
+{
+    add_watch(root_);
+    watch_application_roots(root_, [this](const auto& directory, bool recursive) {
+        add_watch(directory);
+        if (recursive)
+            queue_watch_tree(directory);
+    });
 }
 
 HostFileWatcher::~HostFileWatcher()
@@ -172,7 +233,8 @@ std::size_t HostFileWatcher::watch_count() const noexcept
 
 bool HostFileWatcher::registration_pending() const noexcept
 {
-    return active_registration_.has_value() || !registration_queue_.empty();
+    return rebuilding_watches_ || pending_overflow_reconcile_ ||
+           active_registration_ || !registration_queue_.empty();
 }
 
 HostFileWatchStats HostFileWatcher::stats() const noexcept { return stats_; }
@@ -208,63 +270,100 @@ void HostFileWatcher::advance_registration(
     std::size_t inspected { };
     while (inspected < maximum_entries &&
            std::chrono::steady_clock::now() < deadline) {
+        // Drain stale state under the same entry/time budget as enumeration.
+        // Lost move/delete events mean even completed paths may now be aliases.
+        if (rebuilding_watches_) {
+            ++inspected;
+            if (!watches_.empty()) {
+                remove_watch(watches_.begin()->first);
+            } else if (!registration_queue_.empty()) {
+                queued_registrations_.erase(registration_queue_.front());
+                registration_queue_.pop_front();
+            } else if (!completed_registrations_.empty()) {
+                completed_registrations_.erase(completed_registrations_.begin());
+            } else {
+                rebuilding_watches_ = false;
+                register_roots();
+                queue_dirty_subtree(root_);
+            }
+            continue;
+        }
         if (!active_registration_) {
             while (!registration_queue_.empty() && !active_registration_) {
+                if (inspected >= maximum_entries ||
+                    std::chrono::steady_clock::now() >= deadline)
+                    return;
                 auto directory = std::move(registration_queue_.front());
                 registration_queue_.pop_front();
                 queued_registrations_.erase(directory);
                 if (completed_registrations_.contains(directory))
                     continue;
-                if (watches_.size() >= maximum_watches) {
-                    queue_dirty_subtree(directory);
-                    return;
-                }
-                add_watch(directory);
                 ++inspected;
-                std::error_code iterator_error;
-                std::filesystem::directory_iterator iterator { directory,
-                    std::filesystem::directory_options::skip_permission_denied,
-                    iterator_error };
-                if (iterator_error) {
+                OwnedFileDescriptor pinned { open_directory(root_, directory) };
+                if (pinned.get() < 0) {
                     queue_dirty_subtree(directory);
-                    completed_registrations_.insert(std::move(directory));
                     continue;
                 }
-                active_registration_.emplace(ActiveRegistration {
-                    std::move(directory), std::move(iterator), { } });
+                if (!add_watch(directory, pinned.get()))
+                    continue;
+                auto registration = std::make_unique<ActiveRegistration>();
+                registration->directory = std::move(directory);
+                registration->stream.reset(::fdopendir(pinned.get()));
+                if (!registration->stream) {
+                    queue_dirty_subtree(registration->directory);
+                    continue;
+                }
+                pinned.release(); // fdopendir owns the descriptor on success.
+                active_registration_ = std::move(registration);
                 if (inspected >= maximum_entries)
                     return;
             }
             if (!active_registration_)
-                return;
+                break;
         }
 
         auto& registration = *active_registration_;
-        if (registration.iterator == registration.end) {
-            completed_registrations_.insert(registration.directory);
+        const int pinned = ::dirfd(registration.stream.get());
+        ++inspected;
+        // A newly installed watch was just verified. Recheck on each resumed
+        // turn and at EOF. All intervening entry queries use the pinned fd.
+        const auto retry_replacement = [&] {
+            auto directory = std::move(registration.directory);
+            active_registration_.reset();
+            queue_dirty_subtree(directory);
+            queue_watch_tree(directory);
+        };
+        if (inspected == 1 && !still_named(root_, registration.directory, pinned)) {
+            retry_replacement();
+            continue;
+        }
+        errno = 0;
+        const auto* entry = ::readdir(registration.stream.get());
+        if (!entry) {
+            if (errno)
+                queue_dirty_subtree(registration.directory);
+            else if (!still_named(root_, registration.directory, pinned)) {
+                retry_replacement();
+                continue;
+            } else
+                completed_registrations_.insert(registration.directory);
             active_registration_.reset();
             continue;
         }
-        const auto entry = *registration.iterator;
-        std::error_code status_error;
-        const auto status = entry.symlink_status(status_error);
-        if (!status_error && std::filesystem::is_directory(status)) {
-            queue_watch_tree(entry.path());
-        } else if (status_error) {
+        const std::string_view name { entry->d_name };
+        if (name == "." || name == "..")
+            continue;
+        struct stat status{};
+        if (::fstatat(pinned, entry->d_name, &status, AT_SYMLINK_NOFOLLOW) != 0)
             queue_dirty_subtree(registration.directory);
-        }
-        std::error_code increment_error;
-        registration.iterator.increment(increment_error);
-        if (increment_error) {
-            queue_dirty_subtree(registration.directory);
-            completed_registrations_.insert(registration.directory);
-            active_registration_.reset();
-        }
-        ++inspected;
-        if ((inspected & 0x1FU) == 0U &&
-            std::chrono::steady_clock::now() >= deadline) {
-            return;
-        }
+        else if (S_ISDIR(status.st_mode))
+            queue_watch_tree(registration.directory / entry->d_name);
+    }
+    // The initial rescan may have missed changes in unwatched descendants.
+    if (pending_overflow_reconcile_ && !rebuilding_watches_ &&
+        !active_registration_ && registration_queue_.empty()) {
+        queue_dirty_subtree(root_);
+        pending_overflow_reconcile_ = false;
     }
 #else
     static_cast<void>(maximum_entries);
@@ -272,32 +371,46 @@ void HostFileWatcher::advance_registration(
 #endif
 }
 
-void HostFileWatcher::add_watch(const std::filesystem::path& directory)
+bool HostFileWatcher::add_watch(const std::filesystem::path& directory, int pinned)
 {
 #if defined(__linux__)
     const auto normalized = directory.lexically_normal();
-    if (watched_directories_.contains(normalized))
-        return;
-    if (notification_descriptor_ < 0 || watches_.size() >= maximum_watches) {
+    OwnedFileDescriptor owned { pinned < 0 ? open_directory(root_, normalized) : -1 };
+    if (pinned < 0)
+        pinned = owned.get();
+    const auto old = watched_directories_.find(normalized);
+    if (pinned < 0 || notification_descriptor_ < 0 ||
+        (old == watched_directories_.end() && watches_.size() >= maximum_watches)) {
         queue_dirty_subtree(directory);
-        return;
+        return false;
     }
+    // Follow only our own descriptor link. The namespace path was opened
+    // without following symlinks and fdopendir will enumerate this same inode.
     constexpr auto mask = IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB | IN_CREATE |
                           IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
-                          IN_DELETE_SELF | IN_MOVE_SELF;
-    const auto watch_descriptor =
-        ::inotify_add_watch(notification_descriptor_, normalized.c_str(), mask);
-    if (watch_descriptor < 0) {
+                          IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR;
+    const auto path = "/proc/self/fd/" + std::to_string(pinned);
+    const int wd = ::inotify_add_watch(notification_descriptor_, path.c_str(), mask);
+    if (wd < 0 || !still_named(root_, normalized, pinned)) {
+        if (wd >= 0 && !watches_.contains(wd))
+            ::inotify_rm_watch(notification_descriptor_, wd);
         queue_dirty_subtree(directory);
-        return;
+        return false;
     }
-    // Keep the watched directory as a namespace path. Resolving a symlink here
-    // would make an inotify event for the alias indistinguishable from an event
-    // for its target before the catalog can update both records.
-    watches_[watch_descriptor] = normalized;
-    watched_directories_.insert(normalized);
+    if (old != watched_directories_.end() && old->second != wd)
+        remove_watch(old->second);
+    if (auto prior = watches_.find(wd); prior != watches_.end() && prior->second != normalized) {
+        completed_registrations_.erase(prior->second);
+        watched_directories_.erase(prior->second);
+        queue_dirty_subtree(prior->second);
+    }
+    watches_[wd] = normalized;
+    watched_directories_[normalized] = wd;
+    return true;
 #else
     static_cast<void>(directory);
+    static_cast<void>(pinned);
+    return false;
 #endif
 }
 
@@ -313,6 +426,7 @@ void HostFileWatcher::remove_watch(int watch_descriptor)
 #endif
     if (const auto watch = watches_.find(watch_descriptor);
         watch != watches_.end()) {
+        completed_registrations_.erase(watch->second);
         watched_directories_.erase(watch->second);
         watches_.erase(watch);
     }
@@ -394,8 +508,8 @@ void HostFileWatcher::poll()
     if (notification_descriptor_ < 0)
         return;
     // read initializes the returned prefix; parsing never visits the tail.
-    // Avoid clearing 64 KiB on every poll, including the usual EAGAIN path.
-    std::array<std::byte, 64U * 1024U> buffer;
+    // Leave excess events queued in the kernel for the next 16 ms turn.
+    alignas(inotify_event) std::array<std::byte, 4096> buffer;
     for (;;) {
         const auto received =
             ::read(notification_descriptor_, buffer.data(), buffer.size());
@@ -422,6 +536,7 @@ void HostFileWatcher::poll()
             handle_event(event, available - offset);
             offset += event_size;
         }
+        break;
     }
 #endif
 }
@@ -435,14 +550,20 @@ void HostFileWatcher::handle_event(
     const auto& event = *static_cast<const inotify_event*>(event_data);
     if (event.mask & IN_Q_OVERFLOW) {
         pending_.clear();
+        active_registration_.reset();
+        rebuilding_watches_ = true;
+        pending_overflow_reconcile_ = true;
         queue_dirty_subtree(root_);
         return;
     }
+    if (rebuilding_watches_)
+        return;
     const auto watch = watches_.find(event.wd);
     if (watch == watches_.end())
         return;
     const auto watched_directory = watch->second;
     if (event.mask & IN_IGNORED) {
+        completed_registrations_.erase(watch->second);
         watched_directories_.erase(watch->second);
         watches_.erase(watch);
         return;
@@ -459,13 +580,56 @@ void HostFileWatcher::handle_event(
     path = normalize_path(path);
 
     const auto is_directory = (event.mask & IN_ISDIR) != 0U;
+    if ((event.mask & (IN_DELETE_SELF | IN_MOVE_SELF)) ||
+        (is_directory && (event.mask & (IN_DELETE | IN_MOVED_FROM)))) {
+        // inotify follows inodes across renames. Forget the whole old tree
+        // before a replacement can reuse any of its namespace paths.
+        const auto under = [&path](const std::filesystem::path& candidate) {
+            return is_in_subtree(candidate, path);
+        };
+        if (active_registration_ && under(active_registration_->directory))
+            active_registration_.reset();
+        std::erase_if(registration_queue_, under);
+        std::erase_if(queued_registrations_, under);
+        std::erase_if(completed_registrations_, under);
+        for (auto it = watches_.begin(); it != watches_.end();) {
+            const auto current = it++;
+            if (under(current->second))
+                remove_watch(current->first);
+        }
+    }
+    const auto relative = path.lexically_relative(root_).generic_string();
+    const auto app_path = "/" + relative + "/";
+    if (path != root_ && !is_application_path(app_path)) {
+        // Ignore unrelated siblings on the sentinel watches, including
+        // newly created OS trees. A whole ancestor can be moved into place.
+        if (is_directory && (event.mask & (IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM))) {
+            for (auto prefix : application_path_prefixes) {
+                if (!prefix.starts_with(app_path))
+                    continue;
+                if (event.mask & (IN_DELETE | IN_MOVED_FROM)) {
+                    queue_structural_event(root_ / prefix.substr(1, prefix.size() - 2),
+                        GuestFileMutationKind::SubtreeRemove);
+                    continue;
+                }
+                watch_application_roots(root_,
+                    [this](const auto& directory, bool recursive) {
+                        add_watch(directory);
+                        if (recursive)
+                            queue_watch_tree(directory);
+                    });
+                queue_structural_event(root_ / prefix.substr(1, prefix.size() - 2),
+                    GuestFileMutationKind::SubtreeCreate);
+            }
+        }
+        return;
+    }
     if (event.mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
         // The watch itself was a directory.  IN_DELETE_SELF/IN_MOVE_SELF has no
         // name payload, so retain the watched directory as an explicit subtree
         // removal instead of manufacturing a file mutation for its parent.
         queue_structural_event(
             watched_directory, GuestFileMutationKind::SubtreeRemove);
-        remove_watch(event.wd);
         return;
     }
 

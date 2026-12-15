@@ -40,6 +40,10 @@ public:
         std::shared_ptr<PresentationTracker> presentations = { });
 
     void reset();
+    [[nodiscard]] bool needs_completion_poll() const noexcept
+    {
+        return sync_lease_ != nullptr;
+    }
     void service_graphics_completions();
     void cancel_pending_work();
     void retire_thread(std::size_t processor);
