@@ -119,6 +119,27 @@ private:
             height = new_height;
         }
     };
+    using Vec3 = std::array<float, 3>;
+    using Vec4 = std::array<float, 4>;
+    struct LightState {
+        Vec4 ambient { 0, 0, 0, 1 };
+        Vec4 diffuse { 0, 0, 0, 1 };
+        Vec4 specular { 0, 0, 0, 1 };
+        Vec4 position { 0, 0, 1, 0 };
+        Vec3 spot_direction { 0, 0, -1 };
+        float spot_exponent { };
+        float spot_cutoff { 180 };
+        float constant_attenuation { 1 };
+        float linear_attenuation { };
+        float quadratic_attenuation { };
+    };
+    struct MaterialState {
+        Vec4 ambient { 0.2F, 0.2F, 0.2F, 1 };
+        Vec4 diffuse { 0.8F, 0.8F, 0.8F, 1 };
+        Vec4 specular { 0, 0, 0, 1 };
+        Vec4 emission { 0, 0, 0, 1 };
+        float shininess { };
+    };
     struct ContextState {
         ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
         std::uint32_t client_api { 1U };
@@ -217,6 +238,15 @@ private:
         std::array<std::int32_t, 4> viewport { };
         std::array<std::int32_t, 4> scissor_box { };
         std::array<float, 4> current_color { 1.0F, 1.0F, 1.0F, 1.0F };
+        Vec3 current_normal { 0, 0, 1 };
+        Vec4 light_model_ambient { 0.2F, 0.2F, 0.2F, 1 };
+        bool light_model_two_side { };
+        MaterialState material;
+        std::array<LightState, gles_abi::light_count> lights = [] {
+            std::array<LightState, gles_abi::light_count> result { };
+            result[0].diffuse = result[0].specular = { 1, 1, 1, 1 };
+            return result;
+        }();
         float line_width { 1.0F };
         std::array<bool, 4> color_mask { true, true, true, true };
         std::array<std::uint32_t, 4> clear_color { };
@@ -353,9 +383,32 @@ private:
         const ContextState::ArrayPointer& array, std::uint32_t index,
         std::span<float> destination, bool normalized,
         std::span<std::byte, 4 * sizeof(std::uint32_t)> client_bytes) const;
+    void register_lighting(UserlandHleRegistry& registry);
+    struct LightingDraw {
+        explicit LightingDraw(const ContextState& context, std::uint32_t mode);
+        void shade(GlesRasterVertex& vertex, Vec3 normal);
+        void select_faces(std::vector<GlesRasterVertex>& vertices,
+            std::uint32_t& mode) const;
+
+        const ContextState& context;
+        std::array<Vec3, 3> normal_matrix;
+        bool normalize;
+        bool color_material;
+        bool two_side;
+        struct ActiveLight {
+            const LightState* light;
+            Vec3 position;
+            Vec3 direction;
+            float cutoff;
+            bool specular;
+        };
+        std::array<ActiveLight, gles_abi::light_count> active;
+        std::size_t count { };
+        std::vector<Vec4> back_colors;
+    };
     [[nodiscard]] std::optional<GlesRasterVertex> read_vertex(
         UserlandHleCall& call, const ContextState& context, std::uint32_t index,
-        const ProgrammableDrawState* programmable = nullptr) const;
+        const ProgrammableDrawState* programmable, LightingDraw* lighting) const;
     [[nodiscard]] std::optional<ProgrammableDrawState> programmable_draw_state(
         const ContextState& context) const;
     [[nodiscard]] std::optional<std::uint32_t> core_surface_identifier(

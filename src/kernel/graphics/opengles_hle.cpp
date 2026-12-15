@@ -662,7 +662,10 @@ void OpenGlesHle::set_array_pointer(
     const auto enabled = array->enabled;
     *array = ContextState::ArrayPointer { static_cast<std::uint32_t>(size),
         type, static_cast<std::uint32_t>(stride), pointer,
-        context->bound_array_buffer, normal || color, enabled };
+        context->bound_array_buffer,
+        color || (normal && (type == gles_abi::byte ||
+                                type == gles_abi::short_type)),
+        enabled };
 }
 
 bool OpenGlesHle::read_array(UserlandHleCall& call,
@@ -762,7 +765,7 @@ bool OpenGlesHle::read_array(UserlandHleCall& call,
 
 std::optional<GlesRasterVertex> OpenGlesHle::read_vertex(UserlandHleCall& call,
     const ContextState& context, std::uint32_t index,
-    const ProgrammableDrawState* programmable) const
+    const ProgrammableDrawState* programmable, LightingDraw* lighting) const
 {
     const auto& arrays = context.vertex_arrays();
     const auto& position_array =
@@ -779,15 +782,25 @@ std::optional<GlesRasterVertex> OpenGlesHle::read_vertex(UserlandHleCall& call,
             position_array.normalized, client_bytes)) {
         return std::nullopt;
     }
-    if (color_array.enabled && !read_array(call, color_array, index,
-                                   vertex.color, color_array.normalized,
-                                   client_bytes)) {
+    if ((!lighting || lighting->color_material) && color_array.enabled &&
+        !read_array(call, color_array, index, vertex.color,
+            color_array.normalized, client_bytes)) {
         return std::nullopt;
     }
-    vertex.position =
-        programmable ? programmable->vertex_matrix.transform(vertex.position)
-                     : context.projection_matrix.transform(
-                           context.modelview_matrix.transform(vertex.position));
+    if (programmable) {
+        vertex.position = programmable->vertex_matrix.transform(vertex.position);
+    } else {
+        vertex.position = context.modelview_matrix.transform(vertex.position);
+        if (lighting) {
+            auto normal = context.current_normal;
+            const auto& array = arrays.normal_array;
+            if (array.enabled && !read_array(call, array, index, normal,
+                                     array.normalized, client_bytes))
+                return std::nullopt;
+            lighting->shade(vertex, normal);
+        }
+        vertex.position = context.projection_matrix.transform(vertex.position);
+    }
     if (programmable && vertex.position[3] != 0.0F) {
         const auto inverse_w = 1.0F / vertex.position[3];
         for (std::size_t unit_index = 0;
@@ -1295,7 +1308,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    const auto mode = call.argument(0);
+    auto mode = call.argument(0);
     if (!GlesPrimitiveAssembler::supports(mode)) {
         set_gl_error(call, gles_abi::invalid_enum);
         return;
@@ -1391,6 +1404,13 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
+    std::optional<LightingDraw> lighting;
+    if (!programmable && !program_draw &&
+        context->enabled_capabilities.contains(gles_abi::lighting)) {
+        lighting.emplace(*context, mode);
+        if (lighting->two_side)
+            lighting->back_colors.reserve(static_cast<std::size_t>(count));
+    }
     if (program_draw && indexed)
         program_draw->indices.reserve(static_cast<std::size_t>(count));
     for (std::uint32_t item = 0;
@@ -1445,13 +1465,16 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             continue;
         }
         const auto vertex = read_vertex(call, *context, vertex_index,
-            programmable ? &*programmable : nullptr);
+            programmable ? &*programmable : nullptr,
+            lighting ? &*lighting : nullptr);
         if (!vertex) {
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
         vertices.push_back(*vertex);
     }
+    if (lighting && lighting->two_side)
+        lighting->select_faces(vertices, mode);
     if (program_draw && !prepare_program_attributes(
             call, *context, static_cast<std::uint32_t>(first), *program_draw)) {
         set_gl_error(call, gles_abi::invalid_operation);
@@ -2785,6 +2808,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             context->client_active_texture_unit = index;
         }
     });
+    register_lighting(registry);
     const auto fixed_float = [](std::uint32_t raw) {
         return static_cast<float>(static_cast<std::int32_t>(raw)) / 65536.0F;
     };
@@ -2869,6 +2893,12 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         std::array<std::uint32_t, 4> values { };
         std::size_t count = 1;
         switch (call.argument(0)) {
+        case gles_abi::max_lights:
+            values[0] = gles_abi::light_count;
+            break;
+        case gles_abi::light_model_two_side:
+            values[0] = context->light_model_two_side;
+            break;
         case gles_abi::pack_alignment:
             values[0] = context->pack_alignment;
             break;
@@ -3081,7 +3111,15 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         const std::array<float, 16>* values { };
         std::array<float, 16> current { };
         std::size_t count { };
-        if (call.argument(0) == gles_abi::current_color) {
+        if (call.argument(0) == gles_abi::current_normal ||
+            call.argument(0) == gles_abi::light_model_ambient) {
+            const auto source = call.argument(0) == gles_abi::current_normal
+                ? std::span<const float>(context->current_normal)
+                : std::span<const float>(context->light_model_ambient);
+            std::copy(source.begin(), source.end(), current.begin());
+            values = &current;
+            count = source.size();
+        } else if (call.argument(0) == gles_abi::current_color) {
             std::copy(context->current_color.begin(),
                 context->current_color.end(), current.begin());
             values = &current;
