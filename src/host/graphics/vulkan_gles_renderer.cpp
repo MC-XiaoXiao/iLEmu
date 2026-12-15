@@ -5243,9 +5243,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::uint8_t global_alpha, HostFilter filter, HostRotation rotation,
         std::optional<HostRectangle> clip)
     {
+        const bool flip = rotation == HostRotation::FlipVertical;
         if (source.key() == destination.key() ||
+            (flip && (mode != HostCompositeMode::Copy || clip ||
+                         filter != HostFilter::Linear)) ||
             ((mode != HostCompositeMode::Copy ||
-                 rotation != HostRotation::Identity) &&
+                 (rotation != HostRotation::Identity && !flip)) &&
                 filter == HostFilter::Linear)) {
             return false;
         }
@@ -5320,7 +5323,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 const bool draw_partial_copy =
                     same_size && !whole_resource_copy && filter == HostFilter::Nearest;
                 if (mode != HostCompositeMode::Copy ||
-                    rotation != HostRotation::Identity || draw_partial_copy ||
+                    (rotation != HostRotation::Identity && !flip) || draw_partial_copy ||
                     scissor_rectangle != destination_rectangle) {
                     constexpr auto vertex_count = 6U;
                     const auto u0 = static_cast<float>(source_rectangle.x) /
@@ -5495,6 +5498,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                             source_rectangle.y + static_cast<std::int32_t>(
                                                      source_rectangle.height),
                             1 };
+                        if (flip)
+                            std::swap(blit.srcOffsets[0].y, blit.srcOffsets[1].y);
                         blit.dstSubresource.aspectMask =
                             VK_IMAGE_ASPECT_COLOR_BIT;
                         blit.dstSubresource.layerCount = 1;

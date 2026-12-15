@@ -159,6 +159,7 @@ private:
             std::uint32_t internal_format { };
             std::uint32_t color_texture { };
             std::optional<DepthBufferState> depth;
+            std::uint32_t samples { };
             bool display_oriented { };
             std::optional<DisplayViewport> drawable_viewport;
             std::uint32_t native_window { };
@@ -230,6 +231,16 @@ private:
         std::map<std::uint32_t, std::optional<VertexArrayState>>
             vertex_array_objects;
         std::uint32_t bound_framebuffer { };
+        std::uint32_t read_framebuffer { };
+        [[nodiscard]] std::uint32_t framebuffer_binding(std::uint32_t target) const
+        {
+            return target == gles_abi::read_framebuffer_apple
+                       ? read_framebuffer : bound_framebuffer;
+        }
+        [[nodiscard]] std::uint32_t framebuffer_samples(std::uint32_t name) const;
+        [[nodiscard]] bool matching_samples(std::uint32_t name) const;
+        [[nodiscard]] std::array<std::int32_t, 4> raster_box(
+            std::array<std::int32_t, 4> box) const;
         std::uint32_t bound_renderbuffer { };
         std::map<std::uint32_t, FramebufferState> framebuffers;
         struct Sharegroup {
@@ -424,13 +435,20 @@ private:
     [[nodiscard]] bool prepare_pixmap_surface(UserlandHleCall& call,
         const UserlandHleRegistry::Handler& handler);
     [[nodiscard]] const GlesResourceStore::TextureLevel*
-    current_framebuffer_level(const ContextState& context) const;
+    current_framebuffer_level(const ContextState& context) const
+    {
+        return framebuffer_level(context, context.bound_framebuffer);
+    }
+    [[nodiscard]] const GlesResourceStore::TextureLevel* framebuffer_level(
+        const ContextState& context, std::uint32_t name) const;
+    void resolve_multisample(UserlandHleCall& call);
     [[nodiscard]] DepthBufferState* current_depth_buffer(
         UserlandHleCall& call, ContextState& context);
     void record_depth_clear(DepthBufferState& depth, const ContextState& context);
     [[nodiscard]] std::uint32_t ensure_renderbuffer_storage(
         ContextState& context, std::uint32_t name, std::uint32_t width,
-        std::uint32_t height, std::uint32_t internal_format);
+        std::uint32_t height, std::uint32_t internal_format,
+        std::uint32_t samples = 0);
     [[nodiscard]] bool attach_eagl_window_surface(UserlandHleCall& call,
         ContextState& context, std::uint32_t renderbuffer, std::uint32_t window,
         std::uint32_t surface);
@@ -442,7 +460,8 @@ private:
         std::shared_ptr<TextureTargetInput> pending,
         UserlandHleRegistry::Handler handler);
     [[nodiscard]] std::optional<RenderTargetBinding> resolve_render_target(
-        UserlandHleCall& call, ContextState& context, bool writable = false);
+        UserlandHleCall& call, ContextState& context, bool writable = false,
+        std::optional<std::uint32_t> framebuffer_name = std::nullopt);
     [[nodiscard]] GlesRenderTargetKey render_target_key(
         std::uint32_t surface) const;
     void release_renderer_resources();
@@ -477,9 +496,9 @@ private:
         std::array<bool, 4> color_mask,
         std::optional<std::array<std::int32_t, 4>> scissor);
     struct NativeClear;
-    void clear_native_async(UserlandHleCall& call,
+    void write_native_async(UserlandHleCall& call,
         const RenderTargetBinding& binding, HostRectangle rectangle,
-        std::uint32_t color);
+        std::uint32_t color, const RenderTargetBinding* source = nullptr);
     void await_native_clear(
         UserlandHleCall& call, std::shared_ptr<NativeClear> pending);
     void draw_frame_async(UserlandHleCall& call,

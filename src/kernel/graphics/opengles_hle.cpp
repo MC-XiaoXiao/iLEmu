@@ -48,7 +48,6 @@ namespace {
     constexpr std::string_view opengles_image {
         "/OpenGLES.framework/OpenGLES"
     };
-    constexpr std::uint32_t gl_invalid_framebuffer_operation = 0x0506U;
     constexpr std::uint32_t gl_point_sprite_oes = 0x8861U;
     constexpr std::uint32_t gl_coord_replace_oes = 0x8862U;
     constexpr std::uint32_t gl_depth_test = 0x0b71U;
@@ -1024,12 +1023,13 @@ try {
 
 std::optional<OpenGlesHle::RenderTargetBinding>
 OpenGlesHle::resolve_render_target(UserlandHleCall& call, ContextState& context,
-    bool writable)
+    bool writable, std::optional<std::uint32_t> framebuffer_name)
 {
-    if (context.bound_framebuffer != 0U) {
+    const auto name = framebuffer_name.value_or(context.bound_framebuffer);
+    if (name != 0U) {
         const auto framebuffer =
-            context.framebuffers.find(context.bound_framebuffer);
-        const auto* level = current_framebuffer_level(context);
+            context.framebuffers.find(name);
+        const auto* level = framebuffer_level(context, name);
         if (framebuffer == context.framebuffers.end() || level == nullptr)
             return std::nullopt;
         const auto texture = framebuffer->second.color_texture;
@@ -1594,18 +1594,19 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
+    const auto viewport = context->raster_box(context->viewport);
     const auto viewport_width =
-        context->viewport[2] > 0
-            ? static_cast<std::uint32_t>(context->viewport[2])
+        viewport[2] > 0
+            ? static_cast<std::uint32_t>(viewport[2])
             : target->width;
     const auto viewport_height =
-        context->viewport[3] > 0
-            ? static_cast<std::uint32_t>(context->viewport[3])
+        viewport[3] > 0
+            ? static_cast<std::uint32_t>(viewport[3])
             : target->height;
     GlesRasterState state;
     state.resource_owner = renderer_owner_;
-    state.viewport_x = context->viewport[0];
-    state.viewport_y = context->viewport[1];
+    state.viewport_x = viewport[0];
+    state.viewport_y = viewport[1];
     state.viewport_width = viewport_width;
     state.viewport_height = viewport_height;
     state.resources = &resources_;
@@ -1618,7 +1619,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         context->enabled_capabilities.contains(gles_abi::cull_face);
     state.scissor_enabled =
         context->enabled_capabilities.contains(gles_abi::scissor_test);
-    state.scissor_box = context->scissor_box;
+    state.scissor_box = context->raster_box(context->scissor_box);
     state.color_mask = context->color_mask;
     state.blend_alpha = context->blend_alpha;
     if (context->enabled_capabilities.contains(gles_abi::polygon_offset_fill)) {
@@ -1631,7 +1632,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     state.blend_equation_alpha = context->blend_equation_alpha;
     state.cull_mode = context->cull_mode;
     state.front_face = context->front_face;
-    state.line_width = context->line_width;
+    state.line_width = context->line_width *
+        (context->framebuffer_samples(context->bound_framebuffer) ? 2.0F : 1.0F);
     state.depth.range_near = context->depth_range_near;
     state.depth.range_far = context->depth_range_far;
     state.render_target_inverted_vertical = binding->inverted_vertical;
@@ -3164,6 +3166,18 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         case gles_abi::matrix_mode_query:
             values[0] = context->matrix_mode;
             break;
+        case gles_abi::read_framebuffer_binding_apple:
+            values[0] = context->read_framebuffer;
+            break;
+        case gles_abi::max_samples_apple:
+            values[0] = 4;
+            break;
+        case gles_abi::samples:
+            values[0] = context->framebuffer_samples(context->bound_framebuffer);
+            break;
+        case gles_abi::sample_buffers:
+            values[0] = context->framebuffer_samples(context->bound_framebuffer) != 0;
+            break;
         case gles_abi::framebuffer_binding:
             values[0] = context->bound_framebuffer;
             break;
@@ -3571,7 +3585,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         }
         if (context->bound_framebuffer != 0 &&
             !current_framebuffer_level(*context)) {
-            set_gl_error(call, gl_invalid_framebuffer_operation);
+            set_gl_error(call, gles_abi::invalid_framebuffer_operation);
             return;
         }
         const auto color_requested = (mask & gles_abi::color_buffer_bit) != 0;
@@ -3606,9 +3620,10 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             context->color_mask.end(), [](bool enabled) { return enabled; });
         const auto scissor_enabled =
             context->enabled_capabilities.contains(gles_abi::scissor_test);
+        const auto scissor = context->raster_box(context->scissor_box);
         if (!binding->host_surface) {
             clear_frame_async(call, *binding, clear_argb, context->color_mask,
-                scissor_enabled ? std::optional { context->scissor_box }
+                scissor_enabled ? std::optional { scissor }
                                 : std::nullopt);
             return;
         }
@@ -3627,15 +3642,15 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             auto bottom = height;
             if (scissor_enabled) {
                 const auto requested_left =
-                    static_cast<std::int64_t>(context->scissor_box[0]);
+                    static_cast<std::int64_t>(scissor[0]);
                 const auto requested_bottom =
-                    static_cast<std::int64_t>(context->scissor_box[1]);
+                    static_cast<std::int64_t>(scissor[1]);
                 const auto requested_right =
                     requested_left +
-                    std::max<std::int64_t>(0, context->scissor_box[2]);
+                    std::max<std::int64_t>(0, scissor[2]);
                 const auto requested_top =
                     requested_bottom +
-                    std::max<std::int64_t>(0, context->scissor_box[3]);
+                    std::max<std::int64_t>(0, scissor[3]);
                 left =
                     std::clamp(requested_left, std::int64_t { 0 }, width);
                 right =
@@ -3654,7 +3669,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             }
             if (right <= left || bottom <= top)
                 return;
-            clear_native_async(call, *binding,
+            write_native_async(call, *binding,
                 { static_cast<std::int32_t>(left),
                     static_cast<std::int32_t>(top),
                     static_cast<std::uint32_t>(right - left),
@@ -3674,7 +3689,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             *frame = mapping->frame();
         }
         clear_gles_frame(*frame, clear_argb, context->color_mask,
-            scissor_enabled ? std::optional { context->scissor_box }
+            scissor_enabled ? std::optional { scissor }
                             : std::nullopt,
             binding->inverted_vertical);
         if (!commit_render_target(call, *binding, std::move(*frame))) {

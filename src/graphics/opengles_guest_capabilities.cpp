@@ -166,6 +166,10 @@ std::string open_gles_extensions(
     OpenGlesGuestCapabilitySet kind, std::uint32_t client_api)
 {
     std::string result { open_gles_guest_capabilities(kind).extensions };
+    if (kind == OpenGlesGuestCapabilitySet::Sgx535 ||
+        kind == OpenGlesGuestCapabilitySet::Sgx535FramebufferObjects ||
+        kind == OpenGlesGuestCapabilitySet::Sgx543)
+        result += " GL_APPLE_framebuffer_multisample";
     if (kind == OpenGlesGuestCapabilitySet::Sgx543)
         result += " GL_OES_vertex_array_object";
     if (client_api >= 2U)
