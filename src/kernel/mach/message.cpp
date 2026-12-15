@@ -701,13 +701,11 @@ void CompatibilityKernel::dispatch_mach_message(
             }
         }
 
-        // The host source fallback replaces the hardware render worker only after
-        // the guest media service has selected, opened, and prepared its source.
-        // Complete the current-source rate operation at that boundary: routing it
-        // into the native renderer would synchronously wait for the replaced
-        // worker and trigger the service's RPC-timeout recovery. All source and
-        // item lifecycle messages continue through the firmware service.
-        if (wants_send && local_port && *local_port != xnu::ipc::null_name &&
+        // Acknowledge rate changes locally only when the host audio fallback
+        // owns playback. Movies and failed audio starts need the original RPC
+        // to reach the guest media service for playback and completion.
+        if (wants_send && wants_receive && !separate_receive && local_port &&
+            *local_port != xnu::ipc::null_name &&
             registers[2] >= darwin::mig_wire::message_header_size &&
             registers[2] <= 64U * 1024U &&
             registers[3] >= darwin::mig_wire::simple_reply_payload_base) {
