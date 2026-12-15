@@ -495,6 +495,7 @@ RunnerClient::RunnerClient(const std::filesystem::path& path,
         if ((hello.capabilities & ILEMU_A32_CAP_DATA_ALIAS) != 0)
             alias_channel_ = alias_channel.release();
         canonical_range_supported_ = (hello.capabilities & ILEMU_A32_CAP_CANONICAL_RANGE) != 0;
+        canonical_run_supported_ = (hello.capabilities & ILEMU_A32_CAP_RUN_AFTER_CANONICAL) != 0;
         canonical_page_supported_ =
             (hello.capabilities & ILEMU_A32_CAP_CANONICAL_PAGE) != 0;
     } catch (...) {
@@ -657,7 +658,7 @@ void RunnerClient::map_data_alias(std::uint32_t base, int alias_backing)
     }
 }
 
-void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
+IlemuA32CanonicalPage RunnerClient::canonical_request(std::uint32_t base, int backing_fd,
     std::size_t byte_offset, CanonicalTarget target, std::uint32_t count)
 {
     if (!count || count > ILEMU_A32_MAX_CANONICAL_RANGE ||
@@ -670,8 +671,13 @@ void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
         byte_offset > ILEMU_A32_CANONICAL_BYTES - size || byte_offset % ILEMU_A32_PAGE_SIZE)
         throw std::invalid_argument("invalid native-a32 canonical page mapping");
 
-    IlemuA32CanonicalPage request { base, next_alias_token(),
-        static_cast<std::uint32_t>(byte_offset), count > 1 ? count : 0 };
+    return { base, next_alias_token(), static_cast<std::uint32_t>(byte_offset), count > 1 ? count : 0 };
+}
+
+void RunnerClient::map_canonical_page(std::uint32_t base, int backing_fd,
+    std::size_t byte_offset, CanonicalTarget target, std::uint32_t count)
+{
+    auto request = canonical_request(base, backing_fd, byte_offset, target, count);
     try {
         send_alias_fd(request.token, backing_fd);
         if (target == CanonicalTarget::PrivateMirror) {
@@ -1134,27 +1140,55 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         body = bytes_of(single_request);
     }
 
-    const auto deadline = [&] {
-        if (!repair)
-            return send_command(opcode, body, {}, sample);
-        IlemuA32RunRepair prefix {
-            opcode, repair->operation, repair->base, repair->permissions
-        };
-        const auto data_size = repair->data ? repair->data->size() : 0;
-        IlemuA32Header header { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
-            ILEMU_A32_RUN_AFTER_REPAIR,
-            static_cast<std::uint32_t>(sizeof(prefix) + body.size() + data_size), 0 };
-        iovec segments[] {
-            { &header, sizeof(header) },
-            { &prefix, sizeof(prefix) },
-            { const_cast<std::byte*>(body.data()), body.size() },
-            { repair->data ? const_cast<std::byte*>(repair->data->data()) : nullptr, data_size },
-        };
-        const auto end = Clock::now() + transport_timeout;
-        send_frames(segments, end);
-        return end;
-    }();
-    const auto header = receive_header(opcode, deadline, repair ? &repair->applied : nullptr);
+    struct CanonicalCleanup {
+        RunnerClient& client;
+        bool armed = false;
+        ~CanonicalCleanup()
+        {
+            if (armed)
+                client.stop();
+        }
+    } canonical_cleanup { *this };
+    const bool canonical_repair = repair && repair->operation == ILEMU_A32_RUN_AFTER_CANONICAL;
+    IlemuA32Header header {};
+    Clock::time_point deadline {};
+    try {
+        deadline = [&] {
+            if (!repair)
+                return send_command(opcode, body, {}, sample);
+            if (canonical_repair) {
+                if (!supports_canonical_run() || repair->count < 2 || repair->data)
+                    throw std::invalid_argument("invalid native-a32 canonical RUN");
+                const IlemuA32CanonicalRun range { opcode, canonical_request(repair->base,
+                    repair->canonical_fd, repair->offset, CanonicalTarget::Empty, repair->count) };
+                canonical_cleanup.armed = true;
+                send_alias_fd(range.mapping.token, repair->canonical_fd);
+                return send_command(ILEMU_A32_RUN_AFTER_CANONICAL, bytes_of(range), body);
+            }
+            IlemuA32RunRepair prefix {
+                opcode, repair->operation, repair->base, repair->permissions
+            };
+            const auto data_size = repair->data ? repair->data->size() : 0;
+            IlemuA32Header frame { ILEMU_A32_MAGIC, ILEMU_A32_VERSION,
+                ILEMU_A32_RUN_AFTER_REPAIR,
+                static_cast<std::uint32_t>(sizeof(prefix) + body.size() + data_size), 0 };
+            iovec segments[] {
+                { &frame, sizeof(frame) },
+                { &prefix, sizeof(prefix) },
+                { const_cast<std::byte*>(body.data()), body.size() },
+                { repair->data ? const_cast<std::byte*>(repair->data->data()) : nullptr, data_size },
+            };
+            const auto end = Clock::now() + transport_timeout;
+            send_frames(segments, end);
+            return end;
+        }();
+        header = receive_header(opcode, deadline, repair);
+    } catch (const RunnerResponseError&) {
+        // A matched helper reply proves that any canonical transfer FD was closed
+        // and the reply stream remains synchronized.
+        canonical_cleanup.armed = false;
+        throw;
+    }
     constexpr auto result_size = sizeof(outcome.result);
     static_assert(offsetof(RunOutcome, dirty_pages) == result_size);
     static_assert(sizeof(InlinePage) == sizeof(IlemuA32InlineDirtyPage));
@@ -1185,6 +1219,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
                 protocol_error("unknown register call");
         }
         batch->completed = n;
+        canonical_cleanup.armed = false;
         return outcome;
     }
     const auto count_bytes = repeat ? sizeof(std::uint32_t) : 0U;
@@ -1225,6 +1260,7 @@ RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState& thread, std::ui
         }
         outcome.inline_pages = pages;
     }
+    canonical_cleanup.armed = false;
     return outcome;
 }
 
@@ -1352,19 +1388,20 @@ void RunnerClient::receive_stream(std::span<std::byte>& bytes, Clock::time_point
 }
 
 IlemuA32Header RunnerClient::receive_header(std::uint32_t opcode, Clock::time_point deadline,
-    bool* repair_applied)
+    Repair* repair)
 {
     IlemuA32Header header {};
     receive_bytes(writable_bytes_of(header), deadline);
-    const bool repair_failed = repair_applied &&
-        header.opcode == ILEMU_A32_RUN_AFTER_REPAIR && header.status != 0;
+    const auto outer = repair && repair->operation == ILEMU_A32_RUN_AFTER_CANONICAL
+        ? ILEMU_A32_RUN_AFTER_CANONICAL : ILEMU_A32_RUN_AFTER_REPAIR;
+    const bool repair_failed = repair && header.opcode == outer && header.status != 0;
     if (header.magic != ILEMU_A32_MAGIC || header.version != ILEMU_A32_VERSION ||
         (header.opcode != opcode && !repair_failed) ||
         (header.status != 0 && header.payload_size != 0) ||
         header.status > 4095)
         protocol_error("returned an invalid protocol reply");
-    if (repair_applied)
-        *repair_applied = !repair_failed;
+    if (repair)
+        repair->applied = !repair_failed;
     if (header.status != 0) {
         if (header.status == EEXIST || header.status == EADDRNOTAVAIL)
             ++layout_generation_;

@@ -5,6 +5,10 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 using ilemu::CpuThreadState;
 using namespace ilemu::execution;
@@ -65,6 +69,56 @@ int main(int argc, char** argv)
     CpuThreadState state {};
     state.cpsr = 0x10;
     state.registers[15] = base;
+    const auto data = base + page;
+    const int fd = static_cast<int>(syscall(SYS_memfd_create, "vm-check",
+        MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    assert(fd >= 0 && ftruncate(fd, ILEMU_A32_CANONICAL_BYTES) == 0);
+    assert(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK) == 0);
+    RunnerClient::Repair range { ILEMU_A32_RUN_AFTER_CANONICAL, data, 0, nullptr,
+        false, fd, 2 * page, 2 };
+    const unsigned store[] { 0xe5801000, svc }; // str r1, [r0]
+    std::memcpy(code.data(), store, sizeof(store));
+    runner.push(base, code);
+    state.registers[0] = data + page;
+    state.registers[1] = 0x456789ab;
+    if (runner.supports_canonical_run()) {
+        assert(is_run_frame(ILEMU_A32_RUN_AFTER_CANONICAL));
+        assert(runner.run(state, 100, {}, &range).result.reason == ILEMU_A32_SVC);
+        assert(range.applied);
+        range.applied = false;
+        try {
+            runner.run(state, 100, {}, &range);
+            assert(false);
+        } catch (const RunnerResponseError& error) {
+            assert(error.code().value() == EEXIST && !range.applied);
+        }
+        runner.unmap(data, 2 * page);
+        // A rejected inner RUN still owns the installed range.
+        try {
+            runner.run(state, 0, {}, &range);
+            assert(false);
+        } catch (const RunnerResponseError& error) {
+            assert(error.code().value() == EINVAL && range.applied);
+        }
+        std::puts("PASS canonical RUN, MAP rejection and applied RUN error");
+    } else {
+        runner.map_canonical_page(data, fd, 2 * page, RunnerClient::CanonicalTarget::Empty, 2);
+        assert(runner.run(state, 100).result.reason == ILEMU_A32_SVC);
+        std::puts("PASS legacy standalone canonical range");
+    }
+    unsigned value = 0;
+    assert(pread(fd, &value, sizeof(value), 3 * page) == sizeof(value));
+    assert(value == state.registers[1]);
+    runner.unmap(data, 2 * page);
+    close(fd);
+    const unsigned loop = 0xeafffffe;
+    std::memcpy(code.data(), &loop, sizeof(loop));
+    runner.push(base, code);
+    for (unsigned i = 0; i < 10; ++i)
+        assert(runner.run(state, 1).result.reason == ILEMU_A32_TIMEOUT);
+    std::puts("PASS ten 1-ms watchdog stops");
+    std::memcpy(code.data(), &svc, sizeof(svc));
+    runner.push(base, code);
     std::array<const CpuThreadState*, 2> states { &state, &state };
     std::array<bool, 2> background {};
     std::array<IlemuA32RunResult, 2> result {};

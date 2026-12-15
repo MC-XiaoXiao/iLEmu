@@ -1470,18 +1470,24 @@ static int map_canonical_page(const IlemuA32CanonicalPage *request, int fd)
     return 0;
 }
 
+static int install_canonical_page(const IlemuA32CanonicalPage *request)
+{
+    const int fd = receive_alias_fd(request->token);
+    const int error = map_canonical_page(request, fd);
+    if (CALL(__NR_close, fd, 0, 0) < 0)
+        finish(1);
+    return error;
+}
+
 static void handle_canonical_page(const struct Carrier *owner, const IlemuA32Header *header)
 {
     IlemuA32CanonicalPage request;
     if (owner->phase != IDLE || !alias_channel_available || header->payload_size != sizeof(request) ||
         !read_all(&request, sizeof(request)))
         finish(1);
-    const int fd = receive_alias_fd(request.token);
     if (header->opcode == ILEMU_A32_MAP_CANONICAL_PAGE)
         request.page_count = request.page_count ? 0 : 1;
-    const int error = map_canonical_page(&request, fd);
-    if (CALL(__NR_close, fd, 0, 0) < 0)
-        finish(1);
+    const int error = install_canonical_page(&request);
     reply(header->opcode, error, NULL, 0);
 }
 
@@ -2008,7 +2014,7 @@ static uint32_t pending_opcode;
 static size_t pending_previous_count;
 
 static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
-                       const IlemuA32RunRepair *repair)
+                       const IlemuA32RunRepair *repair, const IlemuA32CanonicalPage *canonical)
 {
     last_pair_peer = NULL;
     const bool single_inline = header->opcode == ILEMU_A32_RUN_INLINE;
@@ -2036,7 +2042,13 @@ static void handle_run(struct Carrier *owner, const IlemuA32Header *header,
     if (!read_all(&run_request, request_size))
         finish(1);
 
-    if (repair) {
+    if (canonical) {
+        const int error = install_canonical_page(canonical);
+        if (error) {
+            reply(ILEMU_A32_RUN_AFTER_CANONICAL, error, NULL, 0);
+            return;
+        }
+    } else if (repair) {
         if (repair->operation == ILEMU_A32_REPAIR_MAP_DATA &&
             !read_all(transfer, ILEMU_A32_PAGE_SIZE))
             finish(1);
@@ -2145,24 +2157,32 @@ static void resume_run(struct Carrier *carrier)
 
 static void handle_run_after_repair(struct Carrier *owner, const IlemuA32Header *header)
 {
-    IlemuA32RunRepair repair;
-    if (header->payload_size < sizeof(repair) || !read_all(&repair, sizeof(repair)))
-        finish(1);
-    if ((repair.run_opcode != ILEMU_A32_RUN_GUARDED &&
-         repair.run_opcode != ILEMU_A32_RUN_INLINE &&
-         repair.run_opcode != ILEMU_A32_RUN_INLINE_BATCH &&
-         repair.run_opcode != ILEMU_A32_RUN_INLINE_BATCH_V2) ||
-        repair.operation < ILEMU_A32_REPAIR_MAP_ZERO ||
-        repair.operation > ILEMU_A32_REPAIR_PROTECT)
-        finish(1);
-    const size_t prefix = sizeof(repair) +
-        (repair.operation == ILEMU_A32_REPAIR_MAP_DATA ? ILEMU_A32_PAGE_SIZE : 0);
-    if (header->payload_size < prefix)
-        finish(1);
     IlemuA32Header run = *header;
-    run.opcode = repair.run_opcode;
-    run.payload_size -= prefix;
-    handle_run(owner, &run, &repair);
+    IlemuA32RunRepair repair;
+    IlemuA32CanonicalRun range;
+    const bool canonical = header->opcode == ILEMU_A32_RUN_AFTER_CANONICAL;
+    if (canonical) {
+        if (owner->phase != IDLE || !alias_channel_available ||
+            run.payload_size < sizeof(range) || !read_all(&range, sizeof(range)))
+            finish(1);
+        run.opcode = range.run_opcode;
+        run.payload_size -= sizeof(range);
+    } else {
+        if (run.payload_size < sizeof(repair) || !read_all(&repair, sizeof(repair)) ||
+            repair.operation < ILEMU_A32_REPAIR_MAP_ZERO ||
+            repair.operation > ILEMU_A32_REPAIR_PROTECT)
+            finish(1);
+        const size_t prefix = sizeof(repair) +
+            (repair.operation == ILEMU_A32_REPAIR_MAP_DATA ? ILEMU_A32_PAGE_SIZE : 0);
+        if (run.payload_size < prefix)
+            finish(1);
+        run.opcode = repair.run_opcode;
+        run.payload_size -= prefix;
+    }
+    if (run.opcode != ILEMU_A32_RUN_GUARDED && run.opcode != ILEMU_A32_RUN_INLINE &&
+        run.opcode != ILEMU_A32_RUN_INLINE_BATCH && run.opcode != ILEMU_A32_RUN_INLINE_BATCH_V2)
+        finish(1);
+    handle_run(owner, &run, canonical ? NULL : &repair, canonical ? &range.mapping : NULL);
 }
 
 static int revoke_read_shadow(unsigned index)
@@ -2422,7 +2442,7 @@ int main(void)
             (read_shadow_available ? ILEMU_A32_CAP_READ_SHADOW : 0) |
             (alias_channel_available ?
                 ILEMU_A32_CAP_DATA_ALIAS | ILEMU_A32_CAP_CANONICAL_PAGE |
-                    ILEMU_A32_CAP_CANONICAL_RANGE : 0),
+                    ILEMU_A32_CAP_CANONICAL_RANGE | ILEMU_A32_CAP_RUN_AFTER_CANONICAL : 0),
     };
     reply(ILEMU_A32_HELLO, error, &hello, sizeof(hello));
     if (error)
@@ -2466,12 +2486,13 @@ static _Noreturn void command_loop(struct Carrier *owner)
         case ILEMU_A32_RUN_INLINE:
         case ILEMU_A32_RUN_INLINE_BATCH:
         case ILEMU_A32_RUN_INLINE_BATCH_V2:
-            handle_run(owner, &header, NULL);
+            handle_run(owner, &header, NULL, NULL);
             break;
         case ILEMU_A32_RUN_THREADS:
         case ILEMU_A32_RUN_SLOTS:
             handle_threads(owner, &header);
             break;
+        case ILEMU_A32_RUN_AFTER_CANONICAL:
         case ILEMU_A32_RUN_AFTER_REPAIR:
             handle_run_after_repair(owner, &header);
             break;

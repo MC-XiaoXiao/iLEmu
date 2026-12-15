@@ -55,6 +55,13 @@ public:
     struct FaultRepair {
         RunnerClient::Repair command {};
         std::optional<NativePage> mapping;
+        // A checkpoint may stop execution before the retry. Keep the offer
+        // local until RUN so cancellation cannot leave a phantom mapping.
+        struct Range {
+            NativeMemoryLease* memory;
+            std::array<NativeMemoryLease::CanonicalPage, ILEMU_A32_MAX_CANONICAL_RANGE> pages;
+        };
+        std::optional<Range> range;
     };
 
     explicit RunnerSession(const std::filesystem::path& executable,
@@ -477,7 +484,7 @@ public:
             !result.page->shared_storage && base >= low_address_limit &&
             runner.supports_canonical_pages() && canonical_pages_.size() < canonical_page_limit) {
             const bool direct = prefer_direct_mapping(base);
-            if (try_anonymous_range(memory, base) ||
+            if (try_anonymous_range(memory, base, repair) ||
                 (direct && promote_canonical_page(memory, base, true)))
                 return {};
         }
@@ -550,6 +557,35 @@ public:
         if (!repair.command.operation)
             return runner.run(thread, timeout_ms, inline_request(), nullptr, svc_batch, calls);
         const auto base = repair.command.base;
+        if (repair.range) {
+            const auto count = repair.command.count;
+            install_range(std::span(repair.range->pages).first(count));
+            try {
+                auto outcome = runner.run(thread, timeout_ms, inline_request(), &repair.command);
+                acknowledge_range(base, count);
+                repair.range.reset();
+                repair.command = {};
+                return outcome;
+            } catch (const RunnerResponseError&) {
+                if (repair.command.applied) {
+                    acknowledge_range(base, count);
+                    repair.range.reset();
+                    repair.command = {};
+                    throw;
+                }
+                // The outer error confirms no guest entry and a closed FD.
+                // Retry with the same demand-only mirror as standalone MAP.
+                reject_range(*repair.range->memory, base, count);
+                repair.range.reset();
+                repair.command = {};
+                return runner.run(thread, timeout_ms, inline_request());
+            } catch (...) {
+                // An ambiguous exchange may still hold the descriptor or
+                // have installed the mapping. Retire before dropping pins.
+                runner.retire();
+                throw;
+            }
+        }
         const bool mapping = repair.mapping.has_value();
         if (mapping) {
             // Establish the parent record before a guarded RUN can report a
@@ -1007,7 +1043,7 @@ private:
         return true;
     }
 
-    bool try_anonymous_range(NativeMemoryLease& memory, std::uint32_t base)
+    bool try_anonymous_range(NativeMemoryLease& memory, std::uint32_t base, FaultRepair* repair)
     {
         if (!runner.supports_canonical_ranges() ||
             canonical_pages_.size() + hot_page_count_ >= canonical_page_limit / 2)
@@ -1036,7 +1072,7 @@ private:
         }
         if (available < 2)
             return false;
-        std::array<NativeMemoryLease::CanonicalPage, ILEMU_A32_MAX_CANONICAL_RANGE> offer;
+        std::array<NativeMemoryLease::CanonicalPage, ILEMU_A32_MAX_CANONICAL_RANGE> offer {};
         const auto length = memory.offer_anonymous_range(base, std::span(offer).first(available));
         if (!length)
             return false;
@@ -1050,23 +1086,46 @@ private:
                 !page.storage || !page.permitted)
                 throw std::logic_error("invalid native canonical range offer");
         }
-        for (std::size_t i = 0; i < length; ++i)
-            canonical_pages_.emplace(offer[i].base, std::move(offer[i]));
+        if (repair && runner.supports_canonical_run()) {
+            repair->command = { ILEMU_A32_RUN_AFTER_CANONICAL, base, 0, nullptr, false,
+                offer.front().descriptor, offer.front().offset, static_cast<std::uint32_t>(length) };
+            auto& pending = repair->range.emplace();
+            pending.memory = &memory;
+            std::ranges::move(std::span(offer).first(length), pending.pages.begin());
+            return true;
+        }
+        install_range(std::span(offer).first(length));
         const auto& first = canonical_pages_.at(base);
         try {
             runner.map_canonical_page(base, first.descriptor, first.offset,
                 RunnerClient::CanonicalTarget::Empty, static_cast<std::uint32_t>(length));
         } catch (const RunnerResponseError&) {
-            for (std::size_t i = 0; i < length; ++i)
-                canonical_pages_.erase(static_cast<std::uint32_t>(base + i * native_page_size));
-            rebuild_canonical_mirror(memory, base);
+            reject_range(memory, base, length);
             return true;
         }
+        acknowledge_range(base, length);
+        return true;
+    }
+
+    void install_range(std::span<NativeMemoryLease::CanonicalPage> offer)
+    {
+        for (auto& page : offer)
+            canonical_pages_.emplace(page.base, std::move(page));
+    }
+
+    void reject_range(NativeMemoryLease& memory, std::uint32_t base, std::size_t length)
+    {
+        for (std::size_t i = 0; i < length; ++i)
+            canonical_pages_.erase(static_cast<std::uint32_t>(base + i * native_page_size));
+        rebuild_canonical_mirror(memory, base);
+    }
+
+    void acknowledge_range(std::uint32_t base, std::size_t length)
+    {
         // Stores within this writable run no longer fault. Continue at its end.
         last_private_store_ = static_cast<std::uint32_t>(base + (length - 1) * native_page_size);
         for (std::size_t i = 0; i < length; ++i)
             acknowledge_page(static_cast<std::uint32_t>(base + i * native_page_size));
-        return true;
     }
 
     bool promote_canonical_page(NativeMemoryLease& memory, std::uint32_t base,

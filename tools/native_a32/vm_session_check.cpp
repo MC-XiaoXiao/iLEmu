@@ -8,6 +8,7 @@
 #include "foundation/prepared_file_pages.hpp"
 #include "runner_session.hpp"
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <future>
 #include <iostream>
@@ -22,7 +23,9 @@ using namespace ilemu;
 using namespace ilemu::execution;
 
 namespace ilemu::execution::native_a32 {
-static unsigned finds, unmaps;
+static unsigned finds, unmaps, maps, retries, retirements;
+enum class Reply { Success, Reject, AppliedError, Lost };
+static Reply reply;
 static std::size_t pushed;
 static std::weak_ptr<void> pin;
 static constexpr unsigned page = native_page_size;
@@ -32,7 +35,23 @@ RunnerClient::RunnerClient(const std::filesystem::path&, const std::atomic_bool*
     alias_channel_ = 1;
 }
 RunnerClient::~RunnerClient() = default;
-void RunnerClient::stop() noexcept {}
+void RunnerClient::stop() noexcept { ++retirements; }
+RunnerClient::RunOutcome RunnerClient::run(const CpuThreadState&, std::uint32_t,
+    const std::optional<InlineRequest>&, Repair* repair, SvcBatch*, RegisterCallBatch*)
+{
+    if (!repair) {
+        ++retries;
+        return {};
+    }
+    assert(repair->operation == ILEMU_A32_RUN_AFTER_CANONICAL);
+    assert(repair->count == 4 && repair->canonical_fd >= 0 && !repair->applied);
+    if (reply == Reply::Lost)
+        throw std::runtime_error("lost reply");
+    repair->applied = reply != Reply::Reject;
+    if (reply != Reply::Success)
+        throw RunnerResponseError(EINVAL, std::generic_category());
+    return {};
+}
 void RunnerClient::unmap(unsigned, unsigned bytes)
 {
     assert(!pin.expired() && bytes == 6 * page);
@@ -56,6 +75,7 @@ void RunnerClient::map_data_alias(unsigned, int) { std::abort(); }
 void RunnerClient::map_canonical_page(unsigned, int, std::size_t, CanonicalTarget, unsigned count)
 {
     assert(count == 4);
+    ++maps;
 }
 void RunnerClient::protect(unsigned, unsigned) {}
 void RunnerClient::push(unsigned, const NativePageBytes&) {}
@@ -72,6 +92,102 @@ int main()
 #if defined(__ANDROID__) && defined(__aarch64__)
     tls_alignment = 1;
 #endif
+    // Different task gates may overlap only for two private leases. Release
+    // on the acquiring thread, including the software-assist path.
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        auto left = std::make_unique<AddressSpace>();
+        auto right = std::make_unique<AddressSpace>();
+        left->set_parallel_access(true);
+        right->set_parallel_access(true);
+        left->native_has_writable_aliases_ = (mask & 1) != 0;
+        right->native_has_writable_aliases_ = (mask & 2) != 0;
+        ExecutionMemory source(*left, default_arm_cpu_model());
+        auto lease = source.acquire_native_memory();
+        std::atomic_bool entered { false };
+        std::promise<void> started;
+        auto work = std::async(std::launch::async, [&] {
+            started.set_value();
+            auto assist = right->acquire_native_software_assist();
+            assert(assist);
+            entered.store(true, std::memory_order_release);
+        });
+        started.get_future().wait();
+        using namespace std::chrono_literals;
+        if (mask) {
+            assert(work.wait_for(30ms) == std::future_status::timeout);
+            assert(!entered.load(std::memory_order_acquire));
+        } else {
+            assert(work.wait_for(2s) == std::future_status::ready);
+            assert(entered.load(std::memory_order_acquire));
+        }
+        lease.reset();
+        assert(work.wait_for(2s) == std::future_status::ready);
+        work.get();
+        assert(entered.load(std::memory_order_acquire));
+    }
+#if defined(__ANDROID__)
+    {
+        const auto wait_sleeping = [](pid_t tid) {
+            using namespace std::chrono_literals;
+            const auto path = "/proc/self/task/" + std::to_string(tid) + "/stat";
+            const auto limit = std::chrono::steady_clock::now() + 2s;
+            while (std::chrono::steady_clock::now() < limit) {
+                char buf[256] {};
+                if (const int fd = open(path.c_str(), O_RDONLY); fd >= 0) {
+                    const auto n = read(fd, buf, sizeof(buf) - 1);
+                    close(fd);
+                    if (n > 0) {
+                        const std::string_view view(buf, static_cast<std::size_t>(n));
+                        const auto close_paren = view.rfind(')');
+                        if (close_paren != std::string_view::npos && close_paren + 2 < view.size() &&
+                            view[close_paren + 2] == 'S')
+                            return true;
+                    }
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            return false;
+        };
+        auto reader_a = std::make_unique<AddressSpace>();
+        auto writer = std::make_unique<AddressSpace>();
+        auto reader_b = std::make_unique<AddressSpace>();
+        reader_a->set_parallel_access(true);
+        writer->set_parallel_access(true);
+        reader_b->set_parallel_access(true);
+        writer->native_has_writable_aliases_ = true;
+        ExecutionMemory source_a(*reader_a, default_arm_cpu_model());
+        auto first = source_a.acquire_native_memory();
+        std::atomic_int order { 0 };
+        std::atomic_int writer_order { 0 };
+        std::atomic_int reader_order { 0 };
+        std::promise<pid_t> writer_tid, reader_tid;
+        auto writer_task = std::async(std::launch::async, [&] {
+            writer_tid.set_value(gettid());
+            auto assist = writer->acquire_native_software_assist();
+            assert(assist);
+            writer_order.store(order.fetch_add(1, std::memory_order_acq_rel) + 1,
+                std::memory_order_release);
+        });
+        assert(wait_sleeping(writer_tid.get_future().get()));
+        auto reader_task = std::async(std::launch::async, [&] {
+            reader_tid.set_value(gettid());
+            auto assist = reader_b->acquire_native_software_assist();
+            assert(assist);
+            reader_order.store(order.fetch_add(1, std::memory_order_acq_rel) + 1,
+                std::memory_order_release);
+        });
+        assert(wait_sleeping(reader_tid.get_future().get()));
+        first.reset();
+        using namespace std::chrono_literals;
+        assert(writer_task.wait_for(2s) == std::future_status::ready);
+        assert(reader_task.wait_for(2s) == std::future_status::ready);
+        writer_task.get();
+        reader_task.get();
+        assert(writer_order.load(std::memory_order_acquire) == 1 &&
+            reader_order.load(std::memory_order_acquire) == 2);
+    }
+#endif
+    std::cout << "PASS private reader overlap and exclusive alias admission\n";
     constexpr auto base = low_address_limit * 32;
     constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
     constexpr auto anywhere = AddressSpace::AnonymousMappingMode::Anywhere;
@@ -99,7 +215,12 @@ int main()
         auto lease = bridge.acquire_native_memory();
         assert(!session.load(*lease, base, NativeAccess::Read));
         assert(!session.load(*lease, base + 5 * page, NativeAccess::Read));
-        assert(!session.load(*lease, base + page, NativeAccess::Write));
+        session.runner.canonical_run_supported_ = session.runner.run_repair_supported_ = true;
+        RunnerSession::FaultRepair repair;
+        assert(!session.load(*lease, base + page, NativeAccess::Write, &repair));
+        assert(repair.range && session.canonical_pages_.empty() && !maps);
+        session.run({}, 1, repair);
+        assert(!repair.range && !repair.command.operation && session.dirty_pages_.empty());
         assert(session.canonical_pages_.size() == 4);
         auto& first = session.canonical_pages_.at(base + page);
         pin = first.pin;
@@ -110,6 +231,90 @@ int main()
         auto lease = bridge.acquire_native_memory();
         assert(session.refresh(*lease, proceed) == StopReason::None);
         assert(unmaps == 1 && pin.expired() && !session.pages_.size());
+    }
+    for (auto mode : { Reply::Success, Reply::Reject, Reply::AppliedError, Reply::Lost }) {
+        assert(vm->map_anonymous(base, 4 * page, rw, anywhere));
+        RunnerSession test("range");
+        test.anonymous_allocation(base, base + 4 * page);
+        test.runner.run_repair_supported_ = true;
+        test.runner.canonical_run_supported_ = mode != Reply::Success; // legacy peer
+        auto lease = bridge.acquire_native_memory();
+        RunnerSession::FaultRepair repair;
+        assert(!test.load(*lease, base, NativeAccess::Write, &repair));
+        const auto before = retirements;
+        reply = mode;
+        if (mode == Reply::Success) {
+            assert(maps == 1 && !repair.range && test.canonical_pages_.size() == 4);
+        } else {
+            assert(repair.range && test.canonical_pages_.empty());
+            try {
+                test.run({}, 1, repair);
+                assert(mode == Reply::Reject && retries == 1 && !repair.range);
+                assert(test.canonical_pages_.empty() && test.pages_.size() == 1);
+            } catch (const RunnerResponseError&) {
+                assert(mode == Reply::AppliedError && test.canonical_pages_.size() == 4);
+                assert(!repair.range && !repair.command.operation &&
+                    test.last_private_store_ == base + 3 * page);
+            } catch (const std::runtime_error&) {
+                assert(mode == Reply::Lost && retirements == before + 1);
+                assert(test.canonical_pages_.size() == 4);
+            }
+        }
+        lease.reset();
+        assert(vm->unmap(base, 4 * page));
+    }
+    for (bool observed : { false, true }) {
+        assert(vm->map_anonymous(base, 4 * page, rw, anywhere));
+        if (observed)
+            vm->set_exclusive_write_observer([] {});
+        RunnerSession test("cancel");
+        test.runner.canonical_run_supported_ = test.runner.run_repair_supported_ = true;
+        test.anonymous_allocation(base, base + 4 * page);
+        {
+            auto lease = bridge.acquire_native_memory();
+            RunnerSession::FaultRepair repair;
+            assert(!test.load(*lease, base, NativeAccess::Write, &repair));
+            assert(repair.range.has_value() == !observed);
+            // Simulate a stop at the retry checkpoint.
+        }
+        assert(test.canonical_pages_.empty());
+        vm->set_exclusive_write_observer({});
+        assert(vm->unmap(base, 4 * page));
+    }
+    assert(vm->map_anonymous(base, 4 * page, MemoryPermission::Read, anywhere));
+    {
+        auto lease = bridge.acquire_native_memory();
+        RunnerSession::FaultRepair repair;
+        assert(session.load(*lease, base, NativeAccess::Write, &repair));
+        assert(!repair.range && !repair.command.operation);
+    }
+    assert(vm->unmap(base, 4 * page));
+    std::cout << "PASS fused range, legacy, cancellation, rejection, applied error, lost reply, observer and protection\n";
+    // An exhausted inline budget still permits canonical stores. They
+    // must neither consume a journal slot nor be accepted as promotions.
+    {
+        assert(vm->map_anonymous(base, 6 * page, rw, anywhere));
+        RunnerSession test("journal");
+        auto lease = bridge.acquire_native_memory();
+        for (auto addr : { base, base + page })
+            assert(!test.load(*lease, addr, NativeAccess::Write));
+        assert(test.dirty_pages_.size() == 2 && !test.inline_request());
+        const auto start = base + 2 * page;
+        test.anonymous_allocation(start, base + 6 * page);
+        test.runner.canonical_run_supported_ = test.runner.run_repair_supported_ = true;
+        RunnerSession::FaultRepair repair;
+        assert(!test.load(*lease, start, NativeAccess::Write, &repair));
+        assert(repair.range);
+        reply = Reply::Success;
+        test.run({}, 1, repair);
+        try {
+            test.accept_promoted_pages({ &start, 1 });
+            assert(false);
+        } catch (const std::runtime_error&) {
+            assert(test.dirty_pages_.size() == 2);
+        }
+        lease.reset();
+        assert(vm->unmap(base, 6 * page));
     }
     constexpr unsigned sparse = 16 * 1024 * 1024;
     for (unsigned i = 0; i < 32; ++i) {
@@ -208,7 +413,9 @@ int main()
     auto child = vm->clone();
     {
         auto lease = bridge.acquire_native_memory();
-        assert(!session.load(*lease, base + page, NativeAccess::Write));
+        RunnerSession::FaultRepair repair;
+        assert(!session.load(*lease, base + page, NativeAccess::Write, &repair));
+        assert(!repair.range && !repair.command.operation);
         assert(session.permits(base + page, NativeAccess::Write));
         const auto& original = session.pages_.at(base + page).bytes;
         auto incoming = original;

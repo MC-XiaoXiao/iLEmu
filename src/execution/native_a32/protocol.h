@@ -70,6 +70,7 @@ enum {
     ILEMU_A32_RUN_SVC_CLOCK = 31,
     ILEMU_A32_MAP_CANONICAL_RANGE = 32,
     ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED = 33,
+    ILEMU_A32_RUN_AFTER_CANONICAL = 34,
 };
 
 enum {
@@ -116,6 +117,7 @@ enum {
     ILEMU_A32_CAP_RUN_SVC_CLOCK = 1U << 28,
     ILEMU_A32_CAP_CANONICAL_RANGE = 1U << 29,
     ILEMU_A32_CAP_RUN_SVC_COPYOUT_EXTENDED = 1U << 30,
+    ILEMU_A32_CAP_RUN_AFTER_CANONICAL = 1U << 31,
 };
 
 enum {
@@ -247,6 +249,13 @@ typedef struct {
     uint32_t byte_offset;
     uint32_t page_count; /* Zero for legacy MAP_CANONICAL_PAGE. */
 } IlemuA32CanonicalPage;
+
+/* Same inner RUN and applied/error convention as RUN_AFTER_REPAIR.
+ * Receive and close the transient range FD before replying or entering. */
+typedef struct {
+    uint32_t run_opcode;
+    IlemuA32CanonicalPage mapping;
+} IlemuA32CanonicalRun;
 
 /* INSTALL uses a denied, page-aligned low guest base followed by exactly
  * one page of bytes. REVOKE uses only the base. Neither maps a guest VMA. */

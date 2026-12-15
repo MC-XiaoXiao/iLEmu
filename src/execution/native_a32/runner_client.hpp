@@ -65,6 +65,9 @@ public:
         unsigned permissions;
         const NativePageBytes* data = nullptr;
         bool applied = false;
+        int canonical_fd = -1;
+        std::uint32_t offset = 0;
+        std::uint32_t count = 0;
     };
 
     struct InlinePage {
@@ -115,6 +118,10 @@ public:
     [[nodiscard]] bool supports_canonical_ranges() const noexcept
     {
         return canonical_range_supported_ && supports_canonical_pages();
+    }
+    [[nodiscard]] bool supports_canonical_run() const noexcept
+    {
+        return canonical_run_supported_ && supports_canonical_ranges() && supports_run_repair();
     }
     enum class CanonicalTarget { Empty, PrivateMirror };
     // Stopped runner, under the lease that pins the authorized canonical slot.
@@ -178,7 +185,9 @@ private:
     void receive_bytes(std::span<std::byte>, Clock::time_point deadline);
     void receive_stream(std::span<std::byte>& remaining, Clock::time_point deadline);
     IlemuA32Header receive_header(std::uint32_t opcode, Clock::time_point deadline,
-        bool* repair_applied = nullptr);
+        Repair* repair = nullptr);
+    IlemuA32CanonicalPage canonical_request(std::uint32_t base, int backing_fd,
+        std::size_t byte_offset, CanonicalTarget target, std::uint32_t count);
     void receive_reply(std::uint32_t opcode, std::span<std::byte>,
         Clock::time_point deadline);
     void receive_range_reply(std::uint32_t opcode, std::uint32_t base,
@@ -204,6 +213,7 @@ private:
     int reply_pipe_ = -1;
     bool canonical_page_supported_ = false;
     bool canonical_range_supported_ = false;
+    bool canonical_run_supported_ = false;
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;
     const std::atomic_bool* start_cancelled_ = nullptr;

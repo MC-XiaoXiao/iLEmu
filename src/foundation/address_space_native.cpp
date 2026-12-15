@@ -15,9 +15,52 @@
 #include <utility>
 #include <variant>
 
+#if defined(__ANDROID__)
+#include <pthread.h>
+#include <system_error>
+#endif
+
 namespace ilemu {
 namespace {
-std::shared_mutex native_execution_admission;
+#if defined(__ANDROID__)
+// libc++ broadcasts on every exclusive unlock. Bionic's rwlock skips
+// the wake syscall when there are no waiters. Keep writer preference so
+// alias-capable tasks cannot starve behind arriving private readers.
+class AdmissionMutex {
+public:
+    AdmissionMutex()
+    {
+        pthread_rwlockattr_t attributes;
+        check(pthread_rwlockattr_init(&attributes));
+        int error = pthread_rwlockattr_setkind_np(&attributes,
+            PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+        if (!error)
+            error = pthread_rwlock_init(&lock_, &attributes);
+        pthread_rwlockattr_destroy(&attributes);
+        check(error);
+    }
+    ~AdmissionMutex() { pthread_rwlock_destroy(&lock_); }
+    AdmissionMutex(const AdmissionMutex&) = delete;
+    AdmissionMutex& operator=(const AdmissionMutex&) = delete;
+
+    void lock() { check(pthread_rwlock_wrlock(&lock_)); }
+    void lock_shared() { check(pthread_rwlock_rdlock(&lock_)); }
+    void unlock() noexcept { pthread_rwlock_unlock(&lock_); }
+    void unlock_shared() noexcept { unlock(); }
+
+private:
+    static void check(int error)
+    {
+        if (error)
+            throw std::system_error(error, std::generic_category(), "native memory admission");
+    }
+    pthread_rwlock_t lock_;
+};
+#else
+using AdmissionMutex = std::shared_mutex;
+#endif
+
+AdmissionMutex native_execution_admission;
 
 class NativeAdmission {
 public:
@@ -27,15 +70,15 @@ public:
         // changed between scheduling and acquisition. Alias-capable guests
         // run alone until their writes have been published.
         if (memory.native_has_writable_aliases())
-            admission_.emplace<std::unique_lock<std::shared_mutex>>(native_execution_admission);
+            admission_.emplace<std::unique_lock<AdmissionMutex>>(native_execution_admission);
         else
-            admission_.emplace<std::shared_lock<std::shared_mutex>>(native_execution_admission);
+            admission_.emplace<std::shared_lock<AdmissionMutex>>(native_execution_admission);
     }
 
 private:
     AddressSpace::ExclusiveAccess access_;
-    std::variant<std::monostate, std::shared_lock<std::shared_mutex>,
-        std::unique_lock<std::shared_mutex>> admission_;
+    std::variant<std::monostate, std::shared_lock<AdmissionMutex>,
+        std::unique_lock<AdmissionMutex>> admission_;
 };
 
 class SoftwareAssistLease final : public execution::NativeSoftwareAssistLease {
