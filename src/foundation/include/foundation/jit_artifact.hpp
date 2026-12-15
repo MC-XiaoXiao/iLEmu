@@ -499,7 +499,19 @@ public:
     // Pressure reclamation removes only non-boot artifacts that have no
     // external users. It never changes artifact validity or Guest execution;
     // later runtime lookup simply falls back to the disk record or demand JIT.
-    std::size_t trim_resident_bytes(std::size_t target_bytes) noexcept;
+    struct PressureTrim {
+        std::optional<std::size_t> target;
+        std::size_t probes_left { };
+        std::size_t reclaimed { };
+    };
+    // One bounded slice. Return true once the target or one LRU pass is complete.
+    // The yield predicate runs under the store lock and must not reenter it.
+    bool trim_resident_bytes(PressureTrim& trim, const CancellationCheck& yield);
+    // Let queued writes drain. Cancellation and I/O errors remain terminal.
+    void set_writeback_pressure(bool pressured) noexcept
+    {
+        writeback_pressure_.store(pressured, std::memory_order_relaxed);
+    }
     // Stops optional background persistence and releases queued artifacts.
     // Guest execution and resident-cache lookups remain available.
     void cancel_writeback() noexcept;
@@ -768,6 +780,7 @@ private:
     mutable std::mutex persistence_mutex_;
     mutable std::condition_variable writeback_condition_;
     mutable bool writeback_stopping_ { };
+    std::atomic<bool> writeback_pressure_ { };
     mutable bool writeback_disabled_ { };
     mutable bool background_worker_started_ { };
     mutable std::atomic<bool> writeback_cancel_requested_ { };

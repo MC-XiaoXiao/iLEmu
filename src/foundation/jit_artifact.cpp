@@ -3416,6 +3416,7 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
         // a resident entry to make room for it.
         const auto requires_writeback =
             !artifact->data.native_only() && !writeback_disabled_ &&
+            !writeback_pressure_.load(std::memory_order_relaxed) &&
             !persistence_path_.empty() &&
             limits_.persistence_enabled && limits_.writeback_bytes != 0U &&
             disk == disk_artifacts_.end();
@@ -3440,7 +3441,8 @@ std::shared_ptr<const BlockArtifact> JitArtifactStore::publish(
     }
     if (notify_writeback)
         writeback_condition_.notify_one();
-    if (result && result->data.native_only() && native_persistent_cache_)
+    if (result && result->data.native_only() && native_persistent_cache_ &&
+        !writeback_pressure_.load(std::memory_order_relaxed))
         native_persistent_cache_->offer(
             result, retention != JitArtifactRetention::Background);
     return result;
@@ -3837,37 +3839,42 @@ bool JitArtifactStore::admit_demand_artifact(
     return true;
 }
 
-std::size_t JitArtifactStore::trim_resident_bytes(
-    std::size_t target_bytes) noexcept
+bool JitArtifactStore::trim_resident_bytes(
+    PressureTrim& trim, const CancellationCheck& yield)
 {
-    std::lock_guard lock { mutex_ };
-    if (resident_bytes_ <= target_bytes)
-        return 0U;
-    const auto before = resident_bytes_;
-    for (auto iterator = lru_.begin();
-        iterator != boot_lru_begin_ && resident_bytes_ > target_bytes;) {
-        const auto next = std::next(iterator);
-        const auto* key = static_cast<const JitArtifactKey*>(*iterator);
-        const auto artifact = artifacts_.find(*iterator);
-        if (artifact != artifacts_.end() &&
-            !artifact->second.boot_working_set &&
-            artifact->second.artifact.use_count() == 1U) {
-            const auto was_boot_begin = boot_lru_begin_ == iterator;
-            resident_bytes_ -= artifact->second.resident_bytes;
-            retire_writeback_locked(*key);
-            ++stats_.evictions;
-            ++stats_.payload_evictions;
-            ++stats_.quota_evictions;
-            lru_.erase(iterator);
-            artifacts_.erase(artifact);
-            if (lru_.empty())
-                boot_lru_begin_ = lru_.end();
-            else if (was_boot_begin)
-                boot_lru_begin_ = next;
-        }
-        iterator = next;
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::microseconds { 350 };
+    const std::unique_lock lock { mutex_, std::try_to_lock };
+    if (!lock)
+        return false;
+    if (!trim.target) {
+        trim.target = resident_bytes_ / 2U;
+        trim.probes_left = lru_.size();
     }
-    return before - resident_bytes_;
+    const auto before = trim.reclaimed;
+    while (trim.probes_left && lru_.begin() != boot_lru_begin_ &&
+        resident_bytes_ > *trim.target) {
+        // A single indivisible record can exceed the byte or time allowance.
+        if (trim.reclaimed - before >= 512U * 1024U ||
+            Clock::now() >= deadline || (yield && yield()))
+            return false;
+        --trim.probes_left;
+        const auto front = lru_.begin();
+        const auto artifact = artifacts_.find(*front);
+        if (artifact == artifacts_.end() ||
+            artifact->second.artifact.use_count() != 1U) {
+            // Avoid revisiting a pinned prefix on every slice. Never keep
+            // iterators across unlocks or move a record into the boot set.
+            lru_.splice(boot_lru_begin_, lru_, front);
+            continue;
+        }
+        trim.reclaimed += artifact->second.resident_bytes;
+        erase_resident_locked(artifact);
+        ++stats_.evictions;
+        ++stats_.payload_evictions;
+        ++stats_.quota_evictions;
+    }
+    return true;
 }
 
 void JitArtifactStore::cancel_writeback() noexcept

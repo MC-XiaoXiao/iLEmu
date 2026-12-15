@@ -2709,6 +2709,8 @@ void EmulatorSession::run()
     bool jit_cache_pressure = !native_a32 &&
         host_memory_is_pressured(latest_host_memory_budget);
     bool pressure_reclamation_applied { };
+    std::optional<JitArtifactStore::PressureTrim> pressure_trim;
+    auto next_pressure_trim = last_jit_quota_refresh;
 #if defined(__ANDROID__)
     bool native_retention_pressure_applied { };
     bool native_retention_reclaim_pending { };
@@ -5940,6 +5942,7 @@ void EmulatorSession::run()
             if (shared_cache)
                 shared_cache->set_pressure_limited(jit_cache_pressure);
 
+            jit_artifacts->set_writeback_pressure(memory_pressured);
             if (memory_pressured && !ran_thread &&
                 !pressure_reclamation_applied) {
                 // Host memory pressure also calls for optional work and
@@ -5959,18 +5962,11 @@ void EmulatorSession::run()
                     }
                     runtime->precompile_tasks.clear();
                 }
-                jit_artifacts->cancel_writeback();
-                const auto target = jit_artifacts->stats().resident_bytes / 2U;
-                const auto reclaimed = jit_artifacts->trim_resident_bytes(target);
-                output.line("[jit-pressure] level=" +
-                    std::string {
-                        host_memory_pressure_name(latest_host_memory_budget) } +
-                    " compile=stopped writeback=stopped artifact-reclaimed-bytes=" +
-                    std::to_string(reclaimed) +
-                    " target-resident-bytes=" + std::to_string(target));
+                pressure_trim.emplace();
                 pressure_reclamation_applied = true;
             } else if (!memory_pressured) {
                 pressure_reclamation_applied = false;
+                pressure_trim.reset();
             }
 
             if (!pending_retirement &&
@@ -6044,6 +6040,20 @@ void EmulatorSession::run()
                             std::to_string(jit_code_cache_governor.total_actual()) +
                             " live-code-budget-bytes=" + std::to_string(budget));
                 }
+            }
+        }
+        if (pressure_trim && quota_now >= next_pressure_trim &&
+            !hid_queue.has_pending_events() && live_touch_scheduler.empty() &&
+            live_button_scheduler.empty()) {
+            next_pressure_trim = quota_now + std::chrono::milliseconds { 4 };
+            if (jit_artifacts->trim_resident_bytes(*pressure_trim, [&] {
+                    return physical_input &&
+                        physical_input->generation.generation() != input_observed;
+                })) {
+                output.line("[jit-pressure] writeback=throttled artifact-reclaimed-bytes=" +
+                    std::to_string(pressure_trim->reclaimed) +
+                    " target-resident-bytes=" + std::to_string(*pressure_trim->target));
+                pressure_trim.reset();
             }
         }
         if (ran_thread) {
