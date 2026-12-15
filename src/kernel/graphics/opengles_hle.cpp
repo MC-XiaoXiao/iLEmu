@@ -289,10 +289,81 @@ namespace {
     constexpr std::uint32_t gl_shading_language_version = 0x8b8c;
     constexpr std::uint32_t gl_version = 0x1f02;
     constexpr std::uint32_t gl_extensions = 0x1f03;
+    constexpr std::uint32_t gl_num_compressed_texture_formats = 0x86a2;
+    constexpr std::uint32_t gl_compressed_texture_formats = 0x86a3;
     constexpr std::uint32_t gl_compressed_rgb_pvrtc_2bpp = 0x8c01;
     constexpr std::uint32_t gl_compressed_rgba_pvrtc_2bpp = 0x8c03;
     constexpr std::uint32_t gl_compressed_rgb_pvrtc_4bpp = 0x8c00;
     constexpr std::uint32_t gl_compressed_rgba_pvrtc_4bpp = 0x8c02;
+    constexpr std::array compressed_formats { gl_compressed_rgb_pvrtc_4bpp,
+        gl_compressed_rgb_pvrtc_2bpp, gl_compressed_rgba_pvrtc_4bpp,
+        gl_compressed_rgba_pvrtc_2bpp };
+
+    std::uint32_t generate_texture_mipmaps(
+        GlesResourceStore& resources, std::uint32_t name, bool cube)
+    try {
+        auto* texture = resources.texture(name);
+        if (!texture || !texture->levels.contains(0U))
+            return gles_abi::invalid_operation;
+        const auto& base = texture->levels.at(0U);
+        if (!std::has_single_bit(base.width) || !std::has_single_bit(base.height) ||
+            std::ranges::find(compressed_formats, base.internal_format) !=
+                compressed_formats.end() ||
+            (cube && base.width != base.height))
+            return gles_abi::invalid_operation;
+        const auto faces = cube ? 6U : 1U;
+        for (auto face = 0U; face < faces; ++face) {
+            const auto it = texture->levels.find(face * gles_abi::cube_face_stride);
+            if (it == texture->levels.end() || it->second.width != base.width ||
+                it->second.height != base.height ||
+                it->second.internal_format != base.internal_format ||
+                it->second.pixels().size() !=
+                    static_cast<std::size_t>(base.width) * base.height)
+                return gles_abi::invalid_operation;
+        }
+        // Each level averages a 2x2 footprint, or two samples when one
+        // dimension has already reached one texel.
+        for (auto face = 0U; face < faces; ++face) {
+            auto level = face * gles_abi::cube_face_stride;
+            auto* source = &texture->levels.at(level);
+            while (source->width > 1U || source->height > 1U) {
+                const auto w = std::max(1U, source->width / 2U);
+                const auto h = std::max(1U, source->height / 2U);
+                const auto error = resources.allocate_texture_2d(
+                    name, ++level, base.internal_format, w, h);
+                if (error != gles_abi::no_error)
+                    return error;
+                auto& next = texture->levels.at(level);
+                auto& output = next.writable_pixels();
+                const auto input = source->pixels();
+                for (auto y = 0U; y < h; ++y) {
+                    const auto top = y * 2U;
+                    const auto bottom = std::min(top + 2U, source->height);
+                    for (auto x = 0U; x < w; ++x) {
+                        const auto left = x * 2U;
+                        const auto right = std::min(left + 2U, source->width);
+                        const auto count = (right - left) * (bottom - top);
+                        std::array<std::uint32_t, 4> sums { };
+                        for (auto row = top; row < bottom; ++row) {
+                            for (auto col = left; col < right; ++col) {
+                                const auto pixel = input[row * source->width + col];
+                                for (auto c = 0U; c < 4U; ++c)
+                                    sums[c] += (pixel >> (8U * c)) & 255U;
+                            }
+                        }
+                        for (auto c = 0U; c < 4U; ++c)
+                            output[y * w + x] |=
+                                ((sums[c] + count / 2U) / count) << (8U * c);
+                    }
+                }
+                source = &next;
+            }
+        }
+        return gles_abi::no_error;
+    } catch (const std::bad_alloc&) {
+        return gles_abi::out_of_memory;
+    }
+
     constexpr std::size_t maximum_unsupported_traces = 64;
 
     bool is_valid_display(std::uint32_t display)
@@ -387,9 +458,19 @@ void OpenGlesHle::inherit_state(const OpenGlesHle& parent,
     contexts_ = parent.contexts_;
     // Preserve immutable clear history across fork, with independent
     // renderer storage for subsequent writes in the child.
+    using Group = ContextState::Sharegroup;
+    std::map<const Group*, std::shared_ptr<Group>> groups;
     for (auto& [context_name, context] : contexts_) {
         static_cast<void>(context_name);
-        for (auto& [renderbuffer_name, renderbuffer] : context.renderbuffers) {
+        auto [entry, inserted] = groups.try_emplace(context.sharegroup.get());
+        if (!inserted) {
+            context.sharegroup = entry->second;
+            continue;
+        }
+        context.sharegroup = std::make_shared<Group>(*context.sharegroup);
+        entry->second = context.sharegroup;
+        for (auto& [renderbuffer_name, renderbuffer] :
+            context.sharegroup->renderbuffers) {
             static_cast<void>(renderbuffer_name);
             if (renderbuffer.depth)
                 renderbuffer.depth->identity =
@@ -912,8 +993,9 @@ try {
     const auto identifier = core_surface_identifier(call, surface);
     const auto backing =
         identifier ? surface_store_->find(*identifier) : std::nullopt;
-    auto renderbuffer = context.renderbuffers.find(renderbuffer_name);
-    if (!backing || renderbuffer == context.renderbuffers.end())
+    auto renderbuffer =
+        context.sharegroup->renderbuffers.find(renderbuffer_name);
+    if (!backing || renderbuffer == context.sharegroup->renderbuffers.end())
         return false;
     if (renderbuffer->second.width != backing->width ||
         renderbuffer->second.height != backing->height ||
@@ -968,12 +1050,12 @@ OpenGlesHle::resolve_render_target(UserlandHleCall& call, ContextState& context,
                 writable);
         if (!host_surface)
             return std::nullopt;
-        const auto renderbuffer =
-            context.renderbuffers.find(framebuffer->second.color_renderbuffer);
+        const auto renderbuffer = context.sharegroup->renderbuffers.find(
+            framebuffer->second.color_renderbuffer);
         // Texture rows start at the GL lower edge. A drawable's rows are
         // already in panel order, so it uses the display coordinate origin.
         const bool display_oriented =
-            renderbuffer != context.renderbuffers.end() &&
+            renderbuffer != context.sharegroup->renderbuffers.end() &&
             renderbuffer->second.display_oriented;
         return RenderTargetBinding { RenderTargetKind::Framebuffer,
             host_surface->key(), std::nullopt, nullptr, texture,
@@ -1715,6 +1797,13 @@ void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
     // Drawable queries call the firmware's Objective-C runtime.
     for (const auto symbol : { "_sel_registerName", "_objc_msgSend" })
         registry.register_guest_function("/libobjc.A.dylib", symbol);
+    registry.register_guest_function(
+        "/libobjc.A.dylib", "_class_createInstance");
+    registry.register_guest_function("/libobjc.A.dylib", "_objc_getClass");
+    registry.register_guest_data_symbol(
+        std::string { opengles_image }, "_kEAGLContextPropertySharegroup");
+    registry.register_guest_function(
+        "/CoreFoundation.framework/CoreFoundation", "_CFDictionaryGetValue");
     // Resolve the native capability without patching its Objective-C entry.
     registry.register_guest_function(std::string { opengles_image },
         "-[EAGLContext GetMacroContextPrivate]");
@@ -1734,13 +1823,48 @@ void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
             if (!eagl_context_abi_)
                 eagl_context_abi_ = detect_eagl_context_abi(call);
             if (*eagl_context_abi_ == EaglContextAbi::HostManagedPublicAbi) {
-                const auto key = std::pair { process_id, object };
-                if (!eagl_contexts_.contains(key)) {
-                    const auto handle = next_context_++;
-                    contexts_.emplace(handle, default_context_state(api));
-                    eagl_contexts_.emplace(key, handle);
+                if (eagl_contexts_.contains({ process_id, object })) {
+                    call.set_return(object);
+                    return;
                 }
-                call.set_return(object);
+                const auto initialize = [this, process_id, object, api](
+                                            UserlandHleCall& ready,
+                                            std::uint32_t group) {
+                    auto state = default_context_state(api);
+                    if (group != 0U) {
+                        const auto found = std::ranges::find_if(
+                            contexts_, [group](const auto& entry) {
+                                return entry.second.sharegroup->object == group;
+                            });
+                        if (found == contexts_.end() ||
+                            found->second.client_api != api) {
+                            ready.set_return(0U);
+                            return;
+                        }
+                        state.sharegroup = found->second.sharegroup;
+                    }
+                    const auto handle = next_context_++;
+                    contexts_.emplace(handle, std::move(state));
+                    eagl_contexts_[{ process_id, object }] = handle;
+                    ready.set_return(object);
+                };
+                // The public sharegroup initializer forwards its group in
+                // the firmware's context properties dictionary.
+                const auto properties = call.argument(3);
+                const auto symbol =
+                    call.symbol_address("_kEAGLContextPropertySharegroup");
+                const auto key =
+                    symbol ? call.memory().read32(*symbol) : std::nullopt;
+                if (properties && key && *key) {
+                    call.cpu().registers()[0] = properties;
+                    call.cpu().registers()[1] = *key;
+                    if (call.call_guest_function("_CFDictionaryGetValue",
+                            [initialize](UserlandHleCall& result) {
+                                initialize(result, result.argument(0));
+                            }))
+                        return;
+                }
+                initialize(call, 0U);
                 return;
             }
             call.resume_original_persistently([this, process_id, api](
@@ -1790,14 +1914,51 @@ void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
     registry.register_objc_instance_method(std::string { opengles_image },
         "EAGLContext", "sharegroup", "-[EAGLContext sharegroup]",
         [this](UserlandHleCall& call) {
+            const auto* context = eagl_context(call);
             if (eagl_context_abi_ != EaglContextAbi::HostManagedPublicAbi ||
+                !context ||
                 !eagl_contexts_.contains(
                     { call.process_id(), call.argument(0) })) {
                 call.resume_original_persistently();
                 return;
             }
-            // Host-managed contexts have no firmware sharegroup object.
+            // The properties dictionary retains Objective-C objects. Allocate
+            // a real guest instance while keeping driver storage on the host.
+            const auto group = context->sharegroup;
+            if (group->object) {
+                call.set_return(group->object);
+                return;
+            }
+            call.cpu().registers()[0] = call.intern_string("EAGLSharegroup");
+            if (call.call_guest_function(
+                    "_objc_getClass", [group](UserlandHleCall& resolved) {
+                        if (!resolved.argument(0))
+                            return;
+                        resolved.cpu().registers()[1] = 0U;
+                        if (!resolved.call_guest_function(
+                                "_class_createInstance",
+                                [group](UserlandHleCall& result) {
+                                    group->object = result.argument(0);
+                                }))
+                            resolved.set_return(0U);
+                    }))
+                return;
             call.set_return(0U);
+        });
+    registry.register_objc_instance_method(std::string { opengles_image },
+        "EAGLSharegroup", "APIs", "-[EAGLSharegroup APIs]",
+        [this](UserlandHleCall& call) {
+            const auto object = call.argument(0);
+            if (object &&
+                eagl_context_abi_ == EaglContextAbi::HostManagedPublicAbi) {
+                for (const auto& [handle, context] : contexts_) {
+                    if (context.sharegroup->object == object) {
+                        call.set_return(context.client_api);
+                        return;
+                    }
+                }
+            }
+            call.resume_original_persistently();
         });
     registry.register_objc_class_method(std::string { opengles_image },
         "EAGLContext",
@@ -1943,8 +2104,8 @@ void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
             const auto drawable = call.argument(3);
             const auto renderbuffer_name = context->bound_renderbuffer;
             const auto renderbuffer =
-                context->renderbuffers.find(renderbuffer_name);
-            if (renderbuffer == context->renderbuffers.end()) {
+                context->sharegroup->renderbuffers.find(renderbuffer_name);
+            if (renderbuffer == context->sharegroup->renderbuffers.end()) {
                 call.set_return(0U);
                 return;
             }
@@ -1971,10 +2132,10 @@ void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
                                 if (found != contexts_.end()) {
                                     auto& target_context = found->second;
                                     const auto buffer =
-                                        target_context.renderbuffers.find(
-                                            renderbuffer_name);
-                                    if (buffer !=
-                                            target_context.renderbuffers.end() &&
+                                        target_context.sharegroup->renderbuffers
+                                            .find(renderbuffer_name);
+                                    if (buffer != target_context.sharegroup
+                                                      ->renderbuffers.end() &&
                                         buffer->second.identity ==
                                             renderbuffer_id) {
                                         for (auto& [framebuffer_name,
@@ -2114,8 +2275,8 @@ void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
             context->bound_framebuffer = framebuffer->first;
             const auto binding = resolve_render_target(call, *context);
             context->bound_framebuffer = saved_framebuffer;
-            const auto& renderbuffer =
-                context->renderbuffers.at(context->bound_renderbuffer);
+            const auto& renderbuffer = context->sharegroup->renderbuffers.at(
+                context->bound_renderbuffer);
             if (renderbuffer.native_window != 0U) {
                 present_eagl_window_async(call, *context, binding);
                 return;
@@ -2901,7 +3062,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     });
     const auto get_integer_state = [this](UserlandHleCall& call, bool as_float) {
         const auto name = call.argument(0);
-        const bool enumerated = name == gles_abi::alpha_test_function ||
+        const bool enumerated = name == gl_compressed_texture_formats ||
+            name == gles_abi::alpha_test_function ||
             name == gles_abi::blend_equation_rgb ||
             name == gles_abi::blend_equation_alpha ||
             name == gles_abi::matrix_mode_query || name == gles_abi::active_texture ||
@@ -2925,6 +3087,13 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         std::array<std::uint32_t, 4> values { };
         std::size_t count = 1;
         switch (call.argument(0)) {
+        case gl_num_compressed_texture_formats:
+            values[0] = compressed_formats.size();
+            break;
+        case gl_compressed_texture_formats:
+            values = compressed_formats;
+            count = compressed_formats.size();
+            break;
         case gles_abi::max_texture_lod_bias:
             values[0] = static_cast<std::uint32_t>(gles_abi::texture_lod_bias_limit);
             break;
@@ -3831,6 +4000,22 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             context, cube ? gles_abi::texture_cube_map : target);
         return std::pair { binding, image_level };
     };
+    const auto generate_mipmap = [this](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        const auto target = call.argument(0);
+        const bool cube = target == gles_abi::texture_cube_map;
+        if (!context || (!cube && target != gles_abi::texture_2d)) {
+            set_gl_error(call,
+                context ? gles_abi::invalid_enum : gles_abi::invalid_operation);
+            return;
+        }
+        const auto name = active_texture(*context, target);
+        const auto error = generate_texture_mipmaps(resources_, name, cube);
+        if (error != gles_abi::no_error)
+            set_gl_error(call, error);
+    };
+    add("_glGenerateMipmap", generate_mipmap);
+    add("_glGenerateMipmapOES", generate_mipmap);
     add("_glTexImage2D", [this, texture_image](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto level = static_cast<std::int32_t>(call.argument(1));
@@ -3877,10 +4062,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             return;
         const auto [binding, image_level] = *image;
         const auto format = call.argument(2);
-        if (format != gl_compressed_rgb_pvrtc_2bpp &&
-            format != gl_compressed_rgba_pvrtc_2bpp &&
-            format != gl_compressed_rgb_pvrtc_4bpp &&
-            format != gl_compressed_rgba_pvrtc_4bpp) {
+        if (std::ranges::find(compressed_formats, format) ==
+            compressed_formats.end()) {
             set_gl_error(call, gles_abi::invalid_enum);
             return;
         }
@@ -3956,33 +4139,49 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     };
-    state("_glTexParameteri", [set_texture_parameter](UserlandHleCall& call) {
-        const auto raw = call.argument(2);
+    const auto texture_parameter_vector = [this](auto setter) {
+        return [this, setter](UserlandHleCall& call) {
+            const auto raw = call.memory().read32(call.argument(2));
+            if (!raw) {
+                set_gl_error(call, gles_abi::invalid_value);
+                return;
+            }
+            setter(call, *raw);
+        };
+    };
+    const auto set_integer = [set_texture_parameter](
+                                 UserlandHleCall& call, std::uint32_t raw) {
         const auto value =
             call.argument(1) == gles_abi::texture_max_anisotropy
                 ? std::bit_cast<std::uint32_t>(
                       static_cast<float>(static_cast<std::int32_t>(raw)))
                 : raw;
         set_texture_parameter(call, value);
+    };
+    const auto set_float = [this, set_texture_parameter](
+                               UserlandHleCall& call, std::uint32_t raw) {
+        if (call.argument(1) == gles_abi::texture_max_anisotropy) {
+            set_texture_parameter(call, raw);
+            return;
+        }
+        const auto value = std::bit_cast<float>(raw);
+        if (!std::isfinite(value) || value < 0.0F ||
+            static_cast<double>(value) >
+                std::numeric_limits<std::uint32_t>::max()) {
+            set_gl_error(call, gles_abi::invalid_enum);
+            return;
+        }
+        set_texture_parameter(
+            call, static_cast<std::uint32_t>(std::round(value)));
+    };
+    state("_glTexParameteri", [set_integer](UserlandHleCall& call) {
+        set_integer(call, call.argument(2));
     });
-    add("_glTexParameterf",
-        [this, set_texture_parameter](UserlandHleCall& call) {
-            // Keep continuous parameters as float bits in the resource store.
-            const auto raw = call.argument(2);
-            if (call.argument(1) == gles_abi::texture_max_anisotropy) {
-                set_texture_parameter(call, raw);
-                return;
-            }
-            const auto value = std::bit_cast<float>(raw);
-            if (!std::isfinite(value) || value < 0.0F ||
-                static_cast<double>(value) >
-                    std::numeric_limits<std::uint32_t>::max()) {
-                set_gl_error(call, gles_abi::invalid_enum);
-                return;
-            }
-            set_texture_parameter(
-                call, static_cast<std::uint32_t>(std::round(value)));
-        });
+    add("_glTexParameterf", [set_float](UserlandHleCall& call) {
+        set_float(call, call.argument(2));
+    });
+    add("_glTexParameteriv", texture_parameter_vector(set_integer));
+    add("_glTexParameterfv", texture_parameter_vector(set_float));
     add("_glTexParameterx", [set_texture_parameter](UserlandHleCall& call) {
         const auto raw = call.argument(2);
         const auto value =

@@ -232,7 +232,11 @@ private:
         std::uint32_t bound_framebuffer { };
         std::uint32_t bound_renderbuffer { };
         std::map<std::uint32_t, FramebufferState> framebuffers;
-        std::map<std::uint32_t, RenderbufferState> renderbuffers;
+        struct Sharegroup {
+            std::uint32_t object { };
+            std::map<std::uint32_t, RenderbufferState> renderbuffers;
+        };
+        std::shared_ptr<Sharegroup> sharegroup { std::make_shared<Sharegroup>() };
         GlesPixelUnpack unpack;
         bool unpack_client_storage { };
         std::uint32_t pack_alignment { gles_abi::default_pixel_alignment };

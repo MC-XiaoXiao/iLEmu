@@ -88,8 +88,8 @@ const GlesResourceStore::TextureLevel* OpenGlesHle::current_framebuffer_level(
     const auto complete = [&](std::uint32_t name, bool depth) {
         if (name == 0U)
             return true;
-        const auto buffer = context.renderbuffers.find(name);
-        if (buffer == context.renderbuffers.end() ||
+        const auto buffer = context.sharegroup->renderbuffers.find(name);
+        if (buffer == context.sharegroup->renderbuffers.end() ||
             buffer->second.width != level->second.width ||
             buffer->second.height != level->second.height)
             return false;
@@ -117,9 +117,10 @@ OpenGlesHle::DepthBufferState* OpenGlesHle::current_depth_buffer(
     const auto framebuffer = context.framebuffers.find(context.bound_framebuffer);
     if (framebuffer == context.framebuffers.end())
         return nullptr;
-    const auto buffer =
-        context.renderbuffers.find(framebuffer->second.depth_renderbuffer);
-    return buffer != context.renderbuffers.end() && buffer->second.depth
+    const auto buffer = context.sharegroup->renderbuffers.find(
+        framebuffer->second.depth_renderbuffer);
+    return buffer != context.sharegroup->renderbuffers.end() &&
+                   buffer->second.depth
                ? &*buffer->second.depth
                : nullptr;
 }
@@ -170,8 +171,8 @@ std::uint32_t OpenGlesHle::ensure_renderbuffer_storage(ContextState& context,
     std::uint32_t name, std::uint32_t width, std::uint32_t height,
     std::uint32_t internal_format)
 try {
-    auto renderbuffer = context.renderbuffers.find(name);
-    if (renderbuffer == context.renderbuffers.end())
+    auto renderbuffer = context.sharegroup->renderbuffers.find(name);
+    if (renderbuffer == context.sharegroup->renderbuffers.end())
         return gles_abi::invalid_operation;
     std::optional<DepthBufferState> depth;
     if (width != 0 && height != 0 &&
@@ -196,10 +197,15 @@ try {
     renderbuffer->second.native_window = 0U;
     renderbuffer->second.pending_drawable_surface = 0U;
     renderbuffer->second.drawable_surface_id.reset();
-    for (auto& [framebuffer_name, framebuffer] : context.framebuffers) {
-        static_cast<void>(framebuffer_name);
-        if (framebuffer.color_renderbuffer == name)
-            framebuffer.color_texture = renderbuffer->second.color_texture;
+    // Storage can be allocated by a different context from the one
+    // that attached the renderbuffer to its local framebuffer.
+    for (auto& [handle, owner] : contexts_) {
+        if (owner.sharegroup != context.sharegroup)
+            continue;
+        for (auto& [framebuffer_name, framebuffer] : owner.framebuffers) {
+            if (framebuffer.color_renderbuffer == name)
+                framebuffer.color_texture = renderbuffer->second.color_texture;
+        }
     }
     return gles_abi::no_error;
 } catch (const std::bad_alloc&) {
@@ -212,7 +218,7 @@ std::uint32_t OpenGlesHle::stage_eagl_window_surface(ContextState& context,
 {
     const auto error = ensure_renderbuffer_storage(
         context, name, pixels.width, pixels.height, gles_abi::bgra_apple);
-    auto& buffer = context.renderbuffers.at(name);
+    auto& buffer = context.sharegroup->renderbuffers.at(name);
     // Preserve QuartzCore's ownership while there is no writable IOSurface.
     // The previously presented IOSurface belongs to the compositor.
     if (error != gles_abi::no_error) {
@@ -231,7 +237,8 @@ void OpenGlesHle::present_eagl_window_async(UserlandHleCall& call,
     const std::optional<RenderTargetBinding>& binding)
 try {
     const auto renderbuffer_name = context.bound_renderbuffer;
-    const auto& renderbuffer = context.renderbuffers.at(renderbuffer_name);
+    const auto& renderbuffer =
+        context.sharegroup->renderbuffers.at(renderbuffer_name);
     const auto window = GuestEaglWindow::open(call, renderbuffer.native_window);
     std::shared_ptr<void> transport;
     if (renderbuffer.drawable_surface_id && binding &&
@@ -263,8 +270,9 @@ try {
         if (found == contexts_.end())
             return nullptr;
         auto& state = found->second;
-        const auto buffer = state.renderbuffers.find(renderbuffer_name);
-        if (buffer == state.renderbuffers.end() ||
+        const auto buffer =
+            state.sharegroup->renderbuffers.find(renderbuffer_name);
+        if (buffer == state.sharegroup->renderbuffers.end() ||
             buffer->second.identity != buffer_id ||
             buffer->second.native_window != address ||
             buffer->second.pending_drawable_surface != pending ||
@@ -283,7 +291,8 @@ try {
                 ready.set_return(0U);
                 return;
             }
-            auto& buffer = current->renderbuffers.at(renderbuffer_name);
+            auto& buffer =
+                current->sharegroup->renderbuffers.at(renderbuffer_name);
             const auto attached = next_surface != 0U &&
                                   attach_eagl_window_surface(ready, *current,
                                       renderbuffer_name, address, next_surface);
@@ -376,8 +385,8 @@ void OpenGlesHle::complete_drawable_storage(UserlandHleCall& call,
             return;
         }
         auto& context = found->second;
-        const auto buffer = context.renderbuffers.find(name);
-        if (buffer == context.renderbuffers.end() ||
+        const auto buffer = context.sharegroup->renderbuffers.find(name);
+        if (buffer == context.sharegroup->renderbuffers.end() ||
             buffer->second.identity != renderbuffer_id ||
             (window == 0U && buffer->second.native_window != 0U)) {
             ready.set_return(0U);
@@ -635,15 +644,16 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             return;
         }
         for (std::int32_t index = 0; index < count; ++index) {
-            const auto name = available_name(context->renderbuffers);
+            const auto name =
+                available_name(context->sharegroup->renderbuffers);
             if (name == 0U) {
                 set_gl_error(call, gles_abi::out_of_memory);
                 return;
             }
-            context->renderbuffers.try_emplace(name);
+            context->sharegroup->renderbuffers.try_emplace(name);
             if (!call.memory().write32(
                     output + static_cast<std::uint32_t>(index) * 4U, name)) {
-                context->renderbuffers.erase(name);
+                context->sharegroup->renderbuffers.erase(name);
                 set_gl_error(call, gles_abi::invalid_value);
                 return;
             }
@@ -653,10 +663,11 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
     add("_glGenRenderbuffersOES", generate_renderbuffers);
     const auto is_renderbuffer = [this](UserlandHleCall& call) {
         const auto* context = current_context(call);
-        call.set_return(context != nullptr && context->renderbuffers.contains(
-                                                  call.argument(0))
-                            ? 1U
-                            : 0U);
+        call.set_return(
+            context != nullptr && context->sharegroup->renderbuffers.contains(
+                                      call.argument(0))
+                ? 1U
+                : 0U);
     };
     add("_glIsRenderbuffer", is_renderbuffer);
     add("_glIsRenderbufferOES", is_renderbuffer);
@@ -671,7 +682,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             return;
         }
         const auto name = call.argument(1);
-        if (name != 0U && !context->renderbuffers.contains(name)) {
+        if (name != 0U && !context->sharegroup->renderbuffers.contains(name)) {
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
@@ -729,7 +740,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
-        if (name != 0U && !context->renderbuffers.contains(name)) {
+        if (name != 0U && !context->sharegroup->renderbuffers.contains(name)) {
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
@@ -747,14 +758,14 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             framebuffer->second.color_texture_target = 0U;
             return;
         }
-        const auto renderbuffer = context->renderbuffers.find(name);
-        if (renderbuffer == context->renderbuffers.end()) {
+        const auto renderbuffer = context->sharegroup->renderbuffers.find(name);
+        if (renderbuffer == context->sharegroup->renderbuffers.end()) {
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
         framebuffer->second.color_renderbuffer = name;
         framebuffer->second.color_texture =
-            context->renderbuffers.at(name).color_texture;
+            context->sharegroup->renderbuffers.at(name).color_texture;
         framebuffer->second.color_texture_target = gles_abi::renderbuffer;
     };
     add("_glFramebufferRenderbuffer", framebuffer_renderbuffer);
@@ -768,10 +779,11 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
         const auto target = call.argument(0);
         const auto parameter = call.argument(1);
         const auto output = call.argument(2);
-        const auto renderbuffer =
-            context->renderbuffers.find(context->bound_renderbuffer);
+        const auto renderbuffer = context->sharegroup->renderbuffers.find(
+            context->bound_renderbuffer);
         if (target != gles_abi::renderbuffer ||
-            renderbuffer == context->renderbuffers.end() || output == 0U) {
+            renderbuffer == context->sharegroup->renderbuffers.end() ||
+            output == 0U) {
             set_gl_error(call, target != gles_abi::renderbuffer
                                    ? gles_abi::invalid_enum
                                    : gles_abi::invalid_operation);
@@ -820,8 +832,9 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
                 set_gl_error(call, gles_abi::invalid_value);
                 return;
             }
-            const auto renderbuffer = context->renderbuffers.find(*name);
-            if (renderbuffer == context->renderbuffers.end())
+            const auto renderbuffer =
+                context->sharegroup->renderbuffers.find(*name);
+            if (renderbuffer == context->sharegroup->renderbuffers.end())
                 continue;
             for (auto& [framebuffer_name, framebuffer] :
                 context->framebuffers) {
@@ -843,7 +856,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
                 context->bound_renderbuffer = 0U;
             if (renderbuffer->second.color_texture != 0U)
                 resources_.erase_texture(renderbuffer->second.color_texture);
-            context->renderbuffers.erase(renderbuffer);
+            context->sharegroup->renderbuffers.erase(renderbuffer);
         }
         // QuartzCore owns the drawable allocation. Release its outstanding
         // surface before a deleted name is reused for a new drawable.

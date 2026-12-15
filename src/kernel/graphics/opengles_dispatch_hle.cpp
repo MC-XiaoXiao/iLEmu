@@ -549,8 +549,8 @@ std::uint32_t OpenGlesDispatchHle::set_surface_parameter(UserlandHleCall& call,
                           words[2]) != gles_abi::no_error)
             return bad_value;
         const auto buffer =
-            context.renderbuffers.find(context.bound_renderbuffer);
-        if (buffer != context.renderbuffers.end())
+            context.sharegroup->renderbuffers.find(context.bound_renderbuffer);
+        if (buffer != context.sharegroup->renderbuffers.end())
             texture = buffer->second.color_texture;
     }
     if (texture == 0U)

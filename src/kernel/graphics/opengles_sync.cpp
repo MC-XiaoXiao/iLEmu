@@ -21,9 +21,10 @@ namespace {
     // MakeCurrent park at their validated preparation boundaries instead.
     bool flush_boundary(std::string_view symbol)
     {
-        return symbol == "_gliSetInteger" ||
-               symbol == "_glFinish" || symbol == "_glFlush" ||
-               symbol == "_glReadPixels" || symbol == "_glClear" ||
+        return symbol == "_gliSetInteger" || symbol == "_glFinish" ||
+               symbol == "_glFlush" || symbol == "_glReadPixels" ||
+               symbol == "_glClear" || symbol == "_glGenerateMipmap" ||
+               symbol == "_glGenerateMipmapOES" ||
                symbol == "_glRenderbufferStorage" ||
                symbol == "_glRenderbufferStorageOES" ||
                symbol == "_eglSwapBuffers" || symbol == "_eglDestroySurface" ||
