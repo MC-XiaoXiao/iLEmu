@@ -9,7 +9,6 @@
 #include "kernel/opengles_hle.hpp"
 
 #include <algorithm>
-#include <limits>
 #include <memory>
 #include <new>
 #include <vector>
@@ -54,16 +53,17 @@ namespace {
     };
 
     template <typename Objects>
-    std::uint32_t available_name(const Objects& objects, std::uint32_t start = 1U)
+    std::uint32_t available_name(const Objects& objects)
     {
-        auto name = start;
-        do {
-            if (!objects.contains(name))
-                return name;
-            name = name == std::numeric_limits<std::uint32_t>::max()
-                       ? 1U : name + 1U;
-        } while (name != start);
-        return 0U;
+        // Both namespaces reuse the lowest free nonzero name on drawable rebuilds.
+        std::uint32_t name = 1U;
+        for (const auto& entry : objects) {
+            if (entry.first > name)
+                break;
+            if (entry.first == name && ++name == 0U)
+                return 0U;
+        }
+        return name;
     }
 } // namespace
 
@@ -431,10 +431,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             return;
         }
         for (std::int32_t index = 0; index < count; ++index) {
-            // Advance through the namespace so a drawable rebuild gets a
-            // fresh name. Deleted names become candidates after wraparound.
-            const auto name = available_name(context->framebuffers,
-                context->next_framebuffer);
+            const auto name = available_name(context->framebuffers);
             if (name == 0U) {
                 set_gl_error(call, gles_abi::out_of_memory);
                 return;
@@ -446,8 +443,6 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
                 set_gl_error(call, gles_abi::invalid_value);
                 return;
             }
-            context->next_framebuffer =
-                name == std::numeric_limits<std::uint32_t>::max() ? 1U : name + 1U;
         }
     };
     add("_glGenFramebuffers", generate_framebuffers);

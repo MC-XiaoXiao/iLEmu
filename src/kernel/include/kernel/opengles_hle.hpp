@@ -198,7 +198,6 @@ private:
             vertex_array_objects;
         std::uint32_t bound_framebuffer { };
         std::uint32_t bound_renderbuffer { };
-        std::uint32_t next_framebuffer { 1U };
         std::map<std::uint32_t, FramebufferState> framebuffers;
         std::map<std::uint32_t, RenderbufferState> renderbuffers;
         GlesPixelUnpack unpack;
