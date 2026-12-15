@@ -2828,7 +2828,11 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         const auto reference = static_cast<std::int32_t>(call.argument(1));
         alpha_function(call, static_cast<float>(reference) / 65536.0F);
     });
-    add("_glGetIntegerv", [this](UserlandHleCall& call) {
+    const auto get_integer_state = [this](UserlandHleCall& call, bool as_float) {
+        const auto encode = [as_float](std::uint32_t value) {
+            return as_float ? std::bit_cast<std::uint32_t>(static_cast<float>(value))
+                            : value;
+        };
         auto* context = current_context(call);
         const auto output = call.argument(1);
         if (context == nullptr || output == 0) {
@@ -2973,14 +2977,15 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                 set_gl_error(call, gles_abi::invalid_enum);
                 return;
             }
-            with_program_limits(call, [this](UserlandHleCall& resumed,
+            with_program_limits(call, [this, encode](UserlandHleCall& resumed,
                                           bool ready) {
                 const auto limit =
                     ready ? program_integer_limit(resumed.argument(0))
                           : std::nullopt;
                 if (!limit)
                     set_gl_error(resumed, gles_abi::invalid_operation);
-                else if (!resumed.memory().write32(resumed.argument(1), *limit))
+                else if (!resumed.memory().write32(
+                             resumed.argument(1), encode(*limit)))
                     set_gl_error(resumed, gles_abi::invalid_value);
             });
             return;
@@ -3022,16 +3027,24 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_enum);
             return;
         }
+        const bool signed_coordinates = call.argument(0) == gles_abi::viewport_query ||
+            call.argument(0) == gles_abi::scissor_box;
         for (std::size_t index = 0; index < count; ++index) {
+            const auto value = as_float && signed_coordinates
+                ? std::bit_cast<std::uint32_t>(
+                      static_cast<float>(static_cast<std::int32_t>(values[index])))
+                : encode(values[index]);
             if (!call.memory().write32(
-                    output + static_cast<std::uint32_t>(index * 4U),
-                    values[index])) {
+                    output + static_cast<std::uint32_t>(index * 4U), value)) {
                 set_gl_error(call, gles_abi::invalid_value);
                 return;
             }
         }
+    };
+    add("_glGetIntegerv", [get_integer_state](UserlandHleCall& call) {
+        get_integer_state(call, false);
     });
-    add("_glGetFloatv", [this](UserlandHleCall& call) {
+    add("_glGetFloatv", [this, get_integer_state](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto output = call.argument(1);
         if (context == nullptr || output == 0) {
@@ -3056,21 +3069,6 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             current[0] = context->alpha_test.reference;
             values = &current;
             count = 1U;
-        } else if (call.argument(0) == gles_abi::maximum_texture_anisotropy) {
-            const auto maximum =
-                open_gles_guest_capabilities(context->guest_capabilities)
-                    .maximum_texture_anisotropy;
-            if (maximum == 0U) {
-                set_gl_error(call, gles_abi::invalid_enum);
-                return;
-            }
-            current[0] = static_cast<float>(maximum);
-            values = &current;
-            count = 1U;
-        } else if (call.argument(0) == gles_abi::vertex_array_binding_oes) {
-            current[0] = static_cast<float>(context->bound_vertex_array);
-            values = &current;
-            count = 1U;
         } else if (call.argument(0) == gles_abi::modelview_matrix_query) {
             values = &context->modelview_matrix.values();
             count = values->size();
@@ -3082,7 +3080,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                           .texture_matrix.values();
             count = values->size();
         } else {
-            set_gl_error(call, gles_abi::invalid_enum);
+            get_integer_state(call, true);
             return;
         }
         for (std::size_t index = 0; index < count; ++index) {
