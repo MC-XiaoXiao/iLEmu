@@ -252,8 +252,15 @@ bool VulkanPresentTiming::calibrate()
 #endif
 
 VkResult VulkanPresentTiming::present(VkQueue queue,
-    const VkPresentInfoKHR& info, std::chrono::nanoseconds period)
+    const VkPresentInfoKHR& info, std::chrono::nanoseconds period,
+    std::mutex& queue_mutex, std::chrono::steady_clock::time_point* submitted_at)
 {
+    const auto enqueue = [&](const VkPresentInfoKHR& submission) {
+        std::lock_guard lock { queue_mutex };
+        if (submitted_at)
+            *submitted_at = std::chrono::steady_clock::now();
+        return vkQueuePresentKHR(queue, &submission);
+    };
 #if defined(VK_EXT_present_timing)
     if (swapchain_ != VK_NULL_HANDLE && info.swapchainCount == 1 &&
         info.pSwapchains[0] == swapchain_ && period.count() > 0 &&
@@ -261,28 +268,33 @@ VkResult VulkanPresentTiming::present(VkQueue queue,
         auto domains = structure<VkSwapchainTimeDomainPropertiesEXT>(
             VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT);
         std::uint64_t counter { };
-        const auto now = std::chrono::steady_clock::now();
         if (time_domains_(device_, swapchain_, &domains, &counter) !=
                 VK_SUCCESS ||
             ((counter != domain_counter_ ||
-                 now - calibrated_at_ > std::chrono::seconds(1)) &&
+                 std::chrono::steady_clock::now() - calibrated_at_ >
+                     std::chrono::seconds(1)) &&
                 !calibrate())) {
             detach();
-            return vkQueuePresentKHR(queue, &info);
+            return enqueue(info);
         }
-        const auto lead = period + period / 2;
-        // A gap spanning two display periods breaks the source cadence.
-        // Re-anchor that boundary so its depleted buffer does not carry into
-        // the next continuous animation. Ordinary late frames retain phase.
-        if (period != period_ ||
-            last_submission_ == std::chrono::steady_clock::time_point { } ||
-            now - last_submission_ > 2 * period) {
-            target_ = now + lead;
-        } else {
-            // Retain phase through normal translation jitter. A missed target
-            // is presented as soon as possible, without refilling the buffer.
-            target_ = std::clamp(target_ + period, now, now + lead + period);
+        // Calibration maps clocks, not the physical VSync phase. Request
+        // the earliest safe first pixel and let FIFO quantize to scanout.
+        // Keep the resulting nominal phase through ordinary submit jitter.
+        const auto now = std::chrono::steady_clock::now();
+        const auto earliest = now + period / 6;
+        const auto latest = now + period + period / 2;
+        auto next = now + period / 3;
+        if (period == period_ &&
+            last_submission_ != std::chrono::steady_clock::time_point { } &&
+            now - last_submission_ <= 2 * period) {
+            // A late submission needs only the minimum lead. Adding a whole
+            // refresh here would carry that extra latency into every frame.
+            const auto nominal = target_ + period;
+            if (nominal <= latest)
+                next = std::max(nominal, earliest);
         }
+        // Bursts and period changes can rebase behind the previous request.
+        target_ = std::max(target_, next);
         period_ = period;
         last_submission_ = now;
         const auto delta = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -293,7 +305,7 @@ VkResult VulkanPresentTiming::present(VkQueue queue,
                                         static_cast<std::uint64_t>(delta) ||
             present_id_ == std::numeric_limits<std::uint64_t>::max()) {
             detach();
-            return vkQueuePresentKHR(queue, &info);
+            return enqueue(info);
         }
         ++present_id_;
         auto timing = structure<VkPresentTimingInfoEXT>(
@@ -315,11 +327,13 @@ VkResult VulkanPresentTiming::present(VkQueue queue,
         ids.pNext = &timings;
         auto timed = info;
         timed.pNext = &ids;
-        return vkQueuePresentKHR(queue, &timed);
+        return enqueue(timed);
     }
     // Synthetic frames and power transitions have no cadence to preserve.
     last_submission_ = { };
+    target_ = { };
+    period_ = { };
 #endif
-    return vkQueuePresentKHR(queue, &info);
+    return enqueue(info);
 }
 } // namespace ilemu

@@ -35,6 +35,30 @@ struct MobileFramebufferHle::NativeSubmission {
         std::vector<Copy> copies;
         std::vector<HostRectangle> damage;
         std::uint32_t background { };
+        bool single_panel_layer { };
+
+        bool opaque_panel(const HostRectangle& full) const
+        {
+            if (!single_panel_layer || copies.empty())
+                return false;
+            const auto& layer = copies.front();
+            if (layer.destination_rectangle != full ||
+                layer.source_rectangle != full)
+                return false;
+            // BGRA and ARGB1555 may be translucent. Even RGB555 can have
+            // newer native writes. Inspect only an authoritative CPU shadow
+            // on the ordered worker, never force a GPU readback or snapshot.
+            const auto mapping = layer.source->try_map_current_cpu(false);
+            if (!mapping)
+                return false;
+            const auto& frame = mapping->frame();
+            return frame.width == full.width && frame.height == full.height &&
+                   frame.pixels.size() ==
+                       static_cast<std::size_t>(full.width) * full.height &&
+                   std::ranges::all_of(frame.pixels, [](std::uint32_t pixel) {
+                       return (pixel >> 24U) == 255U;
+                   });
+        }
 
         bool execute() const
         {
@@ -42,7 +66,16 @@ struct MobileFramebufferHle::NativeSubmission {
             if (!encoder)
                 return false;
             const auto descriptor = target->descriptor();
-            const HostRectangle full { 0, 0, descriptor.width, descriptor.height };
+            const HostRectangle full { 0, 0, descriptor.width,
+                descriptor.height };
+            // Partial damage clips every ordinary draw. Replace preservation,
+            // clears and clipped blending together with one complete overwrite.
+            if (previous && opaque_panel(full)) {
+                return encoder->copy(copies.front().source, target, full, full,
+                           HostCompositeMode::Copy, 0xffU, HostFilter::Nearest,
+                           HostRotation::Identity) &&
+                       encoder->submit(PerfSubmitReason::Compositor);
+            }
             if (previous && !encoder->copy(previous, target, full, full,
                     HostCompositeMode::Copy, 0xffU, HostFilter::Nearest,
                     HostRotation::Identity))
@@ -444,6 +477,7 @@ MobileFramebufferHle::submit_host_layers(UserlandHleCall& call)
         work->previous = scanout_surface_;
         work->previous_lease = scanout_lease_;
     }
+    work->single_panel_layer = prepared_layers.size() == 1;
     work->background = background_argb_;
     work->damage = std::move(damage);
     work->copies.reserve(copy_capacity);
