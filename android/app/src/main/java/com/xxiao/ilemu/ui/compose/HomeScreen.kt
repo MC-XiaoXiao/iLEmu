@@ -59,6 +59,8 @@ import com.xxiao.ilemu.containers.ContainerTasks
 import com.xxiao.ilemu.firmware.DownloadState
 import com.xxiao.ilemu.firmware.FirmwareDownloadService
 import com.xxiao.ilemu.firmware.FirmwareMetadata
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -179,21 +181,27 @@ internal fun HomeScreen(
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
 
     fun handlePrimary(entry: Container) {
-        runCatching {
-            val current = repository.get(entry.id)
-            val busy = ContainerTasks.isBusy(current.id)
-            when {
-                !current.ready && busy -> FirmwareDownloadService.pause(context)
-                !current.ready -> FirmwareDownloadService.start(context, current.id)
-                !busy -> {
-                    check(current.ready && !ContainerTasks.isBusy(current.id)) { "请等待固件准备或数据同步完成" }
-                    launcher.launch(SessionSettings(current).bootArguments(context), current.id)
+        scope.launch {
+            runCatching {
+                val (current, arguments) = withContext(Dispatchers.IO) {
+                    val value = repository.get(entry.id)
+                    value to if (value.ready) SessionSettings(value).bootArguments(context) else null
                 }
-                NativeBridge.ownsRunningSession(current.id) -> pendingStop = current
-                else -> toast("正在同步数据，请稍候")
-            }
-            refreshNow()
-        }.onFailure { toast(it.message ?: "操作未完成") }
+                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+                val busy = ContainerTasks.isBusy(current.id)
+                when {
+                    !current.ready && busy -> FirmwareDownloadService.pause(context)
+                    !current.ready -> FirmwareDownloadService.start(context, current.id)
+                    !busy -> {
+                        launcher.launch(requireNotNull(arguments), current.id)
+                        return@launch // No synchronous index reload during session preparation.
+                    }
+                    NativeBridge.ownsRunningSession(current.id) -> pendingStop = current
+                    else -> toast("正在同步数据，请稍候")
+                }
+                refreshNow()
+            }.onFailure { if (isActive) toast(it.message ?: "操作未完成") }
+        }
     }
 
     Scaffold(

@@ -7,10 +7,18 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import com.xxiao.ilemu.containers.*
+import com.xxiao.ilemu.firmware.FirmwareMetadata
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Owns permission and process-wide session reservation, independent of screen layout. */
 internal class SessionLauncher(private val activity: ComponentActivity) {
+    private var preparing = false
     private var pendingArguments: Array<String>? = null
     private var pendingId: String? = null
     private val permission = activity.registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -25,12 +33,7 @@ internal class SessionLauncher(private val activity: ComponentActivity) {
         state.putStringArray("pendingArguments", pendingArguments); state.putString("pendingContainerId", pendingId)
     }
     fun launch(arguments: Array<String>, id: String? = null) {
-        if (SessionExecutor.fromArguments(arguments) == SessionExecutor.NATIVE_A32) {
-            SessionExecutor.nativeUnavailableReason(activity)?.let {
-                Toast.makeText(activity, it, Toast.LENGTH_LONG).show()
-                return
-            }
-        }
+        if (preparing || pendingArguments != null) return
         val prefs = activity.getSharedPreferences("MainActivity", 0)
         if (arguments.firstOrNull() == "boot" && activity.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
             !prefs.getBoolean("locationPermissionRequested", false)) {
@@ -48,18 +51,58 @@ internal class SessionLauncher(private val activity: ComponentActivity) {
             permission.launch(arrayOf(Manifest.permission.CAMERA))
             return
         }
-        var reserved = false
-        var nativeReserved = false
-        try {
-            if (id != null) { check(ContainerTasks.reserve(id)) { "容器正在使用中" }; reserved = true }
-            check(NativeBridge.prepareSession(activity.cacheDir, id)) { activity.getString(R.string.session_stopping) }
-            nativeReserved = true
-            if (id != null) ContainerRepository(activity).prepareSession(id)
-            activity.startActivity(Intent(activity, EmulatorActivity::class.java).putExtra("arguments", arguments).putExtra("containerId", id))
-        } catch (error: Throwable) {
-            if (nativeReserved) NativeBridge.releaseActivity()
-            if (reserved) ContainerTasks.release(id!!)
-            Toast.makeText(activity, error.message, Toast.LENGTH_LONG).show()
+        preparing = true
+        activity.lifecycleScope.launch {
+            var reserved = false
+            var nativeReserved = false
+            var launched = false
+            try {
+                if (id != null) {
+                    check(ContainerTasks.reserve(id)) { "容器正在使用中" }
+                    reserved = true
+                }
+                val context = activity.applicationContext
+                val intent = withContext(Dispatchers.IO) {
+                    if (SessionExecutor.fromArguments(arguments) == SessionExecutor.NATIVE_A32)
+                        SessionExecutor.nativeUnavailableReason(context)?.let { error(it) }
+                    // Record ownership inside the worker so cancellation during the
+                    // return to main still releases both reservations in finally.
+                    check(NativeBridge.prepareSession(context.cacheDir, id)) {
+                        context.getString(R.string.session_stopping)
+                    }
+                    nativeReserved = true
+                    val entry = id?.let { ContainerRepository(context).prepareSession(it) }
+                    val device = entry?.device ?: arguments.indexOf("--device").takeIf { it >= 0 }
+                        ?.let { arguments.getOrNull(it + 1) }
+                    val model = FirmwareMetadata.models().firstOrNull { it.identifier == device }
+                    val aspect = model?.let { it.width.toFloat() / it.height }
+                        ?.takeIf { it.isFinite() && it > 0 } ?: (2f / 3f)
+                    Intent(context, EmulatorActivity::class.java)
+                        .putExtra("arguments", arguments).putExtra("containerId", id)
+                        .putExtra("device", device).putExtra("aspect", aspect)
+                        .putExtra("title", entry?.name ?: "iLEmu")
+                        .putExtra("subtitle", listOfNotNull(model?.name ?: device,
+                            entry?.version?.takeIf { it.isNotEmpty() }?.let { "iOS $it" }
+                        ).joinToString("，"))
+                }
+                activity.lifecycle.withResumed {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        activity.startActivity(intent)
+                        launched = true
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (!activity.isFinishing && !activity.isDestroyed)
+                    Toast.makeText(activity, error.message, Toast.LENGTH_LONG).show()
+            } finally {
+                if (!launched) {
+                    if (nativeReserved) NativeBridge.releaseActivity()
+                    if (reserved) ContainerTasks.release(requireNotNull(id))
+                }
+                preparing = false
+            }
         }
     }
 }

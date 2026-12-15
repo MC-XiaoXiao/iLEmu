@@ -35,8 +35,8 @@ internal class ContainerRepository(context: Context) {
     fun prepareSession(id: String) = synchronized(lock) {
         val current = get(id)
         val dirty = current.storageTree.isNotEmpty()
-        if (current.dirty != dirty || current.error.isNotEmpty())
-            save(current.copy(dirty = dirty, error = ""))
+        if (current.dirty == dirty && current.error.isEmpty()) current
+        else current.copy(dirty = dirty, error = "").also { save(it) }
     }
 
     fun removeOwned(id: String) {

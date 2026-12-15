@@ -33,9 +33,7 @@ import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.xxiao.ilemu.containers.ContainerRepository
 import com.xxiao.ilemu.containers.ContainerTasks
-import com.xxiao.ilemu.firmware.FirmwareMetadata
 import com.xxiao.ilemu.ui.DeviceChassis
 import com.xxiao.ilemu.ui.PhoneFrame
 import com.xxiao.ilemu.ui.ScreenUi
@@ -111,7 +109,14 @@ class EmulatorActivity : SDLActivity() {
         if (booting && settings.useHostCamera) {
             hostCamera = HostCamera(this).also { it.start() }
         }
-        if (booting) hostSensors = HostSensors(this).also { it.start() }
+        if (booting) hostSensors = HostSensors(this) {
+            // Replace SDLSurface's accelerometer-driven orientation polling.
+            val orientation = SDLActivity.getCurrentOrientation()
+            if (orientation != mCurrentOrientation) {
+                mCurrentOrientation = orientation
+                SDLActivity.onNativeOrientationChanged(orientation)
+            }
+        }.also { it.start() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
         val keepAwake = settings.keepAwake
@@ -121,11 +126,8 @@ class EmulatorActivity : SDLActivity() {
         if (keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val entry = containerId?.let { runCatching { ContainerRepository(this).get(it) }.getOrNull() }
-        val args = intent.getStringArrayExtra("arguments").orEmpty()
-        val device = entry?.device ?: args.indexOf("--device").takeIf { it >= 0 }?.let { args.getOrNull(it + 1) }
-        val model = runCatching { FirmwareMetadata.models().firstOrNull { it.identifier == device } }.getOrNull()
-        val aspect = model?.let { it.width.toFloat() / it.height }?.takeIf { it.isFinite() && it > 0 } ?: (2f / 3f)
+        val device = intent.getStringExtra("device")
+        val aspect = intent.getFloatExtra("aspect", 2f / 3f)
         val deviceChassis = DeviceChassis.forDevice(device).also { chassis = it }
 
         val root = LinearLayout(this).apply {
@@ -134,12 +136,8 @@ class EmulatorActivity : SDLActivity() {
         }
         screenshots = SessionScreenshots(this, ::sendCommand)
         val toolbar = MaterialToolbar(this).apply {
-            title = entry?.name ?: "iLEmu"
-            val meta = listOfNotNull(
-                model?.name ?: device,
-                entry?.version?.takeIf { it.isNotEmpty() }?.let { "iOS $it" }
-            ).joinToString("，")
-            if (meta.isNotEmpty()) subtitle = meta
+            title = intent.getStringExtra("title") ?: "iLEmu"
+            subtitle = intent.getStringExtra("subtitle")?.takeIf { it.isNotEmpty() }
             setTitleTextColor(chromeTitleColor)
             setSubtitleTextColor(chromeMutedColor)
             setNavigationIcon(R.drawable.ic_close)

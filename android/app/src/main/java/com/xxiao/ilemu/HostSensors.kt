@@ -7,46 +7,93 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
+import kotlin.math.abs
 
 /** Collects only available foreground hardware. Firmware owns sensor fusion. */
-internal class HostSensors(private val context: Activity) : SensorEventListener, LocationListener {
-    private val manager = context.getSystemService(SensorManager::class.java)
-    private val locations = context.getSystemService(LocationManager::class.java)
+internal class HostSensors(private val context: Activity, private val rotationChanged: () -> Unit) :
+    SensorEventListener, LocationListener {
+    private val thread = HandlerThread("ilemu-sensors", Process.THREAD_PRIORITY_BACKGROUND)
+    private lateinit var handler: Handler
+    private val manager by lazy { context.getSystemService(SensorManager::class.java) }
+    private val locations by lazy { context.getSystemService(LocationManager::class.java) }
+    private val displays = context.getSystemService(DisplayManager::class.java)
     private val types = intArrayOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_MAGNETIC_FIELD)
     private val providers = mutableSetOf<String>()
-    private var started = false
+    private val lastTime = LongArray(3)
+    private val lastAccuracy = IntArray(3)
+    private val lastRotation = IntArray(3)
+    private val last = FloatArray(9)
+    private val epsilon = floatArrayOf(0.005f, 0.003f, 0.25f) // g, rad/s, µT
+    @Volatile private var started = false
+    @Volatile private var rotation = Surface.ROTATION_0
 
-    fun start() {
-        if (started) return
-        started = true
-        types.forEachIndexed { kind, type ->
-            val sensor = manager?.getDefaultSensor(type)
-            available(kind, sensor != null && manager.registerListener(this, sensor, 20_000))
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = updateRotation()
+        override fun onDisplayRemoved(displayId: Int) = updateRotation()
+        override fun onDisplayChanged(displayId: Int) = updateRotation()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun updateRotation() {
+        if (!started) return
+        val current = context.windowManager.defaultDisplay.rotation
+        if (current != rotation) {
+            rotation = current
+            rotationChanged()
         }
-        startLocation()
+    }
+
+    // One instance per boot. Activity lifecycle and display changes run on main.
+    fun start() {
+        if (thread.state != Thread.State.NEW) return
+        started = true
+        displays?.registerDisplayListener(displayListener, null)
+        updateRotation()
+        thread.start()
+        handler = Handler(thread.looper)
+        handler.post {
+            val service = manager
+            types.forEachIndexed { kind, type ->
+                if (!started) return@post
+                val sensor = service?.getDefaultSensor(type)
+                val registered = service != null && sensor != null &&
+                    service.registerListener(this, sensor, 20_000, handler)
+                reportAvailability(kind, registered)
+            }
+            if (started) startLocation()
+        }
+    }
+
+    @Synchronized private fun reportAvailability(kind: Int, value: Boolean) {
+        if (started) available(kind, value)
     }
 
     private fun startLocation() {
         val fine = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val coarse = context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if ((!fine && !coarse) || locations == null) return
+        if (!fine && !coarse) return
+        val service = locations ?: return
         // Network works with approximate permission; GPS is used only with
         // precise permission. Do not synthesize a fix when providers are off.
         val candidates = if (fine) listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
             else listOf(LocationManager.NETWORK_PROVIDER)
         candidates.forEach { provider ->
             try {
-                if (provider in locations.allProviders) {
-                    locations.requestLocationUpdates(provider, 1000L, 0f, this)
-                    if (locations.isProviderEnabled(provider)) {
+                if (provider in service.allProviders) {
+                    service.requestLocationUpdates(provider, 10_000L, 10f, this, handler.looper)
+                    if (service.isProviderEnabled(provider)) {
                         providers.add(provider)
-                        locations.getLastKnownLocation(provider)?.let(::onLocationChanged)
+                        service.getLastKnownLocation(provider)?.let(::onLocationChanged)
                     }
                 }
             } catch (_: SecurityException) {
@@ -55,16 +102,29 @@ internal class HostSensors(private val context: Activity) : SensorEventListener,
                 providers.remove(provider)
             }
         }
-        available(3, providers.isNotEmpty())
+        reportAvailability(3, providers.isNotEmpty())
     }
 
     fun stop() {
-        if (!started) return
-        started = false
-        manager?.unregisterListener(this)
-        locations?.removeUpdates(this)
-        providers.clear()
-        for (kind in 0..3) available(kind, false)
+        // Fence JNI writes before the next session resets the shared mailbox.
+        // Never wait for a provider Binder call while holding this monitor.
+        synchronized(this) {
+            if (!started) return
+            started = false
+            for (kind in 0..3) available(kind, false)
+        }
+        displays?.unregisterDisplayListener(displayListener)
+        handler.post {
+            try {
+                manager?.unregisterListener(this)
+                locations?.removeUpdates(this)
+            } catch (_: SecurityException) {
+                // Location permission may have been revoked during the session.
+            } finally {
+                providers.clear()
+                thread.quitSafely()
+            }
+        }
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -75,8 +135,7 @@ internal class HostSensors(private val context: Activity) : SensorEventListener,
         // has the opposite sign. Rotate natural host coordinates into the
         // portrait display basis (also supports naturally landscape tablets).
         val scale = if (kind == 0) -1f / SensorManager.GRAVITY_EARTH else 1f
-        @Suppress("DEPRECATION")
-        val rotation = context.windowManager.defaultDisplay.rotation
+        val rotation = this.rotation
         val x = event.values[0]
         val y = event.values[1]
         val displayX = when (rotation) {
@@ -91,13 +150,30 @@ internal class HostSensors(private val context: Activity) : SensorEventListener,
             Surface.ROTATION_270 -> -x
             else -> y
         }
-        motion(kind, displayX * scale, displayY * scale,
-            event.values[2] * scale, event.timestamp, event.accuracy)
+        val dx = displayX * scale
+        val dy = displayY * scale
+        val dz = event.values[2] * scale
+        val i = kind * 3
+        // Compare against the last *published* sample so slow motion accumulates.
+        // Native expires a stationary sample after two seconds.
+        if (lastTime[kind] != 0L && event.timestamp - lastTime[kind] < 200_000_000L &&
+            rotation == lastRotation[kind] && event.accuracy == lastAccuracy[kind] &&
+            abs(dx - last[i]) < epsilon[kind] && abs(dy - last[i + 1]) < epsilon[kind] &&
+            abs(dz - last[i + 2]) < epsilon[kind]) return
+        last[i] = dx
+        last[i + 1] = dy
+        last[i + 2] = dz
+        lastTime[kind] = event.timestamp
+        lastAccuracy[kind] = event.accuracy
+        lastRotation[kind] = rotation
+        synchronized(this) {
+            if (started) motion(kind, dx, dy, dz, event.timestamp, event.accuracy)
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    override fun onLocationChanged(fix: Location) {
+    @Synchronized override fun onLocationChanged(fix: Location) {
         if (!started || !fix.hasAccuracy() || fix.provider !in providers) return
         val age = SystemClock.elapsedRealtimeNanos() - fix.elapsedRealtimeNanos
         if (age < 0 || age > 30_000_000_000L) return
@@ -113,13 +189,13 @@ internal class HostSensors(private val context: Activity) : SensorEventListener,
     override fun onProviderEnabled(provider: String) {
         if (!started) return
         providers.add(provider)
-        available(3, true)
+        reportAvailability(3, true)
     }
 
     override fun onProviderDisabled(provider: String) {
         if (!started) return
         providers.remove(provider)
-        available(3, providers.isNotEmpty())
+        reportAvailability(3, providers.isNotEmpty())
     }
 
     @Deprecated("Required by older LocationListener implementations")

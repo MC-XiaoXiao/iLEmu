@@ -16,19 +16,19 @@ internal object NativeBridge {
         ILEmuApplication.nativeLibrariesLoaded = true
     }
 
-    // Accessed on the UI thread. SDL owns process-wide Java state until the
+    // Serialize worker reservations. SDL owns process-wide Java state until the
     // old Activity has finished onDestroy, even after SDL_main has returned.
-    private var activityReserved = false
-    private var activeContainerId: String? = null
+    @Volatile private var activityReserved = false
+    @Volatile private var activeContainerId: String? = null
 
-    fun prepareSession(cacheDirectory: File, containerId: String? = null): Boolean {
+    @Synchronized fun prepareSession(cacheDirectory: File, containerId: String? = null): Boolean {
         if (activityReserved || !prepare(File(cacheDirectory, "jit-native-v1").path)) return false
-        activityReserved = true
         activeContainerId = containerId
+        activityReserved = true
         return true
     }
 
-    fun releaseActivity() { activityReserved = false; activeContainerId = null }
+    fun releaseActivity() { activeContainerId = null; activityReserved = false }
 
     fun ownsRunningSession(id: String): Boolean = activityReserved && activeContainerId == id && isRunning()
 
@@ -40,10 +40,8 @@ internal object NativeBridge {
     }
 
     external fun observePanel(enabled: Boolean)
-    external fun beginAndroidTouchBatch(): Boolean
-    external fun annotateAndroidTouchSample(device: Int, finger: Int, action: Int,
-        whenNs: Long, x: Float, y: Float)
-    external fun endAndroidTouchBatch()
+    external fun submitAndroidTouchBatch(sdlActivity: Class<*>, samples: IntArray,
+        times: LongArray, count: Int)
     external fun isRunning(): Boolean
     private val nativeCacheKey: SecretKey by lazy {
         val alias = "ilemu.native-cache.hmac.v1"

@@ -9,9 +9,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import com.xxiao.ilemu.containers.ContainerOperation
 import com.xxiao.ilemu.containers.ContainerRepository
+import com.xxiao.ilemu.firmware.FirmwareMetadata
 import com.xxiao.ilemu.ui.compose.ILEmuApp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 
 /** Single-Activity Jetpack Compose host for container management and app settings. */
@@ -25,15 +30,24 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         launcher = SessionLauncher(this).also { it.restore(savedInstanceState) }
         containerOperation = ViewModelProvider(this)[ContainerOperation::class.java]
-        runCatching { ContainerRepository(this).migrateLegacy() }
-            .onFailure { notice = "已有固件识别失败：${it.message}" }
-        if (savedInstanceState == null) handleDebugCommand(intent)
-        setContent {
-            ILEmuApp(
-                launcher = launcher,
-                containerOperation = containerOperation,
-                initialNotice = notice,
-            )
+        val initialIntent = intent
+        lifecycleScope.launch {
+            // The first library composition needs the migrated index and model
+            // table. Warm both (including SDL2/ilemu loading) off the main looper.
+            val migration = withContext(Dispatchers.IO) {
+                val result = runCatching { ContainerRepository(applicationContext).migrateLegacy() }
+                FirmwareMetadata.models()
+                result
+            }
+            migration.onFailure { notice = "已有固件识别失败：${it.message}" }
+            if (savedInstanceState == null && intent === initialIntent) handleDebugCommand(initialIntent)
+            setContent {
+                ILEmuApp(
+                    launcher = launcher,
+                    containerOperation = containerOperation,
+                    initialNotice = notice,
+                )
+            }
         }
     }
 
