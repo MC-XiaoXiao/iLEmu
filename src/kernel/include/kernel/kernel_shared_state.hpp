@@ -61,6 +61,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <string>
@@ -1531,6 +1532,85 @@ struct KernelSharedState {
     // task_threads(), preserving ipc_space separation.
     MachThreadObjectRegistry task_thread_port_objects;
     QueuedMachDependencies queued_mach_dependencies;
+    // A server may dequeue a foreground request long before its worker
+    // replies. Keep a short dispatch hint under mach_mutex across that gap.
+    struct ForegroundIpcBoostEntry {
+        std::uint32_t pid { };
+        std::chrono::steady_clock::time_point deadline;
+        std::chrono::steady_clock::time_point propagate_until;
+    };
+    std::vector<ForegroundIpcBoostEntry> foreground_ipc_boosts;
+    std::atomic<bool> foreground_ipc_boosts_active { false };
+
+    void note_foreground_ipc_boost_locked(std::uint32_t target_pid,
+        bool direct, std::chrono::steady_clock::time_point deadline,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
+    {
+        constexpr std::size_t limit = 16;
+        const ForegroundIpcBoostEntry boost { target_pid, deadline,
+            direct ? deadline : std::chrono::steady_clock::time_point::min() };
+        auto& boosts = foreground_ipc_boosts;
+        std::erase_if(boosts,
+            [now](const auto& entry) { return entry.deadline <= now; });
+        const auto found = std::find_if(boosts.begin(), boosts.end(),
+            [target_pid](const auto& entry) { return entry.pid == target_pid; });
+        if (found != boosts.end()) {
+            // Indirect traffic neither revokes nor renews a direct grant.
+            found->deadline = std::max(found->deadline, deadline);
+            if (direct)
+                found->propagate_until = std::max(found->propagate_until, deadline);
+        } else if (boosts.size() == limit) {
+            const auto earliest = std::min_element(boosts.begin(), boosts.end(),
+                [](const auto& a, const auto& b) { return a.deadline < b.deadline; });
+            *earliest = boost;
+        } else {
+            try {
+                boosts.reserve(limit);
+                boosts.push_back(boost);
+            } catch (const std::bad_alloc&) {
+                // The message is already committed. Dispatch hints are optional.
+                return;
+            }
+        }
+        foreground_ipc_boosts_active.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] std::uint8_t foreground_ipc_boost_hops_locked(
+        std::uint32_t pid, std::chrono::steady_clock::time_point now) const
+    {
+        if (foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
+            for (const auto& entry : foreground_ipc_boosts)
+                if (entry.pid == pid && now < entry.deadline)
+                    return now < entry.propagate_until ? 1U : 0U;
+        }
+        return 0;
+    }
+
+    void erase_foreground_ipc_boost_locked(std::uint32_t pid)
+    {
+        if (foreground_ipc_boosts.empty())
+            return;
+        std::erase_if(foreground_ipc_boosts,
+            [pid](const auto& entry) { return entry.pid == pid; });
+        if (foreground_ipc_boosts.empty())
+            foreground_ipc_boosts_active.store(false, std::memory_order_release);
+    }
+
+    void collect_foreground_ipc_boosts(std::chrono::steady_clock::time_point now,
+        std::vector<std::uint32_t>& out)
+    {
+        out.clear();
+        if (!foreground_ipc_boosts_active.load(std::memory_order_acquire))
+            return;
+        std::lock_guard lock { mach_mutex };
+        std::erase_if(foreground_ipc_boosts,
+            [now](const auto& entry) { return entry.deadline <= now; });
+        if (foreground_ipc_boosts.empty())
+            foreground_ipc_boosts_active.store(false, std::memory_order_release);
+        for (const auto& entry : foreground_ipc_boosts)
+            out.push_back(entry.pid);
+    }
+
     // launchd's actual temporary-owner binding; the importance model remains
     // authoritative when a port changes owner, enters transit or is rebound.
     std::map<std::uint32_t, std::uint32_t> mach_importance_watch_tasks;
@@ -1579,9 +1659,11 @@ struct KernelSharedState {
     // Non-Mach readiness producers advance this generation at the mutation
     // boundary. Host socket notifications carry their own producer generation.
     // Host completion publishers retain only this ticket, never the kernel.
-    std::shared_ptr<std::atomic_uint64_t> io_event_generation {
-        std::make_shared<std::atomic_uint64_t>(1)
+    struct IoGenerations {
+        std::atomic_uint64_t io { 1 };
+        std::atomic_uint64_t file { 1 };
     };
+    std::shared_ptr<IoGenerations> io_generations { std::make_shared<IoGenerations>() };
     Fsevents fsevents;
 
     // The caller holds mach_mutex. Centralizing enqueue makes it impossible for
@@ -1711,12 +1793,17 @@ struct KernelSharedState {
 
     void note_io_event_transition()
     {
-        io_event_generation->fetch_add(1, std::memory_order_release);
+        io_generations->io.fetch_add(1, std::memory_order_release);
+    }
+
+    void note_file_event_transition()
+    {
+        io_generations->file.fetch_add(1, std::memory_order_release);
     }
 
     [[nodiscard]] std::uint64_t io_event_generation_snapshot() const
     {
-        return io_event_generation->load(std::memory_order_acquire) +
+        return io_generations->io.load(std::memory_order_acquire) +
                fsevents.generation() +
                HostSocketEvents::instance().committed_generation() +
                guest_file_generation_registry->mutation_generation();

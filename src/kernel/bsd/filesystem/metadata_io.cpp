@@ -63,7 +63,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem_metadata(Cpu& cpu, std::uint32
             output->line(message.str());
         }
     };
-    if (number == 220U) {
+    if (number == 220U) { // getattrlist
+        operation->read_only_host_call = true;
         const auto bitmap_count = memory_.read16(registers[1]);
         if (!bitmap_count || *bitmap_count != 5U) {
             bsd_error(cpu, bitmap_count ? bsd_support::invalid_argument : bsd_support::bad_address);

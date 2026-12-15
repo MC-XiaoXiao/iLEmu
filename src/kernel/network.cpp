@@ -47,6 +47,18 @@ namespace {
     constexpr std::uint32_t einval = 22;
     constexpr std::uint32_t enotconn = 57;
 
+    bool device_requires_host_poll(
+        std::string_view kind, UserlandHleRegistry::RoutinePolicy policy)
+    {
+        // Offline serial replies are queued synchronously by write(), which
+        // publishes I/O readiness. Compass samples and delayed baseband
+        // replies can become readable without another guest write.
+        return kind == bsd::baseband_device::descriptor_kind ||
+            kind == CompassDevice::descriptor_kind ||
+            (kind == bsd::offline_serial_device::descriptor_kind &&
+                policy != UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration);
+    }
+
     template <typename Predicate>
     bool any_descriptor_knote(const std::vector<KeventRegistration>& registrations,
         Predicate&& predicate)
@@ -1492,9 +1504,7 @@ bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd) const
         // generation. Delayed Wi-Fi completions use the guest timer queue.
         if (const auto kind = virtual_descriptors_.find(fd);
             kind != virtual_descriptors_.end() &&
-            (kind->second == bsd::baseband_device::descriptor_kind ||
-                kind->second == bsd::offline_serial_device::descriptor_kind ||
-                kind->second == CompassDevice::descriptor_kind)) {
+            device_requires_host_poll(kind->second, userland_hle_.routine_policy())) {
             return true;
         }
         const auto queue = kqueues_.find(fd);
@@ -1522,9 +1532,7 @@ bool CompatibilityKernel::descriptor_requires_host_poll(std::uint32_t fd,
     if (duplicate == duplicated_descriptors_.end()) {
         if (const auto kind = virtual_descriptors_.find(fd);
             kind != virtual_descriptors_.end() &&
-            (kind->second == bsd::baseband_device::descriptor_kind ||
-                kind->second == bsd::offline_serial_device::descriptor_kind ||
-                kind->second == CompassDevice::descriptor_kind)) {
+            device_requires_host_poll(kind->second, userland_hle_.routine_policy())) {
             return true;
         }
         if (queue == kqueues_.end())

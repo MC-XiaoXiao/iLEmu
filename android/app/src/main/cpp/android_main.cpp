@@ -210,6 +210,8 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_command(
         return JNI_FALSE;
     const char* text = env->GetStringUTFChars(command, nullptr);
     const bool sent = text && send_command(file, text);
+    if (sent && !stop)
+        ilemu::notify_android_control_input();
     if (text)
         env->ReleaseStringUTFChars(command, text);
     env->ReleaseStringUTFChars(path, file);

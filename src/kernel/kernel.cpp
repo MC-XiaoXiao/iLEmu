@@ -714,6 +714,10 @@ CompatibilityKernel::CompatibilityKernel(AddressSpace& memory, Output& output,
                 KernelSharedState::ApplicationSuspensionReason::Lock,
                 scene_coordinator_.get(), 0U);
         });
+    // Each task retains its own handlers. Release vector growth slack once
+    // the JIT bridges have all been registered, before installing any image.
+    if (routine_policy == UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration)
+        userland_hle_.compact_registrations();
     thread_ports_.emplace(0, process_.thread_port);
     if (!parent) {
         if (!mach_task_identity::initialize_root(*shared_state_, process_)) {
@@ -2078,7 +2082,8 @@ CompatibilityKernel::PollEpoch CompatibilityKernel::poll_epoch() const
     // already invalidate their owner. Shared sources run once per pass.
     return { shared_state_->io_event_generation_snapshot(),
         shared_state_->hid_event_queue.delivery_generation_snapshot(),
-        shared_state_->hid_event_queue.receiver_generation_snapshot() };
+        shared_state_->hid_event_queue.receiver_generation_snapshot(),
+        shared_state_->io_generations->file.load(std::memory_order_acquire) };
 }
 
 void CompatibilityKernel::service_shared_events()
@@ -2091,14 +2096,21 @@ void CompatibilityKernel::service_shared_events()
     HostSocketEvents::instance().commit();
     // Rename publication also applies task-local descriptor effects. Avoid
     // locking the initial task on the common path without shared renames.
-    if (shared_state_->filesystem_renames_pending.load(std::memory_order_acquire)) {
+    const bool renames = shared_state_->filesystem_renames_pending.load(
+        std::memory_order_acquire) != 0;
+    // An exited task may have lost its scheduler slot before its last
+    // request finished. Abandoned heads may be retired by any kernel.
+    if (renames || shared_state_->file_io.abandoned_head()) {
         std::lock_guard lock { mutex_ };
-        service_completed_file_renames();
+        if (renames)
+            service_completed_file_renames();
+        if (shared_state_->file_io.abandoned_head())
+            service_file_io();
     }
 }
 
 void CompatibilityKernel::pending_event_poll_candidates(
-    std::vector<std::size_t>& processors, PollMode mode)
+    std::vector<std::size_t>& processors, PollMode mode, bool file_changed)
 {
     processors.clear();
     const auto diagnostics_enabled =
@@ -2107,10 +2119,21 @@ void CompatibilityKernel::pending_event_poll_candidates(
         diagnostics_enabled };
     std::lock_guard lock { mutex_ };
     poll_gate_.begin();
+    const bool file_wait = mode == PollMode::Jit &&
+        (!pending_file_mappings_.empty() || !pending_file_renames_.empty() ||
+            !pending_filesystem_dispatches_.empty());
+    // A mapping, rename or FIFO drain can unblock a cached negative wait
+    // without a local commit. The session sampled this epoch before polling.
+    if (file_changed && file_wait)
+        ++local_io_event_generation_;
     poll_candidates_locked(processors, mode);
+    const auto& queue = shared_state_->file_io;
+    const bool owns_file_io = !queue.empty() && queue.owns(process_.pid);
     if (mode == PollMode::Shared || !processors.empty() ||
         !pending_thread_aborts_.empty() || !pending_file_page_faults_.empty() ||
-        !file_rename_effects_.empty() || shared_state_->file_io.owns(process_.pid) ||
+        !file_rename_effects_.empty() ||
+        (owns_file_io && (mode != PollMode::Jit || queue.requires_host_poll() ||
+            queue.needs_service(process_.pid))) ||
         (mode != PollMode::Jit && pending_event_host_probe_ !=
             std::chrono::steady_clock::time_point::max()) ||
         userland_hle_.has_pending_calls() || core_surface_hle_.default_scanout_pending() ||
@@ -2163,6 +2186,8 @@ void CompatibilityKernel::pending_event_poll_candidates(
             interest |= EventPollGate::Io;
         if (hid)
             interest |= EventPollGate::Hid;
+        if (owns_file_io || file_wait)
+            interest |= EventPollGate::File;
     }
     poll_gate_.publish(next, host, interest);
 }
@@ -2570,9 +2595,16 @@ std::optional<std::chrono::steady_clock::time_point>
 CompatibilityKernel::next_host_event_poll_deadline(bool use_poll_interest)
 {
     std::lock_guard lock { mutex_ };
-    if (shared_state_->file_io.owns(process_.pid) &&
-        shared_state_->file_io.requires_host_poll())
-        return std::chrono::steady_clock::now() + std::chrono::microseconds { 100 };
+    const auto& queue = shared_state_->file_io;
+    // JIT service_shared_events drains abandoned heads before the per-task
+    // poll gates. Keep that pass reachable after the owner's exit, even if
+    // the worker's last wake arrived while shared writeback blocked commit.
+    if ((use_poll_interest && queue.abandoned_head()) || queue.owns(process_.pid)) {
+        if (queue.requires_host_poll())
+            return std::chrono::steady_clock::now() + std::chrono::microseconds { 100 };
+        if (use_poll_interest && queue.needs_service(process_.pid))
+            return std::chrono::steady_clock::now();
+    }
     if (pending_event_processors_.empty())
         return std::nullopt;
     // A syscall or another task can change readiness after the last poll.
@@ -2687,6 +2719,15 @@ bool CompatibilityKernel::pending_io_mach_observation_current_locked(
             return true;
         }
     }
+    // JIT file waits are driven by the file epoch, local commit and the
+    // retained host probe when the adapter cannot promise a wake.
+    if (userland_hle_.routine_policy() ==
+            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration &&
+        !pending_thread_aborts_.contains(processor) &&
+        (pending_file_ios_.contains(processor) || pending_aio_suspends_.contains(processor) ||
+            pending_file_mappings_.contains(processor) ||
+            pending_filesystem_dispatches_.contains(processor)))
+        return true;
     // Descriptor receives use I/O generations, host probes and deadlines,
     // independently of Mach queues. Pthread/user-lock wakes publish I/O
     // readiness before scheduler callbacks.
@@ -2706,8 +2747,14 @@ void CompatibilityKernel::set_host_file_completion_wake(
 {
     const std::lock_guard lock { shared_state_->filesystem_mutex };
     reliable = reliable && static_cast<bool>(wake);
-    const auto publish = [generation = shared_state_->io_event_generation,
-                             wake = std::move(wake)] {
+    // Keep the adapter wake and its ordering. Only file consumers need to
+    // revisit readiness until the serial commit publishes a shared mutation.
+    const auto& generations = shared_state_->io_generations;
+    auto& counter = userland_hle_.routine_policy() ==
+            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration
+        ? generations->file : generations->io;
+    const std::shared_ptr<std::atomic_uint64_t> generation { generations, &counter };
+    const auto publish = [generation, wake = std::move(wake)] {
         generation->fetch_add(1, std::memory_order_release);
         if (wake)
             wake();

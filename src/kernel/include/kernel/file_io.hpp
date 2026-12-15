@@ -26,6 +26,7 @@ struct FileIoOperation {
     std::uint64_t writeback_revision { };
     std::optional<std::uint64_t> position;
     bool append { false };
+    bool read_only_host_call { false };
     std::uint32_t address { };
     std::vector<GuestReadVector> vectors;
     std::vector<std::byte> input;
@@ -79,6 +80,23 @@ public:
     [[nodiscard]] bool empty() const
     {
         return operations_.empty() && admissions_.empty();
+    }
+    [[nodiscard]] bool abandoned_head() const
+    {
+        return (!operations_.empty() && operations_.front()->abandoned) ||
+               (!admissions_.empty() && admissions_.front()->abandoned);
+    }
+    // An admission, inline failure or start deferred by writeback may have
+    // no worker wake left. Do not sleep behind a negative poll in that case.
+    [[nodiscard]] bool needs_service(std::uint32_t owner) const
+    {
+        if (admissible(owner))
+            return true;
+        if (operations_.empty())
+            return false;
+        const auto& head = *operations_.front();
+        return (head.abandoned || head.owner == owner) &&
+            (head.ready() || (!head.request && !head.sync_request && !head.host_work));
     }
     [[nodiscard]] bool can_submit(std::size_t size) const
     {

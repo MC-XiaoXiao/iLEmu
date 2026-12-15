@@ -18,7 +18,7 @@ namespace ilemu {
 // invalidate one, including while the scheduler is assembling the snapshot.
 class EventPollGate {
 public:
-    enum Interest : std::uint8_t { Io = 1, Hid = 2, All = Io | Hid };
+    enum Interest : std::uint8_t { Io = 1, Hid = 2, File = 4, All = Io | Hid | File };
     static constexpr auto never = std::numeric_limits<std::uint64_t>::max();
     static constexpr auto no_probe = std::numeric_limits<std::int64_t>::max();
 
@@ -67,7 +67,7 @@ public:
     }
 
     struct Epoch {
-        std::uint64_t io, hid, receivers;
+        std::uint64_t io, hid, receivers, file;
         bool operator==(const Epoch&) const = default;
     };
 

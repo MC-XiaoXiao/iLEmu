@@ -200,14 +200,35 @@ void CompatibilityKernel::service_file_io()
     // behind persistence, then use the existing revision replay for writes.
     if (shared_state_->shared_file_writer->pending())
         return;
+    const bool accelerated = userland_hle_.routine_policy() ==
+        UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration;
+    const auto release_description = [&](FileIoOperation& operation, bool mutation) {
+        // A read or failed admission can still drop the last fileglob after
+        // close(2). Publish its final-close effects after releasing the reference.
+        const auto& file = operation.description;
+        const bool shared = !accelerated || mutation ||
+            (file && file.use_count() == 1 && (file->written() ||
+                shared_state_->advisory_file_locks->has_locks_for_close(*file)));
+        operation.description.reset();
+        return shared;
+    };
+    const auto publish = [&](bool shared) {
+        if (shared)
+            shared_state_->note_io_event_transition();
+        else
+            note_local_io_event_transition_locked();
+        // Both FIFO admission and deferred filesystem dispatch in another
+        // task may now proceed, even if the next request completes inline.
+        if (accelerated)
+            shared_state_->note_file_event_transition();
+    };
     queue.start_ready();
     for (;;) {
         if (const auto waiting = queue.admissible(process_.pid)) {
             queue.retire_admission();
             if (waiting->abandoned || !copy_file_io_input(*waiting)) {
                 waiting->committed = true;
-                waiting->description.reset();
-                shared_state_->note_io_event_transition();
+                publish(release_description(*waiting, false));
                 continue;
             }
             queue.push(waiting);
@@ -289,13 +310,16 @@ void CompatibilityKernel::service_file_io()
         operation->host_work.reset();
         operation->host_call = {};
         operation->host_complete = {};
-        operation->description.reset();
+        const bool shared = release_description(*operation,
+            operation->kind == FileIoOperation::Kind::Write ||
+                (operation->kind == FileIoOperation::Kind::HostCall &&
+                    !operation->read_only_host_call));
         operation->mapping_identity.reset();
         operation->committed = true;
         // Commit finishes the ordered file effects. The parked continuation
         // retains its result without holding up the next host transfer.
         queue.pop();
-        shared_state_->note_io_event_transition();
+        publish(shared);
         if (!operation->abandoned && operation->notification_signal)
             static_cast<void>(deliver_signal(operation->notification_signal));
         if (operation->synchronous && !operation->abandoned)

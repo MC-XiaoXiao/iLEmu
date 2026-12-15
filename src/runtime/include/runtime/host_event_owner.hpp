@@ -11,11 +11,13 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <exception>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -30,6 +32,7 @@ namespace ilemu {
 // moves; input and commands are retained values, while frames use the original
 // presenter's mailbox directly. No task is posted per Guest scheduling turn.
 class HostEventOwner {
+    static constexpr std::size_t max_queued_commands = 256;
     class Display;
     class Control;
     enum class NativeWait { None, Display, Control };
@@ -40,6 +43,8 @@ class HostEventOwner {
         std::deque<std::function<void()>> tasks;
         std::uint64_t owner_generation { }, event_generation { };
         std::atomic<bool> active { false }, stopping { false };
+        std::atomic<bool> control_input_pending { false };
+        bool jit_control_input { true };
         bool running { true }, closed { false }, done { false };
         std::exception_ptr ui_error, guest_error;
         Display* display { };
@@ -297,8 +302,34 @@ class HostEventOwner {
     class Control final : public ControlChannel {
         std::shared_ptr<State> state_;
         std::unique_ptr<ControlChannel> real_;
+        // One native read may exceed the remaining mailbox space. Finish
+        // delivering that read in order before polling the channel again.
+        std::vector<LiveControlCommand> buffered_;
+        std::size_t next_command_ { };
         const bool completion_wake_;
         std::uint64_t polled_ { };
+
+        static bool interactive(const LiveControlCommand& command)
+        {
+            switch (command.kind) {
+            case LiveControlCommandKind::Text:
+            case LiveControlCommandKind::Touch:
+            case LiveControlCommandKind::Gesture:
+            case LiveControlCommandKind::Button:
+            case LiveControlCommandKind::ButtonHold:
+            case LiveControlCommandKind::ButtonClicks:
+            case LiveControlCommandKind::UnlockHome:
+            case LiveControlCommandKind::Home:
+            case LiveControlCommandKind::Lock:
+            case LiveControlCommandKind::VolumeUp:
+            case LiveControlCommandKind::VolumeDown:
+            case LiveControlCommandKind::RingerRing:
+            case LiveControlCommandKind::RingerSilent:
+                return true;
+            default:
+                return false;
+            }
+        }
 
     public:
         Control(std::shared_ptr<State> state, std::unique_ptr<ControlChannel> real)
@@ -319,9 +350,16 @@ class HostEventOwner {
         {
             if (!state_->active.load())
                 collect();
-            std::lock_guard lock { state_->mutex };
+            std::unique_lock lock { state_->mutex };
             polled_ = state_->event_generation;
-            return std::exchange(state_->commands, { });
+            auto commands = std::exchange(state_->commands, { });
+            if (state_->jit_control_input && commands.size() >= max_queued_commands &&
+                state_->active.load()) {
+                state_->control_input_pending.store(true, std::memory_order_release);
+                lock.unlock();
+                state_->wake_owner();
+            }
+            return commands;
         }
         bool supports_completion_wake() const noexcept override { return completion_wake_; }
         void wake_event_wait() noexcept override
@@ -343,13 +381,29 @@ class HostEventOwner {
             std::lock_guard lock { state_->mutex };
             return state_->closed;
         }
-        bool collect()
+        bool collect(std::size_t capacity = std::numeric_limits<std::size_t>::max())
         {
-            auto commands = real_->poll();
-            const auto closed = real_->closed();
+            if (buffered_.empty())
+                buffered_ = real_->poll();
+            std::vector<LiveControlCommand> commands;
+            if (!next_command_ && buffered_.size() <= capacity) {
+                commands = std::exchange(buffered_, { });
+            } else {
+                while (next_command_ < buffered_.size() && commands.size() < capacity)
+                    commands.push_back(std::move(buffered_[next_command_++]));
+                if (next_command_ == buffered_.size()) {
+                    buffered_.clear();
+                    next_command_ = 0;
+                }
+            }
+            const bool closed = buffered_.empty() && real_->closed();
+            const bool input = state_->jit_control_input &&
+                std::any_of(commands.begin(), commands.end(), interactive);
             bool changed = !commands.empty();
             {
                 std::lock_guard lock { state_->mutex };
+                if (input)
+                    state_->physical_input.publish();
                 changed |= closed != state_->closed;
                 state_->closed = closed;
                 State::append(state_->commands, std::move(commands));
@@ -372,6 +426,12 @@ public:
         state_->physical_input.publish();
         state_->wake_owner();
     }
+    void notify_control_input()
+    {
+        state_->control_input_pending.store(true, std::memory_order_release);
+        state_->physical_input.publish();
+        state_->wake_owner();
+    }
     std::unique_ptr<DisplayPresenter> wrap_display(std::unique_ptr<DisplayPresenter> real)
     {
         return std::make_unique<Display>(state_, std::move(real));
@@ -383,9 +443,10 @@ public:
     // Publishers of external_stop must also interrupt the native window wait;
     // Android's command path uses SdlDisplay's retained SDL user-event wake.
     void run_guest_control(const std::function<void(bool)>& control,
-        const std::function<bool()>& external_stop)
+        const std::function<bool()>& external_stop, bool jit_control_input = true)
     {
         if (!state_->display) {
+            state_->jit_control_input = jit_control_input;
             control(false);
             return;
         }
@@ -396,6 +457,7 @@ public:
             state_->done = false;
             state_->guest_error = { };
             state_->ui_error = { };
+            state_->jit_control_input = jit_control_input;
             state_->active.store(true);
         }
         name_runtime_thread("ilemu-events");
@@ -436,9 +498,15 @@ public:
             for (auto& task : tasks)
                 task();
             bool failed;
+            std::size_t control_capacity;
             {
                 std::lock_guard lock { state_->mutex };
                 failed = bool(state_->ui_error);
+                // Only the owner appends. A concurrent guest drain can
+                // only increase the available space after this snapshot.
+                control_capacity = jit_control_input
+                    ? max_queued_commands - std::min(max_queued_commands, state_->commands.size())
+                    : std::numeric_limits<std::size_t>::max();
             }
             if (!failed) {
                 try {
@@ -449,8 +517,11 @@ public:
                     }
                     if (state_->display)
                         state_->display->collect();
-                    if (state_->control && std::chrono::steady_clock::now() >= control_deadline) {
-                        const bool busy = state_->control->collect();
+                    if (state_->control && control_capacity &&
+                        ((jit_control_input && state_->control_input_pending.exchange(
+                            false, std::memory_order_acq_rel)) ||
+                            std::chrono::steady_clock::now() >= control_deadline)) {
+                        const bool busy = state_->control->collect(control_capacity);
                         control_deadline = std::chrono::steady_clock::now() +
                             std::chrono::milliseconds { busy ? 1 : 12 };
                     }
@@ -496,7 +567,10 @@ public:
                 }
             }
             const auto changed = [&] {
-                return state_->done || !state_->tasks.empty() || state_->owner_generation != observed;
+                return state_->done || !state_->tasks.empty() || state_->owner_generation != observed ||
+                    (jit_control_input && !failed && state_->control &&
+                        state_->commands.size() < max_queued_commands &&
+                        state_->control_input_pending.load(std::memory_order_acquire));
             };
             if (native_wait == NativeWait::None || changed()) {
                 state_->owner_changed.wait_until(lock, deadline, changed);

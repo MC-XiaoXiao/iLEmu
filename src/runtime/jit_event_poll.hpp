@@ -27,7 +27,7 @@ class JitEventPollIndex {
 
 public:
     void begin(DirtySet& dirty, bool full, bool io_changed, bool hid_changed,
-        std::size_t scanout_slot)
+        bool file_changed, std::size_t scanout_slot)
     {
         word_ = 0;
         for (std::size_t w = 0; w < ready_.size(); ++w) {
@@ -38,11 +38,14 @@ public:
                 ready_[w] |= io_[w];
             if (hid_changed)
                 ready_[w] |= hid_[w];
+            if (file_changed)
+                ready_[w] |= file_[w];
         }
         if (full) {
             armed_.fill(0);
             io_.fill(0);
             hid_.fill(0);
+            file_.fill(0);
         } else if (scanout_slot < DirtySet::capacity) {
             set(ready_, scanout_slot, true);
         }
@@ -79,10 +82,11 @@ public:
         set(armed_, slot, gate.armed());
         set(io_, slot, gate.interested(EventPollGate::Io));
         set(hid_, slot, gate.interested(EventPollGate::Hid));
+        set(file_, slot, gate.interested(EventPollGate::File));
     }
 
 private:
-    Mask ready_ { }, armed_ { }, io_ { }, hid_ { };
+    Mask ready_ { }, armed_ { }, io_ { }, hid_ { }, file_ { };
     std::size_t word_ { };
 };
 

@@ -363,6 +363,27 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     }
     if (const auto port = shared_state_->mach_port_objects.lookup(remote_object))
         remote_owner = port->receive_owner;
+    if (!kernel_service_handled && remote_owner != 0U &&
+        remote_owner != process_.pid && reply_object.has_value() &&
+        userland_hle_.routine_policy() ==
+            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration) {
+        const bool foreground = system_ui_process() ||
+            shared_state_->foreground_application_attempt_process_id == process_.pid ||
+            process_.execution_policy->role() == DarwinProcessRole::FocalUi ||
+            process_.execution_policy->visible().value_or(false) ||
+            (shared_state_->active_application_scene &&
+                shared_state_->active_application_scene->process_id == process_.pid);
+        if (foreground ||
+            shared_state_->foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
+            const auto now = std::chrono::steady_clock::now();
+            // Allow one further server lookup after the direct request.
+            const auto hops = foreground ? 2U :
+                shared_state_->foreground_ipc_boost_hops_locked(process_.pid, now);
+            if (hops > 0U)
+                shared_state_->note_foreground_ipc_boost_locked(remote_owner, hops == 2U,
+                    now + std::chrono::milliseconds { 250 }, now);
+        }
+    }
     const auto response_queue = shared_state_->mach_queues.find(remote_object);
     remote_queue_depth = response_queue == shared_state_->mach_queues.end()
                              ? 0U

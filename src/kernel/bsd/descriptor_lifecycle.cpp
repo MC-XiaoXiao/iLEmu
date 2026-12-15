@@ -22,6 +22,28 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     // descriptor. close(-1) must report EBADF without destroying it.
     if (descriptor == darwin::kqueue::workqueue_descriptor)
         return false;
+    // Inspect before close drops process locks and before the final fileglob
+    // can publish a content event or release flock/OFD locks. Unknown and
+    // shared descriptions retain the conservative cross-process wake.
+    bool local_only = false;
+    if (userland_hle_.routine_policy() ==
+            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration &&
+        !duplicated_descriptors_.contains(descriptor)) {
+        if (const auto file = regular_file_open_descriptions_.find(descriptor);
+            file != regular_file_open_descriptions_.end()) {
+            const auto& description = file->second;
+            local_only = description.use_count() == 1 &&
+                description->is_regular_file() && !description->written() &&
+                !virtual_block_descriptors_.contains(descriptor) &&
+                !shared_state_->advisory_file_locks->has_locks_for_close(
+                    *description, process_.pid);
+        } else if (const auto device = virtual_descriptors_.find(descriptor);
+                   device != virtual_descriptors_.end() && device->second == "kqueue") {
+            // dup, fork and descriptor transfer copy the registration vector
+            // by value. Detaching knotes affects only this descriptor table.
+            local_only = kqueues_.contains(descriptor);
+        }
+    }
     release_record_locks_for_descriptor(descriptor);
     if (host_sockets_.contains(descriptor))
         close_host_socket_waits(descriptor);
@@ -63,7 +85,9 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     bound_socket_names_.erase(descriptor);
     listening_sockets_.erase(descriptor);
     socket_options_.erase(descriptor);
-    if (erased != 0) {
+    if (erased != 0 && local_only) {
+        note_local_io_event_transition_locked();
+    } else if (erased != 0) {
         ++host_poll_descriptor_generation_;
         shared_state_->note_io_event_transition();
     }

@@ -44,7 +44,8 @@ std::optional<std::uint64_t> GuestParallelismPolicy::measurement_tick_limit(
 
 void GuestParallelismPolicy::observe(XnuThreadId thread,
     std::uint64_t ticks_consumed, std::uint64_t svc_calls,
-    std::uint64_t host_execution_ns, bool ran_parallel, bool translated_code)
+    std::uint64_t host_execution_ns, bool ran_parallel, bool translated_code,
+    std::size_t parallel_lanes)
 {
     auto& history = histories_[thread];
     // Serial admission avoids a worker barrier at each cheap syscall. Guest
@@ -75,18 +76,23 @@ void GuestParallelismPolicy::observe(XnuThreadId thread,
         sample = { };
     sample.ticks += ticks_consumed;
     sample.host_ns += host_execution_ns;
+    if (parallel_lanes == 0U)
+        parallel_lanes = processor_count_;
+    sample.lanes += ran_parallel ? std::max<std::size_t>(2U, parallel_lanes) : 1U;
     ++sample.count;
 
     const auto choose_mode = [&] {
-        // Two concurrent guest lanes are useful only if their combined rate
-        // beats two serialized fast-memory slices. Keep a margin for noise.
+        // Compare aggregate throughput at the observed batch width, leaving
+        // a margin for noise in the fast-memory serial samples.
         const auto serial_rate =
             static_cast<long double>(history.serial.ticks) /
             history.serial.host_ns;
         const auto parallel_rate =
             static_cast<long double>(history.parallel.ticks) /
             history.parallel.host_ns;
-        history.mode = serial_rate > parallel_rate * processor_count_ * 1.15L
+        const auto effective_lanes =
+            static_cast<long double>(history.parallel.lanes) / history.parallel.count;
+        history.mode = serial_rate > parallel_rate * effective_lanes * 1.15L
                            ? Mode::Serial
                            : Mode::Parallel;
         history.stable_slices = 0;

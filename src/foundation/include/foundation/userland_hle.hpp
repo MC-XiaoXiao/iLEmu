@@ -229,6 +229,8 @@ public:
         return routine_policy_;
     }
 
+    void compact_registrations() { registrations_.shrink_to_fit(); }
+
     // Cache-local routines require explicit opt-in: discovering more symbols
     // must not silently patch additional firmware code (e.g. integrity-checked
     // modules). Exact registrations take precedence over prefix registrations.

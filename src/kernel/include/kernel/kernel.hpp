@@ -485,6 +485,7 @@ public:
         std::optional<std::uint32_t> process;
         bool launching { };
         bool transitioning { };
+        std::uint64_t transition_generation { };
     };
     [[nodiscard]] ForegroundActivity foreground_activity() const
     {
@@ -495,8 +496,9 @@ public:
         const auto attempt = process ? attempts.find(*process) : attempts.end();
         const bool launching = attempt != attempts.end() &&
             attempt->second.phase == KernelSharedState::ApplicationLaunchPhase::Launching;
-        return { process, launching, launching || (transition && transition->terminal_state ==
-            KernelSharedState::ForegroundTransitionTerminalState::Pending) };
+        const bool pending = transition && transition->terminal_state ==
+            KernelSharedState::ForegroundTransitionTerminalState::Pending;
+        return { process, launching, launching || pending, pending ? transition->generation : 0U };
     }
     [[nodiscard]] bool system_ui_process() const noexcept
     {
@@ -606,6 +608,11 @@ public:
         std::uint32_t object);
     [[nodiscard]] std::vector<std::uint32_t> queued_mach_dependency_providers();
     void queued_mach_dependency_providers(std::vector<std::uint32_t>& providers);
+    void collect_foreground_ipc_boosts(std::chrono::steady_clock::time_point now,
+        std::vector<std::uint32_t>& out) const
+    {
+        shared_state_->collect_foreground_ipc_boosts(now, out);
+    }
     // Scheduler-facing event dispatch. A guest thread can block in only one
     // syscall at a time, so this avoids probing every unrelated pending table.
     // The optional sequence identifies graphics work whose HLE resumed here.
@@ -650,7 +657,7 @@ public:
     }
     enum class PollMode { Local, Shared, Jit };
     void pending_event_poll_candidates(std::vector<std::size_t>& processors,
-        PollMode mode);
+        PollMode mode, bool file_changed);
     // Bound frontend sleeps while host work is pending, independently of
     // guest timer deadlines. Reuse the indexed readiness/polling state.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
