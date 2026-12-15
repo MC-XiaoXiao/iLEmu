@@ -55,6 +55,22 @@ void trim()
     check(store.size() == 2);
 }
 
+void native_budget()
+{
+    constexpr std::size_t mib = 1024U * 1024U;
+    JitArtifactLimits limits;
+    limits.resident_bytes = limits.native_session_bytes = 128U * mib;
+    limits.persistence_bytes = 256U * mib;
+    limits.bound_native_residency(0);
+    check(limits.resident_bytes == 128U * mib && limits.native_session_bytes == 128U * mib);
+    limits.bound_native_residency(450916);
+    check(limits.resident_bytes == 16U * mib && limits.native_session_bytes == 0);
+    check(limits.persistence_bytes == 256U * mib);
+    limits.resident_bytes = 8U * mib;
+    limits.bound_native_residency(450916);
+    check(limits.resident_bytes == 8U * mib);
+}
+
 void throttle()
 {
     char path[] = "ilemu-pressure-XXXXXX";
@@ -78,6 +94,7 @@ void throttle()
 
 int main()
 {
+    native_budget();
     trim();
     throttle();
 }

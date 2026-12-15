@@ -910,6 +910,7 @@ std::shared_ptr<JitNativeCache> JitNativeCache::open(const std::filesystem::path
 }
 JitNativeCache::JitNativeCache(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
 JitNativeCache::~JitNativeCache() = default;
+std::size_t JitNativeCache::indexed_records() const noexcept { return impl_->records.size(); }
 std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey& key) noexcept {
     try {
         const auto hash = JitArtifactKeyHash{}(key);
@@ -1050,6 +1051,7 @@ void configure_jit_native_cache(std::filesystem::path,
 std::shared_ptr<JitNativeCache> JitNativeCache::open(const std::filesystem::path&,
     std::size_t, std::size_t) { return {}; }
 JitNativeCache::JitNativeCache(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
+std::size_t JitNativeCache::indexed_records() const noexcept { return 0; }
 JitNativeCache::~JitNativeCache() = default;
 std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey&) noexcept { return {}; }
 void JitNativeCache::offer(std::shared_ptr<const BlockArtifact>, bool) noexcept {}

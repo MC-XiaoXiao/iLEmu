@@ -2491,6 +2491,19 @@ void JitArtifactStore::reclaim_native_session_retention() noexcept
 #endif
 }
 
+void JitArtifactLimits::bound_native_residency(std::size_t indexed_records) noexcept
+{
+    // Once the indexed working set would exceed the hot LRU even without
+    // payloads, rely on authenticated group reads for colder templates.
+    // Keeping evictions in the session pool would defeat the resident cap.
+    constexpr std::size_t hot_bytes = 16U * 1024U * 1024U;
+    if (indexed_records <= hot_bytes / sizeof(BlockArtifact))
+        return;
+    if (!resident_bytes || resident_bytes > hot_bytes)
+        resident_bytes = hot_bytes;
+    native_session_bytes = 0;
+}
+
 JitArtifactStore::JitArtifactStore(
     std::filesystem::path persistence_path, JitArtifactLimits limits)
     : limits_ { std::move(limits) }
@@ -2546,6 +2559,11 @@ JitArtifactStore::JitArtifactStore(
                 native_cache_namespace_, native_budget, limits_.resident_bytes);
         else
             native_portable_reservation_ = JitNativeCache::reserve_portable_namespace(native_cache_namespace_);
+        if (native_persistent_cache_) {
+            limits_.bound_native_residency(native_persistent_cache_->indexed_records());
+            std::fprintf(stderr, "[jit-native-cache] resident-budget=%zu session-budget=%zu\n",
+                limits_.resident_bytes, limits_.native_session_bytes);
+        }
     }
 #endif
     stats_.initialization_nanoseconds = static_cast<std::uint64_t>(

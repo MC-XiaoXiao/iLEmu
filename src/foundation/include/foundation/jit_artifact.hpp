@@ -191,6 +191,9 @@ struct JitArtifactLimits {
     // Retain evicted Android native templates for other VMs in this boot
     // and later sessions in the same process. A zero host budget disables it.
     std::size_t native_session_bytes { };
+
+    // Apply after opening the pack so disk and group budgets stay independent.
+    void bound_native_residency(std::size_t indexed_records) noexcept;
 };
 
 struct JitArtifactStoreStats {

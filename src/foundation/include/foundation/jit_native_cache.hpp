@@ -28,6 +28,8 @@ public:
         const std::filesystem::path& namespace_hint, std::size_t quota_bytes,
         std::size_t resident_budget_bytes = 0);
     ~JitNativeCache();
+    // Immutable startup index only. Uncommitted additions are not readable.
+    [[nodiscard]] std::size_t indexed_records() const noexcept;
     // A cold group uses pread and SHA-256 over a private snapshot. Lookups
     // never call the platform signing service.
     [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
