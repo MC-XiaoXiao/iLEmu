@@ -204,6 +204,7 @@ private:
             std::vector<GlesMatrix> texture_stack;
             bool texture_2d_enabled { };
             bool texture_rectangle_enabled { };
+            bool coordinate_replace { };
         };
         std::array<TextureUnitState, gles_abi::programmable_texture_unit_count>
             texture_units;
@@ -267,6 +268,8 @@ private:
         std::uint32_t front_face { gles_abi::counter_clockwise };
         std::uint32_t stencil_mask { 0xffffffffU };
         bool depth_mask { true };
+        float depth_range_near { };
+        float depth_range_far { 1.0F };
         std::uint32_t depth_function { 0x0201U };
         float depth_clear { 1.0F };
         std::uint64_t depth_generation { };

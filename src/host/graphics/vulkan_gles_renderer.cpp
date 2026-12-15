@@ -2489,6 +2489,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     state.min_filter == gles_abi::linear_mipmap_linear
                 ? VK_SAMPLER_MIPMAP_MODE_LINEAR
                 : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        info.mipLodBias = state.lod_bias;
         info.addressModeU = wrap(state.wrap_s);
         info.addressModeV = wrap(state.wrap_t);
         info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -5903,8 +5904,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                static_cast<float>(state.viewport_height);
         viewport.width = static_cast<float>(state.viewport_width);
         viewport.height = static_cast<float>(state.viewport_height);
-        viewport.minDepth = 0.0F;
-        viewport.maxDepth = 1.0F;
+        viewport.minDepth = state.depth.range_near;
+        viewport.maxDepth = state.depth.range_far;
         VkRect2D scissor { };
         scissor.offset.x = static_cast<std::int32_t>(scissor_left);
         scissor.offset.y = static_cast<std::int32_t>(
@@ -6301,9 +6302,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 if (unit.enabled && state.resources) {
                     if (const auto* texture =
                             state.resources->texture(unit.texture)) {
-                        sampler =
-                            texture_sampler(GlesSamplerState::from_parameters(
-                                texture->parameters, unit.rectangle));
+                        auto sampling = GlesSamplerState::from_parameters(
+                            texture->parameters, unit.rectangle);
+                        sampling.lod_bias = unit.environment.lod_bias;
+                        sampler = texture_sampler(sampling);
                     }
                 }
                 image_infos[index] = { sampler, image.view,

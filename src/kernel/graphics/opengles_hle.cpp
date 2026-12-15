@@ -11,6 +11,7 @@
 #include "guest_drawable_geometry.hpp"
 #include "guest_eagl_window.hpp"
 #include "opengles_dispatch_hle.hpp"
+#include "opengles_numeric.hpp"
 #include "graphics/gles_frame_draw.hpp"
 
 #include <algorithm>
@@ -48,6 +49,8 @@ namespace {
         "/OpenGLES.framework/OpenGLES"
     };
     constexpr std::uint32_t gl_invalid_framebuffer_operation = 0x0506U;
+    constexpr std::uint32_t gl_point_sprite_oes = 0x8861U;
+    constexpr std::uint32_t gl_coord_replace_oes = 0x8862U;
     constexpr std::uint32_t gl_depth_test = 0x0b71U;
     constexpr std::uint32_t gl_constant_color = 0x8001U;
     constexpr std::uint32_t gl_one_minus_constant_color = 0x8002U;
@@ -1547,6 +1550,8 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     state.cull_mode = context->cull_mode;
     state.front_face = context->front_face;
     state.line_width = context->line_width;
+    state.depth.range_near = context->depth_range_near;
+    state.depth.range_far = context->depth_range_far;
     state.render_target_inverted_vertical = binding->inverted_vertical;
     state.render_target_premultiplied = binding->premultiplied;
     if (const auto* depth = current_depth_buffer(call, *context)) {
@@ -2812,6 +2817,22 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     const auto fixed_float = [](std::uint32_t raw) {
         return static_cast<float>(static_cast<std::int32_t>(raw)) / 65536.0F;
     };
+    const auto set_depth_range = [this, fixed_float](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        if (!context) {
+            set_gl_error(call, gles_abi::invalid_operation);
+            return;
+        }
+        const auto endpoint = [&](std::uint32_t raw) {
+            const auto value = call.symbol() == "_glDepthRangex"
+                ? fixed_float(raw) : std::bit_cast<float>(raw);
+            return std::clamp(value, 0.0F, 1.0F);
+        };
+        context->depth_range_near = endpoint(call.argument(0));
+        context->depth_range_far = endpoint(call.argument(1));
+    };
+    add("_glDepthRangef", set_depth_range);
+    add("_glDepthRangex", set_depth_range);
     const auto set_color = [this, fixed_float](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
@@ -2879,7 +2900,18 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         alpha_function(call, static_cast<float>(reference) / 65536.0F);
     });
     const auto get_integer_state = [this](UserlandHleCall& call, bool as_float) {
-        const auto encode = [as_float](std::uint32_t value) {
+        const auto name = call.argument(0);
+        const bool enumerated = name == gles_abi::alpha_test_function ||
+            name == gles_abi::blend_equation_rgb ||
+            name == gles_abi::blend_equation_alpha ||
+            name == gles_abi::matrix_mode_query || name == gles_abi::active_texture ||
+            name == gles_abi::client_active_texture ||
+            name == gles_abi::front_face_query || name == gles_abi::cull_face_mode;
+        const bool fixed = call.symbol() == "_glGetFixedv" && !enumerated;
+        const auto encode = [as_float, fixed](std::uint32_t value) {
+            if (fixed)
+                return encode_gles_real(
+                    static_cast<float>(static_cast<std::int32_t>(value)), true);
             return as_float ? std::bit_cast<std::uint32_t>(static_cast<float>(value))
                             : value;
         };
@@ -2893,6 +2925,9 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         std::array<std::uint32_t, 4> values { };
         std::size_t count = 1;
         switch (call.argument(0)) {
+        case gles_abi::max_texture_lod_bias:
+            values[0] = static_cast<std::uint32_t>(gles_abi::texture_lod_bias_limit);
+            break;
         case gles_abi::max_lights:
             values[0] = gles_abi::light_count;
             break;
@@ -3100,7 +3135,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     add("_glGetIntegerv", [get_integer_state](UserlandHleCall& call) {
         get_integer_state(call, false);
     });
-    add("_glGetFloatv", [this, get_integer_state](UserlandHleCall& call) {
+    const auto get_real_state = [this, get_integer_state](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto output = call.argument(1);
         if (context == nullptr || output == 0) {
@@ -3111,7 +3146,12 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         const std::array<float, 16>* values { };
         std::array<float, 16> current { };
         std::size_t count { };
-        if (call.argument(0) == gles_abi::current_normal ||
+        if (call.argument(0) == gles_abi::depth_range) {
+            current[0] = context->depth_range_near;
+            current[1] = context->depth_range_far;
+            values = &current;
+            count = 2U;
+        } else if (call.argument(0) == gles_abi::current_normal ||
             call.argument(0) == gles_abi::light_model_ambient) {
             const auto source = call.argument(0) == gles_abi::current_normal
                 ? std::span<const float>(context->current_normal)
@@ -3144,18 +3184,21 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                           .texture_matrix.values();
             count = values->size();
         } else {
-            get_integer_state(call, true);
+            get_integer_state(call, call.symbol() == "_glGetFloatv");
             return;
         }
+        const bool fixed = call.symbol() == "_glGetFixedv";
         for (std::size_t index = 0; index < count; ++index) {
             if (!call.memory().write32(
                     output + static_cast<std::uint32_t>(index * 4U),
-                    std::bit_cast<std::uint32_t>((*values)[index]))) {
+                    encode_gles_real((*values)[index], fixed))) {
                 set_gl_error(call, gles_abi::invalid_value);
                 return;
             }
         }
-    });
+    };
+    add("_glGetFloatv", get_real_state);
+    add("_glGetFixedv", get_real_state);
     add("_glMatrixMode", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto mode = call.argument(0);
@@ -3957,6 +4000,23 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_operation);
             return false;
         }
+        auto& unit = context->texture_units[context->active_texture_unit];
+        auto& environment = unit.texture_environment;
+        const auto name = call.argument(1);
+        if (call.argument(0) == gl_point_sprite_oes && name == gl_coord_replace_oes) {
+            if (parameter != 0.0F && parameter != 1.0F) {
+                set_gl_error(call, gles_abi::invalid_value);
+                return false;
+            }
+            unit.coordinate_replace = parameter != 0.0F;
+            return true;
+        }
+        if (call.argument(0) == gles_abi::texture_filter_control &&
+            name == gles_abi::texture_lod_bias && std::isfinite(parameter)) {
+            environment.lod_bias = std::clamp(parameter,
+                -gles_abi::texture_lod_bias_limit, gles_abi::texture_lod_bias_limit);
+            return true;
+        }
         if (call.argument(0) != gles_abi::texture_environment ||
             !std::isfinite(parameter) || parameter < 0.0F ||
             static_cast<double>(parameter) >
@@ -3964,9 +4024,6 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_enum);
             return false;
         }
-        auto& environment = context->texture_units[context->active_texture_unit]
-                                .texture_environment;
-        const auto name = call.argument(1);
         const auto value = static_cast<std::uint32_t>(
             std::round(static_cast<double>(parameter)));
         const auto is_one_of = [](std::uint32_t candidate, auto... values) {
@@ -4067,7 +4124,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         return false;
     };
     add("_glTexEnvi", [set_texture_environment](UserlandHleCall& call) {
-        set_texture_environment(call, static_cast<float>(call.argument(2)));
+        set_texture_environment(call,
+            static_cast<float>(static_cast<std::int32_t>(call.argument(2))));
     });
     add("_glTexEnvf", [set_texture_environment](UserlandHleCall& call) {
         set_texture_environment(call, std::bit_cast<float>(call.argument(2)));
@@ -4075,7 +4133,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     const auto fixed_environment_value = [fixed_float](
                                              std::uint32_t name, std::uint32_t raw) {
         if (name == gles_abi::rgb_scale || name == gles_abi::alpha_scale ||
-            name == gles_abi::texture_environment_color)
+            name == gles_abi::texture_environment_color ||
+            name == gles_abi::texture_lod_bias)
             return fixed_float(raw);
         return static_cast<float>(static_cast<std::int32_t>(raw));
     };
@@ -4093,10 +4152,6 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                                                   : gles_abi::invalid_value);
             return;
         }
-        if (call.argument(0) != gles_abi::texture_environment) {
-            set_gl_error(call, gles_abi::invalid_enum);
-            return;
-        }
         auto& environment = context->texture_units[context->active_texture_unit]
                                 .texture_environment;
         const auto name = call.argument(1);
@@ -4105,7 +4160,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             return fixed ? fixed_environment_value(name, raw)
                          : std::bit_cast<float>(raw);
         };
-        if (name == gles_abi::texture_environment_color) {
+        if (call.argument(0) == gles_abi::texture_environment &&
+            name == gles_abi::texture_environment_color) {
             for (std::size_t component = 0;
                 component < environment.color.size(); ++component) {
                 const auto raw = call.memory().read32(
@@ -4140,15 +4196,18 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                                                   : gles_abi::invalid_value);
             return;
         }
-        if (call.argument(0) != gles_abi::texture_environment) {
-            set_gl_error(call, gles_abi::invalid_enum);
-            return;
-        }
-        const auto& environment =
-            context->texture_units[context->active_texture_unit]
-                .texture_environment;
+        const auto& unit = context->texture_units[context->active_texture_unit];
+        const auto& environment = unit.texture_environment;
+        const auto target = call.argument(0);
         const auto name = call.argument(1);
         const auto scalar = [&]() -> std::optional<float> {
+            if (target == gl_point_sprite_oes && name == gl_coord_replace_oes)
+                return unit.coordinate_replace ? 1.0F : 0.0F;
+            if (target == gles_abi::texture_filter_control &&
+                name == gles_abi::texture_lod_bias)
+                return environment.lod_bias;
+            if (target != gles_abi::texture_environment)
+                return std::nullopt;
             switch (name) {
             case gles_abi::texture_environment_mode:
                 return static_cast<float>(environment.mode);
@@ -4180,7 +4239,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                         .alpha_operands[name - gles_abi::operand0_alpha]);
             return std::nullopt;
         };
-        const bool color = name == gles_abi::texture_environment_color;
+        const bool color = target == gles_abi::texture_environment &&
+                           name == gles_abi::texture_environment_color;
         const auto value = color ? std::optional<float> { } : scalar();
         if (!color && !value) {
             set_gl_error(call, gles_abi::invalid_enum);
@@ -4194,14 +4254,17 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
-        const bool integer = call.symbol() == "_glGetTexEnviv";
+        const bool fixed = call.symbol() == "_glGetTexEnvxv";
+        const bool integer = call.symbol() == "_glGetTexEnviv" ||
+            (fixed && !color && name != gles_abi::texture_lod_bias &&
+                name != gles_abi::rgb_scale && name != gles_abi::alpha_scale);
         const double scale =
             color ? std::numeric_limits<std::int32_t>::max() : 1.0;
         for (std::size_t index = 0; index < values.size(); ++index) {
             const auto raw = integer
                                  ? static_cast<std::uint32_t>(
                                        std::lround(values[index] * scale))
-                                 : std::bit_cast<std::uint32_t>(values[index]);
+                                 : encode_gles_real(values[index], fixed);
             if (!call.memory().write32(
                     output + static_cast<std::uint32_t>(index * 4U), raw)) {
                 set_gl_error(call, gles_abi::invalid_value);
@@ -4211,6 +4274,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     };
     add("_glGetTexEnviv", get_texture_environment);
     add("_glGetTexEnvfv", get_texture_environment);
+    add("_glGetTexEnvxv", get_texture_environment);
     add("_glTexImageCoreSurfaceAPPLE", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {

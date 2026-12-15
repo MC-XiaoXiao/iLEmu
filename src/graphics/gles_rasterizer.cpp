@@ -740,13 +740,15 @@ namespace {
                 float depth { };
                 float* stored_depth = nullptr;
                 if (!depth_buffer.empty()) {
-                    // Window depth is already divided by clip W. Interpolate
-                    // it linearly in screen space, unlike color and UVs.
+                    // Interpolate normalized depth in screen space. Clip before
+                    // mapping it into a possibly reversed or collapsed range.
                     const auto base = triangle[2].depth;
                     depth = base + (triangle[0].depth - base) * w0 +
                             (triangle[1].depth - base) * w1;
                     if (!(depth >= 0.0F && depth <= 1.0F))
                         continue;
+                    depth = std::lerp(
+                        state.depth.range_near, state.depth.range_far, depth);
                     // The color target may be inverted independently of the
                     // bound depth attachment's guest-coordinate storage.
                     const auto guest_y = state.render_target_inverted_vertical

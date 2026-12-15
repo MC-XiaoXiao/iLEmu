@@ -5,6 +5,7 @@
 #include "foundation/address_space.hpp"
 #include "foundation/userland_hle.hpp"
 #include "kernel/opengles_hle.hpp"
+#include "opengles_numeric.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -39,17 +40,6 @@ namespace {
         return fixed ? static_cast<float>(static_cast<std::int32_t>(raw)) /
                            65536.0F
                      : std::bit_cast<float>(raw);
-    }
-
-    std::uint32_t encode(float value, bool fixed)
-    {
-        if (!fixed)
-            return std::bit_cast<std::uint32_t>(value);
-        const auto scaled = std::round(static_cast<double>(value) * 65536.0);
-        return std::isnan(scaled)
-                   ? 0U
-                   : static_cast<std::uint32_t>(static_cast<std::int32_t>(
-                         std::clamp(scaled, -2147483648.0, 2147483647.0)));
     }
 } // namespace
 
@@ -164,7 +154,7 @@ void OpenGlesHle::register_lighting(UserlandHleRegistry& registry)
                 for (std::uint32_t i = 0; i < field.size(); ++i) {
                     if (query) {
                         if (!call.memory().write32(
-                                arg + i * 4, encode(field[i], fixed))) {
+                                arg + i * 4, encode_gles_real(field[i], fixed))) {
                             set_gl_error(call, gles_abi::invalid_value);
                             return;
                         }

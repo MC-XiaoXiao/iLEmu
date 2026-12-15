@@ -603,6 +603,7 @@ namespace {
             glFrontFace(state.front_face);
             glColorMask(state.color_mask[0], state.color_mask[1],
                 state.color_mask[2], state.color_mask[3]);
+            glDepthRangef(state.depth.range_near, state.depth.range_far);
             glDepthMask(draw.depth_write);
             glDepthFunc(draw.depth_function);
             set_enabled(GL_DEPTH_TEST, draw.depth_test);
