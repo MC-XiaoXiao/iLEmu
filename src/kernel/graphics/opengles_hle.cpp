@@ -2613,18 +2613,25 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             context->client_active_texture_unit = index;
         }
     });
-    add("_glColor4f", [this](UserlandHleCall& call) {
+    const auto fixed_float = [](std::uint32_t raw) {
+        return static_cast<float>(static_cast<std::int32_t>(raw)) / 65536.0F;
+    };
+    const auto set_color = [this, fixed_float](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
+        const auto fixed = call.symbol() == "_glColor4x";
         for (std::size_t component = 0;
             component < context->current_color.size(); ++component) {
+            const auto raw = call.argument(component);
             context->current_color[component] =
-                std::bit_cast<float>(call.argument(component));
+                fixed ? fixed_float(raw) : std::bit_cast<float>(raw);
         }
-    });
+    };
+    add("_glColor4f", set_color);
+    add("_glColor4x", set_color);
     state("_glColor4ub", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
@@ -2637,19 +2644,24 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                 static_cast<float>(call.argument(component) & 0xffU) / 255.0F;
         }
     });
-    add("_glLineWidth", [this](UserlandHleCall& call) {
+    const auto set_line_width = [this, fixed_float](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
-        const auto width = std::bit_cast<float>(call.argument(0));
+        const auto raw = call.argument(0);
+        const auto width = call.symbol() == "_glLineWidthx"
+            ? fixed_float(raw)
+            : std::bit_cast<float>(raw);
         if (!std::isfinite(width) || width <= 0.0F) {
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
         context->line_width = width;
-    });
+    };
+    add("_glLineWidth", set_line_width);
+    add("_glLineWidthx", set_line_width);
     const auto alpha_function = [this](UserlandHleCall& call, float reference) {
         auto* context = current_context(call);
         const auto function = call.argument(0);
@@ -3814,15 +3826,20 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     add("_glTexEnvf", [set_texture_environment](UserlandHleCall& call) {
         set_texture_environment(call, std::bit_cast<float>(call.argument(2)));
     });
-    add("_glTexEnvx", [set_texture_environment](UserlandHleCall& call) {
-        const auto name = call.argument(1);
-        auto value = static_cast<float>(static_cast<std::int32_t>(
-            call.argument(2)));
-        if (name == gles_abi::rgb_scale || name == gles_abi::alpha_scale)
-            value /= 65536.0F;
-        set_texture_environment(call, value);
+    const auto fixed_environment_value = [fixed_float](
+                                             std::uint32_t name, std::uint32_t raw) {
+        if (name == gles_abi::rgb_scale || name == gles_abi::alpha_scale ||
+            name == gles_abi::texture_environment_color)
+            return fixed_float(raw);
+        return static_cast<float>(static_cast<std::int32_t>(raw));
+    };
+    add("_glTexEnvx", [set_texture_environment, fixed_environment_value](
+                          UserlandHleCall& call) {
+        set_texture_environment(call,
+            fixed_environment_value(call.argument(1), call.argument(2)));
     });
-    add("_glTexEnvfv", [this, set_texture_environment](UserlandHleCall& call) {
+    const auto set_environment_vector = [this, set_texture_environment,
+        fixed_environment_value](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto values = call.argument(2);
         if (context == nullptr || values == 0) {
@@ -3836,7 +3853,13 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         }
         auto& environment = context->texture_units[context->active_texture_unit]
                                 .texture_environment;
-        if (call.argument(1) == gles_abi::texture_environment_color) {
+        const auto name = call.argument(1);
+        const auto decode = [&, fixed = call.symbol() == "_glTexEnvxv"](
+                                std::uint32_t raw) {
+            return fixed ? fixed_environment_value(name, raw)
+                         : std::bit_cast<float>(raw);
+        };
+        if (name == gles_abi::texture_environment_color) {
             for (std::size_t component = 0;
                 component < environment.color.size(); ++component) {
                 const auto raw = call.memory().read32(
@@ -3845,7 +3868,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                     set_gl_error(call, gles_abi::invalid_value);
                     return;
                 }
-                const auto value = std::bit_cast<float>(*raw);
+                const auto value = decode(*raw);
                 if (!std::isfinite(value)) {
                     set_gl_error(call, gles_abi::invalid_value);
                     return;
@@ -3859,8 +3882,10 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
-        set_texture_environment(call, std::bit_cast<float>(*raw));
-    });
+        set_texture_environment(call, decode(*raw));
+    };
+    add("_glTexEnvfv", set_environment_vector);
+    add("_glTexEnvxv", set_environment_vector);
     const auto get_texture_environment = [this](UserlandHleCall& call) {
         const auto* context = current_context(call);
         const auto output = call.argument(2);
