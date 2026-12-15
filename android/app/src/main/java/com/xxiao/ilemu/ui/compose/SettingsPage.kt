@@ -72,6 +72,7 @@ internal fun SettingsPage(
 
     var keepAwake by remember { mutableStateOf(prefs.keepAwake) }
     var haptics by remember { mutableStateOf(prefs.haptics) }
+    var bindVolumeKeys by remember { mutableStateOf(prefs.bindVolumeKeys) }
     var useHostCamera by remember { mutableStateOf(prefs.useHostCamera) }
     var sessionExecutor by remember { mutableStateOf(prefs.sessionExecutor) }
     var logTailKiB by remember { mutableIntStateOf(prefs.logTailKiB) }
@@ -152,6 +153,15 @@ internal fun SettingsPage(
                 onCheckedChange = {
                     haptics = it
                     prefs.haptics = it
+                },
+            )
+            SwitchSettingsItem(
+                title = "使用主机音量键",
+                summary = "开启后按设备音量键将触发模拟音量键",
+                checked = bindVolumeKeys,
+                onCheckedChange = {
+                    bindVolumeKeys = it
+                    prefs.bindVolumeKeys = it
                 },
             )
             SwitchSettingsItem(

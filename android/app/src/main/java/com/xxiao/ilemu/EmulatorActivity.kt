@@ -543,11 +543,13 @@ class EmulatorActivity : SDLActivity() {
             if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) confirmStop()
             return true
         }
-        val guestVolumeKey = when (event.keyCode) {
-            KeyEvent.KEYCODE_VOLUME_UP -> if (chassis?.volumeUp != null) "volume-up" else null
-            KeyEvent.KEYCODE_VOLUME_DOWN -> if (chassis?.volumeDown != null) "volume-down" else null
-            else -> null
-        }
+        val guestVolumeKey = if (AppSettings(this).bindVolumeKeys) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP -> if (chassis?.volumeUp != null) "volume-up" else null
+                KeyEvent.KEYCODE_VOLUME_DOWN -> if (chassis?.volumeDown != null) "volume-down" else null
+                else -> null
+            }
+        } else null
         if (guestVolumeKey != null) {
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0 && !heldVolumeKeys.contains(guestVolumeKey)) {
