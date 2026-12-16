@@ -332,6 +332,10 @@ namespace {
             auto level = first + face * gles_abi::cube_face_stride;
             auto* source = &texture->levels.at(level);
             while (source->width > 1U || source->height > 1U) {
+                if (texture->immutable_format &&
+                    level % gles_abi::cube_face_stride + 1 >=
+                        texture->immutable_levels)
+                    break;
                 const auto w = std::max(1U, source->width / 2U);
                 const auto h = std::max(1U, source->height / 2U);
                 const auto error = resources.allocate_texture_2d(
@@ -417,6 +421,7 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
     register_ext_sso_debug(registry);
     register_es2_extra(registry);
     register_es3_core(registry);
+    register_es3_textures_uniforms(registry);
     dispatch_hle_ = std::make_unique<OpenGlesDispatchHle>(*this, registry);
 }
 
@@ -675,6 +680,7 @@ std::uint32_t OpenGlesHle::active_texture(
         return image;
     image = resources_.generate_texture();
     resources_.ensure_texture(image);
+    resources_.texture(image)->target = target;
     return image;
 }
 
@@ -1543,8 +1549,36 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         for (std::size_t unit = 0; unit < units; ++unit) {
             program_draw->textures[unit] =
                 context->texture_2d(context->texture_units[unit]);
+            const auto& bindings = context->texture_units[unit];
             program_draw->textures[units + unit] =
-                context->texture_cube(context->texture_units[unit]);
+                context->texture_cube(bindings);
+            program_draw->textures[2 * units + unit] =
+                bindings.bound_texture_3d ? bindings.bound_texture_3d
+                                          : context->default_texture_3d;
+            program_draw->textures[3 * units + unit] =
+                bindings.bound_texture_array ? bindings.bound_texture_array
+                                             : context->default_texture_array;
+            if (unit < context->bound_samplers.size())
+                if (const auto* sampler =
+                        resources_.sampler(context->bound_samplers[unit]))
+                    program_draw->samplers[unit] = *sampler;
+        }
+        for (const auto& block : program->uniform_blocks) {
+            if (block.binding >= context->uniform_buffers.size() ||
+                block.data_size > gles_abi::uniform_block_bytes)
+                return set_gl_error(call, gles_abi::invalid_operation);
+            const auto& range = context->uniform_buffers[block.binding];
+            const auto* buffer = resources_.buffer(range.buffer);
+            if (!buffer || buffer->mapped_address ||
+                range.offset > buffer->bytes.size() ||
+                (range.size && range.size < block.data_size) ||
+                std::max(range.size, block.data_size) >
+                    buffer->bytes.size() - range.offset)
+                return set_gl_error(call, gles_abi::invalid_operation);
+            const auto bytes = std::span { buffer->bytes }.subspan(
+                range.offset, block.data_size);
+            program_draw->uniform_buffers.push_back(
+                { block.name, block.binding, { bytes.begin(), bytes.end() } });
         }
         program_draw->state = program;
         program_draw->depth_test =
@@ -1957,7 +1991,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
-        // Programs bind 2D and cube textures. Raster units may select a
+        // Refresh every programmable binding. Raster units may select a
         // rectangle instead, or skip a refresh on a pixmap cache hit.
         for (std::size_t unit = 0; unit < program_draw->textures.size(); ++unit) {
             const auto texture = program_draw->textures[unit];
@@ -4077,19 +4111,36 @@ OpenGlesHle::texture_image(
     const auto target = call.argument(0);
     const bool cube = target >= gles_abi::cube_positive_x &&
                       target <= gles_abi::cube_negative_z;
+    const auto symbol = call.symbol();
+    const bool volume =
+        target == gles_abi::texture_3d || target == gles_abi::texture_2d_array;
+    if (volume != symbol.ends_with("3D") && !symbol.starts_with("_glGetTex")) {
+        set_gl_error(call, gles_abi::invalid_enum);
+        return std::nullopt;
+    }
     const auto maximum =
-        open_gles_guest_capabilities(context.guest_capabilities)
-            .maximum_texture_dimension;
+        target == gles_abi::texture_3d
+            ? gles_abi::maximum_3d_size
+            : open_gles_guest_capabilities(context.guest_capabilities)
+                  .maximum_texture_dimension;
     if (level < 0 || level >= std::bit_width(maximum) ||
         (target == gles_abi::texture_rectangle_apple && level != 0)) {
         set_gl_error(call, gles_abi::invalid_value);
         return std::nullopt;
     }
+    if (symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D") {
+        const auto width = call.argument(3), height = call.argument(4);
+        if (width > (maximum >> level) || height > (maximum >> level) ||
+            (cube && width != height)) {
+            set_gl_error(call, gles_abi::invalid_value);
+            return std::nullopt;
+        }
+    }
     const auto image_level = static_cast<std::uint32_t>(level) +
                              (cube ? (target - gles_abi::cube_positive_x) *
                                          gles_abi::cube_face_stride
                                    : 0U);
-    if (!cube && target != gles_abi::texture_2d &&
+    if (!volume && !cube && target != gles_abi::texture_2d &&
         target != gles_abi::texture_rectangle_apple) {
         set_gl_error(call, gles_abi::invalid_enum);
         return std::nullopt;

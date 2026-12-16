@@ -10,6 +10,8 @@ add_library(ilemu_graphics STATIC
     gles_frame_draw.cpp
     gles_primitive_assembler.cpp
     gles_resources.cpp
+    gles_texture_formats.cpp
+    gles_program_binary.cpp
     gles_rasterizer.cpp
     gles_math.cpp
     host_graphics.cpp

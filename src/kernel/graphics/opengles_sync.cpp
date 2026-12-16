@@ -20,7 +20,8 @@ namespace {
     bool reads_framebuffer(std::string_view symbol)
     {
         return symbol == "_glReadPixels" || symbol == "_glCopyTexImage2D" ||
-               symbol == "_glCopyTexSubImage2D";
+               symbol == "_glCopyTexSubImage2D" ||
+               symbol == "_glCopyTexSubImage3D";
     }
 
     bool presentation(std::string_view symbol)
@@ -36,6 +37,9 @@ namespace {
         return symbol == "_gliSetInteger" || symbol == "_glFinish" ||
                symbol == "_glFlush" || reads_framebuffer(symbol) ||
                symbol == "_glGetTexImage" ||
+               symbol == "_glCopyTextureLevelsAPPLE" ||
+               symbol == "_glTexSubImage3D" ||
+               symbol == "_glCompressedTexSubImage3D" ||
                symbol == "_glCompressedTexSubImage2D" ||
                symbol == "_glTexSubImage2D" || symbol == "_glClear" ||
                symbol == "_glGenerateMipmap" ||
@@ -306,7 +310,8 @@ bool OpenGlesHle::graphics_call_ready(
             symbol == "_glDrawElements" || is_draw_texture(symbol) ||
             symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D" ||
             symbol == "_glTexImageCoreSurfaceAPPLE" ||
-            !symbol.starts_with("_gl");
+            symbol == "_glTexImage3D" || symbol == "_glCompressedTexImage3D" ||
+            symbol.starts_with("_glTexStorage") || !symbol.starts_with("_gl");
         const auto dependency = target_access
                                     ? frame_draw_dependency()
                                     : symbol == "_glGetError"
@@ -475,6 +480,9 @@ void OpenGlesHle::fail_program_flush(UserlandHleCall& call,
         call.symbol() == "_gliDeleteObject" || call.symbol() == "_glFinish" ||
         call.symbol() == "_glFlush" || reads_framebuffer(call.symbol()) ||
         call.symbol() == "_glGetTexImage" ||
+        call.symbol() == "_glCopyTextureLevelsAPPLE" ||
+        call.symbol() == "_glTexSubImage3D" ||
+        call.symbol() == "_glCompressedTexSubImage3D" ||
         call.symbol() == "_glTexSubImage2D" ||
         call.symbol() == "_glCompressedTexSubImage2D" ||
         call.symbol() == "_glDrawArrays" ||

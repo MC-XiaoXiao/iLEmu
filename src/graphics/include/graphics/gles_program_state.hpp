@@ -54,6 +54,17 @@ public:
     };
     using ActiveVariable = GlesProgramInterfaceProfile::Variable;
 
+    using UniformBlock = GlesProgramInterfaceProfile::UniformBlock;
+    using FragmentLocations = std::map<std::string, std::int32_t, std::less<>>;
+    struct BinaryState {
+        struct Value {
+            std::uint32_t type;
+            std::vector<std::uint32_t> words;
+        };
+        std::map<std::string, std::uint32_t, std::less<>> bindings;
+        std::map<std::string, Value, std::less<>> values;
+    };
+
     struct Program {
         struct DrawAttributes {
             std::optional<std::uint32_t> position;
@@ -81,6 +92,12 @@ public:
         GlesProgramInterfaceProfile interface_profile;
         std::vector<ActiveVariable> active_attributes;
         std::vector<ActiveVariable> active_uniforms;
+        std::vector<UniformBlock> uniform_blocks;
+        FragmentLocations fragment_locations;
+        [[nodiscard]] std::vector<std::byte> binary() const;
+        [[nodiscard]] bool load_binary(
+            std::span<const std::byte> data, BinaryState& saved);
+        void restore_values(const BinaryState& saved);
         bool separable { };
         bool binary_retrievable_hint { };
         bool linked { };
@@ -112,6 +129,7 @@ public:
     [[nodiscard]] bool detach_shader(
         std::uint32_t program, std::uint32_t shader);
     void initialize_uniforms(Program& program);
+    void reflect_sources(std::uint32_t name);
     void validate(Program& program, std::uint32_t units);
 
     [[nodiscard]] bool attach_shader(

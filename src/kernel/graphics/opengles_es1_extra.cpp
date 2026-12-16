@@ -113,47 +113,37 @@ namespace {
         case gl::texture_wrap_t:
             value = sampler.wrap_t;
             break;
-        case 0x8072U:
-            value = read(gl::repeat);
-            break; // WRAP_R
-        case 0x884cU:
-            value = read(0);
-            break; // COMPARE_MODE
-        case 0x884dU:
-            value = read(0x0203U);
-            break; // COMPARE_FUNC = LEQUAL
         case 0x8e42U:
         case 0x8e43U:
         case 0x8e44U:
         case 0x8e45U:
-            value = read(0x1903U + (name - 0x8e42U));
+            value = texture.swizzle[name - 0x8e42U];
             break;
         default:
             enumerated = false;
             switch (name) {
-            case gl::texture_max_anisotropy:
-                value = sampler.max_anisotropy;
-                break;
             case gl::generate_mipmap:
                 value = read(0) != 0;
                 break;
             case 0x813cU:
-                value = read(0);
-                break; // BASE_LEVEL
+                value = texture.base_level;
+                break;
             case 0x813dU:
-                value = read(1000);
-                break; // MAX_LEVEL
-            case 0x813aU:
-            case 0x813bU:
-                value = std::bit_cast<float>(read(std::bit_cast<std::uint32_t>(
-                    name == 0x813aU ? -1000.0F : 1000.0F)));
+                value = texture.max_level;
                 break;
             case 0x912fU: // IMMUTABLE_FORMAT
+                value = texture.immutable_format;
+                break;
             case 0x82dfU:
-                value = read(0);
+                value = texture.immutable_levels;
                 break; // IMMUTABLE_LEVELS
             default:
-                return false;
+                if (const auto parameter = texture.get(name)) {
+                    enumerated = name != gl::texture_max_anisotropy &&
+                                 name != 0x813a && name != 0x813b;
+                    value = *parameter;
+                } else
+                    return false;
             }
         }
         return true;
@@ -185,31 +175,6 @@ void OpenGlesHle::set_texture_parameter(
         return set_gl_error(call.processor, gl::invalid_enum);
 
     switch (name) {
-    case gl::texture_min_filter:
-        if (value >= gl::nearest_mipmap_nearest &&
-            value <= gl::linear_mipmap_linear)
-            break;
-        [[fallthrough]];
-    case gl::texture_mag_filter:
-        if (value != gl::nearest && value != gl::linear)
-            return set_gl_error(call.processor, gl::invalid_enum);
-        break;
-    case gl::texture_wrap_s:
-    case gl::texture_wrap_t:
-    case 0x8072U: // WRAP_R
-        if (value != gl::clamp_to_edge && value != gl::repeat &&
-            value != gl::mirrored_repeat)
-            return set_gl_error(call.processor, gl::invalid_enum);
-        break;
-    case gl::texture_max_anisotropy:
-    case 0x813aU: // MIN_LOD
-    case 0x813bU: { // MAX_LOD
-        const auto number = std::bit_cast<float>(value);
-        if (!std::isfinite(number) ||
-            (name == gl::texture_max_anisotropy && number < 1))
-            return set_gl_error(call.processor, gl::invalid_value);
-        break;
-    }
     case gl::generate_mipmap:
         value = value != 0;
         break;
@@ -217,14 +182,6 @@ void OpenGlesHle::set_texture_parameter(
     case 0x813dU: // MAX_LEVEL
         if (value > INT32_MAX)
             return set_gl_error(call.processor, gl::invalid_value);
-        break;
-    case 0x884cU: // COMPARE_MODE
-        if (value != 0 && value != 0x884eU)
-            return set_gl_error(call.processor, gl::invalid_enum);
-        break;
-    case 0x884dU: // COMPARE_FUNC
-        if (value < gl::never || value > gl::always)
-            return set_gl_error(call.processor, gl::invalid_enum);
         break;
     case 0x8e42U:
     case 0x8e43U:
@@ -234,7 +191,7 @@ void OpenGlesHle::set_texture_parameter(
             return set_gl_error(call.processor, gl::invalid_enum);
         break;
     default:
-        return set_gl_error(call.processor, gl::invalid_enum);
+        break; // Shared texture/sampler validation in the resource store.
     }
     const auto error = resources_.set_texture_parameter(
         active_texture(*context, target), name, value);

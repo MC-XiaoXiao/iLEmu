@@ -30,12 +30,16 @@ bool OpenGlesHle::prepare_texture_target(
     UserlandHleCall& call, const GraphicsHandler& handler)
 {
     const auto symbol = call.symbol();
-    const auto copy =
-        symbol == "_glCopyTexImage2D" || symbol == "_glCopyTexSubImage2D";
-    const auto texture_access = symbol == "_glGetTexImage" ||
-                                symbol == "_glTexSubImage2D" ||
-                                symbol == "_glCompressedTexSubImage2D" ||
-                                symbol == "_glCopyTexSubImage2D";
+    const auto copy = symbol == "_glCopyTexImage2D" ||
+                      symbol == "_glCopyTexSubImage2D" ||
+                      symbol == "_glCopyTexSubImage3D";
+    const bool levels = symbol == "_glCopyTextureLevelsAPPLE";
+    const auto texture_access =
+        levels || symbol == "_glGetTexImage" || symbol == "_glTexSubImage3D" ||
+        symbol == "_glCompressedTexSubImage3D" ||
+        symbol == "_glTexSubImage2D" ||
+        symbol == "_glCompressedTexSubImage2D" ||
+        symbol == "_glCopyTexSubImage2D" || symbol == "_glCopyTexSubImage3D";
     if (!copy && !texture_access && symbol != "_glClear" &&
         symbol != "_glDrawArrays" && symbol != "_glDrawElements" &&
         !is_draw_texture(symbol) && !es3_draw(symbol) &&
@@ -97,12 +101,20 @@ bool OpenGlesHle::prepare_texture_target(
     }
     std::uint32_t name = 0, image_level = 0;
     if (texture_access) {
-        const auto selected = texture_image(
-            call, *context, static_cast<std::int32_t>(call.argument(1)));
-        if (!selected)
-            return true;
-        name = selected->first;
-        image_level = selected->second;
+        if (levels) {
+            const auto source = texture_names_.find(call.argument(1));
+            if (source == texture_names_.end())
+                return false;
+            name = source->second;
+            image_level = call.argument(2);
+        } else {
+            const auto selected = texture_image(
+                call, *context, static_cast<std::int32_t>(call.argument(1)));
+            if (!selected)
+                return true;
+            name = selected->first;
+            image_level = selected->second;
+        }
         if (!image_level) {
             const auto error = resources_.refresh_surface_texture(
                 call.memory(), name, *surface_store_);
@@ -165,6 +177,23 @@ bool OpenGlesHle::prepare_texture_target(
     const auto* texture = resources_.texture(name);
     if (!texture)
         return false;
+    // A single prepared texture captures all stale slices. Order every
+    // surface before queuing that capture, including nonzero faces and mips.
+    if (texture_access) {
+        for (const auto& [key, slice] : texture->levels) {
+            const auto& surface = slice.host_surface;
+            if (!surface)
+                continue;
+            if (await_access(surface))
+                return true;
+            if ((slice.native_lifetime || slice.surface_id) &&
+                (slice.argb_generation != std::max(surface->cpu_generation(),
+                                              surface->gpu_generation()) ||
+                    slice.pixels().size() !=
+                        static_cast<std::size_t>(slice.width) * slice.height))
+                image_level = key;
+        }
+    }
     const auto level = texture->levels.find(image_level);
     if (level == texture->levels.end())
         return false;

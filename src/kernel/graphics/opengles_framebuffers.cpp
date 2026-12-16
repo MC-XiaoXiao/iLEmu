@@ -624,13 +624,14 @@ void OpenGlesHle::framebuffer_texture(UserlandHleCall& call)
         return set_gl_error(call, gles_abi::invalid_enum);
     const auto maximum =
         volume || image == gles_abi::texture_3d
-            ? 256U
+            ? gles_abi::maximum_3d_size
             : open_gles_guest_capabilities(context->guest_capabilities)
                   .maximum_texture_dimension;
     if (level >= static_cast<std::uint32_t>(std::bit_width(maximum)) ||
         (image == gles_abi::texture_rectangle_apple && level) ||
-        layer >=
-            (image == gles_abi::texture_2d_array ? 256U : maximum >> level))
+        layer >= (image == gles_abi::texture_2d_array
+                         ? gles_abi::maximum_array_layers
+                         : maximum >> level))
         return set_gl_error(call, gles_abi::invalid_value);
     const auto bound = context->framebuffer_binding(target);
     if (!bound ||

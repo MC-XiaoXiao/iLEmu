@@ -18,7 +18,7 @@ namespace {
     constexpr std::uint32_t uniform_bindings = gl::uniform_bindings;
     constexpr std::uint32_t feedback_bindings = gl::feedback_bindings;
     constexpr std::uint32_t draw_buffers = gl::draw_buffer_count;
-    constexpr std::uint32_t uniform_block_bytes = 16384U;
+    constexpr std::uint32_t uniform_block_bytes = gl::uniform_block_bytes;
     constexpr std::uint32_t stage_blocks = 12U;
 
     enum class Getter { Boolean, Integer, Integer64, Float, Fixed };
@@ -224,10 +224,14 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         case 0x86a2U: return send(gl::compressed_formats.size());
         case 0x86a3U: return send(gl::compressed_formats, Conversion::Enum);
         case 0x8dfaU: return send(true); // SHADER_COMPILER
-        case 0x8df9U: // NUM_SHADER_BINARY_FORMATS
-        case 0x87feU: return send(0); // NUM_PROGRAM_BINARY_FORMATS
-        case 0x8df8U: // SHADER_BINARY_FORMATS
-        case 0x87ffU: return; // PROGRAM_BINARY_FORMATS (empty)
+        case 0x8df9U:
+            return send(0); // NUM_SHADER_BINARY_FORMATS
+        case 0x8df8U:
+            return; // SHADER_BINARY_FORMATS
+        case 0x87feU:
+            return send(1);
+        case 0x87ffU:
+            return enumerated(gl::program_binary_format);
         case 0x8b8dU: return send(state.current_program);
         case gl::program_pipeline_binding_ext:
             return send(state.bound_program_pipeline);
@@ -464,6 +468,10 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
             return send(guest_texture_name(unit.bound_texture_rectangle));
         case 0x806aU: return send(guest_texture_name(unit.bound_texture_3d));
         case 0x8c1dU: return send(guest_texture_name(unit.bound_texture_array));
+        case 0x8919U:
+            return send(state.active_texture_unit < state.bound_samplers.size()
+                            ? state.bound_samplers[state.active_texture_unit]
+                            : 0U);
         case gl::active_texture:
             return enumerated(gl::texture0 + static_cast<std::uint32_t>(
                                                  state.active_texture_unit));
@@ -485,7 +493,6 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         // Targets without a backing store retain their initial bindings.
         case 0x8a15U: // PACK_ROW_BYTES_APPLE
         case 0x8d67U: // TEXTURE_BINDING_EXTERNAL_OES
-        case 0x8919U: // SAMPLER_BINDING
         case 0x8e25U: return send(0); // TRANSFORM_FEEDBACK_BINDING
         case 0x8fbbU: // GPU_DISJOINT_EXT
         case 0x8e23U: // TRANSFORM_FEEDBACK_PAUSED
@@ -529,8 +536,10 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
                 });
 
         // Guest ES 3 limits, independent of the host graphics driver.
-        case 0x8073U: return send(256); // MAX_3D_TEXTURE_SIZE
-        case 0x88ffU: return send(256); // MAX_ARRAY_TEXTURE_LAYERS
+        case 0x8073U:
+            return send(gl::maximum_3d_size); // MAX_3D_TEXTURE_SIZE
+        case 0x88ffU:
+            return send(gl::maximum_array_layers); // MAX_ARRAY_TEXTURE_LAYERS
         case 0x8cdfU: // MAX_COLOR_ATTACHMENTS
         case 0x8824U: return send(draw_buffers); // MAX_DRAW_BUFFERS
         case gl::max_samples_apple: return send(4);

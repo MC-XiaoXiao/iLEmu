@@ -605,6 +605,14 @@ namespace {
             bytes += size;
             return true;
         };
+        for (const auto& block : result.uniform_blocks)
+            if (!add(sizeof(block)) || !add(block.name.size()) ||
+                !add(block.indices.size() * sizeof(std::uint32_t)))
+                return false;
+        for (const auto& entry : result.fragment_locations)
+            if (!add(sizeof(entry) + 4 * sizeof(void*)) ||
+                !add(entry.first.size()))
+                return false;
         if (!add(result.log.size()))
             return false;
         for (const auto& [name, location] : result.attributes) {
@@ -675,6 +683,11 @@ namespace {
             add(sizeof(attribute));
             add(1, attribute.buffer.empty() ? attribute.client.size()
                                             : attribute.buffer.size());
+        }
+        for (const auto& buffer : draw.uniform_buffers) {
+            add(sizeof(buffer));
+            add(1, buffer.data.size());
+            add(1, buffer.block.size());
         }
         for (const auto& [location, uniform] : draw.state->uniforms) {
             static_cast<void>(location);

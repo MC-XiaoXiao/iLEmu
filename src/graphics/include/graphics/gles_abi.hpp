@@ -18,8 +18,18 @@ inline constexpr std::uint32_t invalid_value = 0x0501U;
 inline constexpr std::uint32_t invalid_operation = 0x0502U;
 inline constexpr std::uint32_t out_of_memory = 0x0505U;
 
-// PVRTC RGB 4/2 bpp, followed by RGBA 4/2 bpp.
-inline constexpr std::array compressed_formats { 0x8c00U, 0x8c01U, 0x8c02U, 0x8c03U };
+inline constexpr std::uint32_t program_binary_format = 0x494c4533U;
+inline constexpr std::uint32_t maximum_3d_size = 256;
+inline constexpr std::uint32_t maximum_array_layers = 256;
+inline constexpr std::uint32_t uniform_block_bytes = 16384;
+inline constexpr bool etc2(std::uint32_t format)
+{
+    return format >= 0x9270U && format <= 0x9279U;
+}
+// PVRTC RGB 4/2 bpp, RGBA 4/2 bpp, then EAC and ETC2.
+inline constexpr std::array compressed_formats { 0x8c00U, 0x8c01U, 0x8c02U,
+    0x8c03U, 0x9270U, 0x9271U, 0x9272U, 0x9273U, 0x9274U, 0x9275U, 0x9276U,
+    0x9277U, 0x9278U, 0x9279U };
 inline constexpr std::uint32_t dither = 0x0bd0U;
 inline constexpr std::uint32_t multisample = 0x809dU;
 inline constexpr std::uint32_t texture_cube_map = 0x8513U;

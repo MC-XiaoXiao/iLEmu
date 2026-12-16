@@ -118,6 +118,8 @@ namespace {
             if (cursor >= tokens.size())
                 continue;
             const auto type = tokens[cursor++];
+            if (cursor < tokens.size() && tokens[cursor] == "{")
+                continue;
             while (cursor < tokens.size() && tokens[cursor] != ";") {
                 if (tokens[cursor] != "," && tokens[cursor] != "[" &&
                     tokens[cursor] != "]" &&
@@ -528,7 +530,171 @@ namespace {
         return GlesProgramInterfaceProfile::MatrixOrder::None;
     }
 
+    static constexpr std::pair<std::string_view, std::uint32_t> types[] {
+        { "float", 0x1406 }, { "vec2", 0x8b50 }, { "vec3", 0x8b51 },
+        { "vec4", 0x8b52 }, { "int", 0x1404 }, { "ivec2", 0x8b53 },
+        { "ivec3", 0x8b54 }, { "ivec4", 0x8b55 }, { "bool", 0x8b56 },
+        { "bvec2", 0x8b57 }, { "bvec3", 0x8b58 }, { "bvec4", 0x8b59 },
+        { "mat2", 0x8b5a }, { "mat3", 0x8b5b }, { "mat4", 0x8b5c },
+        { "sampler2D", 0x8b5e }, { "samplerCube", 0x8b60 },
+        { "sampler2DRect", 0x8b63 }, { "uint", 0x1405 }, { "uvec2", 0x8dc6 },
+        { "uvec3", 0x8dc7 }, { "uvec4", 0x8dc8 }, { "mat2x3", 0x8b65 },
+        { "mat2x4", 0x8b66 }, { "mat3x2", 0x8b67 }, { "mat3x4", 0x8b68 },
+        { "mat2x2", 0x8b5a }, { "mat3x3", 0x8b5b }, { "mat4x4", 0x8b5c },
+        { "mat4x2", 0x8b69 }, { "mat4x3", 0x8b6a }, { "sampler3D", 0x8b5f },
+        { "sampler2DArray", 0x8dc1 }, { "sampler2DShadow", 0x8b62 },
+        { "sampler2DArrayShadow", 0x8dc4 }, { "samplerCubeShadow", 0x8dc5 },
+        { "isampler2D", 0x8dca }, { "isampler3D", 0x8dcb },
+        { "isamplerCube", 0x8dcc }, { "isampler2DArray", 0x8dcf },
+        { "usampler2D", 0x8dd2 }, { "usampler3D", 0x8dd3 },
+        { "usamplerCube", 0x8dd4 }, { "usampler2DArray", 0x8dd7 }
+    };
+    using Tokens = std::vector<std::string_view>;
+
+    unsigned number(std::string_view token)
+    {
+        unsigned value = 0;
+        std::from_chars(token.data(), token.data() + token.size(), value);
+        return value;
+    }
+
+    // Single separable stages have no host executable. Reflect their std140
+    // members here. For a full program the driver's layout supersedes this.
+    void reflect_blocks(
+        GlesProgramInterfaceProfile& profile, const Tokens& tokens, bool vertex)
+    {
+        using Block = GlesProgramInterfaceProfile::UniformBlock;
+        auto& blocks = profile.uniform_blocks;
+        auto& uniforms = profile.uniform_declarations;
+        for (std::size_t i = 0; i + 2 < tokens.size(); ++i) {
+            if (tokens[i] != "uniform" || tokens[i + 2] != "{")
+                continue;
+            profile.requires_glsl_execution = true;
+            const auto name = tokens[i + 1];
+            auto end = i + 3;
+            while (end < tokens.size() && tokens[end] != "}")
+                ++end;
+            if (end + 1 >= tokens.size())
+                break;
+            const auto found = std::ranges::find(blocks, name, &Block::name);
+            if (found != blocks.end()) {
+                (vertex ? found->vertex : found->fragment) = true;
+                i = end;
+                continue;
+            }
+            const bool instance = tokens[end + 1] != ";";
+            Block block;
+            block.name = name;
+            (vertex ? block.vertex : block.fragment) = true;
+            bool row_major = false;
+            for (auto j = i; j && tokens[j - 1] != ";" && tokens[j - 1] != "}";
+                --j)
+                if (tokens[j - 1] == "row_major")
+                    row_major = true;
+            auto cursor = i + 3;
+            while (cursor < end) {
+                bool row = row_major;
+                if (tokens[cursor] == "layout") {
+                    while (cursor < end && tokens[cursor] != ")") {
+                        if (tokens[cursor] == "row_major")
+                            row = true;
+                        if (tokens[cursor] == "column_major")
+                            row = false;
+                        ++cursor;
+                    }
+                    ++cursor;
+                }
+                if (cursor < end && precision(tokens[cursor]))
+                    ++cursor;
+                if (cursor >= end)
+                    break;
+                const auto type = tokens[cursor++];
+                const auto entry = std::ranges::find(types, type,
+                    &std::pair<std::string_view, std::uint32_t>::first);
+                if (entry == std::end(types))
+                    break;
+                const bool matrix = type.starts_with("mat");
+                const auto columns =
+                    matrix ? static_cast<unsigned>(type[3] - '0') : 1U;
+                const auto rows =
+                    matrix || type.find("vec") != std::string_view::npos
+                        ? static_cast<unsigned>(type.back() - '0')
+                        : 1U;
+                while (cursor < end && tokens[cursor] != ";") {
+                    std::string member = instance ? block.name + "." : "";
+                    member += tokens[cursor++];
+                    const bool array = cursor + 2 < end &&
+                                       tokens[cursor] == "[" &&
+                                       tokens[cursor + 2] == "]";
+                    const auto count = array ? number(tokens[cursor + 1]) : 1U;
+                    if (!count || count > gles_abi::uniform_block_bytes / 4)
+                        break;
+                    if (array) {
+                        member += "[0]";
+                        cursor += 3;
+                    }
+                    const auto alignment =
+                        matrix || array || rows >= 3 ? 16U : rows * 4;
+                    const auto bytes =
+                        matrix ? 16U * (row ? rows : columns) : rows * 4;
+                    const auto stride = array ? (bytes + 15U) & ~15U : 0U;
+                    const auto offset =
+                        (block.data_size + alignment - 1) & ~(alignment - 1);
+                    block.indices.push_back(
+                        static_cast<unsigned>(uniforms.size()));
+                    uniforms.push_back({ std::move(member), entry->second,
+                        count, static_cast<unsigned>(blocks.size()), offset,
+                        stride, matrix ? 16U : 0U, matrix && row });
+                    block.data_size = offset + (array ? stride * count : bytes);
+                    if (cursor >= end || tokens[cursor] != ",")
+                        break;
+                    ++cursor;
+                }
+                ++cursor;
+            }
+            block.data_size = (block.data_size + 15U) & ~15U;
+            blocks.push_back(std::move(block));
+            i = end;
+        }
+    }
 } // namespace
+
+std::vector<std::pair<std::string, std::int32_t>>
+GlesProgramInterfaceProfile::fragment_outputs(std::string_view source)
+{
+    const auto tokens = tokenize(source);
+    std::vector<std::pair<std::string, std::int32_t>> outputs;
+    int depth = 0;
+    unsigned location = 0;
+    for (std::size_t i = 0; i + 2 < tokens.size(); ++i) {
+        if (tokens[i] == "{" || tokens[i] == "(")
+            ++depth;
+        if (tokens[i] == "}" || tokens[i] == ")")
+            --depth;
+        if (depth || tokens[i] != "out")
+            continue;
+        for (auto j = i; j && tokens[j - 1] != ";" && tokens[j - 1] != "}"; --j)
+            if (tokens[j - 1] == "location" && j + 1 < i && tokens[j] == "=")
+                location = number(tokens[j + 1]);
+        auto cursor = i + (precision(tokens[i + 1]) ? 3U : 2U);
+        while (cursor < tokens.size()) {
+            const std::string name { tokens[cursor++] };
+            if (cursor + 2 < tokens.size() && tokens[cursor] == "[") {
+                const auto count = std::min(
+                    number(tokens[cursor + 1]), gles_abi::draw_buffer_count);
+                outputs.emplace_back(name, static_cast<int>(location));
+                for (auto j = 0U; j < count; ++j)
+                    outputs.emplace_back(name + "[" + std::to_string(j) + "]",
+                        static_cast<int>(location++));
+                cursor += 3;
+            } else
+                outputs.emplace_back(name, static_cast<int>(location++));
+            if (cursor >= tokens.size() || tokens[cursor++] != ",")
+                break;
+        }
+    }
+    return outputs;
+}
 
 GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
     std::string_view vertex, std::string_view fragment)
@@ -553,18 +719,6 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
     const auto fragment_declarations = declarations(fragment_tokens);
     // The compositor adapter bypasses host linking. Retain the same typed
     // declarations for uniform queries and sampler validation on this path.
-    static constexpr std::pair<std::string_view, std::uint32_t> types[] {
-        { "float", 0x1406 }, { "vec2", 0x8b50 }, { "vec3", 0x8b51 },
-        { "vec4", 0x8b52 }, { "int", 0x1404 }, { "ivec2", 0x8b53 },
-        { "ivec3", 0x8b54 }, { "ivec4", 0x8b55 }, { "bool", 0x8b56 },
-        { "bvec2", 0x8b57 }, { "bvec3", 0x8b58 }, { "bvec4", 0x8b59 },
-        { "mat2", 0x8b5a }, { "mat3", 0x8b5b }, { "mat4", 0x8b5c },
-        { "sampler2D", 0x8b5e }, { "samplerCube", 0x8b60 },
-        { "sampler2DRect", 0x8b63 }, { "uint", 0x1405 }, { "uvec2", 0x8dc6 },
-        { "uvec3", 0x8dc7 }, { "uvec4", 0x8dc8 }, { "mat2x3", 0x8b65 },
-        { "mat2x4", 0x8b66 }, { "mat3x2", 0x8b67 }, { "mat3x4", 0x8b68 },
-        { "mat4x2", 0x8b69 }, { "mat4x3", 0x8b6a }
-    };
     for (const auto* stage : { &vertex_declarations, &fragment_declarations }) {
         for (const auto& declaration : *stage) {
             if (declaration.storage != "uniform")
@@ -584,6 +738,8 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
                     type->second, std::max(1U, declaration.array_size) });
         }
     }
+    reflect_blocks(result, vertex_tokens, true);
+    reflect_blocks(result, fragment_tokens, false);
     const auto attributes = names(vertex_declarations, "attribute");
     if (const auto position =
             find_position_attribute(vertex_tokens, attributes)) {

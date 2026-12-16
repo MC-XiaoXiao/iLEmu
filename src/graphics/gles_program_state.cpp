@@ -146,6 +146,8 @@ bool GlesProgramState::link(std::uint32_t program_name)
     program_value->vertex_source.clear();
     program_value->fragment_source.clear();
     program_value->active_uniforms.clear();
+    program_value->uniform_blocks.clear();
+    program_value->fragment_locations.clear();
     program_value->active_attributes.clear();
     program_value->uniforms.clear();
     program_value->uniform_locations.clear();
@@ -168,16 +170,26 @@ bool GlesProgramState::link(std::uint32_t program_name)
             shader_source(program_name, gles_abi::vertex_shader);
         program_value->fragment_source =
             shader_source(program_name, gles_abi::fragment_shader);
-        program_value->interface_profile =
-            GlesProgramInterfaceProfile::from_sources(
-                shader_source(program_name, gles_abi::vertex_shader),
-                shader_source(program_name, gles_abi::fragment_shader));
-        program_value->active_uniforms =
-            std::move(program_value->interface_profile.uniform_declarations);
-        initialize_uniforms(*program_value);
-    }
-    refresh_draw_attributes(program_name);
+        reflect_sources(program_name);
+    } else
+        refresh_draw_attributes(program_name);
     return program_value->linked;
+}
+
+void GlesProgramState::reflect_sources(std::uint32_t name)
+{
+    auto& object = programs_.at(name);
+    object.interface_profile = GlesProgramInterfaceProfile::from_sources(
+        object.vertex_source, object.fragment_source);
+    object.active_uniforms =
+        std::move(object.interface_profile.uniform_declarations);
+    object.uniform_blocks = std::move(object.interface_profile.uniform_blocks);
+    object.fragment_locations.clear();
+    for (auto& [output, location] :
+        GlesProgramInterfaceProfile::fragment_outputs(object.fragment_source))
+        object.fragment_locations.emplace(std::move(output), location);
+    initialize_uniforms(object);
+    refresh_draw_attributes(name);
 }
 
 void GlesProgramState::refresh_draw_attributes(std::uint32_t program_name)
@@ -226,6 +238,8 @@ void GlesProgramState::initialize_uniforms(Program& object)
     std::int32_t location = 0;
     std::size_t remaining = 2U * maximum_uniform_components;
     for (const auto& active : object.active_uniforms) {
+        if (active.block_index != UINT32_MAX)
+            continue;
         UniformValue value;
         value.name = active.name;
         value.array = value.name.ends_with("[0]") || active.size > 1;

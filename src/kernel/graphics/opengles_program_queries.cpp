@@ -102,6 +102,17 @@ void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
         }
         std::uint32_t value { };
         switch (call.argument(1)) {
+        case 0x8a36: // ACTIVE_UNIFORM_BLOCKS
+            value = static_cast<std::uint32_t>(program->uniform_blocks.size());
+            break;
+        case 0x8a35: // ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH
+            for (const auto& block : program->uniform_blocks)
+                value = std::max(
+                    value, static_cast<std::uint32_t>(block.name.size() + 1));
+            break;
+        case 0x8741: // PROGRAM_BINARY_LENGTH
+            value = static_cast<std::uint32_t>(program->binary().size());
+            break;
         case gles_abi::program_binary_retrievable_hint:
             value = program->binary_retrievable_hint;
             break;

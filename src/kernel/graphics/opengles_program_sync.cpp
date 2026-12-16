@@ -221,6 +221,9 @@ void OpenGlesHle::enqueue_program_link(UserlandHleCall& call,
                 program->active_attributes =
                     std::move(linked.active_attributes);
                 program->active_uniforms = std::move(linked.active_uniforms);
+                program->uniform_blocks = std::move(linked.uniform_blocks);
+                program->fragment_locations =
+                    std::move(linked.fragment_locations);
                 programs_.initialize_uniforms(*program);
                 programs_.refresh_draw_attributes(name);
             }
@@ -248,23 +251,32 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
         return;
     }
     static_cast<void>(programs_.link(name));
+    finish_program_link(call);
+}
+
+void OpenGlesHle::finish_program_link(UserlandHleCall& call,
+    std::shared_ptr<const GlesProgramState::BinaryState> saved)
+{
+    const auto name = call.argument(0);
     auto* prepared = programs_.program(name);
     prepared->native_execution = false;
     // The host compiler links complete programs. Single separable stages
     // retain the guest linker's interface and typed uniforms.
-    if (prepared->separable && prepared->shaders.size() == 1U)
-        return;
-    // Link ordinary attribute interfaces through the host compiler.
     if (!prepared->linked ||
+        (prepared->separable && (prepared->vertex_source.empty() ||
+                                    prepared->fragment_source.empty())) ||
         (!prepared->interface_profile.requires_glsl_execution &&
             prepared->interface_profile.position_attribute ==
-                "vertex_position"))
+                "vertex_position")) {
+        if (saved && prepared->linked)
+            prepared->restore_values(*saved);
         return;
+    }
     // Until a host link is actually accepted/completed, an abandoned call
     // must not leave a successful guest executable with no native program.
     prepared->linked = false;
     with_program_renderer(
-        call, [this, name](UserlandHleCall& ready, bool available) {
+        call, [this, name, saved](UserlandHleCall& ready, bool available) {
             if (!available) {
                 if (auto* failed = programs_.program(name)) {
                     failed->linked = false;
@@ -275,8 +287,10 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
                 return;
             }
             enqueue_program_link(ready, name, false,
-                [this, name](UserlandHleCall& completed, bool linked) {
-                    const auto* program = programs_.program(name);
+                [this, name, saved](UserlandHleCall& completed, bool linked) {
+                    auto* program = programs_.program(name);
+                    if (linked && saved && program && program->linked)
+                        program->restore_values(*saved);
                     if (!linked && program)
                         completed.output().marker(
                             "[gles] GLSL link failed: " + program->info_log);

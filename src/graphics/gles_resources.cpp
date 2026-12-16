@@ -6,8 +6,11 @@
 // lifetimes.
 
 #include "graphics/gles_resources.hpp"
+#include "graphics/gles_texture_formats.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -64,9 +67,11 @@ namespace {
             case bgra_apple:
                 return PixelLayout { 4 };
             default:
-                return std::nullopt;
+                break;
             }
         }
+        if (const auto size = gles_pixel_bytes(format, type))
+            return PixelLayout { size };
         if ((type == unsigned_short_5_6_5 && format == rgb) ||
             ((type == unsigned_short_4_4_4_4 ||
                  type == unsigned_short_5_5_5_1) &&
@@ -74,6 +79,50 @@ namespace {
             return PixelLayout { 2 };
         }
         return std::nullopt;
+    }
+
+    bool preserve_texels(std::uint32_t internal)
+    {
+        return GlesTextureFormat::find(internal) && internal != 0x8058;
+    }
+
+    std::uint32_t validate_upload(std::uint32_t internal, std::uint32_t format,
+        std::uint32_t type, std::uint32_t pixels,
+        const GlesResourceStore::Buffer* buffer)
+    {
+        using namespace gles_abi;
+        if (!pixel_layout(format, type))
+            return invalid_enum;
+        if (const auto* sized = GlesTextureFormat::find(internal)) {
+            if (sized->external != format || !sized->accepts(type))
+                return invalid_operation;
+        } else if (internal != rgba && internal != rgb &&
+                   internal != luminance && internal != luminance_alpha &&
+                   internal != alpha && internal != bgra_apple &&
+                   internal != 0x1903 && internal != 0x8227)
+            return invalid_value;
+        else if (type != unsigned_byte && type != unsigned_short_5_6_5 &&
+                 type != unsigned_short_4_4_4_4 &&
+                 type != unsigned_short_5_5_5_1 && type != float_type &&
+                 type != 0x140b)
+            return invalid_operation;
+        else if (internal != format &&
+                 !(internal == rgba && format == bgra_apple) &&
+                 !(internal == bgra_apple && format == rgba))
+            return invalid_operation;
+        if (buffer) {
+            const auto alignment = type == unsigned_byte || type == 0x1400 ? 1U
+                                   : type == unsigned_short || type == 0x1402 ||
+                                           type == 0x140b ||
+                                           type == unsigned_short_4_4_4_4 ||
+                                           type == unsigned_short_5_5_5_1 ||
+                                           type == unsigned_short_5_6_5
+                                       ? 2U
+                                       : 4U;
+            if (pixels % alignment || buffer->mapped_address)
+                return invalid_operation;
+        }
+        return no_error;
     }
 
     std::uint32_t expand(std::uint32_t value, std::uint32_t maximum)
@@ -85,6 +134,9 @@ namespace {
         std::uint32_t format, std::uint32_t type)
     {
         using namespace gles_abi;
+        if ((type != unsigned_byte || (format != rgb && format != rgba)) &&
+            gles_pixel_bytes(format, type))
+            return gles_decode_pixel(bytes, format, type);
         const auto byte = [&](std::size_t index) {
             return std::to_integer<std::uint32_t>(bytes[index]);
         };
@@ -184,13 +236,20 @@ namespace {
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::uint32_t type, std::uint32_t pixels, const GlesPixelUnpack& unpack,
         GlesClientBitmapProfile client_bitmap_profile,
-        const GlesResourceStore::Buffer* unpack_buffer)
+        const GlesResourceStore::Buffer* unpack_buffer,
+        std::vector<std::byte>* raw)
     {
         const auto layout = pixel_layout(format, type);
         if (!layout || !valid_alignment(unpack.alignment))
             return std::nullopt;
         std::vector<std::uint32_t> result(
             static_cast<std::size_t>(width) * height, 0);
+        if (raw) {
+            if (result.size() >
+                gles_abi::maximum_resource_bytes / layout->bytes_per_pixel)
+                return std::nullopt;
+            raw->resize(result.size() * layout->bytes_per_pixel);
+        }
         if ((!pixels && !unpack_buffer) || width == 0 || height == 0)
             return result;
         const auto row_bytes =
@@ -248,6 +307,9 @@ namespace {
         if (!source)
             return std::nullopt;
         for (std::uint32_t y = 0; y < height; ++y) {
+            if (raw)
+                std::copy_n(source->data() + stride * y, row_bytes,
+                    raw->data() + row_bytes * y);
             for (std::uint32_t x = 0; x < width; ++x) {
                 const auto offset = static_cast<std::size_t>(
                     static_cast<std::uint64_t>(y) * stride +
@@ -702,6 +764,15 @@ std::array<std::uint32_t, 6> GlesResourceStore::component_bits(
     std::uint32_t format, std::uint32_t type)
 {
     using namespace gles_abi;
+    if (const auto* sized = GlesTextureFormat::find(format))
+        return sized->bits;
+    if (etc2(format)) {
+        if (format < 0x9272)
+            return { 11 };
+        if (format < 0x9274)
+            return { 11, 11 };
+        return { 8, 8, 8, format < 0x9276 ? 0U : format < 0x9278 ? 1U : 8U };
+    }
     if (type == unsigned_short_5_6_5 || format == 0x8d62U)
         return { 5, 6, 5, 0, 0, 0 };
     if (type == unsigned_short_4_4_4_4 || format == 0x8056U)
@@ -737,6 +808,14 @@ std::uint32_t GlesResourceStore::TextureLevel::compressed_size() const
     if (std::ranges::find(gles_abi::compressed_formats, internal_format) ==
         gles_abi::compressed_formats.end())
         return 0;
+    if (gles_abi::etc2(internal_format)) {
+        const auto bytes = internal_format == 0x9272 ||
+                                   internal_format == 0x9273 ||
+                                   internal_format >= 0x9278
+                               ? 16U
+                               : 8U;
+        return bytes * ((width + 3) / 4) * ((height + 3) / 4) * depth;
+    }
     const auto block = (internal_format & 1U) ? 8U : 4U;
     return 8U * std::max(2U, (width + block - 1U) / block) *
            std::max(2U, (height + 3U) / 4U);
@@ -744,6 +823,13 @@ std::uint32_t GlesResourceStore::TextureLevel::compressed_size() const
 
 std::uint32_t GlesResourceStore::TextureLevel::base_format() const
 {
+    if (const auto* sized = GlesTextureFormat::find(internal_format))
+        return sized->external;
+    if (gles_abi::etc2(internal_format))
+        return internal_format < 0x9272   ? 0x1903U
+               : internal_format < 0x9274 ? 0x8227U
+               : internal_format < 0x9276 ? gles_abi::rgb
+                                          : gles_abi::rgba;
     switch (internal_format) {
     case gles_abi::alpha:
     case gles_abi::luminance:
@@ -768,6 +854,8 @@ std::uint64_t GlesResourceStore::allocate_texture_revision()
 
 void GlesResourceStore::reset()
 {
+    samplers_.clear();
+    next_sampler_ = 1;
     textures_.clear();
     buffers_.clear();
     generated_textures_.clear();
@@ -779,6 +867,8 @@ void GlesResourceStore::reset()
 
 void GlesResourceStore::inherit_state(const GlesResourceStore& parent)
 {
+    samplers_ = parent.samplers_;
+    next_sampler_ = parent.next_sampler_;
     textures_ = parent.textures_;
     buffers_ = parent.buffers_;
     generated_textures_ = parent.generated_textures_;
@@ -807,7 +897,7 @@ void GlesResourceStore::ensure_texture(std::uint32_t name)
     if (name == 0)
         return;
     generated_textures_.insert(name);
-    textures_.try_emplace(name, Texture { name, { }, { } });
+    textures_.try_emplace(name).first->second.name = name;
     next_texture_ = std::max(next_texture_, name + 1U);
 }
 
@@ -869,6 +959,8 @@ std::size_t GlesResourceStore::texture_snapshot_bytes(
         for (const auto& [level, image] : source->levels) {
             static_cast<void>(level);
             add(sizeof(image) + 4 * sizeof(void*));
+            if (image.texels)
+                add(1, image.texels->size());
             if (content != TextureSnapshot::NativeImages || !image.host_surface ||
                 image.host_surface->gpu_generation() <=
                     image.host_surface->cpu_generation())
@@ -890,6 +982,7 @@ GlesResourceStore GlesResourceStore::snapshot_textures(
             continue;
         snapshot.ensure_texture(name);
         auto& copied = *snapshot.texture(name);
+        static_cast<TextureParameters&>(copied) = *source;
         copied.parameters = source->parameters;
         copied.crop_rect = source->crop_rect;
         copied.target = source->target;
@@ -903,6 +996,7 @@ GlesResourceStore GlesResourceStore::snapshot_textures(
                     std::vector<std::uint32_t> { }, image.surface_id,
                     image.revision, image.host_surface, image.host_generation);
                 auto& cloned = entry.first->second;
+                cloned.depth = image.depth;
                 cloned.pixel_type = image.pixel_type;
                 cloned.render_target_inverted_vertical =
                     image.render_target_inverted_vertical;
@@ -927,7 +1021,8 @@ std::uint32_t GlesResourceStore::upload_texture_2d(AddressSpace& memory,
     GlesClientBitmapProfile client_bitmap_profile,
         const GlesResourceStore::Buffer* unpack_buffer)
 {
-    if (name == 0 || !textures_.contains(name)) {
+    if (name == 0 || !textures_.contains(name) ||
+        textures_.at(name).immutable_format) {
         return gles_abi::invalid_operation;
     }
     if (width > gles_abi::maximum_texture_dimension ||
@@ -936,17 +1031,23 @@ std::uint32_t GlesResourceStore::upload_texture_2d(AddressSpace& memory,
             gles_abi::maximum_resource_bytes) {
         return gles_abi::invalid_value;
     }
-    if (!pixel_layout(format, type))
-        return gles_abi::invalid_enum;
-    auto decoded =
-        decode_image(memory, width, height, format, type, pixels, unpack,
-            client_bitmap_profile, unpack_buffer);
+    if (const auto error = validate_upload(
+            internal_format, format, type, pixels, unpack_buffer))
+        return error;
+    std::vector<std::byte> raw;
+    auto decoded = decode_image(memory, width, height, format, type, pixels,
+        unpack, client_bitmap_profile, unpack_buffer,
+        preserve_texels(internal_format) ? &raw : nullptr);
     if (!decoded)
         return unpack_buffer ? gles_abi::invalid_operation : gles_abi::invalid_value;
     textures_.at(name).levels.insert_or_assign(level,
         TextureLevel { width, height, internal_format, std::move(*decoded),
             std::nullopt, allocate_texture_revision(), { }, 0 });
-    textures_.at(name).levels.at(level).pixel_type = type;
+    auto& image = textures_.at(name).levels.at(level);
+    image.pixel_type = type;
+    if (!raw.empty())
+        image.texels =
+            std::make_shared<const std::vector<std::byte>>(std::move(raw));
     return gles_abi::no_error;
 }
 
@@ -977,8 +1078,32 @@ std::uint32_t GlesResourceStore::upload_compressed_texture_2d(
     std::uint32_t image_size, std::uint32_t pixels,
         const GlesResourceStore::Buffer* unpack_buffer)
 {
-    if (name == 0 || !textures_.contains(name))
+    if (name == 0 || !textures_.contains(name) ||
+        textures_.at(name).immutable_format)
         return gles_abi::invalid_operation;
+    if (gles_abi::etc2(internal_format)) {
+        if (width > gles_abi::maximum_texture_dimension ||
+            height > gles_abi::maximum_texture_dimension)
+            return gles_abi::invalid_value;
+        TextureLevel image { width, height, internal_format, { }, std::nullopt,
+            0 };
+        if (image_size != image.compressed_size())
+            return gles_abi::invalid_value;
+        if (pixels || unpack_buffer) {
+            const auto bytes =
+                pixel_bytes(memory, unpack_buffer, pixels, image_size);
+            if (!bytes)
+                return unpack_buffer ? gles_abi::invalid_operation
+                                     : gles_abi::invalid_value;
+            image.set_pixels(
+                gles_decode_etc2(*bytes, internal_format, width, height));
+        } else
+            image.set_pixels(std::vector<std::uint32_t>(
+                static_cast<std::size_t>(width) * height));
+        image.revision = allocate_texture_revision();
+        textures_.at(name).levels.insert_or_assign(level, std::move(image));
+        return gles_abi::no_error;
+    }
     if (internal_format != compressed_rgb_pvrtc_2bpp &&
         internal_format != compressed_rgba_pvrtc_2bpp &&
         internal_format != compressed_rgb_pvrtc_4bpp &&
@@ -1015,14 +1140,46 @@ std::uint32_t GlesResourceStore::update_texture_2d(AddressSpace& memory,
         height > destination->second.height - y || (!pixels && !unpack_buffer)) {
         return gles_abi::invalid_value;
     }
-    if (!pixel_layout(format, type))
-        return gles_abi::invalid_enum;
+    auto& image = destination->second;
+    if (image.compressed_size())
+        return gles_abi::invalid_operation;
+    if (const auto error = validate_upload(
+            image.internal_format, format, type, pixels, unpack_buffer))
+        return error;
+    std::vector<std::byte> raw;
     auto decoded = decode_image(memory, width, height, format, type, pixels,
-        unpack, client_bitmap_profile, unpack_buffer);
+        unpack, client_bitmap_profile, unpack_buffer,
+        preserve_texels(image.internal_format) ? &raw : nullptr);
     if (!decoded)
         return unpack_buffer ? gles_abi::invalid_operation : gles_abi::invalid_value;
-    return write_texture_pixels(
+    std::shared_ptr<std::vector<std::byte>> merged;
+    if (!raw.empty() && ((image.texels && image.pixel_type == type) ||
+                            (!image.pixel_type && !image.host_surface) ||
+                            (width == image.width && height == image.height))) {
+        const auto bytes = pixel_layout(format, type)->bytes_per_pixel;
+        const auto size =
+            static_cast<std::size_t>(image.width) * image.height * bytes;
+        if (size > gles_abi::maximum_resource_bytes)
+            return gles_abi::out_of_memory;
+        if (width == image.width && height == image.height)
+            merged = std::make_shared<std::vector<std::byte>>(std::move(raw));
+        else {
+            merged =
+                image.texels
+                    ? std::make_shared<std::vector<std::byte>>(*image.texels)
+                    : std::make_shared<std::vector<std::byte>>(size);
+            for (auto row = 0U; row < height; ++row)
+                std::copy_n(raw.data() + row * width * bytes, width * bytes,
+                    merged->data() + ((y + row) * image.width + x) * bytes);
+        }
+    }
+    const auto error = write_texture_pixels(
         name, level, x, y, width, height, std::move(*decoded));
+    if (!error && merged) {
+        image.texels = std::move(merged);
+        image.pixel_type = type;
+    }
+    return error;
 }
 
 std::uint32_t GlesResourceStore::write_texture_pixels(std::uint32_t name,
@@ -1035,6 +1192,8 @@ std::uint32_t GlesResourceStore::write_texture_pixels(std::uint32_t name,
         return gles_abi::invalid_operation;
     if (pixels.size() != static_cast<std::size_t>(width) * height)
         return gles_abi::invalid_value;
+    if (redefine && object->immutable_format)
+        return gles_abi::invalid_operation;
     if (redefine) {
         object->levels.insert_or_assign(
             level, TextureLevel { width, height, *redefine, std::move(pixels),
@@ -1055,6 +1214,9 @@ std::uint32_t GlesResourceStore::write_texture_pixels(std::uint32_t name,
         std::copy_n(pixels.data() + static_cast<std::size_t>(row) * width,
             width, destination.data() +
                        static_cast<std::size_t>(y + row) * image.width + x);
+    // CPU copies now own the converted pixels, including on slices which
+    // previously had only immutable storage.
+    image.pixel_type = gles_abi::unsigned_byte;
     // A prior native target can still be retained by queued draw snapshots.
     image.native_lifetime.reset();
     image.host_surface.reset();
@@ -1087,12 +1249,336 @@ std::uint32_t GlesResourceStore::update_compressed_texture_2d(
     const TextureLevel region { width, height, format, { }, std::nullopt, 0 };
     if ((!pixels && !unpack_buffer) || region.compressed_size() != image_size)
         return gles_abi::invalid_value;
+    if (gles_abi::etc2(format)) {
+        if (x % 4 || y % 4 || (width % 4 && x + width != image.width) ||
+            (height % 4 && y + height != image.height))
+            return gles_abi::invalid_operation;
+        const auto bytes =
+            pixel_bytes(memory, unpack_buffer, pixels, image_size);
+        if (!bytes)
+            return unpack_buffer ? gles_abi::invalid_operation
+                                 : gles_abi::invalid_value;
+        return write_texture_pixels(name, level, x, y, width, height,
+            gles_decode_etc2(*bytes, format, width, height));
+    }
     auto decoded =
         decode_pvrtc(memory, width, height, format, image_size, pixels, unpack_buffer);
     if (!decoded)
         return unpack_buffer ? gles_abi::invalid_operation : gles_abi::invalid_value;
     return write_texture_pixels(
         name, level, x, y, width, height, std::move(*decoded));
+}
+
+std::uint32_t GlesResourceStore::generate_sampler()
+{
+    while (!next_sampler_ || samplers_.contains(next_sampler_))
+        ++next_sampler_;
+    samplers_.try_emplace(next_sampler_);
+    return next_sampler_++;
+}
+
+GlesResourceStore::Sampler* GlesResourceStore::sampler(std::uint32_t name)
+{
+    const auto it = samplers_.find(name);
+    return it == samplers_.end() ? nullptr : &it->second;
+}
+
+std::optional<double> GlesResourceStore::Sampler::get(
+    std::uint32_t parameter) const
+{
+    using namespace gles_abi;
+    switch (parameter) {
+    case texture_min_filter:
+        return min_filter;
+    case texture_mag_filter:
+        return mag_filter;
+    case texture_wrap_s:
+        return wrap_s;
+    case texture_wrap_t:
+        return wrap_t;
+    case 0x8072:
+        return wrap_r;
+    case 0x813a:
+        return min_lod;
+    case 0x813b:
+        return max_lod;
+    case texture_max_anisotropy:
+        return max_anisotropy;
+    case 0x884c:
+        return compare_mode;
+    case 0x884d:
+        return compare_func;
+    default:
+        return std::nullopt;
+    }
+}
+
+std::uint32_t GlesResourceStore::Sampler::set(
+    std::uint32_t parameter, std::uint32_t word)
+{
+    using namespace gles_abi;
+    switch (parameter) {
+    case texture_min_filter:
+    case texture_mag_filter:
+        if (word != nearest && word != linear &&
+            (parameter == texture_mag_filter || word < nearest_mipmap_nearest ||
+                word > linear_mipmap_linear))
+            return invalid_enum;
+        (parameter == texture_min_filter ? min_filter : mag_filter) = word;
+        break;
+    case texture_wrap_s:
+    case texture_wrap_t:
+    case 0x8072:
+        if (word != clamp_to_edge && word != repeat && word != mirrored_repeat)
+            return invalid_enum;
+        (parameter == texture_wrap_s      ? wrap_s
+            : parameter == texture_wrap_t ? wrap_t
+                                          : wrap_r) = word;
+        break;
+    case 0x813a:
+    case 0x813b:
+    case texture_max_anisotropy: {
+        const auto value = std::bit_cast<float>(word);
+        if (!std::isfinite(value) ||
+            (parameter == texture_max_anisotropy && value < 1))
+            return invalid_value;
+        (parameter == 0x813a      ? min_lod
+            : parameter == 0x813b ? max_lod
+                                  : max_anisotropy) = value;
+        break;
+    }
+    case 0x884c:
+        if (word && word != 0x884e)
+            return invalid_enum;
+        compare_mode = word;
+        break;
+    case 0x884d:
+        if (word < never || word > always)
+            return invalid_enum;
+        compare_func = word;
+        break;
+    default:
+        return invalid_enum;
+    }
+    return no_error;
+}
+
+std::uint32_t GlesResourceStore::texture_storage(std::uint32_t name,
+    std::uint32_t levels, std::uint32_t format, std::uint32_t width,
+    std::uint32_t height, std::uint32_t depth)
+{
+    using namespace gles_abi;
+    auto* object = texture(name);
+    if (!object || object->immutable_format)
+        return invalid_operation;
+    const bool volume = object->target == texture_3d;
+    const bool cube = object->target == texture_cube_map;
+    if (!GlesTextureFormat::find(format) &&
+        std::ranges::find(compressed_formats, format) ==
+            compressed_formats.end())
+        return invalid_enum;
+    if (!levels || levels > INT32_MAX || !width || !height || !depth ||
+        width > maximum_texture_dimension ||
+        height > maximum_texture_dimension || depth > maximum_array_layers ||
+        (cube && width != height))
+        return invalid_value;
+    if (levels > static_cast<unsigned>(std::bit_width(
+                     std::max({ width, height, volume ? depth : 1U }))))
+        return invalid_operation;
+    std::map<std::uint32_t, TextureLevel> images;
+    std::uint64_t available = maximum_resource_bytes / 4;
+    for (auto level = 0U; level < levels; ++level) {
+        const auto slices = cube ? 6U : depth;
+        const auto pixels = static_cast<std::uint64_t>(width) * height * slices;
+        if (pixels > available)
+            return out_of_memory;
+        available -= pixels;
+        for (auto slice = 0U; slice < slices; ++slice) {
+            auto& image = images[level + slice * cube_face_stride];
+            image.width = width;
+            image.height = height;
+            image.depth = depth;
+            image.internal_format = format;
+            image.revision = allocate_texture_revision();
+            image.set_pixels(std::vector<std::uint32_t>(width * height));
+        }
+        width = std::max(1U, width / 2);
+        height = std::max(1U, height / 2);
+        if (volume)
+            depth = std::max(1U, depth / 2);
+    }
+    object->levels.swap(images);
+    object->immutable_format = true;
+    object->immutable_levels = levels;
+    return no_error;
+}
+
+std::uint32_t GlesResourceStore::upload_texture_3d(AddressSpace& memory,
+    std::uint32_t name, const VolumeUpload& u, const GlesPixelUnpack& unpack,
+    const Buffer* buffer)
+{
+    using namespace gles_abi;
+    auto* object = texture(name);
+    if (!object || (!u.subimage && object->immutable_format))
+        return invalid_operation;
+    const auto base = object->levels.find(u.level);
+    if (u.subimage) {
+        if (base == object->levels.end())
+            return invalid_operation;
+        const auto& image = base->second;
+        if (u.compressed != (image.compressed_size() != 0) ||
+            (u.compressed && u.format != image.internal_format))
+            return invalid_operation;
+        if (u.z > image.depth || u.depth > image.depth - u.z ||
+            u.x > image.width || u.y > image.height ||
+            u.width > image.width - u.x || u.height > image.height - u.y)
+            return invalid_value;
+    }
+    if (u.width > maximum_texture_dimension ||
+        u.height > maximum_texture_dimension || u.depth > maximum_array_layers)
+        return invalid_value;
+    std::uint64_t start = u.pixels, pitch = 0;
+    const auto pixels =
+        static_cast<std::uint64_t>(u.width) * u.height * u.depth;
+    if (pixels > maximum_resource_bytes / 4)
+        return out_of_memory;
+    if (u.compressed) {
+        if (!etc2(u.format))
+            return invalid_enum;
+        const TextureLevel slice { u.width, u.height, u.format, { },
+            std::nullopt, 0 };
+        pitch = slice.compressed_size();
+        if (pitch * u.depth != u.image_size)
+            return invalid_value;
+    } else {
+        const auto internal =
+            u.subimage ? base->second.internal_format : u.internal_format;
+        if (const auto error =
+                validate_upload(internal, u.format, u.type, u.pixels, buffer))
+            return error;
+        if (!valid_alignment(unpack.alignment))
+            return invalid_value;
+        const auto bytes = pixel_layout(u.format, u.type)->bytes_per_pixel;
+        if (pixels * bytes > maximum_resource_bytes)
+            return out_of_memory;
+        const std::uint64_t alignment = unpack.alignment;
+        const std::uint64_t row =
+            unpack.row_length ? unpack.row_length : u.width;
+        const auto stride =
+            unpack.row_bytes ? unpack.row_bytes
+                             : (row * bytes + alignment - 1) & ~(alignment - 1);
+        const auto rows = u.image_height ? u.image_height : u.height;
+        if (stride > UINT32_MAX)
+            return invalid_operation;
+        pitch = stride * rows;
+        if ((buffer || u.pixels) && u.skip_images) {
+            if (pitch > (UINT32_MAX - start) / u.skip_images)
+                return invalid_operation;
+            start += pitch * u.skip_images;
+        }
+    }
+    if (!u.depth || !u.width || !u.height) {
+        if (!u.subimage)
+            std::erase_if(object->levels, [&](const auto& pair) {
+                return pair.first % cube_face_stride == u.level;
+            });
+        return no_error;
+    }
+    if ((buffer || u.pixels) && u.depth > 1 &&
+        pitch > (UINT32_MAX - start) / (u.depth - 1))
+        return invalid_operation;
+    // Stage every affected slice. Failed PBO reads must leave the mip intact.
+    GlesResourceStore staged;
+    staged.ensure_texture(name);
+    auto& changes = staged.texture(name)->levels;
+    for (auto i = 0U; i < u.depth; ++i) {
+        const auto key = u.level + (u.z + i) * cube_face_stride;
+        const auto pointer = (buffer || u.pixels)
+                                 ? static_cast<std::uint32_t>(start + i * pitch)
+                                 : 0U;
+        if (u.subimage) {
+            if (!object->levels.contains(key))
+                return invalid_operation;
+            changes.emplace(key, object->levels.at(key));
+        }
+        std::uint32_t error;
+        if (u.compressed) {
+            const auto bytes = static_cast<std::uint32_t>(pitch);
+            error = u.subimage ? staged.update_compressed_texture_2d(memory,
+                                     name, key, u.x, u.y, u.width, u.height,
+                                     u.format, bytes, pointer, buffer)
+                               : staged.upload_compressed_texture_2d(memory,
+                                     name, key, u.format, u.width, u.height,
+                                     bytes, pointer, buffer);
+        } else {
+            constexpr auto profile = GlesClientBitmapProfile::Standard;
+            error = u.subimage
+                        ? staged.update_texture_2d(memory, name, key, u.x, u.y,
+                              u.width, u.height, u.format, u.type, pointer,
+                              unpack, profile, buffer)
+                        : staged.upload_texture_2d(memory, name, key,
+                              u.internal_format, u.width, u.height, u.format,
+                              u.type, pointer, unpack, profile, buffer);
+        }
+        if (error)
+            return error;
+        auto& image = changes.at(key);
+        image.revision = allocate_texture_revision();
+        if (!u.subimage)
+            image.depth = u.depth;
+    }
+    std::erase_if(object->levels, [&](const auto& pair) {
+        return u.subimage ? changes.contains(pair.first)
+                          : pair.first % cube_face_stride == u.level;
+    });
+    object->levels.merge(changes);
+    return no_error;
+}
+
+std::uint32_t GlesResourceStore::copy_texture_levels(std::uint32_t destination,
+    std::uint32_t source, std::uint32_t base, std::uint32_t count)
+{
+    using namespace gles_abi;
+    auto* dst = texture(destination);
+    const auto* src = texture(source);
+    if (!dst || !src)
+        return invalid_value;
+    if (!count || base >= cube_face_stride || count > cube_face_stride - base)
+        return invalid_value;
+    if (dst == src || !src->target || src->target != dst->target)
+        return invalid_operation;
+    std::map<std::uint32_t, TextureLevel> copies;
+    for (auto mip = 0U; mip < count; ++mip) {
+        const auto first = src->levels.find(base + mip);
+        if (first == src->levels.end())
+            return invalid_operation;
+        const auto slices =
+            src->target == texture_cube_map ? 6U : first->second.depth;
+        for (auto slice = 0U; slice < slices; ++slice) {
+            const auto key = mip + slice * cube_face_stride;
+            const auto from = src->levels.find(base + key);
+            const auto to = dst->levels.find(key);
+            if (from == src->levels.end() || to == dst->levels.end())
+                return invalid_operation;
+            const auto& image = from->second;
+            if (image.internal_format != to->second.internal_format ||
+                image.width != to->second.width ||
+                image.height != to->second.height ||
+                image.depth != to->second.depth ||
+                image.pixels().size() !=
+                    static_cast<std::size_t>(image.width) * image.height)
+                return invalid_operation;
+            auto& copy = copies.emplace(key, image).first->second;
+            copy.revision = allocate_texture_revision();
+            copy.native_lifetime.reset();
+            copy.surface_id.reset();
+            copy.host_surface.reset();
+            copy.host_generation = copy.argb_generation = 0;
+        }
+    }
+    for (auto& [key, image] : copies)
+        dst->levels.at(key) = std::move(image);
+    return no_error;
 }
 
 std::uint32_t GlesResourceStore::set_texture_parameter(
@@ -1102,7 +1588,18 @@ std::uint32_t GlesResourceStore::set_texture_parameter(
     if (name == 0 || texture == textures_.end()) {
         return gles_abi::invalid_operation;
     }
-    texture->second.parameters.insert_or_assign(parameter, value);
+    auto& object = texture->second;
+    if (parameter == 0x813c)
+        object.base_level = value;
+    else if (parameter == 0x813d)
+        object.max_level = value;
+    else if (parameter >= 0x8e42 && parameter <= 0x8e45)
+        object.swizzle[parameter - 0x8e42] = value;
+    else if (parameter != gles_abi::generate_mipmap) {
+        if (const auto error = object.set(parameter, value))
+            return error;
+    }
+    object.parameters.insert_or_assign(parameter, value);
     return gles_abi::no_error;
 }
 

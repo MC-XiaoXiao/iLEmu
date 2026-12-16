@@ -258,6 +258,8 @@ private:
         };
         std::array<TextureUnitState, gles_abi::programmable_texture_unit_count>
             texture_units;
+        std::array<std::uint32_t, gles_abi::texture_unit_count>
+            bound_samplers { };
         // Zero bindings share a default object across units, never across contexts.
         std::uint32_t default_texture_2d { };
         std::uint32_t default_texture_cube { };
@@ -320,6 +322,7 @@ private:
             return name ? framebuffers.at(name) : default_framebuffer;
         }
         struct Sharegroup {
+            std::set<std::uint32_t> samplers;
             std::uint32_t object { };
             std::map<std::uint32_t, RenderbufferState> renderbuffers;
         };
@@ -915,6 +918,16 @@ private:
     void register_queries(UserlandHleRegistry& registry);
     void register_es2_extra(UserlandHleRegistry& registry);
     void register_es3_core(UserlandHleRegistry& registry);
+    void register_es3_textures_uniforms(UserlandHleRegistry& registry);
+    void copy_texture(UserlandHleCall& call);
+    void get_uniform(UserlandHleCall& call);
+    void set_current_uniform(UserlandHleCall& call,
+        GlesProgramState::Scalar scalar, std::uint32_t columns,
+        std::uint32_t rows, bool vector);
+    void program_binary(UserlandHleCall& call);
+    void finish_program_link(UserlandHleCall& call,
+        std::shared_ptr<const GlesProgramState::BinaryState> saved = { });
+    void reflect_uniforms(UserlandHleCall& call);
     void register_program_queries(UserlandHleRegistry& registry);
     void register_ext_sso_debug(UserlandHleRegistry& registry);
     void set_uniform(UserlandHleCall& call, std::uint32_t program,

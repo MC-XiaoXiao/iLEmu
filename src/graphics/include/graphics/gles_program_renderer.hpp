@@ -8,6 +8,7 @@
 
 #include "graphics/gles_program_state.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "graphics/gles_resources.hpp"
 
 #include <array>
 #include <atomic>
@@ -53,8 +54,17 @@ struct GlesProgramDraw : GlesFragmentState {
     std::vector<ColorOutput> color_outputs;
     std::uint32_t program { };
     std::uint32_t vertex_count { };
-    // The first bank holds 2D bindings, the second cube maps.
-    std::array<std::uint32_t, 2 * gles_abi::programmable_texture_unit_count>
+    struct UniformBuffer {
+        std::string block;
+        std::uint32_t binding;
+        std::vector<std::byte> data;
+    };
+    std::vector<UniformBuffer> uniform_buffers;
+    std::array<std::optional<GlesResourceStore::Sampler>,
+        gles_abi::texture_unit_count>
+        samplers;
+    // One bank each for 2D, cube, 3D and 2D array bindings.
+    std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;
@@ -85,6 +95,8 @@ public:
         std::string log;
         std::vector<GlesProgramState::ActiveVariable> active_attributes;
         std::vector<GlesProgramState::ActiveVariable> active_uniforms;
+        std::vector<GlesProgramState::UniformBlock> uniform_blocks;
+        GlesProgramState::FragmentLocations fragment_locations;
     };
     virtual ~GlesProgramRenderer() = default;
     [[nodiscard]] virtual GlesProgramTarget::Api program_target_api() const
