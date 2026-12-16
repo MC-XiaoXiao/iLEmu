@@ -29,12 +29,28 @@ struct GlesProgramDraw : GlesFragmentState {
         std::uint32_t location;
         std::uint32_t size { }, type { }, stride { };
         bool normalized { };
+        bool integer { };
+        std::uint32_t divisor { };
+        std::array<std::int32_t, 4> ivalue { 0, 0, 0, 1 };
+        std::array<std::uint32_t, 4> uvalue { 0, 0, 0, 1 };
+        bool unsigned_int { };
         std::array<float, 4> value { };
         // Preparation-only view. The command publisher snapshots buffer storage
         // before returning; host code never dereferences guest memory.
         std::span<const std::byte> buffer;
         std::vector<std::byte> client;
     };
+    // Additional fragment outputs are captured on the render FIFO and
+    // consumed on the core only after the draw ticket has completed.
+    struct ColorOutput {
+        std::uint32_t slot;
+        bool inverted_vertical;
+        std::shared_ptr<HostSurface> surface;
+        std::shared_ptr<void> lifetime;
+        std::shared_ptr<DisplayFrame> frame;
+    };
+    std::uint32_t primary_slot { };
+    std::vector<ColorOutput> color_outputs;
     std::uint32_t program { };
     std::uint32_t vertex_count { };
     // The first bank holds 2D bindings, the second cube maps.
@@ -42,6 +58,8 @@ struct GlesProgramDraw : GlesFragmentState {
         textures { };
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;
+    std::vector<std::uint32_t> indices_u32;
+    std::uint32_t instance_count { 1 };
     const GlesProgramState::Program* state { };
     bool stencil_attachment { };
     bool depth_test { };
@@ -288,6 +306,8 @@ public:
     // same ticket on repeated observation, never publishes a second command.
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_draw(
         const std::shared_ptr<PreparedDraw>& draw);
+    [[nodiscard]] static std::span<const GlesProgramDraw::ColorOutput>
+    color_outputs(const std::shared_ptr<PreparedDraw>& draw);
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
     [[nodiscard]] bool has_pending_work() const noexcept;

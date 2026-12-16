@@ -27,87 +27,54 @@
 #include "graphics/display.hpp"
 
 namespace ilemu {
+
+template <class T>
+void GlesAttachmentPixels<T>::prepare(std::uint32_t width, std::uint32_t height,
+    const std::shared_ptr<const std::vector<Clear>>& clears)
+{
+    const auto size = static_cast<std::size_t>(width) * height;
+    if (pixels.size() != size) {
+        pixels.assign(size, std::is_same_v<T, float> ? T { 1 } : T { });
+        generation = 0;
+    }
+    if (!clears)
+        return;
+    for (const auto& clear : *clears) {
+        if (clear.generation <= generation)
+            continue;
+        const auto [x, y, w, h] =
+            clear.scissor.value_or(std::array<std::int32_t, 4> { 0, 0,
+                static_cast<std::int32_t>(width),
+                static_cast<std::int32_t>(height) });
+        const auto left = std::max(x, 0), bottom = std::max(y, 0);
+        const auto right =
+            std::min<std::int64_t>(std::int64_t { x } + w, width);
+        const auto top = std::min<std::int64_t>(std::int64_t { y } + h, height);
+        for (auto row = bottom; row < top && right > left; ++row) {
+            auto* begin =
+                pixels.data() + static_cast<std::size_t>(row) * width + left;
+            if constexpr (std::is_same_v<T, float>)
+                std::fill_n(
+                    begin, right - left, std::clamp(clear.value, 0.0F, 1.0F));
+            else {
+                for (auto* pixel = begin; pixel != begin + (right - left);
+                    ++pixel)
+                    *pixel = static_cast<T>(
+                        (*pixel & ~clear.mask) | (clear.value & clear.mask));
+            }
+        }
+        generation = clear.generation;
+    }
+}
+
+template struct GlesAttachmentPixels<float>;
+template struct GlesAttachmentPixels<std::uint8_t>;
+
 namespace {
 
-    struct ReferenceDepthBuffer {
-        std::vector<float> pixels;
+    template <class T> struct ReferenceBuffer {
+        GlesAttachmentPixels<T> storage;
         std::uint64_t owner { };
-        std::uint64_t clear_generation { };
-        std::uint32_t width { };
-        std::uint32_t height { };
-
-        void prepare(const DisplayFrame& frame, const GlesRasterDepth& state)
-        {
-            if (width != frame.width || height != frame.height) {
-                pixels.assign(frame.pixels.size(), 1.0F);
-                width = frame.width;
-                height = frame.height;
-                clear_generation = 0;
-            }
-            if (!state.clears)
-                return;
-            for (const auto& clear : *state.clears) {
-                if (clear.generation <= clear_generation)
-                    continue;
-                const auto value = std::clamp(clear.value, 0.0F, 1.0F);
-                if (!clear.scissor) {
-                    std::fill(pixels.begin(), pixels.end(), value);
-                } else {
-                    const auto& [x, y, w, h] = *clear.scissor;
-                    const auto bound = [](std::int64_t offset,
-                                           std::uint32_t size) {
-                        return static_cast<std::uint32_t>(
-                            std::clamp<std::int64_t>(offset, 0, size));
-                    };
-                    const auto left = bound(x, width);
-                    const auto bottom = bound(y, height);
-                    const auto right = bound(std::int64_t { x } + w, width);
-                    const auto top = bound(std::int64_t { y } + h, height);
-                    if (right > left) {
-                        for (auto row = bottom; row < top; ++row) {
-                            const auto begin = pixels.data() +
-                                static_cast<std::size_t>(row) * width + left;
-                            std::fill_n(begin, right - left, value);
-                        }
-                    }
-                }
-                clear_generation = clear.generation;
-            }
-        }
-    };
-
-    struct ReferenceStencilBuffer {
-        std::vector<std::uint8_t> pixels;
-        std::uint64_t owner { }, generation { };
-
-        void prepare(const DisplayFrame& frame, const GlesRasterState& state)
-        {
-            if (pixels.size() != frame.pixels.size()) {
-                pixels.assign(frame.pixels.size(), 0);
-                generation = 0;
-            }
-            if (generation == state.stencil_generation)
-                return;
-            generation = state.stencil_generation;
-            const auto box = state.stencil_clear_scissor.value_or(
-                std::array<std::int32_t, 4> { 0, 0,
-                    static_cast<std::int32_t>(frame.width),
-                    static_cast<std::int32_t>(frame.height) });
-            const auto right = std::min<std::int64_t>(
-                std::int64_t { box[0] } + box[2], frame.width);
-            const auto top = std::min<std::int64_t>(
-                std::int64_t { box[1] } + box[3], frame.height);
-            const auto mask = state.stencil_clear_mask;
-            for (auto y = std::max(box[1], 0); y < top; ++y) {
-                for (auto x = std::max(box[0], 0); x < right; ++x) {
-                    auto& pixel =
-                        pixels[static_cast<std::size_t>(y) * frame.width +
-                               static_cast<std::size_t>(x)];
-                    pixel = static_cast<std::uint8_t>(
-                        (pixel & ~mask) | (state.stencil_clear & mask));
-                }
-            }
-        }
     };
 
     // Standalone core tests do not install a host adapter. The application
@@ -138,8 +105,10 @@ namespace {
                 if (inserted)
                     discard_expired_depth();
                 entry->second.owner = state.resource_owner;
-                entry->second.prepare(frame, state.depth);
-                depth = entry->second.pixels;
+                auto& storage = state.depth.storage ? *state.depth.storage
+                                                    : entry->second.storage;
+                storage.prepare(frame.width, frame.height, state.depth.clears);
+                depth = storage.pixels;
             }
             if (use_stencil) {
                 const auto [entry, inserted] =
@@ -147,8 +116,16 @@ namespace {
                 if (inserted)
                     discard_expired_depth();
                 entry->second.owner = state.resource_owner;
-                entry->second.prepare(frame, state);
-                stencil = entry->second.pixels;
+                auto& storage = state.stencil_storage ? *state.stencil_storage
+                                                      : entry->second.storage;
+                auto clears = state.stencil_clears;
+                if (!clears && state.stencil_generation)
+                    clears = std::make_shared<std::vector<GlesStencilClear>>(
+                        1, GlesStencilClear { state.stencil_generation,
+                               state.stencil_clear, state.stencil_clear_mask,
+                               state.stencil_clear_scissor });
+                storage.prepare(frame.width, frame.height, clears);
+                stencil = storage.pixels;
             }
             return GlesSoftwareRasterizer::draw(
                 frame, vertices, mode, state, depth, stencil);
@@ -232,11 +209,12 @@ namespace {
         // Color invalidation and attachment rebinding leave renderbuffer
         // contents intact. Weak identity keeps deleted storage reclaimable.
         std::mutex depth_mutex_;
-        std::map<std::weak_ptr<const void>, ReferenceStencilBuffer,
+        std::map<std::weak_ptr<const void>, ReferenceBuffer<std::uint8_t>,
             std::owner_less<>>
             stencil_buffers_;
-        std::map<std::weak_ptr<const void>, ReferenceDepthBuffer,
-            std::owner_less<>> depth_buffers_;
+        std::map<std::weak_ptr<const void>, ReferenceBuffer<float>,
+            std::owner_less<>>
+            depth_buffers_;
     };
 
     struct SharedRendererState {

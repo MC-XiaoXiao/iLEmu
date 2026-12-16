@@ -9,7 +9,10 @@
 #include "graphics/surface_store.hpp"
 #include "kernel/opengles_hle.hpp"
 
+#include "graphics/gles_vertex_format.hpp"
+
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -22,17 +25,24 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
 {
     auto vertex_count = draw.vertex_count;
     std::vector<bool> referenced;
-    if (!draw.indices.empty()) {
-        const auto [minimum, maximum] =
-            std::minmax_element(draw.indices.begin(), draw.indices.end());
+    const auto rebase = [&]<class Index>(std::vector<Index>& indices) {
+        if (indices.empty())
+            return true;
+        const auto [minimum, maximum] = std::ranges::minmax_element(indices);
         first = *minimum;
-        vertex_count = static_cast<std::uint32_t>(*maximum) - first + 1U;
+        const auto range = static_cast<std::uint64_t>(*maximum) - first + 1U;
+        if (range > gles_abi::maximum_resource_bytes)
+            return false;
+        vertex_count = static_cast<std::uint32_t>(range);
         referenced.resize(vertex_count);
-        for (auto& index : draw.indices) {
-            index = static_cast<std::uint16_t>(index - first);
+        for (auto& index : indices) {
+            index = static_cast<Index>(index - first);
             referenced[index] = true;
         }
-    }
+        return true;
+    };
+    if (!rebase(draw.indices) || !rebase(draw.indices_u32))
+        return false;
     const auto& arrays = context.vertex_arrays().generic_arrays;
     for (const auto& [name, location] : draw.state->attributes) {
         static_cast<void>(name);
@@ -41,29 +51,32 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
         auto& attribute = draw.attributes.emplace_back();
         attribute.location = location;
         attribute.value = context.current_generic_attributes[location];
+        const auto& current = context.current_integers[location];
+        attribute.integer = current.integer;
+        attribute.unsigned_int = current.unsigned_int;
+        attribute.uvalue = current.words;
+        attribute.ivalue =
+            std::bit_cast<std::array<std::int32_t, 4>>(current.words);
         const auto found = arrays.find(location);
         if (found == arrays.end() || !found->second.enabled)
             continue;
         const auto& array = found->second;
-        const auto component_size =
-            array.type == gles_abi::float_type || array.type == gles_abi::fixed
-                ? 4U
-            : array.type == gles_abi::short_type ||
-                    array.type == gles_abi::unsigned_short
-                ? 2U
-            : array.type == gles_abi::byte ||
-                    array.type == gles_abi::unsigned_byte
-                ? 1U
-                : 0U;
-        if (!component_size || !array.size || array.size > 4U)
+        attribute.integer = array.integer;
+        attribute.divisor = array.divisor;
+        const auto count = array.divisor
+                               ? 1U + (draw.instance_count - 1U) / array.divisor
+                               : vertex_count;
+        const auto base = array.divisor ? 0U : first;
+        const auto element_size = gles_vertex_width(array.type, array.size);
+        if (!element_size || array.size > 4U)
             return false;
-        const auto element_size = array.size * component_size;
         const auto stride = array.stride ? array.stride : element_size;
         const auto start = static_cast<std::uint64_t>(array.pointer) +
-                           static_cast<std::uint64_t>(first) * stride;
+                           static_cast<std::uint64_t>(base) * stride;
         const auto extent =
-            static_cast<std::uint64_t>(vertex_count - 1U) * stride +
-            element_size;
+            static_cast<std::uint64_t>(count - 1U) * stride + element_size;
+        if (count > gles_abi::maximum_resource_bytes / element_size)
+            return false;
         attribute.size = array.size;
         attribute.type = array.type;
         attribute.normalized = array.normalized;
@@ -81,12 +94,13 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
             if (start > std::numeric_limits<std::uint32_t>::max() ||
                 extent > (std::uint64_t { 1 } << 32U) - start)
                 return false;
+            attribute.stride = element_size;
             attribute.client.resize(
-                static_cast<std::size_t>(vertex_count) * element_size);
+                static_cast<std::size_t>(count) * element_size);
             // Read only referenced vertices. Sparse client arrays can cross
             // unmapped gaps, and padding need not be readable guest memory.
-            for (std::uint32_t index = 0; index < vertex_count; ++index) {
-                if (!referenced.empty() && !referenced[index])
+            for (std::uint32_t index = 0; index < count; ++index) {
+                if (!array.divisor && !referenced.empty() && !referenced[index])
                     continue;
                 if (!call.memory().copy_out(
                         static_cast<std::uint32_t>(
@@ -303,7 +317,34 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
     if (!pending_program_target_)
         pending_program_target_ = PendingProgramTarget { binding,
             DisplayFrame { dimensions.width, dimensions.height, 0, { } } };
-    release_admission();
+    if (GlesProgramWorker::color_outputs(prepared).empty()) {
+        release_admission();
+        return;
+    }
+    // Unlike the deferred primary target, the other outputs have no cached
+    // host FBO. Publish them together before another guest call can sample
+    // an attachment or change its binding.
+    const auto lease = program_wait(call);
+    lease->result = result;
+    call.suspend_for_host([result] { return result->ready(); },
+        [this, prepared, result, lease, owner = renderer_owner_](
+            UserlandHleCall& resumed) {
+            lease->consume();
+            auto* context = current_context(resumed);
+            if (!context || owner != renderer_owner_ || !result->succeeded())
+                return set_gl_error(resumed, gles_abi::invalid_operation);
+            for (const auto& output :
+                GlesProgramWorker::color_outputs(prepared)) {
+                const auto target = resolve_render_target(resumed, *context,
+                    false, context->bound_framebuffer, output.slot);
+                if (!target || target->host_surface != output.surface ||
+                    !native_target_live(*target) ||
+                    !commit_render_target(
+                        resumed, *target, std::move(*output.frame)))
+                    return set_gl_error(resumed, gles_abi::invalid_operation);
+            }
+        },
+        result->sequence());
 }
 
 } // namespace ilemu

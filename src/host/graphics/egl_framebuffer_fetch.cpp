@@ -70,7 +70,8 @@ EglFramebufferFetchSource EglFramebufferFetchSource::prepare(
              std::sregex_iterator(masked.begin(), masked.end(), extension);
         it != std::sregex_iterator(); ++it) {
         const auto offset = static_cast<std::size_t>(it->position());
-        result.fragment.replace(offset, it->length(), it->length(), ' ');
+        const auto length = static_cast<std::size_t>(it->length());
+        result.fragment.replace(offset, length, length, ' ');
     }
     static const std::regex identifier(R"(\bgl_LastFragData\b)");
     static const std::regex access(R"(gl_LastFragData\s*\[\s*0\s*\])");
@@ -80,8 +81,8 @@ EglFramebufferFetchSource EglFramebufferFetchSource::prepare(
         it != std::sregex_iterator(); ++it) {
         const auto offset = static_cast<std::size_t>(it->position());
         std::smatch match;
-        if (!std::regex_search(masked.cbegin() + offset, masked.cend(), match,
-                access, std::regex_constants::match_continuous)) {
+        if (!std::regex_search(masked.cbegin() + it->position(), masked.cend(),
+                match, access, std::regex_constants::match_continuous)) {
             result.error =
                 "host framebuffer fetch requires color attachment zero";
             return result;
@@ -116,7 +117,8 @@ void EglFramebufferFetch::release()
 }
 
 bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
-    std::span<const std::uint16_t> indices, GLuint index_buffer,
+    std::span<const std::uint16_t> indices,
+    std::span<const std::uint32_t> indices_u32, GLuint index_buffer,
     GLuint texture_unit, std::uint32_t width, std::uint32_t height,
     bool scissor_enabled, const std::array<std::int32_t, 4>& scissor,
     bool uint_indices)
@@ -153,9 +155,13 @@ bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
     if (right <= left || top <= bottom)
         return true;
     const auto vertex = [&](std::uint32_t index) -> std::uint32_t {
+        if (!indices_u32.empty())
+            return indices_u32[index];
         return indices.empty() ? index : indices[index];
     };
-    if (!indices.empty())
+    if (!indices_u32.empty())
+        count = static_cast<std::uint32_t>(indices_u32.size());
+    else if (!indices.empty())
         count = static_cast<std::uint32_t>(indices.size());
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer);
     const auto primitive = [&](GLenum topology,

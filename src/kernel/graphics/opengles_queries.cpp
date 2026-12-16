@@ -15,9 +15,9 @@
 namespace ilemu {
 namespace {
     namespace gl = gles_abi;
-    constexpr std::uint32_t uniform_bindings = 24U;
-    constexpr std::uint32_t feedback_bindings = 4U;
-    constexpr std::uint32_t draw_buffers = 4U;
+    constexpr std::uint32_t uniform_bindings = gl::uniform_bindings;
+    constexpr std::uint32_t feedback_bindings = gl::feedback_bindings;
+    constexpr std::uint32_t draw_buffers = gl::draw_buffer_count;
     constexpr std::uint32_t uniform_block_bytes = 16384U;
     constexpr std::uint32_t stage_blocks = 12U;
 
@@ -147,12 +147,14 @@ namespace {
         }
         if (name == 0x0d57U)
             return format(attachments.stencil_renderbuffer) ? 8U : 0U;
-        if (!attachments.color_texture && !attachments.color_renderbuffer)
+        if (!attachments.color_attachments[0].texture &&
+            !attachments.color_attachments[0].renderbuffer)
             return 0U;
-        const auto color = attachments.color_renderbuffer
-                               ? format(attachments.color_renderbuffer)
-                           : level ? level->internal_format
-                                   : 0U;
+        const auto color =
+            attachments.color_attachments[0].renderbuffer
+                ? format(attachments.color_attachments[0].renderbuffer)
+            : level ? level->internal_format
+                    : 0U;
         switch (color) {
         case 0x8056U: return 4U; // RGBA4
         case 0x8057U: return name == 0x0d55U ? 1U : 5U; // RGB5_A1
@@ -210,9 +212,8 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
             (name >= 0x3000U && name <= 0x3005U)) // CLIP_PLANE0..5
             return send(state.enabled_capabilities.contains(name));
         if (name >= 0x8825U && name < 0x8825U + draw_buffers) // DRAW_BUFFERi
-            return enumerated(name != 0x8825U           ? 0U
-                              : state.bound_framebuffer ? gl::color_attachment0
-                                                        : gl::back);
+            return enumerated(state.framebuffer_state(state.bound_framebuffer)
+                    .draw_buffers[name - 0x8825U]);
         switch (name) {
         case 0x821bU: return send(state.client_api); // MAJOR_VERSION
         case 0x821cU:
@@ -443,7 +444,7 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
                 state.framebuffer_samples(state.bound_framebuffer) ? 1 : 0);
         case 0x0c02U:
             return enumerated(
-                state.read_framebuffer ? gl::color_attachment0 : gl::back);
+                state.framebuffer_state(state.read_framebuffer).read_buffer);
         case gl::framebuffer_binding: return send(state.bound_framebuffer);
         case gl::read_framebuffer_binding_apple:
             return send(state.read_framebuffer);
@@ -598,7 +599,17 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         const auto getter = call.symbol() == "_glGetIntegeri_v"
                                 ? Getter::Integer
                                 : Getter::Integer64;
-        if (!write_query(call, call.argument(2), getter, 0))
+        const auto& state = *current_context(call);
+        const auto index = call.argument(1);
+        const auto& binding = count == uniform_bindings
+                                  ? state.uniform_buffers[index]
+                                  : state.feedback_buffers[index];
+        const auto pname = call.argument(0);
+        const auto value = pname == 0x8a29U || pname == 0x8c84U ? binding.offset
+                           : pname == 0x8a2aU || pname == 0x8c85U
+                               ? binding.size
+                               : binding.buffer;
+        if (!write_query(call, call.argument(2), getter, value))
             set_gl_error(call, gl::invalid_value);
     };
     add("_glGetIntegeri_v", indexed);

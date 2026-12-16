@@ -149,6 +149,72 @@ namespace {
     }
 }
 
+void OpenGlesHle::get_vertex_attribute(UserlandHleCall& call)
+{
+    const auto& context = *current_context(call);
+    const auto index = call.argument(0), pname = call.argument(1);
+    if (index >= gl::maximum_vertex_attributes)
+        return set_gl_error(call, gl::invalid_value);
+    const auto& arrays = context.vertex_arrays().generic_arrays;
+    const auto it = arrays.find(index);
+    const ContextState::ArrayPointer initial { 4, gl::float_type };
+    const auto& array = it == arrays.end() ? initial : it->second;
+    const auto output = call.argument(2);
+    if (call.symbol() == "_glGetVertexAttribPointerv") {
+        if (pname != 0x8645)
+            return set_gl_error(call, gl::invalid_enum);
+        if (!output || !call.memory().write32(output, array.pointer))
+            set_gl_error(call, gl::invalid_value);
+        return;
+    }
+    const bool floating = call.symbol() == "_glGetVertexAttribfv";
+    std::uint32_t value = 0;
+    switch (pname) {
+    case 0x889f:
+        value = array.buffer;
+        break;
+    case 0x8622:
+        value = array.enabled;
+        break;
+    case 0x8623:
+        value = array.size ? array.size : 4;
+        break;
+    case 0x8624:
+        value = array.stride;
+        break;
+    case 0x8625:
+        value = array.type ? array.type : gl::float_type;
+        break;
+    case 0x886a:
+        value = array.normalized;
+        break;
+    case 0x88fd:
+        value = array.integer;
+        break;
+    case 0x88fe:
+        value = array.divisor;
+        break;
+    case 0x8626: {
+        std::array<std::uint32_t, 4> words;
+        if (!floating && context.current_integers[index].integer)
+            words = context.current_integers[index].words;
+        else
+            std::ranges::transform(context.current_generic_attributes[index],
+                words.begin(), [floating](float component) {
+                    return numeric_word(component, floating);
+                });
+        if (!write_words(call, output, words))
+            set_gl_error(call, gl::invalid_value);
+        return;
+    }
+    default:
+        return set_gl_error(call, gl::invalid_enum);
+    }
+    if (!output || !call.memory().write32(
+                       output, floating ? numeric_word(value, true) : value))
+        set_gl_error(call, gl::invalid_value);
+}
+
 void OpenGlesHle::register_es2_extra(UserlandHleRegistry& registry)
 {
     const auto add = [this, &registry](std::string symbol,
@@ -227,62 +293,7 @@ void OpenGlesHle::register_es2_extra(UserlandHleRegistry& registry)
     });
 
     const auto get_attribute = [this](UserlandHleCall& call) {
-        const auto& context = *current_context(call);
-        const auto index = call.argument(0), pname = call.argument(1);
-        if (index >= gl::maximum_vertex_attributes)
-            return set_gl_error(call, gl::invalid_value);
-        const auto& arrays = context.vertex_arrays().generic_arrays;
-        const auto it = arrays.find(index);
-        const ContextState::ArrayPointer initial { 4, gl::float_type };
-        const auto& array = it == arrays.end() ? initial : it->second;
-        const auto output = call.argument(2);
-        if (call.symbol() == "_glGetVertexAttribPointerv") {
-            if (pname != 0x8645)
-                return set_gl_error(call, gl::invalid_enum);
-            if (!output || !call.memory().write32(output, array.pointer))
-                set_gl_error(call, gl::invalid_value);
-            return;
-        }
-        const bool floating = call.symbol() == "_glGetVertexAttribfv";
-        std::uint32_t value = 0;
-        switch (pname) {
-        case 0x889f:
-            value = array.buffer;
-            break;
-        case 0x8622:
-            value = array.enabled;
-            break;
-        case 0x8623:
-            value = array.size ? array.size : 4;
-            break;
-        case 0x8624:
-            value = array.stride;
-            break;
-        case 0x8625:
-            value = array.type ? array.type : gl::float_type;
-            break;
-        case 0x886a:
-            value = array.normalized;
-            break;
-        case 0x88fd: // Integer arrays and instancing default to zero in ES2.
-        case 0x88fe:
-            break;
-        case 0x8626: {
-            std::array<std::uint32_t, 4> words;
-            std::ranges::transform(context.current_generic_attributes[index],
-                words.begin(), [floating](float component) {
-                    return numeric_word(component, floating);
-                });
-            if (!write_words(call, output, words))
-                set_gl_error(call, gl::invalid_value);
-            return;
-        }
-        default:
-            return set_gl_error(call, gl::invalid_enum);
-        }
-        if (!output || !call.memory().write32(output,
-                           floating ? numeric_word(value, true) : value))
-            set_gl_error(call, gl::invalid_value);
+        get_vertex_attribute(call);
     };
     add("_glGetVertexAttribfv", get_attribute);
     add("_glGetVertexAttribiv", get_attribute);
@@ -464,7 +475,9 @@ void OpenGlesHle::register_es2_extra(UserlandHleRegistry& registry)
             resources_.update_compressed_texture_2d(call.memory(),
                 selection->first, selection->second, call.argument(2),
                 call.argument(3), call.argument(4), call.argument(5),
-                call.argument(6), call.argument(7), call.argument(8));
+                call.argument(6), call.argument(7), call.argument(8),
+                resources_.buffer(current_context(call)->additional_binding(
+                    gl::pixel_unpack_buffer)));
         if (error)
             set_gl_error(call, error);
     });

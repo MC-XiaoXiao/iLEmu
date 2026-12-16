@@ -599,7 +599,11 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         const auto type = call.argument(2);
         const auto normalized = call.argument(3) != 0U;
         const auto stride = static_cast<std::int32_t>(call.argument(4));
+        const bool packed = type == gles_abi::int_2101010 ||
+                            type == gles_abi::unsigned_int_2101010;
         const auto valid_type =
+            packed || type == gles_abi::int_type ||
+            type == gles_abi::unsigned_int || type == gles_abi::half_float ||
             type == gles_abi::byte || type == gles_abi::unsigned_byte ||
             type == gles_abi::short_type || type == gles_abi::unsigned_short ||
             type == gles_abi::fixed || type == gles_abi::float_type;
@@ -609,6 +613,8 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
                    size > 4 || stride < 0 || !valid_type) {
             set_gl_error(call,
                 !valid_type ? gles_abi::invalid_enum : gles_abi::invalid_value);
+        } else if (packed && size != 4) {
+            set_gl_error(call, gles_abi::invalid_operation);
         } else if (context->bound_vertex_array != 0 &&
                    context->bound_array_buffer == 0 && call.argument(5) != 0) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -618,7 +624,8 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             array =
                 ContextState::ArrayPointer { static_cast<std::uint32_t>(size),
                     type, static_cast<std::uint32_t>(stride), call.argument(5),
-                    context->bound_array_buffer, normalized, enabled };
+                    context->bound_array_buffer, normalized, enabled, false,
+                    array.divisor };
         }
     });
     const auto set_attribute_enabled = [this](UserlandHleCall& call) {
@@ -663,6 +670,7 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
                     std::bit_cast<float>(call.argument(component + 1U));
             }
         }
+        context->current_integers[index] = { };
         context->current_generic_attributes[index] = value;
     };
     add("_glVertexAttrib1f", [set_current_attribute](UserlandHleCall& call) {

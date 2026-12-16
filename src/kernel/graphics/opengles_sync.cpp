@@ -42,6 +42,7 @@ namespace {
                symbol == "_glGenerateMipmapOES" ||
                symbol == "_glRenderbufferStorage" ||
                symbol == "_glRenderbufferStorageOES" ||
+               symbol == "_glRenderbufferStorageMultisample" ||
                symbol == "_glRenderbufferStorageMultisampleAPPLE" ||
                symbol == "_glResolveMultisampleFramebufferAPPLE" ||
                symbol == "_eglSwapBuffers" || symbol == "_eglDestroySurface" ||
@@ -194,6 +195,7 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
     const auto present = presentation(symbol);
     if (!present && symbol != "_glClear" && symbol != "_glDrawArrays" &&
         symbol != "_glDrawElements" && !is_draw_texture(symbol) &&
+        !es3_draw(symbol) && !es3_framebuffer_access(symbol) &&
         !reads_framebuffer(symbol) &&
         symbol != "_glResolveMultisampleFramebufferAPPLE" &&
         symbol != "_glFinish" && symbol != "_glFlush")
@@ -212,7 +214,7 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
             return false;
         const auto attached = std::find_if(context->framebuffers.begin(),
             context->framebuffers.end(), [context](const auto& entry) {
-                return entry.second.color_renderbuffer ==
+                return entry.second.color_attachments[0].renderbuffer ==
                        context->bound_renderbuffer;
             });
         if (attached != context->framebuffers.end())
@@ -220,22 +222,31 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
     }
     if (framebuffer == context->framebuffers.end())
         return false;
-    const auto* texture = resources_.texture(framebuffer->second.color_texture);
+    const auto& fb = framebuffer->second;
+    const auto index = reads_framebuffer(symbol)
+                           ? fb.read_buffer - gles_abi::color_attachment0
+                       : symbol.starts_with("_glClearBuffer") ? call.argument(1)
+                                                              : 0U;
+    if (index >= fb.color_attachments.size())
+        return false;
+    const auto& color = fb.color_attachments[index];
+    const auto* texture = resources_.texture(color.texture);
     if (!texture)
         return false;
-    const auto found = texture->levels.find(framebuffer->second.image_level());
+    const auto found = texture->levels.find(color.image_level());
     if (found == texture->levels.end())
         return false;
     const auto& image = found->second;
     if (image.surface_id || !image.width || !image.height ||
         image.pixels().size() != static_cast<std::uint64_t>(image.width) * image.height)
         return false;
-    const auto writable = symbol == "_glResolveMultisampleFramebufferAPPLE" ||
+    const auto writable = es3_draw(symbol) || es3_framebuffer_access(symbol) ||
+                          symbol == "_glResolveMultisampleFramebufferAPPLE" ||
                           symbol == "_glClear" || symbol == "_glDrawArrays" ||
-                          symbol == "_glDrawElements" || is_draw_texture(symbol);
+                          symbol == "_glDrawElements" ||
+                          is_draw_texture(symbol);
     return resources_.needs_texture_render_target(
-        framebuffer->second.color_texture, framebuffer->second.image_level(),
-        writable);
+        color.texture, color.image_level(), writable);
 }
 
 bool OpenGlesHle::graphics_call_ready(
@@ -289,14 +300,13 @@ bool OpenGlesHle::graphics_call_ready(
                 return false;
             }
         }
-        const auto target_access = deleting_program || flush_boundary(symbol) ||
-                                   symbol == "_glDrawArrays" ||
-                                   symbol == "_glDrawElements" ||
-                                   is_draw_texture(symbol) ||
-                                   symbol == "_glTexImage2D" ||
-                                   symbol == "_glCompressedTexImage2D" ||
-                                   symbol == "_glTexImageCoreSurfaceAPPLE" ||
-                                   !symbol.starts_with("_gl");
+        const auto target_access =
+            deleting_program || flush_boundary(symbol) || es3_draw(symbol) ||
+            es3_framebuffer_access(symbol) || symbol == "_glDrawArrays" ||
+            symbol == "_glDrawElements" || is_draw_texture(symbol) ||
+            symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D" ||
+            symbol == "_glTexImageCoreSurfaceAPPLE" ||
+            !symbol.starts_with("_gl");
         const auto dependency = target_access
                                     ? frame_draw_dependency()
                                     : symbol == "_glGetError"
@@ -345,7 +355,9 @@ bool OpenGlesHle::graphics_call_ready(
             boundary);
         return false;
     }
-    if (pending_program_target_ && (deleting_program || flush_boundary(symbol))) {
+    if (pending_program_target_ &&
+        (deleting_program || flush_boundary(symbol) ||
+            es3_framebuffer_access(symbol))) {
         await_program_flush(call, handler.retain());
         return false;
     }
@@ -465,8 +477,9 @@ void OpenGlesHle::fail_program_flush(UserlandHleCall& call,
         call.symbol() == "_glGetTexImage" ||
         call.symbol() == "_glTexSubImage2D" ||
         call.symbol() == "_glCompressedTexSubImage2D" ||
-        call.symbol() == "_glDrawArrays" || call.symbol() == "_glDrawElements" ||
-        is_draw_texture(call.symbol()))
+        call.symbol() == "_glDrawArrays" ||
+        call.symbol() == "_glDrawElements" || es3_draw(call.symbol()) ||
+        es3_framebuffer_access(call.symbol()) || is_draw_texture(call.symbol()))
         return;
     // Reuse the handler's EGL/GL failure ABI without resubmitting a readback.
     struct FailureScope {

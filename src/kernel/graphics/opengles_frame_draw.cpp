@@ -138,9 +138,12 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
     } else if (binding.kind == RenderTargetKind::Framebuffer) {
         const auto framebuffer = context->framebuffers.find(prior->framebuffer);
         if (framebuffer == context->framebuffers.end() ||
-            framebuffer->second.color_texture != binding.framebuffer_texture ||
-            framebuffer->second.image_level() != binding.framebuffer_level ||
-            framebuffer->second.color_renderbuffer != prior->color_renderbuffer)
+            framebuffer->second.color_attachments[0].texture !=
+                binding.framebuffer_texture ||
+            framebuffer->second.color_attachments[0].image_level() !=
+                binding.framebuffer_level ||
+            framebuffer->second.color_attachments[0].renderbuffer !=
+                prior->color_renderbuffer)
             return std::nullopt;
         const auto* level = current_framebuffer_level(*context);
         if (!level)
@@ -223,7 +226,8 @@ try {
     pending->draw_surface = thread(call).draw_surface;
     if (const auto found = context.framebuffers.find(pending->framebuffer);
         found != context.framebuffers.end())
-        pending->color_renderbuffer = found->second.color_renderbuffer;
+        pending->color_renderbuffer =
+            found->second.color_attachments[0].renderbuffer;
     pending->predecessor = std::move(predecessor);
     pending->host = std::move(host);
     pending->lease = program_wait(call);

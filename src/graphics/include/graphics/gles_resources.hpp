@@ -107,6 +107,7 @@ public:
         std::uint32_t usage { };
         std::vector<std::byte> bytes;
         std::uint32_t mapped_address { };
+        std::uint32_t mapped_offset { }, mapped_length { }, mapped_access { };
         std::uint64_t mapping_lease { };
     };
 
@@ -121,7 +122,7 @@ public:
         AddressSpace& memory, std::uint32_t name, std::uint32_t level,
         std::uint32_t x, std::uint32_t y, std::uint32_t width,
         std::uint32_t height, std::uint32_t format, std::uint32_t image_size,
-        std::uint32_t pixels);
+        std::uint32_t pixels, const Buffer* unpack_buffer = nullptr);
     void reset();
     void inherit_state(const GlesResourceStore& parent);
 
@@ -147,20 +148,22 @@ public:
         std::uint32_t name, std::uint32_t level, std::uint32_t internal_format,
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::uint32_t type, std::uint32_t pixels, const GlesPixelUnpack& unpack,
-        GlesClientBitmapProfile client_bitmap_profile);
+        GlesClientBitmapProfile client_bitmap_profile,
+        const Buffer* unpack_buffer = nullptr);
     [[nodiscard]] std::uint32_t allocate_texture_2d(std::uint32_t name,
         std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
         std::uint32_t height);
     [[nodiscard]] std::uint32_t upload_compressed_texture_2d(
         AddressSpace& memory, std::uint32_t name, std::uint32_t level,
         std::uint32_t internal_format, std::uint32_t width,
-        std::uint32_t height, std::uint32_t image_size, std::uint32_t pixels);
+        std::uint32_t height, std::uint32_t image_size, std::uint32_t pixels, const Buffer* unpack_buffer = nullptr);
     [[nodiscard]] std::uint32_t update_texture_2d(AddressSpace& memory,
         std::uint32_t name, std::uint32_t level, std::uint32_t x,
         std::uint32_t y, std::uint32_t width, std::uint32_t height,
         std::uint32_t format, std::uint32_t type, std::uint32_t pixels,
         const GlesPixelUnpack& unpack,
-        GlesClientBitmapProfile client_bitmap_profile);
+        GlesClientBitmapProfile client_bitmap_profile,
+        const Buffer* unpack_buffer = nullptr);
     [[nodiscard]] std::uint32_t set_texture_parameter(
         std::uint32_t name, std::uint32_t parameter, std::uint32_t value);
     [[nodiscard]] std::uint32_t import_surface_texture(AddressSpace& memory,
@@ -186,11 +189,13 @@ public:
         std::uint32_t name, std::uint32_t offset, std::uint32_t size,
         std::uint32_t data);
     [[nodiscard]] bool map_buffer(AddressSpace& memory, std::uint32_t name,
-        std::uint32_t address, std::uint32_t mapping_size);
+        std::uint32_t address, std::uint32_t mapping_size,
+        std::uint32_t offset, std::uint32_t length, std::uint32_t access);
     [[nodiscard]] bool unmap_buffer(AddressSpace& memory, std::uint32_t name);
 
     [[nodiscard]] Texture* texture(std::uint32_t name);
     [[nodiscard]] const Texture* texture(std::uint32_t name) const;
+    [[nodiscard]] Buffer* buffer(std::uint32_t name);
     [[nodiscard]] const Buffer* buffer(std::uint32_t name) const;
 
 private:

@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "graphics/gles_abi.hpp"
@@ -76,7 +77,26 @@ struct GlesDepthClear {
     std::optional<std::array<std::int32_t, 4>> scissor;
 };
 
+struct GlesStencilClear {
+    std::uint64_t generation { };
+    std::uint32_t value { }, mask { };
+    std::optional<std::array<std::int32_t, 4>> scissor;
+};
+
+// Software draws and framebuffer transfers share the attachment's storage.
+// The guest gate drains all pending writers before a transfer or fork.
+template<class T> struct GlesAttachmentPixels {
+    std::vector<T> pixels;
+    std::uint64_t generation { };
+
+    using Clear = std::conditional_t<std::is_same_v<T, float>, GlesDepthClear,
+        GlesStencilClear>;
+    void prepare(std::uint32_t width, std::uint32_t height,
+        const std::shared_ptr<const std::vector<Clear>>& clears);
+};
+
 struct GlesRasterDepth {
+    std::shared_ptr<GlesAttachmentPixels<float>> storage;
     std::shared_ptr<const void> attachment;
     std::shared_ptr<const std::vector<GlesDepthClear>> clears;
     float range_near { };
@@ -95,6 +115,8 @@ struct GlesFragmentState {
     std::array<float, 4> blend_color { };
     bool stencil_test { };
     std::shared_ptr<const void> stencil_identity;
+    std::shared_ptr<GlesAttachmentPixels<std::uint8_t>> stencil_storage;
+    std::shared_ptr<const std::vector<GlesStencilClear>> stencil_clears;
     std::uint64_t stencil_generation { };
     std::uint32_t stencil_clear { };
     std::uint32_t stencil_clear_mask { 0xffffffffU };

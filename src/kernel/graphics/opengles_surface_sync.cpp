@@ -71,11 +71,15 @@ bool OpenGlesHle::prepare_pixmap_surface(
                       symbol == "_glCopyTexSubImage2D";
     if (symbol != "_glClear" && symbol != "_glDrawArrays" &&
         symbol != "_glDrawElements" && !is_draw_texture(symbol) && !read &&
+        !es3_draw(symbol) && !es3_framebuffer_access(symbol) &&
         symbol != "_glFinish" && symbol != "_glFlush")
         return false;
     const auto* context = current_context(call);
     if (!context ||
-        (read ? context->read_framebuffer : context->bound_framebuffer))
+        (symbol == "_glBlitFramebuffer"
+                ? context->read_framebuffer && context->bound_framebuffer
+                : (read ? context->read_framebuffer
+                        : context->bound_framebuffer) != 0))
         return false;
     auto* state = current_pixmap_surface(call);
     if (!state)

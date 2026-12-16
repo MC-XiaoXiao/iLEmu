@@ -38,7 +38,8 @@ bool OpenGlesHle::prepare_texture_target(
                                 symbol == "_glCopyTexSubImage2D";
     if (!copy && !texture_access && symbol != "_glClear" &&
         symbol != "_glDrawArrays" && symbol != "_glDrawElements" &&
-        !is_draw_texture(symbol) &&
+        !is_draw_texture(symbol) && !es3_draw(symbol) &&
+        !es3_framebuffer_access(symbol) &&
         symbol != "_glResolveMultisampleFramebufferAPPLE")
         return false;
     if (symbol == "_glDrawArrays" || symbol == "_glDrawElements") {
@@ -79,9 +80,11 @@ bool OpenGlesHle::prepare_texture_target(
             }, dependency->sequence());
         return true;
     };
-    if (copy) {
-        const auto* source =
-            framebuffer_level(*context, context->read_framebuffer);
+    if (copy || symbol == "_glBlitFramebuffer") {
+        const auto* source = framebuffer_level(*context,
+            context->read_framebuffer,
+            context->framebuffer_state(context->read_framebuffer).read_buffer -
+                gles_abi::color_attachment0);
         const auto* pixmap =
             !context->read_framebuffer ? current_pixmap_surface(call) : nullptr;
         if ((source && await_access(source->host_surface)) ||
@@ -89,7 +92,7 @@ bool OpenGlesHle::prepare_texture_target(
                 await_access(
                     surface_store_->host_surface(*pixmap->backing_identifier))))
             return true;
-        if (!texture_access)
+        if (copy && !texture_access)
             return false;
     }
     std::uint32_t name = 0, image_level = 0;
@@ -119,8 +122,45 @@ bool OpenGlesHle::prepare_texture_target(
             context->framebuffers.find(context->bound_framebuffer);
         if (framebuffer == context->framebuffers.end())
             return false;
-        name = framebuffer->second.color_texture;
-        image_level = framebuffer->second.image_level();
+        const auto& fb = framebuffer->second;
+        const auto index =
+            symbol.starts_with("_glClearBuffer") ? call.argument(1) : 0U;
+        if (index >= fb.color_attachments.size())
+            return false;
+        const auto* selected = &fb.color_attachments[index];
+        if (es3_framebuffer_access(symbol) || symbol == "_glClear" ||
+            es3_draw(symbol) || symbol == "_glDrawArrays" ||
+            symbol == "_glDrawElements") {
+            // Visit every enabled destination. A capture restarts preparation
+            // after publishing the CPU shadow, including fork-shared targets.
+            for (auto i = 0U; i < fb.draw_buffers.size(); ++i) {
+                if (!fb.draw_buffers[i] ||
+                    (symbol.starts_with("_glClearBuffer") && i != index))
+                    continue;
+                const auto* image =
+                    framebuffer_level(*context, context->bound_framebuffer, i);
+                if (!image)
+                    continue;
+                const auto surface =
+                    image->surface_id
+                        ? surface_store_->host_surface(*image->surface_id)
+                        : image->host_surface;
+                if (await_access(surface))
+                    return true;
+                const auto& color = fb.color_attachments[i];
+                if (surface && !image->surface_id &&
+                    resources_.needs_texture_render_target(
+                        color.texture, color.image_level(), true) &&
+                    image->argb_generation !=
+                        std::max(surface->cpu_generation(),
+                            surface->gpu_generation())) {
+                    selected = &color;
+                    break;
+                }
+            }
+        }
+        name = selected->texture;
+        image_level = selected->image_level();
     }
     const auto* texture = resources_.texture(name);
     if (!texture)
@@ -245,8 +285,11 @@ void OpenGlesHle::await_texture_target(UserlandHleCall& call,
                     context->framebuffers.find(context->bound_framebuffer);
                 attached =
                     framebuffer != context->framebuffers.end() &&
-                    framebuffer->second.color_texture == pending->texture &&
-                    framebuffer->second.image_level() == pending->level;
+                    std::ranges::any_of(framebuffer->second.color_attachments,
+                        [&](const auto& color) {
+                            return color.texture == pending->texture &&
+                                   color.image_level() == pending->level;
+                        });
             }
             if (!attached || !pending->result->succeeded() ||
                 renderer_owner_ != pending->owner || !context ||

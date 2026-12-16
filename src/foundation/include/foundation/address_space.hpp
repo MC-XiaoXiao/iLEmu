@@ -444,6 +444,8 @@ public:
         std::span<const std::byte> initial_data);
     // Guest unmaps touching the range invalidate the lease. Copy data out
     // only while the lease still owns the range, then remove the mapping.
+    [[nodiscard]] bool read_mapping_lease(std::uint64_t token,
+        std::uint32_t offset, std::span<std::byte> data);
     bool unmap_mapping_lease(std::uint64_t mapping_lease_token,
         std::span<std::byte> data = { });
     // Observe the same range invalidation protocol without owning an unmap.

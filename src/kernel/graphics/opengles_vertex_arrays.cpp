@@ -11,7 +11,8 @@
 
 namespace ilemu {
 
-void OpenGlesHle::register_vertex_arrays(UserlandHleRegistry& registry)
+void OpenGlesHle::register_vertex_arrays(
+    UserlandHleRegistry& registry, const std::array<const char*, 4>& symbols)
 {
     const auto add = [&registry](std::string symbol,
                          UserlandHleRegistry::Handler handler) {
@@ -33,7 +34,7 @@ void OpenGlesHle::register_vertex_arrays(UserlandHleRegistry& registry)
         }
         return count;
     };
-    add("_glGenVertexArraysOES", [this, validate_range](UserlandHleCall& call) {
+    add(symbols[0], [this, validate_range](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -60,7 +61,7 @@ void OpenGlesHle::register_vertex_arrays(UserlandHleRegistry& registry)
             ++name;
         }
     });
-    add("_glBindVertexArrayOES", [this](UserlandHleCall& call) {
+    add(symbols[1], [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);
@@ -78,28 +79,27 @@ void OpenGlesHle::register_vertex_arrays(UserlandHleRegistry& registry)
         }
         context->bound_vertex_array = name;
     });
-    add("_glDeleteVertexArraysOES",
-        [this, validate_range](UserlandHleCall& call) {
-            auto* context = current_context(call);
-            if (context == nullptr) {
-                set_gl_error(call, gles_abi::invalid_operation);
+    add(symbols[2], [this, validate_range](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        if (context == nullptr) {
+            set_gl_error(call, gles_abi::invalid_operation);
+            return;
+        }
+        const auto count = validate_range(call);
+        const auto input = call.argument(1);
+        for (std::int32_t index = 0; index < count; ++index) {
+            const auto name = call.memory().read32(
+                input + static_cast<std::uint32_t>(index) * 4U);
+            if (!name) {
+                set_gl_error(call, gles_abi::invalid_value);
                 return;
             }
-            const auto count = validate_range(call);
-            const auto input = call.argument(1);
-            for (std::int32_t index = 0; index < count; ++index) {
-                const auto name = call.memory().read32(
-                    input + static_cast<std::uint32_t>(index) * 4U);
-                if (!name) {
-                    set_gl_error(call, gles_abi::invalid_value);
-                    return;
-                }
-                if (context->bound_vertex_array == *name)
-                    context->bound_vertex_array = 0;
-                context->vertex_array_objects.erase(*name);
-            }
-        });
-    add("_glIsVertexArrayOES", [this](UserlandHleCall& call) {
+            if (context->bound_vertex_array == *name)
+                context->bound_vertex_array = 0;
+            context->vertex_array_objects.erase(*name);
+        }
+    });
+    add(symbols[3], [this](UserlandHleCall& call) {
         const auto* context = current_context(call);
         if (context == nullptr) {
             set_gl_error(call, gles_abi::invalid_operation);

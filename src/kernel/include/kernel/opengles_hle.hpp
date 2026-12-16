@@ -87,6 +87,10 @@ private:
     struct ResourceLifetime { };
     using ResourceIdentity = std::shared_ptr<const ResourceLifetime>;
     struct StencilBufferState {
+        std::shared_ptr<GlesAttachmentPixels<std::uint8_t>> storage {
+            std::make_shared<GlesAttachmentPixels<std::uint8_t>>()
+        };
+        std::shared_ptr<std::vector<GlesStencilClear>> clears;
         ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
         std::uint64_t generation { };
         std::uint32_t clear { }, mask { 0xffU };
@@ -101,6 +105,9 @@ private:
         std::uint32_t width { }, height { };
         ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
         StencilBufferState stencil;
+        std::shared_ptr<GlesAttachmentPixels<float>> storage {
+            std::make_shared<GlesAttachmentPixels<float>>()
+        };
         std::shared_ptr<std::vector<GlesDepthClear>> clears;
         std::uint64_t clear_generation { };
     };
@@ -157,24 +164,26 @@ private:
         std::uint32_t gpu_priority { 1U };
         bool background_rendering { };
         struct FramebufferState {
-            std::uint32_t color_texture_target { };
-            std::uint32_t color_texture_level { }, color_texture_layer { };
-            [[nodiscard]] std::uint32_t image_level() const
-            {
-                if (color_renderbuffer)
-                    return 0;
-                const auto face =
-                    color_texture_target >= gles_abi::cube_positive_x &&
-                            color_texture_target <= gles_abi::cube_negative_z
-                        ? color_texture_target - gles_abi::cube_positive_x
-                        : color_texture_layer;
-                return color_texture_level + face * gles_abi::cube_face_stride;
-            }
-            std::uint32_t color_texture { };
-            std::uint32_t color_renderbuffer { };
             struct Attachment {
                 std::uint32_t texture { }, target { }, level { }, layer { };
+                std::uint32_t renderbuffer { };
+                [[nodiscard]] std::uint32_t image_level() const
+                {
+                    const auto face = target >= gles_abi::cube_positive_x &&
+                                              target <= gles_abi::cube_negative_z
+                                          ? target - gles_abi::cube_positive_x
+                                          : layer;
+                    return level + face * gles_abi::cube_face_stride;
+                }
+                bool operator==(const Attachment&) const = default;
             };
+            std::array<Attachment, gles_abi::draw_buffer_count> color_attachments { };
+            std::array<std::uint32_t, gles_abi::draw_buffer_count> draw_buffers {
+                gles_abi::color_attachment0
+            };
+            std::uint32_t read_buffer { gles_abi::color_attachment0 };
+            std::uint32_t apple_parameter { 0x8a7aU };
+            void attach(std::uint32_t slot, Attachment image);
             Attachment depth_texture, stencil_texture;
             std::uint32_t depth_renderbuffer { };
             std::uint32_t stencil_renderbuffer { };
@@ -202,6 +211,8 @@ private:
             std::uint32_t buffer { };
             bool normalized { };
             bool enabled { };
+            bool integer { };
+            std::uint32_t divisor { };
         };
         struct VertexArrayState {
             std::uint32_t bound_element_array_buffer { };
@@ -266,6 +277,16 @@ private:
         };
         std::uint32_t bound_array_buffer { };
         std::map<std::uint32_t, std::uint32_t> additional_buffers;
+        [[nodiscard]] std::uint32_t additional_binding(std::uint32_t target) const
+        {
+            const auto it = additional_buffers.find(target);
+            return it == additional_buffers.end() ? 0U : it->second;
+        }
+        struct IndexedBinding {
+            std::uint32_t buffer { }, offset { }, size { };
+        };
+        std::array<IndexedBinding, gles_abi::uniform_bindings> uniform_buffers { };
+        std::array<IndexedBinding, gles_abi::feedback_bindings> feedback_buffers { };
         std::uint32_t bound_vertex_array { };
         std::uint32_t next_vertex_array { 1 };
         VertexArrayState default_vertex_array;
@@ -285,6 +306,19 @@ private:
             std::array<std::int32_t, 4> box) const;
         std::uint32_t bound_renderbuffer { };
         std::map<std::uint32_t, FramebufferState> framebuffers;
+        FramebufferState default_framebuffer = [] {
+            FramebufferState result;
+            result.draw_buffers[0] = result.read_buffer = gles_abi::back;
+            return result;
+        }();
+        FramebufferState& framebuffer_state(std::uint32_t name)
+        {
+            return name ? framebuffers.at(name) : default_framebuffer;
+        }
+        const FramebufferState& framebuffer_state(std::uint32_t name) const
+        {
+            return name ? framebuffers.at(name) : default_framebuffer;
+        }
         struct Sharegroup {
             std::uint32_t object { };
             std::map<std::uint32_t, RenderbufferState> renderbuffers;
@@ -394,6 +428,12 @@ private:
                 values.fill({ 0.0F, 0.0F, 0.0F, 1.0F });
                 return values;
             }();
+        struct IntegerAttribute {
+            std::array<std::uint32_t, 4> words { 0, 0, 0, 1 };
+            bool integer { }, unsigned_int { };
+        };
+        std::array<IntegerAttribute, gles_abi::maximum_vertex_attributes>
+            current_integers { };
         std::uint32_t current_program { };
         GlesAlphaTest alpha_test;
     };
@@ -658,13 +698,19 @@ private:
         return framebuffer_level(context, context.bound_framebuffer);
     }
     [[nodiscard]] const GlesResourceStore::TextureLevel* framebuffer_level(
-        const ContextState& context, std::uint32_t name) const;
+        const ContextState& context, std::uint32_t name,
+        std::uint32_t color_index = 0) const;
+    [[nodiscard]] bool framebuffer_complete(const ContextState& context,
+        std::uint32_t name) const;
     void resolve_multisample(UserlandHleCall& call);
     [[nodiscard]] DepthBufferState* current_depth_buffer(
-        UserlandHleCall& call, ContextState& context);
+        UserlandHleCall& call, ContextState& context, bool read = false);
     [[nodiscard]] StencilBufferState* current_stencil_buffer(
-        UserlandHleCall& call, ContextState& context);
-    void record_depth_clear(DepthBufferState& depth, const ContextState& context);
+        UserlandHleCall& call, ContextState& context, bool read = false);
+    static void record_stencil_clear(StencilBufferState& stencil,
+        std::uint32_t value, std::uint32_t mask,
+        std::optional<std::array<std::int32_t, 4>> scissor);
+    void record_depth_clear(DepthBufferState& depth, const ContextState& context, float value);
     [[nodiscard]] std::uint32_t ensure_renderbuffer_storage(
         ContextState& context, std::uint32_t name, std::uint32_t width,
         std::uint32_t height, std::uint32_t internal_format,
@@ -681,7 +727,8 @@ private:
         UserlandHleRegistry::Handler handler);
     [[nodiscard]] std::optional<RenderTargetBinding> resolve_render_target(
         UserlandHleCall& call, ContextState& context, bool writable = false,
-        std::optional<std::uint32_t> framebuffer_name = std::nullopt);
+        std::optional<std::uint32_t> framebuffer_name = std::nullopt,
+        std::uint32_t color_index = 0);
     [[nodiscard]] GlesRenderTargetKey render_target_key(
         std::uint32_t surface) const;
     void release_renderer_resources();
@@ -798,8 +845,18 @@ private:
     texture_image(
         UserlandHleCall& call, ContextState& context, std::int32_t level);
     [[nodiscard]] std::optional<std::uint32_t> buffer_binding(
-        UserlandHleCall& call);
+        UserlandHleCall& call, std::size_t argument = 0);
     void map_buffer(UserlandHleCall& call);
+    void get_vertex_attribute(UserlandHleCall& call);
+    void renderbuffer_storage(UserlandHleCall& call);
+    void clear_buffer(UserlandHleCall& call);
+    void blit_framebuffer(UserlandHleCall& call);
+    void write_framebuffer_colors(UserlandHleCall& call,
+        std::optional<std::uint32_t> slot, std::optional<std::uint32_t> clear);
+    void clear_depth_stencil(UserlandHleCall& call, ContextState& context,
+        std::uint32_t mask, float depth, std::uint32_t stencil);
+    static bool es3_draw(std::string_view symbol);
+    static bool es3_framebuffer_access(std::string_view symbol);
     struct ReadPixelsOutput;
     [[nodiscard]] std::shared_ptr<ReadPixelsOutput> capture_read_pixels_output(
         UserlandHleCall& call);
@@ -839,11 +896,13 @@ private:
     void register_eagl(UserlandHleRegistry& registry);
     void register_egl(UserlandHleRegistry& registry);
     void register_gles(UserlandHleRegistry& registry);
-    void register_vertex_arrays(UserlandHleRegistry& registry);
+    void register_vertex_arrays(UserlandHleRegistry& registry,
+        const std::array<const char*, 4>& symbols);
     void register_framebuffers(UserlandHleRegistry& registry);
     void register_programmable_gles(UserlandHleRegistry& registry);
     void register_queries(UserlandHleRegistry& registry);
     void register_es2_extra(UserlandHleRegistry& registry);
+    void register_es3_core(UserlandHleRegistry& registry);
     void register_program_queries(UserlandHleRegistry& registry);
     [[nodiscard]] std::optional<std::uint32_t> program_integer_limit(
         std::uint32_t parameter) const;
