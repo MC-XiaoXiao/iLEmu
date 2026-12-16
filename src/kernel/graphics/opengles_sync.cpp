@@ -146,6 +146,7 @@ void OpenGlesHle::enter_graphics_call(
         call.resume_original_persistently();
         return;
     }
+    drain_guest_frontend(call);
     if (call.symbol() == "_glReadPixels") {
         std::shared_ptr<ReadPixelsOutput> output;
         try {
@@ -162,7 +163,12 @@ void OpenGlesHle::enter_graphics_call(
     }
     // A context switch, draw, resource access or query always traps. The
     // registered setters only update CPU-side state between those stops.
-    if (!call.has_pending_completion() && !sync_lease_ &&
+    // A runner batch and the ARM queue have independent cursors. Mixing
+    // them would reorder interleaved setters when the next call drains both.
+    // A temporary context switch keeps the mapping. Permanent disarm
+    // releases it after draining the owner and clearing the guest header.
+    if ((!guest_ || !guest_->mapping.valid()) &&
+        !call.has_pending_completion() && !sync_lease_ &&
         renderer_lifetime_->active() && !dispatch_hle_->uses_context_first_dispatch())
         call.allow_register_calls();
 }
@@ -252,7 +258,7 @@ bool OpenGlesHle::graphics_call_ready(
     // lifecycle boundary, or the issuing thread's error observation. In
     // particular this releases our temporary owner before COW allocation.
     const auto symbol = call.symbol();
-    if (pending_frame_draws_.front()) {
+    if (!pending_frame_draws_.empty()) {
         const auto indexed_draw = symbol == "_glDrawElements";
         if (indexed_draw || symbol == "_glDrawArrays") {
             if (const auto predecessor = frame_draw_predecessor(call)) {
@@ -551,6 +557,12 @@ void OpenGlesHle::flush_surface_async(UserlandHleCall& call,
         *state.backing_identifier);
     if (!lifetime) {
         finish(call, false);
+        return;
+    }
+    // A successful compositor submit drains the same Vulkan command stream.
+    // Only the idle executor can certify that no later work intervened.
+    if (GlesCopyAssist::compositor_covers_flush(*renderer_)) {
+        finish(call, true);
         return;
     }
     submit_renderer_async(call, key, false,

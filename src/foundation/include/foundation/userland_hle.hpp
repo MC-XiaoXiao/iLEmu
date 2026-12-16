@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -335,6 +336,7 @@ public:
     [[nodiscard]] bool dispatch(Cpu& cpu, std::uint32_t process_id,
         std::uint32_t svc_immediate, execution::RegisterCallBatch** calls = nullptr);
     void replay_register_calls(Cpu& cpu, std::uint32_t process_id, unsigned count);
+    [[nodiscard]] bool has_deferred_guest_calls() const { return !deferred_guest_calls_.empty(); }
 
     [[nodiscard]] std::uint32_t intern_string(std::string_view value);
     [[nodiscard]] std::uint32_t allocate_data(
@@ -632,7 +634,16 @@ private:
         callable_aliases_;
     std::map<std::string, std::uint32_t, std::less<>> installed_symbols_;
     std::map<std::string, bool, std::less<>> installed_symbol_thumb_;
+    struct ImageSuffixHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view suffix) const noexcept
+        {
+            return std::hash<std::string_view> {}(suffix);
+        }
+    };
     std::set<std::string, std::less<>> loaded_images_;
+    mutable std::unordered_map<std::string, bool, ImageSuffixHash, std::equal_to<>>
+        image_loaded_cache_;
     std::map<std::string, std::uint32_t, std::less<>> interned_strings_;
     std::uint32_t string_page_ { };
     std::uint32_t string_cursor_ { };

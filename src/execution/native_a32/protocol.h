@@ -16,6 +16,9 @@
  * peers must stay on the version-independent stream transport. */
 #define ILEMU_A32_EXCHANGE_ENV "ILEMU_A32_FRAME_EXCHANGE_V2"
 #define ILEMU_A32_REPLY_PIPE_ENV "ILEMU_A32_REPLY_PIPE"
+/* Only clients accepting both HELLO sizes pass this spawn option. */
+#define ILEMU_A32_HELLO_V2_ENV "ILEMU_A32_HELLO_V2"
+#define ILEMU_A32_MAX_READ_AHEAD 8U
 #define ILEMU_A32_ALIAS_MAP_FD 0
 #define ILEMU_A32_ALIAS_MIN_ADDRESS UINT32_C(0x10000)
 #define ILEMU_A32_PAGE_SIZE UINT32_C(4096)
@@ -24,12 +27,17 @@
 #define ILEMU_A32_SLOT_BYTES (3U * ILEMU_A32_PAGE_SIZE / 2U)
 #define ILEMU_A32_MAX_HOST_LOADS 8U
 #define ILEMU_A32_CANONICAL_SLOTS UINT32_C(128)
+#define ILEMU_A32_MAX_CANONICAL_RANGE UINT32_C(16)
 #define ILEMU_A32_CANONICAL_BYTES (ILEMU_A32_CANONICAL_SLOTS * ILEMU_A32_PAGE_SIZE)
 #define ILEMU_A32_MAX_RANGE UINT32_C(1048576)
+#define ILEMU_A32_MAX_THREADS 4U
+#define ILEMU_A32_MAX_THREAD_SLOTS 576U
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
 #define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
-#define ILEMU_A32_MAX_SVC_COPYOUTS UINT32_C(32)
+#define ILEMU_A32_MAX_SVC_COMPLETIONS UINT32_C(32)
+#define ILEMU_A32_MAX_COPYOUT_COMPLETIONS UINT32_C(256)
+#define ILEMU_A32_MAX_SVC_RESULTS UINT32_C(5)
 #define ILEMU_A32_MAX_INLINE_PAGES UINT32_C(8)
 #define ILEMU_A32_MAX_INLINE_PAGES_V2 UINT32_C(32)
 
@@ -58,6 +66,15 @@ enum {
     ILEMU_A32_BEGIN_EXCHANGE = 24,
     ILEMU_A32_RUN_SVC_COPYOUT = 25,
     ILEMU_A32_RUN_REGISTER_CALLS = 26,
+    ILEMU_A32_RUN_THREADS = 27,
+    ILEMU_A32_RUN_SLOTS = 28,
+    ILEMU_A32_RUN_SVC_RESULTS = 29,
+    ILEMU_A32_RUN_SVC_SAMPLE = 30,
+    ILEMU_A32_RUN_SVC_CLOCK = 31,
+    ILEMU_A32_MAP_CANONICAL_RANGE = 32,
+    ILEMU_A32_RUN_SVC_COPYOUT_EXTENDED = 33,
+    ILEMU_A32_RUN_AFTER_CANONICAL = 34,
+    ILEMU_A32_MAP_DATA = 35, /* Range followed by size bytes, one atomic receipt. */
 };
 
 enum {
@@ -96,6 +113,15 @@ enum {
     ILEMU_A32_CAP_RUN_SVC_COPYOUT = 1048576,
     ILEMU_A32_CAP_TRACKED_WRITE_GUARD = 2097152,
     ILEMU_A32_CAP_RUN_REGISTER_CALLS = 4194304,
+    ILEMU_A32_CAP_RUN_THREADS = 8388608,
+    ILEMU_A32_CAP_THREAD_SLOTS = 1U << 24,
+    ILEMU_A32_CAP_RUN_SVC_RESULTS = 1U << 25,
+    ILEMU_A32_CAP_RUN_SVC_SAMPLE = 1U << 26,
+    ILEMU_A32_CAP_RUN_MACH_SAMPLE = 1U << 27,
+    ILEMU_A32_CAP_RUN_SVC_CLOCK = 1U << 28,
+    ILEMU_A32_CAP_CANONICAL_RANGE = 1U << 29,
+    ILEMU_A32_CAP_RUN_SVC_COPYOUT_EXTENDED = 1U << 30,
+    ILEMU_A32_CAP_RUN_AFTER_CANONICAL = 1U << 31,
 };
 
 enum {
@@ -147,6 +173,13 @@ typedef struct {
     uint32_t capabilities;
 } IlemuA32Hello;
 
+typedef struct {
+    IlemuA32Hello hello;
+    uint32_t extensions;
+} IlemuA32HelloV2;
+
+enum { ILEMU_A32_EXT_MAP_DATA = 1 }; /* MAP_DATA and REPAIR_MAP_RANGE */
+
 /* Address and size are page-aligned. PUSH appends size bytes to the request.
  * PULL returns size bytes in the reply. MAP and PROTECT use protection bits.
  * READ | WRITE_GUARD maps an authorized private writable page read-only
@@ -179,6 +212,19 @@ typedef struct {
     uint32_t reserved;
 } IlemuA32RunRequest;
 
+/* RUN_THREADS executes 2..MAX_THREADS consecutive RunRequests in the
+ * same address space. The reserved word is 0 (normal) or 1 (background).
+ * A success reply contains one RunResult per request, in order, followed
+ * by a single journal of at most MAX_DIRTY_PAGES promoted addresses.
+ * All threads have stopped before the reply. ENOTSUP means none ran.
+ *
+ * With CAP_THREAD_SLOTS, RUN_SLOTS accepts 2..MAX_THREAD_SLOTS distinct
+ * slots and returns the same ordered results and shared journal. Its
+ * reserved word and that of every single-context RUN (including repairs)
+ * encode (slot << 1) | background. Slot zero is the runner leader.
+ * Without the capability, single-context RUNs keep reserved zero.
+ * EAGAIN on RUN_SLOTS means no thread ran and a later group may retry. */
+
 /* RUN_AFTER_REPAIR contains this prefix, an ordinary guarded/inline RUN
  * body and, for MAP_DATA, one page of bytes. An error with the outer opcode
  * means the repair left no changes and no RUN began. A reply with the inner
@@ -188,6 +234,8 @@ enum {
     ILEMU_A32_REPAIR_MAP_ZERO = 1,
     ILEMU_A32_REPAIR_MAP_DATA = 2,
     ILEMU_A32_REPAIR_PROTECT = 3,
+    /* Append a uint32_t page count after the prefix, then RUN and 2..8 pages. */
+    ILEMU_A32_REPAIR_MAP_RANGE = 4,
 };
 
 typedef struct {
@@ -204,15 +252,23 @@ typedef struct {
     uint32_t token;
 } IlemuA32DataAlias;
 
-/* One fixed RW/NX page from a sealed canonical arena. Transfer its FD and
+/* Fixed RW/NX pages from a sealed canonical arena. Transfer its FD and
  * matching nonzero token before the command. Only UNMAP or image retirement
- * ends this mapping. Slot allocation and lifetime belong to the parent. */
+ * ends this mapping. Slot allocation and lifetime belong to the parent.
+ * RANGE grants the same access to every slot in one contiguous run. */
 typedef struct {
     uint32_t base;
     uint32_t token;
     uint32_t byte_offset;
-    uint32_t reserved;
+    uint32_t page_count; /* Zero for legacy MAP_CANONICAL_PAGE. */
 } IlemuA32CanonicalPage;
+
+/* Same inner RUN and applied/error convention as RUN_AFTER_REPAIR.
+ * Receive and close the transient range FD before replying or entering. */
+typedef struct {
+    uint32_t run_opcode;
+    IlemuA32CanonicalPage mapping;
+} IlemuA32CanonicalRun;
 
 /* INSTALL uses a denied, page-aligned low guest base followed by exactly
  * one page of bytes. REVOKE uses only the base. Neither maps a guest VMA. */
@@ -244,6 +300,12 @@ typedef struct {
     IlemuA32RunRequest run;
     uint32_t previous_pages[ILEMU_A32_MAX_INLINE_PAGES_V2];
 } IlemuA32InlineBatchRequestV2;
+
+/* Two little-endian nanosecond counters, on a word-aligned wire boundary. */
+typedef struct {
+    uint32_t host[2];
+    uint32_t value[2];
+} IlemuA32ClockOrigin;
 
 typedef struct {
     uint32_t address;
@@ -278,6 +340,22 @@ typedef struct {
  * r0 = 0 and clear carry. The RUN_GUARDED reply appends a uint32_t count
  * after the promoted addresses. No offer survives this RUN.
  *
+ * RUN_SVC_RESULTS appends MAX_SVC_RESULTS pairs of uint32_t r12 and
+ * result. On an exact SVC #0x80 and nonzero matching r12, return the
+ * result in r0, zero r1, clear carry. Same reply and lifetime as COPYOUT.
+ * RUN_SVC_SAMPLE extends RESULTS with one more nonzero r12. Each match
+ * requires a fresh r0:r1 pair from the owner via the frame exchange.
+ * A negative sampled r12 requires CAP_RUN_MACH_SAMPLE and preserves
+ * carry. Other sampled calls clear carry as for fixed results.
+ * RUN_SVC_CLOCK appends an IlemuA32ClockOrigin to SAMPLE. Only r12=-3
+ * (nanoseconds) or 116 (seconds, microseconds) may use the local 1:1
+ * monotonic clock. Each sample adds max(0, now - host) to value with
+ * saturation. An unavailable sample returns to ordinary dispatch.
+ * The optional sampling window ends with this RUN and cannot be used
+ * in a repair or a group. All forms stop at MAX_SVC_COMPLETIONS
+ * except RUN_SVC_COPYOUT_EXTENDED, which uses the same wire format as
+ * RUN_SVC_COPYOUT but allows MAX_COPYOUT_COMPLETIONS.
+ *
  * RUN_INLINE uses IlemuA32InlineRunRequest and the same result layout. A
  * successful SVC or TIMEOUT may append one IlemuA32InlineDirtyPage after the
  * promoted addresses. Its size exceeds the largest address-only trailer.
@@ -309,6 +387,10 @@ ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32State) == 336, "wire state size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunRepair) == 16, "wire run repair size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunRequest) == 344, "wire run request size");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32RunResult) == 360, "wire run result size");
+ILEMU_A32_STATIC_ASSERT(ILEMU_A32_MAX_THREAD_SLOTS * sizeof(IlemuA32RunRequest) <= ILEMU_A32_MAX_RANGE &&
+                        ILEMU_A32_MAX_THREAD_SLOTS * sizeof(IlemuA32RunResult) +
+                        ILEMU_A32_MAX_DIRTY_PAGES * sizeof(uint32_t) <= ILEMU_A32_MAX_RANGE,
+                        "thread group fits runner transfer buffer");
 ILEMU_A32_STATIC_ASSERT(sizeof(IlemuA32InlineRunRequest) == 352, "wire inline run request size");
 ILEMU_A32_STATIC_ASSERT(offsetof(IlemuA32InlineBatchRequest, previous_pages) == sizeof(IlemuA32RunRequest),
                         "wire inline batch addresses");

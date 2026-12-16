@@ -24,11 +24,13 @@
 #include <vector>
 #include "foundation/task_vm_events.hpp"
 #include "execution/exclusive_memory.hpp"
+#include "execution/native_memory.hpp"
 #include <tsl/robin_map.h>
 #include <tsl/robin_set.h>
 
 #include "foundation/file_page_cache.hpp"
 #include "foundation/file_read_ahead.hpp"
+#include "foundation/firmware_routine.hpp"
 #include "foundation/guest_memory_gate.hpp"
 #include "foundation/jit_page_table.hpp"
 #include "foundation/memory_permission.hpp"
@@ -39,11 +41,6 @@
 
 namespace ilemu {
 class NativeCanonicalArena;
-namespace execution {
-class NativeMemoryLease;
-class NativeMemorySession;
-class NativeSoftwareAssistLease;
-}
 class FilePageTransform;
 
 class HostFilePager;
@@ -107,6 +104,10 @@ public:
 
     // The native runner checks this fixed image address on session startup.
     void set_native_image_probe_address(std::uint32_t address);
+    // Strengthen the verified ARMv6 unlock store in the runner's RX copy.
+    // The firmware, checked reads and the software CPU keep the original STR.
+    void set_native_release_store(std::uint32_t entry,
+        const FirmwareRoutine& routine, std::uint32_t offset);
     // A task with a potentially writable alias takes a serial native lease.
     [[nodiscard]] bool native_has_writable_aliases() const noexcept
     {
@@ -739,6 +740,8 @@ private:
         std::size_t size, MemoryPermission access) const;
     [[nodiscard]] bool direct_private_data_range_locked(std::uint32_t address,
         std::size_t size, MemoryPermission access) const;
+    [[nodiscard]] bool try_write_leased_locked(
+        std::uint32_t address, std::span<const std::byte> bytes);
     [[nodiscard]] bool try_direct_preceding_store_locked(
         const CopyInOperation& store);
     [[nodiscard]] bool range_accessible_locked(
@@ -817,13 +820,7 @@ private:
     void note_canonical_range_change_locked(std::uint32_t first, std::uint64_t end) const noexcept;
     void invalidate_canonical_validation_locked() const noexcept;
     void advance_canonical_epoch_locked() const noexcept;
-    static constexpr std::size_t canonical_dirty_words = 8;
-    static std::uint32_t canonical_dirty_group(std::uint32_t base) noexcept
-    {
-        const auto page = base / page_size;
-        return (page ^ (page >> 9U) ^ (page >> 18U)) & (canonical_dirty_words * 64U - 1U);
-    }
-    void mark_canonical_dirty_group_locked(std::uint32_t base) const noexcept;
+    void mark_canonical_dirty_locked(std::uint32_t base) const noexcept;
     void note_native_page_change_locked(std::uint32_t base) noexcept;
     void note_native_range_change_locked(std::uint32_t first, std::uint64_t end) noexcept;
     void invalidate_native_mirrors_locked() const noexcept;
@@ -955,16 +952,23 @@ private:
     NativeTrackedPages<page_size> native_canonical_tracked_pages_;
     // Physical reservation lookup can publish under a shared memory lock.
     mutable std::atomic<std::uint64_t> native_canonical_epoch_ { 1 };
-    mutable std::array<std::atomic<std::uint64_t>, canonical_dirty_words>
-        native_canonical_dirty_groups_ {};
+    mutable std::array<std::uint32_t, 128> native_canonical_changes_ {};
+    mutable std::atomic<unsigned> native_canonical_change_count_ {};
     mutable std::atomic<bool> native_canonical_dirty_all_ { true };
     std::uint64_t native_canonical_checked_epoch_ {};
     std::optional<std::uint32_t> native_image_probe_address_;
+    struct NativeReleaseStore {
+        std::uint32_t entry;
+        std::uint32_t offset;
+        FirmwareRoutine routine;
+    };
+    std::optional<NativeReleaseStore> native_release_store_;
     bool native_exec_after_worker_ = false;
     bool native_layout_staging_exec_ = false;
     std::atomic<bool> native_has_writable_aliases_ { };
     std::unique_ptr<execution::NativeMemorySession> native_memory_session_;
-    std::array<std::shared_ptr<NativeCanonicalArena>, 6> native_canonical_arenas_;
+    std::array<std::shared_ptr<NativeCanonicalArena>,
+        execution::native_canonical_arena_count> native_canonical_arenas_;
     // Only in-place changes of FileMapping::needs_copy can change a file
     // interval's canonical eligibility without replacing its resident page.
     std::uint64_t native_file_copy_revision_ = 1;

@@ -36,10 +36,16 @@ HostFileMappingPreparer::prepare(
     if (admitted_->load(std::memory_order_acquire) >= maximum_pending_mappings)
         return std::nullopt;
     auto admission = std::make_shared<Admission>(admitted_);
+    // An open vnode with a cached identity only needs the final fstat and
+    // backing registration. Pages remain demand-faulted. Keep cold hashes
+    // and path-only preparations on their respective worker lanes.
+    const bool defer_completion = source_descriptor < 0;
     auto preparation = FileMappingPreparation::begin(
-        std::move(cache), path, file_offset, size, source_descriptor, true);
+        std::move(cache), path, file_offset, size, source_descriptor, defer_completion);
     if (preparation) {
         preparation->retain_admission(admission);
+        if (preparation->ready())
+            return preparation;
         auto& worker =
             preparation->requires_identity() ? identity_worker_ : worker_;
         const auto task = worker.submit(HostWorkKind::Maintenance, std::nullopt,

@@ -837,10 +837,14 @@ GlesResourceStore GlesResourceStore::snapshot_textures(
             if (native && image.host_surface &&
                 image.host_surface->gpu_generation() >
                     image.host_surface->cpu_generation()) {
-                auto cloned = image;
-                cloned.set_pixels({ });
-                cloned.argb_generation = 0;
-                copied.levels.emplace(level, std::move(cloned));
+                const auto entry = copied.levels.try_emplace(level, image.width,
+                    image.height, image.internal_format,
+                    std::vector<std::uint32_t> { }, image.surface_id,
+                    image.revision, image.host_surface, image.host_generation);
+                auto& cloned = entry.first->second;
+                cloned.render_target_inverted_vertical =
+                    image.render_target_inverted_vertical;
+                cloned.native_lifetime = image.native_lifetime;
                 continue;
             }
             auto& cloned = copied.levels.emplace(level, image).first->second;
@@ -1033,7 +1037,8 @@ std::uint32_t GlesResourceStore::refresh_surface_texture(
         return gles_abi::invalid_operation;
     const auto render_target_inverted_vertical =
         level->second.render_target_inverted_vertical;
-    const auto host_surface = surfaces.host_surface(*level->second.surface_id);
+    const auto [host_surface, client_written] =
+        surfaces.texture_source(*level->second.surface_id);
     if (host_surface &&
         host_surface->gpu_generation() > host_surface->cpu_generation()) {
         const auto generation = host_surface->gpu_generation();
@@ -1056,10 +1061,10 @@ std::uint32_t GlesResourceStore::refresh_surface_texture(
         level->second = std::move(refreshed);
         return gles_abi::no_error;
     }
-    // Packed video buffers can be rewritten through another task's shared
-    // mapping without a host-side generation bump. Compare the guest pixels
-    // via SurfaceStore before reusing a cached texture revision.
-    if (!surface_is_yuv422(backing->pixel_format) && host_surface &&
+    // Client images and packed video may change without a host generation
+    // bump. Video also permits untracked writes through another mapping.
+    if (!client_written && !surface_is_yuv422(backing->pixel_format) &&
+        host_surface &&
         level->second.host_surface == host_surface &&
         level->second.host_generation == host_surface->cpu_generation() &&
         level->second.width == backing->width &&

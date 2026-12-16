@@ -8,6 +8,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/vfs/vfs_syscalls.c
 
 #include "kernel/kernel.hpp"
+#include "foundation/open_path_cache.hpp"
 #include "filesystem/fsevent_info.hpp"
 #include "filesystem/hfs_path_configuration.hpp"
 #include "filesystem/mounted_volume.hpp"
@@ -175,8 +176,10 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
     auto& registers = cpu.registers();
     // App containers inherit mobile's global preferences until they create
     // their own plist. Never redirect a mutating lookup to the shared file.
-    const auto resolve_read_path = [&](const std::string& path, bool follow = true) {
-        const auto host = resolve_guest_path(cpu, path, follow);
+    const auto resolve_read_path = [&](const std::string& path, bool follow = true,
+                                       bool ordinary = false) {
+        const auto host = ordinary ? resolve_read_only_open(rootfs_, path)
+                                   : resolve_guest_path(cpu, path, follow);
         if (!host.native().ends_with("/Library/Preferences/.GlobalPreferences.plist"))
             return host;
         const auto container = host.parent_path().parent_path().parent_path();
@@ -487,10 +490,13 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             bsd_error(cpu, 2); // ENOENT
             return;
         }
+        const auto ordinary = number == 5U && flags == 0U &&
+            path->front() == '/' && !path->starts_with("/dev/") &&
+            !path->ends_with("/..namedfork/rsrc");
         const auto read_only = (flags & (darwin::open_flag::access_mode |
             darwin::open_flag::create | darwin::open_flag::truncate)) ==
             darwin::open_flag::read_only;
-        const auto host = read_only ? resolve_read_path(*path)
+        const auto host = read_only ? resolve_read_path(*path, true, ordinary)
                                     : resolve_guest_path(cpu, *path);
         std::shared_ptr<bsd::baseband_device::OpenDescription>
             baseband_description;
@@ -667,7 +673,6 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         std::error_code error;
-        bool exists = false;
         bool created = false;
         bool truncated = false;
         const auto previous_metadata = hfs_volumes_.quotas.active(
@@ -675,7 +680,11 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             ? query_hfs_metadata(host, true, false) : std::nullopt;
         {
             std::lock_guard filesystem_lock { shared_state_->filesystem_mutex };
-            exists = std::filesystem::exists(host, error);
+            auto status = std::filesystem::status(host, error);
+            const auto exists = std::filesystem::exists(status);
+            // Match exists(path, error) for a known not_found status.
+            if (std::filesystem::status_known(status))
+                error.clear();
             if (error && error != std::errc::no_such_file_or_directory) {
                 bsd_error(cpu, error == std::errc::permission_denied
                                    ? darwin::error::permission_denied
@@ -712,7 +721,6 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                     bsd_error(cpu, darwin::error::io);
                     return;
                 }
-                exists = true;
                 created = true;
                 static_cast<void>(
                     shared_state_->guest_file_generation_registry->publish(
@@ -720,7 +728,8 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
                 output_.write("[vfs] create " + *path + " mode=" +
                               std::to_string(mode & 07777U) + "\n");
             }
-            const auto status = std::filesystem::status(host, error);
+            if (created)
+                status = std::filesystem::status(host, error);
             if (error || (!std::filesystem::is_regular_file(status) &&
                              !std::filesystem::is_directory(status))) {
                 bsd_error(cpu, error == std::errc::permission_denied
@@ -1247,6 +1256,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         shared_state_->mounts.erase(found);
+        invalidate_open_paths();
         bsd_success(cpu, 0);
         return;
     }
@@ -1283,6 +1293,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             shared_state_->mounts.push_back(entry);
         else
             *existing = entry;
+        invalidate_open_paths();
         output_.write(
             "[vfs] mount " + *type + " " + source + " on " + *path + "\n");
         bsd_success(cpu, 0);

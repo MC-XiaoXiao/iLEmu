@@ -88,6 +88,7 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/guest_eagl_window.cpp
     graphics/mbx2d_hle.cpp
     graphics/mbx_guest.cpp
+    graphics/gles_guest.cpp
     graphics/mbx3d_quad_hle.cpp
     graphics/mbx_client_surface.cpp
     graphics/mbx_cpu_draw.cpp
@@ -143,6 +144,7 @@ if(ANDROID)
     ilemu_embed_arm_guest(ilemu_kernel hid_acceleration.S)
     ilemu_embed_arm_guest(ilemu_kernel hid_call_and_release.S)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/mbx_guest.S)
+    ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/gles_guest.S)
     ilemu_embed_arm_guest(ilemu_kernel_graphics graphics/surface_properties.S)
     target_include_directories(ilemu_kernel_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 endif()

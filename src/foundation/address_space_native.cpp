@@ -15,9 +15,52 @@
 #include <utility>
 #include <variant>
 
+#if defined(__ANDROID__)
+#include <pthread.h>
+#include <system_error>
+#endif
+
 namespace ilemu {
 namespace {
-std::shared_mutex native_execution_admission;
+#if defined(__ANDROID__)
+// libc++ broadcasts on every exclusive unlock. Bionic's rwlock skips
+// the wake syscall when there are no waiters. Keep writer preference so
+// alias-capable tasks cannot starve behind arriving private readers.
+class AdmissionMutex {
+public:
+    AdmissionMutex()
+    {
+        pthread_rwlockattr_t attributes;
+        check(pthread_rwlockattr_init(&attributes));
+        int error = pthread_rwlockattr_setkind_np(&attributes,
+            PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+        if (!error)
+            error = pthread_rwlock_init(&lock_, &attributes);
+        pthread_rwlockattr_destroy(&attributes);
+        check(error);
+    }
+    ~AdmissionMutex() { pthread_rwlock_destroy(&lock_); }
+    AdmissionMutex(const AdmissionMutex&) = delete;
+    AdmissionMutex& operator=(const AdmissionMutex&) = delete;
+
+    void lock() { check(pthread_rwlock_wrlock(&lock_)); }
+    void lock_shared() { check(pthread_rwlock_rdlock(&lock_)); }
+    void unlock() noexcept { pthread_rwlock_unlock(&lock_); }
+    void unlock_shared() noexcept { unlock(); }
+
+private:
+    static void check(int error)
+    {
+        if (error)
+            throw std::system_error(error, std::generic_category(), "native memory admission");
+    }
+    pthread_rwlock_t lock_;
+};
+#else
+using AdmissionMutex = std::shared_mutex;
+#endif
+
+AdmissionMutex native_execution_admission;
 
 class NativeAdmission {
 public:
@@ -27,15 +70,15 @@ public:
         // changed between scheduling and acquisition. Alias-capable guests
         // run alone until their writes have been published.
         if (memory.native_has_writable_aliases())
-            admission_.emplace<std::unique_lock<std::shared_mutex>>(native_execution_admission);
+            admission_.emplace<std::unique_lock<AdmissionMutex>>(native_execution_admission);
         else
-            admission_.emplace<std::shared_lock<std::shared_mutex>>(native_execution_admission);
+            admission_.emplace<std::shared_lock<AdmissionMutex>>(native_execution_admission);
     }
 
 private:
     AddressSpace::ExclusiveAccess access_;
-    std::variant<std::monostate, std::shared_lock<std::shared_mutex>,
-        std::unique_lock<std::shared_mutex>> admission_;
+    std::variant<std::monostate, std::shared_lock<AdmissionMutex>,
+        std::unique_lock<AdmissionMutex>> admission_;
 };
 
 class SoftwareAssistLease final : public execution::NativeSoftwareAssistLease {
@@ -146,9 +189,36 @@ public:
 
     std::optional<execution::NativePage> refresh_page(std::uint32_t base) override
     {
+        return mirror_page(base, false);
+    }
+
+    std::optional<execution::NativePage> mirror_page(std::uint32_t base, bool speculative,
+        std::shared_ptr<GuestPageBacking> cached = {})
+    {
         if (base != native_page_base(base) ||
             !memory_.range_accessible_locked(base, 1, MemoryPermission::None))
             return {};
+        // Take the physical read lock before publishing a speculative
+        // translation. A concurrent descriptor writer can decline the offer.
+        std::shared_lock<std::shared_mutex> lock;
+        if (cached) {
+            lock = cached->try_lock_instruction_read();
+            if (!lock)
+                return {};
+            auto [entry, inserted] = memory_.pages_->try_emplace(base);
+            if (!inserted)
+                return {};
+            auto& resident = entry->second;
+            resident.backing = std::move(cached);
+            resident.file_cached = true;
+            resident.copy_on_write_possible = true;
+            memory_.cache_page_locked(base, resident);
+            memory_.record_resident_page_locked();
+            // Read-only until the actual first store prepares COW. Do not
+            // report a guest fault for an already-resident cache hit.
+            memory_.set_vm_translation_locked(base / page_size, unsigned(MemoryPermission::Read));
+            memory_.refresh_jit_page_locked(base);
+        }
         const auto* page = memory_.find_page_locked(base);
         if (page && page->instructions)
             return {};
@@ -166,7 +236,10 @@ public:
                 const auto changed = backing.enable_shared_write_tracking();
                 memory_.finish_shared_write_tracking_locked(epoch, changed ? 1U : 0U, true);
             }
-            auto lock = backing.lock_instruction_read();
+            if (!lock)
+                lock = speculative ? backing.try_lock_instruction_read() : backing.lock_instruction_read();
+            if (!lock || (speculative && backing.has_immutable_bytes()))
+                return {};
             if (shares_writes && can_track_external_writes(backing)) {
                 result.external_write_token = backing.pin_shared_write_generation();
                 result.external_write_generation = result.external_write_token->load(
@@ -180,12 +253,60 @@ public:
             result.private_read_safe = private_read_safe(*page, base, permissions);
             if (shares_writes)
                 result.shared_storage = result.storage;
+            const auto& release = memory_.native_release_store_;
+            if (release && native_page_base(release->entry) == base &&
+                !shares_writes && permissions == unsigned(
+                    MemoryPermission::Read | MemoryPermission::Execute) &&
+                !memory_.range_accessible_locked(base, page_size, MemoryPermission::Write))
+                prepare_release_store(result.bytes, *release);
         } else if (memory_.find_file_mapping_locked(base)) {
             return {};
         }
         if (memory_.native_write_tracked_pages_.insert(base))
             memory_.refresh_jit_page_locked(base);
         return result;
+    }
+
+    std::optional<execution::NativePage> read_ahead_page(std::uint32_t first,
+        std::uint32_t base, unsigned permissions, bool sequential) override
+    {
+        if (permissions != unsigned(MemoryPermission::Read) || base <= first ||
+            base != native_page_base(base))
+            return {};
+        const auto* mapping = memory_.find_file_mapping_locked(first);
+        if (!mapping || mapping->mode != PageMappingMode::CopyOnWrite ||
+            mapping->needs_copy || mapping->transform || base >= mapping->end)
+            return {};
+        const auto region = memory_.vm_map_.region_at_or_after(first);
+        if (!region || region->address > first || std::uint64_t { base } + page_size > region->end ||
+            !memory_.range_accessible_locked(base, page_size, MemoryPermission::Read))
+            return {};
+        const auto start = std::prev(memory_.file_mappings_.upper_bound(first))->first;
+        if (!sequential && mapping->end - start > 16 * page_size)
+            return {};
+        const auto eligible = [&](std::uint32_t address, bool speculative) {
+            const auto* page = memory_.find_page_locked(address);
+            return page && page->backing && page->file_cached && !page->instructions &&
+                   (!speculative || !page->backing->has_immutable_bytes()) &&
+                   !has_writable_aliases(*page) && !page->backing->shared_write_tracking_enabled() &&
+                   translated_permissions(address, page) == permissions;
+        };
+        if (!eligible(first, false))
+            return {};
+        if (memory_.find_page_locked(base))
+            return eligible(base, true) ? mirror_page(base, true) : std::nullopt;
+        // Never clone a fork-shared page map for a speculative read.
+        if (memory_.pages_.use_count() != 1 || memory_.vm_translation_locked(base / page_size))
+            return {};
+        const auto offset = mapping->file_offset + (base - start);
+        if (offset >= mapping->backing->end_offset)
+            return {};
+        const auto count = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(page_size, mapping->backing->end_offset - offset));
+        auto cached = mapping->cache->try_resident_private_page(*mapping->backing, offset, count);
+        if (!cached || cached->shared_write_tracking_enabled())
+            return {};
+        return mirror_page(base, true, std::move(cached));
     }
 
     bool is_page_current(
@@ -232,8 +353,8 @@ public:
         if (file && !detached_private_file(*file, *page))
             return {};
         if (!page->backing->native_slot()) {
-            auto slot = allocate_canonical_slot();
-            if (!slot)
+            std::shared_ptr<NativeCanonicalSlot> slot;
+            if (!allocate_slots({ &slot, 1 }))
                 return {};
             std::ranges::copy(page->backing->bytes(), slot->bytes().begin());
             auto backing = std::make_shared<GuestPageBacking>(std::move(slot));
@@ -254,6 +375,65 @@ public:
             file ? memory_.native_file_copy_revision_ : 0 };
     }
 
+    std::size_t offer_anonymous_range(std::uint32_t base, std::span<CanonicalPage> result) override
+    {
+        constexpr auto rw = MemoryPermission::Read | MemoryPermission::Write;
+        auto* first = memory_.find_page_locked(base);
+        if (result.size() < 2 || !canonical_enabled() || base < 0x10000U ||
+            base != native_page_base(base) || !canonical_eligible_page(base, first) ||
+            first->backing->native_slot() || memory_.find_file_mapping_locked(base))
+            return 0;
+        const auto region = memory_.vm_map_.region_at_or_after(base);
+        if (!region || region->address > base || region->permissions != rw ||
+            region->inheritance != VmInheritance::Copy)
+            return 0;
+
+        std::array<std::shared_ptr<NativeCanonicalSlot>, 16> slots;
+        std::size_t count = 1;
+        while (count < std::min(result.size(), slots.size())) {
+            const auto address = std::uint64_t { base } + count * page_size;
+            if (address + page_size > region->end || address + page_size > UINT32_MAX)
+                break;
+            const auto next = static_cast<std::uint32_t>(address);
+            // Only virgin private anonymous holes. Never pre-detach COW,
+            // populate a file or grant an observed/exclusive write.
+            if (memory_.find_page_locked(next) || memory_.find_file_mapping_locked(next) ||
+                memory_.vm_translation_locked(next / page_size) ||
+                memory_.write_tracked_pages_.contains(next) ||
+                memory_.exclusive_write_tracked_pages_.contains(next))
+                break;
+            ++count;
+        }
+        if (count < 2)
+            return 0;
+        count = allocate_slots(std::span(slots).first(count), 2);
+        if (count < 2)
+            return 0;
+        std::ranges::copy(first->backing->bytes(), slots[0]->bytes().begin());
+        first->backing = std::make_shared<GuestPageBacking>(slots[0]);
+        memory_.note_native_page_change_locked(base);
+        memory_.refresh_jit_page_locked(base);
+        // Charge translations and residency now, even if the guest never
+        // touches the end of this cluster. No guest runs until every pin is
+        // certified under the same memory gate as the faulting store.
+        TaskVmEvents::Scope actor { memory_.task_vm_events() };
+        memory_.account_vm_access_locked(base + page_size, (count - 1) * page_size,
+            MemoryPermission::Write, true);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto address = static_cast<std::uint32_t>(base + i * page_size);
+            if (i) {
+                auto* page = memory_.ensure_page_locked(address);
+                page->backing = std::make_shared<GuestPageBacking>(slots[i]);
+                memory_.record_resident_page_locked();
+                memory_.native_write_tracked_pages_.insert(address);
+                memory_.note_native_page_change_locked(address);
+                memory_.refresh_jit_page_locked(address);
+            }
+            result[i] = offer_unobserved_canonical_page(address).value();
+        }
+        return count;
+    }
+
     std::optional<CanonicalObserverStamp> canonical_observer_stamp() const noexcept override
     {
         const auto epoch = memory_.native_canonical_epoch_.load(std::memory_order_relaxed);
@@ -271,44 +451,32 @@ public:
             mapping.permitted = enabled && validate_canonical_page(mapping, file_copy_revision);
     }
 
-    void refresh_unobserved_canonical_pages(std::span<CanonicalPage> pages,
+    std::optional<std::span<const std::uint32_t>> canonical_changes(
         std::optional<CanonicalObserverStamp> previous) override
     {
         const auto current = canonical_observer_stamp();
-        if (!current) {
-            validate_unobserved_canonical_pages(pages);
-            return;
-        }
-
-        // Take the groups under the exclusive memory gate. Concurrent
-        // reservation lookups can set bits while sharing that gate, but no
-        // lookup can race this consumption or the actual RUN.
-        std::array<std::uint64_t, canonical_dirty_words> changed;
-        std::uint64_t any = 0;
-        for (std::size_t i = 0; i < changed.size(); ++i) {
-            auto& word = memory_.native_canonical_dirty_groups_[i];
-            changed[i] = word.load(std::memory_order_relaxed);
-            if (changed[i])
-                word.store(0, std::memory_order_relaxed);
-            any |= changed[i];
-        }
-        const auto all = memory_.native_canonical_dirty_all_.load(std::memory_order_relaxed);
-        if (all)
-            memory_.native_canonical_dirty_all_.store(false, std::memory_order_relaxed);
+        if (!current)
+            return {};
+        const auto count = memory_.native_canonical_change_count_.exchange(0, std::memory_order_relaxed);
+        const auto all = memory_.native_canonical_dirty_all_.exchange(false, std::memory_order_relaxed);
         const auto checked = std::exchange(memory_.native_canonical_checked_epoch_, (*current)[0]);
-        if (all || !any || !previous || (*previous)[0] != checked ||
-            (*previous)[1] != (*current)[1]) {
-            validate_unobserved_canonical_pages(pages);
-            return;
-        }
+        if (all || !count || count > memory_.native_canonical_changes_.size() ||
+            !previous || (*previous)[0] != checked || (*previous)[1] != (*current)[1])
+            return {};
+        auto changes = std::span(memory_.native_canonical_changes_).first(count);
+        std::ranges::sort(changes);
+        return changes.first(static_cast<std::size_t>(std::ranges::unique(changes).begin() - changes.begin()));
+    }
 
-        // Colliding addresses cause extra validation; all other groups keep
-        // their previous results. The runner only reuses an exact stamp once
-        // every denied alias has been unmapped.
-        for (auto& mapping : pages) {
-            const auto group = canonical_dirty_group(mapping.base);
-            if (changed[group / 64U] & (std::uint64_t { 1 } << (group % 64U)))
-                mapping.permitted = validate_canonical_page(mapping, (*current)[1]);
+    void reclaim_canonical_storage() override
+    {
+        for (auto& arena : memory_.native_canonical_arenas_) {
+            if (!arena)
+                continue;
+            if (arena.use_count() == 1)
+                arena.reset();
+            else
+                arena->reclaim();
         }
     }
 
@@ -401,6 +569,25 @@ public:
     }
 
 private:
+    static void prepare_release_store(execution::NativePageBytes& bytes,
+        const NativeReleaseStore& release)
+    {
+        // Verify the actual page on each fresh mirror. This keeps mapping
+        // lazy and rechecks the firmware after a COW or protection change.
+        auto routine = std::span { bytes }.subspan(
+            release.entry % page_size, release.routine.size);
+        if (!release.routine.matches(routine))
+            return;
+        // On AArch32 under an ARMv8 host, STL r1, [r0] publishes the critical
+        // section before another core takes the lock. Only replace the
+        // corresponding STR in a read-only copy that cannot be dirtied.
+        auto* instruction = routine.data() + release.offset;
+        constexpr std::uint32_t str = 0xe5801000U;
+        constexpr std::uint32_t stl = 0xe180fc91U;
+        if (std::memcmp(instruction, &str, sizeof(str)) == 0)
+            std::memcpy(instruction, &stl, sizeof(stl));
+    }
+
     static bool can_track_external_writes(const GuestPageBacking& backing)
     {
         const auto& file = backing.file_writeback_;
@@ -424,19 +611,18 @@ private:
                !page.backing->shared_vnode_;
     }
 
-    std::shared_ptr<NativeCanonicalSlot> allocate_canonical_slot()
+    std::size_t allocate_slots(std::span<std::shared_ptr<NativeCanonicalSlot>> slots,
+        std::size_t min_count = 1)
     {
-        static_assert(std::tuple_size_v<decltype(memory_.native_canonical_arenas_)> ==
-            execution::native_canonical_arena_count);
         for (auto& arena : memory_.native_canonical_arenas_) {
             if (!arena)
                 arena = NativeCanonicalArena::create();
             if (!arena)
-                break;
-            if (auto slot = arena->allocate())
-                return slot;
+                return 0;
+            if (const auto count = arena->allocate_contiguous(slots, min_count))
+                return count;
         }
-        return {};
+        return 0;
     }
 
     bool canonical_enabled() const noexcept
@@ -552,6 +738,25 @@ void AddressSpace::set_native_image_probe_address(std::uint32_t address)
     auto lock = write_lock();
     native_image_probe_address_ = address;
     native_layout_staging_exec_ = false;
+}
+
+void AddressSpace::set_native_release_store(std::uint32_t entry,
+    const FirmwareRoutine& routine, std::uint32_t offset)
+{
+    if (((entry | offset) & 3U) || routine.size > page_size - entry % page_size ||
+        std::uint64_t { offset } + sizeof(std::uint32_t) > routine.size)
+        return;
+    auto lock = write_lock();
+    const auto base = native_page_base(entry);
+    if (native_release_store_ ||
+        !range_accessible_locked(base, page_size,
+            MemoryPermission::Read | MemoryPermission::Execute) ||
+        range_accessible_locked(base, page_size, MemoryPermission::Write))
+        return;
+    native_release_store_ = NativeReleaseStore { entry, offset, routine };
+    // An image can be identified after its header has already been mirrored.
+    note_native_page_change_locked(base);
+    native_write_tracked_pages_.erase_range(base, std::uint64_t { base } + page_size);
 }
 
 std::unique_ptr<execution::NativeMemoryLease> AddressSpace::acquire_native_memory(

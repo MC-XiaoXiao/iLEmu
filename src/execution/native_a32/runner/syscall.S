@@ -44,6 +44,23 @@ runner_canonical_syscall_return:
     bx lr
 .size runner_canonical_syscall, .-runner_canonical_syscall
 
+.global runner_worker_syscall
+.hidden runner_worker_syscall
+.type runner_worker_syscall, %function
+runner_worker_syscall:
+    push {r7, lr}
+    mov r7, r0
+    mov r0, r1
+    mov r1, r2
+    mov r2, r3
+    mov r3, #0
+    svc #0
+.global runner_worker_syscall_return
+.hidden runner_worker_syscall_return
+runner_worker_syscall_return:
+    pop {r7, pc}
+.size runner_worker_syscall, .-runner_worker_syscall
+
 .global runner_sigreturn
 .hidden runner_sigreturn
 .type runner_sigreturn, %function

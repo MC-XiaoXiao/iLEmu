@@ -9,6 +9,7 @@
 // https://github.com/apple-oss-distributions/xnu/blob/xnu-792.24.17/bsd/kern/kern_lockf.c
 
 #include "filesystem/bsd_file_lock.hpp"
+#include "foundation/open_path_cache.hpp"
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
@@ -74,8 +75,10 @@ RegularFileOpenDescription::~RegularFileOpenDescription()
             RecordLockOwner::open_description(identifier_),
             { AdvisoryLockKind::Shared, 0, std::nullopt });
     }
-    if (host_descriptor_ >= 0)
+    if (host_descriptor_ >= 0) {
+        forget_open_path(host_descriptor_);
         static_cast<void>(::close(host_descriptor_));
+    }
 }
 
 std::shared_ptr<RegularFileOpenDescription> AdvisoryFileLockRegistry::open(
@@ -298,10 +301,6 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
     const auto file = file_descriptors_.find(fd);
     if (file == file_descriptors_.end())
         return { };
-    const auto metadata = query_hfs_metadata(file->second, true, false, -1,
-        hfs::MetadataQueryFields::Identity);
-    if (!metadata)
-        return { };
     const auto guest_flags = file_status_flags_.contains(fd)
                                  ? file_status_flags_.at(fd)
                                  : darwin::open_flag::read_only;
@@ -310,14 +309,30 @@ CompatibilityKernel::ensure_regular_file_open_description(std::uint32_t fd)
                              : access == darwin::open_flag::read_write
                                  ? O_RDWR
                                  : O_RDONLY;
-    const auto host_descriptor =
-        ::open(file->second.c_str(), host_access | O_CLOEXEC);
-    if (host_descriptor < 0)
+    struct PendingFile {
+        int descriptor;
+        ~PendingFile()
+        {
+            if (descriptor >= 0)
+                ::close(descriptor);
+        }
+    } file_handle { ::open(file->second.c_str(), host_access | O_CLOEXEC) };
+    if (file_handle.descriptor < 0)
+        return { };
+    // Resolve catalog identity on the opened vnode. A rename between a
+    // path lookup and open must not associate its locks with a replacement.
+    const auto metadata = query_hfs_metadata(file->second, true, false,
+        file_handle.descriptor, hfs::MetadataQueryFields::Identity);
+    if (!metadata)
         return { };
     auto description = shared_state_->advisory_file_locks->open(
-        metadata->permanent_id, host_descriptor);
+        metadata->permanent_id, file_handle.descriptor);
+    file_handle.descriptor = -1;
     description->set_volume_identity(metadata->device_number, metadata->filesystem_type);
     description->set_close_owner(process_.pid);
+    if (description->is_regular_file() && access == darwin::open_flag::read_only)
+        bind_open_path(description->host_descriptor(), rootfs_, file->second,
+            metadata->host_identity[0], metadata->host_identity[1]);
     if (description->is_regular_file() && access != darwin::open_flag::read_only)
         description->set_final_close_handler(
         [weak_state = std::weak_ptr { shared_state_ }, root = rootfs_,

@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <exception>
 #include <filesystem>
@@ -17,6 +18,7 @@
 #include <span>
 #include <system_error>
 #include <sys/types.h>
+#include <vector>
 
 struct iovec;
 
@@ -61,8 +63,11 @@ public:
         std::uint32_t operation;
         std::uint32_t base;
         unsigned permissions;
-        const NativePageBytes* data = nullptr;
+        std::span<const std::byte> data {};
         bool applied = false;
+        int canonical_fd = -1;
+        std::uint32_t offset = 0;
+        std::uint32_t count = 0;
     };
 
     struct InlinePage {
@@ -97,7 +102,13 @@ public:
     [[nodiscard]] bool has_write_guards() const noexcept { return write_guards_; }
     [[nodiscard]] bool has_tracked_write_guards() const noexcept { return tracked_write_guards_; }
     [[nodiscard]] bool supports_read_shadow() const noexcept { return read_shadow_supported_; }
+    [[nodiscard]] bool supports_range_repair() const noexcept
+    {
+        return map_data_supported_ && supports_run_repair();
+    }
     [[nodiscard]] bool supports_run_repair() const noexcept { return run_repair_supported_; }
+    [[nodiscard]] bool supports_threads() const noexcept { return threads_supported_; }
+    void set_thread_slot(std::uint32_t slot, bool background) noexcept;
     bool install_read_shadow(std::uint32_t base, const NativePageBytes& bytes);
     void revoke_read_shadow(std::uint32_t base);
     [[nodiscard]] std::size_t inline_batch_limit() const noexcept { return inline_batch_limit_; }
@@ -108,14 +119,27 @@ public:
     {
         return canonical_page_supported_ && alias_channel_ >= 0;
     }
+    [[nodiscard]] bool supports_canonical_ranges() const noexcept
+    {
+        return canonical_range_supported_ && supports_canonical_pages();
+    }
+    [[nodiscard]] bool supports_canonical_run() const noexcept
+    {
+        return canonical_run_supported_ && supports_canonical_ranges() && supports_run_repair();
+    }
     enum class CanonicalTarget { Empty, PrivateMirror };
     // Stopped runner, under the lease that pins the authorized canonical slot.
     void map_canonical_page(std::uint32_t base, int backing_fd, std::size_t byte_offset,
-        CanonicalTarget target = CanonicalTarget::Empty);
+        CanonicalTarget target = CanonicalTarget::Empty, std::uint32_t count = 1);
     // Synchronously retire, including when a protocol exchange is ambiguous.
     void retire() noexcept { stop(); }
     void map(std::uint32_t base, unsigned permissions);
-    void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes&);
+    void map_and_push(std::uint32_t base, unsigned permissions, const NativePageBytes& bytes)
+    {
+        try_map_and_push(base, permissions, bytes);
+    }
+    bool try_map_and_push(std::uint32_t base, unsigned permissions, std::span<const std::byte>);
+    std::uint64_t layout_generation() const noexcept { return layout_generation_; }
     void protect(std::uint32_t base, unsigned permissions);
     void unmap(std::uint32_t base, std::uint32_t size = ILEMU_A32_PAGE_SIZE);
     bool reset_image();
@@ -135,12 +159,19 @@ public:
         const PageCommit& commit);
     RunOutcome run(const CpuThreadState&, std::uint32_t timeout_ms,
         const std::optional<InlineRequest>& = std::nullopt, Repair* = nullptr,
-        SvcCopyout* copyout = nullptr, RegisterCallBatch* batch = nullptr);
+        SvcBatch* svc_batch = nullptr, RegisterCallBatch* batch = nullptr);
+    // A declined request has not entered any thread. One promotion journal
+    // covers the whole address space, including writes by the leader.
+    std::optional<RunOutcome> run_threads(std::span<const CpuThreadState* const> threads,
+        std::span<const bool> background, std::span<const std::uint32_t> slots,
+        std::uint32_t timeout_ms, std::span<IlemuA32RunResult> results);
 
 private:
     using Clock = std::chrono::steady_clock;
 
     void stop() noexcept;
+    void set_leader_background(bool background) noexcept;
+    void prepare_run_exchange();
     std::uint32_t next_alias_token() noexcept;
     void send_alias_fd(std::uint32_t token, int backing_fd);
     void check_startup() const;
@@ -148,16 +179,19 @@ private:
     void range_command(std::uint32_t opcode, const IlemuA32Range& range);
     [[nodiscard]] int receive_channel() const noexcept;
     void wait_ready(int fd, short events, Clock::time_point deadline);
-    enum class StreamFallback { Allow, Separate };
+    enum class StreamFallback { Allow, Separate, StreamReply };
     // Separate returns false without sending if the batch cannot use the
     // shared exchange. The caller then issues individual stream commands.
     bool send_frames(std::span<iovec>, Clock::time_point deadline,
-        std::size_t expected_replies = 1, StreamFallback = StreamFallback::Allow);
+        std::size_t expected_replies = 1, StreamFallback = StreamFallback::Allow,
+        const SvcBatch::Sample* sample = nullptr);
     ssize_t read_response(std::span<std::byte>, Clock::time_point deadline);
     void receive_bytes(std::span<std::byte>, Clock::time_point deadline);
     void receive_stream(std::span<std::byte>& remaining, Clock::time_point deadline);
     IlemuA32Header receive_header(std::uint32_t opcode, Clock::time_point deadline,
-        bool* repair_applied = nullptr);
+        Repair* repair = nullptr);
+    IlemuA32CanonicalPage canonical_request(std::uint32_t base, int backing_fd,
+        std::size_t byte_offset, CanonicalTarget target, std::uint32_t count);
     void receive_reply(std::uint32_t opcode, std::span<std::byte>,
         Clock::time_point deadline);
     void receive_range_reply(std::uint32_t opcode, std::uint32_t base,
@@ -169,7 +203,7 @@ private:
     bool receive_writeback_range(std::span<const PageRearm>, const PageCommit& publish,
         std::exception_ptr& first_error, Clock::time_point deadline);
     Clock::time_point send_command(std::uint32_t opcode, std::span<const std::byte> body,
-        std::span<const std::byte> data);
+        std::span<const std::byte> data, const SvcBatch::Sample* sample = nullptr);
     void command(std::uint32_t opcode, std::span<const std::byte> body,
         std::span<const std::byte> data, std::span<std::byte> reply);
 
@@ -182,14 +216,28 @@ private:
     int alias_channel_ = -1;
     int reply_pipe_ = -1;
     bool canonical_page_supported_ = false;
+    bool canonical_range_supported_ = false;
+    bool map_data_supported_ = false;
+    bool canonical_run_supported_ = false;
     std::uint32_t alias_token_ = 0;
     pid_t pid_ = -1;
     const std::atomic_bool* start_cancelled_ = nullptr;
     const RunnerStartupControl* startup_ = nullptr;
     bool write_guards_ = false;
     bool tracked_write_guards_ = false;
+    bool threads_supported_ = false;
+    std::uint64_t layout_generation_ = 0;
+    std::bitset<ILEMU_A32_MAX_THREAD_SLOTS> active_slots_ { 1 };
+    bool thread_slots_supported_ = false;
+    std::uint32_t run_slot_flags_ = 0;
+    std::vector<IlemuA32RunRequest> thread_requests_;
+    std::optional<bool> requested_background_;
     bool register_calls_supported_ = false;
-    bool svc_copyout_supported_ = false;
+    std::uint8_t svc_copyout_opcode_ = 0;
+    bool svc_results_supported_ = false;
+    bool svc_sample_supported_ = false;
+    bool mach_sample_supported_ = false;
+    bool svc_clock_supported_ = false;
     bool read_shadow_supported_ = false;
     bool reset_image_supported_ = false;
     bool host_load_layout_supported_ {};

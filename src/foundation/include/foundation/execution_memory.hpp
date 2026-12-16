@@ -59,6 +59,7 @@ public:
     std::uint64_t ticks_for_instruction(
         bool thumb, std::uint32_t address, std::uint32_t word) const override;
     execution::DirectMemory direct_memory() override;
+    bool try_write_leased(std::uint32_t, std::span<const std::byte>) override;
     std::unique_ptr<execution::ExclusiveMonitor> create_exclusive_monitor() override;
     execution::MemoryRead read(std::uint32_t, execution::AccessSize) override;
     std::optional<execution::MemoryFault> write(

@@ -676,6 +676,11 @@ public:
         std::uint64_t file_offset, std::uint32_t byte_count,
         bool shared_vnode = false);
 
+    // Pin an already materialized private cache entry without waiting for
+    // the cache or a page-in. A miss never allocates or reads file data.
+    [[nodiscard]] std::shared_ptr<GuestPageBacking> try_resident_private_page(
+        const GuestFileBacking& mapping, std::uint64_t file_offset, std::uint32_t byte_count);
+
     // Probe a cold range without allocating placeholder pages on a guest lane.
     [[nodiscard]] bool needs_file_read(
         const std::shared_ptr<GuestFileBacking>& mapping,

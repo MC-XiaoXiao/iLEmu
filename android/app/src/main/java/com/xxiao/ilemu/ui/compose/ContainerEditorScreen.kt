@@ -71,6 +71,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -790,7 +791,7 @@ internal fun ContainerEditorScreen(
 
             SettingsSectionHeader(title = "运行参数")
             SettingsItem(
-                title = "CPU 核数",
+                title = stringResource(R.string.session_jit_cores),
                 summary = cores.toString(),
                 enabled = !working,
                 onClick = { showCoresDialog = true },
@@ -1016,7 +1017,7 @@ internal fun ContainerEditorScreen(
     if (showCoresDialog) {
         val options = (1..8).toList()
         SingleChoiceDialog(
-            title = "CPU 核数",
+            title = stringResource(R.string.session_jit_cores),
             options = options.map { it.toString() },
             selectedIndex = options.indexOf(cores).coerceAtLeast(0),
             onSelect = { idx ->

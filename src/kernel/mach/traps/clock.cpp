@@ -9,8 +9,10 @@
 #include "kernel/mach_scheduler_abi.hpp"
 #include "../support.hpp"
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace ilemu {
@@ -21,9 +23,21 @@ void CompatibilityKernel::dispatch_mach_clock_trap(Cpu& cpu, std::uint32_t trap)
     switch (trap) {
     case 3: // iOS ARM fast trap: mach_absolute_time
     {
-        const auto absolute_time = shared_state_->clock.now();
-        registers[0] = static_cast<std::uint32_t>(absolute_time);
-        registers[1] = static_cast<std::uint32_t>(absolute_time >> 32U);
+        const auto sample = [this] {
+            const auto now = shared_state_->clock.now();
+            return std::array { static_cast<std::uint32_t>(now),
+                static_cast<std::uint32_t>(now >> 32U) };
+        };
+        const auto time = sample();
+        registers[0] = time[0];
+        registers[1] = time[1];
+        if (can_batch_svc(cpu)) {
+            // No BSD results or task entry charge belong to this fast trap.
+            // Each accepted read still takes its own virtual clock sample.
+            execution::SvcBatch::Results results {};
+            results.sample = { 0U - trap, sample, shared_state_->clock.counter_origin() };
+            cpu.offer_svc_results(std::move(results), [](std::uint32_t) {});
+        }
     }
         return;
     case 89: { // mach_timebase_info_trap

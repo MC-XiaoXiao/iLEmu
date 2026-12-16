@@ -37,6 +37,7 @@ struct IOKitMachCallSite {
     std::uint32_t receive_size, std::uint32_t remote_port,
     std::uint32_t local_port, IOKitMachCallSite call_site = { },
     SurfaceStore* surfaces = nullptr,
-    IOKitMethodHle::Call* native_call = nullptr);
+    IOKitMethodHle::Call* native_call = nullptr,
+    std::optional<std::uint32_t> resolved_object = std::nullopt);
 
 } // namespace ilemu

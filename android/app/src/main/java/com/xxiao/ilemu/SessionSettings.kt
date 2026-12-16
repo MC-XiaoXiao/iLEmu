@@ -13,8 +13,11 @@ internal enum class SessionExecutor(val argument: String, @get:StringRes val lab
     JIT("jit", R.string.session_executor_jit),
     NATIVE_A32("native-a32", R.string.session_executor_native_a32);
 
-    fun commandOptions(): Array<String> = when (this) {
-        JIT -> emptyArray()
+    fun commandOptions(container: Container): Array<String> = when (this) {
+        JIT -> arrayOf(
+            "--cores", container.cores.toString(), "--jit-cache-mib", container.jitCacheMiB.toString(),
+            "--jit-artifact-disk-mib", "128"
+        )
         NATIVE_A32 -> arrayOf(FLAG, argument)
     }
 
@@ -72,9 +75,7 @@ internal data class SessionSettings(val container: Container) {
             "--host-cache", repository.cache(container).path,
             "--activation", "activated", "--network", "isolated",
             "--gles-backend", "vulkan", "--display", if (container.headless) "headless" else "sdl",
-            "--cores", container.cores.toString(), "--jit-cache-mib", container.jitCacheMiB.toString(),
-            "--jit-artifact-disk-mib", "128",
-            *AppSettings(context).sessionExecutor.commandOptions(),
+            *AppSettings(context).sessionExecutor.commandOptions(container),
             "--control-stdin"
         ) + (logo?.let { arrayOf("--boot-logo", it.path) } ?: emptyArray())
     }

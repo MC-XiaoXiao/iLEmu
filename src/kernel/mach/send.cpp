@@ -107,16 +107,28 @@ void CompatibilityKernel::begin_mach_receive(
             registers[0] = darwin::mach_message::receive_invalid_name;
             return;
         }
-        pending_mach_receives_.insert_or_assign(
-            PendingMachReceive { receive_address.value_or(message_address),
-                registers[3], registers[4], registers[1], cpu.processor_id(),
-                deadline, receive_object,
-                shared_state_->mach_port_sets.contains(*receive_object),
-                HidEventSystemHle::can_retry_receive(cpu), 0,
-                shared_state_->allocate_mach_wait_queue_sequence_locked() });
+        PendingMachReceive receive { receive_address.value_or(message_address),
+            registers[3], registers[4], registers[1], cpu.processor_id(),
+            deadline, receive_object,
+            shared_state_->mach_port_sets.contains(*receive_object),
+            HidEventSystemHle::can_retry_receive(cpu), 0,
+            shared_state_->allocate_mach_wait_queue_sequence_locked() };
         process_.waiting_for_events = true;
-        if (deliver_pending_mach_locked(cpu, false))
-            return;
+        // With no competing FIFO waiters, attempt the receive before
+        // allocating a map node. Publish only a genuinely blocked receive.
+        if (!receive.receive_is_port_set && pending_mach_receives_.empty()) {
+            if (const auto result = receive_mach_message_locked(receive, false, false)) {
+                registers[0] = result->status;
+                process_.waiting_for_events = false;
+                cpu.clear_halt();
+                return;
+            }
+            pending_mach_receives_.insert_or_assign(receive);
+        } else {
+            pending_mach_receives_.insert_or_assign(receive);
+            if (deliver_pending_mach_locked(cpu, false))
+                return;
+        }
         if (!timeout_enabled || timeout_milliseconds != 0)
             shared_state_->mach_receive_waiters.wait(process_.pid,
                 pending_mach_receives_.at(cpu.processor_id()));
@@ -233,14 +245,15 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         const auto& profile = *process->second.core_animation_remote_abi;
         const auto exact_transaction =
             profile.is_transaction_message(message_id);
-        const auto render_server =
-            shared_state_->bootstrap_service_objects.find(
-                std::string { graphics_services_input::render_server_service });
-        const auto render_server_request =
-            profile.render_server_port_rendezvous &&
-            render_server != shared_state_->bootstrap_service_objects.end() &&
-            render_server->second == remote_object;
-        if (exact_transaction || render_server_request) {
+        const auto render_server_request = [&] {
+            if (!profile.render_server_port_rendezvous)
+                return false;
+            static const std::string service { graphics_services_input::render_server_service };
+            const auto server = shared_state_->bootstrap_service_objects.find(service);
+            return server != shared_state_->bootstrap_service_objects.end() &&
+                   server->second == remote_object;
+        };
+        if (exact_transaction || render_server_request()) {
             graphics_services_input::
                 record_application_remote_scene_commit_locked(*shared_state_,
                     process_.pid, remote_object, scene_coordinator_.get());
@@ -260,11 +273,17 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
     }
     queued.sender_uid = process_.effective_uid;
     queued.sender_gid = process_.effective_gid;
-    const auto created =
-        celestial_volume_protocol::decode_source_create_reply(message_id, bytes);
-    const auto property =
-        celestial_volume_protocol::decode_source_float_property_request(message_id, bytes);
-    const auto update = celestial_volume_protocol::decode_reply(message_id, bytes);
+    using celestial_volume_protocol::Observation;
+    const auto observation = celestial_volume_protocol::observation(message_id);
+    const auto created = observation == Observation::SourceCreated
+        ? celestial_volume_protocol::decode_source_create_reply(message_id, bytes)
+        : std::nullopt;
+    const auto property = observation == Observation::SourceProperty
+        ? celestial_volume_protocol::decode_source_float_property_request(message_id, bytes)
+        : std::nullopt;
+    const auto update = observation == Observation::CategoryVolume
+        ? celestial_volume_protocol::decode_reply(message_id, bytes)
+        : std::nullopt;
     // ipc_kobject_server consumes the request destination, including invalid
     // routines. Its reply token remains live until the reply is received.
     if ((kernel_service || clock_service) &&
@@ -384,10 +403,12 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
                     now + std::chrono::milliseconds { 250 }, now);
         }
     }
-    const auto response_queue = shared_state_->mach_queues.find(remote_object);
-    remote_queue_depth = response_queue == shared_state_->mach_queues.end()
-                             ? 0U
-                             : response_queue->second.size();
+    const bool trace_enqueue = !kernel_service_handled && output_.enabled("[mach]");
+    if (trace_enqueue) {
+        const auto queue = shared_state_->mach_queues.find(remote_object);
+        if (queue != shared_state_->mach_queues.end())
+            remote_queue_depth = queue->second.size();
+    }
     // A direct delivery names its receiver. A new search can find an older
     // completed ticket that still awaits copyout.
     if (!scheduler_completion && !wake_receiver && thread_wake_handler_ &&
@@ -457,7 +478,7 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
                       std::to_string(*transferred_receive) +
                       " from=" + std::to_string(process_.pid) + "\n");
     }
-    if (!kernel_service_handled && output_.enabled("[mach]"))
+    if (trace_enqueue)
         output_.write("[mach] enqueue sender=" + std::to_string(process_.pid) +
                       " port=" + std::to_string(remote_port) +
                       " object=" + std::to_string(remote_object) +

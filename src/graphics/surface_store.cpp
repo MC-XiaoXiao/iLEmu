@@ -6,6 +6,7 @@
 // leases.
 
 #include "graphics/surface_store.hpp"
+#include "graphics/surface_twiddle.hpp"
 #include "graphics/surface_cpu_readback.hpp"
 #include "graphics/gles_work_completion.hpp"
 
@@ -486,10 +487,9 @@ bool SurfaceStore::publish(AddressSpace& memory, Backing backing)
         backings_.insert_or_assign(backing.id, std::move(backing));
         backing_references_.insert_or_assign(published_id, 1U);
     }
-    // The initial read populates both the host image and guest snapshot.
+    // Keep the page stamps captured by the initial read with its pixels.
+    // Sampling again here could acknowledge a later alias write.
     static_cast<void>(read_argb(memory, published_id));
-    if (const auto published = find(published_id))
-        update_guest_sync_generation(memory, *published);
     return true;
 }
 
@@ -622,6 +622,34 @@ std::shared_ptr<HostSurface> SurfaceStore::host_surface(std::uint32_t id) const
                                             : found->second.host_surface;
 }
 
+SurfaceStore::TextureSource SurfaceStore::texture_source(std::uint32_t id) const
+{
+    const auto registry = registry_;
+    std::lock_guard lock { registry->mutex };
+    const auto found = registry->objects.find(id);
+    if (found == registry->objects.end())
+        return { };
+    const auto& object = found->second;
+    if (!object.metadata.provenance.client_memory)
+        return { object.host_surface };
+
+    // A retained, read-locked client image may have changed in another
+    // task. Inspect its physical page stamps without copying the pixels or
+    // forcing direct stores through the individual write tracking path.
+    // Imports can hold the sync lock while looking up a registry object.
+    // Never wait here in the opposite order. A busy image needs revalidation.
+    auto& sync = *object.sync_state;
+    std::unique_lock sync_lock { sync.mutex, std::try_to_lock };
+    if (!sync_lock || sync.shared_page_generations.size() != object.pages.size())
+        return { object.host_surface, true };
+    for (std::size_t i = 0; i < object.pages.size(); ++i) {
+        if (object.pages[i]->shared_write_generation() !=
+            sync.shared_page_generations[i])
+            return { object.host_surface, true };
+    }
+    return { object.host_surface };
+}
+
 std::shared_ptr<SurfaceStore::SyncState> SurfaceStore::shared_sync_state(
     std::uint32_t id) const
 {
@@ -668,11 +696,13 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
                                  : CpuReadResult::State::PendingGpu, { }, 0 };
     if (surface && surface->gpu_generation() > surface->cpu_generation())
         return { CpuReadResult::State::PendingGpu, { }, 0 };
+    // Sample before reading. A concurrent write through a shared alias must
+    // remain visible to the next texture lookup even if this read missed it.
+    auto generations = memory.shared_write_generation_changes(
+        backing->base, backing->allocation_size);
     auto pixels = read_guest_argb(memory, *backing);
     if (!pixels)
         return { };
-    const auto generations = memory.shared_write_generation_changes(
-        backing->base, backing->allocation_size);
     std::uint64_t gpu_generation = 0;
     if (surface) {
         auto& baseline = sync->guest_pixel_snapshot;
@@ -725,14 +755,122 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         sync->guest_pixel_snapshot = *pixels;
     }
     if (generations)
-        sync->shared_page_generations = generations->page_generations;
+        sync->shared_page_generations = std::move(generations->page_generations);
     return { CpuReadResult::State::Completed, std::move(*pixels),
         gpu_generation };
+}
+
+namespace {
+
+    // MBX puts Y in the even bits and X in the odd bits. A valid square
+    // fits in a 32-bit byte allocation, so each coordinate fits in 16 bits.
+    constexpr std::uint32_t spread_bits(std::uint32_t value)
+    {
+        value = (value | (value << 8U)) & 0x00ff00ffU;
+        value = (value | (value << 4U)) & 0x0f0f0f0fU;
+        value = (value | (value << 2U)) & 0x33333333U;
+        return (value | (value << 1U)) & 0x55555555U;
+    }
+
+    bool valid_twiddled_region(
+        const SurfaceStore::Backing& backing, HostRectangle region)
+    {
+        const auto size =
+            std::uint64_t { backing.bytes_per_row } * backing.height;
+        return surface_is_twiddled_1555(backing) &&
+               size <= backing.allocation_size &&
+               size - 1U <= UINT32_MAX - backing.base && region.x >= 0 &&
+               region.y >= 0 && region.width && region.height &&
+               region.width <= backing.width &&
+               region.height <= backing.height &&
+               static_cast<std::uint32_t>(region.x) <=
+                   backing.width - region.width &&
+               static_cast<std::uint32_t>(region.y) <=
+                   backing.height - region.height;
+    }
+
+} // namespace
+
+std::optional<std::vector<std::uint32_t>> read_twiddled_1555(
+    AddressSpace& memory, const SurfaceStore::Backing& backing,
+    HostRectangle region)
+{
+    if (!valid_twiddled_region(backing, region))
+        return std::nullopt;
+    // Full uploads are contiguous in guest memory. For a clipped CPU draw
+    // only touch the requested texels, including at page boundaries.
+    std::optional<std::vector<std::byte>> source;
+    if (region.width == backing.width && region.height == backing.height) {
+        source = memory.read_bytes(
+            backing.base, backing.bytes_per_row * backing.height);
+        if (!source)
+            return std::nullopt;
+    }
+    std::vector<std::uint32_t> pixels(
+        std::size_t { region.width } * region.height);
+    for (std::uint32_t y = 0; y < region.height; ++y) {
+        const auto row = spread_bits(static_cast<std::uint32_t>(region.y) + y);
+        for (std::uint32_t x = 0; x < region.width; ++x) {
+            const auto column =
+                spread_bits(static_cast<std::uint32_t>(region.x) + x);
+            const auto offset = (row | (column << 1U)) * 2U;
+            std::uint16_t packed;
+            if (source) {
+                packed = static_cast<std::uint16_t>(
+                    std::to_integer<unsigned>((*source)[offset]) |
+                    (std::to_integer<unsigned>((*source)[offset + 1U]) << 8U));
+            } else {
+                const auto value = memory.read16(backing.base + offset);
+                if (!value)
+                    return std::nullopt;
+                packed = *value;
+            }
+            pixels[y * region.width + x] =
+                surface_decode_packed_555(backing.pixel_format, packed);
+        }
+    }
+    return pixels;
+}
+
+bool write_twiddled_1555(AddressSpace& memory,
+    const SurfaceStore::Backing& backing, HostRectangle region,
+    std::span<const std::uint32_t> pixels, std::size_t stride)
+{
+    if (!valid_twiddled_region(backing, region) || stride < region.width ||
+        pixels.size() < region.width ||
+        region.height - 1U > (pixels.size() - region.width) / stride)
+        return false;
+    // A clipped GPU writeback must leave unrelated guest stores untouched.
+    // Only a complete replacement can be copied as one contiguous allocation.
+    std::vector<std::byte> encoded;
+    if (region.width == backing.width && region.height == backing.height)
+        encoded.resize(backing.bytes_per_row * backing.height);
+    for (std::uint32_t y = 0; y < region.height; ++y) {
+        const auto row = spread_bits(static_cast<std::uint32_t>(region.y) + y);
+        for (std::uint32_t x = 0; x < region.width; ++x) {
+            const auto column =
+                spread_bits(static_cast<std::uint32_t>(region.x) + x);
+            const auto offset = (row | (column << 1U)) * 2U;
+            const auto packed = surface_encode_packed_555(
+                backing.pixel_format, pixels[y * stride + x]);
+            if (encoded.empty()) {
+                if (!memory.write16(backing.base + offset, packed))
+                    return false;
+            } else {
+                encoded[offset] = static_cast<std::byte>(packed & 0xffU);
+                encoded[offset + 1U] = static_cast<std::byte>(packed >> 8U);
+            }
+        }
+    }
+    return encoded.empty() || memory.copy_in(backing.base, encoded);
 }
 
 std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
     AddressSpace& memory, const Backing& backing) const
 {
+    if (surface_is_twiddled_1555(backing))
+        return read_twiddled_1555(
+            memory, backing, { 0, 0, backing.width, backing.height });
     if (backing.pixel_format == video_range_420) {
         if (!valid_video_planes(backing))
             return std::nullopt;
@@ -833,6 +971,8 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
 std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb_region(
     AddressSpace& memory, const Backing& backing, HostRectangle rectangle) const
 {
+    if (surface_is_twiddled_1555(backing))
+        return read_twiddled_1555(memory, backing, rectangle);
     const auto packed_555 = surface_is_packed_555(backing.pixel_format);
     if (!surface_is_32bit(backing.pixel_format) && !packed_555)
         return std::nullopt;
@@ -1146,6 +1286,12 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
     }
     std::vector<HostRectangle> rectangles;
     for (const auto& range : written_ranges) {
+        if (surface_is_twiddled_1555(*backing)) {
+            // Physical byte runs cross logical rows. Compare the whole
+            // image once, then merge only changed pixels as usual.
+            rectangles.push_back({ 0, 0, backing->width, backing->height });
+            break;
+        }
         const auto range_begin =
             static_cast<std::uint64_t>(range.address) - backing->base;
         const auto range_end = range_begin + range.size;
@@ -1737,6 +1883,13 @@ bool SurfaceStore::write_argb_region_to_guest(AddressSpace& memory,
         static_cast<std::uint64_t>(rectangle.width) * pixel_size;
     const auto last_row =
         static_cast<std::uint64_t>(rectangle.y) + rectangle.height - 1U;
+    if (surface_is_twiddled_1555(backing)) {
+        const auto start =
+            static_cast<std::size_t>(rectangle.y) * backing.width +
+            static_cast<std::uint32_t>(rectangle.x);
+        return write_twiddled_1555(
+            memory, backing, rectangle, pixels.subspan(start), backing.width);
+    }
     const auto required =
         last_row * backing.bytes_per_row +
         (static_cast<std::uint64_t>(rectangle.x) + rectangle.width) *

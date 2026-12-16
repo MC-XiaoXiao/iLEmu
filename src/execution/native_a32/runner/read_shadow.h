@@ -12,6 +12,7 @@
 
 struct ReadShadowLoad {
     uint32_t address;
+    uint32_t writeback_value;
     unsigned destination;
     unsigned writeback_register;
     unsigned width;
@@ -23,9 +24,10 @@ struct ReadShadowLoad {
 static inline bool shadow_decode_arm(uint32_t instruction, const uint32_t regs[16],
     uint32_t cpsr, struct ReadShadowLoad *load)
 {
-    // Keep the existing no-writeback transfers. Also admit A1 LDRB
-    // immediate pre-indexed with writeback (P=1, I=0, B=W=L=1).
-    const bool writeback = (instruction & 0x0f700000U) == 0x05700000U;
+    // A1 LDR/LDRB immediate post-indexing uses the original base for
+    // the read. P=0,W=1 is a different transfer (LDRT/LDRBT).
+    const bool post_index = (instruction & 0x0f300000U) == 0x04100000U;
+    const bool writeback = post_index || (instruction & 0x0f700000U) == 0x05700000U;
     if ((!writeback && (instruction & 0x0d300000U) != 0x05100000U) ||
         !ilemu_arm_condition_passed(instruction >> 28U, cpsr))
         return false;
@@ -42,8 +44,10 @@ static inline bool shadow_decode_arm(uint32_t instruction, const uint32_t regs[1
             return false;
         offset = regs[index] << ((instruction >> 7U) & 31U);
     }
+    const uint32_t adjusted = (instruction & (1U << 23U)) ? base + offset : base - offset;
     *load = (struct ReadShadowLoad) {
-        .address = (instruction & (1U << 23U)) ? base + offset : base - offset,
+        .address = post_index ? base : adjusted,
+        .writeback_value = adjusted,
         .destination = destination,
         .writeback_register = writeback ? base_register : 15U,
         .width = (instruction & (1U << 22U)) ? 1U : 4U,
@@ -80,6 +84,7 @@ static inline bool shadow_decode_thumb(uint16_t instruction, const uint32_t regs
         return false;
     *load = (struct ReadShadowLoad) {
         .address = address,
+        .writeback_value = 0,
         .destination = destination,
         .writeback_register = 15U,
         .width = width,
@@ -123,7 +128,7 @@ static inline void shadow_complete(uint32_t regs[16], const struct ReadShadowLoa
     // The load must finish before changing either guest register. An
     // unmatched or unavailable shadow still returns the original fault.
     if (load->writeback_register != 15U)
-        regs[load->writeback_register] = load->address;
+        regs[load->writeback_register] = load->writeback_value;
     regs[load->destination] = value;
     regs[15] += load->instruction_size;
 }

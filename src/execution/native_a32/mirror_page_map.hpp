@@ -18,7 +18,6 @@ class DataAliasBacking;
 struct MirrorPage : NativePage {
     std::shared_ptr<DataAliasBacking> alias = {};
     bool dirty = false;
-    bool canonical = false;
     std::uint8_t writebacks = 0;
 };
 

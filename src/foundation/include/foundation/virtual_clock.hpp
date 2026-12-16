@@ -7,9 +7,12 @@
 
 #pragma once
 
+#include "execution/clock_origin.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 namespace ilemu {
 
@@ -28,7 +31,12 @@ public:
     using CounterSource = std::function<std::uint64_t()>;
     // Configure while CPUs are idle. A source supplies the same absolute-time
     // domain as advance_to(); no source retains deterministic stepped time.
-    void set_counter_source(CounterSource source);
+    void set_counter_source(CounterSource source,
+        std::optional<execution::ClockOrigin> origin = std::nullopt);
+    // For a serial execution window with no time adjustments. Refresh after
+    // every kernel boundary, including changes to the guest calendar.
+    [[nodiscard]] std::optional<execution::ClockOrigin> counter_origin() const;
+    [[nodiscard]] std::optional<execution::ClockOrigin> wall_time_origin() const;
     [[nodiscard]] std::uint64_t now() const;
     [[nodiscard]] std::uint64_t wall_time() const;
     // Calendar time at monotonic zero; follows RTC adjustments atomically.
@@ -41,6 +49,7 @@ public:
 
 private:
     CounterSource counter_source_;
+    std::optional<execution::ClockOrigin> origin_;
     mutable std::atomic_uint64_t now_;
     std::atomic_int64_t wall_time_offset_;
 };

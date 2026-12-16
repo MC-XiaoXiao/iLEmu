@@ -198,6 +198,21 @@ namespace {
 
 } // namespace
 
+Observation observation(std::uint32_t identifier)
+{
+    for (const auto& profile : source_profiles) {
+        if (identifier == profile.source_property_request ||
+            (profile.player_property_request && identifier == profile.player_property_request))
+            return Observation::SourceProperty;
+        if (identifier == profile.create_reply)
+            return Observation::SourceCreated;
+    }
+    for (const auto& profile : category_volume_reply_profiles)
+        if (identifier == profile.identifier)
+            return Observation::CategoryVolume;
+    return Observation::None;
+}
+
 std::optional<CategoryVolume> decode_reply(
     std::uint32_t identifier, std::span<const std::byte> bytes)
 {

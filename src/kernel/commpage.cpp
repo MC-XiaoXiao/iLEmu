@@ -26,7 +26,9 @@ void CompatibilityKernel::install_commpage()
     const auto count = std::clamp(virtual_processor_count_, 1U, 255U);
     // kUP is bit 15; kNumCPUs occupies bits 16..23. Do not advertise CPU
     // features or user-accessible timers that the kernel does not implement.
-    page[0x21] = count == 1U ? std::byte { 0x80 } : std::byte { 0 };
+    // Native admission also serializes all guest threads on a UP model.
+    if (count == 1U)
+        page[0x21] = std::byte { 0x80 };
     page[0x22] = static_cast<std::byte>(count);
     page[0x34] = static_cast<std::byte>(count);
     page[0x35] = static_cast<std::byte>(count);

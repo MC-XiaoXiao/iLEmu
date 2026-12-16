@@ -47,6 +47,10 @@ struct SourceCreateReply {
 [[nodiscard]] std::optional<SourceCreateReply> decode_source_create_reply(
     std::uint32_t identifier, std::span<const std::byte> bytes);
 
+// Classify using the same profiles as the decoders, before copying a body.
+enum class Observation { None, SourceProperty, SourceCreated, CategoryVolume };
+[[nodiscard]] Observation observation(std::uint32_t identifier);
+
 // Fig media clients set typed float properties (including playback rate and
 // user volume) on a source, or on the player's current source. Preserve
 // explicit source identity so overlapping previews cannot affect one another.

@@ -4,6 +4,7 @@
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <utility>
@@ -30,6 +31,7 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
     std::memcpy(code.data(), image.data(), image.size());
     struct Entry { std::uint32_t address, offset, branch; };
     std::vector<Entry> entries;
+    std::uint32_t highest = 0;
     for (const auto symbol : symbols) {
         const auto binding = registry_.installed_symbols_.find(symbol);
         if (binding == registry_.installed_symbols_.end())
@@ -58,12 +60,14 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
             return {};
         code[fallback / 4] = instruction;
         entries.push_back({ address, offset, 0 });
+        highest = std::max(highest, address);
     }
 
-    // One ARM B replaces exactly the existing four-byte SVC. Start near
-    // the lower edge of its range and let the VM and helper agree on a gap.
-    const auto anchor = entries.front().address & ~(page - 1U);
-    const auto start = anchor > reach ? anchor - reach + 2 * page : 2 * page;
+    // The highest SVC sets the lower bound for backward ARM branches.
+    // Leave room for page rounding and the ARM PC bias regardless of symbol order.
+    const auto highest_page = highest & ~(page - 1U);
+    const auto start =
+        highest_page >= reach ? highest_page - reach + 2 * page : 2 * page;
     const auto base = memory_.map_native_anonymous_anywhere(start, 2 * page,
         MemoryPermission::Read | MemoryPermission::Write);
     if (!base)

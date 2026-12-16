@@ -24,8 +24,8 @@
 
 namespace ilemu {
 struct GlesWorkResult::Credits {
-    explicit Credits(bool jit) : suppress_unblocked_notify { jit } { }
-    const bool suppress_unblocked_notify;
+    // Failed capacity probes arm the next release under this same mutex.
+    // Command completion always signals independently of payload credits.
     std::mutex mutex;
     std::size_t count { }, bytes { }, results { }, result_bytes { };
     std::size_t preparations { }, preparation_bytes { };
@@ -70,8 +70,7 @@ namespace {
                 std::lock_guard lock { credits->mutex };
                 --credits->preparations;
                 credits->preparation_bytes -= bytes;
-                if (credits->suppress_unblocked_notify &&
-                    !std::exchange(credits->preparation_capacity_blocked, false))
+                if (!std::exchange(credits->preparation_capacity_blocked, false))
                     return;
             }
             notify_completion();
@@ -104,7 +103,7 @@ namespace {
     public:
         using Scheduling = CommandScheduling;
         explicit ProgramExecutor(bool jit)
-            : credits_ { std::make_shared<Credits>(jit) }
+            : credits_ { std::make_shared<Credits>() }
             , spin_ { jit && std::thread::hardware_concurrency() >= 4 }
             , thread_ { [this] { run(); } }
         {
@@ -735,8 +734,7 @@ GlesWorkResult::~GlesWorkResult()
         std::lock_guard lock { credits_->mutex };
         --credits_->results;
         credits_->result_bytes -= credit_bytes_;
-        if (credits_->suppress_unblocked_notify &&
-            !std::exchange(credits_->result_capacity_blocked, false))
+        if (!std::exchange(credits_->result_capacity_blocked, false))
             return;
     }
     notify_completion();

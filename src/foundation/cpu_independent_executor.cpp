@@ -31,9 +31,11 @@ namespace {
 using execution::StopReason;
 
 struct Cpu::SvcOffer {
-    execution::SvcCopyout request {};
+    execution::SvcBatch batch {};
     execution::RegisterCallBatch* calls = nullptr;
     std::function<void(std::uint32_t)> complete;
+    bool used_results = false;
+    std::uint32_t previous_syscall = 0;
 };
 
 void Cpu::offer_register_calls(execution::RegisterCallBatch& calls,
@@ -46,15 +48,33 @@ void Cpu::offer_register_calls(execution::RegisterCallBatch& calls,
     svc_offer_->complete = std::move(replay);
 }
 
+void Cpu::offer_svc_results(execution::SvcBatch::Results results,
+    std::function<void(std::uint32_t)> charge)
+{
+    // A more specific offer from the syscall handler takes precedence.
+    if (!svc_offer_ || svc_offer_->complete || !charge)
+        return;
+    // One-off time reads often precede stores. Keep them on inline page
+    // publication until this caller repeats the query or uses a fixed result.
+    const auto number = state_.registers[12];
+    const bool repeated = number == svc_offer_->previous_syscall &&
+        results.sample.read && results.sample.number == number;
+    if (!svc_offer_->used_results && !repeated &&
+        std::ranges::none_of(results.fixed,
+            [number](const auto& result) { return result.number == number; }))
+        return;
+    svc_offer_->batch = { std::move(results) };
+    svc_offer_->complete = std::move(charge);
+}
+
 void Cpu::offer_svc_copyout(std::uint32_t value,
     std::function<void(std::uint32_t)> charge)
 {
     if (!svc_offer_ || !charge)
         return;
     const auto& regs = state_.registers;
-    svc_offer_->request = {
-        regs[15], regs[12], regs[2], value, (state_.cpsr & 0x20U) != 0
-    };
+    svc_offer_->batch = { execution::SvcBatch::Copyout {
+        regs[15], regs[12], regs[2], value, (state_.cpsr & 0x20U) != 0 } };
     svc_offer_->complete = std::move(charge);
 }
 
@@ -229,14 +249,16 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 .deadline = deadline, .translation_observer = observer,
                 .block_end_pc = std::nullopt,
                 .guest_thread_incarnation = cpu.independent_thread_incarnation_,
-                .svc_copyout = offer.complete && !offer.calls ? &offer.request : nullptr,
+                .svc_batch = offer.complete && !offer.calls ? &offer.batch : nullptr,
                 .register_calls = offer.calls });
         execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - execution_started)
                 .count());
+        offer.used_results = offer.complete && !offer.calls && offer.batch.completed &&
+            std::holds_alternative<execution::SvcBatch::Results>(offer.batch.request);
         if (offer.complete) {
-            if (const auto count = offer.calls ? offer.calls->completed : offer.request.completed) {
+            if (const auto count = offer.calls ? offer.calls->completed : offer.batch.completed) {
                 offer.complete(count);
                 result.svc_calls += count;
                 performance_counters().record_svc(count);
@@ -322,6 +344,7 @@ CpuRunResult IndependentCpuExecutor::run(Cpu& cpu, std::uint64_t ticks,
                 cpu.svc_offer_ = &offer;
             cpu.svc_handler_(cpu, *run.svc);
             cpu.svc_offer_ = nullptr;
+            offer.previous_syscall = *run.svc == 0x80U ? cpu.state_.registers[12] : 0;
             if (!result.host_yielded && cooperative && !single_step &&
                 cpu.requested_halt_reason_ == Dynarmic::HaltReason { } &&
                 !callback_fault_ &&

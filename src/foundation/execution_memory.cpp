@@ -170,6 +170,12 @@ execution::DirectMemory ExecutionMemory::direct_memory()
         impl_->policy_.permits_unaligned ? 1U : 0U,
         impl_->policy_.pc_store_offset };
 }
+bool ExecutionMemory::try_write_leased(
+    std::uint32_t address, std::span<const std::byte> bytes)
+{
+    return impl_->active_ && !impl_->write_observer_ &&
+           impl_->memory_.try_write_leased_locked(address, bytes);
+}
 execution::MemoryRead ExecutionMemory::read(
     std::uint32_t address, execution::AccessSize size)
 {

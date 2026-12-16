@@ -70,11 +70,8 @@ void CompatibilityKernel::dispatch_bsd_signal_mask(Cpu& cpu, std::uint32_t numbe
     // The mask cannot change between direct read-only calls on the serial
     // CPU. Any intervening trap, scheduler return or memory assist ends
     // the offer. Retain ordinary dispatch for pending kernel work.
-    if (copied && cpu.accepts_svc_offers() && registers[1] == 0 &&
-        (registers[2] & 3U) == 0 && registers[12] == number &&
-        virtual_processor_count_ == 1U && !signal_state_.ready(processor) &&
-        !caught_signal_ready(processor) && pending_thread_aborts_.empty() &&
-        shared_state_->file_io.empty() && !shared_state_->microstackshots.enabled()) {
+    if (copied && registers[1] == 0 && (registers[2] & 3U) == 0 &&
+        registers[12] == number && can_batch_svc(cpu)) {
         cpu.offer_svc_copyout(previous, [this](std::uint32_t count) {
             const std::lock_guard lock { mutex_ };
             task_syscalls_->record_unix(count);

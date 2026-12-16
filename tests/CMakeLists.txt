@@ -21,3 +21,11 @@ ilemu_configure_target(hid_accelerometer_test)
 target_include_directories(hid_accelerometer_test PRIVATE ../src/kernel/include)
 target_link_libraries(hid_accelerometer_test PRIVATE iLEmu::foundation)
 add_test(NAME hid.accelerometer COMMAND hid_accelerometer_test)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # Like the native VM checks, supply a synthetic guest memory image.
+    add_executable(gles_frontend_test gles_frontend_test.cpp)
+    target_compile_options(gles_frontend_test PRIVATE -UNDEBUG -fno-access-control)
+    target_link_libraries(gles_frontend_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
+    add_test(NAME gles.frontend COMMAND gles_frontend_test)
+endif()

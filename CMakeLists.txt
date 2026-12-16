@@ -217,6 +217,10 @@ target_link_libraries(ilemu_core INTERFACE
 add_subdirectory(src/runtime)
 add_subdirectory(app)
 
+if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_subdirectory(tools/native_a32 EXCLUDE_FROM_ALL)
+endif()
+
 if(NOT ANDROID AND PROJECT_IS_TOP_LEVEL)
     option(ILEMU_BUILD_TESTS "Build iLEmu unit tests" ON)
     if(ILEMU_BUILD_TESTS)

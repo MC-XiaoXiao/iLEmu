@@ -312,7 +312,11 @@ bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
         return false;
     call.output().write("[gles] context-first dispatch functions=" +
                         std::to_string(resolved) + "\n");
+    // From this point wrappers resolve their own context. Retire queued
+    // TLS setters while their original context is still identifiable.
+    owner_.drain_guest_frontend(call);
     dispatch_ = std::move(table);
+    owner_.sync_guest_frontend(call.memory());
     return true;
 }
 

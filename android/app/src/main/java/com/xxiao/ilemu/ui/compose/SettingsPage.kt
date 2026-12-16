@@ -106,7 +106,7 @@ internal fun SettingsPage(
             if (unavailable != null) "$base\n$unavailable" else base
         }
         SessionExecutor.NATIVE_A32 ->
-            "${stringResource(R.string.session_executor_native_a32)}\n${SessionExecutor.nativeStatusDescription(context)}"
+            "${stringResource(R.string.session_executor_native_a32)}\n${SessionExecutor.nativeStatusDescription(context)}\n${stringResource(R.string.session_native_scheduling)}"
     }
 
     val appearanceModes = listOf(-1, 1, 2)
@@ -194,7 +194,7 @@ internal fun SettingsPage(
 
             SettingsSectionHeader(title = "JIT 默认设置")
             SettingsItem(
-                title = "CPU 核数",
+                title = stringResource(R.string.session_jit_cores),
                 summary = defaultCores.toString(),
                 onClick = { activeDialog = SettingsDialog.DEFAULT_CORES },
             )
@@ -295,7 +295,7 @@ internal fun SettingsPage(
         SettingsDialog.DEFAULT_CORES -> {
             val options = (1..8).toList()
             SingleChoiceDialog(
-                title = "CPU 核数",
+                title = stringResource(R.string.session_jit_cores),
                 options = options.map { it.toString() },
                 selectedIndex = options.indexOf(defaultCores).coerceAtLeast(0),
                 onSelect = { index ->

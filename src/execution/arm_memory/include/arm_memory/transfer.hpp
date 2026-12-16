@@ -35,4 +35,10 @@ struct Completion {
 // Commit destination/base/PC only after successful access. A data abort records
 // the adapter's fault registers without retiring the faulting instruction.
 Completion complete(CpuThreadState&, MemoryAccess&, const Transfer&);
+// An aligned scalar load can retire without releasing its instruction
+// lease if the adapter has already published a direct read translation.
+std::optional<Completion> try_direct_load(
+    CpuThreadState&, const DirectMemory&, const Transfer&);
+std::optional<Completion> try_leased_store(
+    CpuThreadState&, MemoryAccess&, const Transfer&);
 }

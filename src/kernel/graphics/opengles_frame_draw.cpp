@@ -8,6 +8,7 @@
 #include "graphics/gles_frame_draw.hpp"
 #include "graphics/surface_store.hpp"
 
+#include <algorithm>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -24,6 +25,7 @@ struct OpenGlesHle::FrameDraw {
     ResourceIdentity context;
     std::size_t issuer { };
     std::uint32_t framebuffer { }, color_renderbuffer { };
+    std::uint32_t draw_surface { };
     std::uint32_t following_error { };
     bool cancelled { };
     bool indexed { };
@@ -40,10 +42,10 @@ void OpenGlesHle::recycle_vertices(FrameDraw& draw)
 
 void OpenGlesHle::service_frame_draw(bool process_live)
 {
-    auto& front = pending_frame_draws_.front();
-    while (front && front->result->ready()) {
-        const auto pending =
-            std::exchange(front, std::move(pending_frame_draws_.back()));
+    while (!pending_frame_draws_.empty() &&
+           pending_frame_draws_.front()->result->ready()) {
+        const auto pending = std::move(pending_frame_draws_.front());
+        pending_frame_draws_.pop_front();
         const auto succeeded = pending->host->complete();
         recycle_vertices(*pending);
         if (!process_live || pending->owner != renderer_owner_)
@@ -65,27 +67,31 @@ void OpenGlesHle::service_frame_draw(bool process_live)
 void OpenGlesHle::cancel_frame_draw(std::optional<std::size_t> processor)
 {
     for (const auto& pending : pending_frame_draws_)
-        if (pending && (!processor || pending->issuer == *processor))
+        if (!processor || pending->issuer == *processor)
             pending->cancelled = true;
 }
 
 std::shared_ptr<const GlesWorkCompletion> OpenGlesHle::frame_draw_dependency(
     std::optional<std::size_t> processor) const
 {
-    const auto& last = pending_frame_draws_.back() ? pending_frame_draws_.back()
-                                                  : pending_frame_draws_.front();
-    if (last && (!processor || last->issuer == *processor))
-        return last->result->completion();
+    for (auto it = pending_frame_draws_.rbegin();
+        it != pending_frame_draws_.rend(); ++it) {
+        if (!processor || (*it)->issuer == *processor)
+            return (*it)->result->completion();
+    }
     return { };
 }
 
 bool OpenGlesHle::defer_frame_draw_error(
     std::size_t processor, std::uint32_t error)
 {
-    const auto& last = pending_frame_draws_.back() ? pending_frame_draws_.back()
-                                                  : pending_frame_draws_.front();
-    if (!last || last->issuer != processor || last->cancelled)
+    const auto found = std::find_if(pending_frame_draws_.rbegin(),
+        pending_frame_draws_.rend(), [processor](const auto& draw) {
+            return draw->issuer == processor && !draw->cancelled;
+        });
+    if (found == pending_frame_draws_.rend())
         return false;
+    const auto& last = *found;
     // Preserve the first error after this draw until the worker's own error
     // can be observed. Neither error is visible ahead of an older ticket.
     if (last->following_error == gles_abi::no_error)
@@ -96,11 +102,13 @@ bool OpenGlesHle::defer_frame_draw_error(
 std::optional<OpenGlesHle::FrameDrawPredecessor>
 OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
 {
-    const auto& prior = pending_frame_draws_.front();
-    if (!prior || pending_frame_draws_.back() || prior->cancelled ||
-        prior->issuer != call.cpu().processor_id() || prior->result->ready() ||
-        prior->binding.kind != RenderTargetKind::Framebuffer ||
-        !prior->binding.host_surface || pending_program_target_)
+    if (pending_frame_draws_.empty() ||
+        pending_frame_draws_.size() >= max_pending_frame_draws)
+        return std::nullopt;
+    const auto& prior = pending_frame_draws_.back();
+    if (prior->cancelled || prior->issuer != call.cpu().processor_id() ||
+        prior->result->ready() || !prior->binding.host_surface ||
+        pending_program_target_)
         return std::nullopt;
     const auto* context = current_context(call);
     if (!context || context->identity != prior->context ||
@@ -109,23 +117,50 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
     if (const auto* program = programs_.program(context->current_program);
         program && program->native_execution)
         return std::nullopt;
-    const auto framebuffer = context->framebuffers.find(prior->framebuffer);
-    if (framebuffer == context->framebuffers.end() ||
-        framebuffer->second.color_texture != prior->binding.framebuffer_texture ||
-        framebuffer->second.color_renderbuffer != prior->color_renderbuffer)
+    const auto& binding = prior->binding;
+    const auto& target = binding.host_surface;
+    if (!binding_live(binding) || !native_target_live(binding))
         return std::nullopt;
-    const auto* level = current_framebuffer_level(*context);
-    if (!level || !binding_live(prior->binding) || !native_target_live(prior->binding))
+    if (binding.kind == RenderTargetKind::Pixmap) {
+        if (prior->framebuffer || !prior->draw_surface ||
+            thread(call).draw_surface != prior->draw_surface)
+            return std::nullopt;
+        const auto* state = current_pixmap_surface(call);
+        if (!state || state != binding.pixmap_surface ||
+            state->identity != binding.surface_identity ||
+            state->backing_identifier != binding.backing_identifier)
+            return std::nullopt;
+        const auto cpu = target->cpu_generation();
+        if (cpu > state->backing_cpu_generation &&
+            target->gpu_generation() <= cpu)
+            return std::nullopt;
+    } else if (binding.kind == RenderTargetKind::Framebuffer) {
+        const auto framebuffer = context->framebuffers.find(prior->framebuffer);
+        if (framebuffer == context->framebuffers.end() ||
+            framebuffer->second.color_texture != binding.framebuffer_texture ||
+            framebuffer->second.color_renderbuffer != prior->color_renderbuffer)
+            return std::nullopt;
+        const auto* level = current_framebuffer_level(*context);
+        if (!level)
+            return std::nullopt;
+        if (!level->surface_id) {
+            // Each accepted draw retains one owner until core completion.
+            // Any additional owner requires normal copy-on-write handling.
+            const auto retained = std::count_if(pending_frame_draws_.begin(),
+                pending_frame_draws_.end(), [&](const auto& draw) {
+                    return draw->binding.host_surface == target;
+                });
+            const auto descriptor = target->descriptor();
+            if (level->native_lifetime.use_count() != 1 + retained ||
+                descriptor.width != level->width ||
+                descriptor.height != level->height ||
+                level->pixels().size() !=
+                    static_cast<std::size_t>(level->width) * level->height)
+                return std::nullopt;
+        }
+    } else {
         return std::nullopt;
-    const auto& target = prior->binding.host_surface;
-    const auto descriptor = target->descriptor();
-    // The texture store and the one preceding draw are the only private
-    // texture owners allowed here. Any extra owner needs normal COW handling.
-    if (!level->surface_id && (level->native_lifetime.use_count() != 2 ||
-            descriptor.width != level->width || descriptor.height != level->height ||
-            level->pixels().size() != static_cast<std::size_t>(level->width) *
-                    level->height))
-        return std::nullopt;
+    }
     const auto completion = prior->result->completion();
     const auto reader = target->reader();
     if (target->presentation_leased() || target->writer() != completion ||
@@ -139,7 +174,7 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
                 for (const auto& [index, image] : texture->levels) {
                     static_cast<void>(index);
                     if (image.host_surface == target || (image.surface_id &&
-                            image.surface_id == level->surface_id))
+                            image.surface_id == binding.backing_identifier))
                         return std::nullopt;
                 }
             }
@@ -183,6 +218,7 @@ try {
     pending->issuer = call.cpu().processor_id();
     pending->context = context.identity;
     pending->framebuffer = context.bound_framebuffer;
+    pending->draw_surface = thread(call).draw_surface;
     if (const auto found = context.framebuffers.find(pending->framebuffer);
         found != context.framebuffers.end())
         pending->color_renderbuffer = found->second.color_renderbuffer;
@@ -208,11 +244,26 @@ try {
         return set_gl_error(call, gles_abi::invalid_operation);
     }
     if (!pending->result) {
-        if (pending->binding.host_surface && pending_frame_draws_.back())
-            throw std::logic_error { "native GLES draw completion queue is full" };
-        pending->result = pending->host->enqueue(renderer_, pending->predecessor);
+        // Allocate the queue entry before publishing a native write. A failed
+        // allocation must never leave an accepted command without an observer.
+        const bool native = pending->binding.host_surface != nullptr;
+        if (native) {
+            if (pending_frame_draws_.size() >= max_pending_frame_draws)
+                throw std::runtime_error {
+                    "native GLES draw completion queue is full" };
+            pending_frame_draws_.push_back(pending);
+        }
+        try {
+            pending->result =
+                pending->host->enqueue(renderer_, pending->predecessor);
+        } catch (...) {
+            if (native)
+                pending_frame_draws_.pop_back();
+            throw;
+        }
         if (!pending->result) {
             if (pending->binding.host_surface) {
+                pending_frame_draws_.pop_back();
                 // A shared source can change while admission is unavailable.
                 // Nothing was accepted: release live inputs, keep the store
                 // gate, and prepare again after capacity returns.
@@ -243,11 +294,6 @@ try {
         performance_counters().record_draw();
     }
     if (pending->binding.host_surface) {
-        // Retain accepted tickets in order. Nonchained target access and
-        // observation consume these results before changing the surface.
-        auto& slot = pending_frame_draws_.front() ? pending_frame_draws_.back()
-                                                 : pending_frame_draws_.front();
-        slot = pending;
         pending->lease->consume();
         return;
     }

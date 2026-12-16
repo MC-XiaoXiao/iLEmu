@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "foundation/address_space.hpp"
 #include "foundation/userland_hle.hpp"
 #include "graphics/display.hpp"
 #include "graphics/gles_abi.hpp"
@@ -55,11 +57,11 @@ public:
     void enable_jit_draws() noexcept { jit_draws_ = true; }
 
     void reset();
-    void retire_thread(std::size_t processor);
+    void retire_thread(std::size_t processor, AddressSpace& memory);
     [[nodiscard]] bool needs_completion_poll() const noexcept
     {
         return (program_renderer_ && program_renderer_->has_pending_work()) ||
-               pending_frame_draws_.front() || sync_lease_ != nullptr;
+               !pending_frame_draws_.empty() || sync_lease_ != nullptr;
     }
     void service_graphics_completions(bool process_live = true);
     void cancel_pending_work(std::optional<std::size_t> processor = std::nullopt);
@@ -68,7 +70,7 @@ public:
         std::function<void(UserlandHleCall&, bool)> completion);
     void inherit_state(const OpenGlesHle& parent,
         std::uint32_t parent_pid, std::uint32_t child_pid,
-        std::size_t parent_processor);
+        std::size_t parent_processor, AddressSpace& memory);
     void set_display(std::shared_ptr<DisplayState> display);
     void set_guest_capabilities(OpenGlesGuestCapabilitySet profile);
     void set_shared_state(std::shared_ptr<KernelSharedState> shared_state);
@@ -402,19 +404,100 @@ private:
     [[nodiscard]] ContextState* eagl_context(UserlandHleCall& call);
     [[nodiscard]] ContextState default_context_state(
         std::uint32_t client_api = 1U) const;
+    struct StateCall {
+        std::size_t processor;
+        ContextState* context;
+        std::string_view symbol;
+        UserlandHleCall* live;
+        std::span<const std::uint32_t> words;
+
+        std::uint32_t argument(std::size_t index) const;
+        bool null_input(std::size_t index) const;
+        std::optional<std::uint32_t> input_word(
+            std::size_t pointer, std::size_t index) const;
+    };
+    using StateSetter = void (OpenGlesHle::*)(const StateCall&);
+    struct GuestFrontend {
+        struct Command {
+            std::string_view symbol;
+            std::uint32_t words;
+            StateSetter apply;
+        };
+        static const Command commands[43];
+        static constexpr std::uint32_t header_size = 32;
+        std::uint32_t data {}, host_read_offset { header_size };
+        std::size_t owner_processor {};
+        bool attempted {}, owner_retired {};
+        AddressSpace::MappingObservation mapping;
+        void install(UserlandHleCall& call);
+        void disarm(AddressSpace& memory);
+    };
+    std::optional<GuestFrontend> guest_;
+    ContextState* guest_context();
+    void sync_guest_frontend(AddressSpace& memory);
+    void drain_guest_frontend(UserlandHleCall& call);
+    void drain_guest_records(AddressSpace& memory, UserlandHleCall* call);
+    void inherit_guest_frontend(const OpenGlesHle& parent,
+        std::size_t parent_processor, AddressSpace& memory);
+    void set_gl_error(std::size_t processor, std::uint32_t error);
+    void alpha_function(const StateCall& call, float reference);
+    void matrix_data(const StateCall& call);
+    void transform(const StateCall& call);
+    void projection(const StateCall& call);
+    void set_texture_parameter(const StateCall& call, std::uint32_t value);
+    bool set_texture_environment(const StateCall& call, float parameter);
+    void set_client_array(const StateCall& call);
+    void set_blend_equation(const StateCall& call);
+    void set_load_identity(const StateCall& call);
+    void set_push_matrix(const StateCall& call);
+    void set_pop_matrix(const StateCall& call);
+    void set_active_texture(const StateCall& call);
+    void set_client_active_texture(const StateCall& call);
+    void set_enable(const StateCall& call);
+    void set_disable(const StateCall& call);
+    void set_matrix_mode(const StateCall& call);
+    void set_depth_mask(const StateCall& call);
+    void set_front_face(const StateCall& call);
+    void set_cull_face(const StateCall& call);
+    void set_bind_texture(const StateCall& call);
+    void set_blend_func(const StateCall& call);
+    void set_pixel_storei(const StateCall& call);
+    void set_bind_buffer(const StateCall& call);
+    void set_alpha_func(const StateCall& call);
+    void set_tex_parameteri(const StateCall& call);
+    void set_tex_parameterf(const StateCall& call);
+    void set_tex_envi(const StateCall& call);
+    void set_tex_envf(const StateCall& call);
+    void set_normal_pointer(const StateCall& call);
+    void set_clear_color(const StateCall& call);
+    void set_viewport(const StateCall& call);
+    void set_scissor(const StateCall& call);
+    void set_color_mask(const StateCall& call);
+    void set_color4f(const StateCall& call);
+    void set_color4ub(const StateCall& call);
+    void set_vertex_pointer(const StateCall& call);
+    void set_color_pointer(const StateCall& call);
+    void set_tex_coord_pointer(const StateCall& call);
+    void set_tex_envfv(const StateCall& call);
+    void set_line_width(const StateCall& call);
+    void set_stencil_mask(const StateCall& call);
+    void set_alpha_funcx(const StateCall& call);
+    void set_tex_parameterx(const StateCall& call);
+    void set_tex_envx(const StateCall& call);
     bool destroy_context(std::uint32_t handle);
     [[nodiscard]] std::uint32_t active_texture(
         ContextState& context, std::uint32_t target);
     void set_gl_error(UserlandHleCall& call, std::uint32_t error);
-    void set_array_pointer(UserlandHleCall& call, std::uint32_t array);
+    void set_array_pointer(const StateCall& call, std::uint32_t array);
     [[nodiscard]] GlesMatrix* current_matrix(ContextState& context);
     [[nodiscard]] std::vector<GlesMatrix>* current_matrix_stack(
         ContextState& context);
-    void multiply_current_matrix(UserlandHleCall& call, GlesMatrix matrix);
+    void multiply_current_matrix(const StateCall& call, GlesMatrix matrix);
+    struct VertexInputs;
     [[nodiscard]] bool read_array(UserlandHleCall& call,
         const ContextState::ArrayPointer& array, std::uint32_t index,
         std::span<float> destination, bool normalized,
-        std::span<std::byte, 4 * sizeof(std::uint32_t)> client_bytes) const;
+        std::span<const std::byte> cached, std::uint32_t first_cached) const;
     void register_lighting(UserlandHleRegistry& registry);
     struct LightingDraw {
         explicit LightingDraw(const ContextState& context, std::uint32_t mode);
@@ -440,7 +523,7 @@ private:
     };
     [[nodiscard]] std::optional<GlesRasterVertex> read_vertex(
         UserlandHleCall& call, const ContextState& context, std::uint32_t index,
-        const ProgrammableDrawState* programmable, LightingDraw* lighting) const;
+        const VertexInputs& inputs, LightingDraw* lighting) const;
     [[nodiscard]] std::optional<ProgrammableDrawState> programmable_draw_state(
         const ContextState& context) const;
     [[nodiscard]] std::optional<std::uint32_t> core_surface_identifier(
@@ -537,9 +620,10 @@ private:
         const GlesRasterState& raster, bool indexed,
         std::shared_ptr<const GlesWorkCompletion> predecessor);
     struct FrameDraw;
-    std::array<std::shared_ptr<FrameDraw>, 2> pending_frame_draws_;
+    static constexpr std::size_t max_pending_frame_draws = 32;
+    std::deque<std::shared_ptr<FrameDraw>> pending_frame_draws_;
     bool jit_draws_ { };
-    // At most two draws can be in flight. Large meshes remain one-shot.
+    // Retain only two small scratch buffers. Large meshes remain one-shot.
     static constexpr std::size_t scratch_limit = 16;
     std::array<std::vector<GlesRasterVertex>, 2> vertex_scratch_;
     void recycle_vertices(FrameDraw& draw);

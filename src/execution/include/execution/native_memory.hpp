@@ -14,7 +14,9 @@
 namespace ilemu::execution {
 
 constexpr std::size_t native_page_size = 4096;
-constexpr std::size_t native_canonical_arena_count = 6;
+// Leave room for long-lived compositors as applications come and go.
+// This is a per-VM ceiling. Storage is allocated one arena at a time.
+constexpr std::size_t native_canonical_arena_count = 16;
 enum class NativeAccess { Read = 1, Write = 2, Execute = 4 };
 using NativePageBytes = std::array<std::byte, native_page_size>;
 
@@ -62,11 +64,17 @@ public:
     // Exec can retain the owned host process after revoking its old mappings.
     virtual bool reset_for_exec() noexcept { return false; }
 
+    // VmMap coalesces adjacent mappings. Keep a bounded history of original
+    // allocation boundaries, invalidating a whole hint on any overlap.
+    virtual void anonymous_allocation(std::uint32_t, std::uint64_t) noexcept {}
+    virtual void mapping_changed(std::uint32_t, std::uint64_t) noexcept {}
+
     // Notify only while the address space owns the memory gate. Bound the
     // change list so notification after a guest write cannot fail allocation.
+    virtual bool has_canonical_page(std::uint32_t) const noexcept { return false; }
     void record_changed_page(std::uint32_t base) noexcept
     {
-        if (full_refresh_ || (changed_count_ != 0 &&
+        if (full_refresh_ || has_canonical_page(base) || (changed_count_ != 0 &&
                 changed_pages_[changed_count_ - 1] == base))
             return;
         if (changed_count_ == changed_pages_.size()) {
@@ -157,12 +165,19 @@ public:
     // Refresh a cached mapping without preparing a speculative access.
     // Empty tells the runner to discard the mapping.
     virtual std::optional<NativePage> refresh_page(std::uint32_t base) = 0;
+    // Offer a clean neighbor from resident storage. A lease may install a
+    // read translation, but must never initiate I/O or charge a guest fault.
+    virtual std::optional<NativePage> read_ahead_page(
+        std::uint32_t, std::uint32_t, unsigned, bool) { return {}; }
     // Migrate a proven private data page to canonical physical storage.
     // The runner retains its own pin through UNMAP or reap.
     virtual std::optional<CanonicalPage> offer_unobserved_canonical_page(std::uint32_t)
     {
         return {};
     }
+    // The first page faulted on a store. Prefault eligible zero-fill neighbors
+    // under the same lease and return an independent RW/NX pin for each page.
+    virtual std::size_t offer_anonymous_range(std::uint32_t, std::span<CanonicalPage>) { return 0; }
     // Opt in when an equal stamp certifies previously validated aliases.
     // An unknown stamp requires exact validation under the current lease.
     virtual std::optional<CanonicalObserverStamp> canonical_observer_stamp() const noexcept
@@ -177,13 +192,11 @@ public:
         for (auto& page : pages)
             page.permitted = false;
     }
-    // Recheck already validated aliases using their previous stamp when the
-    // implementation can prove which mappings could have changed.
-    virtual void refresh_unobserved_canonical_pages(std::span<CanonicalPage> pages,
-        std::optional<CanonicalObserverStamp>)
-    {
-        validate_unobserved_canonical_pages(pages);
-    }
+    // Under the exclusive lease, return the exact addresses invalidated since
+    // the previous scan. A missing journal requires a complete validation.
+    virtual std::optional<std::span<const std::uint32_t>> canonical_changes(
+        std::optional<CanonicalObserverStamp>) { return {}; }
+    virtual void reclaim_canonical_storage() {}
     virtual bool is_page_current(std::uint32_t, const NativePage&) const
     {
         return false;

@@ -10,12 +10,13 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <deque>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
-#include <vector>
 
 namespace ilemu {
 
@@ -43,7 +44,8 @@ struct GuestExecutionCoordinator::Impl {
 
     std::mutex mutex;
     std::condition_variable completion_available;
-    std::vector<Channel> channels;
+    // Parked workers retain references across additions at the back.
+    std::deque<Channel> channels;
     std::size_t outstanding { };
     bool stopping { };
     CpuTimeSource cpu_time_source;
@@ -70,6 +72,28 @@ GuestExecutionCoordinator::GuestExecutionCoordinator(std::size_t worker_count,
 GuestExecutionCoordinator::~GuestExecutionCoordinator()
 {
     stop();
+}
+
+std::size_t GuestExecutionCoordinator::ensure_channels(std::size_t requested)
+{
+    std::lock_guard lock { impl_->mutex };
+    if (impl_->stopping || impl_->outstanding)
+        throw std::logic_error { "cannot grow active guest execution channels" };
+    auto& channels = impl_->channels;
+    while (channels.size() < requested) {
+        const auto index = channels.size();
+        try {
+            auto& channel = channels.emplace_back();
+            channel.worker = std::thread([this, index] { worker_loop(index); });
+        } catch (const std::exception&) {
+            // Allocation or thread creation can fail under resource pressure.
+            // No request has been published, and earlier workers stay valid.
+            if (channels.size() > index)
+                channels.pop_back();
+            break;
+        }
+    }
+    return channels.size();
 }
 
 void GuestExecutionCoordinator::stop() noexcept
@@ -320,6 +344,9 @@ void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
         const execution::GuestCooperationScope cooperation {
             request.cooperation_signal, request.completion_generation,
             request.commit_signal, request.commit_generation };
+        std::optional<execution::NativeDispatchScope> native;
+        if (request.native_dispatch)
+            native.emplace(*request.native_dispatch);
         std::optional<AddressSpace::ExclusiveAccess> access;
         if (request.exclusive_memory)
             access.emplace(*request.exclusive_memory);
@@ -377,8 +404,8 @@ void GuestExecutionCoordinator::worker_loop(std::size_t index)
 {
     // Each slot has a stable host worker and memory view; host affinity remains
     // the OS scheduler's responsibility and is not part of Guest CPU identity.
-    auto& channel = impl_->channels[index];
     std::unique_lock lock { impl_->mutex };
+    auto& channel = impl_->channels[index];
     for (;;) {
         channel.work_available.wait(lock, [this, &channel] {
             return impl_->stopping || channel.state == Impl::State::Submitted;

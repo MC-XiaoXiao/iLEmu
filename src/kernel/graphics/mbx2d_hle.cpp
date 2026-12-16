@@ -27,6 +27,7 @@
 #include "graphics/display.hpp"
 #include "graphics/gles_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
+#include "graphics/surface_twiddle.hpp"
 #include "kernel/kernel_shared_state.hpp"
 #include "graphics/mbx2d_abi.hpp"
 #include "foundation/output.hpp"
@@ -794,6 +795,12 @@ std::optional<std::vector<std::uint32_t>> Mbx2dHle::read_guest_region(
             !surface_is_packed_555(surface.backing->pixel_format)))
         return std::nullopt;
     const auto& backing = *surface.backing;
+    if (surface_is_twiddled_1555(backing)) {
+        return read_twiddled_1555(call.memory(), backing,
+            { static_cast<std::int32_t>(x), static_cast<std::int32_t>(y),
+                static_cast<std::uint32_t>(width),
+                static_cast<std::uint32_t>(height) });
+    }
     const auto backing_bytes_per_pixel =
         surface_bytes_per_pixel(backing.pixel_format);
     if (backing.bytes_per_row <
@@ -908,8 +915,10 @@ Mbx2dHle::CpuWriteState Mbx2dHle::try_write_region(const ResolvedSurface& surfac
         static_cast<std::uint64_t>(x + width) * backing_bytes_per_pixel;
     if (final_byte > backing.allocation_size)
         return CpuWriteState::Failed;
+    const auto twiddled = surface_is_twiddled_1555(backing);
     std::vector<std::byte> encoded(
-        static_cast<std::size_t>(width) * backing_bytes_per_pixel);
+        twiddled ? 0U
+                 : static_cast<std::size_t>(width) * backing_bytes_per_pixel);
     const auto needs_current = !replaces_entire_surface || gpu.has_value();
     auto mapping = needs_current && surface.host_surface
                        ? surface.host_surface->try_map_current_cpu(
@@ -923,7 +932,10 @@ Mbx2dHle::CpuWriteState Mbx2dHle::try_write_region(const ResolvedSurface& surfac
             return CpuWriteState::PendingGpu;
         mapping->set_damage(damage);
     }
-    for (std::int64_t row = 0; row < height; ++row) {
+    if (twiddled && !write_twiddled_1555(call.memory(), backing, damage, pixels,
+                        static_cast<std::size_t>(width)))
+        return CpuWriteState::Failed;
+    const auto write_row = [&](std::int64_t row) {
         if (surface_is_packed_555(backing.pixel_format)) {
             for (std::int64_t column = 0; column < width; ++column) {
                 const auto pixel =
@@ -957,7 +969,10 @@ Mbx2dHle::CpuWriteState Mbx2dHle::try_write_region(const ResolvedSurface& surfac
             backing.base +
             static_cast<std::uint32_t>((y + row) * backing.bytes_per_row +
                                        x * backing_bytes_per_pixel);
-        if (!call.memory().copy_in(address, encoded))
+        return call.memory().copy_in(address, encoded);
+    };
+    for (std::int64_t row = 0; row < height; ++row) {
+        if (!twiddled && !write_row(row))
             return CpuWriteState::Failed;
         if (mapping) {
             const auto offset = static_cast<std::size_t>(

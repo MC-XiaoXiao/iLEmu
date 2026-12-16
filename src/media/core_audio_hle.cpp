@@ -80,7 +80,9 @@ namespace {
     constexpr std::uint32_t audio_timestamp_host_time_valid = 1U << 1U;
     constexpr std::uint32_t audio_timestamp_rate_scalar_valid = 1U << 2U;
     constexpr std::uint32_t audio_buffer_list_size = 16;
-    constexpr std::uint32_t callback_stack_size = 4096;
+    // The firmware mixer calls into libSystem and can use over 5 KiB just
+    // playing an alert. A one-page stack overwrites the adjacent PCM buffer.
+    constexpr std::uint32_t callback_stack_size = 64U * 1024U;
     constexpr std::uint32_t callback_stack_argument_space = 16;
     constexpr std::uint32_t maximum_buffer_frame_size = 16384;
     constexpr std::uint64_t virtual_time_units_per_second = 1'000'000'000ULL;

@@ -44,6 +44,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -581,17 +582,23 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
             return false;
         }
         has_visible_message = true;
-        const auto receiver =
-            preferred_pending_mach_receiver_locked(candidate_port, false);
-        if (queued_receiver ? (!receiver || *receiver != receive.processor)
-                            : receiver.has_value())
-            return false;
+        // A sole direct waiter has already passed the ownership and ticket
+        // checks above. Competing waiters still require compound FIFO order.
+        if (!pending_mach_receives_.empty() &&
+            !(queued_receiver && !receive.receive_is_port_set &&
+                candidate_port == receive.receive_object && pending_mach_receives_.size() == 1U)) {
+            const auto receiver =
+                preferred_pending_mach_receiver_locked(candidate_port, false);
+            if (queued_receiver ? (!receiver || *receiver != receive.processor)
+                                : receiver.has_value())
+                return false;
+        }
         queued_port = candidate_port;
         queue = candidate;
         return true;
     };
 
-    if (!delivery && !select_queue(queued_port)) {
+    if (!delivery && !select_queue(queued_port) && receive.receive_is_port_set) {
         const auto port_set_object = queued_port;
         if (const auto port_set =
                 shared_state_->mach_port_set_preposts.find(port_set_object);
@@ -654,8 +661,19 @@ CompatibilityKernel::receive_mach_message_locked(PendingMachReceive& receive,
         shared_state_->mach_port_objects.sequence_number(queued_port)
             .value_or(0);
     const auto context = shared_state_->mach_port_contexts.find(queued_port);
+    // Keep the queued representation intact for LARGE retries, descriptor
+    // translation and input observers. Only the copyout scratch is transient.
+    std::array<std::byte, 256> local;
+    std::span<std::byte> storage = local;
+    std::unique_ptr<std::byte[]> large;
+    const auto size = mach_ipc::receive_buffer_size(
+        pending_message.bytes.size(), receive.options, shared_state_->darwin_version);
+    if (size > local.size()) {
+        large = std::make_unique_for_overwrite<std::byte[]>(size);
+        storage = { large.get(), size };
+    }
     auto received = mach_ipc::prepare_received_message(pending_message,
-        queued_port, receive.options, sequence_number,
+        storage, queued_port, receive.options, sequence_number,
         context != shared_state_->mach_port_contexts.end() ? context->second
                                                            : 0U,
         shared_state_->darwin_version);

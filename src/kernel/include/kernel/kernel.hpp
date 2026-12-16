@@ -513,9 +513,10 @@ public:
         const auto activity = foreground_activity();
         return activity.launching ? activity.process : std::nullopt;
     }
-    void set_absolute_time_source(VirtualClock::CounterSource source)
+    void set_absolute_time_source(VirtualClock::CounterSource source,
+        std::optional<execution::ClockOrigin> origin = std::nullopt)
     {
-        shared_state_->clock.set_counter_source(std::move(source));
+        shared_state_->clock.set_counter_source(std::move(source), origin);
     }
     [[nodiscard]] std::uint64_t current_absolute_time() const
     {
@@ -555,10 +556,10 @@ public:
     }
     void set_host_file_completion_wake(std::function<void()> wake, bool reliable);
     void set_host_network_policy(HostNetworkPolicy policy);
-    // Configure before allocating guest threads or caching blocked waits.
-    void set_scoped_semaphore_polling(bool enabled)
+    // Set before publishing the commpage or caching blocked waits.
+    void set_native_thread_execution(bool enabled)
     {
-        scoped_semaphore_polling_ = enabled;
+        native_thread_execution_ = enabled;
     }
     [[nodiscard]] WifiSnapshot wifi_snapshot() const
     {
@@ -803,6 +804,7 @@ private:
     };
 
     void dispatch_arm_fast_trap(Cpu& cpu);
+    [[nodiscard]] bool can_batch_svc(const Cpu& cpu) const;
     void dispatch_bsd(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_process_sockets(Cpu& cpu);
     [[nodiscard]] bool dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number);
@@ -899,7 +901,7 @@ private:
     [[nodiscard]] bool dispatch_bsd_shared_region(
         Cpu& cpu, std::uint32_t number);
     [[nodiscard]] const DyldSharedCache* dyld_shared_cache_for(
-        const std::filesystem::path& path);
+        const std::filesystem::path& path, int descriptor = -1);
     [[nodiscard]] bool dispatch_bsd_debug(Cpu& cpu, std::uint32_t number);
     [[nodiscard]] bool dispatch_bsd_security(Cpu& cpu, std::uint32_t number);
     void dispatch_bsd_csr(Cpu& cpu);
@@ -1067,7 +1069,7 @@ private:
         const std::filesystem::path& image_path, std::uint32_t mapping_address,
         std::uint32_t mapping_size, std::uint64_t file_offset,
         bool shared_cache_mapping = false,
-        std::shared_ptr<const MachOImage> parsed_image = { });
+        std::shared_ptr<const MachOImage> parsed_image = { }, int descriptor = -1);
     void install_commpage();
     void configure_darwin_notify_state();
     struct PendingMachSend {
@@ -1596,6 +1598,7 @@ private:
 
     public:
         bool empty() const { return receives_.empty(); }
+        std::size_t size() const { return receives_.size(); }
         bool contains(std::size_t slot) const { return receives_.contains(slot); }
         auto begin() const { return receives_.begin(); }
         auto end() const { return receives_.end(); }
@@ -1697,8 +1700,8 @@ private:
     // Knote changes affect this process's descriptor namespace. Shared I/O
     // producers retain their independent cross-process generation.
     std::uint64_t local_io_event_generation_ { };
+    bool native_thread_execution_ { };
     std::uint64_t host_poll_descriptor_generation_ { 1 };
-    bool scoped_semaphore_polling_ { };
     // CPU numbers are dense cluster slots. Keep storage through cancellation
     // and reuse, but never retain an observation across wait replacement.
     struct PendingIoPollSlots {
