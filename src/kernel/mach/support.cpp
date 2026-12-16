@@ -579,8 +579,8 @@ namespace mach_support {
         // A receive may be asleep on this object without any queued message.
         // Make the scheduler revisit its cached namespace capability on the
         // next poll.
-        state.note_mach_queue_topology_change_locked(object);
         state.mach_send_waiters.destroy(object, state.clock.now());
+        state.note_mach_queue_topology_change_locked(object);
         state.mach_send_possible_armed_destinations.erase(object);
         struct RemovalGuard {
             KernelSharedState& state;

@@ -113,8 +113,10 @@ void CoreAudioHle::start_native_io(UserlandHleCall& call)
 void CoreAudioHle::finish_native_io_start(UserlandHleCall& call,
     std::uint32_t io_proc_id, std::uint32_t result)
 {
-    if (auto* state = find_io_proc(call.process_id(), true, io_proc_id))
+    if (auto* state = find_io_proc(call.process_id(), true, io_proc_id)) {
         state->starting = false;
+        note_schedule_change();
+    }
     set_native_io_result(call, result);
 }
 

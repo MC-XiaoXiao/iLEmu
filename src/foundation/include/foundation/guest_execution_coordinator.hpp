@@ -63,6 +63,17 @@ struct GuestExecutionRequest {
     std::optional<std::size_t> host_channel { };
     std::optional<std::size_t> scheduled_processor { };
     execution::NativeDispatch* native_dispatch { };
+    // Only a latency-critical lane asks peers to yield on a non-SVC stop.
+    bool yield_peers_on_completion { };
+    std::optional<std::chrono::steady_clock::time_point> absolute_deadline { };
+    std::chrono::steady_clock::time_point completed_at { };
+    // Cancellation before the first CPU call consumes no guest quantum.
+    bool skipped_before_entry { };
+    // Bounded JIT runs stop at guest tick/trap boundaries only.
+    bool tick_budget_only { };
+    // A singleton can enter the kernel directly and needs its scheduler
+    // context installed immediately before the first CPU call.
+    std::function<void()> on_serial_entry { };
 
     [[nodiscard]] std::size_t channel() const noexcept
     {
@@ -118,7 +129,7 @@ public:
     [[nodiscard]] static bool in_execution_channel() noexcept;
 
 private:
-    void bind_processor_locked(GuestExecutionRequest& request);
+    static void execute_bound(GuestExecutionRequest& request, std::uint64_t* processor_owner) noexcept;
     void publish_locked(GuestExecutionRequest& request,
         execution::GuestCooperationSignal* commit_signal = nullptr,
         std::uint64_t commit_generation = 0, bool control_owner = false);

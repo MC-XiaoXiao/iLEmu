@@ -643,6 +643,11 @@ struct KernelSharedState {
     AmbientLightSensorProfile ambient_light_sensor;
     std::uint32_t ambient_light_hid_service { };
     HidAmbientLightSensor ambient_light_input;
+    [[nodiscard]] std::uint64_t hid_poll_generation() const noexcept
+    {
+        return hid_event_queue.delivery_generation_snapshot() +
+            ambient_light_input.schedule_generation();
+    }
     bool apple_key_store_available { };
     bool effaceable_storage_available { true };
     bool virtual_effaceable_storage_available { };

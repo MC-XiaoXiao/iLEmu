@@ -58,7 +58,11 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
             result.reason == GuestDispatchReason::RealtimeReceiver ||
             result.reason == GuestDispatchReason::RealtimeCallback ||
             result.reason == GuestDispatchReason::FrameDependency ||
-            result.reason == GuestDispatchReason::IpcDependency);
+            result.reason == GuestDispatchReason::IpcDependency ||
+            result.reason == GuestDispatchReason::FramePreference);
+    continuation_thread_ = host_continuation;
+    if (!host_continuation)
+        continuation_bypasses_ = 0;
     if (host_continuation && !guest_control &&
         (!urgent || continuation_bypasses_ >= preferred_process_burst_limit)) {
         result.preferred_thread = host_continuation;
@@ -68,29 +72,33 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
     // age-based opportunity as well, subject to the same per-head debt below.
     // Retry a denied grant rather than synchronizing with every fourth turn.
     constexpr std::size_t age_interval = 12;
-    const bool age_turn = observation.boost_ui && !guest_control &&
-        ++ui_dispatches_ >= age_interval;
-    if (age_turn) {
-        result.preferred_thread = scheduler.oldest_runnable_thread_except();
-        result.reason = GuestDispatchReason::Ordinary;
+    if (observation.boost_ui && !guest_control) {
+        if (ui_dispatches_ < age_interval)
+            ++ui_dispatches_;
+        if (ui_dispatches_ == age_interval) {
+            if (!age_grant_ || !runnable(scheduler, *age_grant_))
+                age_grant_ = scheduler.oldest_runnable_thread_except();
+            result.preferred_thread = age_grant_;
+            result.reason = GuestDispatchReason::Ordinary;
+        }
     }
     const auto finish = [&] {
-        if (!host_continuation || result.preferred_thread == host_continuation)
-            continuation_bypasses_ = 0;
-        else if (!guest_control && urgent &&
-                 continuation_bypasses_ < preferred_process_burst_limit)
+        if (host_continuation && !guest_control && result.preferred_thread != host_continuation &&
+            continuation_bypasses_ < preferred_process_burst_limit)
             ++continuation_bypasses_;
-        if (age_turn && result.preferred_thread)
-            ui_dispatches_ = 0;
-        if (result.reason == GuestDispatchReason::ForegroundProcess &&
-            result.preferred_thread)
-            last_foreground_preference_ = result.preferred_thread->process;
+        foreground_grant_ = result.reason == GuestDispatchReason::ForegroundProcess
+            ? result.preferred_thread : std::nullopt;
         return result;
     };
     if (preference_turns_.size() != scheduler.processor_count())
         preference_turns_.resize(scheduler.processor_count());
-    const auto info = result.preferred_thread
-        ? scheduler.info(*result.preferred_thread) : std::nullopt;
+    // A burst break can return an empty hint. Arbitrate on the processor
+    // that the input/frame owner was bypassing even on that ordinary turn.
+    auto target = result.preferred_thread;
+    if (!target && observation.frame_preference_thread)
+        target = observation.input_target_thread ? observation.input_target_thread
+                                                 : observation.frame_preference_thread;
+    const auto info = target ? scheduler.info(*target) : std::nullopt;
     const auto processor = info && info->bound_processor
         ? *info->bound_processor : 0U;
     auto& turns = preference_turns_[processor];
@@ -121,7 +129,8 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
     // Its progress cannot renew the skipped thread's host preference budget.
     if (turn->bypasses >= preferred_process_burst_limit ||
         (turn->deadline && observation.now >= *turn->deadline)) {
-        result.preferred_thread.reset();
+        // Keep the exact head, including its processor binding, through admission.
+        result.preferred_thread = ordinary_head;
         result.reason = GuestDispatchReason::Ordinary;
     } else if (result.preferred_thread) {
         ++turn->bypasses;
@@ -205,6 +214,16 @@ void GuestDispatchPolicy::observe_execution(std::size_t /*processor*/,
 {
     if (ticks_consumed == 0U)
         return;
+    if (thread == foreground_grant_) {
+        last_foreground_preference_ = thread.process;
+        foreground_grant_.reset();
+    }
+    if (thread == continuation_thread_)
+        continuation_bypasses_ = 0;
+    if (thread == age_grant_) {
+        age_grant_.reset();
+        ui_dispatches_ = 0;
+    }
     // Real progress retires this thread's debt even after processor migration.
     for (auto& turns : preference_turns_)
         std::erase_if(turns, [&](const auto& entry) {
@@ -477,6 +496,14 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
 
     if (observation.active_process)
         realtime_burst_deadline_.reset();
+
+    // Soft lane preferences compete with other hints before continuation,
+    // age and queue-head arbitration. Never replace a resolved grant.
+    if (observation.frame_preference_thread &&
+        runnable(scheduler, *observation.frame_preference_thread))
+        return direct(observation.frame_preference_thread, GuestDispatchReason::FramePreference);
+    if (observation.deferred_thread && runnable(scheduler, *observation.deferred_thread))
+        return direct(observation.deferred_thread, GuestDispatchReason::DeferredThread);
 
     if (observation.foreground_transition_process) {
         auto decision = decide_interactive_process(scheduler,

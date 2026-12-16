@@ -1149,6 +1149,8 @@ private:
     };
     using MachPollDependencies = boost::container::small_vector<MachPollDependency, 4>;
     [[nodiscard]] bool mach_poll_clean_locked() const;
+    [[nodiscard]] bool workqueue_poll_clean_locked() const;
+    [[nodiscard]] bool graphics_poll_pending_locked() const;
     [[nodiscard]] bool pending_mach_poll_snapshot_current_locked(
         std::uint64_t io_generation) const;
     [[nodiscard]] std::optional<std::uint64_t> pending_hid_sample_deadline() const;
@@ -1221,7 +1223,7 @@ private:
     };
     void refresh_pending_event_processor_locked(std::size_t processor,
         const BsdSyscallContext* entry = nullptr);
-    void note_timer_deadline_transition() noexcept;
+    void note_timer_deadline_transition(bool poll = true) noexcept;
     void note_local_device_timer_transition() noexcept;
     [[nodiscard]] bool socket_defunct(std::uint32_t fd) const;
     [[nodiscard]] std::optional<std::uint32_t> defunct_socket_send_error(

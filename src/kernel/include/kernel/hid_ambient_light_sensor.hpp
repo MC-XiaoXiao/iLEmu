@@ -2,6 +2,7 @@
 #pragma once
 
 #include "kernel/hid_event_queue.hpp"
+#include <atomic>
 #include <mutex>
 
 namespace ilemu {
@@ -13,27 +14,39 @@ public:
     void open(std::uint64_t now)
     {
         std::lock_guard lock { mutex_ };
+        if (open_)
+            return;
         open_ = true;
         schedule(now);
     }
     void close()
     {
         std::lock_guard lock { mutex_ };
+        if (!open_)
+            return;
         open_ = false;
-        next_sample_.reset();
-        last_sample_.reset();
+        schedule(0);
     }
     void set_continuous(bool enabled, std::uint64_t now)
     {
         std::lock_guard lock { mutex_ };
+        if (continuous_ == enabled)
+            return;
         continuous_ = enabled;
         schedule(now);
     }
     void set_report_interval(std::uint32_t microseconds, std::uint64_t now)
     {
         std::lock_guard lock { mutex_ };
-        period_ = static_cast<std::uint64_t>(microseconds) * 1'000U;
+        const auto period = static_cast<std::uint64_t>(microseconds) * 1'000U;
+        if (period_ == period)
+            return;
+        period_ = period;
         schedule(now);
+    }
+    [[nodiscard]] std::uint64_t schedule_generation() const noexcept
+    {
+        return schedule_generation_.load(std::memory_order_acquire);
     }
     [[nodiscard]] std::optional<std::uint64_t> next_deadline() const
     {
@@ -58,13 +71,15 @@ private:
         if (!open_ || !continuous_ || period_ == 0U) {
             last_sample_.reset();
             next_sample_.reset();
-            return;
+        } else {
+            // Only the first sample of a stream is immediately due.
+            next_sample_ = last_sample_ ? *last_sample_ + period_ : now;
         }
-        // Legacy HID sessions can reapply the interval from the report
-        // callback. Only the first sample of a stream is immediately due.
-        next_sample_ = last_sample_ ? *last_sample_ + period_ : now;
+        // A sibling can change the next interrupt without queuing a report.
+        schedule_generation_.fetch_add(1, std::memory_order_release);
     }
     mutable std::mutex mutex_;
+    std::atomic_uint64_t schedule_generation_ { };
     bool open_ { };
     bool continuous_ { };
     std::uint64_t period_ { 100'000'000U };

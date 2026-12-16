@@ -400,6 +400,9 @@ bool CompatibilityKernel::workqueue_kevent_poll_required(
         workqueue_mach_subscription_.mask != candidate.dependencies) {
         std::lock_guard mach_lock { shared_state_->mach_mutex };
         queues.update_subscription(workqueue_mach_subscription_, candidate.dependencies);
+        if (poll_gate_.attached())
+            workqueue_mach_subscription_.dirty->generation.store(
+                queues.latest(candidate.dependencies), std::memory_order_release);
     }
     cached = std::move(candidate);
     return false;
@@ -514,8 +517,14 @@ bool CompatibilityKernel::request_workqueue_kevents(Cpu* requesting_cpu)
         if (poll_gate_.attached()) {
             std::optional<std::uint64_t> now;
             if (workqueue_kevent_poll_required(registrations, now,
-                    before.scoped(EventPollGate::SharedIo) + before.objects, false, &before))
-                note_workqueue_kevent_transition();
+                    before.scoped(EventPollGate::SharedIo) + before.objects, false, &before)) {
+                // Missing knote observations retain their sources and a
+                // bounded probe in the outer gate. A rebuild is not a new
+                // registration mutation and must not redirty every pass.
+                workqueue_mach_poll_cache_.reset();
+                if (requesting_cpu)
+                    invalidate_event_poll();
+            }
         }
         return true;
     }

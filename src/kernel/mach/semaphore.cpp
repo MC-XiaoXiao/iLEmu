@@ -112,6 +112,7 @@ std::uint32_t CompatibilityKernel::signal_semaphore_state_locked(
     std::vector<WokenThread>* woken_threads)
 {
     auto& waiters = semaphore.waiters;
+    const bool wake_posix = !waiters.empty() && semaphore.io_object_id;
     if (all) {
         if (woken_threads)
             woken_threads->reserve(waiters.size());
@@ -131,6 +132,8 @@ std::uint32_t CompatibilityKernel::signal_semaphore_state_locked(
     } else if (prepost) {
         ++semaphore.count;
     }
+    if (wake_posix)
+        shared_state_->note_io_object_transition(semaphore.io_object_id);
     return 0;
 }
 
@@ -300,6 +303,8 @@ void CompatibilityKernel::wait_on_semaphore_object(Cpu& cpu,
         } else {
             const auto processor =
                 static_cast<std::uint32_t>(cpu.processor_id());
+            if (posix_semaphore && shared_state_->io_object_generation && !wait->io_object_id)
+                wait->io_object_id = allocate_io_object_id();
             wait->waiters.emplace_back(process_.pid, processor);
             pending_semaphore_waits_[cpu.processor_id()] =
                 PendingSemaphoreWait { wait_object, cpu.processor_id(),

@@ -132,6 +132,7 @@ struct XnuScheduledSlice {
     std::uint64_t runnable_generation { };
     bool front_continuation { };
     std::uint64_t native_token { };
+    std::uint64_t reservation_token { };
 };
 
 struct XnuThreadSchedulingInfo {
@@ -285,6 +286,12 @@ public:
     [[nodiscard]] std::optional<XnuScheduledSlice> choose_next(
         std::size_t processor,
         std::optional<XnuThreadId> preferred = std::nullopt);
+    // Speculative JIT selection removes queue eligibility only. Resolve each
+    // reservation once, before any ordered kernel dispatch can change its owner.
+    [[nodiscard]] std::optional<XnuScheduledSlice> reserve_slice(
+        std::size_t processor, std::optional<XnuThreadId> preferred = std::nullopt);
+    bool activate_reserved_slice(const XnuScheduledSlice&);
+    bool cancel_reserved_slice(const XnuScheduledSlice&);
     // Native reservations can share a guest processor while their helpers
     // run. Install its serial context only when the control owner commits.
     [[nodiscard]] std::optional<XnuScheduledSlice> reserve_native_slice(
@@ -465,7 +472,7 @@ private:
         // A hold can change visible state before the dispatched slice returns.
         // Its execution must still be accounted exactly once.
         bool execution_pending { };
-        std::uint64_t native_execution_token { };
+        std::uint64_t execution_token { };
         std::int32_t queued_priority { };
         std::uint64_t enqueue_sequence { };
         std::uint64_t runnable_enqueue_sequence { };
@@ -495,7 +502,8 @@ private:
         RealtimeQueue::node_type realtime_node;
     };
 
-    enum class QueuePosition { Front, Back };
+    enum class QueuePosition { Front, Back, Restore };
+    enum class Selection { Immediate, Native, Reserve };
 
     static std::int32_t clamp_priority(std::int32_t priority);
     static std::uint32_t priority_usage_shift(
@@ -507,7 +515,9 @@ private:
     void release_processor_context(const ThreadRecord& record);
     void install_processor_context(const ThreadRecord& record, std::size_t processor);
     [[nodiscard]] std::optional<XnuScheduledSlice> choose_next_for_execution(
-        std::size_t processor, std::optional<XnuThreadId> preferred, bool native);
+        std::size_t processor, std::optional<XnuThreadId> preferred, Selection selection);
+    void dispatch_slice(ThreadRecord& record, std::size_t processor, bool native);
+    ThreadRecord* reserved_record(const XnuScheduledSlice& slice);
     void finish_host_await(ThreadRecord& record);
     void enqueue(ThreadRecord& record, QueuePosition position);
     void remove_from_queue(XnuThreadId thread, ThreadRecord& record);
@@ -582,7 +592,7 @@ private:
     bool external_realtime_clock_ { };
     std::uint64_t scheduler_tick_ { };
     std::uint64_t next_enqueue_sequence_ { };
-    std::uint64_t next_native_execution_token_ { };
+    std::uint64_t next_execution_token_ { };
     bool dispatch_diagnostics_enabled_ { };
 };
 

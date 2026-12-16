@@ -1747,10 +1747,17 @@ bool CompatibilityKernel::kevent_mach_poll_required(std::uint32_t queue_fd,
                 continue;
             // pending_io_deadline_locked covers timers below readable
             // queues. Keep the conservative probe on all other paths.
-            if ((untracked && registration.timer) ||
-                (registration.filter == darwin::kqueue::filter_mach_port &&
-                    !mach_kevent_observation_current(registration)))
+            if (untracked && registration.timer)
                 return true;
+            if (registration.filter == darwin::kqueue::filter_mach_port &&
+                !mach_kevent_observation_current(registration)) {
+                // A nested descriptor probe may have short-circuited before
+                // this knote. Resolve it under the IPC lock before deciding
+                // that the whole wait has an unknown Mach dependency.
+                if (!poll_gate_.attached() || ready_mach_kevent_name(registration) ||
+                    !mach_kevent_observation_current(registration))
+                    return true;
+            }
             if (dependencies &&
                 registration.filter == darwin::kqueue::filter_mach_port) {
                 dependencies->push_back({ registration.empty_mach_queue_object,

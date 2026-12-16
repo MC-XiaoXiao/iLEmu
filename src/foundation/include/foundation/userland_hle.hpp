@@ -366,6 +366,11 @@ public:
     [[nodiscard]] bool pending_call(std::size_t processor) const;
     [[nodiscard]] bool has_pending_calls() const;
     [[nodiscard]] bool pending_host_continuation(std::size_t processor) const;
+    [[nodiscard]] bool pending_call_uses_host_wake(std::size_t processor) const;
+    void set_pending_call_wake(std::function<void()> wake)
+    {
+        pending_call_wake_ = std::move(wake);
+    }
     [[nodiscard]] bool pending_call_ready(std::size_t processor) const;
     [[nodiscard]] std::optional<std::uint64_t> pending_call_sequence(
         std::size_t processor) const;
@@ -574,6 +579,7 @@ private:
         std::uint16_t registration_id;
         std::uint64_t sequence;
         bool host_continuation;
+        bool host_wake;
         std::function<bool()> ready;
         Handler completion;
         UserlandHleCall::ReturnBoundary return_boundary {
@@ -586,6 +592,7 @@ private:
     bool finish_call(UserlandHleCall& call);
     std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>>
         call_gates_;
+    std::function<void()> pending_call_wake_;
     std::map<std::size_t, PendingHostCall> pending_host_calls_;
     std::map<std::size_t, std::uint64_t> host_call_thread_generations_;
     std::uint64_t process_incarnation_ { }, mapping_generation_ { 1 };

@@ -84,8 +84,10 @@ void UserlandHleRegistry::park_call(UserlandHleCall& call)
                   call.entry_address_, call.registration_id_,
                   call.pending_sequence_, call.pending_host_continuation_ &&
                       call.return_boundary_ == UserlandHleCall::ReturnBoundary::LinkRegister,
-                  std::move(call.pending_ready_),
+                  call.pending_host_continuation_, std::move(call.pending_ready_),
                   std::move(call.pending_completion_), call.return_boundary_ });
+    if (pending_call_wake_)
+        pending_call_wake_();
     // Even an already completed ticket parks once. The next serial kernel
     // boundary observes its retained level state, so publication cannot race
     // the scheduler's subsequent Block transition and lose a wakeup.
@@ -106,6 +108,12 @@ bool UserlandHleRegistry::pending_host_continuation(std::size_t processor) const
 {
     const auto pending = pending_host_calls_.find(processor);
     return pending != pending_host_calls_.end() && pending->second.host_continuation;
+}
+
+bool UserlandHleRegistry::pending_call_uses_host_wake(std::size_t processor) const
+{
+    const auto pending = pending_host_calls_.find(processor);
+    return pending != pending_host_calls_.end() && pending->second.host_wake;
 }
 
 bool UserlandHleRegistry::pending_call_ready(std::size_t processor) const
@@ -150,6 +158,9 @@ bool UserlandHleRegistry::complete_pending_call(
     const bool completed = !call.pending_ready_;
     if (!finish_call(call))
         throw std::runtime_error { "cannot resume pending HLE return path" };
+    // A completion may release another parked call without a new host edge.
+    if (pending_call_wake_ && !pending_host_calls_.empty())
+        pending_call_wake_();
     return completed;
 }
 
