@@ -4202,6 +4202,11 @@ class CpuExecutionPool {
     };
 
 public:
+    ArmArchitectureVersion architecture() const noexcept
+    {
+        return cpu_model_.architecture_version();
+    }
+
     CpuExecutionPool(AddressSpace& memory, Dynarmic::ExclusiveMonitor& monitor,
         std::size_t execution_slot_count, std::size_t first_processor_id,
         const ArmCpuModel& cpu_model,
@@ -6261,6 +6266,11 @@ Cpu::Cpu(
 }
 
 Cpu::~Cpu() = default;
+
+ArmArchitectureVersion Cpu::architecture() const noexcept
+{
+    return execution_pool_->architecture();
+}
 
 namespace {
     template <class Run> CpuRunResult run_with_file_faults(Run&& run)

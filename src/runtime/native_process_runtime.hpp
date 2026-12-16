@@ -33,6 +33,40 @@ public:
     NativeProcessRuntime(Output& output, std::size_t processor_count)
         : output_ { output }, processor_threads_(processor_count) { }
 
+    // Return only an unactivated UP reservation. The next admit rebuilds
+    // dispatch_ and the ordinary commit path never sees this token.
+    [[nodiscard]] bool defer_for_panel(XnuScheduler& scheduler,
+        const XnuScheduledSlice& slice, bool overdue)
+    {
+        if (!overdue || processor_threads_.size() != 1 || panel_retries_ >= 2) {
+            panel_retries_ = 0;
+            return false;
+        }
+        if (!scheduler.native_slice_pending(slice) ||
+            !scheduler.complete_slice(slice.thread, 0, XnuSliceCompletion::HostCooperate,
+                XnuTimeAccounting::Deferred))
+            throw std::logic_error { "lost native panel reservation" };
+        ++panel_retries_;
+        return true;
+    }
+
+    // Revalidate exact dispatch hints at each ticket, including same-VM peers.
+    static bool has_runnable_peer(const XnuScheduler& scheduler,
+        const GuestDispatchObservation& hint)
+    {
+        const auto ready = [&](const std::optional<XnuThreadId>& thread) {
+            if (!thread)
+                return false;
+            const auto info = scheduler.info(*thread);
+            return info && info->state == XnuThreadState::Runnable;
+        };
+        return (hint.realtime_notification_pending &&
+                   (ready(hint.realtime_receiver_thread) || ready(hint.realtime_callback_thread))) ||
+            (hint.realtime_inflight && ready(hint.realtime_inflight_thread)) ||
+            ready(hint.frame_dependency_thread) || ready(hint.input_target_thread) ||
+            ready(hint.queued_input_thread) || ready(hint.ipc_dependency_thread);
+    }
+
     // A local exclusive reservation belongs to the virtual processor.
     // Returning to an older processor after migration is also a switch.
     bool switch_thread(XnuThreadId thread, std::size_t processor, bool parallel) noexcept
@@ -326,6 +360,7 @@ private:
     std::vector<const AddressSpace*> address_spaces_;
     std::vector<execution::NativeDispatch> dispatch_;
     std::vector<execution::NativePeer> peers_;
+    unsigned panel_retries_ { };
     unsigned peak_threads_ { 1 };
     std::size_t peak_vms_ { 1 };
     std::uint64_t shared_vm_batches_ { };

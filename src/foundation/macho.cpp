@@ -451,6 +451,7 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
         image.file_generation_ = *known_generation;
     }
 
+    std::optional<ContentIdentity> cached_container;
     ScopedFileDescriptor input;
     if (!image_bytes && !image.immutable_file_view_) {
         do {
@@ -468,6 +469,10 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
                                        path.string() };
         }
         image.file_generation_ = file_generation_from_stat(file_stat);
+        if (!known_identity) {
+            cached_container = cached_file_identity(path, *image.file_generation_);
+            known_identity = cached_container;
+        }
         if (known_identity) {
             image_bytes = find_immutable_snapshot(*image.file_generation_,
                 *known_identity, static_cast<std::uint64_t>(file_stat.st_size),
@@ -530,9 +535,9 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
     // ContentIdentity names the bytes on disk, not the architecture-specific
     // view selected below.  The watcher and file identity cache hash the
     // complete container, so using the same identity here is required for
-    // cold catalog scans, loader lookups, and hot refreshes to agree.  FAT
-    // images always compute this value locally because a caller-provided
-    // identity from an older catalog may have named only a selected slice.
+    // cold catalog scans, loader lookups, and hot refreshes to agree. Only
+    // reuse a generation-validated container identity for FAT images: an
+    // older caller-provided catalog identity may name a selected slice.
     const auto container_magic = read_be_u32(container, 0U);
     const bool fat_container =
         !image_header_offset.has_value() && container_magic == fat_magic;
@@ -541,8 +546,10 @@ MachOImage MachOImage::parse(const std::filesystem::path& path,
             "FAT Mach-O cannot use a shared cache file view"
         };
     }
-    const ContentIdentity container_identity =
-        known_identity && !fat_container ? *known_identity : sha256(container);
+    if (fat_container && input.value >= 0 && !cached_container)
+        cached_container = cached_file_identity(path, *image.file_generation_);
+    const auto& identity = fat_container ? cached_container : known_identity;
+    const ContentIdentity container_identity = identity ? *identity : sha256(container);
     if (fat_container) {
         image.fat_container_ = true;
         const auto architecture_count = read_be_u32(container, 4U);

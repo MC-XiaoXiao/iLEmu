@@ -1920,6 +1920,36 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     }
 }
 
+void OpenGlesHle::bind_guest_frontend(
+    UserlandHleCall& call, std::uint32_t context)
+{
+    // GLI may populate its dispatch table after this first EGL bind.
+    // Its public wrappers must remain available for persistent
+    // pass-through.
+    if (guest_ && !guest_->attempted && context != 0) {
+        // Eligibility can change across contexts. Only install consumes the attempt.
+        std::string_view reason;
+        const auto api = contexts_.at(context).client_api;
+        if (api != 1U && api != 2U)
+            reason = "client_api";
+        else if (dispatch_hle_->uses_context_first_dispatch())
+            reason = "context_first";
+        else if (detect_eagl_context_abi(call) != EaglContextAbi::HostManagedPublicAbi)
+            reason = "eagl_abi";
+        else if (call.symbol_address("_gliCreateContext") ||
+            call.symbol_address("_gliCreateContextWithShared"))
+            reason = "gli_create";
+        else
+            reason = guest_->install(call);
+        if (!reason.empty() && !guest_skip_logged_) {
+            guest_skip_logged_ = true;
+            call.output().write("[native-a32] GLES guest skipped pid=" +
+                std::to_string(call.process_id()) + " reason=" + std::string(reason) + "\n");
+        }
+    }
+    sync_guest_frontend(call.memory());
+}
+
 void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
 {
     // Drawable queries call the firmware's Objective-C runtime.
@@ -2130,7 +2160,7 @@ void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
             const auto hle_context = eagl_contexts_.find(key);
             if (hle_context != eagl_contexts_.end()) {
                 current.context = hle_context->second;
-                sync_guest_frontend(call.memory());
+                bind_guest_frontend(call, current.context);
                 call.set_return(1U);
                 return;
             }
@@ -2178,7 +2208,7 @@ void OpenGlesHle::register_eagl(UserlandHleRegistry& registry)
                     context = eagl_contexts_.emplace(eagl_key, handle).first;
                 }
                 completed_thread.context = context->second;
-                sync_guest_frontend(completed.memory());
+                bind_guest_frontend(completed, completed_thread.context);
             });
         });
     registry.register_objc_class_method(std::string { opengles_image },
@@ -2533,18 +2563,7 @@ void OpenGlesHle::complete_make_current(UserlandHleCall& call)
         current.draw_surface = draw;
         current.read_surface = read;
         current.context = context;
-        // GLI may populate its dispatch table after this first EGL bind.
-        // Its public wrappers must remain available for persistent
-        // pass-through.
-        if (guest_ && !guest_->attempted && context != 0 &&
-            contexts_.at(context).client_api == 1U &&
-            !dispatch_hle_->uses_context_first_dispatch() &&
-            detect_eagl_context_abi(resumed) ==
-                EaglContextAbi::HostManagedPublicAbi &&
-            !resumed.symbol_address("_gliCreateContext") &&
-            !resumed.symbol_address("_gliCreateContextWithShared"))
-            guest_->install(resumed);
-        sync_guest_frontend(resumed.memory());
+        bind_guest_frontend(resumed, context);
         if (context != 0 && draw != 0 && surfaces_.at(draw).backing_identifier) {
             auto& profile = contexts_.at(context).guest_capabilities;
             profile = open_gles_framebuffer_capabilities(profile);
@@ -3921,6 +3940,14 @@ void OpenGlesHle::set_tex_envx(const StateCall& call)
         fixed_environment_value(call.argument(1), call.argument(2)));
 }
 
+UserlandHleRegistry::Handler OpenGlesHle::setter(StateSetter apply)
+{
+    return [this, apply](UserlandHleCall& call) {
+        (this->*apply)({ call.cpu().processor_id(), current_context(call),
+            call.symbol(), &call, {} });
+    };
+}
+
 void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
 {
     registry.register_guest_function(
@@ -3934,12 +3961,6 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
                            UserlandHleRegistry::Handler handler) {
         registry.register_state_function(std::string { opengles_image },
             std::move(symbol), std::move(handler));
-    };
-    const auto setter = [this](StateSetter apply) {
-        return [this, apply](UserlandHleCall& call) {
-            (this->*apply)({ call.cpu().processor_id(), current_context(call),
-                call.symbol(), &call, {} });
-        };
     };
     add("_glGetError", [this](UserlandHleCall& call) {
         collect_program_draw_errors();

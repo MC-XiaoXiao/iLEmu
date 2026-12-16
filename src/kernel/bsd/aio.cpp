@@ -216,8 +216,7 @@ void CompatibilityKernel::dispatch_bsd_aio(Cpu& cpu, std::uint32_t number)
                 : cancelled ? darwin::aio::canceled : darwin::aio::all_done);
         // Cancellation can release FIFO capacity or start another owner's
         // head inline. The matched open description is retained above.
-        if (userland_hle_.routine_policy() ==
-            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration) {
+        if (poll_gate_.attached()) {
             if (cancelled) {
                 note_local_io_event_transition_locked();
                 shared_state_->note_file_event_transition();

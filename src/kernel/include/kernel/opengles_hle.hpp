@@ -417,23 +417,27 @@ private:
             std::size_t pointer, std::size_t index) const;
     };
     using StateSetter = void (OpenGlesHle::*)(const StateCall&);
+    UserlandHleRegistry::Handler setter(StateSetter apply);
     struct GuestFrontend {
         struct Command {
             std::string_view symbol;
             std::uint32_t words;
             StateSetter apply;
         };
-        static const Command commands[43];
+        static const Command commands[63];
         static constexpr std::uint32_t header_size = 32;
         std::uint32_t data {}, host_read_offset { header_size };
         std::size_t owner_processor {};
         bool attempted {}, owner_retired {};
         AddressSpace::MappingObservation mapping;
-        void install(UserlandHleCall& call);
+        std::string_view install(UserlandHleCall& call);
         void disarm(AddressSpace& memory);
     };
     std::optional<GuestFrontend> guest_;
+    bool guest_skip_logged_ {};
     ContextState* guest_context();
+    bool has_linked_program(const ContextState* context) const;
+    void bind_guest_frontend(UserlandHleCall& call, std::uint32_t context);
     void sync_guest_frontend(AddressSpace& memory);
     void drain_guest_frontend(UserlandHleCall& call);
     void drain_guest_records(AddressSpace& memory, UserlandHleCall* call);
@@ -447,6 +451,13 @@ private:
     void set_texture_parameter(const StateCall& call, std::uint32_t value);
     bool set_texture_environment(const StateCall& call, float parameter);
     void set_client_array(const StateCall& call);
+    void set_depth_func(const StateCall& call);
+    void set_use_program(const StateCall& call);
+    void set_attribute_enabled(const StateCall& call);
+    void set_attribute_pointer(const StateCall& call);
+    void set_current_attribute(const StateCall& call);
+    void set_uniform_scalar(const StateCall& call);
+    void set_uniform_data(const StateCall& call);
     void set_blend_equation(const StateCall& call);
     void set_load_identity(const StateCall& call);
     void set_push_matrix(const StateCall& call);

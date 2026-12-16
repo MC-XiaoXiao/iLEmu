@@ -48,6 +48,11 @@ ExecutionMemory::acquire_native_software_assist()
     impl_->require_checked();
     return impl_->memory_.acquire_native_software_assist();
 }
+std::shared_ptr<const execution::CodeIdentity>
+ExecutionMemory::instruction_model_identity() const noexcept
+{
+    return impl_->model_.compilation_identity();
+}
 execution::ThumbArithmeticProfile
 ExecutionMemory::thumb_arithmetic_profile() const noexcept
 {

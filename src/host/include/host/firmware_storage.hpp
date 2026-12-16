@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ilemu {
@@ -18,6 +19,12 @@ namespace ilemu {
 class FirmwareStorage {
 public:
     using Attributes = std::map<std::string, std::vector<std::byte>>;
+    // hfstar materializes compressed data forks. The compression payload
+    // is redundant and can exceed the host filesystem's xattr block.
+    static constexpr bool preserve_attribute(std::string_view name)
+    {
+        return name.starts_with("user.") && name != "user.com.apple.decmpfs";
+    }
     static Attributes attributes(const std::filesystem::path& path);
     static void attributes(
         const std::filesystem::path& path, const Attributes& values);

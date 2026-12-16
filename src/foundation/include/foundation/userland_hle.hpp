@@ -145,7 +145,9 @@ public:
     // in the image directory. Returns the adjacent private data page.
     [[nodiscard]] std::optional<std::uint32_t> install_arm_frontend(
         std::span<const std::string_view> symbols,
-        std::span<const std::uint8_t> image, std::span<const std::byte> initial);
+        std::span<const std::uint8_t> image, std::span<const std::byte> initial,
+        std::string_view* failed_symbol = nullptr, bool allow_sparse = false,
+        std::size_t* installed_count = nullptr);
     // Verify the firmware at the intercepted entry before installing an ARMv7
     // argument gate. Calls outside the inclusive range stay in the guest.
     [[nodiscard]] bool guard_unsigned_argument(
@@ -420,6 +422,7 @@ private:
         std::uint8_t prefix_arguments { };
         std::uint32_t original_entry { };
         std::shared_ptr<const ArgumentGuardPatch> argument_guard_patch { };
+        bool thumb_patchable_8 { };
     };
     struct CachedMappedSymbol {
         std::uint32_t symbol_index { };
@@ -428,6 +431,7 @@ private:
         std::uint8_t patch_size { };
         bool guest_function { };
         bool guest_data_symbol { };
+        bool thumb_patchable_8 { };
     };
     struct HleRuleKey {
         std::string image_suffix;
@@ -449,6 +453,7 @@ private:
         bool guest_function { };
         std::string symbol;
         std::optional<HleRuleKey> rule;
+        bool thumb_patchable_8 { };
     };
     struct HleRuleView {
         std::string_view image_suffix;
@@ -469,6 +474,7 @@ private:
         bool guest_function { };
         std::string_view symbol;
         std::optional<HleRuleView> rule;
+        bool thumb_patchable_8 { };
     };
     struct SharedHlePlan {
         ContentIdentity generation_identity;
@@ -632,8 +638,29 @@ private:
     std::map<std::tuple<std::uint16_t, std::string, std::uint8_t>,
         std::uint32_t>
         callable_aliases_;
-    std::map<std::string, std::uint32_t, std::less<>> installed_symbols_;
-    std::map<std::string, bool, std::less<>> installed_symbol_thumb_;
+    struct SymbolBinding {
+        std::uint32_t address;
+        // Data-only exports have no instruction mode.
+        std::optional<bool> thumb;
+        bool operator==(const SymbolBinding&) const = default;
+    };
+    struct InstalledSymbol {
+        std::string name;
+        SymbolBinding binding;
+    };
+    // Each index entry aliases a row in an immutable per-mapping table.
+    // A fork shares the entire ordered index until the next publication.
+    using SymbolIndex = std::vector<std::shared_ptr<const InstalledSymbol>>;
+    std::shared_ptr<SymbolIndex> installed_symbols_;
+    [[nodiscard]] const SymbolBinding* binding(std::string_view name) const;
+    struct SymbolBatch {
+        UserlandHleRegistry& registry;
+        // Names are borrowed from the image or patch queues until commit.
+        std::unordered_map<std::string_view, SymbolBinding> changes;
+        const SymbolBinding* find(std::string_view name) const;
+        bool data(std::string_view name, std::uint32_t address);
+        void commit();
+    };
     struct ImageSuffixHash {
         using is_transparent = void;
         std::size_t operator()(std::string_view suffix) const noexcept

@@ -18,8 +18,8 @@ public:
         : kernel_ { kernel }, scheduler_ { scheduler }, thread_ { thread },
           serial_scanout_ { serial_scanout } { }
 
-    // Bound to the serial dispatch turn only. Native keeps its existing wait.
-    std::function<bool()> jit_peer_runnable;
+    // Bound to the serial dispatch turn only. Empty for parallel native sessions.
+    std::function<bool()> peer_runnable;
 
     bool resume(Cpu& cpu, CpuRunResult& result,
         std::chrono::steady_clock::time_point deadline) override;

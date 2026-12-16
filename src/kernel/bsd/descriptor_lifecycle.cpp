@@ -26,14 +26,13 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     // can publish a content event or release flock/OFD locks. Unknown and
     // shared descriptions retain the conservative cross-process wake.
     bool local_only = false;
-    if (userland_hle_.routine_policy() ==
-            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration &&
+    if (poll_gate_.attached() &&
         !duplicated_descriptors_.contains(descriptor)) {
         if (const auto file = regular_file_open_descriptions_.find(descriptor);
             file != regular_file_open_descriptions_.end()) {
             const auto& description = file->second;
             local_only = description.use_count() == 1 &&
-                description->is_regular_file() && (poll_gate_.attached() || !description->written()) &&
+                description->is_regular_file() &&
                 !virtual_block_descriptors_.contains(descriptor) &&
                 !shared_state_->advisory_file_locks->has_locks_for_close(
                     *description, process_.pid);

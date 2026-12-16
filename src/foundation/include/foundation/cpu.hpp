@@ -210,6 +210,7 @@ public:
     Cpu(std::size_t processor_id, AddressSpace& memory,
         Dynarmic::ExclusiveMonitor& monitor);
     ~Cpu();
+    [[nodiscard]] ArmArchitectureVersion architecture() const noexcept;
     Cpu(const Cpu&) = delete;
     Cpu& operator=(const Cpu&) = delete;
 

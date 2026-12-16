@@ -9,6 +9,8 @@ namespace ilemu::execution {
 // Run calls are serialized by its owner; request_stop is thread-safe.
 class ArmInterpreter final : public Executor {
 public:
+    ArmInterpreter();
+    ~ArmInterpreter() override;
     RunResult run(CpuThreadState& state, InstructionSource& source,
         const RunRequest& request) override;
     // Internal continuation: None means the instruction limit was reached.
@@ -33,7 +35,10 @@ public:
     void clear_stop() noexcept override { static_cast<void>(context_.stops.consume()); }
 
 private:
+    struct PageCache;
+    std::unique_ptr<PageCache> page_cache_;
     struct PageSlice {
+        PageCache& cache;
         InstructionRegion region;
         StopRequests& stops;
     };

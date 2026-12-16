@@ -9,7 +9,7 @@ namespace ilemu {
 namespace {
     struct Header {
         std::uint32_t owner_tls, owner_stack_page, enabled, publication_busy;
-        std::uint32_t write_offset, reserved[3];
+        std::uint32_t write_offset, has_program, reserved[2];
     };
     struct Page {
         Header header;
@@ -20,7 +20,8 @@ namespace {
                   offsetof(Header, enabled) == 8 &&
                   offsetof(Header, publication_busy) == 12 &&
                   offsetof(Header, write_offset) == 16 &&
-                  offsetof(Header, reserved) == 20 &&
+                  offsetof(Header, has_program) == 20 &&
+                  offsetof(Header, reserved) == 24 &&
                   offsetof(Page, records) == 32 && sizeof(Page) == 4096 &&
                   sizeof(Page) == AddressSpace::page_size);
 
@@ -79,9 +80,29 @@ constexpr OpenGlesHle::GuestFrontend::Command
         { "_glLineWidth", 1, &OpenGlesHle::set_line_width },
         { "_glStencilMask", 1, &OpenGlesHle::set_stencil_mask },
         { "_glBlendEquationOES", 1, &OpenGlesHle::set_blend_equation },
+        { "_glDepthFunc", 1, &OpenGlesHle::set_depth_func },
+        { "_glUseProgram", 1, &OpenGlesHle::set_use_program },
+        { "_glEnableVertexAttribArray", 1, &OpenGlesHle::set_attribute_enabled },
+        { "_glDisableVertexAttribArray", 1, &OpenGlesHle::set_attribute_enabled },
+        { "_glBlendEquation", 1, &OpenGlesHle::set_blend_equation },
+        { "_glBlendEquationSeparate", 2, &OpenGlesHle::set_blend_equation },
+        { "_glBlendEquationSeparateOES", 2, &OpenGlesHle::set_blend_equation },
+        { "_glBlendFuncSeparate", 4, &OpenGlesHle::set_blend_func },
+        { "_glBlendFuncSeparateOES", 4, &OpenGlesHle::set_blend_func },
+        { "_glUniform1i", 2, &OpenGlesHle::set_uniform_scalar },
+        { "_glUniform1f", 2, &OpenGlesHle::set_uniform_scalar },
+        { "_glUniform4f", 5, &OpenGlesHle::set_uniform_scalar },
+        { "_glVertexAttribPointer", 6, &OpenGlesHle::set_attribute_pointer },
+        { "_glVertexAttrib4f", 5, &OpenGlesHle::set_current_attribute },
+        { "_glUniform1fv", 3, &OpenGlesHle::set_uniform_data },
+        { "_glUniform2fv", 4, &OpenGlesHle::set_uniform_data },
+        { "_glUniform3fv", 5, &OpenGlesHle::set_uniform_data },
+        { "_glUniform4fv", 6, &OpenGlesHle::set_uniform_data },
+        { "_glUniformMatrix3fv", 12, &OpenGlesHle::set_uniform_data },
+        { "_glUniformMatrix4fv", 19, &OpenGlesHle::set_uniform_data },
     };
 
-void OpenGlesHle::GuestFrontend::install(UserlandHleCall& call)
+std::string_view OpenGlesHle::GuestFrontend::install(UserlandHleCall& call)
 {
     attempted = true;
 #ifdef __ANDROID__
@@ -96,24 +117,21 @@ void OpenGlesHle::GuestFrontend::install(UserlandHleCall& call)
     for (std::size_t i = 0; i < symbols.size(); ++i)
         symbols[i] = commands[i].symbol;
     const auto bytes = std::as_bytes(std::span { &initial, 1 });
-    auto address = call.install_arm_frontend(symbols, guest_code, bytes);
+    std::string_view failed_symbol;
+    std::size_t installed = 0;
+    const auto address = call.install_arm_frontend(
+        symbols, guest_code, bytes, &failed_symbol, true, &installed);
     if (!address)
-        address = call.install_arm_frontend(
-            std::span { symbols }.first<42>(), guest_code, bytes);
-    if (!address)
-        address = call.install_arm_frontend(
-            std::span { symbols }.first<41>(), guest_code, bytes);
-    if (!address)
-        address = call.install_arm_frontend(
-            std::span { symbols }.first<40>(), guest_code, bytes);
-    if (!address)
-        return;
+        return failed_symbol.empty() ? "install" : failed_symbol;
     data = *address;
     mapping = call.memory().observe_mapping(data, AddressSpace::page_size);
     call.output().write("[native-a32] GLES guest state pid=" +
-                        std::to_string(call.process_id()) + "\n");
+                        std::to_string(call.process_id()) + " installed=" +
+                        std::to_string(installed) + "\n");
+    return {};
 #else
     static_cast<void>(call);
+    return "platform";
 #endif
 }
 
@@ -125,17 +143,30 @@ OpenGlesHle::ContextState* OpenGlesHle::guest_context()
     if (owner == threads_.end() || !owner->second.context)
         return nullptr;
     const auto context = contexts_.find(owner->second.context);
-    return context != contexts_.end() && context->second.client_api == 1U
-               ? &context->second
-               : nullptr;
+    if (context == contexts_.end())
+        return nullptr;
+    const auto api = context->second.client_api;
+    return api == 1U || api == 2U ? &context->second : nullptr;
+}
+
+bool OpenGlesHle::has_linked_program(const ContextState* context) const
+{
+    if (!context || !context->current_program)
+        return false;
+    const auto* program = programs_.program(context->current_program);
+    return program && program->linked;
 }
 
 void OpenGlesHle::sync_guest_frontend(AddressSpace& memory)
 {
     if (!guest_ || !guest_->mapping.valid())
         return;
-    const std::uint32_t enabled = guest_context() ? 1U : 0U;
-    if (!memory.copy_to_user(guest_->data + offsetof(Header, enabled),
+    const auto* context = guest_context();
+    const std::uint32_t enabled = context ? 1U : 0U;
+    const std::uint32_t has_program = has_linked_program(context);
+    if (!memory.copy_to_user(guest_->data + offsetof(Header, has_program),
+            std::as_bytes(std::span { &has_program, 1 })) ||
+        !memory.copy_to_user(guest_->data + offsetof(Header, enabled),
             std::as_bytes(std::span { &enabled, 1 })))
         guest_->owner_retired = true;
 }
@@ -156,8 +187,6 @@ void OpenGlesHle::drain_guest_records(
             guest.data, std::as_writable_bytes(std::span { &header, 1 })))
         return;
     auto* context = guest_context();
-    if (call && header.enabled != (context ? 1U : 0U))
-        sync_guest_frontend(memory);
     // A TLS-less owner traps once when its stack crosses a page boundary.
     if (call && !header.publication_busy && !header.owner_tls &&
         !guest.owner_retired &&
@@ -198,6 +227,11 @@ void OpenGlesHle::drain_guest_records(
             records = records.subspan(words + 1);
         }
     }
+    // A producer may have cleared has_program ahead of publishing UseProgram(0).
+    if (!header.publication_busy &&
+        (header.enabled != (context ? 1U : 0U) ||
+            header.has_program != has_linked_program(context)))
+        sync_guest_frontend(memory);
     // Reclaim the consumed prefix only in the last KiB. A preempted
     // producer may still hold the old write cursor in a register.
     guest.host_read_offset = end;

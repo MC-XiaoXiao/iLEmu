@@ -10,6 +10,7 @@
 .equ enabled, 8
 .equ publication_busy, 12
 .equ write_offset, 16
+.equ has_program, 20
 .equ header_size, 32
 .equ page_size, 4096
 
@@ -58,6 +59,26 @@
     \emit LineWidth, 40, 1
     \emit StencilMask, 41, 1
     \emit BlendEquationOES, 42, 1
+    \emit DepthFunc, 43, 1
+    \emit UseProgram, 44, 1
+    \emit EnableVertexAttribArray, 45, 1
+    \emit DisableVertexAttribArray, 46, 1
+    \emit BlendEquation, 47, 1
+    \emit BlendEquationSeparate, 48, 2
+    \emit BlendEquationSeparateOES, 49, 2
+    \emit BlendFuncSeparate, 50, 4
+    \emit BlendFuncSeparateOES, 51, 4
+    \emit Uniform1i, 52, 2
+    \emit Uniform1f, 53, 2
+    \emit Uniform4f, 54, 5
+    \emit VertexAttribPointer, 55, 6
+    \emit VertexAttrib4f, 56, 5
+    \emit Uniform1fv, 57, v1
+    \emit Uniform2fv, 58, v2
+    \emit Uniform3fv, 59, v3
+    \emit Uniform4fv, 60, v4
+    \emit UniformMatrix3fv, 61, m3
+    \emit UniformMatrix4fv, 62, m4
 .endm
 
 .macro entry name, opcode, kind
@@ -66,15 +87,22 @@
 .Lblob:
     commands entry
 
-.macro trampoline name, opcode, kind
-.L\name:
-    .ifc \kind,6
+.macro check_stack name
     /* A bad stack cannot be used to save registers. */
     adr ip, .L\name\()_fallback
     cmp sp, #0x10000
     bxlo ip
     tst sp, #3
     bxne ip
+.endm
+
+.macro trampoline name, opcode, kind
+.L\name:
+    .ifc \kind,5
+    check_stack \name
+    .endif
+    .ifc \kind,6
+    check_stack \name
     .endif
     mov ip, #\opcode
     b gles_enqueue_\kind
@@ -98,12 +126,47 @@ gles_enqueue_\count:
     registers 3
     registers 4
 
+gles_enqueue_5:
+    push {r4-r9}
+    add r6, sp, #24
+    mov r5, #24
+    mov r7, #4
+    b .Lbegin
+
 gles_enqueue_6:
     push {r4-r9}
     add r6, sp, #24
     mov r5, #28
     mov r7, #8
     b .Lbegin
+
+/* Replace the final pointer with inline floats. Keep count and transpose
+   in the record so direct and queued setters see the same argument layout. */
+.macro uniform kind, bytes, matrix
+gles_enqueue_\kind:
+    push {r4-r9}
+    cmp r0, #0
+    blt .Lfallback
+    cmp r1, #1
+    bne .Lfallback
+    .if \matrix
+    cmp r2, #0
+    bne .Lfallback
+    mov r6, r3
+    mov r5, #(16 + \bytes)
+    .else
+    mov r6, r2
+    mov r5, #(12 + \bytes)
+    .endif
+    mov r7, #\bytes
+    b .Lbegin
+.endm
+    uniform v1, 4, 0
+    uniform v2, 8, 0
+    uniform v3, 12, 0
+    uniform v4, 16, 0
+    uniform m3, 36, 1
+    uniform m4, 64, 1
 
 gles_enqueue_matrix:
     push {r4-r9}
@@ -142,6 +205,13 @@ gles_enqueue_env:
     bne .Lfallback
 
 .Lcheck_source:
+    /* Only opcodes 57..62 dereference uniform pointers. */
+    cmp ip, #57
+    blo .Lprobe
+    ldr r8, [r4, #has_program]
+    cmp r8, #1
+    bne .Lfallback
+.Lprobe:
     cmp r7, #0
     beq .Llock
     cmp r6, #0x10000
@@ -174,6 +244,10 @@ gles_enqueue_env:
     cmp r8, r9
     bhi .Lunlock_fallback
 
+    /* UseProgram(0) unbinds immediately. Only the host can confirm a bind. */
+    cmp ip, #44
+    cmpeq r0, #0
+    streq r0, [r4, #has_program]
     add r9, r8, r5
     add r8, r4, r8
     orr ip, r5, ip, lsl #16
