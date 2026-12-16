@@ -231,7 +231,7 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         case gl::current_color: return normalized(state.current_color);
         case gl::current_normal: return normalized(state.current_normal);
         case 0x0b03U:
-            return send(Vec4 { 0, 0, 0, 1 }); // CURRENT_TEXTURE_COORDS
+            return send(unit.current_texcoord); // CURRENT_TEXTURE_COORDS
         case gl::front_face_query: return enumerated(state.front_face);
         case gl::cull_face_mode: return enumerated(state.cull_mode);
         case gl::line_width_query: return send(state.line_width);
@@ -243,12 +243,11 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         case 0x0b22U: // SMOOTH_LINE_WIDTH_RANGE
         case 0x846eU:
             return send(std::array { 1.0F, 1.0F }); // ALIASED_LINE_WIDTH_RANGE
-        case 0x0b11U: // POINT_SIZE
-        case 0x8128U: return send(1.0F); // POINT_FADE_THRESHOLD_SIZE
-        case 0x8126U: return send(0.0F); // POINT_SIZE_MIN
-        case 0x8127U: return send(64.0F); // POINT_SIZE_MAX
-        case 0x8129U:
-            return send(Vec3 { 1, 0, 0 }); // POINT_DISTANCE_ATTENUATION
+        case 0x0b11U: return send(state.point_size);
+        case 0x8128U: return send(state.point_fade_threshold);
+        case 0x8126U: return send(state.point_size_min);
+        case 0x8127U: return send(state.point_size_max);
+        case 0x8129U: return send(state.point_attenuation);
         case gl::dither: return send(state.dither);
         case gl::blend:
         case gl::cull_face:
@@ -339,12 +338,12 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
             return normalized(state.light_model_ambient);
         case 0x0b54U: return enumerated(state.shade_model);
         case 0x0bf0U: return enumerated(state.logic_op_mode);
-        case 0x0b62U: return send(1.0F); // FOG_DENSITY
-        case 0x0b63U: return send(0.0F); // FOG_START
-        case 0x0b64U: return send(1.0F); // FOG_END
-        case 0x0b65U: return enumerated(0x0800U); // FOG_MODE = EXP
-        case 0x0b66U: return normalized(Vec4 { }); // FOG_COLOR
-        case 0x0d32U: return send(6); // MAX_CLIP_PLANES
+        case 0x0b62U: return send(state.fog.density);
+        case 0x0b63U: return send(state.fog.start);
+        case 0x0b64U: return send(state.fog.end);
+        case 0x0b65U: return enumerated(state.fog.mode);
+        case 0x0b66U: return normalized(state.fog.color);
+        case 0x0d32U: return send(state.clip_planes.size());
         case 0x0d36U: // MAX_MODELVIEW_STACK_DEPTH
         case 0x0d38U: // MAX_PROJECTION_STACK_DEPTH
         case 0x0d39U: return send(gl::maximum_matrix_stack_depth);
@@ -388,23 +387,23 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         case 0x8089U: return enumerated(coords.type);
         case 0x808aU: return send(coords.stride);
         case 0x889aU: return send(coords.buffer);
-        case 0x8842U: return send(9); // MAX_PALETTE_MATRICES_OES
-        case 0x86a4U: return send(3); // MAX_VERTEX_UNITS_OES
-        case 0x8844U: // MATRIX_INDEX_ARRAY_OES
-        case 0x86adU: // WEIGHT_ARRAY_OES
-        case 0x8b9cU: return send(false); // POINT_SIZE_ARRAY_OES
-        case 0x8846U: // MATRIX_INDEX_ARRAY_SIZE_OES
-        case 0x86abU: return send(1); // WEIGHT_ARRAY_SIZE_OES
-        case 0x8847U: return enumerated(gl::unsigned_byte);
-        case 0x86a9U: // WEIGHT_ARRAY_TYPE_OES
-        case 0x898aU: return enumerated(gl::float_type);
-        case 0x8843U: // CURRENT_PALETTE_MATRIX_OES
-        case 0x8848U: // MATRIX_INDEX_ARRAY_STRIDE_OES
-        case 0x86aaU: // WEIGHT_ARRAY_STRIDE_OES
-        case 0x898bU: // POINT_SIZE_ARRAY_STRIDE_OES
-        case 0x8b9eU: // MATRIX_INDEX_ARRAY_BUFFER_BINDING_OES
-        case 0x889eU: // WEIGHT_ARRAY_BUFFER_BINDING_OES
-        case 0x8b9fU: return send(0); // POINT_SIZE_ARRAY_BUFFER_BINDING_OES
+        case 0x8842U: return send(state.palette_matrices.size());
+        case 0x86a4U: return send(4); // MAX_VERTEX_UNITS_OES
+        case 0x8843U: return send(state.current_palette_matrix);
+        case gl::matrix_index_array_oes: return send(arrays.matrix_index_array.enabled);
+        case 0x8846U: return send(arrays.matrix_index_array.size);
+        case 0x8847U: return enumerated(arrays.matrix_index_array.type);
+        case 0x8848U: return send(arrays.matrix_index_array.stride);
+        case 0x8b9eU: return send(arrays.matrix_index_array.buffer);
+        case gl::weight_array_oes: return send(arrays.weight_array.enabled);
+        case 0x86abU: return send(arrays.weight_array.size);
+        case 0x86a9U: return enumerated(arrays.weight_array.type);
+        case 0x86aaU: return send(arrays.weight_array.stride);
+        case 0x889eU: return send(arrays.weight_array.buffer);
+        case gl::point_size_array_oes: return send(arrays.point_size_array.enabled);
+        case 0x898aU: return enumerated(arrays.point_size_array.type);
+        case 0x898bU: return send(arrays.point_size_array.stride);
+        case 0x8b9fU: return send(arrays.point_size_array.buffer);
 
         case gl::pack_alignment: return send(state.pack_alignment);
         case 0x0d02U: return send(state.pack_row_length);
@@ -456,6 +455,8 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
             return send(guest_texture_name(unit.bound_texture_cube));
         case gl::texture_binding_rectangle_apple:
             return send(guest_texture_name(unit.bound_texture_rectangle));
+        case 0x806aU: return send(guest_texture_name(unit.bound_texture_3d));
+        case 0x8c1dU: return send(guest_texture_name(unit.bound_texture_array));
         case gl::active_texture:
             return enumerated(gl::texture0 + static_cast<std::uint32_t>(
                                                  state.active_texture_unit));
@@ -467,8 +468,6 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         case 0x8a15U: // PACK_ROW_BYTES_APPLE
         case 0x8d67U: // TEXTURE_BINDING_EXTERNAL_OES
         case 0x825aU: // PROGRAM_PIPELINE_BINDING_EXT
-        case 0x806aU: // TEXTURE_BINDING_3D
-        case 0x8c1dU: // TEXTURE_BINDING_2D_ARRAY
         case 0x8919U: // SAMPLER_BINDING
         case 0x8a28U: // UNIFORM_BUFFER_BINDING
         case 0x8f36U: // COPY_READ_BUFFER_BINDING
@@ -609,9 +608,9 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
             pointer = arrays.texture_arrays[context->client_active_texture_unit]
                           .pointer;
             break;
-        case 0x898cU: // POINT_SIZE_ARRAY_POINTER_OES
-        case 0x8849U: // MATRIX_INDEX_ARRAY_POINTER_OES
-        case 0x86acU: break; // WEIGHT_ARRAY_POINTER_OES
+        case 0x898cU: pointer = arrays.point_size_array.pointer; break;
+        case 0x8849U: pointer = arrays.matrix_index_array.pointer; break;
+        case 0x86acU: pointer = arrays.weight_array.pointer; break;
         default: return set_gl_error(call, gl::invalid_enum);
         }
         if (!write_query(call, call.argument(1), Getter::Integer, pointer))

@@ -30,6 +30,10 @@ inline constexpr std::uint32_t maximum_cube_map_texture_size = 0x851cU;
 inline constexpr std::uint32_t polygon_offset_fill = 0x8037U;
 // One mip chain per cube face in the texture's level map.
 inline constexpr std::uint32_t cube_face_stride = 32U;
+inline constexpr std::uint32_t texture_3d = 0x806fU;
+inline constexpr std::uint32_t texture_2d_array = 0x8c1aU;
+inline constexpr std::uint32_t texture_crop_rect_oes = 0x8b9dU;
+inline constexpr std::uint32_t generate_mipmap = 0x8191U;
 inline constexpr std::uint32_t texture_2d = 0x0de1U;
 inline constexpr std::uint32_t texture_rectangle_apple = 0x84f5U;
 inline constexpr std::uint32_t texture_min_filter = 0x2801U;
@@ -184,6 +188,13 @@ inline constexpr std::uint32_t shininess = 0x1601U;
 inline constexpr std::uint32_t ambient_and_diffuse = 0x1602U;
 inline constexpr std::uint32_t light_count = 8U;
 
+inline constexpr std::uint32_t fog = 0x0b60U;
+inline constexpr std::uint32_t clip_plane0 = 0x3000U;
+inline constexpr std::uint32_t point_sprite_oes = 0x8861U;
+inline constexpr std::uint32_t point_size_array_oes = 0x8b9cU;
+inline constexpr std::uint32_t matrix_palette_oes = 0x8840U;
+inline constexpr std::uint32_t matrix_index_array_oes = 0x8844U;
+inline constexpr std::uint32_t weight_array_oes = 0x86adU;
 inline constexpr std::uint32_t normal_array = 0x8075U;
 inline constexpr std::uint32_t color_array = 0x8076U;
 inline constexpr std::uint32_t texture_coord_array = 0x8078U;

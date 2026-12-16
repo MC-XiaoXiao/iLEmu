@@ -9,6 +9,7 @@
 
 #include "graphics/gles_pixel_unpack.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -96,6 +97,7 @@ public:
         std::uint32_t name { };
         std::map<std::uint32_t, TextureLevel> levels;
         std::map<std::uint32_t, std::uint32_t> parameters;
+        std::array<std::int32_t, 4> crop_rect { };
     };
     struct Buffer {
         std::uint32_t name { };

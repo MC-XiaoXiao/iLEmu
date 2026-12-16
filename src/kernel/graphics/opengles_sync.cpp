@@ -184,7 +184,7 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
     const auto symbol = call.symbol();
     const auto present = presentation(symbol);
     if (!present && symbol != "_glClear" && symbol != "_glDrawArrays" &&
-        symbol != "_glDrawElements" && symbol != "_glReadPixels" &&
+        symbol != "_glDrawElements" && !is_draw_texture(symbol) && symbol != "_glReadPixels" &&
         symbol != "_glResolveMultisampleFramebufferAPPLE" &&
         symbol != "_glFinish" && symbol != "_glFlush")
         return false;
@@ -221,7 +221,7 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
         return false;
     const auto writable = symbol == "_glResolveMultisampleFramebufferAPPLE" ||
                           symbol == "_glClear" || symbol == "_glDrawArrays" ||
-                          symbol == "_glDrawElements";
+                          symbol == "_glDrawElements" || is_draw_texture(symbol);
     return resources_.needs_texture_render_target(
         framebuffer->second.color_texture, 0U, writable);
 }
@@ -271,7 +271,7 @@ bool OpenGlesHle::graphics_call_ready(
         programs_.is_program(call.argument(0));
     if (!pending_frame_draws_.empty()) {
         const auto indexed_draw = symbol == "_glDrawElements";
-        if (indexed_draw || symbol == "_glDrawArrays") {
+        if (indexed_draw || symbol == "_glDrawArrays" || is_draw_texture(symbol)) {
             if (const auto predecessor = frame_draw_predecessor(call)) {
                 draw(call, indexed_draw, &*predecessor);
                 return false;
@@ -280,6 +280,7 @@ bool OpenGlesHle::graphics_call_ready(
         const auto target_access = deleting_program || flush_boundary(symbol) ||
                                    symbol == "_glDrawArrays" ||
                                    symbol == "_glDrawElements" ||
+                                   is_draw_texture(symbol) ||
                                    symbol == "_glTexImage2D" ||
                                    symbol == "_glCompressedTexImage2D" ||
                                    symbol == "_glTexSubImage2D" ||
@@ -450,7 +451,7 @@ void OpenGlesHle::fail_program_flush(UserlandHleCall& call,
     if (call.symbol() == "_glDeleteProgram" || call.symbol() == "_gliDeleteObject" ||
         call.symbol() == "_glFinish" || call.symbol() == "_glFlush" ||
         call.symbol() == "_glReadPixels" || call.symbol() == "_glDrawArrays" ||
-        call.symbol() == "_glDrawElements")
+        call.symbol() == "_glDrawElements" || is_draw_texture(call.symbol()))
         return;
     // Reuse the handler's EGL/GL failure ABI without resubmitting a readback.
     struct FailureScope {

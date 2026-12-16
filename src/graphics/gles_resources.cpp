@@ -418,7 +418,8 @@ namespace {
         const auto wrap = [](int value, std::uint32_t extent) {
             const auto signed_extent = static_cast<int>(extent);
             value %= signed_extent;
-            return value < 0 ? value + signed_extent : value;
+            return static_cast<std::uint32_t>(
+                value < 0 ? value + signed_extent : value);
         };
         const auto twiddled =
             is_power_of_two(word_count_x) && is_power_of_two(word_count_y);
@@ -607,7 +608,7 @@ namespace {
                             upscaled_a[index], upscaled_b[index], value);
                     }
                 }
-                const auto store = [&](int x, int y,
+                const auto store = [&](std::uint32_t x, std::uint32_t y,
                                        const PvrtcColour& colour) {
                     const auto red = static_cast<std::uint32_t>(
                         std::clamp(colour.red, 0, 255));
@@ -622,18 +623,16 @@ namespace {
                 };
                 for (std::uint32_t y = 0; y < half_height; ++y) {
                     for (std::uint32_t x = 0; x < half_width; ++x) {
-                        const auto p_x = static_cast<int>(
-                            wrap(word_x, word_count_x) * block_width + x +
-                            half_width);
-                        const auto p_y = static_cast<int>(
-                            wrap(word_y, word_count_y) * word_height + y +
-                            half_height);
-                        const auto q_x = static_cast<int>(
-                            wrap(word_x + 1, word_count_x) * block_width + x);
+                        const auto p_x = wrap(word_x, word_count_x) *
+                            block_width + x + half_width;
+                        const auto p_y = wrap(word_y, word_count_y) *
+                            word_height + y + half_height;
+                        const auto q_x = wrap(word_x + 1, word_count_x) *
+                            block_width + x;
                         const auto q_y = p_y;
                         const auto r_x = p_x;
-                        const auto r_y = static_cast<int>(
-                            wrap(word_y + 1, word_count_y) * word_height + y);
+                        const auto r_y = wrap(word_y + 1, word_count_y) *
+                            word_height + y;
                         const auto s_x = q_x;
                         const auto s_y = r_y;
                         store(p_x, p_y, pixels_in_word[y * block_width + x]);
@@ -654,8 +653,8 @@ namespace {
             static_cast<std::size_t>(width) * height, 0U);
         for (std::uint32_t y = 0; y < height; ++y) {
             std::copy_n(
-                decoded.begin() + static_cast<std::size_t>(y) * decoded_width,
-                width, result.begin() + static_cast<std::size_t>(y) * width);
+                decoded.data() + static_cast<std::size_t>(y) * decoded_width,
+                width, result.data() + static_cast<std::size_t>(y) * width);
         }
         return result;
     }
@@ -798,8 +797,8 @@ std::size_t GlesResourceStore::texture_snapshot_bytes(
         bytes += size * count;
     };
     for (std::size_t index = 0; index < names.size(); ++index) {
-        if (std::find(names.begin(), names.begin() + index, names[index]) !=
-            names.begin() + index)
+        const auto seen = names.first(index);
+        if (std::ranges::find(seen, names[index]) != seen.end())
             continue;
         const auto* source = texture(names[index]);
         if (!source)
@@ -832,6 +831,7 @@ GlesResourceStore GlesResourceStore::snapshot_textures(
         snapshot.ensure_texture(name);
         auto& copied = *snapshot.texture(name);
         copied.parameters = source->parameters;
+        copied.crop_rect = source->crop_rect;
         for (const auto& [level, image] : source->levels) {
             const auto native = content == TextureSnapshot::NativeImages;
             if (native && image.host_surface &&
@@ -957,9 +957,9 @@ std::uint32_t GlesResourceStore::update_texture_2d(AddressSpace& memory,
     if (!decoded)
         return gles_abi::invalid_value;
     for (std::uint32_t row = 0; row < height; ++row) {
-        std::copy_n(decoded->begin() + static_cast<std::size_t>(row) * width,
+        std::copy_n(decoded->data() + static_cast<std::size_t>(row) * width,
             width,
-            destination->second.writable_pixels().begin() +
+            destination->second.writable_pixels().data() +
                 static_cast<std::size_t>(y + row) * destination->second.width +
                 x);
     }

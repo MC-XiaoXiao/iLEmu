@@ -16,6 +16,10 @@ void OpenGlesHle::commit_texture_deletion(std::span<const std::uint32_t> names)
         for (auto& [context_name, context] : contexts_) {
             static_cast<void>(context_name);
             for (auto& unit : context.texture_units) {
+                if (unit.bound_texture_3d == name)
+                    unit.bound_texture_3d = 0;
+                if (unit.bound_texture_array == name)
+                    unit.bound_texture_array = 0;
                 if (unit.bound_texture_cube == name)
                     unit.bound_texture_cube = 0;
                 if (unit.bound_texture_2d == name)

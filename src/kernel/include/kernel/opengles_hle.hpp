@@ -181,6 +181,9 @@ private:
         };
         struct VertexArrayState {
             std::uint32_t bound_element_array_buffer { };
+            ArrayPointer point_size_array { 1, gles_abi::float_type };
+            ArrayPointer matrix_index_array { 1, gles_abi::unsigned_byte };
+            ArrayPointer weight_array { 1, gles_abi::float_type };
             ArrayPointer vertex_array { 4, gles_abi::float_type };
             ArrayPointer normal_array { 3, gles_abi::float_type };
             ArrayPointer color_array { 4, gles_abi::float_type };
@@ -208,6 +211,9 @@ private:
             std::uint32_t bound_texture_2d { };
             std::uint32_t bound_texture_cube { };
             std::uint32_t bound_texture_rectangle { };
+            std::uint32_t bound_texture_3d { };
+            std::uint32_t bound_texture_array { };
+            Vec4 current_texcoord { 0, 0, 0, 1 };
             GlesTextureEnvironment texture_environment;
             GlesMatrix texture_matrix;
             std::vector<GlesMatrix> texture_stack;
@@ -220,6 +226,9 @@ private:
         // Zero bindings share a default object across units, never across contexts.
         std::uint32_t default_texture_2d { };
         std::uint32_t default_texture_cube { };
+        std::uint32_t default_texture_3d { };
+        std::uint32_t default_texture_array { };
+        std::uint32_t default_texture_rectangle { };
         std::uint32_t texture_2d(const TextureUnitState& unit) const
         {
             return unit.bound_texture_2d ? unit.bound_texture_2d : default_texture_2d;
@@ -276,6 +285,21 @@ private:
             result[0].diffuse = result[0].specular = { 1, 1, 1, 1 };
             return result;
         }();
+        struct FogState {
+            std::uint32_t mode { 0x0800U }; // EXP
+            float density { 1.0F };
+            float start { };
+            float end { 1.0F };
+            Vec4 color { };
+        } fog;
+        std::array<Vec4, 6> clip_planes { };
+        std::array<GlesMatrix, 9> palette_matrices;
+        std::uint32_t current_palette_matrix { };
+        float point_size { 1.0F };
+        float point_size_min { };
+        float point_size_max { 64.0F };
+        float point_fade_threshold { 1.0F };
+        Vec3 point_attenuation { 1, 0, 0 };
         float line_width { 1.0F };
         std::array<bool, 4> color_mask { true, true, true, true };
         Vec4 clear_color { };
@@ -527,15 +551,29 @@ private:
         const ContextState::ArrayPointer& array, std::uint32_t index,
         std::span<float> destination, bool normalized,
         std::span<const std::byte> cached, std::uint32_t first_cached) const;
+    void register_es1_extra(UserlandHleRegistry& registry);
+    static bool is_draw_texture(std::string_view symbol);
+    using DrawTexCoords = std::array<float, 5>;
+    bool read_draw_texture(UserlandHleCall& call, DrawTexCoords& coords);
+    void draw_texture_quad(const ContextState& context,
+        const DrawTexCoords& coords, const DisplayFrame& target,
+        GlesRasterState& state, std::vector<GlesRasterVertex>& vertices) const;
+    void texture_parameter_vector(UserlandHleCall& call);
+    static bool texture_parameter_target(std::uint32_t target);
+    static bool continuous_parameter(std::uint32_t name);
     void register_lighting(UserlandHleRegistry& registry);
     struct LightingDraw {
         explicit LightingDraw(const ContextState& context, std::uint32_t mode);
         void shade(GlesRasterVertex& vertex, Vec3 normal);
         void select_faces(std::vector<GlesRasterVertex>& vertices,
-            std::uint32_t& mode) const;
+            std::uint32_t& mode, bool eye_space) const;
 
         const ContextState& context;
-        std::array<Vec3, 3> normal_matrix;
+        using NormalMatrix = std::array<Vec3, 3>;
+        static NormalMatrix make_normal_matrix(const GlesMatrix& matrix,
+            bool rescale);
+        NormalMatrix normal_matrix;
+        std::array<NormalMatrix, 9> palette_normals;
         bool normalize;
         bool color_material;
         bool two_side;
@@ -550,9 +588,23 @@ private:
         std::size_t count { };
         std::vector<Vec4> back_colors;
     };
+    struct Es1Draw {
+        Es1Draw(const ContextState& context, std::uint32_t mode, bool fixed);
+        bool fog, palette, points;
+        std::array<Vec4, 6> planes;
+        std::size_t plane_count { };
+        std::vector<float> sizes;
+        void clip(std::vector<GlesRasterVertex>& vertices,
+            std::uint32_t& mode, const GlesMatrix& projection) const;
+        void expand_points(const ContextState& context,
+            std::vector<GlesRasterVertex>& vertices, GlesRasterState& state) const;
+    };
+    bool transform_es1_vertex(UserlandHleCall& call, const ContextState& context,
+        std::uint32_t index, GlesRasterVertex& vertex, Vec3 normal,
+        LightingDraw* lighting, Es1Draw& draw_state) const;
     [[nodiscard]] std::optional<GlesRasterVertex> read_vertex(
         UserlandHleCall& call, const ContextState& context, std::uint32_t index,
-        const VertexInputs& inputs, LightingDraw* lighting) const;
+        const VertexInputs& inputs, LightingDraw* lighting, Es1Draw& draw_state) const;
     [[nodiscard]] std::optional<ProgrammableDrawState> programmable_draw_state(
         const ContextState& context) const;
     [[nodiscard]] std::optional<std::uint32_t> core_surface_identifier(

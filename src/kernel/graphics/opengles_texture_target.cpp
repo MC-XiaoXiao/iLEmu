@@ -30,7 +30,7 @@ bool OpenGlesHle::prepare_texture_target(
 {
     const auto symbol = call.symbol();
     if (symbol != "_glClear" && symbol != "_glDrawArrays" &&
-        symbol != "_glDrawElements" &&
+        symbol != "_glDrawElements" && !is_draw_texture(symbol) &&
         symbol != "_glResolveMultisampleFramebufferAPPLE")
         return false;
     if (symbol == "_glDrawArrays" || symbol == "_glDrawElements") {

@@ -67,7 +67,7 @@ bool OpenGlesHle::prepare_pixmap_surface(
 {
     const auto symbol = call.symbol();
     if (symbol != "_glClear" && symbol != "_glDrawArrays" &&
-        symbol != "_glDrawElements" && symbol != "_glReadPixels" &&
+        symbol != "_glDrawElements" && !is_draw_texture(symbol) && symbol != "_glReadPixels" &&
         symbol != "_glFinish" && symbol != "_glFlush")
         return false;
     const auto* context = current_context(call);
