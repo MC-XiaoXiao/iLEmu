@@ -124,6 +124,7 @@ private:
     std::size_t preferred_process_burst_ { };
     std::size_t input_target_burst_ { };
     std::size_t frame_dependency_burst_ { };
+    std::size_t continuation_bypasses_ { };
     std::size_t ui_dispatches_ { };
     std::size_t native_bypasses_ { };
     std::size_t native_fifo_bypasses_ { };

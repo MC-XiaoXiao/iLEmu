@@ -4628,12 +4628,6 @@ void EmulatorSession::run()
         };
         const bool interacting = interaction_generation != 0U &&
             dispatch_now - last_interactive_host_activity < std::chrono::milliseconds { 300 };
-        const bool boost_ui = !native_a32 && darwin_version == DarwinGeneration::Ios6 &&
-            scheduler.runnable_count() > 1U && (interacting ||
-                display_callback_work_active || display_receive_pending ||
-                (observed_display_submissions != 0U &&
-                    dispatch_now - last_display_submission < std::chrono::milliseconds { 100 }));
-
         // Host cooperation and optional compilation can stay quiet longer
         // than the XNU dispatch preference.
         const bool recent_input = interaction_generation != 0U &&
@@ -4646,6 +4640,15 @@ void EmulatorSession::run()
             foreground_transition_throttle_started &&
             dispatch_now - *foreground_transition_throttle_started <
                 std::chrono::milliseconds { 2500 };
+        // A live client and its scanout producer may be separate tasks.
+        // Ownership alone must not keep an idle display in boosted dispatch.
+        const bool boost_ui = !native_a32 && scheduler.runnable_count() > 1U &&
+            initial_runtime->kernel->display_powered_on() &&
+            (interacting || display_callback_work_active ||
+                display_receive_pending || bounded_transition_throttle ||
+                ((display_scanout_owner || active_process) &&
+                    observed_display_submissions != 0U &&
+                    dispatch_now - last_display_submission < std::chrono::milliseconds { 100 }));
         set_interaction_throttle(!native_a32 && (recent_input || display_callback_work_active ||
             recently_submitted_frame || bounded_transition_throttle));
         // Observe runnable peers before choose_next removes this batch from

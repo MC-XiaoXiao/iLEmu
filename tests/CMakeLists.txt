@@ -28,4 +28,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     target_compile_options(gles_frontend_test PRIVATE -UNDEBUG -fno-access-control)
     target_link_libraries(gles_frontend_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
     add_test(NAME gles.frontend COMMAND gles_frontend_test)
+
+    add_executable(gles_profile_test gles_profile_test.cpp)
+    target_compile_options(gles_profile_test PRIVATE -UNDEBUG)
+    target_include_directories(gles_profile_test PRIVATE ../src/graphics)
+    target_link_libraries(gles_profile_test PRIVATE iLEmu::graphics)
+    add_test(NAME gles.profile COMMAND gles_profile_test)
+
+    add_executable(jit_poll_test jit_poll_test.cpp)
+    target_compile_options(jit_poll_test PRIVATE -UNDEBUG -fno-access-control)
+    target_include_directories(jit_poll_test PRIVATE ../src/kernel ../src/runtime)
+    target_link_libraries(jit_poll_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
+    add_test(NAME jit.poll COMMAND jit_poll_test)
 endif()

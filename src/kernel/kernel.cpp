@@ -2290,6 +2290,13 @@ void CompatibilityKernel::pending_event_poll_candidates(
         }
     }
     poll_gate_.publish(next, host, interest);
+    // A remote semaphore signal can land after mach_poll_clean_locked()
+    // while we install the I/O subscription. Reject that publication too.
+    // Later signals set the scheduler dirty bit through the subscription.
+    if (mode == PollMode::Jit && !pending_semaphore_waits_.empty() &&
+        shared_state_->mach_queue_generation.dirty_since(
+            pending_mach_subscription_, pending_event_poll_mach_generation_))
+        invalidate_event_poll();
     published_io_valid_ = mode == PollMode::Jit && !poll_gate_.due(0, 0);
 }
 
@@ -2766,7 +2773,7 @@ CompatibilityKernel::next_host_event_poll_deadline(bool use_poll_interest)
     const auto workqueue_probe = use_poll_interest && workqueue_mach_poll_cache_
         ? workqueue_mach_poll_cache_->host_probe : std::chrono::steady_clock::time_point::max();
     const bool indexed = use_poll_interest && poll_gate_.attached();
-    // Incomplete observations (e.g. a semaphore wait) have no scoped epoch.
+    // Incomplete observations (e.g. a POSIX semaphore wait) have no scoped epoch.
     if (indexed && (!pending_event_processors_.empty() || workqueue_mach_poll_cache_)) {
         if (published_io_valid_ ? !published_io_current_locked()
                 : pending_event_poll_io_generation_ != io_event_generation_snapshot_locked())
@@ -3071,7 +3078,8 @@ bool CompatibilityKernel::pending_io_mach_observation_current_locked(
     // Signals publish I/O readiness. Both explicit destruction and owner
     // exit terminate the semaphore port after recording the wait results.
     // Its bucket and the global snapshot share one monotonic sequence.
-    if (native_thread_execution_ && !pending_thread_aborts_.contains(processor)) {
+    if ((native_thread_execution_ || poll_gate_.attached()) &&
+        !pending_thread_aborts_.contains(processor)) {
         if (const auto wait = pending_semaphore_waits_.find(processor);
             wait != pending_semaphore_waits_.end() && !wait->second.posix_semaphore) {
             const auto object = wait->second.semaphore;

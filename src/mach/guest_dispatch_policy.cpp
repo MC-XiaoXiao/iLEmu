@@ -50,14 +50,17 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
     auto result = decide_hint(scheduler, observation);
     const auto guest_control = result.reason == GuestDispatchReason::Debugger ||
                                result.reason == GuestDispatchReason::ExplicitHandoff;
+    // A recurring chain of different UI hints must not continually displace
+    // a runnable file or graphics completion. Keep ordinary-head debt below.
+    const bool urgent = observation.boost_ui && result.preferred_thread &&
+        (result.reason == GuestDispatchReason::InputTarget ||
+            result.reason == GuestDispatchReason::QueuedInput ||
+            result.reason == GuestDispatchReason::RealtimeReceiver ||
+            result.reason == GuestDispatchReason::RealtimeCallback ||
+            result.reason == GuestDispatchReason::FrameDependency ||
+            result.reason == GuestDispatchReason::IpcDependency);
     if (host_continuation && !guest_control &&
-        !(observation.boost_ui && result.preferred_thread &&
-            (result.reason == GuestDispatchReason::InputTarget ||
-                result.reason == GuestDispatchReason::QueuedInput ||
-                result.reason == GuestDispatchReason::RealtimeReceiver ||
-                result.reason == GuestDispatchReason::RealtimeCallback ||
-                result.reason == GuestDispatchReason::FrameDependency ||
-                result.reason == GuestDispatchReason::IpcDependency))) {
+        (!urgent || continuation_bypasses_ >= preferred_process_burst_limit)) {
         result.preferred_thread = host_continuation;
         result.reason = GuestDispatchReason::HostContinuation;
     }
@@ -72,6 +75,11 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
         result.reason = GuestDispatchReason::Ordinary;
     }
     const auto finish = [&] {
+        if (!host_continuation || result.preferred_thread == host_continuation)
+            continuation_bypasses_ = 0;
+        else if (!guest_control && urgent &&
+                 continuation_bypasses_ < preferred_process_burst_limit)
+            ++continuation_bypasses_;
         if (age_turn && result.preferred_thread)
             ui_dispatches_ = 0;
         if (result.reason == GuestDispatchReason::ForegroundProcess &&
