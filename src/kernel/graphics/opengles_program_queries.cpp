@@ -82,7 +82,9 @@ void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
             value = 1U;
             break;
         case gles_abi::shader_source_length:
-            value = static_cast<std::uint32_t>(shader->source.size() + 1U);
+            value = shader->source.empty() ? 0U
+                                           : static_cast<std::uint32_t>(
+                                                 shader->source.size() + 1U);
             break;
         default:
             set_gl_error(call, gles_abi::invalid_enum);
@@ -101,8 +103,10 @@ void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
         std::uint32_t value { };
         switch (call.argument(1)) {
         case gles_abi::link_status:
-        case gles_abi::validate_status:
             value = program->linked ? 1U : 0U;
+            break;
+        case gles_abi::validate_status:
+            value = program->validated ? 1U : 0U;
             break;
         case gles_abi::delete_status:
             value = program->delete_pending ? 1U : 0U;
@@ -114,9 +118,7 @@ void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
             value = static_cast<std::uint32_t>(program->shaders.size());
             break;
         case gles_abi::active_uniforms:
-            value = static_cast<std::uint32_t>(
-                program->native_execution ? program->active_uniforms.size()
-                                          : program->uniforms.size());
+            value = static_cast<std::uint32_t>(program->active_uniforms.size());
             break;
         case gles_abi::active_uniform_max_length:
             for (const auto& variable : program->active_uniforms)

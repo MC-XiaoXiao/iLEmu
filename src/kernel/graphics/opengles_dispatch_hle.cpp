@@ -69,7 +69,7 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
             }
             const auto handle = found->second.host_context;
             release_shared(found->second.shared);
-            owner_.destroy_context(handle);
+            owner_.destroy_context(call, handle);
             std::erase_if(owner_.eagl_contexts_,
                 [&](const auto& entry) { return entry.second == handle; });
             contexts_.erase(found);

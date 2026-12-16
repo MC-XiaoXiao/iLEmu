@@ -66,12 +66,16 @@ bool OpenGlesHle::prepare_pixmap_surface(
     UserlandHleCall& call, const GraphicsHandler& handler)
 {
     const auto symbol = call.symbol();
+    const bool read = symbol == "_glReadPixels" ||
+                      symbol == "_glCopyTexImage2D" ||
+                      symbol == "_glCopyTexSubImage2D";
     if (symbol != "_glClear" && symbol != "_glDrawArrays" &&
-        symbol != "_glDrawElements" && !is_draw_texture(symbol) && symbol != "_glReadPixels" &&
+        symbol != "_glDrawElements" && !is_draw_texture(symbol) && !read &&
         symbol != "_glFinish" && symbol != "_glFlush")
         return false;
     const auto* context = current_context(call);
-    if (!context || context->bound_framebuffer)
+    if (!context ||
+        (read ? context->read_framebuffer : context->bound_framebuffer))
         return false;
     auto* state = current_pixmap_surface(call);
     if (!state)

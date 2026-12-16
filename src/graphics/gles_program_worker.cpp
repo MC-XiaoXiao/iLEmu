@@ -675,6 +675,8 @@ namespace {
             add(sizeof(uniform) + 4 * sizeof(void*));
             add(1, uniform.name.size());
             add(sizeof(float), uniform.values.size());
+            add(sizeof(std::int32_t), uniform.integers.size());
+            add(sizeof(std::uint32_t), uniform.unsigned_values.size());
         }
         if (raster.resources)
             add(1, GlesPreparedTextures::payload_bytes(
@@ -1020,7 +1022,8 @@ std::unique_ptr<GlesProgramWorker> GlesProgramWorker::begin_create(
             if (info.name.size() > initialization_bytes - sizeof(info) ||
                 info.error.size() >
                     initialization_bytes - sizeof(info) - info.name.size()) {
-                info = { { }, "GLES initialization metadata exceeds budget" };
+                info = { { }, "GLES initialization metadata exceeds budget",
+                    { } };
                 return false;
             }
             return backend->renderer != nullptr;

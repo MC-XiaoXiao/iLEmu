@@ -29,6 +29,10 @@ void OpenGlesHle::commit_texture_deletion(std::span<const std::uint32_t> names)
             }
             for (auto& [framebuffer_name, framebuffer] : context.framebuffers) {
                 static_cast<void>(framebuffer_name);
+                if (framebuffer.depth_texture.texture == name)
+                    framebuffer.depth_texture = { };
+                if (framebuffer.stencil_texture.texture == name)
+                    framebuffer.stencil_texture = { };
                 if (framebuffer.color_texture == name)
                     framebuffer.color_texture = 0;
             }
@@ -68,6 +72,10 @@ void OpenGlesHle::delete_names(UserlandHleCall& call)
             resources_.erase_buffer(call.memory(), *name);
             for (auto& [context_name, context] : contexts_) {
                 static_cast<void>(context_name);
+                std::erase_if(
+                    context.additional_buffers, [&](const auto& binding) {
+                        return binding.second == *name;
+                    });
                 if (context.bound_array_buffer == *name)
                     context.bound_array_buffer = 0;
                 const auto clear_element_binding =

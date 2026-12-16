@@ -91,7 +91,31 @@ struct GlesAlphaTest {
     float reference { };
 };
 
-struct GlesRasterState {
+struct GlesFragmentState {
+    std::array<float, 4> blend_color { };
+    bool stencil_test { };
+    std::shared_ptr<const void> stencil_identity;
+    std::uint64_t stencil_generation { };
+    std::uint32_t stencil_clear { };
+    std::uint32_t stencil_clear_mask { 0xffffffffU };
+    std::optional<std::array<std::int32_t, 4>> stencil_clear_scissor;
+    std::uint32_t stencil_writemask_front { 0xffffffffU };
+    std::uint32_t stencil_writemask_back { 0xffffffffU };
+    std::uint32_t stencil_func_front { gles_abi::always };
+    std::uint32_t stencil_func_back { gles_abi::always };
+    std::int32_t stencil_ref_front { };
+    std::int32_t stencil_ref_back { };
+    std::uint32_t stencil_value_mask_front { 0xffffffffU };
+    std::uint32_t stencil_value_mask_back { 0xffffffffU };
+    std::uint32_t stencil_fail_front { 0x1e00U }; // GL_KEEP
+    std::uint32_t stencil_zfail_front { 0x1e00U };
+    std::uint32_t stencil_zpass_front { 0x1e00U };
+    std::uint32_t stencil_fail_back { 0x1e00U };
+    std::uint32_t stencil_zfail_back { 0x1e00U };
+    std::uint32_t stencil_zpass_back { 0x1e00U };
+};
+
+struct GlesRasterState : GlesFragmentState {
     GlesRasterFilter filter;
     GlesRasterDepth depth;
     // Separates per-context texture namespaces from a shared render target.
@@ -114,7 +138,6 @@ struct GlesRasterState {
     std::uint32_t blend_destination { };
     std::uint32_t blend_equation_rgb { gles_abi::func_add };
     std::uint32_t blend_equation_alpha { gles_abi::func_add };
-    std::array<float, 4> blend_constant { };
     std::uint32_t cull_mode { gles_abi::back };
     std::uint32_t front_face { gles_abi::counter_clockwise };
     float line_width { 1.0F };
@@ -141,7 +164,8 @@ class GlesSoftwareRasterizer {
 public:
     static bool draw(DisplayFrame& frame,
         std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
-        const GlesRasterState& state, std::span<float> depth_buffer = { });
+        const GlesRasterState& state, std::span<float> depth_buffer = { },
+        std::span<std::uint8_t> stencil_buffer = { });
     static bool draw(DisplayState& display,
         std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
         const GlesRasterState& state);

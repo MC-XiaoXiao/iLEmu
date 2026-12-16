@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <optional>
 #include <regex>
 #include <span>
@@ -22,6 +23,7 @@ namespace {
         std::string_view storage;
         std::string_view type;
         std::string_view name;
+        std::uint32_t array_size { };
     };
 
     struct LocalAssignment {
@@ -121,6 +123,13 @@ namespace {
                     tokens[cursor] != "]" &&
                     identifier_character(tokens[cursor].front())) {
                     result.push_back({ storage, type, tokens[cursor] });
+                    if (cursor + 3U < tokens.size() &&
+                        tokens[cursor + 1U] == "[" &&
+                        tokens[cursor + 3U] == "]") {
+                        const auto size = tokens[cursor + 2U];
+                        std::from_chars(size.data(), size.data() + size.size(),
+                            result.back().array_size);
+                    }
                     while (cursor + 1U < tokens.size() &&
                            tokens[cursor + 1U] != "," &&
                            tokens[cursor + 1U] != ";") {
@@ -542,6 +551,39 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
     const auto fragment_tokens = tokenize(fragment);
     const auto vertex_declarations = declarations(vertex_tokens);
     const auto fragment_declarations = declarations(fragment_tokens);
+    // The compositor adapter bypasses host linking. Retain the same typed
+    // declarations for uniform queries and sampler validation on this path.
+    static constexpr std::pair<std::string_view, std::uint32_t> types[] {
+        { "float", 0x1406 }, { "vec2", 0x8b50 }, { "vec3", 0x8b51 },
+        { "vec4", 0x8b52 }, { "int", 0x1404 }, { "ivec2", 0x8b53 },
+        { "ivec3", 0x8b54 }, { "ivec4", 0x8b55 }, { "bool", 0x8b56 },
+        { "bvec2", 0x8b57 }, { "bvec3", 0x8b58 }, { "bvec4", 0x8b59 },
+        { "mat2", 0x8b5a }, { "mat3", 0x8b5b }, { "mat4", 0x8b5c },
+        { "sampler2D", 0x8b5e }, { "samplerCube", 0x8b60 },
+        { "sampler2DRect", 0x8b63 }, { "uint", 0x1405 }, { "uvec2", 0x8dc6 },
+        { "uvec3", 0x8dc7 }, { "uvec4", 0x8dc8 }, { "mat2x3", 0x8b65 },
+        { "mat2x4", 0x8b66 }, { "mat3x2", 0x8b67 }, { "mat3x4", 0x8b68 },
+        { "mat4x2", 0x8b69 }, { "mat4x3", 0x8b6a }
+    };
+    for (const auto* stage : { &vertex_declarations, &fragment_declarations }) {
+        for (const auto& declaration : *stage) {
+            if (declaration.storage != "uniform")
+                continue;
+            const auto type = std::ranges::find(types, declaration.type,
+                &std::pair<std::string_view, std::uint32_t>::first);
+            if (type == std::end(types)) {
+                result.requires_glsl_execution = true;
+                continue;
+            }
+            auto name = std::string { declaration.name };
+            if (declaration.array_size)
+                name += "[0]";
+            if (std::ranges::find(result.uniform_declarations, name,
+                    &Variable::name) == result.uniform_declarations.end())
+                result.uniform_declarations.push_back({ std::move(name),
+                    type->second, std::max(1U, declaration.array_size) });
+        }
+    }
     const auto attributes = names(vertex_declarations, "attribute");
     if (const auto position =
             find_position_attribute(vertex_tokens, attributes)) {
@@ -669,7 +711,6 @@ GlesProgramInterfaceProfile GlesProgramInterfaceProfile::from_sources(
     const std::array<std::string_view, 4> fetched_pixel { "gl_LastFragData",
         "[", "0", "]" };
     if (contains_sequence(fragment_tokens, fetched_pixel)) {
-        const auto assignments = local_vec4_assignments(fragment_tokens);
         const auto sampled =
             assigned_from(fragment_tokens, assignments, "gl_LastFragData");
         result.fragment_operation = classify_fragment_operation(

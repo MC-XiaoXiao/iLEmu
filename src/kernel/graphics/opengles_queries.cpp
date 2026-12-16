@@ -195,6 +195,10 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
         const auto& profile =
             open_gles_guest_capabilities(state.guest_capabilities);
         const auto& unit = state.texture_units[state.active_texture_unit];
+        const auto buffer_binding_value = [&](std::uint32_t target) {
+            const auto it = state.additional_buffers.find(target);
+            return send(it == state.additional_buffers.end() ? 0U : it->second);
+        };
         const auto& arrays = state.vertex_arrays();
         const auto& coords =
             arrays.texture_arrays[state.client_active_texture_unit];
@@ -464,17 +468,22 @@ void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
             return enumerated(
                 gl::texture0 +
                 static_cast<std::uint32_t>(state.client_active_texture_unit));
+        case 0x8a28U:
+            return buffer_binding_value(0x8a11U);
+        case 0x8f36U:
+        case 0x8f37U:
+            return buffer_binding_value(name);
+        case 0x88edU:
+            return buffer_binding_value(0x88ebU);
+        case 0x88efU:
+            return buffer_binding_value(0x88ecU);
+        case 0x8c8fU:
+            return buffer_binding_value(0x8c8eU);
         // Targets without a backing store retain their initial bindings.
         case 0x8a15U: // PACK_ROW_BYTES_APPLE
         case 0x8d67U: // TEXTURE_BINDING_EXTERNAL_OES
         case 0x825aU: // PROGRAM_PIPELINE_BINDING_EXT
         case 0x8919U: // SAMPLER_BINDING
-        case 0x8a28U: // UNIFORM_BUFFER_BINDING
-        case 0x8f36U: // COPY_READ_BUFFER_BINDING
-        case 0x8f37U: // COPY_WRITE_BUFFER_BINDING
-        case 0x88edU: // PIXEL_PACK_BUFFER_BINDING
-        case 0x88efU: // PIXEL_UNPACK_BUFFER_BINDING
-        case 0x8c8fU: // TRANSFORM_FEEDBACK_BUFFER_BINDING
         case 0x8e25U: return send(0); // TRANSFORM_FEEDBACK_BINDING
         case 0x8fbbU: // GPU_DISJOINT_EXT
         case 0x8e23U: // TRANSFORM_FEEDBACK_PAUSED

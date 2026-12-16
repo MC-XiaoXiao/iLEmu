@@ -89,6 +89,23 @@ try {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
+    read_framebuffer_pixels(
+        call, [this, destination](UserlandHleCall& resumed,
+                  const DisplayFrame& frame, bool inverted) {
+            if (!destination->mapping.valid())
+                return set_gl_error(resumed, gles_abi::invalid_operation);
+            write_read_pixels(resumed, frame, inverted, *destination);
+        });
+} catch (const std::bad_alloc&) {
+    set_gl_error(call, gles_abi::out_of_memory);
+}
+
+void OpenGlesHle::read_framebuffer_pixels(
+    UserlandHleCall& call, FramebufferRead completed)
+try {
+    auto* context = current_context(call);
+    if (!context)
+        return set_gl_error(call, gles_abi::invalid_operation);
     if (context->read_framebuffer &&
         !framebuffer_level(*context, context->read_framebuffer))
         return set_gl_error(call, gles_abi::invalid_framebuffer_operation);
@@ -144,11 +161,12 @@ try {
             return renderer->synchronize(output, key);
         });
     if (!result) {
-        call.suspend_for_host([bytes] { return gles_host_work_capacity(bytes); },
-            [this, destination](UserlandHleCall& resumed) {
+        call.suspend_for_host(
+            [bytes] { return gles_host_work_capacity(bytes); },
+            [this, completed](UserlandHleCall& resumed) {
                 await_graphics_call(
-                    resumed, [this, destination](UserlandHleCall& ready) {
-                        read_pixels(ready, destination);
+                    resumed, [this, completed](UserlandHleCall& ready) {
+                        read_framebuffer_pixels(ready, completed);
                     });
             });
         return;
@@ -160,8 +178,8 @@ try {
     lease->result = result;
     sync_lease_ = lease;
     call.suspend_for_host([result] { return result->ready(); },
-        [this, result, lease, inverted = binding->inverted_vertical,
-            destination, backing = binding->backing_identifier,
+        [this, result, lease, inverted = binding->inverted_vertical, completed,
+            backing = binding->backing_identifier,
             key = binding->key](UserlandHleCall& resumed) {
             try {
                 const auto current =
@@ -170,12 +188,10 @@ try {
                     !backing ||
                     (current && current->provenance.publication_sequence ==
                                     key.surface);
-                if (!result->succeeded() || !live ||
-                    !destination->mapping.valid())
+                if (!result->succeeded() || !live)
                     set_gl_error(resumed, gles_abi::invalid_operation);
                 else
-                    write_read_pixels(
-                        resumed, result->frame, inverted, *destination);
+                    completed(resumed, result->frame, inverted);
             } catch (const std::bad_alloc&) {
                 set_gl_error(resumed, gles_abi::out_of_memory);
             } catch (...) {

@@ -187,7 +187,8 @@ try {
             pending->base, pending->size);
     } else {
         work->lifetime = resources_.texture(binding.framebuffer_texture)
-                             ->levels.at(0U).native_lifetime;
+                             ->levels.at(binding.framebuffer_level)
+                             .native_lifetime;
     }
     if (!work->lifetime)
         return set_gl_error(call, gles_abi::invalid_operation);
@@ -195,7 +196,7 @@ try {
         if (work->filled && owner == renderer_owner_ && binding_live(binding) &&
             binding.framebuffer_texture)
             resources_.update_texture_render_target_generation(
-                binding.framebuffer_texture, 0U);
+                binding.framebuffer_texture, binding.framebuffer_level);
         // Do not make the next private writable lookup COW solely because
         // this completed call still holds its temporary native owner.
         work->source_lifetime.reset();
@@ -290,9 +291,11 @@ try {
                 auto& frame = snapshot.frame;
                 const auto rectangle = completed->rectangle;
                 for (std::uint32_t row = 0; row < rectangle.height; ++row) {
-                    const auto begin = frame.pixels.begin() +
+                    const auto begin =
+                        frame.pixels.data() +
                         (static_cast<std::size_t>(rectangle.y) + row) *
-                            frame.width + rectangle.x;
+                            frame.width +
+                        rectangle.x;
                     std::fill_n(begin, rectangle.width, completed->color);
                 }
                 // The failed native write admits no successor writer.

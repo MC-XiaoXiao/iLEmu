@@ -76,6 +76,40 @@ namespace {
         }
     };
 
+    struct ReferenceStencilBuffer {
+        std::vector<std::uint8_t> pixels;
+        std::uint64_t owner { }, generation { };
+
+        void prepare(const DisplayFrame& frame, const GlesRasterState& state)
+        {
+            if (pixels.size() != frame.pixels.size()) {
+                pixels.assign(frame.pixels.size(), 0);
+                generation = 0;
+            }
+            if (generation == state.stencil_generation)
+                return;
+            generation = state.stencil_generation;
+            const auto box = state.stencil_clear_scissor.value_or(
+                std::array<std::int32_t, 4> { 0, 0,
+                    static_cast<std::int32_t>(frame.width),
+                    static_cast<std::int32_t>(frame.height) });
+            const auto right = std::min<std::int64_t>(
+                std::int64_t { box[0] } + box[2], frame.width);
+            const auto top = std::min<std::int64_t>(
+                std::int64_t { box[1] } + box[3], frame.height);
+            const auto mask = state.stencil_clear_mask;
+            for (auto y = std::max(box[1], 0); y < top; ++y) {
+                for (auto x = std::max(box[0], 0); x < right; ++x) {
+                    auto& pixel =
+                        pixels[static_cast<std::size_t>(y) * frame.width +
+                               static_cast<std::size_t>(x)];
+                    pixel = static_cast<std::uint8_t>(
+                        (pixel & ~mask) | (state.stencil_clear & mask));
+                }
+            }
+        }
+    };
+
     // Standalone core tests do not install a host adapter. The application
     // always installs one, including a failing factory in non-Vulkan builds.
     class ReferenceGlesRenderer final : public GlesRenderer {
@@ -85,7 +119,10 @@ namespace {
             const GlesRasterState& state) override
         {
             static_cast<void>(target);
-            if (!state.depth.attachment || !state.depth.test)
+            const bool use_depth = state.depth.attachment && state.depth.test;
+            const bool use_stencil =
+                state.stencil_identity && state.stencil_test;
+            if (!use_depth && !use_stencil)
                 return GlesSoftwareRasterizer::draw(frame, vertices, mode, state);
             if (frame.width == 0 || frame.height == 0 ||
                 frame.pixels.size() !=
@@ -93,16 +130,28 @@ namespace {
                 return false;
             }
             std::lock_guard lock { depth_mutex_ };
-            const auto [entry, inserted] = depth_buffers_.try_emplace(
-                std::weak_ptr<const void> { state.depth.attachment });
-            auto& depth = entry->second;
-            if (inserted) {
-                depth.owner = state.resource_owner;
-                discard_expired_depth();
+            std::span<float> depth;
+            std::span<std::uint8_t> stencil;
+            if (use_depth) {
+                const auto [entry, inserted] =
+                    depth_buffers_.try_emplace(state.depth.attachment);
+                if (inserted)
+                    discard_expired_depth();
+                entry->second.owner = state.resource_owner;
+                entry->second.prepare(frame, state.depth);
+                depth = entry->second.pixels;
             }
-            depth.prepare(frame, state.depth);
+            if (use_stencil) {
+                const auto [entry, inserted] =
+                    stencil_buffers_.try_emplace(state.stencil_identity);
+                if (inserted)
+                    discard_expired_depth();
+                entry->second.owner = state.resource_owner;
+                entry->second.prepare(frame, state);
+                stencil = entry->second.pixels;
+            }
             return GlesSoftwareRasterizer::draw(
-                frame, vertices, mode, state, depth.pixels);
+                frame, vertices, mode, state, depth, stencil);
         }
 
         bool synchronize(DisplayFrame& frame, GlesRenderTargetKey target,
@@ -147,6 +196,9 @@ namespace {
         bool release_owner(std::uint64_t owner) override
         {
             std::lock_guard lock { depth_mutex_ };
+            std::erase_if(stencil_buffers_, [owner](const auto& entry) {
+                return entry.first.expired() || entry.second.owner == owner;
+            });
             std::erase_if(depth_buffers_, [owner](const auto& entry) {
                 return entry.first.expired() || entry.second.owner == owner;
             });
@@ -171,6 +223,8 @@ namespace {
     private:
         void discard_expired_depth()
         {
+            std::erase_if(stencil_buffers_,
+                [](const auto& entry) { return entry.first.expired(); });
             std::erase_if(depth_buffers_,
                 [](const auto& entry) { return entry.first.expired(); });
         }
@@ -178,6 +232,9 @@ namespace {
         // Color invalidation and attachment rebinding leave renderbuffer
         // contents intact. Weak identity keeps deleted storage reclaimable.
         std::mutex depth_mutex_;
+        std::map<std::weak_ptr<const void>, ReferenceStencilBuffer,
+            std::owner_less<>>
+            stencil_buffers_;
         std::map<std::weak_ptr<const void>, ReferenceDepthBuffer,
             std::owner_less<>> depth_buffers_;
     };

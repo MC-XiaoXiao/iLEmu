@@ -77,6 +77,8 @@ public:
         std::uint32_t width { };
         std::uint32_t height { };
         std::uint32_t internal_format { };
+        std::uint32_t pixel_type { };
+        [[nodiscard]] std::uint32_t compressed_size() const;
         std::optional<std::uint32_t> surface_id;
         std::uint64_t revision { };
         std::shared_ptr<HostSurface> host_surface;
@@ -98,6 +100,7 @@ public:
         std::map<std::uint32_t, TextureLevel> levels;
         std::map<std::uint32_t, std::uint32_t> parameters;
         std::array<std::int32_t, 4> crop_rect { };
+        std::uint32_t target { };
     };
     struct Buffer {
         std::uint32_t name { };
@@ -107,6 +110,18 @@ public:
         std::uint64_t mapping_lease { };
     };
 
+    [[nodiscard]] static std::array<std::uint32_t, 6> component_bits(
+        std::uint32_t format, std::uint32_t type = 0);
+    [[nodiscard]] std::uint32_t write_texture_pixels(std::uint32_t name,
+        std::uint32_t level, std::uint32_t x, std::uint32_t y,
+        std::uint32_t width, std::uint32_t height,
+        std::vector<std::uint32_t> pixels,
+        std::optional<std::uint32_t> redefine = std::nullopt);
+    [[nodiscard]] std::uint32_t update_compressed_texture_2d(
+        AddressSpace& memory, std::uint32_t name, std::uint32_t level,
+        std::uint32_t x, std::uint32_t y, std::uint32_t width,
+        std::uint32_t height, std::uint32_t format, std::uint32_t image_size,
+        std::uint32_t pixels);
     void reset();
     void inherit_state(const GlesResourceStore& parent);
 

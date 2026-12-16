@@ -33,18 +33,21 @@ public:
         bool delete_pending { };
     };
 
-    struct Uniform {
+    enum class Scalar { Float, Int, UInt };
+    struct UniformValue {
         std::string name;
+        std::uint32_t type { }, count { }, columns { 1 }, rows { 1 };
+        bool array { }, sampler { }, boolean { };
+        // Exactly one vector is populated, in column-major array order.
         std::vector<float> values;
-        std::size_t value_count { };
-        std::optional<std::int32_t> integer;
+        std::vector<std::int32_t> integers;
+        std::vector<std::uint32_t> unsigned_values;
+        [[nodiscard]] std::uint32_t components() const
+        {
+            return columns * rows;
+        }
     };
-
-    struct ActiveVariable {
-        std::string name;
-        std::uint32_t type { };
-        std::uint32_t size { 1U };
-    };
+    using ActiveVariable = GlesProgramInterfaceProfile::Variable;
 
     struct Program {
         struct DrawAttributes {
@@ -66,7 +69,10 @@ public:
         // linked program while retaining the map for arbitrary API queries.
         DrawAttributes draw_attributes;
         std::map<std::string, std::int32_t, std::less<>> uniform_locations;
-        std::map<std::int32_t, Uniform> uniforms;
+        std::map<std::int32_t, UniformValue> uniforms;
+        std::string vertex_source, fragment_source;
+        std::uint32_t bindings { };
+        bool validated { };
         GlesProgramInterfaceProfile interface_profile;
         std::vector<ActiveVariable> active_attributes;
         std::vector<ActiveVariable> active_uniforms;
@@ -95,6 +101,11 @@ public:
         return programs_.contains(name);
     }
     void delete_program(std::uint32_t name);
+    [[nodiscard]] bool unbind(std::uint32_t name);
+    [[nodiscard]] bool detach_shader(
+        std::uint32_t program, std::uint32_t shader);
+    void initialize_uniforms(Program& program);
+    void validate(Program& program, std::uint32_t units);
 
     [[nodiscard]] bool attach_shader(
         std::uint32_t program, std::uint32_t shader);
@@ -109,11 +120,12 @@ public:
     [[nodiscard]] std::int32_t uniform_location(
         std::uint32_t program, std::string_view name);
     [[nodiscard]] bool set_uniform(std::uint32_t program, std::int32_t location,
-        std::span<const float> values);
-    [[nodiscard]] bool set_uniform(
-        std::uint32_t program, std::int32_t location, std::int32_t value);
-    [[nodiscard]] const Uniform* uniform(
+        Scalar scalar, std::uint32_t columns, std::uint32_t rows,
+        std::span<const std::uint32_t> words, bool transpose);
+    [[nodiscard]] const UniformValue* uniform(
         std::uint32_t program, std::string_view name) const;
+    [[nodiscard]] const UniformValue* uniform_at(std::uint32_t program,
+        std::int32_t location, std::size_t& offset) const;
     [[nodiscard]] std::string_view shader_source(
         std::uint32_t program, std::uint32_t type) const;
 

@@ -9,6 +9,7 @@
 #include "kernel/opengles_hle.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <memory>
 #include <new>
@@ -128,14 +129,33 @@ const GlesResourceStore::TextureLevel* OpenGlesHle::framebuffer_level(
     const auto* texture = resources_.texture(framebuffer->second.color_texture);
     if (texture == nullptr)
         return nullptr;
-    const auto level = texture->levels.find(0U);
+    const auto level = texture->levels.find(framebuffer->second.image_level());
     if (level == texture->levels.end() || level->second.width == 0U ||
         level->second.height == 0U)
         return nullptr;
-    const auto complete = [&](std::uint32_t name, bool depth) {
-        if (name == 0U)
+    const auto complete = [&](std::uint32_t buffer_name, bool depth) {
+        const auto& attached = depth ? framebuffer->second.depth_texture
+                                     : framebuffer->second.stencil_texture;
+        if (attached.texture) {
+            const auto* object = resources_.texture(attached.texture);
+            const auto face =
+                attached.target >= gles_abi::cube_positive_x &&
+                        attached.target <= gles_abi::cube_negative_z
+                    ? attached.target - gles_abi::cube_positive_x
+                    : attached.layer;
+            const auto index =
+                attached.level + face * gles_abi::cube_face_stride;
+            if (!object || !object->levels.contains(index))
+                return false;
+            const auto& image = object->levels.at(index);
+            return image.width == level->second.width &&
+                   image.height == level->second.height &&
+                   GlesResourceStore::component_bits(
+                       image.internal_format)[depth ? 4U : 5U] != 0;
+        }
+        if (buffer_name == 0U)
             return true;
-        const auto buffer = context.sharegroup->renderbuffers.find(name);
+        const auto buffer = context.sharegroup->renderbuffers.find(buffer_name);
         if (buffer == context.sharegroup->renderbuffers.end() ||
             buffer->second.width * (buffer->second.samples ? 2U : 1U) != level->second.width ||
             buffer->second.height * (buffer->second.samples ? 2U : 1U) != level->second.height)
@@ -170,6 +190,22 @@ OpenGlesHle::DepthBufferState* OpenGlesHle::current_depth_buffer(
                    buffer->second.depth
                ? &*buffer->second.depth
                : nullptr;
+}
+
+OpenGlesHle::StencilBufferState* OpenGlesHle::current_stencil_buffer(
+    UserlandHleCall& call, ContextState& context)
+{
+    if (!context.bound_framebuffer) {
+        // The EGL depth configuration is packed depth24/stencil8.
+        auto* depth = current_depth_buffer(call, context);
+        return depth ? &depth->stencil : nullptr;
+    }
+    const auto fb = context.framebuffers.find(context.bound_framebuffer);
+    if (fb == context.framebuffers.end())
+        return nullptr;
+    auto& buffers = context.sharegroup->renderbuffers;
+    const auto buffer = buffers.find(fb->second.stencil_renderbuffer);
+    return buffer == buffers.end() ? nullptr : &buffer->second.stencil;
 }
 
 void OpenGlesHle::record_depth_clear(
@@ -245,6 +281,7 @@ try {
     renderbuffer->second.height = height;
     renderbuffer->second.internal_format = internal_format;
     renderbuffer->second.depth = std::move(depth);
+    renderbuffer->second.stencil = { };
     renderbuffer->second.samples = samples;
     renderbuffer->second.display_oriented = samples != 0;
     renderbuffer->second.native_window = 0U;
@@ -514,6 +551,58 @@ void OpenGlesHle::resolve_multisample(UserlandHleCall& call)
     write_native_async(call, *target, rectangle, 0, &*source);
 }
 
+void OpenGlesHle::framebuffer_texture(UserlandHleCall& call)
+{
+    auto* context = current_context(call);
+    if (!context)
+        return set_gl_error(call, gles_abi::invalid_operation);
+    const bool volume = call.symbol() == "_glFramebufferTexture3D";
+    const auto target = call.argument(0), attachment = call.argument(1);
+    const auto image = call.argument(2), name = call.argument(3);
+    const auto level = call.argument(4), layer = volume ? call.argument(5) : 0U;
+    const bool cube = image >= gles_abi::cube_positive_x &&
+                      image <= gles_abi::cube_negative_z;
+    if (!framebuffer_target(target) ||
+        (attachment != gles_abi::color_attachment0 &&
+            attachment != gles_abi::depth_attachment &&
+            attachment != gles_abi::stencil_attachment) ||
+        (volume ? image != 0x806fU
+                : !cube && image != gles_abi::texture_2d &&
+                      image != gles_abi::texture_rectangle_apple))
+        return set_gl_error(call, gles_abi::invalid_enum);
+    const auto maximum =
+        volume ? 256U
+               : open_gles_guest_capabilities(context->guest_capabilities)
+                     .maximum_texture_dimension;
+    if (level >= static_cast<std::uint32_t>(std::bit_width(maximum)) ||
+        (image == gles_abi::texture_rectangle_apple && level) ||
+        layer >= (maximum >> level))
+        return set_gl_error(call, gles_abi::invalid_value);
+    const auto bound = context->framebuffer_binding(target);
+    const auto found = texture_names_.find(name);
+    const auto texture = found == texture_names_.end() ? 0U : found->second;
+    const auto* object = resources_.texture(texture);
+    if (!bound ||
+        (name &&
+            (!object || (object->target &&
+                            object->target !=
+                                (cube ? gles_abi::texture_cube_map : image)))))
+        return set_gl_error(call, gles_abi::invalid_operation);
+    auto& fb = context->framebuffers[bound];
+    if (attachment == gles_abi::color_attachment0) {
+        fb.color_texture = texture;
+        fb.color_texture_target = image;
+        fb.color_texture_level = level;
+        fb.color_texture_layer = layer;
+        fb.color_renderbuffer = 0;
+    } else {
+        const bool depth = attachment == gles_abi::depth_attachment;
+        (depth ? fb.depth_texture : fb.stencil_texture) = { texture, image,
+            level, layer };
+        (depth ? fb.depth_renderbuffer : fb.stencil_renderbuffer) = 0;
+    }
+}
+
 void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
 {
     const auto add = [&](std::string_view name,
@@ -580,35 +669,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
     add("_glBindFramebuffer", bind_framebuffer);
     add("_glBindFramebufferOES", bind_framebuffer);
     const auto framebuffer_texture_2d = [this](UserlandHleCall& call) {
-        auto* context = current_context(call);
-        if (context == nullptr) {
-            set_gl_error(call, gles_abi::invalid_operation);
-            return;
-        }
-        const auto target = call.argument(0);
-        const auto attachment = call.argument(1);
-        const auto texture_target = call.argument(2);
-        const auto name = call.argument(3);
-        const auto found = texture_names_.find(name);
-        const auto texture = found == texture_names_.end() ? 0U : found->second;
-        const auto level = call.argument(4);
-        if (!framebuffer_target(target) ||
-            attachment != gles_abi::color_attachment0 ||
-            (texture_target != gles_abi::texture_2d &&
-                texture_target != gles_abi::texture_rectangle_apple)) {
-            set_gl_error(call, gles_abi::invalid_enum);
-            return;
-        }
-        if (context->framebuffer_binding(call.argument(0)) == 0U || level != 0U ||
-            (name != 0U && !resources_.has_texture(texture))) {
-            set_gl_error(call, level != 0U ? gles_abi::invalid_value
-                                           : gles_abi::invalid_operation);
-            return;
-        }
-        auto& framebuffer = context->framebuffers[context->framebuffer_binding(call.argument(0))];
-        framebuffer.color_texture_target = texture_target;
-        framebuffer.color_texture = texture;
-        framebuffer.color_renderbuffer = 0U;
+        framebuffer_texture(call);
     };
     add("_glFramebufferTexture2D", framebuffer_texture_2d);
     add("_glFramebufferTexture2DOES", framebuffer_texture_2d);
@@ -658,6 +719,9 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
         const auto& state = framebuffer->second;
         std::uint32_t renderbuffer { };
         std::uint32_t texture { };
+        ContextState::FramebufferState::Attachment image { state.color_texture,
+            state.color_texture_target, state.color_texture_level,
+            state.color_texture_layer };
         switch (call.argument(1)) {
         case gles_abi::color_attachment0:
             renderbuffer = state.color_renderbuffer;
@@ -666,9 +730,13 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             break;
         case gles_abi::depth_attachment:
             renderbuffer = state.depth_renderbuffer;
+            image = state.depth_texture;
+            texture = guest_texture_name(image.texture);
             break;
         case gles_abi::stencil_attachment:
             renderbuffer = state.stencil_renderbuffer;
+            image = state.stencil_texture;
+            texture = guest_texture_name(image.texture);
             break;
         default:
             set_gl_error(call, gles_abi::invalid_enum);
@@ -689,11 +757,18 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             break;
         case gl_framebuffer_attachment_texture_level:
         case gl_framebuffer_attachment_texture_cube_map_face:
+        case 0x8cd4U: // TEXTURE_LAYER
             if (texture == 0U) {
                 set_gl_error(call, gles_abi::invalid_enum);
                 return;
             }
-            // This framebuffer model attaches only 2D textures at level zero.
+            if (call.argument(2) == gl_framebuffer_attachment_texture_level)
+                value = image.level;
+            else if (call.argument(2) == 0x8cd4U)
+                value = image.layer;
+            else if (image.target >= gles_abi::cube_positive_x &&
+                     image.target <= gles_abi::cube_negative_z)
+                value = image.target;
             break;
         default:
             set_gl_error(call, gles_abi::invalid_enum);
@@ -857,10 +932,12 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             return;
         }
         if (attachment == gles_abi::depth_attachment) {
+            framebuffer->second.depth_texture = { };
             framebuffer->second.depth_renderbuffer = name;
             return;
         }
         if (attachment == gles_abi::stencil_attachment) {
+            framebuffer->second.stencil_texture = { };
             framebuffer->second.stencil_renderbuffer = name;
             return;
         }
@@ -905,6 +982,15 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
         switch (parameter) {
         case gles_abi::renderbuffer_samples_apple:
             value = renderbuffer->second.samples;
+            break;
+        case 0x8d50U:
+        case 0x8d51U:
+        case 0x8d52U:
+        case 0x8d53U:
+        case 0x8d54U:
+        case 0x8d55U:
+            value = GlesResourceStore::component_bits(
+                renderbuffer->second.internal_format)[parameter - 0x8d50U];
             break;
         case gl_renderbuffer_width:
             value = renderbuffer->second.width;

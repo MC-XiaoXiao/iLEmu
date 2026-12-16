@@ -88,6 +88,7 @@ namespace {
             GLuint framebuffer { }, color { }, depth { };
             std::uint32_t width { }, height { };
             bool stencil { };
+            std::weak_ptr<const void> stencil_identity;
             std::uint64_t stencil_generation { };
             std::uint64_t depth_generation {
                 std::numeric_limits<std::uint64_t>::max()
@@ -581,6 +582,9 @@ namespace {
             set_enabled(GL_SCISSOR_TEST, state.scissor_enabled);
             glScissor(state.scissor_box[0], state.scissor_box[1],
                 state.scissor_box[2], state.scissor_box[3]);
+            glLineWidth(state.line_width);
+            const auto& color = state.blend_color;
+            glBlendColor(color[0], color[1], color[2], color[3]);
             set_enabled(GL_BLEND, state.blend_enabled);
             const auto alpha = state.blend_alpha.value_or(
                 std::array { state.blend_source, state.blend_destination });
@@ -590,12 +594,34 @@ namespace {
                 state.polygon_factor != 0 || state.polygon_units != 0);
             glPolygonOffset(state.polygon_factor, state.polygon_units);
             if (target.stencil &&
-                target.stencil_generation != draw.stencil_generation) {
-                glStencilMask(draw.stencil_mask);
+                (target.stencil_identity.lock() != draw.stencil_identity ||
+                    target.stencil_generation != draw.stencil_generation)) {
+                target.stencil_identity = draw.stencil_identity;
+                set_enabled(
+                    GL_SCISSOR_TEST, draw.stencil_clear_scissor.has_value());
+                if (draw.stencil_clear_scissor) {
+                    const auto& box = *draw.stencil_clear_scissor;
+                    glScissor(box[0], box[1], box[2], box[3]);
+                }
+                glStencilMask(draw.stencil_clear_mask);
                 glClearStencil(static_cast<GLint>(draw.stencil_clear));
                 glClear(GL_STENCIL_BUFFER_BIT);
                 target.stencil_generation = draw.stencil_generation;
+                set_enabled(GL_SCISSOR_TEST, state.scissor_enabled);
+                glScissor(state.scissor_box[0], state.scissor_box[1],
+                    state.scissor_box[2], state.scissor_box[3]);
             }
+            set_enabled(GL_STENCIL_TEST, state.stencil_test && target.stencil);
+            glStencilFuncSeparate(GL_FRONT, state.stencil_func_front,
+                state.stencil_ref_front, state.stencil_value_mask_front);
+            glStencilFuncSeparate(GL_BACK, state.stencil_func_back,
+                state.stencil_ref_back, state.stencil_value_mask_back);
+            glStencilOpSeparate(GL_FRONT, state.stencil_fail_front,
+                state.stencil_zfail_front, state.stencil_zpass_front);
+            glStencilOpSeparate(GL_BACK, state.stencil_fail_back,
+                state.stencil_zfail_back, state.stencil_zpass_back);
+            glStencilMaskSeparate(GL_FRONT, state.stencil_writemask_front);
+            glStencilMaskSeparate(GL_BACK, state.stencil_writemask_back);
             glBlendEquationSeparate(
                 state.blend_equation_rgb, state.blend_equation_alpha);
             set_enabled(GL_CULL_FACE, state.cull_enabled);
@@ -918,44 +944,53 @@ namespace {
             }
         }
         static void upload_uniform(
-            const Uniform& active, const GlesProgramState::Uniform& value)
+            const Uniform& active, const GlesProgramState::UniformValue& value)
         {
-            if (value.integer) {
-                glUniform1i(active.location, *value.integer);
+            const auto count = static_cast<GLsizei>(value.count);
+            const auto location = active.location;
+            const auto* data = value.values.data();
+            const auto* integers = value.integers.data();
+            if (value.sampler) {
+                glUniform1iv(location, count, integers);
                 return;
             }
-            if (value.values.empty())
-                return;
-            const auto* data = value.values.data();
-            const auto count = value.value_count;
             switch (active.type) {
+            case GL_INT:
+            case GL_BOOL:
+                glUniform1iv(location, count, integers);
+                break;
+            case GL_INT_VEC2:
+            case GL_BOOL_VEC2:
+                glUniform2iv(location, count, integers);
+                break;
+            case GL_INT_VEC3:
+            case GL_BOOL_VEC3:
+                glUniform3iv(location, count, integers);
+                break;
+            case GL_INT_VEC4:
+            case GL_BOOL_VEC4:
+                glUniform4iv(location, count, integers);
+                break;
             case GL_FLOAT:
-                glUniform1fv(
-                    active.location, static_cast<GLsizei>(count), data);
+                glUniform1fv(location, count, data);
                 break;
             case GL_FLOAT_VEC2:
-                glUniform2fv(
-                    active.location, static_cast<GLsizei>(count / 2U), data);
+                glUniform2fv(location, count, data);
                 break;
             case GL_FLOAT_VEC3:
-                glUniform3fv(
-                    active.location, static_cast<GLsizei>(count / 3U), data);
+                glUniform3fv(location, count, data);
                 break;
             case GL_FLOAT_VEC4:
-                glUniform4fv(
-                    active.location, static_cast<GLsizei>(count / 4U), data);
+                glUniform4fv(location, count, data);
                 break;
             case GL_FLOAT_MAT2:
-                glUniformMatrix2fv(active.location,
-                    static_cast<GLsizei>(count / 4U), GL_FALSE, data);
+                glUniformMatrix2fv(location, count, GL_FALSE, data);
                 break;
             case GL_FLOAT_MAT3:
-                glUniformMatrix3fv(active.location,
-                    static_cast<GLsizei>(count / 9U), GL_FALSE, data);
+                glUniformMatrix3fv(location, count, GL_FALSE, data);
                 break;
             case GL_FLOAT_MAT4:
-                glUniformMatrix4fv(active.location,
-                    static_cast<GLsizei>(count / 16U), GL_FALSE, data);
+                glUniformMatrix4fv(location, count, GL_FALSE, data);
                 break;
             default:
                 break;

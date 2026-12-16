@@ -53,7 +53,8 @@ void OpenGlesHle::service_frame_draw(bool process_live)
         if (succeeded && pending->binding.framebuffer_texture != 0U &&
             binding_live(pending->binding) && native_target_live(pending->binding)) {
             resources_.update_texture_render_target_generation(
-                pending->binding.framebuffer_texture, 0U);
+                pending->binding.framebuffer_texture,
+                pending->binding.framebuffer_level);
         }
         if (!pending->cancelled) {
             auto& error = threads_.at(pending->issuer).gl_error;
@@ -138,6 +139,7 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
         const auto framebuffer = context->framebuffers.find(prior->framebuffer);
         if (framebuffer == context->framebuffers.end() ||
             framebuffer->second.color_texture != binding.framebuffer_texture ||
+            framebuffer->second.image_level() != binding.framebuffer_level ||
             framebuffer->second.color_renderbuffer != prior->color_renderbuffer)
             return std::nullopt;
         const auto* level = current_framebuffer_level(*context);

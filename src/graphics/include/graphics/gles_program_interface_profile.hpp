@@ -13,6 +13,7 @@
 #include <array>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ilemu {
 
@@ -34,6 +35,12 @@ enum class GlesFragmentOperation : std::uint32_t {
 // indexed color varyings and fragment outputs. Select from shader declarations,
 // independently of the process, device or firmware that supplied the program.
 struct GlesProgramInterfaceProfile {
+    struct Variable {
+        std::string name;
+        std::uint32_t type { };
+        std::uint32_t size { 1U };
+    };
+    std::vector<Variable> uniform_declarations;
     bool requires_glsl_execution { };
     GlesFilterProfile filter;
     bool transparent_output { };

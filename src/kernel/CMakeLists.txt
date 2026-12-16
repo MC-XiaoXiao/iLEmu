@@ -107,6 +107,7 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/opengles_vertex_arrays.cpp
     graphics/opengles_dispatch_hle.cpp
     graphics/opengles_programmable.cpp
+    graphics/opengles_es2_extra.cpp
     graphics/opengles_sync.cpp
     graphics/opengles_fork.cpp
     graphics/opengles_texture_target.cpp

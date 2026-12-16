@@ -86,6 +86,12 @@ private:
     // the same numeric name gets a different token; fork copies no observers.
     struct ResourceLifetime { };
     using ResourceIdentity = std::shared_ptr<const ResourceLifetime>;
+    struct StencilBufferState {
+        ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
+        std::uint64_t generation { };
+        std::uint32_t clear { }, mask { 0xffU };
+        std::optional<std::array<std::int32_t, 4>> scissor;
+    };
     struct DepthBufferState {
         DepthBufferState(std::uint32_t width, std::uint32_t height)
             : width { width }, height { height }
@@ -94,6 +100,7 @@ private:
 
         std::uint32_t width { }, height { };
         ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
+        StencilBufferState stencil;
         std::shared_ptr<std::vector<GlesDepthClear>> clears;
         std::uint64_t clear_generation { };
     };
@@ -151,8 +158,24 @@ private:
         bool background_rendering { };
         struct FramebufferState {
             std::uint32_t color_texture_target { };
+            std::uint32_t color_texture_level { }, color_texture_layer { };
+            [[nodiscard]] std::uint32_t image_level() const
+            {
+                if (color_renderbuffer)
+                    return 0;
+                const auto face =
+                    color_texture_target >= gles_abi::cube_positive_x &&
+                            color_texture_target <= gles_abi::cube_negative_z
+                        ? color_texture_target - gles_abi::cube_positive_x
+                        : color_texture_layer;
+                return color_texture_level + face * gles_abi::cube_face_stride;
+            }
             std::uint32_t color_texture { };
             std::uint32_t color_renderbuffer { };
+            struct Attachment {
+                std::uint32_t texture { }, target { }, level { }, layer { };
+            };
+            Attachment depth_texture, stencil_texture;
             std::uint32_t depth_renderbuffer { };
             std::uint32_t stencil_renderbuffer { };
         };
@@ -164,6 +187,7 @@ private:
             std::uint32_t color_texture { };
             std::optional<DepthBufferState> depth;
             std::uint32_t samples { };
+            StencilBufferState stencil;
             bool display_oriented { };
             std::optional<DisplayViewport> drawable_viewport;
             std::uint32_t native_window { };
@@ -241,6 +265,7 @@ private:
             OpenGlesGuestCapabilitySet::MbxLiteLegacy
         };
         std::uint32_t bound_array_buffer { };
+        std::map<std::uint32_t, std::uint32_t> additional_buffers;
         std::uint32_t bound_vertex_array { };
         std::uint32_t next_vertex_array { 1 };
         VertexArrayState default_vertex_array;
@@ -328,7 +353,6 @@ private:
         float polygon_factor { };
         float polygon_units { };
         std::uint32_t stencil_clear { };
-        std::uint64_t stencil_generation { };
         std::uint32_t blend_source { gles_abi::one };
         std::uint32_t blend_destination { gles_abi::zero };
         std::uint32_t blend_equation_rgb { gles_abi::func_add };
@@ -430,6 +454,7 @@ private:
         bool premultiplied { };
         SurfaceState* display_surface { };
         ResourceIdentity surface_identity { };
+        std::uint32_t framebuffer_level { };
     };
 
     struct PendingProgramTarget {
@@ -537,7 +562,7 @@ private:
     void set_alpha_funcx(const StateCall& call);
     void set_tex_parameterx(const StateCall& call);
     void set_tex_envx(const StateCall& call);
-    bool destroy_context(std::uint32_t handle);
+    bool destroy_context(UserlandHleCall& call, std::uint32_t handle);
     [[nodiscard]] std::uint32_t active_texture(
         ContextState& context, std::uint32_t target);
     void set_gl_error(UserlandHleCall& call, std::uint32_t error);
@@ -636,6 +661,8 @@ private:
         const ContextState& context, std::uint32_t name) const;
     void resolve_multisample(UserlandHleCall& call);
     [[nodiscard]] DepthBufferState* current_depth_buffer(
+        UserlandHleCall& call, ContextState& context);
+    [[nodiscard]] StencilBufferState* current_stencil_buffer(
         UserlandHleCall& call, ContextState& context);
     void record_depth_clear(DepthBufferState& depth, const ContextState& context);
     [[nodiscard]] std::uint32_t ensure_renderbuffer_storage(
@@ -762,6 +789,17 @@ private:
     void complete_make_current(UserlandHleCall& call);
     void destroy_surface_after_flush(
         UserlandHleCall& call, std::uint32_t surface, bool succeeded);
+    using FramebufferRead =
+        std::function<void(UserlandHleCall&, const DisplayFrame&, bool)>;
+    void read_framebuffer_pixels(
+        UserlandHleCall& call, FramebufferRead completed);
+    void framebuffer_texture(UserlandHleCall& call);
+    [[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    texture_image(
+        UserlandHleCall& call, ContextState& context, std::int32_t level);
+    [[nodiscard]] std::optional<std::uint32_t> buffer_binding(
+        UserlandHleCall& call);
+    void map_buffer(UserlandHleCall& call);
     struct ReadPixelsOutput;
     [[nodiscard]] std::shared_ptr<ReadPixelsOutput> capture_read_pixels_output(
         UserlandHleCall& call);
@@ -791,7 +829,8 @@ private:
     void enqueue_program_link(UserlandHleCall& call, std::uint32_t name,
         bool restore, ProgramCompletion completion);
     void link_program(UserlandHleCall& call);
-    void delete_program(UserlandHleCall& call, bool prepared = false);
+    void delete_program(UserlandHleCall& call);
+    void erase_host_program(UserlandHleCall& call, std::uint32_t name);
     void shader_precision(UserlandHleCall& call);
     void restore_program_for_draw(UserlandHleCall& call, bool indexed);
     std::string program_renderer_error_;
@@ -804,6 +843,7 @@ private:
     void register_framebuffers(UserlandHleRegistry& registry);
     void register_programmable_gles(UserlandHleRegistry& registry);
     void register_queries(UserlandHleRegistry& registry);
+    void register_es2_extra(UserlandHleRegistry& registry);
     void register_program_queries(UserlandHleRegistry& registry);
     [[nodiscard]] std::optional<std::uint32_t> program_integer_limit(
         std::uint32_t parameter) const;

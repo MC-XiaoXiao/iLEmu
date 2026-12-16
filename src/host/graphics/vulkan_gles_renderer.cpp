@@ -355,6 +355,33 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         return count;
     }
 
+    struct StencilFace {
+        std::uint32_t function { }, fail { }, zfail { }, zpass { };
+        auto operator<=>(const StencilFace&) const = default;
+    };
+
+    VkStencilOp stencil_op(std::uint32_t op)
+    {
+        switch (op) {
+        case gles_abi::zero:
+            return VK_STENCIL_OP_ZERO;
+        case 0x1e01U:
+            return VK_STENCIL_OP_REPLACE;
+        case 0x1e02U:
+            return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+        case 0x1e03U:
+            return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+        case 0x150aU:
+            return VK_STENCIL_OP_INVERT;
+        case 0x8507U:
+            return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+        case 0x8508U:
+            return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+        default:
+            return VK_STENCIL_OP_KEEP;
+        }
+    }
+
     struct PipelineKey {
         bool blend_enabled { };
         std::uint32_t blend_source { };
@@ -371,6 +398,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         bool host_copy { };
         std::uint32_t simple_units { };
         VkFormat panel_format { VK_FORMAT_UNDEFINED };
+
+        bool guest_stencil { }, clockwise { };
+        StencilFace front { }, back { };
 
         auto operator<=>(const PipelineKey&) const = default;
     };
@@ -622,7 +652,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
         struct DepthTarget {
             Image image;
-            std::uint64_t clear_generation { };
+            std::uint64_t clear_generation { }, stencil_generation { };
+            std::weak_ptr<const void> stencil_identity;
             std::uint64_t last_batch { };
             bool initialized { };
         };
@@ -1488,8 +1519,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     "Vulkan exposes no stencil attachment format"
                 };
             }
-            for (const auto format : { VK_FORMAT_D32_SFLOAT,
-                     VK_FORMAT_D16_UNORM }) {
+            for (const auto format :
+                { VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT }) {
                 VkFormatProperties properties { };
                 vkGetPhysicalDeviceFormatProperties(
                     physical_device_, format, &properties);
@@ -1738,7 +1769,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             auto depth_attachments = stencil_attachments;
             auto& depth_attachment = depth_attachments[1];
             depth_attachment.format = depth_format_;
-            depth_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            depth_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
             depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             depth_attachment.initialLayout =
@@ -2799,9 +2831,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         auto depth = depth_targets_.find(attachment);
         if (depth == depth_targets_.end()) {
             auto storage = std::make_shared<DepthTarget>();
-            storage->image = create_image(target.image.width,
-                target.image.height, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                false, false, depth_format_, VK_IMAGE_ASPECT_DEPTH_BIT);
+            storage->image =
+                create_image(target.image.width, target.image.height,
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, false, false,
+                    depth_format_, stencil_aspect(depth_format_));
             depth = depth_targets_.emplace(attachment, std::move(storage)).first;
         }
         if (target.depth_framebuffer &&
@@ -3135,6 +3168,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
         case gles_abi::source_alpha_saturate:
             return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        case 0x8001U:
+            return VK_BLEND_FACTOR_CONSTANT_COLOR;
+        case 0x8002U:
+            return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
         case constant_alpha_blend_factor:
             return VK_BLEND_FACTOR_CONSTANT_ALPHA;
         case one_minus_constant_alpha_blend_factor:
@@ -3228,7 +3265,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
         rasterization.polygonMode = VK_POLYGON_MODE_FILL;
         rasterization.cullMode = VK_CULL_MODE_NONE;
-        rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rasterization.frontFace = key.clockwise
+                                      ? VK_FRONT_FACE_CLOCKWISE
+                                      : VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rasterization.lineWidth = 1.0F;
         rasterization.depthBiasEnable = key.depth_bias;
         auto multisample =
@@ -3256,6 +3295,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             stencil.writeMask = 0xffU;
             depth_stencil.front = stencil;
             depth_stencil.back = stencil;
+        } else if (key.guest_stencil) {
+            const auto face = [](StencilFace value) {
+                return VkStencilOpState { stencil_op(value.fail),
+                    stencil_op(value.zpass), stencil_op(value.zfail),
+                    static_cast<VkCompareOp>(value.function - gles_abi::never),
+                    0U, 0U, 0U };
+            };
+            depth_stencil.stencilTestEnable = VK_TRUE;
+            depth_stencil.front = face(key.front);
+            depth_stencil.back = face(key.back);
         }
 
         VkPipelineColorBlendAttachmentState blend { };
@@ -3292,12 +3341,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         blend_state.pAttachments = &blend;
         constexpr std::array dynamic_states { VK_DYNAMIC_STATE_VIEWPORT,
             VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-            VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+            VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+            VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+            VK_DYNAMIC_STATE_STENCIL_WRITE_MASK };
         auto dynamic = make_vulkan_structure<VkPipelineDynamicStateCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
         dynamic.dynamicStateCount =
             static_cast<std::uint32_t>(dynamic_states.size()) -
-            (key.ordered_quad ? 0U : 1U);
+            (key.guest_stencil     ? 0U
+                : key.ordered_quad ? 2U
+                                   : 3U);
         dynamic.pDynamicStates = dynamic_states.data();
 
         auto info = make_vulkan_structure<VkGraphicsPipelineCreateInfo>(
@@ -3317,7 +3370,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                               ? panel_pass_ : render_pass_;
         if (key.ordered_quad)
             info.renderPass = stencil_render_pass_;
-        if (key.depth_function != 0)
+        if (key.depth_function != 0 || key.guest_stencil)
             info.renderPass = depth_render_pass_;
         info.subpass = 0;
         VkPipeline created { };
@@ -4802,7 +4855,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         state.blend_destination = crossfade
                                       ? one_minus_constant_alpha_blend_factor
                                       : gles_abi::one_minus_source_alpha;
-        state.blend_constant = { global, global, global, global };
+        state.blend_color = { global, global, global, global };
 
         const auto cpu_generation = destination.cpu_generation();
         const auto gpu_generation = destination.gpu_generation();
@@ -5945,6 +5998,20 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             pipeline_key.alpha_blend_op == VK_BLEND_OP_ADD &&
             state.blend_source == gles_abi::source_alpha &&
             state.blend_destination == gles_abi::one_minus_source_alpha;
+        if (state.stencil_test && state.stencil_identity) {
+            pipeline_key.guest_stencil = true;
+            pipeline_key.clockwise =
+                (state.front_face == gles_abi::clockwise) !=
+                state.render_target_inverted_vertical;
+            pipeline_key.front = { state.stencil_func_front,
+                state.stencil_fail_front, state.stencil_zfail_front,
+                state.stencil_zpass_front };
+            pipeline_key.back = { state.stencil_func_back,
+                state.stencil_fail_back, state.stencil_zfail_back,
+                state.stencil_zpass_back };
+            if (primitive->ignores_culling())
+                pipeline_key.back = pipeline_key.front;
+        }
         if (state.depth.test && state.depth.attachment) {
             pipeline_key.depth_function = state.depth.function;
             pipeline_key.depth_write = state.depth.write;
@@ -5968,8 +6035,24 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
             const auto frame_bytes = static_cast<VkDeviceSize>(frame.width) *
                                      frame.height * sizeof(std::uint32_t);
-            const auto vertex_bytes =
+            // vkCmdClearAttachments ignores stencil write masks. A masked
+            // clear uses a colorless full-screen triangle with REPLACE.
+            const bool masked_clear =
+                pipeline_key.guest_stencil &&
+                (state.stencil_clear_mask & 0xffU) != 0xffU;
+            const auto draw_bytes =
                 static_cast<VkDeviceSize>(expanded.size()) * sizeof(GpuVertex);
+            const auto vertex_bytes =
+                draw_bytes + (masked_clear ? 3U * sizeof(GpuVertex) : 0U);
+            VkPipeline clear_pipeline = VK_NULL_HANDLE;
+            if (masked_clear) {
+                PipelineKey clear_key;
+                clear_key.host_copy = true;
+                clear_key.guest_stencil = true;
+                clear_key.front = clear_key.back = { gles_abi::always, 0x1e00,
+                    0x1e00, 0x1e01 };
+                clear_pipeline = pipeline(clear_key);
+            }
             auto& gpu_target =
                 target_surface_preparation
                     ? prepare_host_surface(*frame.host_surface,
@@ -5983,10 +6066,12 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     std::memory_order_relaxed);
                 return false;
             }
-            auto* depth_framebuffer = pipeline_key.depth_function != 0
-                                          ? &ensure_depth_framebuffer(
-                                                gpu_target, state.depth.attachment)
-                                          : nullptr;
+            auto* depth_framebuffer =
+                pipeline_key.depth_function || pipeline_key.guest_stencil
+                    ? &ensure_depth_framebuffer(gpu_target,
+                          state.depth.attachment ? state.depth.attachment
+                                                 : state.stencil_identity)
+                    : nullptr;
             const auto depth_framebuffer_handle =
                 depth_framebuffer ? depth_framebuffer->framebuffer : VK_NULL_HANDLE;
 
@@ -6254,7 +6339,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 uniform_stride_ *
                 static_cast<VkDeviceSize>(commands.draw_count);
             upload(commands.vertex, expanded.data(),
-                static_cast<std::size_t>(vertex_bytes), vertex_offset);
+                static_cast<std::size_t>(draw_bytes), vertex_offset);
+            if (masked_clear) {
+                constexpr std::array triangle { GpuVertex { { -1, -1, 0, 1 } },
+                    GpuVertex { { 3, -1, 0, 1 } },
+                    GpuVertex { { -1, 3, 0, 1 } } };
+                upload(commands.vertex, triangle.data(), sizeof(triangle),
+                    vertex_offset + draw_bytes);
+            }
             const auto uniforms = fixed_function_state(state);
             upload(
                 commands.uniform, &uniforms, sizeof(uniforms), uniform_offset);
@@ -6546,9 +6638,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                        0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                        0,
+                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                        1, VK_IMAGE_ASPECT_DEPTH_BIT);
+                        1, stencil_aspect(depth_format_));
                 }
                 render_begin.renderPass = depth_render_pass_;
             }
@@ -6563,6 +6656,79 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 auto& depth = *depth_framebuffer->depth;
                 clear_depth(commands.command, depth, state.depth,
                     state.render_target_inverted_vertical);
+                if (pipeline_key.guest_stencil &&
+                    (depth.stencil_identity.lock() != state.stencil_identity ||
+                        depth.stencil_generation != state.stencil_generation)) {
+                    VkClearAttachment clear { };
+                    clear.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+                    clear.clearValue.depthStencil.stencil = state.stencil_clear;
+                    VkClearRect region {
+                        { { 0, 0 }, { frame.width, frame.height } }, 0, 1
+                    };
+                    if (state.stencil_clear_scissor) {
+                        const auto& box = *state.stencil_clear_scissor;
+                        const auto left =
+                            std::clamp<std::int64_t>(box[0], 0, frame.width);
+                        const auto bottom =
+                            std::clamp<std::int64_t>(box[1], 0, frame.height);
+                        const auto right = std::clamp<std::int64_t>(
+                            std::int64_t { box[0] } + box[2], left,
+                            frame.width);
+                        const auto top = std::clamp<std::int64_t>(
+                            std::int64_t { box[1] } + box[3], bottom,
+                            frame.height);
+                        region.rect = {
+                            { static_cast<std::int32_t>(left),
+                                static_cast<std::int32_t>(
+                                    state.render_target_inverted_vertical
+                                        ? bottom
+                                        : frame.height - top) },
+                            { static_cast<std::uint32_t>(right - left),
+                                static_cast<std::uint32_t>(top - bottom) }
+                        };
+                    }
+                    if (region.rect.extent.width && region.rect.extent.height) {
+                        if (!masked_clear) {
+                            vkCmdClearAttachments(
+                                commands.command, 1, &clear, 1, &region);
+                        } else {
+                            const VkViewport full { 0, 0,
+                                static_cast<float>(frame.width),
+                                static_cast<float>(frame.height), 0, 1 };
+                            const auto command = commands.command;
+                            vkCmdBindPipeline(command,
+                                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                clear_pipeline);
+                            vkCmdBindVertexBuffers(command, 0, 1,
+                                &commands.vertex.buffer, &vertex_offset);
+                            vkCmdBindDescriptorSets(command,
+                                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                pipeline_layout_, 0, 1, &descriptor, 0,
+                                nullptr);
+                            constexpr std::array<float, 4> bounds { -1.0F };
+                            vkCmdPushConstants(command, pipeline_layout_,
+                                VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(bounds),
+                                bounds.data());
+                            vkCmdSetViewport(command, 0, 1, &full);
+                            vkCmdSetScissor(command, 0, 1, &region.rect);
+                            vkCmdSetDepthBias(command, 0, 0, 0);
+                            vkCmdSetBlendConstants(
+                                command, state.blend_color.data());
+                            vkCmdSetStencilReference(command,
+                                VK_STENCIL_FACE_FRONT_AND_BACK,
+                                state.stencil_clear);
+                            vkCmdSetStencilWriteMask(command,
+                                VK_STENCIL_FACE_FRONT_AND_BACK,
+                                state.stencil_clear_mask);
+                            vkCmdSetStencilCompareMask(
+                                command, VK_STENCIL_FACE_FRONT_AND_BACK, 0xffU);
+                            vkCmdDraw(command, 3, 1,
+                                static_cast<std::uint32_t>(expanded.size()), 0);
+                        }
+                    }
+                    depth.stencil_generation = state.stencil_generation;
+                    depth.stencil_identity = state.stencil_identity;
+                }
                 depth.last_batch = batch_sequence_;
             }
             vkCmdBindPipeline(commands.command, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -6576,8 +6742,24 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             vkCmdSetScissor(commands.command, 0, 1, &scissor);
             vkCmdSetDepthBias(
                 commands.command, state.polygon_units, 0, state.polygon_factor);
-            vkCmdSetBlendConstants(
-                commands.command, state.blend_constant.data());
+            vkCmdSetBlendConstants(commands.command, state.blend_color.data());
+            if (pipeline_key.guest_stencil) {
+                const auto set_face = [&](VkStencilFaceFlags face, bool front) {
+                    vkCmdSetStencilCompareMask(commands.command, face,
+                        front ? state.stencil_value_mask_front
+                              : state.stencil_value_mask_back);
+                    vkCmdSetStencilWriteMask(commands.command, face,
+                        front ? state.stencil_writemask_front
+                              : state.stencil_writemask_back);
+                    vkCmdSetStencilReference(commands.command, face,
+                        static_cast<std::uint32_t>(
+                            front ? state.stencil_ref_front
+                                  : state.stencil_ref_back));
+                };
+                set_face(VK_STENCIL_FACE_FRONT_BIT, true);
+                set_face(
+                    VK_STENCIL_FACE_BACK_BIT, primitive->ignores_culling());
+            }
             vkCmdDraw(commands.command,
                 static_cast<std::uint32_t>(expanded.size()), 1, 0, 0);
             record_damage(gpu_target,

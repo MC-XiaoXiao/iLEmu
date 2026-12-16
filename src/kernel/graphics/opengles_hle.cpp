@@ -337,6 +337,7 @@ namespace {
                 if (error != gles_abi::no_error)
                     return error;
                 auto& next = texture->levels.at(level);
+                next.pixel_type = base.pixel_type;
                 auto& output = next.writable_pixels();
                 const auto input = source->pixels();
                 for (auto y = 0U; y < h; ++y) {
@@ -409,6 +410,7 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
     register_framebuffers(registry);
     register_programmable_gles(registry);
     register_program_queries(registry);
+    register_es2_extra(registry);
     dispatch_hle_ = std::make_unique<OpenGlesDispatchHle>(*this, registry);
 }
 
@@ -481,6 +483,8 @@ void OpenGlesHle::inherit_state(const OpenGlesHle& parent,
         for (auto& [renderbuffer_name, renderbuffer] :
             context.sharegroup->renderbuffers) {
             static_cast<void>(renderbuffer_name);
+            renderbuffer.stencil.identity =
+                std::make_shared<ResourceLifetime>();
             if (renderbuffer.depth)
                 renderbuffer.depth->identity =
                     std::make_shared<ResourceLifetime>();
@@ -499,8 +503,11 @@ void OpenGlesHle::inherit_state(const OpenGlesHle& parent,
     surfaces_ = parent.surfaces_;
     for (auto& [name, surface] : surfaces_) {
         static_cast<void>(name);
-        if (surface.depth)
+        if (surface.depth) {
             surface.depth->identity = std::make_shared<ResourceLifetime>();
+            surface.depth->stencil.identity =
+                std::make_shared<ResourceLifetime>();
+        }
     }
     compatibility_display_surface_ = { };
     compatibility_display_process_id_ = 0;
@@ -616,7 +623,7 @@ OpenGlesHle::ContextState* OpenGlesHle::eagl_context(UserlandHleCall& call)
     return context == contexts_.end() ? nullptr : &context->second;
 }
 
-bool OpenGlesHle::destroy_context(std::uint32_t handle)
+bool OpenGlesHle::destroy_context(UserlandHleCall& call, std::uint32_t handle)
 {
     const auto found = contexts_.find(handle);
     if (found == contexts_.end())
@@ -627,7 +634,10 @@ bool OpenGlesHle::destroy_context(std::uint32_t handle)
              context.default_texture_array })
         if (image)
             resources_.erase_texture(image);
+    const auto program = context.current_program;
     contexts_.erase(found);
+    if (programs_.unbind(program))
+        erase_host_program(call, program);
     return true;
 }
 
@@ -1160,10 +1170,9 @@ OpenGlesHle::resolve_render_target(UserlandHleCall& call, ContextState& context,
                 level->surface_id, nullptr, texture, std::move(host_surface),
                 level->render_target_inverted_vertical };
         }
-        auto host_surface =
-            resources_.ensure_texture_render_target(texture, 0U, renderer_,
-                renderer_lifetime_, renderer_owner_, texture_render_target_namespace,
-                writable);
+        auto host_surface = resources_.ensure_texture_render_target(texture,
+            framebuffer->second.image_level(), renderer_, renderer_lifetime_,
+            renderer_owner_, texture_render_target_namespace, writable);
         if (!host_surface)
             return std::nullopt;
         const auto renderbuffer = context.sharegroup->renderbuffers.find(
@@ -1180,7 +1189,7 @@ OpenGlesHle::resolve_render_target(UserlandHleCall& call, ContextState& context,
             host_surface->key(), std::nullopt, nullptr, texture,
             std::move(host_surface),
             level->render_target_inverted_vertical && !display_oriented,
-            premultiplied };
+            premultiplied, nullptr, { }, framebuffer->second.image_level() };
     }
     if (auto* pixmap = current_pixmap_surface(call)) {
         const auto host_surface =
@@ -1414,7 +1423,8 @@ bool OpenGlesHle::commit_render_target(UserlandHleCall& call,
         }
     } else if (binding.kind == RenderTargetKind::Framebuffer &&
                !resources_.commit_texture_render_target(
-                   binding.framebuffer_texture, 0U, frame.pixels)) {
+                   binding.framebuffer_texture, binding.framebuffer_level,
+                   frame.pixels)) {
         return false;
     }
     if (auto* surface = binding.pixmap_surface) {
@@ -1562,12 +1572,6 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
                 context->texture_cube(context->texture_units[unit]);
         }
         program_draw->state = program;
-        const auto fb = context->framebuffers.find(context->bound_framebuffer);
-        program_draw->stencil_attachment = fb != context->framebuffers.end() &&
-                                           fb->second.stencil_renderbuffer != 0;
-        program_draw->stencil_generation = context->stencil_generation;
-        program_draw->stencil_clear = context->stencil_clear;
-        program_draw->stencil_mask = context->stencil_mask;
         program_draw->depth_test =
             enabled(gl_depth_test);
         program_draw->depth_write = context->depth_mask;
@@ -1785,6 +1789,33 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         state.polygon_factor = context->polygon_factor;
         state.polygon_units = context->polygon_units;
     }
+    state.blend_color = context->blend_color;
+    state.stencil_test = enabled(0x0b90U);
+    state.stencil_writemask_front = context->stencil_mask;
+    state.stencil_writemask_back = context->stencil_writemask_back;
+    state.stencil_func_front = context->stencil_func_front;
+    state.stencil_func_back = context->stencil_func_back;
+    state.stencil_ref_front = context->stencil_ref_front;
+    state.stencil_ref_back = context->stencil_ref_back;
+    state.stencil_value_mask_front = context->stencil_value_mask_front;
+    state.stencil_value_mask_back = context->stencil_value_mask_back;
+    state.stencil_fail_front = context->stencil_fail_front;
+    state.stencil_zfail_front = context->stencil_zfail_front;
+    state.stencil_zpass_front = context->stencil_zpass_front;
+    state.stencil_fail_back = context->stencil_fail_back;
+    state.stencil_zfail_back = context->stencil_zfail_back;
+    state.stencil_zpass_back = context->stencil_zpass_back;
+    if (const auto* stencil = current_stencil_buffer(call, *context)) {
+        state.stencil_identity = stencil->identity;
+        state.stencil_generation = stencil->generation;
+        state.stencil_clear = stencil->clear;
+        state.stencil_clear_mask = stencil->mask;
+        state.stencil_clear_scissor = stencil->scissor;
+    }
+    if (program_draw) {
+        static_cast<GlesFragmentState&>(*program_draw) = state;
+        program_draw->stencil_attachment = bool(state.stencil_identity);
+    }
     state.blend_source = context->blend_source;
     state.blend_destination = context->blend_destination;
     state.blend_equation_rgb = context->blend_equation_rgb;
@@ -1957,7 +1988,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         static_cast<void>(binding->host_surface->mark_gpu_write());
         if (binding->framebuffer_texture != 0U) {
             resources_.update_texture_render_target_generation(
-                binding->framebuffer_texture, 0U);
+                binding->framebuffer_texture, binding->framebuffer_level);
         }
         return;
     }
@@ -2931,7 +2962,7 @@ void OpenGlesHle::register_egl(UserlandHleRegistry& registry)
             return;
         }
         const auto destroyed = call.argument(1);
-        if (!destroy_context(destroyed)) {
+        if (!destroy_context(call, destroyed)) {
             egl_error_ = egl_bad_context;
             call.set_return(egl_false);
             return;
@@ -3595,6 +3626,10 @@ void OpenGlesHle::set_bind_texture(const StateCall& call)
             it->second = resources_.generate_texture();
         image = it->second;
         resources_.ensure_texture(image);
+        auto& object = *resources_.texture(image);
+        if (object.target && object.target != target)
+            return set_gl_error(call.processor, gles_abi::invalid_operation);
+        object.target = target;
     }
     auto& unit = context->texture_units[context->active_texture_unit];
     auto& binding = target == gles_abi::texture_cube_map
@@ -3622,6 +3657,17 @@ void OpenGlesHle::set_blend_func(const StateCall& call)
         set_gl_error(call.processor, gles_abi::invalid_enum);
         return;
     }
+    const auto constant_color = [](std::uint32_t factor) {
+        return factor == gl_constant_color ||
+               factor == gl_one_minus_constant_color;
+    };
+    const auto constant_alpha = [](std::uint32_t factor) {
+        return factor == gl_constant_alpha ||
+               factor == gl_one_minus_constant_alpha;
+    };
+    if ((constant_color(source) && constant_alpha(destination)) ||
+        (constant_alpha(source) && constant_color(destination)))
+        return set_gl_error(call.processor, gles_abi::invalid_operation);
     if (call.symbol != "_glBlendFunc") {
         if (!valid_blend_factor(call.argument(2), true, programmable) ||
             !valid_blend_factor(call.argument(3), false, programmable)) {
@@ -3693,6 +3739,23 @@ void OpenGlesHle::set_pixel_storei(const StateCall& call)
     *destination = value;
 }
 
+namespace {
+    bool additional_buffer_target(std::uint32_t target)
+    {
+        switch (target) {
+        case 0x88ebU: // PIXEL_PACK_BUFFER
+        case 0x88ecU: // PIXEL_UNPACK_BUFFER
+        case 0x8f36U: // COPY_READ_BUFFER
+        case 0x8f37U: // COPY_WRITE_BUFFER
+        case 0x8c8eU: // TRANSFORM_FEEDBACK_BUFFER
+        case 0x8a11U: // UNIFORM_BUFFER
+            return true;
+        default:
+            return false;
+        }
+    }
+}
+
 void OpenGlesHle::set_bind_buffer(const StateCall& call)
 {
     auto* context = call.context;
@@ -3701,6 +3764,11 @@ void OpenGlesHle::set_bind_buffer(const StateCall& call)
         return;
     }
     const auto target = call.argument(0);
+    if (additional_buffer_target(target)) {
+        resources_.ensure_buffer(call.argument(1));
+        context->additional_buffers[target] = call.argument(1);
+        return;
+    }
     if (target != gles_abi::array_buffer &&
         target != gles_abi::element_array_buffer) {
         set_gl_error(call.processor, gles_abi::invalid_enum);
@@ -3979,6 +4047,91 @@ void OpenGlesHle::set_tex_envx(const StateCall& call)
         fixed_environment_value(call.argument(1), call.argument(2)));
 }
 
+std::optional<std::pair<std::uint32_t, std::uint32_t>>
+OpenGlesHle::texture_image(
+    UserlandHleCall& call, ContextState& context, std::int32_t level)
+{
+    const auto target = call.argument(0);
+    const bool cube = target >= gles_abi::cube_positive_x &&
+                      target <= gles_abi::cube_negative_z;
+    const auto maximum =
+        open_gles_guest_capabilities(context.guest_capabilities)
+            .maximum_texture_dimension;
+    if (level < 0 || level >= std::bit_width(maximum) ||
+        (target == gles_abi::texture_rectangle_apple && level != 0)) {
+        set_gl_error(call, gles_abi::invalid_value);
+        return std::nullopt;
+    }
+    const auto image_level = static_cast<std::uint32_t>(level) +
+                             (cube ? (target - gles_abi::cube_positive_x) *
+                                         gles_abi::cube_face_stride
+                                   : 0U);
+    if (!cube && target != gles_abi::texture_2d &&
+        target != gles_abi::texture_rectangle_apple) {
+        set_gl_error(call, gles_abi::invalid_enum);
+        return std::nullopt;
+    }
+    const auto binding =
+        active_texture(context, cube ? gles_abi::texture_cube_map : target);
+    return std::pair { binding, image_level };
+}
+
+std::optional<std::uint32_t> OpenGlesHle::buffer_binding(UserlandHleCall& call)
+{
+    const auto* context = current_context(call);
+    if (!context) {
+        set_gl_error(call, gles_abi::invalid_operation);
+        return std::nullopt;
+    }
+    switch (call.argument(0)) {
+    case gles_abi::array_buffer:
+        return context->bound_array_buffer;
+    case gles_abi::element_array_buffer:
+        return context->vertex_arrays().bound_element_array_buffer;
+    default:
+        if (additional_buffer_target(call.argument(0))) {
+            const auto it = context->additional_buffers.find(call.argument(0));
+            return it == context->additional_buffers.end() ? 0U : it->second;
+        }
+        set_gl_error(call, gles_abi::invalid_enum);
+        return std::nullopt;
+    }
+}
+
+void OpenGlesHle::map_buffer(UserlandHleCall& call)
+{
+    const auto binding = buffer_binding(call);
+    call.set_return(0);
+    if (!binding)
+        return;
+    if (call.argument(1) != gles_abi::write_only_oes) {
+        set_gl_error(call, gles_abi::invalid_enum);
+        return;
+    }
+    const auto* buffer = resources_.buffer(*binding);
+    if (!buffer || buffer->mapped_address != 0) {
+        set_gl_error(call, gles_abi::invalid_operation);
+        return;
+    }
+    if (buffer->bytes.empty()) {
+        set_gl_error(call, gles_abi::out_of_memory);
+        return;
+    }
+    constexpr auto page_mask = AddressSpace::page_size - 1U;
+    const auto size =
+        (static_cast<std::uint32_t>(buffer->bytes.size()) + page_mask) &
+        ~page_mask;
+    auto& memory = call.memory();
+    const AddressSpace::ExclusiveAccess access { memory };
+    const auto address = mach_support::find_free_guest_region(
+        memory, mach_support::default_dynamic_base, size);
+    if (!address || !resources_.map_buffer(memory, *binding, *address, size)) {
+        set_gl_error(call, gles_abi::out_of_memory);
+        return;
+    }
+    call.set_return(*address);
+}
+
 void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
 {
     registry.register_guest_function(
@@ -4158,8 +4311,19 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
-        if ((mask & gles_abi::stencil_buffer_bit) && context->stencil_mask)
-            ++context->stencil_generation;
+        if ((mask & gles_abi::stencil_buffer_bit) &&
+            (context->stencil_mask & 0xffU)) {
+            if (auto* stencil = current_stencil_buffer(call, *context)) {
+                ++stencil->generation;
+                stencil->clear = context->stencil_clear & 0xffU;
+                stencil->mask = context->stencil_mask;
+                stencil->scissor = context->enabled_capabilities.contains(
+                                       gles_abi::scissor_test)
+                                       ? std::optional { context->raster_box(
+                                             context->scissor_box) }
+                                       : std::nullopt;
+            }
+        }
         if ((mask & gles_abi::depth_buffer_bit) != 0 && context->depth_mask) {
             if (auto* depth = current_depth_buffer(call, *context)) {
                 try {
@@ -4355,31 +4519,6 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     add("_glDeleteBuffers",
         [this](UserlandHleCall& call) { delete_names(call); });
     add("_glPixelStorei", setter(&OpenGlesHle::set_pixel_storei));
-    const auto texture_image = [this](UserlandHleCall& call,
-                                   ContextState& context,
-                                   std::int32_t level)
-        -> std::optional<std::pair<std::uint32_t, std::uint32_t>> {
-        const auto target = call.argument(0);
-        const bool cube = target >= gles_abi::cube_positive_x &&
-                          target <= gles_abi::cube_negative_z;
-        if (cube && (level < 0 || static_cast<std::uint32_t>(level) >=
-                                      gles_abi::cube_face_stride)) {
-            set_gl_error(call, gles_abi::invalid_value);
-            return std::nullopt;
-        }
-        const auto image_level = static_cast<std::uint32_t>(level) +
-                                 (cube ? (target - gles_abi::cube_positive_x) *
-                                             gles_abi::cube_face_stride
-                                       : 0U);
-        if (!cube && target != gles_abi::texture_2d &&
-            target != gles_abi::texture_rectangle_apple) {
-            set_gl_error(call, gles_abi::invalid_enum);
-            return std::nullopt;
-        }
-        const auto binding = active_texture(
-            context, cube ? gles_abi::texture_cube_map : target);
-        return std::pair { binding, image_level };
-    };
     const auto generate_mipmap = [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto target = call.argument(0);
@@ -4396,7 +4535,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     };
     add("_glGenerateMipmap", generate_mipmap);
     add("_glGenerateMipmapOES", generate_mipmap);
-    add("_glTexImage2D", [this, texture_image](UserlandHleCall& call) {
+    add("_glTexImage2D", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto level = static_cast<std::int32_t>(call.argument(1));
         const auto width = static_cast<std::int32_t>(call.argument(3));
@@ -4427,8 +4566,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     });
-    add("_glCompressedTexImage2D", [this, texture_image](
-                                       UserlandHleCall& call) {
+    add("_glCompressedTexImage2D", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto level = static_cast<std::int32_t>(call.argument(1));
         const auto width = static_cast<std::int32_t>(call.argument(3));
@@ -4462,7 +4600,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     });
-    add("_glTexSubImage2D", [this, texture_image](UserlandHleCall& call) {
+    add("_glTexSubImage2D", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto level = static_cast<std::int32_t>(call.argument(1));
         const auto x = static_cast<std::int32_t>(call.argument(2));
@@ -4636,24 +4774,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     });
-    const auto buffer_binding =
-        [this](UserlandHleCall& call) -> std::optional<std::uint32_t> {
-        const auto* context = current_context(call);
-        if (!context) {
-            set_gl_error(call, gles_abi::invalid_operation);
-            return std::nullopt;
-        }
-        switch (call.argument(0)) {
-        case gles_abi::array_buffer:
-            return context->bound_array_buffer;
-        case gles_abi::element_array_buffer:
-            return context->vertex_arrays().bound_element_array_buffer;
-        default:
-            set_gl_error(call, gles_abi::invalid_enum);
-            return std::nullopt;
-        }
-    };
-    add("_glBufferData", [this, buffer_binding](UserlandHleCall& call) {
+    add("_glBufferData", [this](UserlandHleCall& call) {
         const auto binding = buffer_binding(call);
         if (!binding)
             return;
@@ -4674,7 +4795,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     });
-    add("_glBufferSubData", [this, buffer_binding](UserlandHleCall& call) {
+    add("_glBufferSubData", [this](UserlandHleCall& call) {
         const auto binding = buffer_binding(call);
         if (!binding)
             return;
@@ -4690,40 +4811,8 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (error != gles_abi::no_error)
             set_gl_error(call, error);
     });
-    add("_glMapBufferOES", [this, buffer_binding](UserlandHleCall& call) {
-        const auto binding = buffer_binding(call);
-        call.set_return(0);
-        if (!binding)
-            return;
-        if (call.argument(1) != gles_abi::write_only_oes) {
-            set_gl_error(call, gles_abi::invalid_enum);
-            return;
-        }
-        const auto* buffer = resources_.buffer(*binding);
-        if (!buffer || buffer->mapped_address != 0) {
-            set_gl_error(call, gles_abi::invalid_operation);
-            return;
-        }
-        if (buffer->bytes.empty()) {
-            set_gl_error(call, gles_abi::out_of_memory);
-            return;
-        }
-        constexpr auto page_mask = AddressSpace::page_size - 1U;
-        const auto size =
-            (static_cast<std::uint32_t>(buffer->bytes.size()) + page_mask) &
-            ~page_mask;
-        auto& memory = call.memory();
-        const AddressSpace::ExclusiveAccess access { memory };
-        const auto address = mach_support::find_free_guest_region(
-            memory, mach_support::default_dynamic_base, size);
-        if (!address ||
-            !resources_.map_buffer(memory, *binding, *address, size)) {
-            set_gl_error(call, gles_abi::out_of_memory);
-            return;
-        }
-        call.set_return(*address);
-    });
-    add("_glUnmapBufferOES", [this, buffer_binding](UserlandHleCall& call) {
+    add("_glMapBufferOES", [this](UserlandHleCall& call) { map_buffer(call); });
+    add("_glUnmapBufferOES", [this](UserlandHleCall& call) {
         const auto binding = buffer_binding(call);
         call.set_return(0);
         if (!binding)
@@ -4736,7 +4825,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         call.set_return(
             resources_.unmap_buffer(call.memory(), *binding) ? 1U : 0U);
     });
-    add("_glGetBufferPointervOES", [this, buffer_binding](UserlandHleCall& call) {
+    add("_glGetBufferPointervOES", [this](UserlandHleCall& call) {
         const auto binding = buffer_binding(call);
         if (!binding)
             return;
@@ -4753,7 +4842,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
         if (!output || !call.write32(output, buffer->mapped_address))
             set_gl_error(call, gles_abi::invalid_value);
     });
-    add("_glGetBufferParameteriv", [this, buffer_binding](UserlandHleCall& call) {
+    add("_glGetBufferParameteriv", [this](UserlandHleCall& call) {
         const auto binding = buffer_binding(call);
         if (!binding)
             return;

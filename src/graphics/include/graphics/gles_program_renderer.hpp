@@ -24,7 +24,7 @@ class GlesResourceStore;
 
 // Guest memory and object names are decoded before crossing this boundary.
 // The host compiler executes GLSL; no host API is exposed to the guest kernel.
-struct GlesProgramDraw {
+struct GlesProgramDraw : GlesFragmentState {
     struct Attribute {
         std::uint32_t location;
         std::uint32_t size { }, type { }, stride { };
@@ -44,9 +44,6 @@ struct GlesProgramDraw {
     std::vector<std::uint16_t> indices;
     const GlesProgramState::Program* state { };
     bool stencil_attachment { };
-    std::uint32_t stencil_clear { };
-    std::uint32_t stencil_mask { };
-    std::uint64_t stencil_generation { };
     bool depth_test { };
     bool depth_write { true };
     std::uint32_t depth_function { 0x0201U };
