@@ -257,11 +257,14 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
     if (!prepared->linked ||
         (!prepared->interface_profile.requires_glsl_execution &&
             prepared->interface_profile.position_attribute ==
-                "vertex_position"))
+                "vertex_position")) {
+        sync_guest_frontend(call.memory());
         return;
+    }
     // Until a host link is actually accepted/completed, an abandoned call
     // must not leave a successful guest executable with no native program.
     prepared->linked = false;
+    sync_guest_frontend(call.memory());
     with_program_renderer(
         call, [this, name](UserlandHleCall& ready, bool available) {
             if (!available) {
@@ -275,6 +278,7 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
             }
             enqueue_program_link(ready, name, false,
                 [this, name](UserlandHleCall& completed, bool linked) {
+                    sync_guest_frontend(completed.memory());
                     const auto* program = programs_.program(name);
                     if (!linked && program)
                         completed.output().marker(
@@ -321,6 +325,7 @@ void OpenGlesHle::delete_program(UserlandHleCall& call, bool prepared)
                 context.current_program = 0U;
         }
         programs_.delete_program(name);
+        sync_guest_frontend(call.memory());
     }
     if (!program_renderer_)
         return;

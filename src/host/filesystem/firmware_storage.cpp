@@ -72,7 +72,7 @@ namespace {
             offset < static_cast<std::size_t>(received);) {
             const std::string name { names.data() + offset };
             offset += name.size() + 1;
-            if (!name.starts_with("user."))
+            if (!FirmwareStorage::preserve_attribute(name))
                 continue;
             const auto size = read(name.c_str(), nullptr, 0);
             if (size < 0)
@@ -94,6 +94,8 @@ namespace {
             if (!name.starts_with("user.") ||
                 name.find('\0') != std::string::npos)
                 throw std::runtime_error("invalid firmware attribute name");
+            if (!FirmwareStorage::preserve_attribute(name))
+                continue;
             const auto written = descriptor >= 0
                                      ? ::fsetxattr(descriptor, name.c_str(),
                                            value.data(), value.size(), 0)

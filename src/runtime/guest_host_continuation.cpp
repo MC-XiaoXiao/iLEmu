@@ -33,16 +33,16 @@ bool GuestHostContinuation::eligible(bool resume_guest)
     // Keep the native turn across ordinary competition but honor urgent
     // work at each ticket, including the one that finishes the frame.
     const auto preemption = scheduler_.preemption_for(thread_, *info->last_processor);
-    if (!jit_peer_runnable)
-        return preemption == XnuPreemption::None ||
-            (serial_scanout_ && preemption == XnuPreemption::Preempt);
+    if (preemption == XnuPreemption::Urgent)
+        return false;
+    // A scanout keeps its existing ordinary-preemption allowance unless
+    // there is a specific ready peer to bound the turn.
+    if (!peer_runnable || !peer_runnable())
+        return serial_scanout_ || preemption == XnuPreemption::None;
     // Ordinary competition may allow the host ticket to finish, but the
     // scheduler must arbitrate before another instruction executes.
-    if (preemption == XnuPreemption::Urgent ||
-        (resume_guest && preemption == XnuPreemption::Preempt))
+    if (resume_guest && preemption == XnuPreemption::Preempt)
         return false;
-    if (!jit_peer_runnable())
-        return preemption == XnuPreemption::None;
     const auto now = std::chrono::steady_clock::now();
     if (!peer_deadline_)
         peer_deadline_ = now + peer_grace;
@@ -66,7 +66,7 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
             : deadline;
         if (result.file_page_fault) {
             const auto& read = result.file_page_fault->read;
-            if (jit_peer_runnable && !read->ready() && jit_peer_runnable())
+            if (peer_runnable && !read->ready() && peer_runnable())
                 return false;
             if (!read->wait_until(checkpoint))
                 return false;
@@ -103,7 +103,7 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
         }
         if (!kernel_.thread_awaits_host(thread_.thread) || !eligible())
             break;
-        if (peer_deadline_ && jit_peer_runnable())
+        if (peer_deadline_ && peer_runnable())
             checkpoint = std::min(checkpoint, *peer_deadline_);
         // Completing an import can park again on the subsequent copy.
         if (GlesCopyAssist::pending())

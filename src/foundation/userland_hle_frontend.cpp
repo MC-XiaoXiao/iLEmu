@@ -3,18 +3,26 @@
 
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
+#include "frontend_patches.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
+#include <iterator>
 #include <utility>
 
 namespace ilemu {
 
 std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
     std::span<const std::string_view> symbols,
-    std::span<const std::uint8_t> image, std::span<const std::byte> initial)
+    std::span<const std::uint8_t> image, std::span<const std::byte> initial,
+    std::string_view* failed_symbol, bool allow_sparse, std::size_t* installed_count)
 {
+    if (installed_count)
+        *installed_count = 0;
+    if (failed_symbol)
+        *failed_symbol = {};
     constexpr auto page = AddressSpace::page_size;
     constexpr auto reach = 1U << 25U;
     constexpr auto svc = 0xef000000U;
@@ -29,39 +37,83 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
         return {};
     std::vector<std::uint32_t> code(image.size() / 4);
     std::memcpy(code.data(), image.data(), image.size());
-    struct Entry { std::uint32_t address, offset, branch; };
+    struct Entry {
+        std::uint32_t address, offset;
+        std::size_t index;
+        bool thumb;
+        std::array<std::uint32_t, 2> patch {};
+    };
     std::vector<Entry> entries;
     std::uint32_t highest = 0;
-    for (const auto symbol : symbols) {
-        const auto binding = registry_.installed_symbols_.find(symbol);
-        if (binding == registry_.installed_symbols_.end())
-            return {};
-        const auto address = binding->second;
+    const auto prepare = [&](std::size_t index) {
+        const auto symbol = symbols[index];
+        const auto* binding = registry_.binding(symbol);
+        if (!binding)
+            return false;
+        const auto address = binding->address;
         const auto found = registry_.installed_calls_.find(address);
-        if (found == registry_.installed_calls_.end() || found->second.thumb ||
+        if (found == registry_.installed_calls_.end() ||
             found->second.symbol != symbol || found->second.prefix_arguments ||
             found->second.original_entry || (address & 3U))
-            return {};
+            return false;
         const auto* rule = registry_.find_registration(found->second.id);
         if (!rule || rule->prefix || rule->symbol != symbol ||
             rule->patch != UserlandHleRegistry::EntryPatch::Memory ||
             rule->kind != UserlandHleRegistry::RoutineKind::Bridge)
-            return {};
+            return false;
         const auto instruction = svc | userland_hle_svc_namespace | rule->id;
-        if (memory_.read32(address, MemoryPermission::Execute) != instruction)
-            return {};
-        const auto offset = code[entries.size() * 2];
-        const auto fallback = code[entries.size() * 2 + 1];
+        const bool thumb = found->second.thumb;
+        if (thumb) {
+            constexpr auto execute = MemoryPermission::Execute;
+            if (!found->second.thumb_patchable_8 ||
+                cpu_.architecture() < ArmArchitectureVersion::Armv7 ||
+                !memory_.accessible(address, 8, execute) ||
+                memory_.read16(address, execute) != (0xdf00U | userland_hle_thumb_svc) ||
+                (found->second.original.size() == 4 &&
+                    memory_.read16(address + 2, execute) != 0xbf00U))
+                return false;
+            // The Thumb trap occupies only two or four bytes. Extending it
+            // must also respect unpatched exports and data-only bindings.
+            const auto next = std::next(found);
+            if (next != registry_.installed_calls_.end() && next->first - address < 8)
+                return false;
+            if (registry_.installed_symbols_ &&
+                std::ranges::any_of(*registry_.installed_symbols_, [&](const auto& item) {
+                    const auto other = item->binding.address;
+                    return other > address && other - address < 8;
+                }))
+                return false;
+        } else if (memory_.read32(address, MemoryPermission::Execute) != instruction) {
+            return false;
+        }
+        // Sparse directories retain the original opcode even after a hole.
+        const auto offset = code[index * 2];
+        const auto fallback = code[index * 2 + 1];
         for (const auto target : { offset, fallback }) {
             if ((target & 3U) || target < symbols.size() * 8 || target >= image.size())
-                return {};
+                return false;
         }
         if (code[fallback / 4] != svc)
-            return {};
+            return false;
         code[fallback / 4] = instruction;
-        entries.push_back({ address, offset, 0 });
-        highest = std::max(highest, address);
+        entries.push_back({ address, offset, index, thumb });
+        if (!thumb)
+            highest = std::max(highest, address);
+        return true;
+    };
+    for (std::size_t index = 0; index < symbols.size(); ++index) {
+        if (!prepare(index)) {
+            if (failed_symbol)
+                *failed_symbol = symbols[index];
+            if (!allow_sparse)
+                return {};
+        }
     }
+    if (entries.empty())
+        return {};
+
+    if (failed_symbol)
+        *failed_symbol = {};
 
     // The highest SVC sets the lower bound for backward ARM branches.
     // Leave room for page rounding and the ARM PC bias regardless of symbol order.
@@ -78,36 +130,51 @@ std::optional<std::uint32_t> UserlandHleCall::install_arm_frontend(
     };
     std::vector<AddressSpace::CopyInOperation> patches;
     for (auto& entry : entries) {
-        const auto delta = std::int64_t { *base } + entry.offset - entry.address - 8;
-        if (delta < -std::int64_t { reach } || delta >= reach)
-            return rollback();
-        entry.branch = 0xea000000U | (static_cast<std::uint32_t>(delta / 4) & 0xffffffU);
-        patches.push_back({ entry.address, std::as_bytes(std::span { &entry.branch, 1 }) });
+        if (entry.thumb) {
+            // Thumb-2 LDR.W pc, [pc, #0] interworks to the even ARM literal.
+            entry.patch = { 0xf000f8dfU, *base + entry.offset };
+        } else {
+            const auto delta = std::int64_t { *base } + entry.offset - entry.address - 8;
+            if (delta < -std::int64_t { reach } || delta >= reach) {
+                if (allow_sparse)
+                    continue;
+                if (failed_symbol)
+                    *failed_symbol = symbols[entry.index];
+                return rollback();
+            }
+            entry.patch[0] = 0xea000000U | (static_cast<std::uint32_t>(delta / 4) & 0xffffffU);
+        }
+        patches.push_back({ entry.address,
+            std::as_bytes(std::span { entry.patch }).first(entry.thumb ? 8 : 4) });
     }
+    if (patches.empty())
+        return rollback();
     if (!memory_.copy_in(*base, std::as_bytes(std::span { code })) ||
         !memory_.copy_in(*base + page, initial) ||
         !memory_.protect(*base, page, MemoryPermission::Read | MemoryPermission::Execute) ||
-        !memory_.copy_in_batch(patches))
+        !apply_frontend_patches(memory_, cpu_, patches,
+            [&](auto writes) { return memory_.copy_in_batch(writes); }))
         return rollback();
     cpu_.invalidate_cache_range(*base, page);
-    for (const auto& entry : entries)
-        cpu_.invalidate_cache_range(entry.address, 4);
+    for (const auto& patch : patches)
+        cpu_.invalidate_cache_range(patch.address, patch.data.size());
+    if (installed_count)
+        *installed_count = patches.size();
     return *base + page;
 }
 
 std::optional<std::uint32_t> UserlandHleCall::guest_function_pointer(
     std::string_view symbol) const
 {
-    const auto address = registry_.symbol_address(symbol);
-    const auto mode = registry_.installed_symbol_thumb_.find(symbol);
-    if (!address || !*address || mode == registry_.installed_symbol_thumb_.end() ||
-        registry_.installed_calls_.contains(*address))
+    const auto* target = registry_.binding(symbol);
+    if (!target || !target->address || !target->thumb ||
+        registry_.installed_calls_.contains(target->address))
         return {};
-    const auto width = mode->second ? 2U : 4U;
-    if (*address % width ||
-        !memory_.accessible(*address, width, MemoryPermission::Execute))
+    const auto width = *target->thumb ? 2U : 4U;
+    if (target->address % width ||
+        !memory_.accessible(target->address, width, MemoryPermission::Execute))
         return {};
-    return *address | (mode->second ? 1U : 0U);
+    return target->address | (*target->thumb ? 1U : 0U);
 }
 
 bool UserlandHleCall::setup_deferred_arm_frontend(

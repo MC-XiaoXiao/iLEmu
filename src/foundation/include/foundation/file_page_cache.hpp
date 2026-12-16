@@ -558,6 +558,10 @@ struct SharedFileIdentityResult {
 [[nodiscard]] SharedFileIdentityResult shared_file_identity(
     const std::filesystem::path& path,
     std::optional<std::uint64_t> generation_revision = std::nullopt);
+// Probe without reading the file. Parsers already have a cold-path read
+// and can hash those bytes directly on a miss.
+[[nodiscard]] std::optional<ContentIdentity> cached_file_identity(
+    const std::filesystem::path& path, const GuestFileGeneration& generation);
 void seed_shared_file_identity(const std::filesystem::path& path,
     const GuestFileGeneration& generation,
     const ContentIdentity& content_identity,

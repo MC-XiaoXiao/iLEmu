@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "foundation/cpu.hpp"
+#include "../src/foundation/frontend_patches.hpp"
+#include "execution/native_memory.hpp"
 #include "foundation/output.hpp"
+#include "foundation/macho.hpp"
 #include "kernel/kernel.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cassert>
 #include <iostream>
+#include <sstream>
 
 using namespace ilemu;
 
@@ -41,16 +45,373 @@ static void check_worker_credits()
     shutdown_gles_program_worker();
 }
 
-int main()
+static void check_symbol_sharing(AddressSpace& memory, Output& output, Cpu& cpu)
+{
+    using Registry = UserlandHleRegistry;
+    Registry parent(memory, output), child(memory, output);
+    for (auto* registry : { &parent, &child }) {
+        Registry::SymbolBatch batch { *registry, {} };
+        batch.changes.emplace("_glZ", Registry::SymbolBinding { 12, true });
+        batch.changes.emplace("_glA", Registry::SymbolBinding { 8, false });
+        assert(batch.data("_glData", 16));
+        assert(!batch.data("_glData", 20));
+        batch.commit();
+        registry->installed_calls_[8] = {};
+        registry->installed_calls_[12] = {};
+    }
+    assert(parent.binding("_glA") == child.binding("_glA"));
+    assert(!parent.binding("_glData")->thumb.has_value());
+    UserlandHleCall call(parent, cpu, memory, output, 1, "test");
+    assert((call.installed_functions("_gl") ==
+        std::vector<std::string> { "_glA", "_glZ" }));
+    child.inherit_mappings(parent);
+    assert(child.installed_symbols_ == parent.installed_symbols_);
+    Registry::SymbolBatch update { child, {} };
+    assert(!update.data("_glZ", 24));
+    assert(update.data("_glB", 28));
+    update.commit();
+    assert(child.symbol_address("_glZ") == 24 && *child.binding("_glZ")->thumb);
+    assert(parent.symbol_address("_glZ") == 12 && !parent.symbol_address("_glB"));
+    parent.reset_mappings();
+    assert(!parent.symbol_address("_glA") && child.symbol_address("_glA") == 8);
+}
+
+struct TestSession final : execution::NativeMemorySession {
+    bool supports_anywhere_search() const noexcept override { return true; }
+    std::optional<std::uint32_t> find_anywhere_range(
+        std::uint32_t start, std::uint32_t size, std::uint32_t end) override
+    {
+        const auto base = std::max(start, 0x10000000U);
+        if (std::uint64_t { base } + size > end)
+            return { };
+        return base;
+    }
+};
+
+#ifdef GLES_TEST_ARM_IMAGE
+static constexpr std::uint8_t producer[] {
+#include "gles_guest_test.inc"
+};
+static_assert(sizeof(producer) <= 4096);
+
+static auto frontend_symbols()
+{
+    constexpr auto& commands = OpenGlesHle::GuestFrontend::commands;
+    std::array<std::string_view, std::size(commands)> names;
+    for (unsigned i = 0; i < names.size(); ++i)
+        names[i] = commands[i].symbol;
+    return names;
+}
+#endif
+
+static void check_thumb_extents(AddressSpace& memory, Cpu& cpu, Output& output)
+{
+    using Registry = UserlandHleRegistry;
+    Registry registry(memory, output, Registry::RoutinePolicy::PreferFirmware);
+    constexpr auto base = 0x32000000U;
+    auto image = std::make_shared<MachOImage>();
+    auto& text = image->segments_.emplace_back();
+    text.vm_address = base;
+    text.vm_size = text.file_size = 4096;
+    text.initial_protection = 5;
+    text.sections.push_back({ "__text", "__TEXT", base, 28 });
+    image->bytes_ = std::make_shared<const std::vector<std::byte>>(4096);
+    constexpr std::array<std::string_view, 3> names { "_local", "_safe", "_end" };
+    for (unsigned i = 0; i < names.size(); ++i) {
+        registry.register_function("/extent", std::string(names[i]),
+            [](UserlandHleCall&) {});
+        image->symbols_.push_back({ std::string(names[i]), base + 12 * i,
+            0x0f, 1, 8 });
+        image->symbol_file_locations_.push_back({ i, 12 * i });
+    }
+    // Neither local appears in the mapped symbol list. Exactly +8 is safe.
+    image->symbols_.push_back({ "private", base + 6, 0x0e, 1 });
+    image->symbols_.push_back({ "boundary", base + 20, 0x1e, 1 });
+    assert(memory.map_anonymous(base, 4096,
+        MemoryPermission::Read | MemoryPermission::Execute,
+        AddressSpace::AnonymousMappingMode::Exclusive));
+    assert(registry.install_mapped_image_impl(cpu, 1, "/extent", "/extent",
+        {}, {}, base, 4096, 0, ArmArchitectureVersion::Armv7, image) == 3);
+    Registry child(memory, output, Registry::RoutinePolicy::PreferFirmware);
+    child.inherit_mappings(registry);
+    for (auto* owner : { &registry, &child }) {
+        assert(!owner->installed_calls_.at(base).thumb_patchable_8);
+        assert(owner->installed_calls_.at(base + 12).thumb_patchable_8);
+        assert(!owner->installed_calls_.at(base + 24).thumb_patchable_8);
+    }
+    constexpr std::array<std::uint32_t, 4> code { 8, 12, 0xe12fff1e, 0xef000000 };
+    const std::span bytes(reinterpret_cast<const std::uint8_t*>(code.data()),
+        sizeof(code));
+    UserlandHleCall call(registry, cpu, memory, output, 1, "install");
+    for (auto i : { 0U, 2U }) {
+        assert(!call.install_arm_frontend(std::span { names }.subspan(i, 1),
+            bytes, {}));
+        assert(memory.read16(base + 12 * i) == (0xdf00U | userland_hle_thumb_svc));
+    }
+    assert(call.install_arm_frontend(std::span { names }.subspan(1, 1), bytes, {}));
+}
+
+static void check_patch_rollback(AddressSpace& memory, Cpu& cpu, unsigned text)
+{
+    const AddressSpace::ExclusiveAccess access { memory };
+    const auto original = memory.read_bytes(text, 40);
+    assert(original);
+    constexpr std::array<unsigned, 2> branch { 0xf000f8df, 0x12345678 };
+    const auto data = std::as_bytes(std::span { branch });
+    using Patch = AddressSpace::CopyInOperation;
+    const std::array patches { Patch { text, data.first(4) },
+        Patch { text + 16, data }, Patch { text + 34, data.first(4) } };
+    bool wrote_prefix = false;
+    assert(!apply_frontend_patches(memory, cpu, patches, [&](auto writes) {
+        assert(memory.copy_in_batch(writes.first(2)));
+        assert(memory.read32(text) == branch[0]);
+        assert(memory.read32(text + 20) == branch[1]);
+        wrote_prefix = true;
+        return false;
+    }));
+    assert(wrote_prefix && memory.read_bytes(text, 40) == original);
+}
+
+static void check_install(Output& output, ArmCpuModelKind kind)
+{
+    using Registry = UserlandHleRegistry;
+    auto space = std::make_unique<AddressSpace>();
+    auto& memory = *space;
+    memory.native_memory_session_ = std::make_unique<TestSession>();
+    auto model = make_arm_cpu_model(kind, 600000000);
+    CpuCluster cluster(1, 1, memory, true, *model);
+    auto& cpu = cluster.cpu(0);
+    if (kind == ArmCpuModelKind::CortexA8)
+        check_thumb_extents(memory, cpu, output);
+    Registry registry(memory, output, Registry::RoutinePolicy::PreferFirmware);
+    UserlandHleCall call(registry, cpu, memory, output, 1, "install");
+    constexpr auto text = 0x308e3000U;
+    constexpr auto rx = MemoryPermission::Read | MemoryPermission::Execute;
+    assert(memory.map_anonymous(
+        text, 4096, rx, AddressSpace::AnonymousMappingMode::Exclusive));
+    Registry::SymbolBatch batch { registry, { } };
+    unsigned dispatched = 0;
+    const auto publish = [&](std::string_view name, unsigned offset,
+                             bool thumb) {
+        const auto address = text + offset;
+        registry.register_function(
+            "/test", std::string(name), [&](UserlandHleCall& entry) {
+                dispatched = entry.registration_id_;
+            });
+        const auto id = registry.registrations_.back().id;
+        batch.changes.emplace(name, Registry::SymbolBinding { address, thumb });
+        registry.installed_calls_[address] = { id, std::string(name), thumb,
+            std::vector<std::byte>(4) };
+        registry.installed_calls_[address].thumb_patchable_8 = thumb;
+        const auto trap = thumb ? 0xbf00df00U | userland_hle_thumb_svc
+                                : 0xef000000U | userland_hle_svc_namespace | id;
+        assert(memory.copy_in(address, std::as_bytes(std::span { &trap, 1 })));
+    };
+    publish("_glLoadIdentity", 0, false);
+    publish("_thumb", 16, true);
+    publish("_unaligned", 34, true);
+    publish("_nearData", 48, true);
+    publish("_nearCall", 64, true);
+    publish("_wrongTrap", 80, true);
+    batch.data("_nearby", text + 52);
+    registry.installed_calls_[text + 70] = { };
+    batch.commit();
+    check_patch_rollback(memory, cpu, text);
+    const std::uint16_t wrong = 0xbf00;
+    assert(memory.copy_in(text + 80, std::as_bytes(std::span { &wrong, 1 })));
+    constexpr std::array<std::string_view, 7> symbols { "_missing",
+        "_glLoadIdentity", "_thumb", "_unaligned", "_nearData",
+        "_nearCall", "_wrongTrap" };
+    std::array<std::uint32_t, 28> image { };
+    for (unsigned i = 0; i < symbols.size(); ++i) {
+        image[2 * i] = 56 + 8 * i;
+        image[2 * i + 1] = 60 + 8 * i;
+        image[14 + 2 * i] = 0xe12fff1e; // bx lr
+        image[15 + 2 * i] = 0xef000000;
+    }
+    const std::span bytes(
+        reinterpret_cast<const std::uint8_t*>(image.data()), sizeof(image));
+    std::size_t count = 0;
+    assert(!call.install_arm_frontend(symbols, bytes, { }));
+    const auto arm = call.install_arm_frontend(
+        std::span { symbols }.first<2>(), bytes, { }, nullptr, true, &count);
+    assert(arm && count == 1);
+    assert((*memory.read32(text) >> 24) == 0xea);
+    assert(memory.read32(*arm - 4096 + 68) ==
+           (0xef000000U | userland_hle_svc_namespace | 1));
+    const auto data =
+        call.install_arm_frontend(symbols, bytes, { }, nullptr, true, &count);
+    for (auto offset : { 34U, 48U, 64U })
+        assert(
+            memory.read16(text + offset) == (0xdf00U | userland_hle_thumb_svc));
+    assert(memory.read16(text + 80) == wrong);
+    if (kind == ArmCpuModelKind::Arm1176JzfS) {
+        assert(!data && !count &&
+               memory.read16(text + 16) == (0xdf00U | userland_hle_thumb_svc));
+        return;
+    }
+    assert(data && count == 1);
+    const auto code = *data - 4096;
+    assert(text - code > (1U << 25));
+    assert(memory.read32(text + 16) == 0xf000f8dfU &&
+           memory.read32(text + 20) == code + 72);
+    const auto svc = userland_hle_svc_namespace | 2U;
+    assert(memory.read32(code + 76) == (0xef000000U | svc));
+    cpu.set_cpsr(0x10);
+    cpu.registers()[15] = code + 80;
+    cpu.registers()[14] = text + 129;
+    assert(registry.dispatch(cpu, 1, svc));
+    assert(dispatched == 2 && cpu.registers()[15] == text + 128 &&
+           (cpu.cpsr() & 32));
+
+#ifdef GLES_TEST_ARM_IMAGE
+    const auto names = frontend_symbols();
+    for (unsigned i = 43; i < names.size(); ++i)
+        publish(names[i], 256 + i * 16, true);
+    batch.commit();
+    constexpr auto stack = 0x20000800U;
+    assert(memory.map_anonymous(stack - 2048, 4096,
+        MemoryPermission::Read | MemoryPermission::Write,
+        AddressSpace::AnonymousMappingMode::Exclusive));
+    constexpr std::array<unsigned, 6> header { 0, stack >> 12, 1, 0, 32, 0 };
+    const auto queue = call.install_arm_frontend(names, producer,
+        std::as_bytes(std::span(header)), nullptr, true, &count);
+    assert(queue && count == 20);
+    constexpr std::uint16_t sentinel = 0xdf70;
+    assert(
+        memory.copy_in(text + 128, std::as_bytes(std::span { &sentinel, 1 })));
+    cpu.set_svc_dispatch_mode(SvcDispatchMode::Deferred);
+    const auto execute = [&](unsigned opcode, unsigned r1, unsigned r2,
+                             unsigned r3, unsigned words, unsigned r0 = 5) {
+        auto& regs = cpu.registers();
+        regs[0] = r0;
+        regs[1] = r1;
+        regs[2] = r2;
+        regs[3] = r3;
+        regs[13] = stack;
+        regs[14] = text + 129;
+        regs[15] = text + 256 + opcode * 16;
+        cpu.set_cpsr(0x30);
+        const auto before = *memory.read32(*queue + 16);
+        const auto result = cpu.run(10000);
+        assert(result.svc && regs[13] == stack && regs[14] == text + 129);
+        const auto after = *memory.read32(*queue + 16);
+        if (!words) {
+            const auto id =
+                registry.installed_calls_.at(text + 256 + opcode * 16).id;
+            assert(*result.svc == (userland_hle_svc_namespace | id) &&
+                   before == after);
+            assert(regs[0] == r0 && regs[1] == r1 && regs[2] == r2 &&
+                   regs[3] == r3);
+            return;
+        }
+        assert(*result.svc == 0x70 && after == before + 4 * (1 + words));
+        assert(memory.read32(*queue + before) ==
+               ((opcode << 16) | (after - before)));
+        const std::array args { r0, r1, r2, r3 };
+        const auto prefix = opcode <= 56 ? std::min(words, 4U)
+                                         : opcode >= 61 ? 3U : 2U;
+        for (unsigned i = 0; i < prefix; ++i)
+            assert(memory.read32(*queue + before + 4 * (i + 1)) == args[i]);
+        for (unsigned i = 0; i < words - prefix; ++i)
+            assert(memory.read32(*queue + before + 4 * (prefix + 1 + i)) ==
+                   100 + i);
+    };
+    for (unsigned i = 0; i < 16; ++i)
+        assert(memory.write32(stack + i * 4, 100 + i));
+    constexpr auto bad = 0x50000000U;
+    assert(!memory.accessible(bad, 4, MemoryPermission::Read));
+    execute(60, 1, bad, 0, 0, ~0U);
+    execute(62, 1, 0, bad, 0, 0);
+    constexpr unsigned sizes[] { 1, 1, 1, 1, 1, 2, 2, 4, 4, 2, 2, 5 };
+    for (unsigned i = 43; i <= 54; ++i)
+        execute(i, 11, 22, 33, sizes[i - 43]);
+    // A queued nonzero name cannot establish validity without a host drain.
+    assert(memory.read32(*queue + 20) == 0);
+    execute(60, 1, bad, 0, 0);
+    assert(memory.write32(*queue + 20, 1));
+    execute(60, 1, bad, 0, 0, ~0U);
+    execute(44, 0, 0, 0, 1, 0);
+    assert(memory.read32(*queue + 20) == 0);
+    execute(62, 1, 0, bad, 0, 0);
+    assert(memory.write32(*queue + 20, 1));
+    execute(55, 3, 0x1406, 0, 6);
+    execute(56, 1, 2, 3, 5);
+    for (unsigned i = 57; i <= 60; ++i) {
+        execute(i, 1, stack, 0, i - 54);
+        execute(i, 2, stack, 0, 0);
+    }
+    for (unsigned i : { 61U, 62U }) {
+        execute(i, 1, 0, stack, i == 61 ? 12 : 19);
+        execute(i, 2, 0, stack, 0);
+        execute(i, 1, 1, stack, 0);
+    }
+#endif
+}
+
+// Optional argument: the extracted 7A341 OpenGLES framework binary.
+static void check_public_entries(const std::filesystem::path& path,
+    UserlandHleRegistry& registry, Cpu& cpu, AddressSpace& memory,
+    Output& output)
+{
+    const auto image = MachOImage::parse(path);
+    const auto& text = image.segments().front();
+    assert(text.name == "__TEXT" && text.file_offset == 0);
+    const auto map = [&](std::uint32_t base) {
+        assert(memory.map_anonymous(base, text.vm_size,
+            MemoryPermission::Read | MemoryPermission::Execute,
+            AddressSpace::AnonymousMappingMode::Exclusive));
+        assert(memory.copy_in(base, image.byte_span().first(text.file_size)));
+        assert(registry.install_mapped_image(cpu, 1, path, base, text.vm_size, 0));
+    };
+    map(text.vm_address);
+    for (const auto& command : std::span { OpenGlesHle::GuestFrontend::commands }.first<43>()) {
+        const auto* binding = registry.binding(command.symbol);
+        assert(binding && binding->thumb == false && !(binding->address & 3));
+        const auto& call = registry.installed_calls_.at(binding->address);
+        assert(call.symbol == command.symbol && !call.thumb && !call.original_entry &&
+            !call.prefix_arguments);
+        const auto* rule = registry.find_registration(call.id);
+        assert(rule && !rule->prefix && rule->symbol == command.symbol &&
+            rule->kind == UserlandHleRegistry::RoutineKind::Bridge &&
+            rule->patch == UserlandHleRegistry::EntryPatch::Memory);
+        assert(memory.read32(binding->address, MemoryPermission::Execute) ==
+            (0xef000000U | userland_hle_svc_namespace | call.id));
+    }
+#ifdef GLES_TEST_ARM_IMAGE
+    memory.native_memory_session_ = std::make_unique<TestSession>();
+    UserlandHleCall install(registry, cpu, memory, output, 1, "install");
+    std::size_t count = 0;
+    assert(install.install_arm_frontend(frontend_symbols(), producer, {}, nullptr, true, &count));
+    assert(count == 61);
+    std::cout << "7A341 GLES guest installed=" << count << '\n';
+    memory.native_memory_session_.reset();
+#endif
+    // A temporary alias cannot supersede a live entry. Once the first
+    // mapping disappears, the next publication must select the new address.
+    const auto address = registry.symbol_address("_glBindTexture").value();
+    constexpr auto slide = 0x100000U;
+    map(text.vm_address + slide);
+    assert(registry.symbol_address("_glBindTexture") == address);
+    assert(memory.unmap(text.vm_address, text.vm_size));
+    map(text.vm_address + 2 * slide);
+    assert(registry.symbol_address("_glBindTexture") == address + 2 * slide);
+}
+
+int main(int argc, char** argv)
 {
     check_worker_credits();
     enable_jit_gles_worker();
     check_worker_credits();
     namespace gl = gles_abi;
+    std::ostringstream log;
+    Output output(log);
+    check_install(output, ArmCpuModelKind::Arm1176JzfS);
+    check_install(output, ArmCpuModelKind::CortexA8);
     auto memory = std::make_unique<AddressSpace>();
-    Output output(std::cout);
     Dynarmic::ExclusiveMonitor monitor { 1 };
     Cpu cpu(0, *memory, monitor);
+    check_symbol_sharing(*memory, output, cpu);
     auto kernel = std::make_unique<CompatibilityKernel>(*memory, output,
         std::filesystem::path {}, DeviceModel::default_model(), std::nullopt,
         LockdownCapabilities {}, std::nullopt, nullptr,
@@ -68,8 +429,39 @@ int main()
         MemoryPermission::Read | MemoryPermission::Write,
         AddressSpace::AnonymousMappingMode::Anywhere));
     auto& guest = *hle.guest_;
+    // The host stub records attempts without installing Android ARM code.
+    constexpr auto setter = "+[EAGLContext setCurrentContext:]";
+    const auto method = std::ranges::find(registry.registrations_, setter,
+        &UserlandHleRegistry::Registration::symbol);
+    assert(method != registry.registrations_.end());
+    hle.eagl_contexts_[{ 1, 100 }] = 1;
+    const auto bind = [&] {
+        cpu.registers()[2] = 100;
+        UserlandHleCall call(registry, cpu, *memory, output, 1, setter);
+        registry.invoke(call, *method);
+        assert(cpu.registers()[0] == 1 && hle.threads_[0].context == 1);
+    };
+    first.client_api = 3;
+    bind();
+    assert(!guest.attempted);
+    first.client_api = 2;
+    for (const auto name : { "_gliCreateContext", "_gliCreateContextWithShared",
+             "_EAGLGetCurrentMacroContextPrivate" }) {
+        UserlandHleRegistry::SymbolBatch batch { registry, {} };
+        batch.data(name, 4);
+        batch.commit();
+        bind();
+        assert(!guest.attempted);
+        registry.reset_mappings();
+    }
+    bind();
+    assert(guest.attempted);
+    const auto skip = log.str().find("GLES guest skipped pid=1 reason=client_api\n");
+    assert(skip != std::string::npos);
+    assert(log.str().find("GLES guest skipped", skip + 1) == std::string::npos);
+    hle.eagl_contexts_.clear();
+    first.client_api = 1;
     guest.data = base;
-    guest.attempted = true;
     guest.mapping = memory->observe_mapping(base, AddressSpace::page_size);
     hle.sync_guest_frontend(*memory);
     assert(memory->read32(base + 8) == 1);
@@ -150,9 +542,71 @@ int main()
     assert(second.default_texture_2d && second.default_texture_2d != first.default_texture_2d);
     second.client_api = 2;
     hle.sync_guest_frontend(*memory);
-    assert(memory->read32(base + 8) == 0);
-    // The temporary ES2 switch can be reversed, so batching stays off.
-    invoke("_glIsEnabled", { gl::blend });
+    assert(memory->read32(base + 8) == 1);
+    const auto program = hle.programs_.create_program();
+    auto& linked = *hle.programs_.program(program);
+    linked.linked = true;
+    for (int i = 0; i < 5; ++i)
+        linked.uniforms[i] = {};
+    constexpr auto one = std::bit_cast<unsigned>(1.0F);
+    constexpr auto two = std::bit_cast<unsigned>(2.0F);
+    queue("_glUseProgram", { program });
+    queue("_glDepthFunc", { 0x0204 });
+    queue("_glEnableVertexAttribArray", { 2 });
+    queue("_glVertexAttribPointer", { 2, 3, gl::float_type, 1, 16, 0x1234 });
+    queue("_glVertexAttrib4f", { 3, one, two, 0, one });
+    queue("_glBlendFuncSeparate", { gl::one, gl::zero, gl::zero, gl::one });
+    queue("_glBlendEquationSeparate", { 0x800a, 0x800b });
+    queue("_glUniform1i", { 0, 17 });
+    queue("_glUniform1f", { 1, two });
+    queue("_glUniform4f", { 2, one, 0, two, one });
+    queue("_glUniform4fv", { 3, 1, two, one, 0, two });
+    queue("_glUniformMatrix4fv", { 4, 1, 0, one, 0, 0, 0, 0, one, 0, 0,
+        0, 0, one, 0, two, 0, 0, one });
+    assert(invoke("_glGetError", {}) == gl::no_error);
+    assert(memory->read32(base + 20) == 1);
+    assert(second.current_program == program && second.depth_function == 0x0204);
+    const auto& array = second.vertex_arrays().generic_arrays[2];
+    assert(array.enabled && array.normalized && array.stride == 16 && array.pointer == 0x1234);
+    assert(second.current_generic_attributes[3][1] == 2.0F);
+    assert(second.blend_alpha && (*second.blend_alpha)[1] == gl::one);
+    assert(second.blend_equation_rgb == 0x800a && second.blend_equation_alpha == 0x800b);
+    assert(linked.uniforms[0].integer == 17 && linked.uniforms[1].values.at(0) == 2.0F);
+    assert((linked.uniforms[2].values == std::vector<float> { 1, 0, 2, 1 }));
+    assert((linked.uniforms[3].values == std::vector<float> { 2, 1, 0, 2 }));
+    assert(linked.uniforms[4].value_count == 16 && linked.uniforms[4].values[12] == 2);
+    queue("_glDisableVertexAttribArray", { 2 });
+    queue("_glDepthFunc", { 0 });
+    assert(invoke("_glGetError", {}) == gl::invalid_enum);
+    assert(!array.enabled && second.depth_function == 0x0204);
+    assert(memory->copy_in(base + 3072, std::as_bytes(std::span(position))));
+    invoke("_glUniform2fv", { 3, 2, base + 3072 });
+    assert((linked.uniforms[3].values == std::vector<float> { 1, 0, 0, 1 }));
+    for (const auto count : { 1U, 2U }) {
+        auto* rule = registry.select_registration("/OpenGLES.framework/OpenGLES", "_glUniformMatrix4fv");
+        cpu.registers()[0] = 4;
+        cpu.registers()[1] = count;
+        cpu.registers()[2] = count == 1;
+        UserlandHleCall call(registry, cpu, *memory, output, 1, rule->symbol);
+        registry.invoke(call, *rule);
+        assert(invoke("_glGetError", {}) == gl::invalid_value);
+    }
+    invoke("_glUseProgram", { 0 });
+    assert(memory->read32(base + 20) == 0);
+    invoke("_glUseProgram", { program });
+    assert(memory->read32(base + 20) == 1);
+    invoke("_glLinkProgram", { program }); // No shaders, link fails.
+    assert(!linked.linked && memory->read32(base + 20) == 0);
+    linked.linked = true;
+    invoke("_glUseProgram", { program });
+    const auto shader = invoke("_glCreateShader", { gl::vertex_shader });
+    invoke("_glAttachShader", { program, shader });
+    assert(!linked.linked && memory->read32(base + 20) == 0);
+    linked.linked = true;
+    invoke("_glUseProgram", { program });
+    assert(memory->read32(base + 20) == 1);
+    invoke("_glDeleteProgram", { program });
+    assert(!second.current_program && memory->read32(base + 20) == 0);
     hle.threads_[0].context = 1;
     hle.sync_guest_frontend(*memory);
     // A read-only header cannot confirm disarm. Keep observing the queue
@@ -177,4 +631,6 @@ int main()
     assert(memory->read32(base + 8) == 0);
     invoke("_glEnable", { gl::blend }, true);
     assert(first.draw_flags & first.draw_flag(gl::blend));
+    if (argc == 2)
+        check_public_entries(argv[1], registry, cpu, *memory, output);
 }

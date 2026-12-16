@@ -216,6 +216,12 @@ public:
     }
     // Fixed throughout a Run. Native cache keys include the profile, so a
     // source can change CPU policy between calls without reusing stale code.
+    // A non-null identity guarantees immutable instruction profiles. Sources
+    // with dynamic policies leave this empty to resample them on each run.
+    virtual std::shared_ptr<const CodeIdentity> instruction_model_identity() const noexcept
+    {
+        return {};
+    }
     virtual ThumbArithmeticProfile thumb_arithmetic_profile() const noexcept
     {
         return ThumbArithmeticProfile::Architectural;

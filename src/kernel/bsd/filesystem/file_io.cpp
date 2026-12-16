@@ -200,8 +200,7 @@ void CompatibilityKernel::service_file_io()
     // behind persistence, then use the existing revision replay for writes.
     if (shared_state_->shared_file_writer->pending())
         return;
-    const bool accelerated = userland_hle_.routine_policy() ==
-        UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration;
+    const bool indexed = poll_gate_.attached();
     const auto release_description = [&](FileIoOperation& operation, bool mutation) {
         // A read or failed admission can still drop the last fileglob after
         // close(2). Publish its final-close effects after releasing the reference.
@@ -209,10 +208,10 @@ void CompatibilityKernel::service_file_io()
         // Regular writes publish their own registry mutation. Final close
         // publishes its own filesystem events. Only lock release and opaque
         // host calls also need to wake unrelated descriptor waiters.
-        const bool shared = !accelerated ||
-            (mutation && (!poll_gate_.attached() || operation.kind != FileIoOperation::Kind::Write)) ||
-            (file && file.use_count() == 1 && ((!poll_gate_.attached() && file->written()) ||
-                shared_state_->advisory_file_locks->has_locks_for_close(*file)));
+        const bool shared = !indexed ||
+            (mutation && operation.kind != FileIoOperation::Kind::Write) ||
+            (file && file.use_count() == 1 &&
+                shared_state_->advisory_file_locks->has_locks_for_close(*file));
         operation.description.reset();
         return shared;
     };
@@ -223,7 +222,7 @@ void CompatibilityKernel::service_file_io()
             note_local_io_event_transition_locked();
         // Both FIFO admission and deferred filesystem dispatch in another
         // task may now proceed, even if the next request completes inline.
-        if (accelerated)
+        if (indexed)
             shared_state_->note_file_event_transition();
     };
     queue.start_ready();

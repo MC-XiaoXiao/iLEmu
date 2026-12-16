@@ -321,10 +321,8 @@ class HostEventOwner {
                 std::lock_guard lock { state_->mutex };
                 const auto resumed = state_->display_wait_unflushed;
                 state_->display_wait_unflushed = false;
-                if (input && state_->jit_control_input)
+                if (input)
                     state_->physical_input.generation.notify();
-                else if (input)
-                    state_->physical_input.publish();
                 changed |= state_->running != running;
                 state_->running = running;
                 if (!running)
@@ -342,7 +340,7 @@ class HostEventOwner {
                 state_->guest_changed.notify_all();
             // GLES completion can hold its wake lock while entering this
             // mailbox. Never take that lock from inside the mailbox.
-            if (input && state_->jit_control_input)
+            if (input)
                 state_->physical_input.interrupt_wait();
         }
     };

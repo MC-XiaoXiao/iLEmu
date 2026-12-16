@@ -636,6 +636,7 @@ public:
     void service_shared_events();
     // Attach once during runtime configuration, before any guest dispatch.
     void attach_event_poll_signal(const std::shared_ptr<EventPollGate::DirtySet>& dirty);
+    void enable_jit_graphics();
     void set_event_poll_slot(std::size_t slot) noexcept { poll_gate_.reindex(slot); }
     [[nodiscard]] std::size_t event_poll_slot() const noexcept { return poll_gate_.slot(); }
     [[nodiscard]] const EventPollGate& event_poll_gate() const noexcept { return poll_gate_; }
@@ -660,7 +661,7 @@ public:
     {
         return shared_state_->mach_queue_generation.notification_complete_for(sampled);
     }
-    enum class PollMode { Local, Shared, Jit };
+    enum class PollMode { Local, Shared, Indexed };
     void pending_event_poll_candidates(std::vector<std::size_t>& processors,
         PollMode mode, bool file_changed);
     // Bound frontend sleeps while host work is pending, independently of
@@ -732,10 +733,10 @@ public:
     {
         return shared_state_->local_device_timer_generation_snapshot();
     }
-    // The serial JIT scheduler shares one snapshot across siblings. A local
+    // The control owner shares one snapshot across siblings. A local
     // timer mutation or a shared publication still takes the full path.
     // Returns this sibling's earliest next local device deadline (interval/audio).
-    [[nodiscard]] std::optional<std::uint64_t> service_jit_sibling_devices(
+    [[nodiscard]] std::optional<std::uint64_t> service_sibling_devices_if_due(
         std::uint64_t now, TimerDeadlineSnapshot& shared)
     {
         if (shared.generation != shared_state_->kernel_event_generation_snapshot())

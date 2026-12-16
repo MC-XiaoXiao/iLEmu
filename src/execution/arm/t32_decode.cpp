@@ -56,6 +56,15 @@ Instruction decode_t32(std::uint16_t first, std::optional<std::uint16_t> second,
     out.condition = it == 0 ? 14U : it >> 4U;
     const bool last = it == 0 || (it & 7U) == 0;
     const unsigned word = first;
+    if (!execution::has_armv6t2_extensions(architecture)) {
+        // Pre-Thumb-2 cores support only the original paired BL/BLX
+        // encodings. Both J bits must be set for their 23-bit offsets.
+        if (out.size == 4 && ((word & 0xf800U) != 0xf000U || !second ||
+                (*second & 0xe800U) != 0xe800U))
+            return out;
+        if (it || (word & 0xff00U) == 0xbf00U || (word & 0xf500U) == 0xb100U)
+            return out;
+    }
     if (out.size == 2 &&
         (decode_multiply(out, word, true, architecture, it != 0) ||
             decode_integer_transform(out, word, true, architecture)))

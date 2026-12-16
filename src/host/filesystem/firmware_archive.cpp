@@ -66,7 +66,7 @@ namespace {
         std::size_t size;
         while (archive_entry_xattr_next(entry, &name, &bytes, &size) ==
                ARCHIVE_OK) {
-            if (!std::string_view { name }.starts_with("user."))
+            if (!FirmwareStorage::preserve_attribute(name))
                 continue;
             const auto* first = static_cast<const std::byte*>(bytes);
             values[name] = std::vector<std::byte>(first, first + size);

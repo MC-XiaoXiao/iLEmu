@@ -52,7 +52,61 @@ namespace {
         return arm::calculate_alu(inst.opcode, inst.set_flags,
             read_register(state, inst.rn, inst), shifted, state.cpsr);
     }
+
+    struct Profiles {
+        ThumbArithmeticProfile arithmetic;
+        VfpRegisterProfile vfp;
+        VfpInstructionProfile floating;
+        ArmInstructionProfile architecture;
+        IntegerDivideProfile division;
+        ThumbMemoryProfile memory;
+        AdvancedSimdProfile simd;
+        AluPcWriteProfile pc_write;
+        FloatingExceptionProfile exceptions;
+        bool operator==(const Profiles&) const = default;
+
+        static Profiles read(const InstructionSource& source)
+        {
+            return { source.thumb_arithmetic_profile(), source.vfp_register_profile(),
+                source.vfp_instruction_profile(), source.arm_instruction_profile(),
+                source.integer_divide_profile(), source.thumb_memory_profile(),
+                source.advanced_simd_profile(), source.alu_pc_write_profile(),
+                source.floating_exception_profile() };
+        }
+    };
 }
+
+struct ArmInterpreter::PageCache {
+    struct Entry {
+        std::uint32_t pc, bits;
+        unsigned it;
+        bool thumb;
+        std::optional<arm::Instruction> decoded;
+    };
+    std::array<Entry, 512> entries {};
+    std::shared_ptr<const CodeIdentity> identity;
+    Profiles profiles {};
+
+    const Profiles& bind(const InstructionSource& source)
+    {
+        auto key = source.instruction_model_identity();
+        if (!key || key != identity) {
+            const auto next = Profiles::read(source);
+            // The whole table shares one model key. Dynamic sources can
+            // reuse decodes only while every profile remains identical.
+            if (next != profiles) {
+                for (auto& entry : entries)
+                    entry.decoded.reset();
+                profiles = next;
+            }
+            identity = std::move(key);
+        }
+        return profiles;
+    }
+};
+
+ArmInterpreter::ArmInterpreter() = default;
+ArmInterpreter::~ArmInterpreter() = default;
 
 RunResult ArmInterpreter::run(
     CpuThreadState& state, InstructionSource& source, const RunRequest& request)
@@ -72,10 +126,12 @@ RunResult ArmInterpreter::run_page(CpuThreadState& state, InstructionSource& sou
     InstructionRegion region, std::chrono::steady_clock::time_point deadline,
     StopRequests& stops)
 {
-    const PageSlice slice { region, stops };
+    if (!page_cache_)
+        page_cache_ = std::make_unique<PageCache>();
+    const PageSlice slice { *page_cache_, region, stops };
     const RunRequest request { .tick_budget = UINT64_MAX, .deadline = deadline,
         .block_end_pc = std::nullopt };
-    return run_slice_impl(state, source, request, context_, 32, 0, &slice);
+    return run_slice_impl(state, source, request, context_, 128, 0, &slice);
 }
 
 RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
@@ -86,13 +142,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
     RunResult result;
     result.ticks_consumed = ticks_consumed;
     std::uint64_t instructions = 0;
-    const auto profile = source.thumb_arithmetic_profile();
-    const auto vfp = source.vfp_register_profile();
-    const auto floating_instructions = source.vfp_instruction_profile();
-    const auto architecture = source.arm_instruction_profile();
-    const auto division = source.integer_divide_profile();
-    const auto memory_profile = source.thumb_memory_profile();
-    const auto simd = source.advanced_simd_profile();
+    const auto profiles = page ? page->cache.bind(source) : Profiles::read(source);
     const bool mixed_timing = source.supports_mixed_instruction_timing();
     std::unique_ptr<InstructionLease> lease;
     std::optional<InstructionRegion> leased_region;
@@ -108,9 +158,10 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
         if (!page && result.ticks_consumed >= request.tick_budget &&
             request.mode != ExecutionMode::SingleStep)
             result.reason = result.reason | StopReason::TickBudget;
-        if (request.deadline != std::chrono::steady_clock::time_point::max() &&
-            (std::chrono::steady_clock::now() >= request.deadline ||
-                GuestCooperationScope::requested()))
+        const bool timed = request.deadline != std::chrono::steady_clock::time_point::max();
+        if (((page || timed) && GuestCooperationScope::requested()) ||
+            (timed && (!page || instructions % 8 == 0) &&
+                std::chrono::steady_clock::now() >= request.deadline))
             result.reason = result.reason | StopReason::HostDeadline;
         if (result.reason != StopReason::None)
             return result;
@@ -146,10 +197,9 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 return result;
             }
         }
-        arm::Instruction inst;
+        std::optional<std::uint16_t> second;
         if (thumb) {
             const auto first = source.fetch16(result.pc);
-            std::optional<std::uint16_t> second;
             if (first && arm::thumb_is_wide(*first)) {
                 if (!reuse) {
                     if (auto fault = source.prepare_instruction_fetch(
@@ -167,13 +217,8 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
             }
             result.instruction =
                 *first | (std::uint32_t { second.value_or(0) } << 16U);
-            inst = arm::decode_t32(*first, second, it, profile, vfp,
-                architecture, floating_instructions, division, memory_profile, simd);
         } else {
             result.instruction = source.fetch32(result.pc);
-            if (result.instruction)
-                inst = arm::decode_a32(*result.instruction, vfp, architecture,
-                    floating_instructions, division, simd);
         }
         if (!result.instruction) {
             result.reason = StopReason::FetchFault;
@@ -186,6 +231,28 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 ? std::optional { view->region } : std::nullopt;
         }
         ++leased_instructions;
+        const auto bits = *result.instruction;
+        const auto decode = [&] {
+            if (thumb)
+                return arm::decode_t32(static_cast<std::uint16_t>(bits), second, it,
+                    profiles.arithmetic, profiles.vfp, profiles.architecture,
+                    profiles.floating, profiles.division, profiles.memory, profiles.simd);
+            return arm::decode_a32(bits, profiles.vfp, profiles.architecture,
+                profiles.floating, profiles.division, profiles.simd);
+        };
+        // Always fetch both halves of wide instructions before consulting
+        // the cache. No lease, translation or guest pointer escapes the run.
+        std::optional<arm::Instruction> local;
+        const auto& inst = [&]() -> const arm::Instruction& {
+            if (!page)
+                return local.emplace(decode());
+            auto& table = page->cache.entries;
+            auto& entry = table[(result.pc >> (thumb ? 1 : 2)) % table.size()];
+            if (!entry.decoded || entry.pc != result.pc || entry.bits != bits ||
+                entry.thumb != thumb || entry.it != it)
+                entry = { result.pc, bits, it, thumb, decode() };
+            return *entry.decoded;
+        }();
         const bool passed = arm::condition_passed(inst.condition, state.cpsr);
         if (inst.condition == 15 ||
             (passed &&
@@ -217,7 +284,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
             alu = data_processing(state, inst);
             if (alu_pc) {
                 alu_target = arm::alu_write_pc(
-                    alu.value, thumb, source.alu_pc_write_profile());
+                    alu.value, thumb, profiles.pc_write);
                 if (!alu_target) {
                     result.reason = StopReason::UnsupportedInstruction;
                     return result;
@@ -232,12 +299,15 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 return result;
             }
         }
-        const auto ticks = mixed_timing
-            ? source.ticks_for_instruction(thumb, result.pc, *result.instruction)
-            : source.ticks_for_instruction(result.pc, *result.instruction);
-        if (ticks == 0 || ticks > UINT64_MAX - result.ticks_consumed) {
-            result.reason = StopReason::InvalidTiming;
-            return result;
+        // Native assists retire instructions without charging guest ticks.
+        std::uint64_t ticks = 0;
+        if (!page) {
+            ticks = mixed_timing ? source.ticks_for_instruction(thumb, result.pc, bits)
+                                 : source.ticks_for_instruction(result.pc, bits);
+            if (ticks == 0 || ticks > UINT64_MAX - result.ticks_consumed) {
+                result.reason = StopReason::InvalidTiming;
+                return result;
+            }
         }
         if (passed) {
             if (const auto stop = arm::ArchitecturalStop::from(inst)) {
@@ -253,7 +323,7 @@ RunResult ArmInterpreter::run_slice_impl(CpuThreadState& state,
                 const auto& v = std::get<arm::FloatingSystemOperands>(inst.vector);
                 if (!v.to_core)
                     state.fpscr = state.registers[v.core] &
-                        arm::fpscr_write_mask(source.floating_exception_profile());
+                        arm::fpscr_write_mask(profiles.exceptions);
                 else if (v.core == 15)
                     state.cpsr = (state.cpsr & 0x0fffffffU) |
                         (state.fpscr & 0xf0000000U);

@@ -14,7 +14,7 @@ namespace ilemu::runtime_detail {
 
 // Serial scheduler index. Only DirtySet is shared with producers. Keep
 // runtime order, including when a dirty task and an expired timer coincide.
-class JitEventPollIndex {
+class EventPollIndex {
     using DirtySet = EventPollGate::DirtySet;
     using Mask = DirtySet::Mask;
 

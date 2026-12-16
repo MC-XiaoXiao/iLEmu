@@ -910,6 +910,18 @@ SharedFileIdentityResult shared_file_identity(const std::filesystem::path& path,
     return result;
 }
 
+std::optional<ContentIdentity> cached_file_identity(
+    const std::filesystem::path& path, const GuestFileGeneration& generation)
+{
+    const auto key = stable_path(path);
+    const std::scoped_lock lock { global_identity_mutex };
+    const auto it = global_identities.find(key);
+    if (it == global_identities.end() || it->second.generation != generation)
+        return std::nullopt;
+    touch_global_identity_locked(it);
+    return it->second.content_identity;
+}
+
 void seed_shared_file_identity(const std::filesystem::path& path,
     const GuestFileGeneration& generation,
     const ContentIdentity& content_identity,
