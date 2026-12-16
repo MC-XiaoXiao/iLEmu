@@ -91,7 +91,8 @@ inline constexpr auto perf_submit_reason_count =
 // Elisions and cache hits never contribute to the submission total.
 enum class PerfGlesSync : std::uint8_t {
     Flush, Finish, TargetExport, TargetImport,
-    CleanElided, CoveredElided, TargetReused, Count
+    CleanElided, CoveredElided, TargetReused, DeferredClear, ClearElidedExport,
+    ResidentSample, ResidentPublishEvict, Count
 };
 inline constexpr auto perf_gles_sync_count =
     static_cast<std::size_t>(PerfGlesSync::Count);

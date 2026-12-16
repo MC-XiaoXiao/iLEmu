@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -56,23 +57,28 @@ namespace {
     struct ReferenceDepthBuffer {
         std::vector<float> pixels;
         std::uint64_t owner { };
-        std::uint64_t clear_generation { };
+        std::uint64_t clear_generation { }, revision {};
+        std::shared_ptr<GlesDepthStorage::Writer> writer;
         std::uint32_t width { };
         std::uint32_t height { };
 
         void prepare(const DisplayFrame& frame, const GlesRasterDepth& state)
         {
-            if (width != frame.width || height != frame.height) {
+            if (width != frame.width || height != frame.height || revision != state.attachment->revision) {
                 pixels.assign(frame.pixels.size(), 1.0F);
                 width = frame.width;
                 height = frame.height;
                 clear_generation = 0;
+                if (const auto& image = state.attachment->snapshot) {
+                    for (std::size_t i = 0; i < pixels.size(); ++i)
+                        pixels[i] = image->value(i);
+                    clear_generation = image->generation;
+                }
+                revision = state.attachment->revision;
             }
             if (!state.clears)
                 return;
-            for (const auto& clear : *state.clears) {
-                if (clear.generation <= clear_generation)
-                    continue;
+            state.clears->replay(clear_generation, [&](const auto& clear) {
                 const auto value = std::clamp(clear.value, 0.0F, 1.0F);
                 if (!clear.scissor) {
                     std::fill(pixels.begin(), pixels.end(), value);
@@ -95,8 +101,8 @@ namespace {
                         }
                     }
                 }
-                clear_generation = clear.generation;
-            }
+            });
+            clear_generation = state.clears->back().generation;
         }
     };
 
@@ -116,6 +122,9 @@ namespace {
                     static_cast<std::size_t>(frame.width) * frame.height) {
                 return false;
             }
+            const auto& storage = state.depth.attachment;
+            if (!storage->synchronize(this))
+                return false;
             std::lock_guard lock { depth_mutex_ };
             const auto [entry, inserted] = depth_buffers_.try_emplace(
                 std::weak_ptr<const void> { state.depth.attachment });
@@ -124,9 +133,31 @@ namespace {
                 depth.owner = state.resource_owner;
                 discard_expired_depth();
             }
+            if (!depth.writer) {
+                depth.writer = std::make_shared<GlesDepthStorage::Writer>();
+                depth.writer->backend = this;
+                depth.writer->save = [this, weak = std::weak_ptr { storage }] {
+                    std::lock_guard guard { depth_mutex_ };
+                    const auto plane = weak.lock();
+                    const auto found = depth_buffers_.find(weak);
+                    if (!plane || found == depth_buffers_.end())
+                        return false;
+                    const auto& source = found->second;
+                    auto image = std::make_shared<GlesDepthStorage::Snapshot>(source.pixels.size());
+                    image->generation = source.clear_generation;
+                    image->floating = true;
+                    std::ranges::transform(source.pixels, image->pixels.begin(),
+                        [](float value) { return std::bit_cast<std::uint32_t>(value); });
+                    plane->publish(std::move(image));
+                    return true;
+                };
+            }
             depth.prepare(frame, state.depth);
-            return GlesSoftwareRasterizer::draw(
+            const bool drawn = GlesSoftwareRasterizer::draw(
                 frame, vertices, mode, state, depth.pixels);
+            if (drawn && state.depth.write)
+                depth.revision = storage->written(depth.writer);
+            return drawn;
         }
 
         bool synchronize(DisplayFrame& frame, GlesRenderTargetKey target,

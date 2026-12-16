@@ -8,6 +8,16 @@
 #include <memory>
 
 namespace ilemu {
+enum class AttachmentInitMode : std::uint8_t { Load, Clear, Continue };
+inline constexpr std::size_t gles_target_count = 8;
+inline constexpr std::uint64_t gles_target_budget = 24U * 1024U * 1024U;
+constexpr std::uint64_t gles_target_bytes(std::uint32_t width, std::uint32_t height)
+{
+    // Reserve RGBA8, packed D24S8 and the optional emulated fetch copy.
+    // A later fetch draw can then allocate its copy without evicting a pin.
+    return static_cast<std::uint64_t>(width) * height * 12U;
+}
+
 class GlesRenderer;
 class HostSurface;
 

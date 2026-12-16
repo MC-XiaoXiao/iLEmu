@@ -118,7 +118,7 @@ std::array<std::int32_t, 4> OpenGlesHle::ContextState::raster_box(
 const GlesResourceStore::TextureLevel* OpenGlesHle::framebuffer_level(
     const ContextState& context, std::uint32_t name) const
 {
-    if (!name || !context.matching_samples(name))
+    if (!name)
         return nullptr;
     const auto framebuffer = context.framebuffers.find(name);
     if (framebuffer == context.framebuffers.end() ||
@@ -131,6 +131,11 @@ const GlesResourceStore::TextureLevel* OpenGlesHle::framebuffer_level(
     const auto level = texture->levels.find(0U);
     if (level == texture->levels.end() || level->second.width == 0U ||
         level->second.height == 0U)
+        return nullptr;
+    const auto& fb = framebuffer->second;
+    if (fb.checked_revision == fb.revision && fb.checked_image == level->second.revision)
+        return &level->second;
+    if (!context.matching_samples(name))
         return nullptr;
     const auto complete = [&](std::uint32_t attachment, bool depth) {
         if (attachment == 0U)
@@ -146,10 +151,11 @@ const GlesResourceStore::TextureLevel* OpenGlesHle::framebuffer_level(
                             format == gles_abi::depth_component24
                       : format == gles_abi::stencil_index8);
     };
-    return complete(framebuffer->second.depth_renderbuffer, true) &&
-                   complete(framebuffer->second.stencil_renderbuffer, false)
-               ? &level->second
-               : nullptr;
+    if (!complete(fb.depth_renderbuffer, true) || !complete(fb.stencil_renderbuffer, false))
+        return nullptr;
+    fb.checked_revision = fb.revision;
+    fb.checked_image = level->second.revision;
+    return &level->second;
 }
 
 OpenGlesHle::DepthBufferState* OpenGlesHle::current_depth_buffer(
@@ -172,46 +178,68 @@ OpenGlesHle::DepthBufferState* OpenGlesHle::current_depth_buffer(
                : nullptr;
 }
 
-void OpenGlesHle::record_depth_clear(
-    DepthBufferState& depth, const ContextState& context)
+bool OpenGlesHle::clear_box(const ContextState& context, std::uint32_t width,
+    std::uint32_t height, std::optional<std::array<std::int32_t, 4>>& result) const
 {
-    GlesDepthClear clear {
-        depth.clear_generation + 1U, context.depth_clear, std::nullopt
-    };
     if (context.enabled_capabilities.contains(gles_abi::scissor_test)) {
         const auto box = context.raster_box(context.scissor_box);
         const std::int64_t x = box[0], y = box[1];
-        const auto left = std::clamp<std::int64_t>(x, 0, depth.width);
-        const auto bottom = std::clamp<std::int64_t>(y, 0, depth.height);
-        const auto right = std::clamp<std::int64_t>(x + box[2], 0, depth.width);
-        const auto top = std::clamp<std::int64_t>(y + box[3], 0, depth.height);
+        const auto left = std::clamp<std::int64_t>(x, 0, width);
+        const auto bottom = std::clamp<std::int64_t>(y, 0, height);
+        const auto right = std::clamp<std::int64_t>(x + box[2], 0, width);
+        const auto top = std::clamp<std::int64_t>(y + box[3], 0, height);
         if (left >= right || bottom >= top)
-            return;
-        if (left != 0 || bottom != 0 || right != depth.width ||
-            top != depth.height) {
-            clear.scissor = { static_cast<std::int32_t>(left),
+            return false;
+        if (left != 0 || bottom != 0 || right != width ||
+            top != height) {
+            result = { static_cast<std::int32_t>(left),
                 static_cast<std::int32_t>(bottom),
                 static_cast<std::int32_t>(right - left),
                 static_cast<std::int32_t>(top - bottom) };
         }
     }
-    if (!clear.scissor || !depth.clears) {
-        depth.clears = std::make_shared<std::vector<GlesDepthClear>>(1, clear);
-    } else {
-        // A prepared draw retains the clears from its own command boundary.
-        // A later clear of the same rectangle supersedes the older record.
-        auto clears = depth.clears.use_count() == 1
-                          ? depth.clears
-                          : std::make_shared<std::vector<GlesDepthClear>>(
-                                *depth.clears);
-        clears->push_back(clear);
-        std::erase_if(*clears, [&](const auto& earlier) {
-            return earlier.generation < clear.generation &&
-                   earlier.scissor == clear.scissor;
-        });
-        depth.clears = std::move(clears);
-    }
+    return true;
+}
+
+void OpenGlesHle::record_depth_clear(
+    DepthBufferState& depth, const ContextState& context)
+{
+    GlesDepthClear clear { depth.clear_generation + 1U, context.depth_clear, {} };
+    if (!clear_box(context, depth.width, depth.height, clear.scissor))
+        return;
+    using History = GlesClearHistory<GlesDepthClear>;
+    auto history = !depth.clears || !clear.scissor
+        ? std::make_shared<History>(depth.width, depth.height)
+        : depth.clears.use_count() == 1 ? depth.clears : std::make_shared<History>(*depth.clears);
+    history->append(clear);
+    depth.clears = std::move(history);
     depth.clear_generation = clear.generation;
+}
+
+void OpenGlesHle::refresh_renderbuffer_attachments(ContextState& context,
+    std::uint32_t name, std::uint32_t texture, bool deleted)
+{
+    for (auto& [handle, owner] : contexts_) {
+        if (owner.sharegroup != context.sharegroup)
+            continue;
+        if (deleted && owner.bound_renderbuffer == name)
+            owner.bound_renderbuffer = 0;
+        for (auto& [id, fb] : owner.framebuffers) {
+            if (fb.color_renderbuffer != name && fb.depth_renderbuffer != name &&
+                fb.stencil_renderbuffer != name)
+                continue;
+            ++fb.revision;
+            if (fb.color_renderbuffer == name) {
+                fb.color_texture = texture;
+                if (deleted)
+                    fb.color_renderbuffer = fb.color_texture_target = 0;
+            }
+            if (deleted && fb.depth_renderbuffer == name)
+                fb.depth_renderbuffer = 0;
+            if (deleted && fb.stencil_renderbuffer == name)
+                fb.stencil_renderbuffer = 0;
+        }
+    }
 }
 
 std::uint32_t OpenGlesHle::ensure_renderbuffer_storage(ContextState& context,
@@ -232,6 +260,9 @@ try {
             internal_format == gles_abi::depth24_stencil8)) {
         depth.emplace(width * scale, height * scale);
     }
+    const std::shared_ptr<const void> stencil = internal_format == gles_abi::stencil_index8
+        ? std::shared_ptr<const void> { std::make_shared<ResourceLifetime>() }
+        : internal_format == gles_abi::depth24_stencil8 && depth ? depth->identity : nullptr;
     if (renderbuffer->second.color_texture == 0U) {
         renderbuffer->second.color_texture = resources_.generate_texture();
         resources_.ensure_texture(renderbuffer->second.color_texture);
@@ -250,16 +281,9 @@ try {
     renderbuffer->second.native_window = 0U;
     renderbuffer->second.pending_drawable_surface = 0U;
     renderbuffer->second.drawable_surface_id.reset();
-    // Storage can be allocated by a different context from the one
-    // that attached the renderbuffer to its local framebuffer.
-    for (auto& [handle, owner] : contexts_) {
-        if (owner.sharegroup != context.sharegroup)
-            continue;
-        for (auto& [framebuffer_name, framebuffer] : owner.framebuffers) {
-            if (framebuffer.color_renderbuffer == name)
-                framebuffer.color_texture = renderbuffer->second.color_texture;
-        }
-    }
+    renderbuffer->second.stencil_identity = stencil;
+    renderbuffer->second.stencil_clears.reset();
+    refresh_renderbuffer_attachments(context, name, renderbuffer->second.color_texture);
     return gles_abi::no_error;
 } catch (const std::bad_alloc&) {
     return gles_abi::out_of_memory;
@@ -277,6 +301,7 @@ std::uint32_t OpenGlesHle::stage_eagl_window_surface(ContextState& context,
     if (error != gles_abi::no_error) {
         resources_.erase_texture(buffer.color_texture);
         buffer.color_texture = 0U;
+        refresh_renderbuffer_attachments(context, name, 0);
         buffer.drawable_surface_id.reset();
     }
     buffer.native_window = window;
@@ -362,12 +387,7 @@ try {
             }
             ready.set_return(presented ? 1U : 0U);
         };
-        enter_graphics_call(completed, [this, finish](UserlandHleCall& ready) {
-            if (pending_program_target_)
-                await_program_flush(ready, finish);
-            else
-                finish(ready);
-        });
+        enter_graphics_call(completed, finish);
     };
     if (!renderbuffer.drawable_surface_id) {
         // A skipped frame leaves the last guest composition visible. Acquire
@@ -425,7 +445,7 @@ void OpenGlesHle::complete_drawable_storage(UserlandHleCall& call,
             ready.set_return(0U);
             return;
         }
-        if (pending_program_target_) {
+        if (!pending_targets_.empty()) {
             await_program_flush(ready, retry);
             return;
         }
@@ -610,6 +630,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             return;
         }
         auto& framebuffer = context->framebuffers[context->framebuffer_binding(call.argument(0))];
+        ++framebuffer.revision;
         framebuffer.color_texture_target = texture_target;
         framebuffer.color_texture = texture;
         framebuffer.color_renderbuffer = 0U;
@@ -860,6 +881,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
+        ++framebuffer->second.revision;
         if (attachment == gles_abi::depth_attachment) {
             framebuffer->second.depth_renderbuffer = name;
             return;
@@ -955,24 +977,10 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
                 context->sharegroup->renderbuffers.find(*name);
             if (renderbuffer == context->sharegroup->renderbuffers.end())
                 continue;
-            for (auto& [framebuffer_name, framebuffer] :
-                context->framebuffers) {
-                static_cast<void>(framebuffer_name);
-                if (framebuffer.depth_renderbuffer == *name)
-                    framebuffer.depth_renderbuffer = 0U;
-                if (framebuffer.stencil_renderbuffer == *name)
-                    framebuffer.stencil_renderbuffer = 0U;
-                if (framebuffer.color_renderbuffer == *name) {
-                    framebuffer.color_renderbuffer = 0U;
-                    framebuffer.color_texture = 0U;
-                    framebuffer.color_texture_target = 0U;
-                }
-            }
+            refresh_renderbuffer_attachments(*context, *name, 0, true);
             if (const auto window = GuestEaglWindow::open(
                     call, renderbuffer->second.native_window))
                 windows.push_back(*window);
-            if (context->bound_renderbuffer == *name)
-                context->bound_renderbuffer = 0U;
             if (renderbuffer->second.color_texture != 0U)
                 resources_.erase_texture(renderbuffer->second.color_texture);
             context->sharegroup->renderbuffers.erase(renderbuffer);

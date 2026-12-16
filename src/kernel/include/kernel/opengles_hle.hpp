@@ -93,8 +93,8 @@ private:
         }
 
         std::uint32_t width { }, height { };
-        ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
-        std::shared_ptr<std::vector<GlesDepthClear>> clears;
+        std::shared_ptr<GlesDepthStorage> identity { std::make_shared<GlesDepthStorage>() };
+        std::shared_ptr<GlesClearHistory<GlesDepthClear>> clears;
         std::uint64_t clear_generation { };
     };
     struct ThreadState {
@@ -156,6 +156,9 @@ private:
             std::uint32_t color_renderbuffer { };
             std::uint32_t depth_renderbuffer { };
             std::uint32_t stencil_renderbuffer { };
+            std::uint64_t revision { 1 };
+            mutable std::uint64_t checked_revision { }, checked_image { };
+
         };
         struct RenderbufferState {
             ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
@@ -164,6 +167,8 @@ private:
             std::uint32_t internal_format { };
             std::uint32_t color_texture { };
             std::optional<DepthBufferState> depth;
+            std::shared_ptr<GlesClearHistory<GlesStencilClear>> stencil_clears;
+            std::shared_ptr<const void> stencil_identity;
             std::uint32_t samples { };
             bool display_oriented { };
             std::optional<DisplayViewport> drawable_viewport;
@@ -179,6 +184,7 @@ private:
             std::uint32_t buffer { };
             bool normalized { };
             bool enabled { };
+            bool operator==(const ArrayPointer&) const = default;
         };
         struct VertexArrayState {
             std::uint32_t bound_element_array_buffer { };
@@ -203,6 +209,7 @@ private:
         }
         struct TextureUnitState {
             std::uint32_t bound_texture_2d { };
+            std::uint32_t guest_texture_2d { };
             std::uint32_t bound_texture_cube { };
             std::uint32_t bound_texture_rectangle { };
             GlesTextureEnvironment texture_environment;
@@ -290,7 +297,6 @@ private:
         float polygon_factor { };
         float polygon_units { };
         std::uint32_t stencil_clear { };
-        std::uint64_t stencil_generation { };
         std::uint32_t blend_source { gles_abi::one };
         std::uint32_t blend_destination { gles_abi::zero };
         std::uint32_t blend_equation_rgb { gles_abi::func_add };
@@ -305,7 +311,6 @@ private:
         float depth_range_far { 1.0F };
         std::uint32_t depth_function { 0x0201U };
         float depth_clear { 1.0F };
-        std::uint64_t depth_generation { };
         std::uint32_t matrix_mode { gles_abi::modelview };
         GlesMatrix modelview_matrix;
         GlesMatrix projection_matrix;
@@ -320,6 +325,21 @@ private:
                 return values;
             }();
         std::uint32_t current_program { };
+        std::uint64_t array_revision { 1 }, texture_revision { 1 }, raster_revision { 1 };
+        struct AttributeLayout {
+            std::uint32_t location;
+            ArrayPointer array;
+            std::uint32_t element_size;
+        };
+        struct DrawCache {
+            std::uint64_t arrays { }, layout { }, textures { }, samplers { }, raster { };
+            std::uint32_t attribute_program { }, sampler_program { }, width { }, height { };
+            std::uint32_t samples { };
+            boost::container::small_vector<AttributeLayout, 4> attributes;
+            decltype(GlesProgramDraw::textures) bindings { };
+            GlesRasterState state;
+        };
+        mutable DrawCache draw_cache;
         GlesAlphaTest alpha_test;
     };
     struct ProgrammableDrawState {
@@ -390,10 +410,30 @@ private:
         RenderTargetBinding binding;
         DisplayFrame frame;
         ProgramIssuer issuer { };
+        std::optional<GlesProgramDraw::Clear> clear;
+        std::uint64_t last_used { };
+        HostSurface::WriteStamp stamp;
+        bool resident { };
     };
-    [[nodiscard]] bool program_draw_needs_flush(
-        const RenderTargetBinding& binding,
-        std::span<const std::uint32_t> textures) const;
+    PendingProgramTarget* pending_target(GlesRenderTargetKey key);
+    PendingProgramTarget* pending_texture(std::uint32_t texture);
+    void forget_target(GlesRenderTargetKey key, bool committed = false);
+    void retire_texture_target(std::uint32_t name);
+    void refresh_renderbuffer_attachments(ContextState& context, std::uint32_t name,
+        std::uint32_t texture, bool deleted = false);
+    [[nodiscard]] std::uint32_t validate_texture_deletion(UserlandHleCall& call) const;
+    PendingProgramTarget* eviction_candidate(GlesRenderTargetKey key,
+        std::uint32_t width, std::uint32_t height);
+    PendingProgramTarget* pending_consumer(UserlandHleCall& call);
+    void clear(UserlandHleCall& call);
+    bool complete_combined_clear(const ContextState& context, std::uint32_t mask,
+        std::uint32_t width, std::uint32_t height) const;
+    bool complete_color_clear(const ContextState& context, std::uint32_t mask,
+        std::uint32_t width, std::uint32_t height) const;
+    void defer_clear(UserlandHleCall& call, const RenderTargetBinding& binding,
+        const ContextState& context, std::uint32_t argb);
+    PendingProgramTarget* prepare_resident_samples(const RenderTargetBinding& binding,
+        const ContextState& context, GlesProgramDraw& draw);
     void present_eagl_window_async(UserlandHleCall& call,
         const ContextState& context,
         const std::optional<RenderTargetBinding>& binding);
@@ -565,6 +605,9 @@ private:
     void resolve_multisample(UserlandHleCall& call);
     [[nodiscard]] DepthBufferState* current_depth_buffer(
         UserlandHleCall& call, ContextState& context);
+    void commit_full_clear(const RenderTargetBinding& binding);
+    bool clear_box(const ContextState& context, std::uint32_t width,
+        std::uint32_t height, std::optional<std::array<std::int32_t, 4>>& box) const;
     void record_depth_clear(DepthBufferState& depth, const ContextState& context);
     [[nodiscard]] std::uint32_t ensure_renderbuffer_storage(
         ContextState& context, std::uint32_t name, std::uint32_t width,
@@ -583,7 +626,12 @@ private:
         UserlandHleRegistry::Handler handler);
     [[nodiscard]] std::optional<RenderTargetBinding> resolve_render_target(
         UserlandHleCall& call, ContextState& context, bool writable = false,
-        std::optional<std::uint32_t> framebuffer_name = std::nullopt);
+        std::optional<std::uint32_t> framebuffer_name = std::nullopt, bool read = false);
+    [[nodiscard]] std::optional<RenderTargetBinding> resolve_read_target(
+        UserlandHleCall& call, ContextState& context);
+    using ReadFrame = std::function<void(UserlandHleCall&, const DisplayFrame&, bool)>;
+    void capture_read_frame(UserlandHleCall& call, const RenderTargetBinding& binding,
+        ReadFrame completed);
     [[nodiscard]] GlesRenderTargetKey render_target_key(
         std::uint32_t surface) const;
     void release_renderer_resources();
@@ -636,6 +684,17 @@ private:
     // Retain only two small scratch buffers. Large meshes remain one-shot.
     static constexpr std::size_t scratch_limit = 16;
     std::array<std::vector<GlesRasterVertex>, 2> vertex_scratch_;
+    // Used only on the serial core. No scratch view crosses FIFO admission.
+    std::vector<float> uniform_floats_;
+    std::vector<std::int32_t> uniform_integers_;
+    std::vector<std::byte> index_scratch_;
+    struct IndexCache {
+        std::uint64_t revision { };
+        std::uint32_t offset { }, type { };
+        std::uint16_t minimum { }, maximum { };
+        std::vector<std::uint16_t> indices;
+    } index_cache_;
+    mutable boost::container::small_vector<std::uint64_t, 2> referenced_vertices_;
     void recycle_vertices(FrameDraw& draw);
     void service_frame_draw(bool process_live);
     void cancel_frame_draw(std::optional<std::size_t> processor);
@@ -666,15 +725,20 @@ private:
     }
     [[nodiscard]] bool graphics_call_ready(UserlandHleCall& call,
         const GraphicsHandler& handler);
-    enum class FlushScope { Context, Process };
+    enum class FlushScope { Context, Process, TextureDeletion };
+    struct TextureDeletion;
+    void drain_texture_deletion(UserlandHleCall& call,
+        std::shared_ptr<TextureDeletion> deletion = {});
     struct ProgramFlush {
         ProgramIssuer issuer;
         GlesRenderTargetKey key;
         FlushScope scope;
     };
     void await_program_flush(UserlandHleCall& call,
-        UserlandHleRegistry::Handler handler, FlushScope scope = FlushScope::Context);
+        UserlandHleRegistry::Handler handler, FlushScope scope = FlushScope::Context,
+        std::optional<GlesRenderTargetKey> key = {});
     void record_program_error(const ProgramIssuer& issuer, std::uint32_t error);
+    void retire_failed_publication(const ProgramFlush& flush, std::uint32_t error);
     void fail_program_flush(UserlandHleCall& call,
         const UserlandHleRegistry::Handler& handler, const ProgramFlush& flush,
         std::uint32_t error);
@@ -763,7 +827,10 @@ private:
     GlesProgramState programs_;
     std::unique_ptr<GlesProgramWorker> program_renderer_;
     std::optional<GlesProgramRenderer::Limits> program_limits_;
-    std::optional<PendingProgramTarget> pending_program_target_;
+    // Capacity is reserved before any command is admitted. No allocation
+    // may fail between FIFO acceptance and recording the new owner.
+    std::vector<PendingProgramTarget> pending_targets_;
+    std::uint64_t target_use_sequence_ { };
     std::uint32_t next_context_ { 0x00010001U };
     std::uint32_t next_surface_ { 0x00020001U };
     std::uint32_t egl_error_ { 0x3000U };

@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
-#include <unistd.h>
 #include <utility>
 
 namespace ilemu {
@@ -22,11 +21,11 @@ namespace {
     public:
         SharedTarget(std::shared_ptr<GlesRenderer> owner,
             std::shared_ptr<HostSurface> surface,
-            std::shared_ptr<VulkanProgramTargetAllocation> allocation, int fd,
+            std::shared_ptr<VulkanProgramTargetAllocation> allocation, ProgramTargetFence& ready,
             std::function<int(int)> publish)
             : AndroidProgramTarget { std::move(owner), std::move(surface) }
             , allocation_ { std::move(allocation) }
-            , ready_ { fd }
+            , ready_ { ready.take() }
             , publish_ { std::move(publish) }
         {
         }
@@ -150,6 +149,8 @@ VulkanProgramTargetAllocation::VulkanProgramTargetAllocation(
         VkAndroidHardwareBufferPropertiesANDROID properties { };
         properties.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
         properties.pNext = &format;
+        if (!get_properties)
+            throw std::runtime_error { "missing AHB property query" };
         check(get_properties(device_, buffer_, &properties),
             "query shader input buffer");
         constexpr auto blit_features =
@@ -225,14 +226,10 @@ std::shared_ptr<GlesProgramTarget> make_android_program_target(
     std::shared_ptr<VulkanProgramTargetAllocation> allocation, int ready_fd,
     std::function<int(int)> publish)
 {
-    try {
-        return std::make_shared<SharedTarget>(std::move(owner),
-            std::move(surface), std::move(allocation), ready_fd,
-            std::move(publish));
-    } catch (...) {
-        if (ready_fd >= 0)
-            close(ready_fd);
-        throw;
-    }
+    // Keep ownership through allocation. A fresh EGL-first AHB has no
+    // producer dependency, represented by the valid -1 fence.
+    ProgramTargetFence ready { ready_fd };
+    return std::make_shared<SharedTarget>(std::move(owner),
+        std::move(surface), std::move(allocation), ready, std::move(publish));
 }
 }

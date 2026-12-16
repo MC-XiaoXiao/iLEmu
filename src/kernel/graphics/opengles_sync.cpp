@@ -5,11 +5,11 @@
 #include "foundation/address_space.hpp"
 #include "foundation/cpu.hpp"
 #include "graphics/surface_store.hpp"
+#include "graphics/surface_transport_abi.hpp"
 #include "kernel/opengles_hle.hpp"
 #include "opengles_dispatch_hle.hpp"
 
 #include <algorithm>
-#include <limits>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -17,13 +17,23 @@
 namespace ilemu {
 namespace {
     constexpr std::size_t result_limit = 64U * 1024U * 1024U;
+    bool surface_access(std::string_view symbol)
+    {
+        return symbol.starts_with(surface_transport::core_surface_client_buffer.symbol_prefix) ||
+               symbol.starts_with(surface_transport::io_surface_client.symbol_prefix);
+    }
     // These handlers flush before effects. Draw target/alias changes and
     // MakeCurrent park at their validated preparation boundaries instead.
     bool flush_boundary(std::string_view symbol)
     {
-        return symbol == "_gliSetInteger" || symbol == "_glFinish" ||
+        return surface_access(symbol) || symbol == "_gliSetInteger" || symbol == "_gliDestroyContext" ||
+               symbol == "_glFinishTextureAPPLE" || symbol == "_glFinish" ||
                symbol == "_glFlush" || symbol == "_glReadPixels" ||
                symbol == "_glClear" || symbol == "_glGenerateMipmap" ||
+               symbol == "_glTexImage2D" || symbol == "_glTexSubImage2D" ||
+               symbol == "_glCompressedTexImage2D" || symbol == "_glTexImageCoreSurfaceAPPLE" ||
+               symbol.starts_with("_glCopyTex") || symbol.starts_with("_glFramebufferTexture") ||
+               symbol.starts_with("_glFramebufferRenderbuffer") ||
                symbol == "_glGenerateMipmapOES" ||
                symbol == "_glRenderbufferStorage" ||
                symbol == "_glRenderbufferStorageOES" ||
@@ -37,6 +47,7 @@ namespace {
                symbol == "_glDeleteFramebuffers" ||
                symbol == "_glDeleteRenderbuffers" ||
                symbol == "-[EAGLContext presentRenderbuffer:]" ||
+               symbol == "-[EAGLContext attachImage:toCoreSurface:invertedRender:]" ||
                symbol == "-[EAGLContext renderbufferStorage:fromDrawable:]";
     }
 }
@@ -129,7 +140,8 @@ void OpenGlesHle::cancel_pending_work(std::optional<std::size_t> processor)
     cancel_frame_draw(processor);
     if (sync_lease_ && (!processor || sync_lease_->owner == *processor)) {
         sync_lease_->cancelled = true;
-        sync_lease_->complete_core = { };
+        if (!processor)
+            sync_lease_->complete_core = { };
     }
 }
 
@@ -187,8 +199,9 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
 {
     const auto symbol = call.symbol();
     const auto present = symbol == "-[EAGLContext presentRenderbuffer:]";
-    if (!present && symbol != "_glClear" && symbol != "_glDrawArrays" &&
-        symbol != "_glDrawElements" && symbol != "_glReadPixels" &&
+    const bool read = symbol == "_glReadPixels" || symbol.starts_with("_glCopyTex");
+    if (!present && !read && symbol != "_glClear" && symbol != "_glDrawArrays" &&
+        symbol != "_glDrawElements" &&
         symbol != "_glResolveMultisampleFramebufferAPPLE" &&
         symbol != "_glFinish" && symbol != "_glFlush")
         return false;
@@ -202,7 +215,7 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
         return false;
     const auto framebuffer = context->framebuffers.find(
         present ? context->presentation_framebuffer()
-        : symbol == "_glReadPixels" ? context->read_framebuffer : context->bound_framebuffer);
+        : read ? context->read_framebuffer : context->bound_framebuffer);
     if (framebuffer == context->framebuffers.end())
         return false;
     const auto* texture = resources_.texture(framebuffer->second.color_texture);
@@ -226,7 +239,7 @@ bool OpenGlesHle::graphics_call_ready(
     UserlandHleCall& call, const GraphicsHandler& handler)
 {
     if (jit_draws_ && renderer_lifetime_->active() && !needs_completion_poll() &&
-        !pending_program_target_ && call.symbol() != "_glGetError" &&
+        pending_targets_.empty() && call.symbol() != "_glGetError" &&
         !should_wait_for_target_allocation(call)) {
         return !prepare_pixmap_surface(call, handler) &&
                !prepare_texture_target(call, handler);
@@ -260,6 +273,16 @@ bool OpenGlesHle::graphics_call_ready(
     // lifecycle boundary, or the issuing context's error observation. In
     // particular this releases our temporary owner before COW allocation.
     const auto symbol = call.symbol();
+    if (symbol == "_glDeleteTextures" && !pending_targets_.empty()) {
+        // Reject before walking guest memory or publishing any attachment.
+        // Queue the error behind earlier draws from this context only.
+        const auto error = current_context(call) ? validate_texture_deletion(call)
+                                                 : gles_abi::invalid_operation;
+        if (error != gles_abi::no_error) {
+            set_gl_error(call, error);
+            return false;
+        }
+    }
     if (!pending_frame_draws_.empty()) {
         const auto indexed_draw = symbol == "_glDrawElements";
         if (indexed_draw || symbol == "_glDrawArrays") {
@@ -322,34 +345,145 @@ bool OpenGlesHle::graphics_call_ready(
             boundary);
         return false;
     }
-    if (pending_program_target_ && flush_boundary(symbol)) {
-        await_program_flush(call, handler.retain());
-        return false;
+    if (!pending_targets_.empty() && flush_boundary(symbol)) {
+        if (symbol == "_glDeleteTextures") {
+            drain_texture_deletion(call);
+            return false;
+        }
+        if (const auto* dependency = pending_consumer(call)) {
+            await_program_flush(call, handler.retain(), FlushScope::Context,
+                dependency->binding.key);
+            return false;
+        }
     }
     return !prepare_pixmap_surface(call, handler) &&
            !prepare_texture_target(call, handler);
 }
 
-void OpenGlesHle::await_program_flush(
-    UserlandHleCall& call, UserlandHleRegistry::Handler handler, FlushScope scope)
+OpenGlesHle::PendingProgramTarget* OpenGlesHle::pending_consumer(UserlandHleCall& call)
+{
+    const auto symbol = call.symbol();
+    if (surface_access(symbol)) {
+        for (auto& pending : pending_targets_)
+            if (pending.binding.backing_identifier)
+                return &pending;
+        return nullptr;
+    }
+    auto* context = symbol.starts_with("-[EAGLContext ") ? eagl_context(call) : current_context(call);
+    const auto framebuffer = [&](std::uint32_t name, bool read = false) -> PendingProgramTarget* {
+        if (!name)
+            return pending_target(render_target_key(read ? thread(call).read_surface : thread(call).draw_surface));
+        const auto found = context->framebuffers.find(name);
+        return found == context->framebuffers.end() ? nullptr
+            : pending_texture(found->second.color_texture);
+    };
+    if (symbol == "_glClear" && context) {
+        auto* pending = framebuffer(context->bound_framebuffer);
+        if (pending && pending->issuer.identity == context->identity &&
+            pending->binding.host_surface &&
+            complete_color_clear(*context, call.argument(0), pending->frame.width, pending->frame.height))
+            return nullptr;
+        return pending;
+    }
+    if (contexts_.size() == 1 && context) {
+        if (symbol == "-[EAGLContext presentRenderbuffer:]")
+            return framebuffer(context->presentation_framebuffer());
+        if (symbol == "_eglSwapBuffers" || symbol == "_eglDestroySurface")
+            return pending_target(render_target_key(call.argument(1)));
+    }
+    if (symbol == "_glReadPixels" && context)
+        return framebuffer(context->read_framebuffer, true);
+    if (symbol == "_glResolveMultisampleFramebufferAPPLE" && context) {
+        if (auto* input = framebuffer(context->read_framebuffer, true))
+            return input;
+        return framebuffer(context->bound_framebuffer);
+    }
+    if (symbol == "_glFlush" && contexts_.size() == 1) {
+        // Private images stay ordered in the same EGL stream. A shared
+        // backing or another GL context can observe this flush externally.
+        for (auto& pending : pending_targets_)
+            if (pending.binding.backing_identifier || !pending.binding.host_surface)
+                return &pending;
+        return nullptr;
+    }
+    if (context && (symbol.starts_with("_glFramebufferTexture") ||
+                       symbol.starts_with("_glFramebufferRenderbuffer")))
+        return framebuffer(context->framebuffer_binding(call.argument(0)));
+    if (context && symbol.starts_with("_glCopyTex"))
+        if (auto* source = framebuffer(context->read_framebuffer, true))
+            return source;
+    if (context && (symbol.starts_with("_glCopyTex") ||
+                       symbol == "_glTexImage2D" || symbol == "_glTexSubImage2D" ||
+                       symbol == "_glCompressedTexImage2D" || symbol.starts_with("_glGenerateMipmap"))) {
+        const auto& unit = context->texture_units[context->active_texture_unit];
+        const auto target = call.argument(0);
+        return pending_texture(target == gles_abi::texture_2d ? context->texture_2d(unit)
+            : target == gles_abi::texture_rectangle_apple ? unit.bound_texture_rectangle
+                                                         : context->texture_cube(unit));
+    }
+    if (context && symbol.starts_with("_glRenderbufferStorage")) {
+        const auto buffer = context->sharegroup->renderbuffers.find(context->bound_renderbuffer);
+        if (buffer == context->sharegroup->renderbuffers.end())
+            return nullptr;
+        return pending_texture(buffer->second.color_texture);
+    }
+    if (symbol == "_glDeleteBuffers")
+        return nullptr;
+    // Drain rasterized images before a failed clear can take the direct
+    // destruction path. A clear-only image has no renderer dependency.
+    if (symbol == "_gliDestroyContext" || symbol == "_eglDestroyContext")
+        for (auto& pending : pending_targets_)
+            if (pending.resident || !pending.clear)
+                return &pending;
+    // Explicit finish, shared-context submission, presentation and lifetime
+    // barriers must drain predecessors even when another FBO is now bound.
+    return &pending_targets_.front();
+}
+
+void OpenGlesHle::await_program_flush(UserlandHleCall& call,
+    UserlandHleRegistry::Handler handler, FlushScope scope,
+    std::optional<GlesRenderTargetKey> key)
 {
     // Reserve the existing store gate before queue admission as well as GPU
     // execution. A snapshot must not race a new target/name while capacity is
     // unavailable. Only this guest continuation retries its own admission.
     const auto lease = program_wait(call);
-    const ProgramFlush flush {
-        pending_program_target_ ? pending_program_target_->issuer : ProgramIssuer { },
-        pending_program_target_ ? pending_program_target_->binding.key : GlesRenderTargetKey { },
-        scope };
+    auto* selected = key ? pending_target(*key) : &pending_targets_.front();
+    if (!selected) {
+        lease->consume();
+        if (scope == FlushScope::TextureDeletion)
+            return handler(call);
+        return await_graphics_call(call, handler);
+    }
+    const auto& pending = *selected;
+    const ProgramFlush flush { pending.issuer, pending.binding.key, scope };
     const auto fail = [&](std::uint32_t error) {
         lease->consume();
         fail_program_flush(call, handler, flush, error);
     };
-    if (!program_renderer_ || !pending_program_target_)
+    const auto clear_color = !pending.resident && pending.clear
+        ? std::optional { pending.clear->argb } : std::nullopt;
+    const auto& surface = pending.binding.host_surface;
+    if ((!program_renderer_ && !clear_color) || !binding_live(pending.binding) ||
+        (surface && (!native_target_live(pending.binding) ||
+            !pending.stamp.succeeded() || pending.stamp != surface->write_stamp())))
         return fail(gles_abi::invalid_operation);
-    const auto& pending = *pending_program_target_;
-    const bool shared = pending.binding.host_surface &&
-                        program_renderer_->shares_target_with(*renderer_);
+    if (!pending.frame.pixels.empty()) {
+        // A cancelled observer already paid for the transient readback.
+        // Consume the retained frame once, under the same incarnation gate.
+        try {
+            if (!commit_render_target(call, pending.binding, std::move(selected->frame)))
+                return fail(gles_abi::invalid_operation);
+        } catch (const std::bad_alloc&) {
+            return fail(gles_abi::out_of_memory);
+        }
+        forget_target(flush.key, true);
+        lease->consume();
+        if (scope == FlushScope::TextureDeletion)
+            return handler(call);
+        return await_graphics_call(call, handler);
+    }
+    const bool shared = surface && (clear_color || program_renderer_->shares_target_with(*renderer_));
     const auto pixels = static_cast<std::uint64_t>(pending.frame.width) *
                         pending.frame.height;
     if (!shared && pixels > result_limit / sizeof(std::uint32_t))
@@ -361,9 +495,20 @@ void OpenGlesHle::await_program_flush(
     try {
         if (shared)
             native_lifetime = retain_native_target(pending.binding);
-        if (!shared || native_lifetime)
+        if (clear_color && native_lifetime && !program_renderer_) {
+            result = enqueue_gles_surface_write(surface,
+                [surface, renderer = renderer_, native_lifetime, color = *clear_color](DisplayFrame& frame) {
+                    const auto encoder = renderer->create_command_encoder();
+                    const auto size = surface->descriptor();
+                    frame.host_surface = surface;
+                    return encoder && encoder->fill(surface,
+                        { 0, 0, size.width, size.height }, color);
+                }, {}, {}, &pending.stamp, true, true);
+        } else if (!shared || native_lifetime) {
             result = program_renderer_->enqueue_readback(flush.key, bytes, renderer_,
-                pending.binding.host_surface, native_lifetime);
+                surface, native_lifetime, clear_color, shared ? &pending.stamp : nullptr,
+                pending.clear ? std::optional { pending.clear->argb } : std::nullopt);
+        }
     } catch (const std::bad_alloc&) {
         return fail(gles_abi::out_of_memory);
     } catch (const std::exception&) {
@@ -374,27 +519,53 @@ void OpenGlesHle::await_program_flush(
     if (!result) {
         call.suspend_for_host([bytes] { return gles_host_work_capacity(bytes); },
             [this, lease, flush, handler = std::move(handler)](UserlandHleCall& resumed) {
-                if (!pending_program_target_) {
+                if (!pending_target(flush.key)) {
                     lease->consume();
                     return fail_program_flush(
                         resumed, handler, flush, gles_abi::invalid_operation);
                 }
-                await_program_flush(resumed, handler, flush.scope);
+                await_program_flush(resumed, handler, flush.scope, flush.key);
             });
         return;
     }
     lease->result = result;
-    lease->complete_core = [this, result, native_lifetime, issuer = flush.issuer,
+    lease->complete_core = [this, result, native_lifetime, flush,
                                binding = pending.binding,
                                owner = renderer_owner_] {
         static_cast<void>(native_lifetime);
-        if (owner == renderer_owner_ && !result->succeeded()) {
-            if (sync_lease_ && sync_lease_->cancelled)
-                record_program_error(issuer, gles_abi::invalid_operation);
-            pending_program_target_.reset();
+        if (owner != renderer_owner_)
+            return;
+        const bool cancelled = sync_lease_ && sync_lease_->cancelled;
+        if (!result->succeeded()) {
+            const auto* current = pending_target(binding.key);
+            if (!current || current->binding.host_surface != binding.host_surface ||
+                current->binding.surface_identity != binding.surface_identity ||
+                current->issuer.identity != flush.issuer.identity)
+                return;
+            // update_target already discarded a failed readback on the worker.
+            // Keep a failed initial draw visible until its fallback is resolved.
+            if (current->resident && program_renderer_ &&
+                !program_renderer_->target_failed(binding.key))
+                program_renderer_->forget_target(binding.key, true);
+            if (cancelled)
+                retire_failed_publication(flush, result->out_of_memory
+                    ? gles_abi::out_of_memory : gles_abi::invalid_operation);
+            return;
         }
-        if (owner == renderer_owner_ && result->succeeded() &&
-            result->frame.host_surface &&
+        if (cancelled) {
+            if (result->frame.host_surface)
+                forget_target(binding.key, true);
+            else if (auto* target = pending_target(binding.key);
+                target && gles_target_bytes(target->frame.width, target->frame.height) > gles_target_budget) {
+                // Oversized draws are serialized through immediate publication.
+                // Keep their one bounded CPU result instead of pinning EGL too.
+                target->frame = std::move(result->frame);
+                target->resident = false;
+                target->clear.reset();
+                program_renderer_->forget_target(binding.key, true, true);
+            }
+        }
+        if (result->frame.host_surface &&
             result->frame.host_surface == binding.host_surface &&
             binding_live(binding) && native_target_live(binding) &&
             binding.framebuffer_texture)
@@ -404,24 +575,33 @@ void OpenGlesHle::await_program_flush(
     call.suspend_for_host([result] { return result->ready(); },
         [this, result, lease, flush, handler = std::move(handler)](
             UserlandHleCall& resumed) {
-            if (!result->succeeded() || !pending_program_target_ ||
-                pending_program_target_->binding.key != flush.key ||
-                !binding_live(pending_program_target_->binding)) {
+            const auto* current = pending_target(flush.key);
+            if (!result->succeeded() && current && current->resident && current->clear &&
+                program_renderer_ && program_renderer_->target_failed(flush.key)) {
+                collect_program_draw_errors();
+                // Retry only the transition from a failed capture to its
+                // independent clear. A failed fill must return to the caller.
+                current = pending_target(flush.key);
+                if (current && !current->resident && current->clear) {
+                    lease->consume();
+                    return await_program_flush(resumed, handler, flush.scope, flush.key);
+                }
+            }
+            if (!result->succeeded() || !current || !binding_live(current->binding)) {
                 lease->consume();
-                fail_program_flush(
-                    resumed, handler, flush, gles_abi::invalid_operation);
+                fail_program_flush(resumed, handler, flush, result->out_of_memory
+                    ? gles_abi::out_of_memory : gles_abi::invalid_operation);
                 return;
             }
             bool committed = false;
             try {
-                const auto& binding = pending_program_target_->binding;
+                const auto binding = current->binding;
                 committed =
                     result->frame.host_surface
                         ? result->frame.host_surface == binding.host_surface &&
                               native_target_live(binding)
                         : commit_render_target(
                               resumed, binding, std::move(result->frame));
-                collect_program_draw_errors();
             } catch (const std::bad_alloc&) {
                 lease->consume();
                 fail_program_flush(resumed, handler, flush, gles_abi::out_of_memory);
@@ -431,9 +611,18 @@ void OpenGlesHle::await_program_flush(
                 fail_program_flush(resumed, handler, flush, gles_abi::invalid_operation);
                 return;
             }
-            if (committed)
-                pending_program_target_.reset();
+            if (committed) {
+                if (current->binding.framebuffer_texture) {
+                    auto* texture = resources_.texture(current->binding.framebuffer_texture);
+                    if (texture && texture->levels.contains(0))
+                        texture->levels.at(0).publication_failed = false;
+                }
+                forget_target(flush.key, true);
+            }
             lease->consume();
+            collect_program_draw_errors();
+            if (committed && flush.scope == FlushScope::TextureDeletion)
+                return handler(resumed);
             if (committed)
                 // Other tasks may have consumed target capacity during the
                 // readback. The completed target is already removed above.
@@ -455,36 +644,88 @@ void OpenGlesHle::record_program_error(const ProgramIssuer& issuer, std::uint32_
         found->second.gl_error = error;
 }
 
+void OpenGlesHle::retire_failed_publication(const ProgramFlush& flush, std::uint32_t error)
+{
+    auto* pending = pending_target(flush.key);
+    record_program_error(flush.issuer, error);
+    if (!pending)
+        return;
+    const auto& binding = pending->binding;
+    if (binding_live(binding) && (!binding.host_surface || native_target_live(binding))) {
+        // A clear is independent only until the first successful draw.
+        // A failed readback of rasterized pixels must never roll back to it.
+        if (pending->clear && (!pending->resident ||
+                (program_renderer_ && program_renderer_->target_failed(flush.key)))) {
+            pending->resident = false;
+            if (program_renderer_)
+                program_renderer_->forget_target(flush.key);
+            return;
+        }
+        if (auto* texture = resources_.texture(binding.framebuffer_texture);
+            texture && texture->levels.contains(0))
+            texture->levels.at(0).publication_failed = true;
+    }
+    forget_target(flush.key);
+}
+
 void OpenGlesHle::fail_program_flush(UserlandHleCall& call,
     const UserlandHleRegistry::Handler& handler, const ProgramFlush& flush,
     std::uint32_t error)
 {
-    pending_program_target_.reset();
-    record_program_error(flush.issuer, error);
-    // An unrelated context only supplied the ordering boundary. Presentation
-    // still depends on the exact failed image, even across shared contexts.
+    const auto symbol = call.symbol();
+    retire_failed_publication(flush, error);
+    if (flush.scope == FlushScope::TextureDeletion)
+        return handler(call);
+    if (surface_access(symbol)) {
+        if (symbol.ends_with("Release"))
+            handler(call);
+        else
+            call.set_return(symbol.ends_with("Lock") || symbol.ends_with("LockPlane") ||
+                symbol.ends_with("Unlock") || symbol.ends_with("UnlockPlane") ||
+                symbol.ends_with("FlushProcessorCaches") ? 1U : 0U);
+        return;
+    }
     if (flush.scope == FlushScope::Context) {
-        const auto symbol = call.symbol();
         const auto* current = symbol.starts_with("-[EAGLContext ")
                                   ? eagl_context(call) : current_context(call);
-        bool presents_failed = symbol == "_eglSwapBuffers" &&
-                               render_target_key(call.argument(1)) == flush.key;
-        if (current && symbol == "-[EAGLContext presentRenderbuffer:]") {
-            const auto* level = framebuffer_level(
-                *current, current->presentation_framebuffer());
-            if (level) {
-                const auto surface = level->surface_id
-                    ? surface_store_->host_surface(*level->surface_id) : level->host_surface;
-                presents_failed = surface && surface->key() == flush.key;
+        const bool other = !current || current->identity != flush.issuer.identity;
+        // Never re-enter the gate on a retained clear. A replacement
+        // handler can validate its arguments and retire the old binding
+        // after committing the new storage or context removal.
+        const bool retained = pending_target(flush.key) != nullptr;
+        if (symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D" ||
+            symbol == "_gliDestroyContext" || symbol == "_eglDestroyContext")
+            return retained ? handler(call) : await_graphics_call(call, handler);
+        if (!retained) {
+            if (symbol == "_glDeleteTextures" || symbol == "_glDeleteRenderbuffers" ||
+                symbol == "_glDeleteRenderbuffersOES")
+                return await_graphics_call(call, handler);
+            if (symbol == "_glClear" && current) {
+                const auto* level = framebuffer_level(*current, current->bound_framebuffer);
+                if (level && complete_color_clear(*current, call.argument(0), level->width, level->height))
+                    return await_graphics_call(call, handler);
+            }
+            if (other && (symbol == "_glFlush" || symbol == "_glFinish" ||
+                    (symbol == "_eglSwapBuffers" && render_target_key(call.argument(1)) != flush.key)))
+                return await_graphics_call(call, handler);
+            if (other && current && symbol == "-[EAGLContext presentRenderbuffer:]") {
+                const auto* level = framebuffer_level(*current, current->presentation_framebuffer());
+                if (level) {
+                    const auto surface = level->surface_id
+                        ? surface_store_->host_surface(*level->surface_id) : level->host_surface;
+                    if (!surface || surface->key() != flush.key)
+                        return await_graphics_call(call, handler);
+                }
             }
         }
-        if (!presents_failed && (!current || current->identity != flush.issuer.identity))
-            return await_graphics_call(call, handler);
+        // No dependent GL mutation can fall through to a handler after a
+        // failed publication, including a retry from another context.
+        if (symbol.starts_with("_gl") && !symbol.starts_with("_gli")) {
+            if (other && current)
+                set_gl_error(call, error);
+            return;
+        }
     }
-    if (call.symbol() == "_glFinish" || call.symbol() == "_glFlush" ||
-        call.symbol() == "_glReadPixels" || call.symbol() == "_glDrawArrays" ||
-        call.symbol() == "_glDrawElements")
-        return;
     // Reuse the handler's EGL/GL failure ABI without resubmitting a readback.
     struct FailureScope {
         bool& value;
@@ -501,6 +742,21 @@ void OpenGlesHle::finish_async(UserlandHleCall& call, bool finish)
         context ? resolve_render_target(call, *context) : std::nullopt;
     if (!binding) {
         set_gl_error(call, gles_abi::invalid_operation);
+        return;
+    }
+    if (!finish && !pending_targets_.empty() && program_renderer_ &&
+        std::ranges::any_of(pending_targets_, &PendingProgramTarget::resident)) {
+        submit_host_work_async(call, 0, program_renderer_->flush_work(),
+            [this, key = binding->key](UserlandHleCall& resumed,
+                const std::shared_ptr<GlesWorkResult>& result) {
+                if (!result || !result->succeeded())
+                    return set_gl_error(resumed, gles_abi::invalid_operation);
+                submit_renderer_async(resumed, key, false, renderer_lifetime_,
+                    [this](UserlandHleCall& done, bool success) {
+                        if (!success)
+                            set_gl_error(done, gles_abi::invalid_operation);
+                    });
+            });
         return;
     }
     submit_renderer_async(call, binding->key, finish, renderer_lifetime_,
@@ -545,7 +801,8 @@ void OpenGlesHle::submit_host_work_async(UserlandHleCall& call, std::size_t byte
     }
     try {
         auto result = write_target
-                          ? enqueue_gles_surface_write(write_target, execute)
+                          ? enqueue_gles_surface_write(write_target, execute, {}, {},
+                                nullptr, false, true)
                           : enqueue_gles_host_work(bytes, execute);
         if (!result) {
             call.suspend_for_host(

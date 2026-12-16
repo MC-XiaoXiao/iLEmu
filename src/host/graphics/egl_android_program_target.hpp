@@ -17,7 +17,7 @@ public:
     [[nodiscard]] static bool supported(EGLDisplay display);
     EglAndroidProgramTarget(EGLDisplay display,
         std::shared_ptr<void> display_owner,
-        std::shared_ptr<GlesProgramTarget> input);
+        std::shared_ptr<GlesProgramTarget> input, AttachmentInitMode init);
     ~EglAndroidProgramTarget() override;
     GlesProgramTarget& input() const override { return *input_; }
     void acquire() override;

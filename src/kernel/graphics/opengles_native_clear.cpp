@@ -15,6 +15,59 @@
 
 namespace ilemu {
 
+bool OpenGlesHle::complete_combined_clear(const ContextState& context, std::uint32_t mask,
+    std::uint32_t width, std::uint32_t height) const
+{
+    return complete_color_clear(context, mask, width, height) &&
+        (!(mask & gles_abi::depth_buffer_bit) || context.depth_mask) &&
+        (!(mask & gles_abi::stencil_buffer_bit) || (context.stencil_mask & 255U) == 255U);
+}
+
+bool OpenGlesHle::complete_color_clear(const ContextState& context, std::uint32_t mask,
+    std::uint32_t width, std::uint32_t height) const
+{
+    using namespace gles_abi;
+    if (!width || !height ||
+        !(mask & color_buffer_bit) ||
+        (mask & ~(color_buffer_bit | depth_buffer_bit | stencil_buffer_bit)) ||
+        !std::ranges::all_of(context.color_mask, [](bool enabled) { return enabled; }))
+        return false;
+    if (!context.enabled_capabilities.contains(scissor_test))
+        return true;
+    const auto box = context.raster_box(context.scissor_box);
+    return box[0] <= 0 && box[1] <= 0 &&
+           static_cast<std::int64_t>(box[0]) + box[2] >= width &&
+           static_cast<std::int64_t>(box[1]) + box[3] >= height;
+}
+
+void OpenGlesHle::commit_full_clear(const RenderTargetBinding& binding)
+{
+    if (binding.framebuffer_texture && binding_live(binding) && native_target_live(binding))
+        resources_.texture(binding.framebuffer_texture)->levels.at(0).publication_failed = false;
+}
+
+void OpenGlesHle::defer_clear(UserlandHleCall& call, const RenderTargetBinding& binding,
+    const ContextState& context, std::uint32_t argb)
+{
+    auto* target = pending_target(binding.key);
+    if (!target)
+        target = &pending_targets_.emplace_back();
+    const auto size = binding.host_surface->descriptor();
+    target->binding = binding;
+    const auto fb = context.framebuffers.find(context.bound_framebuffer);
+    target->binding.stencil_attachment = fb != context.framebuffers.end() &&
+                                        fb->second.stencil_renderbuffer != 0;
+    target->frame.pixels.clear();
+    target->frame.width = size.width;
+    target->frame.height = size.height;
+    target->issuer = { context_handle(call), context.identity };
+    target->last_used = ++target_use_sequence_;
+    target->stamp = binding.host_surface->write_stamp();
+    target->resident = false;
+    target->clear = GlesProgramDraw::Clear { argb };
+    performance_counters().record_gles_sync(PerfGlesSync::DeferredClear);
+}
+
 struct OpenGlesHle::NativeClear {
     struct Work {
         std::shared_ptr<void> credit, lifetime;
@@ -30,6 +83,14 @@ struct OpenGlesHle::NativeClear {
         bool inverted { };
         std::uint32_t color { };
         bool filled { }, fallback_ready { };
+
+        bool full_overwrite() const
+        {
+            if (!target || source)
+                return false;
+            const auto extent = target->descriptor();
+            return rectangle == HostRectangle { 0, 0, extent.width, extent.height };
+        }
 
         bool execute(DisplayFrame& output)
         {
@@ -49,6 +110,8 @@ struct OpenGlesHle::NativeClear {
                 return true;
             }
             const auto encoder = renderer->create_command_encoder();
+            if (encoder)
+                target->begin_mutation();
             if (source) {
                 // Linear filtering at the center of each 2x2 sample block
                 // averages all four channels without fragment blending.
@@ -193,9 +256,14 @@ try {
         return set_gl_error(call, gles_abi::invalid_operation);
     auto complete = [this, work, binding, owner = pending->owner] {
         if (work->filled && owner == renderer_owner_ && binding_live(binding) &&
-            binding.framebuffer_texture)
+            binding.framebuffer_texture && native_target_live(binding)) {
             resources_.update_texture_render_target_generation(
                 binding.framebuffer_texture, 0U);
+            if (work->full_overwrite()) {
+                forget_target(binding.key);
+                commit_full_clear(binding);
+            }
+        }
         // Do not make the next private writable lookup COW solely because
         // this completed call still holds its temporary native owner.
         work->source_lifetime.reset();
@@ -239,7 +307,8 @@ try {
         if (work->target) {
             pending->previous_writer = work->target->writer();
             pending->result =
-                enqueue_gles_surface_write(work->target, std::move(execute));
+                enqueue_gles_surface_write(work->target, std::move(execute),
+                    {}, {}, nullptr, work->full_overwrite(), true);
         } else {
             pending->result = enqueue_gles_host_work(
                 pending->result_bytes, std::move(execute));
@@ -285,23 +354,30 @@ try {
                 }
                 auto snapshot = completed->target->snapshot_cpu(
                     PerfCpuMapReason::SoftwareFallback);
-                if (snapshot.gpu_generation > snapshot.cpu_generation)
+                if (!completed->full_overwrite() && snapshot.gpu_generation > snapshot.cpu_generation)
                     return false;
                 auto& frame = snapshot.frame;
                 const auto rectangle = completed->rectangle;
                 for (std::uint32_t row = 0; row < rectangle.height; ++row) {
-                    const auto begin = frame.pixels.begin() +
+                    const auto begin = frame.pixels.data() +
                         (static_cast<std::size_t>(rectangle.y) + row) *
-                            frame.width + rectangle.x;
+                            frame.width + static_cast<std::size_t>(rectangle.x);
                     std::fill_n(begin, rectangle.width, completed->color);
                 }
-                // The failed native write admits no successor writer.
-                // Recover its valid CPU image in this one core boundary.
-                completed->target->abandon_write(pending->result->completion(),
-                    std::move(pending->previous_writer));
-                if (!commit_render_target(resumed, pending->binding,
-                        std::move(frame)))
+                // Keep the failed ticket in place until the CPU commit.
+                // Encoder acquisition can also have restored its predecessor.
+                const auto writer = completed->target->writer();
+                if ((writer != pending->result->completion() && writer != pending->previous_writer) ||
+                    !native_target_live(pending->binding) ||
+                    !commit_render_target(resumed, pending->binding, std::move(frame)))
                     return false;
+                if (completed->full_overwrite()) {
+                    forget_target(pending->binding.key);
+                    commit_full_clear(pending->binding);
+                    if (pending->previous_writer && !pending->previous_writer->succeeded())
+                        pending->previous_writer.reset();
+                }
+                completed->target->abandon_write(writer, std::move(pending->previous_writer));
             }
             return true;
         };

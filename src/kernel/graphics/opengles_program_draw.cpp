@@ -22,48 +22,59 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
 {
     auto vertex_count = draw.vertex_count;
     // The largest possible range is 65536 (unsigned short indices).
-    boost::container::small_vector<std::uint64_t, 2> referenced;
+    auto& referenced = referenced_vertices_;
+    referenced.clear();
     if (!draw.indices.empty()) {
         if (draw.maximum_index < draw.minimum_index)
             return false;
         first = draw.minimum_index;
         vertex_count = static_cast<std::uint32_t>(draw.maximum_index) - first + 1U;
-        for (auto& index : draw.indices) {
-            if (index < first || index > draw.maximum_index)
-                return false;
-            index = static_cast<std::uint16_t>(index - first);
-        }
+        // Both freshly decoded and cached ranges have already been scanned.
+        if (first)
+            for (auto& index : draw.indices)
+                index = static_cast<std::uint16_t>(index - first);
     }
     const auto used = [&](std::uint32_t index) {
         return referenced.empty() ||
             (referenced[index / 64U] & (std::uint64_t { 1 } << (index % 64U)));
     };
-    draw.attributes.reserve(draw.state->attributes.size());
-    const auto& arrays = context.vertex_arrays().generic_arrays;
-    for (const auto& [name, location] : draw.state->attributes) {
-        static_cast<void>(name);
-        if (location >= context.current_generic_attributes.size())
-            return false;
-        auto& attribute = draw.attributes.emplace_back();
+    auto& cache = context.draw_cache;
+    if (cache.arrays != context.array_revision ||
+        cache.attribute_program != draw.program ||
+        cache.layout != draw.state->layout_revision) {
+        cache.arrays = 0;
+        cache.attributes.clear();
+        const auto& arrays = context.vertex_arrays().generic_arrays;
+        for (const auto& [name, location] : draw.state->attributes) {
+            static_cast<void>(name);
+            if (location >= context.current_generic_attributes.size())
+                return false;
+            const auto found = arrays.find(location);
+            if (found == arrays.end() || !found->second.enabled) {
+                cache.attributes.push_back({ location, {}, 0 });
+                continue;
+            }
+            const auto& array = found->second;
+            const auto component_size =
+                array.type == gles_abi::float_type || array.type == gles_abi::fixed ? 4U
+                : array.type == gles_abi::short_type || array.type == gles_abi::unsigned_short ? 2U
+                : array.type == gles_abi::byte || array.type == gles_abi::unsigned_byte ? 1U : 0U;
+            if (!component_size || !array.size || array.size > 4U)
+                return false;
+            cache.attributes.push_back({ location, array, array.size * component_size });
+        }
+        cache.attribute_program = draw.program;
+        cache.arrays = context.array_revision;
+        cache.layout = draw.state->layout_revision;
+    }
+    draw.attributes.resize(cache.attributes.size());
+    std::size_t slot = 0;
+    for (const auto& [location, array, element_size] : cache.attributes) {
+        auto& attribute = draw.attributes[slot++];
         attribute.location = location;
         attribute.value = context.current_generic_attributes[location];
-        const auto found = arrays.find(location);
-        if (found == arrays.end() || !found->second.enabled)
+        if (!array.enabled)
             continue;
-        const auto& array = found->second;
-        const auto component_size =
-            array.type == gles_abi::float_type || array.type == gles_abi::fixed
-                ? 4U
-            : array.type == gles_abi::short_type ||
-                    array.type == gles_abi::unsigned_short
-                ? 2U
-            : array.type == gles_abi::byte ||
-                    array.type == gles_abi::unsigned_byte
-                ? 1U
-                : 0U;
-        if (!component_size || !array.size || array.size > 4U)
-            return false;
-        const auto element_size = array.size * component_size;
         const auto stride = array.stride ? array.stride : element_size;
         const auto start = static_cast<std::uint64_t>(array.pointer) +
                            static_cast<std::uint64_t>(first) * stride;
@@ -151,36 +162,156 @@ void OpenGlesHle::collect_program_draw_errors()
         if (error == gles_abi::no_error)
             error = code;
     }
-    if (pending_program_target_ &&
-        program_renderer_->target_failed(pending_program_target_->binding.key))
-        pending_program_target_.reset();
+    for (std::size_t i = pending_targets_.size(); i != 0; --i) {
+        auto& target = pending_targets_[i - 1];
+        if (program_renderer_->target_failed(target.binding.key)) {
+            if (!target.resident || target.clear) {
+                // A clear can precede the failed draw or supersede it while
+                // queued. In either case only the failed capture is stale.
+                target.resident = false;
+                program_renderer_->forget_target(target.binding.key);
+            } else {
+                forget_target(target.binding.key);
+            }
+        }
+    }
 }
 
-bool OpenGlesHle::program_draw_needs_flush(const RenderTargetBinding& binding,
-    std::span<const std::uint32_t> textures) const
+OpenGlesHle::PendingProgramTarget* OpenGlesHle::pending_target(GlesRenderTargetKey key)
 {
-    if (!pending_program_target_)
-        return false;
-    const auto& pending = pending_program_target_->binding;
-    if (pending.key != binding.key || pending.host_surface != binding.host_surface ||
-        pending.inverted_vertical != binding.inverted_vertical ||
-        pending.stencil_attachment != binding.stencil_attachment)
-        return true;
-    for (const auto name : textures) {
-        if (name == 0U)
-            continue;
-        if (name == pending.framebuffer_texture)
-            return true;
-        if (!pending.backing_identifier)
-            continue;
-        if (const auto* texture = resources_.texture(name))
-            for (const auto& [level, image] : texture->levels) {
-                static_cast<void>(level);
-                if (image.surface_id == pending.backing_identifier)
-                    return true;
-            }
+    for (auto& pending : pending_targets_)
+        if (pending.binding.key == key)
+            return &pending;
+    return nullptr;
+}
+
+OpenGlesHle::PendingProgramTarget* OpenGlesHle::pending_texture(std::uint32_t name)
+{
+    if (!name || pending_targets_.empty())
+        return nullptr;
+    const auto* texture = resources_.texture(name);
+    if (!texture)
+        return nullptr;
+    for (const auto& [level, image] : texture->levels) {
+        static_cast<void>(level);
+        if (image.host_surface)
+            if (auto* pending = pending_target(image.host_surface->key()))
+                return pending;
+        if (image.surface_id)
+            for (auto& pending : pending_targets_)
+                if (pending.binding.backing_identifier == image.surface_id)
+                    return &pending;
     }
-    return false;
+    return nullptr;
+}
+
+void OpenGlesHle::forget_target(GlesRenderTargetKey key, bool committed)
+{
+    if (program_renderer_) {
+        const auto* pending = pending_target(key);
+        const bool transient = pending &&
+            gles_target_bytes(pending->frame.width, pending->frame.height) > gles_target_budget;
+        program_renderer_->forget_target(key, committed, transient);
+    }
+    std::erase_if(pending_targets_, [key](const auto& target) {
+        return target.binding.key == key;
+    });
+}
+
+OpenGlesHle::PendingProgramTarget* OpenGlesHle::eviction_candidate(
+    GlesRenderTargetKey key, std::uint32_t width, std::uint32_t height)
+{
+    auto bytes = gles_target_bytes(width, height);
+    PendingProgramTarget* oldest = nullptr;
+    std::size_t count = 1;
+    for (auto& pending : pending_targets_) {
+        if (pending.binding.key == key)
+            continue;
+        ++count;
+        bytes += gles_target_bytes(pending.frame.width, pending.frame.height);
+        if (!oldest || pending.last_used < oldest->last_used)
+            oldest = &pending;
+    }
+    if (count <= gles_target_count && bytes <= gles_target_budget)
+        return nullptr;
+    return oldest;
+}
+
+OpenGlesHle::PendingProgramTarget* OpenGlesHle::prepare_resident_samples(
+    const RenderTargetBinding& binding, const ContextState& context, GlesProgramDraw& draw)
+{
+    const auto current = [this](const PendingProgramTarget& pending) {
+        const auto& surface = pending.binding.host_surface;
+        return pending.frame.pixels.empty() && binding_live(pending.binding) &&
+               (!surface || (native_target_live(pending.binding) &&
+                   !pending.binding.backing_identifier && pending.stamp.succeeded() &&
+                   pending.stamp == surface->write_stamp()));
+    };
+    if (auto* target = pending_target(binding.key)) {
+        const auto& prior = target->binding;
+        if (!current(*target) || target->issuer.identity != context.identity ||
+            prior.host_surface != binding.host_surface ||
+            prior.inverted_vertical != binding.inverted_vertical)
+            return target;
+    }
+    for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
+        const auto name = draw.textures[unit];
+        auto* pending = pending_texture(name);
+        if (!pending)
+            continue;
+        const auto& source = pending->binding;
+        const auto& texture = *resources_.texture(name);
+        const auto base = texture.levels.find(0U);
+        // Only ordinary GL-order, level-zero images have the same sampling
+        // layout. Feedback, aliased views and mip chains use a frozen copy.
+        if (pending->issuer.identity != context.identity ||
+            unit >= gles_abi::programmable_texture_unit_count ||
+            source.key == binding.key || source.host_surface == binding.host_surface ||
+            (source.backing_identifier && source.backing_identifier == binding.backing_identifier) ||
+            !source.inverted_vertical || !current(*pending) ||
+            base == texture.levels.end() || base->second.host_surface != source.host_surface ||
+            (base->second.surface_id && surface_store_->texture_source(
+                *base->second.surface_id).client_written))
+            return pending;
+        const auto sampler = GlesSamplerState::from_parameters(texture.parameters, false);
+        if (texture.levels.size() != 1 && sampler.min_filter != gles_abi::nearest &&
+            sampler.min_filter != gles_abi::linear)
+            return pending;
+        for (const auto& previous : draw.resident_samples)
+            if (previous.key == source.key && previous.sampler != sampler)
+                return pending;
+        if (!pending->resident) {
+            // A clear can be sampled before its first draw. Initialize it
+            // in this FIFO without capturing either image through the CPU.
+            if (!pending->clear || !program_renderer_ || !draw.state)
+                return pending;
+            try {
+                GlesProgramDraw clear;
+                clear.program = draw.program;
+                clear.state = draw.state;
+                clear.clear = *pending->clear;
+                clear.stencil_attachment = source.stencil_attachment;
+                GlesRasterState raster;
+                raster.render_target_inverted_vertical = source.inverted_vertical;
+                auto frame = pending->frame;
+                frame.host_surface = source.host_surface;
+                std::size_t bytes = 0;
+                auto packet = program_renderer_->prepare_draw(frame, source.key,
+                    std::move(clear), gles_abi::triangles, raster, pending->issuer.handle,
+                    bytes, AttachmentInitMode::Clear, true, *surface_store_, renderer_);
+                if (!packet || !program_renderer_->enqueue_draw(packet))
+                    return pending;
+                pending->resident = true;
+            } catch (const std::exception&) {
+                // No work was admitted. The native fill remains valid.
+                return pending;
+            }
+        }
+        draw.resident_samples.push_back({ unit, source.key, sampler });
+        draw.textures[unit] = 0; // Omit this unit from CPU snapshots and credits.
+        pending->last_used = ++target_use_sequence_;
+    }
+    return nullptr;
 }
 
 void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
@@ -188,16 +319,21 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     GlesProgramDraw&& draw, std::uint32_t mode,
     const GlesRasterState& state, bool indexed)
 {
-    collect_program_draw_errors();
-    if (pending_program_target_)
+    if (binding.host_surface)
+        frame.host_surface = binding.host_surface;
+    auto init = AttachmentInitMode::Load;
+    if (const auto* pending = pending_target(binding.key)) {
         frame.pixels.clear();
+        init = pending->resident ? AttachmentInitMode::Continue : AttachmentInitMode::Clear;
+        if (!pending->resident)
+            draw.clear = *pending->clear;
+    }
     std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared;
     std::size_t bytes = 0;
     try {
         prepared = program_renderer_->prepare_draw(frame, binding.key, std::move(draw),
             mode, state, context_handle(call), bytes,
-            !pending_program_target_, binding.host_surface != nullptr,
-            *surface_store_);
+            init, binding.host_surface != nullptr, *surface_store_, renderer_);
     } catch (const std::bad_alloc&) {
         set_gl_error(call, gles_abi::out_of_memory);
         return;
@@ -306,7 +442,11 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
     }
     std::shared_ptr<GlesWorkResult> result;
     try {
-        result = program_renderer_->enqueue_draw(prepared);
+        if (binding.backing_identifier)
+            result = program_renderer_->enqueue_draw(prepared, binding.host_surface,
+                retain_native_target(binding), renderer_);
+        else
+            result = program_renderer_->enqueue_draw(prepared);
     } catch (const std::bad_alloc&) {
         release_admission();
         set_gl_error(call, gles_abi::out_of_memory);
@@ -329,11 +469,37 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
         return;
     }
     performance_counters().record_draw();
-    if (!pending_program_target_) {
+    if (binding.backing_identifier) {
+        release_admission();
+        const auto lease = program_wait(call);
+        lease->result = result;
+        lease->complete_core = [this, result, binding] {
+            if (result->succeeded() && binding.framebuffer_texture &&
+                binding_live(binding) && native_target_live(binding))
+                resources_.update_texture_render_target_generation(binding.framebuffer_texture, 0U);
+            collect_program_draw_errors();
+        };
+        call.suspend_for_host([result] { return result->ready(); },
+            [lease](UserlandHleCall&) { lease->consume(); }, result->sequence());
+        return;
+    }
+    auto* target = pending_target(binding.key);
+    if (!target) {
         const auto handle = context_handle(call);
-        pending_program_target_ = PendingProgramTarget { binding,
-            DisplayFrame { dimensions.width, dimensions.height, 0, { } },
-            { handle, contexts_.at(handle).identity } };
+        target = &pending_targets_.emplace_back();
+        target->binding = binding;
+        target->frame.width = dimensions.width;
+        target->frame.height = dimensions.height;
+        target->issuer = { handle, contexts_.at(handle).identity };
+        if (binding.host_surface)
+            target->stamp = binding.host_surface->write_stamp();
+    }
+    target->resident = true;
+    target->last_used = ++target_use_sequence_;
+    if (gles_target_bytes(dimensions.width, dimensions.height) > gles_target_budget) {
+        release_admission();
+        await_program_flush(call, [](UserlandHleCall&) {}, FlushScope::Context, binding.key);
+        return;
     }
     release_admission();
 }

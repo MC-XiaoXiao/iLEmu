@@ -13,7 +13,7 @@
 #include "vulkan_submission_fence.hpp"
 #if defined(__ANDROID__)
 #include "vulkan_android_program_target.hpp"
-#include <unistd.h>
+#include "program_target_fence.hpp"
 #elif defined(__linux__)
 #include "vulkan_fd_program_target.hpp"
 #endif
@@ -444,7 +444,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
-            bool inverted_vertical) override;
+            bool inverted_vertical, AttachmentInitMode init) override;
         void prepare_program_transfer();
         int submit_program_transfer(VkSemaphore wait, PerfGlesSync reason,
             HostSurface* published = nullptr);
@@ -464,7 +464,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
-            bool inverted_vertical) override;
+            bool inverted_vertical, AttachmentInitMode init) override;
         std::shared_ptr<VulkanFdSemaphore> publish_program_target(
             HostSurface& surface,
             std::shared_ptr<VulkanFdProgramAllocation> allocation,
@@ -626,6 +626,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
         struct DepthTarget {
             Image image;
+            std::shared_ptr<GlesDepthStorage::Writer> writer;
+            std::uint64_t revision {};
+            bool inverted {};
             std::uint64_t clear_generation { };
             std::uint64_t last_batch { };
             bool initialized { };
@@ -830,6 +833,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 #endif
             std::array<VkDescriptorSet, maximum_batch_draws> descriptors { };
             Buffer staging;
+            Buffer depth_transfer;
             Buffer vertex;
             Buffer uniform;
             VkDeviceSize staging_bytes_used { };
@@ -863,14 +867,21 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             const Target& target);
         void ensure_stencil_framebuffer(Target& target);
         DepthFramebuffer& ensure_depth_framebuffer(
-            Target& target, const std::shared_ptr<const void>& attachment);
+            Target& target, const std::shared_ptr<GlesDepthStorage>& attachment);
+        void transfer_depth(DepthTarget& target, const GlesDepthStorage::Snapshot* input,
+            GlesDepthStorage::Snapshot* output);
+        bool save_depth(DepthTarget& target, GlesDepthStorage& plane);
         void clear_depth(VkCommandBuffer command, DepthTarget& target,
             const GlesRasterDepth& depth, bool inverted);
         void upload(Buffer& buffer, const void* data, std::size_t size,
             VkDeviceSize offset = 0,
             PerfSurfaceKind surface = PerfSurfaceKind::Unknown) const;
-        void download(Buffer& buffer, void* destination, std::size_t size,
-            PerfSurfaceKind surface = PerfSurfaceKind::Unknown) const;
+        const std::byte* download_data(Buffer& buffer, std::size_t size,
+            PerfSurfaceKind surface) const;
+        void download(Buffer& buffer, void* destination, std::size_t size) const
+        {
+            std::memcpy(destination, download_data(buffer, size, PerfSurfaceKind::Unknown), size);
+        }
         void begin_commands();
         void submit_commands(bool wait = true,
             PerfSubmitReason reason = PerfSubmitReason::Other,
@@ -2282,6 +2293,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             }
             for (auto& slot : command_slots_) {
                 slot.staging = { };
+                slot.depth_transfer = {};
 #if defined(__ANDROID__) || defined(__linux__)
                 slot.program_targets.clear();
 #endif
@@ -2844,6 +2856,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         for (const auto& slot : command_slots_) {
             add(slot.staging.size);
+            add(slot.depth_transfer.size);
             add(slot.vertex.size);
             add(slot.uniform.size);
         }
@@ -2874,14 +2887,23 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
     VulkanGlesRenderer::DepthFramebuffer&
     VulkanGlesRenderer::ensure_depth_framebuffer(
-        Target& target, const std::shared_ptr<const void>& attachment)
+        Target& target, const std::shared_ptr<GlesDepthStorage>& attachment)
     {
         auto depth = depth_targets_.find(attachment);
         if (depth == depth_targets_.end()) {
             auto storage = std::make_shared<DepthTarget>();
             storage->image = create_image(target.image.width,
-                target.image.height, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                target.image.height, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                 false, false, depth_format_, VK_IMAGE_ASPECT_DEPTH_BIT);
+            storage->writer = std::make_shared<GlesDepthStorage::Writer>();
+            storage->writer->backend = this;
+            storage->writer->save = [this, weak = std::weak_ptr { attachment }] {
+                std::lock_guard lock { mutex_ };
+                const auto plane = weak.lock();
+                const auto found = depth_targets_.find(weak);
+                return plane && found != depth_targets_.end() && save_depth(*found->second, *plane);
+            };
             depth = depth_targets_.emplace(attachment, std::move(storage)).first;
         }
         if (target.depth_framebuffer &&
@@ -2915,6 +2937,98 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         return *target.depth_framebuffer;
     }
 
+    // Depth transfers are rare FIFO barriers (fork and renderer changes).
+    // Keep the staging allocation in the command slot until its fence retires,
+    // including submission and wait failures.
+    void VulkanGlesRenderer::transfer_depth(DepthTarget& target,
+        const GlesDepthStorage::Snapshot* input, GlesDepthStorage::Snapshot* output)
+    {
+        const auto width = target.image.width, height = target.image.height;
+        const auto count = static_cast<std::size_t>(width) * height;
+        const bool floating = depth_format_ == VK_FORMAT_D32_SFLOAT;
+        const auto bytes = count * (floating ? sizeof(float) : sizeof(std::uint16_t));
+        const auto index = [&](std::size_t pos) {
+            return target.inverted ? pos : (height - 1U - pos / width) * width + pos % width;
+        };
+        submit_commands(true, PerfSubmitReason::ResourceLifetime);
+        begin_commands();
+        auto& slot = command_slot();
+        auto& buffer = slot.depth_transfer;
+        buffer = create_buffer(bytes, input ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT :
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+            input ? VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        std::vector<std::uint16_t> narrow;
+        if (!floating)
+            narrow.resize(count);
+        if (input) {
+            if (floating) {
+                std::vector<float> values(count);
+                for (std::size_t i = 0; i < count; ++i)
+                    values[i] = input->value(index(i));
+                upload(buffer, values.data(), bytes);
+            } else {
+                for (std::size_t i = 0; i < count; ++i)
+                    narrow[i] = static_cast<std::uint16_t>(input->normalized(index(i)) >> 16U);
+                upload(buffer, narrow.data(), bytes);
+            }
+        }
+        constexpr auto layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        constexpr auto stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        constexpr auto access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        const auto transfer = input ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL :
+                                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        const auto operation = input ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+        transition_image(slot.command, target.image.image,
+            target.initialized ? layout : VK_IMAGE_LAYOUT_UNDEFINED, transfer,
+            stages, VK_PIPELINE_STAGE_TRANSFER_BIT, target.initialized ? access : 0,
+            operation, 1, VK_IMAGE_ASPECT_DEPTH_BIT);
+        VkBufferImageCopy copy {};
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        copy.imageSubresource.layerCount = 1;
+        copy.imageExtent = { width, height, 1 };
+        if (input)
+            vkCmdCopyBufferToImage(slot.command, buffer.buffer, target.image.image, transfer, 1, &copy);
+        else {
+            vkCmdCopyImageToBuffer(slot.command, target.image.image, transfer, buffer.buffer, 1, &copy);
+            auto barrier = make_vulkan_structure<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(slot.command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        }
+        transition_image(slot.command, target.image.image, transfer, layout,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, stages, operation, access, 1, VK_IMAGE_ASPECT_DEPTH_BIT);
+        submit_commands(true, PerfSubmitReason::ResourceLifetime);
+        if (output) {
+            output->floating = floating;
+            if (floating) {
+                download(buffer, output->pixels.data(), bytes);
+                if (!target.inverted)
+                    for (std::size_t i = 0; i < (height / 2U) * width; ++i)
+                        std::swap(output->pixels[i], output->pixels[index(i)]);
+            } else {
+                download(buffer, narrow.data(), bytes);
+                for (std::size_t i = 0; i < count; ++i)
+                    output->pixels[index(i)] = narrow[i] * 65537U;
+            }
+        }
+        buffer = {};
+    }
+
+    bool VulkanGlesRenderer::save_depth(DepthTarget& target, GlesDepthStorage& plane)
+    {
+        if (!target.initialized || target.revision != plane.revision)
+            return false;
+        auto image = std::make_shared<GlesDepthStorage::Snapshot>(
+            static_cast<std::size_t>(target.image.width) * target.image.height);
+        image->generation = target.clear_generation;
+        transfer_depth(target, nullptr, image.get());
+        plane.publish(std::move(image));
+        return true;
+    }
+
     void VulkanGlesRenderer::clear_depth(VkCommandBuffer command,
         DepthTarget& target, const GlesRasterDepth& depth, bool inverted)
     {
@@ -2935,13 +3049,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         if (!depth.clears)
             return;
-        for (const auto& entry : *depth.clears) {
-            if (entry.generation <= target.clear_generation)
-                continue;
-            target.clear_generation = entry.generation;
+        depth.clears->replay(target.clear_generation, [&](const auto& entry) {
             if (!entry.scissor) {
                 clear(entry.value, extent);
-                continue;
+                return;
             }
             const auto& box = *entry.scissor;
             const auto left = std::clamp<std::int64_t>(box[0], 0, width);
@@ -2951,14 +3062,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             const auto top = std::clamp<std::int64_t>(
                 static_cast<std::int64_t>(box[1]) + box[3], 0, height);
             if (right <= left || top <= bottom)
-                continue;
+                return;
             clear(entry.value,
                 { { static_cast<std::int32_t>(left),
                       static_cast<std::int32_t>(
                           inverted ? bottom : height - top) },
                     { static_cast<std::uint32_t>(right - left),
                         static_cast<std::uint32_t>(top - bottom) } });
-        }
+        });
+        target.clear_generation = depth.clears->back().generation;
     }
 
     void VulkanGlesRenderer::upload(Buffer& buffer, const void* data,
@@ -2983,7 +3095,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
     }
 
-    void VulkanGlesRenderer::download(Buffer& buffer, void* destination,
+    const std::byte* VulkanGlesRenderer::download_data(Buffer& buffer,
         std::size_t size, PerfSurfaceKind surface) const
     {
         if (size > buffer.size) {
@@ -3000,8 +3112,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             require_success(vkInvalidateMappedMemoryRanges(device_, 1, &range),
                 "vkInvalidateMappedMemoryRanges");
         }
-        std::memcpy(destination, buffer.mapped, size);
         performance_counters().record_readback(size, surface);
+        return static_cast<const std::byte*>(buffer.mapped);
     }
 
     void VulkanGlesRenderer::begin_commands()
@@ -3829,26 +3941,20 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 complete_through(submission);
                 lock.unlock();
             }
-            if (damage.x == 0 && damage.width == frame.width) {
-                // Full rows have the same packed layout in the download
-                // buffer and CPU frame; no intermediate pixel copy is needed.
-                download(transfer->download,
-                    frame.pixels.data() +
-                        static_cast<std::size_t>(damage.y) * frame.width,
-                    static_cast<std::size_t>(damage_bytes), kind);
+            // The transfer owns the mapping through this copy. Scatter
+            // narrow damage directly, without a second CPU frame.
+            const auto* source_bytes_ptr = download_data(transfer->download,
+                static_cast<std::size_t>(damage_bytes), kind);
+            auto* destination = frame.pixels.data() +
+                static_cast<std::size_t>(damage.y) * frame.width +
+                static_cast<std::uint32_t>(damage.x);
+            if (damage.width == frame.width) {
+                std::memcpy(destination, source_bytes_ptr, static_cast<std::size_t>(damage_bytes));
             } else {
-                std::vector<std::uint32_t> pixels(damage_pixels);
-                download(transfer->download, pixels.data(),
-                    static_cast<std::size_t>(damage_bytes), kind);
+                const auto row_bytes = damage.width * sizeof(std::uint32_t);
                 for (std::uint32_t row = 0; row < damage.height; ++row) {
-                    std::copy_n(pixels.data() + static_cast<std::size_t>(row) *
-                                                     damage.width,
-                        damage.width,
-                        frame.pixels.data() +
-                            static_cast<std::size_t>(
-                                static_cast<std::uint32_t>(damage.y) + row) *
-                                frame.width +
-                            static_cast<std::uint32_t>(damage.x));
+                    std::memcpy(destination + static_cast<std::size_t>(row) * frame.width,
+                        source_bytes_ptr + row * row_bytes, row_bytes);
                 }
             }
             if (stamp)
@@ -4647,7 +4753,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 #if defined(__ANDROID__)
     std::shared_ptr<GlesProgramTarget>
     VulkanGlesRenderer::capture_program_target(
-        std::shared_ptr<HostSurface> surface, bool inverted_vertical)
+        std::shared_ptr<HostSurface> surface, bool inverted_vertical, AttachmentInitMode init)
     {
         const auto descriptor = surface->descriptor();
         auto allocation = std::make_shared<VulkanProgramTargetAllocation>(
@@ -4657,6 +4763,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 return publish_program_target(
                     *surface, allocation, ready_fd, inverted_vertical);
             };
+        // A new AHB starts in foreign ownership. EGL is its first writer,
+        // so there is neither a Vulkan image to read nor a fence to import.
+        if (init == AttachmentInitMode::Clear)
+            return make_android_program_target(shared_from_this(),
+                std::move(surface), std::move(allocation), -1, std::move(publish));
         auto preparation = capture_surface_preparation(*surface);
         std::lock_guard lock { mutex_ };
         auto& target = prepare_host_surface(*surface, preparation.cpu_frame,
@@ -4679,9 +4790,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         allocation->encode(
             slot.command, target.image.image, queue_family_, inverted_vertical);
+        auto owner = shared_from_this();
         const auto fd = submit_program_transfer(
             VK_NULL_HANDLE, PerfGlesSync::TargetExport);
-        return make_android_program_target(shared_from_this(),
+        return make_android_program_target(std::move(owner),
             std::move(surface), std::move(allocation), fd, std::move(publish));
     }
 
@@ -4730,7 +4842,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         int fd { -1 };
         const auto get_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
             vkGetDeviceProcAddr(device_, "vkGetSemaphoreFdKHR"));
-        if (get_fd(device_, &info, &fd) != VK_SUCCESS) {
+        if (!get_fd || get_fd(device_, &info, &fd) != VK_SUCCESS) {
             // The transfer already happened. Complete it synchronously on
             // this exceptional path rather than hand EGL an unfenced image.
             wait_for_slot(slot);
@@ -4744,61 +4856,71 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<VulkanProgramTargetAllocation> allocation, int ready_fd,
         bool inverted_vertical)
     {
-        try {
-            std::lock_guard lock { mutex_ };
-            const auto descriptor = surface.descriptor();
-            auto& target = ensure_target(
-                surface.key(), descriptor.width, descriptor.height);
-            begin_commands();
-            snapshot_guest_target(target);
-            prepare_program_transfer();
-            auto& slot = command_slot();
-            if (slot.program_target_written == VK_NULL_HANDLE) {
-                auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
-                    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-                require_success(vkCreateSemaphore(device_, &semaphore, nullptr,
-                                    &slot.program_target_written),
-                    "create shader output fence");
-            }
-            slot.program_targets.push_back(allocation);
-            auto imported = make_vulkan_structure<VkImportSemaphoreFdInfoKHR>(
-                VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR);
-            imported.semaphore = slot.program_target_written;
-            imported.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
-            imported.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-            imported.fd = ready_fd;
-            const auto import_fd = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(
-                vkGetDeviceProcAddr(device_, "vkImportSemaphoreFdKHR"));
-            require_success(
-                import_fd(device_, &imported), "import shader output fence");
-            ready_fd = -1;
-            end_render_pass();
-            transition_image(slot.command, target.image.image, target.layout,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                VK_ACCESS_TRANSFER_WRITE_BIT);
-            target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            allocation->encode_publish(slot.command, target.image.image,
-                queue_family_, inverted_vertical);
-            record_publication(target, surface);
-            return submit_program_transfer(
-                slot.program_target_written, PerfGlesSync::TargetImport, &surface);
-        } catch (...) {
-            if (ready_fd >= 0)
-                close(ready_fd);
-            throw;
+        ProgramTargetFence incoming { ready_fd };
+        const auto import_fd = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(
+            vkGetDeviceProcAddr(device_, "vkImportSemaphoreFdKHR"));
+        if (!import_fd)
+            throw std::runtime_error { "missing Vulkan shader fence import" };
+        std::lock_guard lock { mutex_ };
+        const auto descriptor = surface.descriptor();
+        auto& target = ensure_target(
+            surface.key(), descriptor.width, descriptor.height);
+        begin_commands();
+        // Preflight allocations before consuming the fd. On import failure
+        // leave the current recording and all unrelated snapshots intact.
+        if (target.revision == std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error("Vulkan target revision exhausted");
+        guest_snapshots_.reserve(guest_snapshots_.size() + 1);
+        prepare_program_transfer();
+        auto& slot = command_slot();
+        if (slot.program_target_written == VK_NULL_HANDLE) {
+            auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
+                VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+            require_success(vkCreateSemaphore(device_, &semaphore, nullptr,
+                                &slot.program_target_written),
+                "create shader output fence");
         }
+        auto imported = make_vulkan_structure<VkImportSemaphoreFdInfoKHR>(
+            VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR);
+        imported.semaphore = slot.program_target_written;
+        imported.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+        imported.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        incoming.import_and_pin(slot.program_targets, allocation, [&](int fd) {
+            imported.fd = fd;
+            require_success(import_fd(device_, &imported), "import shader output fence");
+        });
+        snapshot_guest_target(target);
+        surface.begin_mutation();
+        end_render_pass();
+        transition_image(slot.command, target.image.image, target.layout,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT);
+        target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        allocation->encode_publish(slot.command, target.image.image,
+            queue_family_, inverted_vertical);
+        record_publication(target, surface);
+        return submit_program_transfer(
+            slot.program_target_written, PerfGlesSync::TargetImport, &surface);
     }
 #elif defined(__linux__)
     std::shared_ptr<GlesProgramTarget>
     VulkanGlesRenderer::capture_program_target(
-        std::shared_ptr<HostSurface> surface, bool inverted_vertical)
+        std::shared_ptr<HostSurface> surface, bool inverted_vertical, AttachmentInitMode init)
     {
         const auto descriptor = surface->descriptor();
         auto allocation = std::make_shared<VulkanFdProgramAllocation>(
             physical_device_, device_, descriptor.width, descriptor.height);
+        // No Vulkan use precedes the GL write to a fresh allocation.
+        if (init == AttachmentInitMode::Clear)
+            return make_fd_program_target(shared_from_this(), surface,
+                program_device_, allocation, {},
+                [this, surface, allocation, inverted_vertical](auto written) {
+                    return publish_program_target(*surface, allocation,
+                        std::move(written), inverted_vertical);
+                });
         auto ready = std::make_shared<VulkanFdSemaphore>(device_);
         auto preparation = capture_surface_preparation(*surface);
         std::lock_guard lock { mutex_ };
@@ -4848,6 +4970,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         slot.program_targets.push_back(allocation);
         slot.program_targets.push_back(written);
         slot.program_targets.push_back(ready);
+        surface.begin_mutation();
         end_render_pass();
         transition_image(slot.command, target.image.image, target.layout,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -4896,19 +5019,30 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 destination, positions, rectangle, argb, mode, global_alpha);
         }
 
-        auto destination_preparation = capture_surface_preparation(destination);
+        // A full replacement can also recover an advertised generation
+        // whose command buffer was rejected. Never load its stale shadow.
+        const bool full = rectangle == HostRectangle { 0, 0, descriptor.width, descriptor.height };
+        auto destination_preparation = full ? SurfacePreparation {}
+                                            : capture_surface_preparation(destination);
+        if (full)
+            destination_preparation.cpu_generation = destination.cpu_generation();
         try {
             {
                 std::lock_guard lock { mutex_ };
-                auto& target = prepare_host_surface(destination,
-                    destination_preparation.cpu_frame,
-                    destination_preparation.cpu_generation,
-                    destination_preparation.gpu_generation,
-                    std::move(destination_preparation.cpu_damage));
-                if (!target.valid)
+                auto& target = full
+                    ? ensure_target(destination.key(), descriptor.width, descriptor.height)
+                    : prepare_host_surface(destination, destination_preparation.cpu_frame,
+                          destination_preparation.cpu_generation, destination_preparation.gpu_generation,
+                          std::move(destination_preparation.cpu_damage));
+                if (!full && !target.valid)
                     return false;
                 begin_commands();
                 snapshot_guest_target(target);
+                if (full) {
+                    target.kind = descriptor.kind;
+                    target.cpu_generation = destination_preparation.cpu_generation;
+                    target.valid = true;
+                }
                 if (render_pass_open_ &&
                     (render_pass_target_ != destination.key() ||
                         render_pass_framebuffer_ != target.framebuffer)) {
@@ -5464,8 +5598,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         auto& source = *source_owner;
         const bool flip = rotation == HostRotation::FlipVertical;
         if (source.key() == destination.key() ||
-            (flip && (mode != HostCompositeMode::Copy || clip ||
-                         filter != HostFilter::Linear)) ||
+            (flip && (mode != HostCompositeMode::Copy || clip)) ||
             ((mode != HostCompositeMode::Copy ||
                  (rotation != HostRotation::Identity && !flip)) &&
                 filter == HostFilter::Linear)) {
@@ -5523,7 +5656,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // A fresh private target will be completely overwritten. Preparing
         // its implicit zero image would allocate and upload a redundant frame.
         const bool discard_destination = whole_resource_copy && !clip &&
-            rotation == HostRotation::Identity && mode == HostCompositeMode::Copy &&
+            (rotation == HostRotation::Identity || flip) && mode == HostCompositeMode::Copy &&
             global_alpha == 0xff && filter == HostFilter::Nearest &&
             destination_descriptor.kind == PerfSurfaceKind::GlesRenderTarget &&
             destination.gpu_generation() == 0 && destination.cpu_generation() == 1;
@@ -5552,7 +5685,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 // A 1:1 nearest copy samples exact texel centers. Keep partial
                 // copies in the color pass without switching to transfer layouts.
                 const bool draw_partial_copy =
-                    same_size && !whole_resource_copy && filter == HostFilter::Nearest;
+                    same_size && !whole_resource_copy && !flip && filter == HostFilter::Nearest;
                 if (mode != HostCompositeMode::Copy ||
                     (rotation != HostRotation::Identity && !flip) || draw_partial_copy ||
                     scissor_rectangle != destination_rectangle) {
@@ -5710,7 +5843,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                     }
 
-                    if (whole_resource_copy) {
+                    // A vertical inversion requires reversed blit offsets,
+                    // even for an exact full-size nearest copy.
+                    if (whole_resource_copy && !flip) {
                         VkImageCopy copy { };
                         copy.srcSubresource.aspectMask =
                             VK_IMAGE_ASPECT_COLOR_BIT;
@@ -5766,6 +5901,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                             filter == HostFilter::Linear ? VK_FILTER_LINEAR
                                                          : VK_FILTER_NEAREST);
+                        destination_target.valid = true;
                     }
                 }
                 record_damage(destination_target, scissor_rectangle);
@@ -5992,6 +6128,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         GlesRenderTargetKey target, std::span<const GlesRasterVertex> vertices,
         std::uint32_t mode, const GlesRasterState& state)
     {
+        if (state.depth.test && state.depth.attachment && !state.depth.attachment->synchronize(this))
+            return false;
         const auto fetches_framebuffer =
             std::ranges::any_of(state.texture_units, [](const auto& unit) {
                 return unit.enabled && unit.framebuffer_fetch;
@@ -6232,6 +6370,27 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                           ? &ensure_depth_framebuffer(
                                                 gpu_target, state.depth.attachment)
                                           : nullptr;
+            if (depth_framebuffer) {
+                auto& depth = *depth_framebuffer->depth;
+                auto& plane = *state.depth.attachment;
+                const bool flip = depth.initialized &&
+                    depth.inverted != state.render_target_inverted_vertical;
+                if (flip && depth.revision == plane.revision && !plane.snapshot &&
+                    plane.revision && !save_depth(depth, plane))
+                    return false;
+                if (!depth.initialized || flip || depth.revision != plane.revision) {
+                    depth.inverted = state.render_target_inverted_vertical;
+                    if (plane.snapshot) {
+                        transfer_depth(depth, plane.snapshot.get(), nullptr);
+                        depth.clear_generation = plane.snapshot->generation;
+                        depth.initialized = true;
+                    } else {
+                        depth.initialized = false;
+                        depth.clear_generation = 0;
+                    }
+                    depth.revision = plane.revision;
+                }
+            }
             const auto depth_framebuffer_handle =
                 depth_framebuffer ? depth_framebuffer->framebuffer : VK_NULL_HANDLE;
 
@@ -6830,6 +6989,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 commands.command, state.blend_constant.data());
             vkCmdDraw(commands.command,
                 static_cast<std::uint32_t>(expanded.size()), 1, 0, 0);
+            if (depth_framebuffer && pipeline_key.depth_write) {
+                auto& depth = *depth_framebuffer->depth;
+                depth.revision = state.depth.attachment->written(depth.writer);
+            }
             record_damage(gpu_target,
                 HostRectangle { static_cast<std::int32_t>(scissor_left),
                     static_cast<std::int32_t>(

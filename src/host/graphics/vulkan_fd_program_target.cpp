@@ -39,7 +39,7 @@ namespace {
         {
             return allocation_->export_fd();
         }
-        int export_ready_fd() const override { return ready_->export_fd(); }
+        int export_ready_fd() const override { return ready_ ? ready_->export_fd() : -1; }
         int begin_publication() override
         {
             publication_ =
@@ -67,12 +67,10 @@ std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
     vkGetPhysicalDeviceProperties(physical, &legacy);
     if (std::min(instance_version, legacy.apiVersion) < VK_API_VERSION_1_1)
         return std::nullopt;
-    VkPhysicalDeviceIDProperties id {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES
-    };
-    VkPhysicalDeviceProperties2 properties {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
-    };
+    VkPhysicalDeviceIDProperties id { };
+    id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties { };
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     properties.pNext = &id;
     vkGetPhysicalDeviceProperties2(physical, &properties);
     std::uint32_t count { };
@@ -90,25 +88,21 @@ std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
                 return std::strcmp(name, p.extensionName) == 0;
             }))
             return std::nullopt;
-    VkPhysicalDeviceExternalImageFormatInfo external {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO
-    };
+    VkPhysicalDeviceExternalImageFormatInfo external { };
+    external.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
     external.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-    VkPhysicalDeviceImageFormatInfo2 image {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2
-    };
+    VkPhysicalDeviceImageFormatInfo2 image { };
+    image.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
     image.pNext = &external;
     image.format = VK_FORMAT_R8G8B8A8_UNORM;
     image.type = VK_IMAGE_TYPE_2D;
     image.tiling = VK_IMAGE_TILING_OPTIMAL;
     image.usage = usage;
     image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-    VkExternalImageFormatProperties exported {
-        VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES
-    };
-    VkImageFormatProperties2 format {
-        VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2
-    };
+    VkExternalImageFormatProperties exported { };
+    exported.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+    VkImageFormatProperties2 format { };
+    format.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
     format.pNext = &exported;
     const auto result =
         vkGetPhysicalDeviceImageFormatProperties2(physical, &image, &format);
@@ -118,13 +112,11 @@ std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
     if (!(exported.externalMemoryProperties.externalMemoryFeatures &
             VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
         return std::nullopt;
-    VkPhysicalDeviceExternalSemaphoreInfo semaphore {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO
-    };
+    VkPhysicalDeviceExternalSemaphoreInfo semaphore { };
+    semaphore.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
     semaphore.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-    VkExternalSemaphoreProperties sync {
-        VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES
-    };
+    VkExternalSemaphoreProperties sync { };
+    sync.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
     vkGetPhysicalDeviceExternalSemaphoreProperties(physical, &semaphore, &sync);
     if (!(sync.externalSemaphoreFeatures &
             VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT))
@@ -150,11 +142,11 @@ std::optional<GlesProgramTarget::DeviceIdentity> configure_fd_program_target(
 VulkanFdSemaphore::VulkanFdSemaphore(VkDevice device)
     : device_ { device }
 {
-    VkExportSemaphoreCreateInfo external {
-        VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO
-    };
+    VkExportSemaphoreCreateInfo external { };
+    external.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
     external.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-    VkSemaphoreCreateInfo info { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkSemaphoreCreateInfo info { };
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
     info.pNext = &external;
     check(vkCreateSemaphore(device_, &info, nullptr, &semaphore_),
         "create external program semaphore");
@@ -165,9 +157,8 @@ VulkanFdSemaphore::~VulkanFdSemaphore()
 }
 int VulkanFdSemaphore::export_fd() const
 {
-    VkSemaphoreGetFdInfoKHR info {
-        VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR
-    };
+    VkSemaphoreGetFdInfoKHR info { };
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
     info.semaphore = semaphore_;
     info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
     int fd;
@@ -182,11 +173,11 @@ VulkanFdProgramAllocation::VulkanFdProgramAllocation(VkPhysicalDevice physical,
     , extent_ { width, height }
 {
     try {
-        VkExternalMemoryImageCreateInfo external {
-            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO
-        };
+        VkExternalMemoryImageCreateInfo external { };
+        external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
         external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-        VkImageCreateInfo image { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        VkImageCreateInfo image { };
+        image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         image.pNext = &external;
         image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         image.imageType = VK_IMAGE_TYPE_2D;
@@ -212,16 +203,15 @@ VulkanFdProgramAllocation::VulkanFdProgramAllocation(VkPhysicalDevice physical,
             throw std::runtime_error {
                 "external program image has no device-local memory"
             };
-        VkExportMemoryAllocateInfo exported {
-            VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO
-        };
+        VkExportMemoryAllocateInfo exported { };
+        exported.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
         exported.handleTypes = external.handleTypes;
-        VkMemoryDedicatedAllocateInfo dedicated {
-            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO
-        };
+        VkMemoryDedicatedAllocateInfo dedicated { };
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
         dedicated.pNext = &exported;
         dedicated.image = image_;
-        VkMemoryAllocateInfo memory { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        VkMemoryAllocateInfo memory { };
+        memory.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         memory.pNext = &dedicated;
         memory.allocationSize = size_ = requirements.size;
         memory.memoryTypeIndex = type;
@@ -244,7 +234,8 @@ void VulkanFdProgramAllocation::destroy()
 VulkanFdProgramAllocation::~VulkanFdProgramAllocation() { destroy(); }
 int VulkanFdProgramAllocation::export_fd() const
 {
-    VkMemoryGetFdInfoKHR info { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
+    VkMemoryGetFdInfoKHR info { };
+    info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
     info.memory = memory_;
     info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     int fd;

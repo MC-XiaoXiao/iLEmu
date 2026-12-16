@@ -40,6 +40,11 @@ public:
         std::vector<float> values;
         std::size_t value_count { };
         std::optional<std::int32_t> integer;
+        std::vector<std::int32_t> integers;
+        std::uint32_t integer_components { };
+        std::uint32_t type {}, length { 1 };
+        bool array {};
+        [[nodiscard]] bool boolean() const { return type >= 0x8b56 && type <= 0x8b59; }
     };
 
     struct ActiveVariable {
@@ -78,6 +83,7 @@ public:
         }
         using Samplers = std::bitset<2 * gles_abi::programmable_texture_unit_count>;
         Samplers samplers = Samplers().set();
+        std::uint64_t layout_revision { 1 }, sampler_revision { 1 }, uniform_revision { 1 };
         void refresh_samplers();
         GlesProgramInterfaceProfile interface_profile;
         std::vector<ActiveVariable> active_attributes;
@@ -112,10 +118,15 @@ public:
         std::uint32_t program, std::string_view name) const;
     [[nodiscard]] std::int32_t uniform_location(
         std::uint32_t program, std::string_view name);
+    [[nodiscard]] std::uint32_t validate_uniform(std::uint32_t program,
+        std::int32_t location, std::size_t components, std::int32_t& count,
+        bool integer, bool matrix) const;
     [[nodiscard]] bool set_uniform(std::uint32_t program, std::int32_t location,
         std::span<const float> values);
     [[nodiscard]] bool set_uniform(
         std::uint32_t program, std::int32_t location, std::int32_t value);
+    [[nodiscard]] bool set_integers(std::uint32_t program, std::int32_t location,
+        std::span<const std::int32_t> values, std::uint32_t components);
     [[nodiscard]] const Uniform* uniform(
         std::uint32_t program, std::string_view name) const;
     [[nodiscard]] std::string_view shader_source(

@@ -68,14 +68,17 @@ bool OpenGlesHle::prepare_pixmap_surface(
     const auto symbol = call.symbol();
     if (symbol != "_glClear" && symbol != "_glDrawArrays" &&
         symbol != "_glDrawElements" && symbol != "_glReadPixels" &&
-        symbol != "_glFinish" && symbol != "_glFlush")
+        !symbol.starts_with("_glCopyTex") && symbol != "_glFinish" && symbol != "_glFlush")
         return false;
     const auto* context = current_context(call);
-    if (!context || context->bound_framebuffer)
+    const bool read = symbol == "_glReadPixels" || symbol.starts_with("_glCopyTex");
+    if (!context || (read ? context->read_framebuffer : context->bound_framebuffer))
         return false;
-    auto* state = current_pixmap_surface(call);
-    if (!state)
+    const auto id = read ? thread(call).read_surface : thread(call).draw_surface;
+    const auto found = surfaces_.find(id);
+    if (found == surfaces_.end() || !found->second.backing_identifier)
         return false;
+    auto* state = &found->second;
     const auto surface =
         surface_store_->host_surface(*state->backing_identifier);
     if (!surface)
@@ -87,7 +90,7 @@ bool OpenGlesHle::prepare_pixmap_surface(
         state->backing_cpu_generation = cpu_generation;
         return false;
     }
-    reload_surface_async(call, thread(call).draw_surface,
+    reload_surface_async(call, id,
         [this, handler = handler.retain()](UserlandHleCall& resumed, bool succeeded) {
             if (succeeded)
                 await_graphics_call(resumed, handler);
@@ -151,14 +154,14 @@ try {
                     completed(resumed, false);
                     return;
                 }
-                auto& state = *binding.pixmap_surface;
+                auto& pixmap = *binding.pixmap_surface;
                 const auto descriptor = binding.host_surface->descriptor();
-                state.resize(descriptor.width, descriptor.height);
-                state.pixels = std::move(*pixels);
-                state.backing_cpu_generation =
+                pixmap.resize(descriptor.width, descriptor.height);
+                pixmap.pixels = std::move(*pixels);
+                pixmap.backing_cpu_generation =
                     binding.host_surface->cpu_generation();
-                state.refreshed_textures.clear();
-                state.dirty = false;
+                pixmap.refreshed_textures.clear();
+                pixmap.dirty = false;
                 submit_host_work_async(
                     resumed, 0,
                     [renderer = renderer_, key = binding.key, lifetime](

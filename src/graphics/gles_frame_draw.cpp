@@ -83,6 +83,10 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
                             : frame.pixels.size();
     add(sizeof(std::uint32_t), pixels);
     add(sizeof(GlesRasterVertex), vertices.capacity());
+    if (raster.depth.attachment)
+        add(1, raster.depth.attachment->snapshot_bytes.load());
+    if (raster.depth.clears)
+        add(1, raster.depth.clears->bytes());
     const auto names = textures(raster);
     const bool has_textures = raster.resources &&
         std::ranges::any_of(names, [](auto name) { return name != 0; });

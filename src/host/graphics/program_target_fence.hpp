@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 
+#include <memory>
+#include <vector>
 #include <optional>
 #include <stdexcept>
 #include <unistd.h>
@@ -31,6 +33,18 @@ public:
         const auto fd = get();
         fd_ = -1;
         return fd;
+    }
+
+    // Vulkan owns a sync fd only on successful import. Preallocate the
+    // slot pin first so a throwing import leaves no retained allocation.
+    template <typename Pin, typename Allocation, typename Import>
+    void import_and_pin(std::vector<std::shared_ptr<Pin>>& pins,
+        const std::shared_ptr<Allocation>& allocation, Import&& import_fd)
+    {
+        pins.reserve(pins.size() + 1);
+        import_fd(get());
+        static_cast<void>(take());
+        pins.push_back(allocation);
     }
 
     template <typename Publish> void publish(int fd, Publish&& transfer)

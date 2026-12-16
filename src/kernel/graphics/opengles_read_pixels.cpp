@@ -81,29 +81,52 @@ try {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
-    if (context->read_framebuffer &&
-        !framebuffer_level(*context, context->read_framebuffer))
-        return set_gl_error(call, gles_abi::invalid_framebuffer_operation);
-    if (context->framebuffer_samples(context->read_framebuffer))
-        return set_gl_error(call, gles_abi::invalid_operation);
-    const auto binding = resolve_render_target(
-        call, *context, false, context->read_framebuffer);
-    if (!binding) {
-        set_gl_error(call, gles_abi::invalid_operation);
+    const auto binding = resolve_read_target(call, *context);
+    if (!binding)
         return;
+    capture_read_frame(call, *binding,
+        [this, destination](UserlandHleCall& resumed, const DisplayFrame& frame, bool inverted) {
+            write_read_pixels(resumed, frame, inverted, *destination);
+        });
+} catch (const std::bad_alloc&) {
+    set_gl_error(call, gles_abi::out_of_memory);
+}
+
+std::optional<OpenGlesHle::RenderTargetBinding> OpenGlesHle::resolve_read_target(
+    UserlandHleCall& call, ContextState& context)
+{
+    if (context.read_framebuffer) {
+        const auto* level = framebuffer_level(context, context.read_framebuffer);
+        if (!level) {
+            set_gl_error(call, gles_abi::invalid_framebuffer_operation);
+            return {};
+        }
+        if (level->publication_failed || context.framebuffer_samples(context.read_framebuffer)) {
+            set_gl_error(call, gles_abi::invalid_operation);
+            return {};
+        }
     }
-    const auto display_source = binding->kind == RenderTargetKind::Display &&
-                                !binding->display_surface &&
-                                !binding->pixmap_surface;
+    auto binding = resolve_render_target(call, context, false, context.read_framebuffer, true);
+    if (!binding)
+        set_gl_error(call, gles_abi::invalid_operation);
+    return binding;
+}
+
+void OpenGlesHle::capture_read_frame(UserlandHleCall& call,
+    const RenderTargetBinding& binding, ReadFrame completed)
+try {
+    const auto display_source = binding.kind == RenderTargetKind::Display &&
+                                !binding.display_surface &&
+                                !binding.pixmap_surface;
     auto frame = display_source && display_
                      ? std::optional { display_->capture_frame() }
-                     : render_target(call, *binding);
+                     : render_target(call, binding);
     if (!frame) {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
     const auto surface =
-        binding->host_surface ? binding->host_surface : frame->host_surface;
+        binding.host_surface ? binding.host_surface : frame->host_surface;
     auto pixels = static_cast<std::uint64_t>(frame->width) * frame->height;
     if (surface) {
         const auto descriptor = surface->descriptor();
@@ -119,63 +142,32 @@ try {
     DisplayFrame snapshot { frame->width, frame->height, 0, { } };
     if (!surface)
         snapshot.pixels = std::move(frame->pixels);
-    auto result = enqueue_gles_host_work(bytes,
-        [renderer = renderer_, surface,
-            source_lease = std::move(frame->presentation_lease),
-            synchronize_target = !binding->host_surface, key = binding->key,
+    submit_host_work_async(call, bytes,
+        [renderer = renderer_, surface, source_lease = std::move(frame->presentation_lease),
+            synchronize_target = !binding.host_surface, key = binding.key,
             frame = std::move(snapshot)](DisplayFrame& output) mutable {
             static_cast<void>(source_lease);
             if (surface) {
                 if (!renderer->read_surface(*surface, output))
                     return false;
-                // Preserve snapshot()+synchronize order without a core wait.
-                return !synchronize_target ||
-                       renderer->synchronize(output, key);
+                return !synchronize_target || renderer->synchronize(output, key);
             }
             output = std::move(frame);
             return renderer->synchronize(output, key);
-        });
-    if (!result) {
-        call.suspend_for_host([bytes] { return gles_host_work_capacity(bytes); },
-            [this, destination](UserlandHleCall& resumed) {
-                await_graphics_call(
-                    resumed, [this, destination](UserlandHleCall& ready) {
-                        read_pixels(ready, destination);
-                    });
-            });
-        return;
-    }
-    if (surface)
-        surface->record_read(result->completion());
-    auto lease = std::make_shared<SyncLease>();
-    lease->owner = call.cpu().processor_id();
-    lease->result = result;
-    sync_lease_ = lease;
-    call.suspend_for_host([result] { return result->ready(); },
-        [this, result, lease, inverted = binding->inverted_vertical,
-            destination, backing = binding->backing_identifier,
-            key = binding->key](UserlandHleCall& resumed) {
+        },
+        [this, binding, completed = std::move(completed)](UserlandHleCall& resumed,
+            const std::shared_ptr<GlesWorkResult>& result) {
+            if (!result || !result->succeeded() || !binding_live(binding) ||
+                (binding.host_surface && !native_target_live(binding)))
+                return set_gl_error(resumed, gles_abi::invalid_operation);
             try {
-                const auto current =
-                    backing ? surface_store_->find(*backing) : std::nullopt;
-                const bool live =
-                    !backing ||
-                    (current && current->provenance.publication_sequence ==
-                                    key.surface);
-                if (!result->succeeded() || !live ||
-                    !destination->mapping.valid())
-                    set_gl_error(resumed, gles_abi::invalid_operation);
-                else
-                    write_read_pixels(
-                        resumed, result->frame, inverted, *destination);
+                completed(resumed, result->frame, binding.inverted_vertical);
             } catch (const std::bad_alloc&) {
                 set_gl_error(resumed, gles_abi::out_of_memory);
             } catch (...) {
                 set_gl_error(resumed, gles_abi::invalid_operation);
             }
-            lease->consume();
-        },
-        result->sequence());
+        }, {}, surface);
 } catch (const std::bad_alloc&) {
     // An accepted job retains its resources even if saving its observer fails.
     // Canceled observers are consumed at the normal core completion boundary.

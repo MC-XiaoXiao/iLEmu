@@ -2,14 +2,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#include <algorithm>
+#include <set>
+
 #include "foundation/cpu.hpp"
 #include "kernel/opengles_hle.hpp"
 
 namespace ilemu {
 bool OpenGlesHle::fork_preparation_required() const
 {
-    return (guest_ && guest_->mapping.valid()) ||
-           pending_program_target_.has_value() || program_flush_failed_ ||
+    const bool depth = std::ranges::any_of(surfaces_, [](const auto& entry) {
+        return entry.second.depth.has_value();
+    }) || std::ranges::any_of(contexts_, [](const auto& entry) {
+        return std::ranges::any_of(entry.second.sharegroup->renderbuffers,
+            [](const auto& buffer) { return buffer.second.depth.has_value(); });
+    });
+    return depth || (guest_ && guest_->mapping.valid()) ||
+           !pending_targets_.empty() || program_flush_failed_ ||
            !pending_frame_draws_.empty() ||
            (sync_lease_ && !sync_lease_->consumed);
 }
@@ -37,14 +46,37 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
                     prepare_fork(resumed, completion);
                 }, dependency->sequence());
             return;
-        } else if (pending_program_target_) {
+        } else if (!pending_targets_.empty()) {
             await_program_flush(
                 call, [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
                 }, FlushScope::Process);
             return;
-        } else
+        } else {
+            // After color publication, ask each live depth incarnation's
+            // last writer for an immutable image on the same render FIFO.
+            std::set<std::shared_ptr<GlesDepthStorage>> planes;
+            for (const auto& [name, surface] : surfaces_)
+                if (surface.depth)
+                    planes.insert(surface.depth->identity);
+            for (const auto& [handle, context] : contexts_)
+                for (const auto& [name, buffer] : context.sharegroup->renderbuffers)
+                    if (buffer.depth)
+                        planes.insert(buffer.depth->identity);
+            if (!planes.empty()) {
+                submit_host_work_async(call, 0,
+                    [planes = std::move(planes)](DisplayFrame&) {
+                        return std::ranges::all_of(planes, [](const auto& plane) {
+                            return plane->synchronize();
+                        });
+                    },
+                    [completion](UserlandHleCall& resumed, const auto& result) {
+                        completion(resumed, result && result->succeeded());
+                    });
+                return;
+            }
             prepared = true;
+        }
     } catch (...) {
         // Failed admission/observation does not release accepted GPU work.
         // Other threads' existing leases keep their original observers.

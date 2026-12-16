@@ -76,6 +76,8 @@ void OpenGlesHle::register_vertex_arrays(UserlandHleRegistry& registry)
             if (!object->second)
                 object->second.emplace();
         }
+        if (context->bound_vertex_array != name)
+            ++context->array_revision;
         context->bound_vertex_array = name;
     });
     add("_glDeleteVertexArraysOES",
@@ -94,8 +96,10 @@ void OpenGlesHle::register_vertex_arrays(UserlandHleRegistry& registry)
                     set_gl_error(call, gles_abi::invalid_value);
                     return;
                 }
-                if (context->bound_vertex_array == *name)
+                if (context->bound_vertex_array == *name) {
                     context->bound_vertex_array = 0;
+                    ++context->array_revision;
+                }
                 context->vertex_array_objects.erase(*name);
             }
         });

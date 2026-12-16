@@ -53,17 +53,24 @@ std::optional<GlesProgramTarget::DeviceIdentity> EglFdProgramTarget::supported()
             return std::nullopt;
     // GLES2 does not expose internal-format queries. EXT_memory_object
     // texture storage uses optimal tiling, matching the Vulkan allocation.
-    GLint count;
+    GLint count {};
     glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &count);
     // This renderer owns one Vulkan physical device, not a device group.
-    if (count != 1)
+    if (glGetError() != GL_NO_ERROR || count != 1)
+        return std::nullopt;
+    // Some ES2 contexts advertise FD sharing without usable UUID queries.
+    // Disable interop if we cannot positively identify the device.
+    const auto indexed = proc<PFNGLGETUNSIGNEDBYTEI_VEXTPROC>("glGetUnsignedBytei_vEXT");
+    const auto get = proc<PFNGLGETUNSIGNEDBYTEVEXTPROC>("glGetUnsignedBytevEXT");
+    if (!indexed || !get)
         return std::nullopt;
     GlesProgramTarget::DeviceIdentity device;
-    proc<PFNGLGETUNSIGNEDBYTEI_VEXTPROC>("glGetUnsignedBytei_vEXT")(
-        GL_DEVICE_UUID_EXT, 0, device.uuid.data());
-    proc<PFNGLGETUNSIGNEDBYTEVEXTPROC>("glGetUnsignedBytevEXT")(
-        GL_DRIVER_UUID_EXT, device.driver.data());
-    check("query program device UUID");
+    indexed(GL_DEVICE_UUID_EXT, 0, device.uuid.data());
+    if (glGetError() != GL_NO_ERROR)
+        return std::nullopt;
+    get(GL_DRIVER_UUID_EXT, device.driver.data());
+    if (glGetError() != GL_NO_ERROR)
+        return std::nullopt;
     return device;
 }
 EglFdProgramTarget::EglFdProgramTarget(
@@ -92,7 +99,8 @@ EglFdProgramTarget::EglFdProgramTarget(
             1, GL_RGBA8_OES, static_cast<GLsizei>(descriptor.width),
             static_cast<GLsizei>(descriptor.height), memory_, 0);
         check("bind external program image");
-        wait_for_image(texture_, input_->export_ready_fd());
+        if (const int ready = input_->export_ready_fd(); ready >= 0)
+            wait_for_image(texture_, ready);
     } catch (...) {
         proc<PFNGLDELETEMEMORYOBJECTSEXTPROC>("glDeleteMemoryObjectsEXT")(
             1, &memory_);

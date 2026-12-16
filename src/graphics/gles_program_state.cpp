@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <charconv>
 #include <limits>
 #include <utility>
 
@@ -19,6 +20,7 @@ void GlesProgramState::Program::refresh_samplers()
 {
     constexpr std::uint32_t sampler_2d = 0x8b5e, sampler_cube = 0x8b60;
     constexpr auto units = gles_abi::programmable_texture_unit_count;
+    ++sampler_revision;
     samplers.reset();
     for (const auto& active : active_uniforms) {
         // GLES2 scalar, vector and matrix types cannot sample a texture.
@@ -170,6 +172,7 @@ void GlesProgramState::refresh_draw_attributes(std::uint32_t program_name)
     auto* program_value = program(program_name);
     if (program_value == nullptr)
         return;
+    ++program_value->layout_revision;
     auto& cached = program_value->draw_attributes;
     cached = { };
     if (!program_value->linked)
@@ -207,85 +210,219 @@ std::optional<std::uint32_t> GlesProgramState::attribute(
 std::int32_t GlesProgramState::uniform_location(
     std::uint32_t program_name, std::string_view name)
 {
-    if (name.ends_with("[0]"))
-        name.remove_suffix(3U);
-    auto* program_value = program(program_name);
-    if (program_value == nullptr || !program_value->linked || name.empty())
+    auto* object = program(program_name);
+    if (!object || !object->linked || name.empty())
         return -1;
-    const auto declared = std::any_of(program_value->shaders.begin(),
-        program_value->shaders.end(), [&](std::uint32_t shader_name) {
-            const auto* value = shader(shader_name);
-            return value != nullptr &&
-                   value->source.find(name) != std::string::npos;
-        });
-    if (!declared)
-        return -1;
-    if (const auto found = program_value->uniform_locations.find(name);
-        found != program_value->uniform_locations.end()) {
-        return found->second;
+    std::uint32_t offset = 0;
+    const auto bracket = name.rfind('[');
+    const bool indexed = bracket != name.npos && name.ends_with(']');
+    if (indexed) {
+        const auto* end = name.data() + name.size() - 1;
+        const auto parsed = std::from_chars(name.data() + bracket + 1, end, offset);
+        if (parsed.ec != std::errc {} || parsed.ptr != end)
+            return -1;
+        name = name.substr(0, bracket);
     }
-    if (program_value->uniform_locations.size() >=
-        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+    const auto found = object->uniform_locations.find(name);
+    if (found != object->uniform_locations.end()) {
+        const auto& uniform = object->uniforms->at(found->second);
+        return offset < uniform.length && (!indexed || uniform.array || !uniform.type)
+            ? found->second + static_cast<std::int32_t>(offset) : -1;
+    }
+    Uniform value;
+    value.name = name;
+    if (object->native_execution || !object->active_uniforms.empty()) {
+        const auto active = std::ranges::find_if(object->active_uniforms,
+            [name](const auto& variable) {
+                std::string_view base = variable.name;
+                if (base.ends_with("[0]"))
+                    base.remove_suffix(3);
+                return base == name;
+            });
+        if (active == object->active_uniforms.end())
+            return -1;
+        value.type = active->type;
+        value.length = active->size;
+        value.array = active->size > 1 || active->name.ends_with("[0]");
+        if ((indexed && !value.array) || offset >= value.length)
+            return -1;
+    } else if (offset || !std::ranges::any_of(object->shaders, [&](auto shader_name) {
+                   const auto* source = shader(shader_name);
+                   return source && source->source.find(name) != std::string::npos;
+               })) {
         return -1;
     }
-    const auto location =
-        static_cast<std::int32_t>(program_value->uniform_locations.size());
-    auto owned_name = std::string { name };
-    program_value->uniform_locations.emplace(owned_name, location);
-    Uniform uniform;
-    uniform.name = std::move(owned_name);
-    program_value->writable_uniforms().emplace(location, std::move(uniform));
-    return location;
+    auto& uniforms = object->writable_uniforms();
+    const auto next = uniforms.empty() ? 0ULL :
+        static_cast<std::uint64_t>(uniforms.rbegin()->first) + uniforms.rbegin()->second.length;
+    if (next + value.length > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+        return -1;
+    const auto base = static_cast<std::int32_t>(next);
+    uniforms.emplace(base, std::move(value));
+    object->uniform_locations.emplace(name, base);
+    ++object->uniform_revision;
+    return base + static_cast<std::int32_t>(offset);
 }
 
-bool GlesProgramState::set_uniform(std::uint32_t program_name,
+namespace {
+    // Only base locations own storage. The reflected length reserves the
+    // remaining contiguous locations, including elements never queried.
+    auto uniform_base(const GlesProgramState::Program::Uniforms& uniforms,
+        std::int32_t location)
+    {
+        auto it = uniforms.upper_bound(location);
+        if (it == uniforms.begin())
+            return uniforms.end();
+        --it;
+        return static_cast<std::uint32_t>(location - it->first) < it->second.length
+            ? it : uniforms.end();
+    }
+
+    std::size_t uniform_width(std::uint32_t type)
+    {
+        if (type >= 0x8b5a && type <= 0x8b5c) {
+            const auto dimension = type - 0x8b58U;
+            return dimension * dimension;
+        }
+        if (type >= 0x8b50 && type <= 0x8b55)
+            return 2U + (type - 0x8b50U) % 3U;
+        if (type >= 0x8b56 && type <= 0x8b59)
+            return type - 0x8b55U;
+        return 1;
+    }
+}
+
+std::uint32_t GlesProgramState::validate_uniform(std::uint32_t name,
+    std::int32_t location, std::size_t components, std::int32_t& count,
+    bool integer, bool matrix) const
+{
+    const auto* object = program(name);
+    if (!object || !object->linked)
+        return gles_abi::invalid_operation;
+    if (count < 0 || !components)
+        return gles_abi::invalid_value;
+    if (location == -1)
+        return gles_abi::no_error;
+    const auto found = uniform_base(*object->uniforms, location);
+    if (found == object->uniforms->end())
+        return gles_abi::invalid_operation;
+    const auto& value = found->second;
+    const auto offset = static_cast<std::uint32_t>(location - found->first);
+    const auto bounded = [&] {
+        return static_cast<std::size_t>(count) <= maximum_uniform_components / components
+            ? gles_abi::no_error : gles_abi::invalid_value;
+    };
+    if (!value.type) {
+        // Legacy unreflected matrix locations describe exactly one matrix.
+        // Unreflected vectors have no declared array bound.
+        return matrix && count > 1 ? gles_abi::invalid_value : bounded();
+    }
+    const bool is_matrix = value.type >= 0x8b5a && value.type <= 0x8b5c;
+    const bool is_integer = value.type == 0x1404 ||
+        (value.type >= 0x8b53 && value.type <= 0x8b55) ||
+        value.type == 0x8b5e || value.type == 0x8b60;
+    if (components != uniform_width(value.type) || matrix != is_matrix ||
+        (!value.boolean() && integer != is_integer))
+        return gles_abi::invalid_operation;
+    if (count > 1 && !value.array && value.length == 1)
+        return gles_abi::invalid_operation;
+    count = static_cast<std::int32_t>(std::min(static_cast<std::uint32_t>(count),
+        value.length - offset));
+    return bounded();
+}
+
+bool GlesProgramState::set_uniform(std::uint32_t name,
     std::int32_t location, std::span<const float> values)
 {
-    auto* program_value = program(program_name);
-    if (program_value == nullptr || !program_value->linked)
+    auto* object = program(name);
+    if (!object || !object->linked || values.empty())
         return false;
-    const auto found = program_value->uniforms->find(location);
-    if (found == program_value->uniforms->end() ||
-        values.size() > maximum_uniform_components) {
+    const auto found = uniform_base(*object->uniforms, location);
+    if (found == object->uniforms->end())
         return false;
+    const auto& prior = found->second;
+    const auto width = uniform_width(prior.type);
+    const auto start = static_cast<std::size_t>(location - found->first) * width;
+    if (prior.type && values.size() > width * prior.length - start) {
+        if (prior.length == 1 && !prior.array)
+            return false;
+        values = values.first(width * prior.length - start);
     }
-    const auto& previous = found->second;
-    if (!previous.integer && previous.value_count == previous.values.size() &&
-        previous.values.size() >= values.size() &&
-        (values.empty() || std::memcmp(previous.values.data(), values.data(),
-            values.size_bytes()) == 0))
+    const auto end = start + values.size();
+    if (end > maximum_uniform_components)
+        return false;
+    if (prior.boolean()) {
+        std::array<std::int32_t, maximum_uniform_components> converted;
+        std::transform(values.begin(), values.end(), converted.begin(),
+            [](float v) { return v != 0.F ? 1 : 0; });
+        return set_integers(name, location, std::span { converted }.first(values.size()),
+            static_cast<std::uint32_t>(width));
+    }
+    if (!prior.integer && prior.values.size() >= end &&
+        !std::memcmp(prior.values.data() + start, values.data(), values.size_bytes()))
         return true;
-    // Float updates cannot select a sampler. Revisit reflection only if
-    // this replaces an integer (which could have selected a texture unit).
-    const bool replaced_integer = previous.integer.has_value();
-    // A partial upload preserves the remaining array elements.
-    auto& target = program_value->writable_uniforms().at(location);
-    if (target.values.size() < values.size())
-        target.values.resize(values.size());
-    std::copy(values.begin(), values.end(), target.values.begin());
+    const bool replaced_integer = prior.integer.has_value();
+    // writable_uniforms may drop the last owner of the previous map.
+    const auto base = found->first;
+    auto& target = object->writable_uniforms().at(base);
+    if (target.values.size() < end)
+        target.values.resize(end);
+    std::copy(values.begin(), values.end(), target.values.data() + start);
     target.value_count = target.values.size();
+    ++object->uniform_revision;
+    target.integers.clear();
     target.integer.reset();
-    if (replaced_integer && program_value->native_execution)
-        program_value->refresh_samplers();
+    if (replaced_integer && object->native_execution)
+        object->refresh_samplers();
     return true;
 }
 
 bool GlesProgramState::set_uniform(
-    std::uint32_t program_name, std::int32_t location, std::int32_t value)
+    std::uint32_t name, std::int32_t location, std::int32_t value)
 {
-    auto* program_value = program(program_name);
-    if (program_value == nullptr || !program_value->linked)
+    return set_integers(name, location, std::span { &value, 1U }, 1);
+}
+
+bool GlesProgramState::set_integers(std::uint32_t name, std::int32_t location,
+    std::span<const std::int32_t> values, std::uint32_t components)
+{
+    auto* object = program(name);
+    if (!object || !object->linked || !components || values.empty())
         return false;
-    const auto found = program_value->uniforms->find(location);
-    if (found == program_value->uniforms->end())
+    const auto found = uniform_base(*object->uniforms, location);
+    if (found == object->uniforms->end())
         return false;
-    if (found->second.integer == value)
+    const auto& prior = found->second;
+    const auto start = static_cast<std::size_t>(location - found->first) * components;
+    if (prior.type && values.size() > static_cast<std::size_t>(components) * prior.length - start) {
+        if (prior.length == 1 && !prior.array)
+            return false;
+        values = values.first(static_cast<std::size_t>(components) * prior.length - start);
+    }
+    const auto end = start + values.size();
+    if (end > maximum_uniform_components)
+        return false;
+    const bool boolean = prior.boolean();
+    const auto normalize = [boolean](std::int32_t v) { return boolean ? int(v != 0) : v; };
+    if (prior.integer_components == components && prior.integers.size() >= end &&
+        std::equal(values.begin(), values.end(), prior.integers.data() + start,
+            [&](auto v, auto old) { return normalize(v) == old; }))
         return true;
-    auto& target = program_value->writable_uniforms().at(location);
-    target.integer = value;
-    target.value_count = 0U;
-    if (program_value->native_execution)
-        program_value->refresh_samplers();
+    // writable_uniforms may drop the last owner of the previous map.
+    const auto base = found->first;
+    auto& target = object->writable_uniforms().at(base);
+    if (target.integer_components != components)
+        target.integers.clear();
+    target.integer_components = components;
+    if (target.integers.size() < end)
+        target.integers.resize(end);
+    std::transform(values.begin(), values.end(), target.integers.data() + start, normalize);
+    target.integer = target.integers.front();
+    target.values.clear();
+    target.value_count = 0;
+    ++object->uniform_revision;
+    if (object->native_execution)
+        object->refresh_samplers();
     return true;
 }
 

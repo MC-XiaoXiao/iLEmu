@@ -61,7 +61,9 @@ bool OpenGlesHle::prepare_texture_target(
         return false;
     const auto await_access = [&](const std::shared_ptr<HostSurface>& surface) {
         auto dependency = surface ? surface->writer() : nullptr;
-        if (dependency && dependency->ready() && !dependency->succeeded()) {
+        if (dependency && dependency->ready() && !dependency->succeeded() &&
+            !(symbol == "_glClear" && complete_color_clear(*context, call.argument(0),
+                surface->descriptor().width, surface->descriptor().height))) {
             set_gl_error(call, gles_abi::invalid_operation);
             return true;
         }
@@ -80,12 +82,15 @@ bool OpenGlesHle::prepare_texture_target(
     std::uint32_t name = 0, base_level = 0;
     const auto target = mipmap ? call.argument(0) : 0U;
     if (mipmap) {
-        if (target != gles_abi::texture_2d && target != gles_abi::texture_cube_map)
+        if (target != gles_abi::texture_2d && target != gles_abi::texture_cube_map &&
+            target != gles_abi::texture_rectangle_apple)
             return false;
         // Mipmap generation reads the active binding, independent of the FBO.
         const auto& unit = context->texture_units[context->active_texture_unit];
         const bool cube = target == gles_abi::texture_cube_map;
-        name = cube ? context->texture_cube(unit) : context->texture_2d(unit);
+        name = cube ? context->texture_cube(unit)
+            : target == gles_abi::texture_rectangle_apple ? unit.bound_texture_rectangle
+                                                         : context->texture_2d(unit);
         const auto* texture = resources_.texture(name);
         if (!texture)
             return false;
@@ -95,6 +100,10 @@ bool OpenGlesHle::prepare_texture_target(
             if (level == texture->levels.end())
                 return false;
             const auto& image = level->second;
+            if (image.publication_failed) {
+                set_gl_error(call, gles_abi::invalid_operation);
+                return true;
+            }
             if (!image.host_surface)
                 continue;
             if (await_access(image.host_surface))
@@ -127,6 +136,11 @@ bool OpenGlesHle::prepare_texture_target(
     if (level == texture->levels.end())
         return false;
     const auto& image = level->second;
+    if (image.publication_failed && !(symbol == "_glClear" &&
+            complete_color_clear(*context, call.argument(0), image.width, image.height))) {
+        set_gl_error(call, gles_abi::invalid_operation);
+        return true;
+    }
     if (!mipmap && image.surface_id)
         return await_access(surface_store_->host_surface(*image.surface_id));
     if (!image.host_surface || (!mipmap && !image.native_lifetime))
@@ -138,6 +152,13 @@ bool OpenGlesHle::prepare_texture_target(
                 [](bool enabled) { return enabled; }));
     if (!mipmap && !cpu_clear && !resources_.needs_texture_render_target(name, 0U, true))
         return false;
+    // Publish before a writable lookup can replace a shared allocation,
+    // including a clear whose canonical GPU generation is still zero.
+    if (!mipmap && pending_target(image.host_surface->key())) {
+        await_program_flush(call, handler.retain(), FlushScope::Context,
+            image.host_surface->key());
+        return true;
+    }
     const auto cpu = image.host_surface->cpu_generation();
     const auto gpu = image.host_surface->gpu_generation();
     const auto descriptor = image.host_surface->descriptor();
@@ -158,11 +179,6 @@ bool OpenGlesHle::prepare_texture_target(
     try {
         constexpr std::size_t limit = 64U * 1024U * 1024U;
         if (clone) {
-            if (pending_program_target_ &&
-                pending_program_target_->binding.host_surface == image.host_surface) {
-                await_program_flush(call, handler.retain());
-                return true;
-            }
             const auto writer = image.host_surface->writer();
             if (writer && !writer->succeeded() && await_access(image.host_surface))
                 return true;
@@ -293,7 +309,9 @@ void OpenGlesHle::await_texture_target(UserlandHleCall& call,
                 const auto& unit = context->texture_units[context->active_texture_unit];
                 attached = pending->texture ==
                     (pending->mipmap_target == gles_abi::texture_cube_map
-                            ? context->texture_cube(unit) : context->texture_2d(unit));
+                            ? context->texture_cube(unit)
+                            : pending->mipmap_target == gles_abi::texture_rectangle_apple
+                                ? unit.bound_texture_rectangle : context->texture_2d(unit));
             } else if (context) {
                 const auto framebuffer =
                     context->framebuffers.find(context->bound_framebuffer);

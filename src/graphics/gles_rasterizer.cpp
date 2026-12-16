@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +23,330 @@
 #include "graphics/gles_sampler_state.hpp"
 
 namespace ilemu {
+namespace {
+    std::atomic_size_t retained_depth_bytes {};
+}
+
+GlesDepthStorage::Snapshot::Snapshot(std::size_t count)
+{
+    if (count > budget / sizeof(std::uint32_t))
+        throw std::bad_alloc {};
+    const auto bytes = count * sizeof(std::uint32_t);
+    auto used = retained_depth_bytes.load();
+    do {
+        if (used > budget - bytes)
+            throw std::bad_alloc {};
+    } while (!retained_depth_bytes.compare_exchange_weak(used, used + bytes));
+    try {
+        pixels.resize(count);
+    } catch (...) {
+        retained_depth_bytes -= bytes;
+        throw;
+    }
+}
+
+GlesDepthStorage::Snapshot::~Snapshot()
+{
+    retained_depth_bytes -= pixels.size() * sizeof(std::uint32_t);
+}
+
+std::size_t GlesDepthStorage::Snapshot::retained_bytes()
+{
+    return retained_depth_bytes.load();
+}
+
+float GlesDepthStorage::Snapshot::value(std::size_t index) const
+{
+    return floating ? std::bit_cast<float>(pixels[index])
+                    : static_cast<float>(pixels[index] >> 8U) / 16777215.F;
+}
+
+std::uint32_t GlesDepthStorage::Snapshot::normalized(std::size_t index) const
+{
+    return floating ? static_cast<std::uint32_t>(
+        std::clamp(static_cast<double>(value(index)), 0., 1.) * 4294967295. + 0.5) : pixels[index];
+}
+
+GlesDepthStorage::GlesDepthStorage(const GlesDepthStorage& parent)
+{
+    publish(parent.snapshot);
+}
+
+bool GlesDepthStorage::synchronize(const void* reader) const
+{
+    if (snapshot || !revision)
+        return true;
+    const auto source = writer.lock();
+    return source && (source->backend == reader || source->save());
+}
+
+void GlesDepthStorage::publish(std::shared_ptr<const Snapshot> image)
+{
+    snapshot = std::move(image);
+    snapshot_bytes.store(snapshot ? snapshot->pixels.size() * sizeof(std::uint32_t) : 0U);
+}
+
+std::uint64_t GlesDepthStorage::written(const std::shared_ptr<Writer>& source)
+{
+    writer = source;
+    if (snapshot)
+        publish({});
+    // Clear-only storage uses revision zero. Never reuse a revision still
+    // cached by a different backend after a full clear.
+    static std::atomic_uint64_t next_revision { 1 };
+    revision = next_revision.fetch_add(1, std::memory_order_relaxed);
+    return revision;
+}
+
+template<class Record>
+void GlesClearHistory<Record>::DenseDepth::fill(
+    std::size_t start, std::size_t count, std::uint32_t value)
+{
+    if (upper.empty() && value > 0xffffU)
+        upper.resize(indices.size());
+    if (high.empty() && value > 0xffffffU)
+        high.resize(indices.size());
+    if (!upper.empty())
+        std::fill_n(upper.data() + start, count, static_cast<std::uint8_t>(value >> 16U));
+    if (!high.empty())
+        std::fill_n(high.data() + start, count, static_cast<std::uint8_t>(value >> 24U));
+    std::fill_n(indices.data() + start, count, static_cast<std::uint16_t>(value));
+}
+
+template<class Record>
+void GlesClearHistory<Record>::materialize(const Record& record)
+{
+    // Choose the contiguous direction at the first partial clear. Full
+    // planes have the same linear representation in either orientation.
+    const auto area = std::uint64_t { width_ } * height_;
+    bool transpose = transposed_;
+    if (!dense_ && !depth_ && record.scissor && (!runs_ || std::ranges::all_of(*runs_,
+            [area](const auto& run) { return run.first % area == 0; })))
+        transpose = (*record.scissor)[3] > (*record.scissor)[2];
+    const auto stride = transpose ? height_ : width_;
+    auto box = record.scissor.value_or(std::array { 0, 0,
+        static_cast<int>(width_), static_cast<int>(height_) });
+    if (transpose) {
+        std::swap(box[0], box[1]);
+        std::swap(box[2], box[3]);
+    }
+    const auto [x, y, w, h] = box;
+    const auto rows = [&](const auto& fill) {
+        auto start = std::uint64_t { static_cast<unsigned>(y) } * stride + static_cast<unsigned>(x);
+        if (static_cast<unsigned>(w) == stride)
+            return fill(start, start + static_cast<unsigned>(h) * stride);
+        for (int row = 0; row < h; ++row, start += stride)
+            fill(start, start + static_cast<unsigned>(w));
+    };
+    constexpr std::size_t limit = 65536;
+    const auto intervals = static_cast<unsigned>(w) == stride ? 1U : static_cast<unsigned>(h);
+    const auto nodes = runs_ ? runs_->size() : 0U;
+    if constexpr (std::is_same_v<Record, GlesStencilClear>) {
+        const auto bits = static_cast<unsigned>(std::popcount(record.mask & 255U));
+        if (dense_ || nodes + 2U * intervals * bits > limit) {
+            // Stencil has no raster writers. Fold all older bit planes into
+            // one checkpoint, keeping untouched bits masked off. Allocate
+            // before changing the published history, including after fork.
+            using Dense = std::vector<std::uint16_t>;
+            auto next = !dense_ ? std::make_shared<Dense>(static_cast<std::size_t>(area))
+                : dense_.use_count() == 1 ? dense_ : std::make_shared<Dense>(*dense_);
+            if (runs_) {
+                for (auto it = runs_->begin(); it != runs_->end(); ++it) {
+                    if (!it->second.generation)
+                        continue;
+                    const auto mask = 1U << (it->first / area);
+                    const auto bits_set = static_cast<std::uint16_t>((mask << 8U) | it->second.value);
+                    for (auto pos = it->first; pos < std::next(it)->first; ++pos)
+                        (*next)[pos % area] |= bits_set;
+                }
+            }
+            rows([&](auto begin, auto end) {
+                for (auto pos = begin; pos < end; ++pos) {
+                    auto& pixel = (*next)[pos];
+                    pixel = static_cast<std::uint16_t>((pixel & ~record.mask) |
+                        (record.mask << 8U) | (record.value & record.mask));
+                }
+            });
+            dense_ = std::move(next);
+            checkpoint_ = record.generation;
+            runs_.reset();
+            transposed_ = transpose;
+            return;
+        }
+    } else if (depth_ || nodes + 2U * intervals > limit) {
+        // Depth replay must skip pixels older than the last raster write.
+        // Store a compact per-pixel index into (generation, value) pairs.
+        auto next = !depth_ ? std::make_shared<DenseDepth>() :
+            depth_.use_count() == 1 ? depth_ : std::make_shared<DenseDepth>(*depth_);
+        if (!depth_) {
+            next->indices.resize(static_cast<std::size_t>(area));
+            next->values.emplace_back();
+            if (runs_) {
+                for (auto it = runs_->begin(); it != runs_->end(); ++it) {
+                    if (!it->second.generation)
+                        continue;
+                    const auto index = static_cast<std::uint32_t>(next->values.size());
+                    next->values.push_back(it->second);
+                    next->fill(it->first, std::next(it)->first - it->first, index);
+                }
+            }
+        }
+        // Rebuild transactionally after at most one extra table of dead
+        // records. There can never be more distinct live entries than pixels.
+        if (next->values.size() > next->indices.size() + limit) {
+            auto compact = std::make_shared<DenseDepth>();
+            compact->indices.resize(next->indices.size());
+            compact->values.emplace_back();
+            std::vector<std::uint32_t> remap(next->values.size());
+            for (std::size_t i = 0; i < next->indices.size(); ++i) {
+                const auto old = next->index(i);
+                if (old && !remap[old]) {
+                    remap[old] = static_cast<std::uint32_t>(compact->values.size());
+                    compact->values.push_back(next->values[old]);
+                }
+                compact->fill(i, 1, remap[old]);
+            }
+            next = std::move(compact);
+        }
+        const auto index = static_cast<std::uint32_t>(next->values.size());
+        next->values.push_back({ record.generation, record.value });
+        rows([&](auto begin, auto end) {
+            next->fill(begin, end - begin, index);
+        });
+        depth_ = std::move(next);
+        checkpoint_ = record.generation;
+        runs_.reset();
+        transposed_ = transpose;
+        return;
+    }
+
+    // Stage every boundary before modifying any interval. Once allocation
+    // succeeds, merging nodes and overwriting existing values cannot throw.
+    auto next = !runs_ ? std::make_shared<Runs>() :
+        runs_.use_count() == 1 ? runs_ : std::make_shared<Runs>(*runs_);
+    Runs boundaries;
+    const auto ranges = [&](const auto& fill) {
+        const auto plane = [&](unsigned bit, auto value) {
+            const auto base = area * bit;
+            rows([&](auto begin, auto end) {
+                fill(base + begin, base + end, Pixel { record.generation, value });
+            });
+        };
+        if constexpr (std::is_same_v<Record, GlesDepthClear>) {
+            plane(0, record.value);
+        } else {
+            for (unsigned bit = 0; bit < 8; ++bit)
+                if (record.mask & (1U << bit))
+                    plane(bit, record.value & (1U << bit));
+        }
+    };
+    ranges([&](auto begin, auto end, Pixel) {
+        const auto prior = next->upper_bound(end);
+        boundaries.try_emplace(end, prior == next->begin() ? Pixel {} : std::prev(prior)->second);
+        boundaries.try_emplace(begin);
+    });
+    next->merge(boundaries);
+    ranges([&](auto begin, auto end, Pixel pixel) {
+        next->at(begin) = pixel;
+        next->erase(next->upper_bound(begin), next->lower_bound(end));
+    });
+    runs_ = std::move(next);
+    transposed_ = transpose;
+}
+
+template<class Record>
+void GlesClearHistory<Record>::append(Record record)
+{
+    if (!recent_.empty() && recent_.back().scissor == record.scissor) {
+        if constexpr (std::is_same_v<Record, GlesDepthClear>) {
+            recent_.back() = record;
+            return;
+        } else if ((recent_.back().mask & ~record.mask) == 0) {
+            recent_.back() = record;
+            return;
+        }
+    }
+    if (recent_.size() == capacity) {
+        materialize(recent_.front());
+        recent_.erase(recent_.begin());
+    }
+    recent_.push_back(record);
+}
+
+template<class Record>
+void GlesClearHistory<Record>::replay(std::uint64_t after,
+    const std::function<void(const Record&)>& apply) const
+{
+    if (after >= back().generation)
+        return;
+    const auto stride = transposed_ ? height_ : width_;
+    const auto emit = [&](Record entry, auto start, auto end) {
+        const auto area = std::uint64_t { width_ } * height_;
+        for (auto pos = start; pos < end;) {
+            const auto x = pos % stride;
+            const auto left = end - pos;
+            const auto w = std::min(stride - x, left);
+            const auto h = w == stride ? left / stride : 1U;
+            auto box = std::array { static_cast<int>(x), static_cast<int>((pos % area) / stride),
+                static_cast<int>(w), static_cast<int>(h) };
+            if (transposed_) {
+                std::swap(box[0], box[1]);
+                std::swap(box[2], box[3]);
+            }
+            entry.scissor = box;
+            apply(entry);
+            pos += w * h;
+        }
+    };
+    if constexpr (std::is_same_v<Record, GlesStencilClear>) {
+        if (dense_ && after < checkpoint_) {
+            for (std::size_t begin = 0; begin < dense_->size();) {
+                const auto pixel = (*dense_)[begin];
+                auto end = begin + 1;
+                while (end < dense_->size() && (*dense_)[end] == pixel)
+                    ++end;
+                if (pixel)
+                    emit({ checkpoint_, pixel & 255U, unsigned(pixel) >> 8U, {} }, begin, end);
+                begin = end;
+            }
+        }
+    } else if (depth_ && after < checkpoint_) {
+        const auto& indices = depth_->indices;
+        for (std::size_t start = 0; start < indices.size();) {
+            const auto index = depth_->index(start);
+            auto end = start + 1;
+            while (end < indices.size() && depth_->index(end) == index)
+                ++end;
+            const auto& pixel = depth_->values[index];
+            if (pixel.generation > after)
+                emit({ pixel.generation, pixel.value, {} }, start, end);
+            start = end;
+        }
+    }
+    if (runs_ && after < front().generation - 1U) {
+        const auto area = std::uint64_t { width_ } * height_;
+        for (auto it = runs_->begin(); it != runs_->end(); ++it) {
+            if (it->second.generation <= after)
+                continue;
+            const auto next = std::next(it);
+            if (next == runs_->end())
+                break;
+            Record entry {};
+            entry.generation = it->second.generation;
+            entry.value = it->second.value;
+            if constexpr (std::is_same_v<Record, GlesStencilClear>)
+                entry.mask = 1U << (it->first / area);
+            emit(entry, it->first, next->first);
+        }
+    }
+    for (const auto& entry : recent_)
+        if (entry.generation > after)
+            apply(entry);
+}
+
+template class GlesClearHistory<GlesDepthClear>;
+template class GlesClearHistory<GlesStencilClear>;
+
 namespace {
 
     struct ScreenVertex {

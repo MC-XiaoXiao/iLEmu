@@ -655,14 +655,29 @@ void HostSurface::record_read(
     reader_ = std::move(completion);
 }
 
+bool HostSurface::WriteStamp::succeeded() const
+{
+    return !writer || writer->succeeded();
+}
+
+HostSurface::WriteStamp HostSurface::write_stamp() const
+{
+    std::lock_guard lock { mutex_ };
+    return { std::max(cpu_generation_, gpu_generation_), writer_ };
+}
+
 bool HostSurface::begin_write(
     std::shared_ptr<const GlesWorkCompletion> completion,
     std::shared_ptr<const GlesWorkCompletion>& previous,
-    const std::shared_ptr<const GlesWorkCompletion>& predecessor)
+    const std::shared_ptr<const GlesWorkCompletion>& predecessor,
+    const WriteStamp* expected, bool full_overwrite)
 {
     if (!completion || completion->sequence() == 0 || completion->ready())
         throw std::invalid_argument { "invalid surface write admission" };
     std::lock_guard lock { mutex_ };
+    if (expected && (writer_ != expected->writer || !expected->succeeded() ||
+            std::max(cpu_generation_, gpu_generation_) != expected->generation))
+        throw std::runtime_error { "stale surface publication" };
     if (predecessor && (writer_ != predecessor ||
             predecessor->sequence() >= completion->sequence() ||
             presentation_lease_count_ != 0 || (reader_ && !reader_->ready())))
@@ -671,12 +686,28 @@ bool HostSurface::begin_write(
         const auto ready = writer_->ready();
         if (!ready && !predecessor)
             return false;
-        if (ready && !writer_->succeeded())
+        if (ready && !writer_->succeeded() && !full_overwrite)
             throw std::runtime_error { "surface write dependency failed" };
     }
     previous = writer_;
+    mutation_started_ = false;
     writer_ = std::move(completion);
     return true;
+}
+
+void HostSurface::begin_mutation()
+{
+    std::lock_guard lock { mutex_ };
+    mutation_started_ = true;
+}
+
+void HostSurface::abandon_unmodified_write(
+    const std::shared_ptr<const GlesWorkCompletion>& completion,
+    std::shared_ptr<const GlesWorkCompletion> previous)
+{
+    std::lock_guard lock { mutex_ };
+    if (writer_ == completion && !mutation_started_)
+        writer_ = std::move(previous);
 }
 
 void HostSurface::abandon_write(
@@ -820,14 +851,15 @@ void HostSurface::replace_cpu_region(
     ensure_cpu_pixels_locked();
     for (std::uint32_t row = 0; row < rectangle.height; ++row) {
         std::copy_n(
-            pixels.begin() + static_cast<std::size_t>(row) * rectangle.width,
+            pixels.data() + static_cast<std::size_t>(row) * rectangle.width,
             rectangle.width,
-            cpu_frame_.pixels.begin() +
+            cpu_frame_.pixels.data() +
                 static_cast<std::size_t>(
                     static_cast<std::uint32_t>(rectangle.y) + row) *
                     descriptor_.width +
                 static_cast<std::uint32_t>(rectangle.x));
     }
+    mutation_started_ = true;
     cpu_generation_ = ++next_generation_;
     add_damage_rectangle(cpu_damage_, rectangle);
     const std::array damage { rectangle };
@@ -887,6 +919,7 @@ std::uint64_t HostSurface::mark_gpu_write(HostRectangle damage)
 std::uint64_t HostSurface::mark_gpu_write(std::span<const HostRectangle> damage)
 {
     std::lock_guard lock { mutex_ };
+    mutation_started_ = true;
     gpu_generation_ = ++next_generation_;
     record_damage_locked(gpu_generation_, damage);
     return gpu_generation_;
@@ -925,6 +958,7 @@ void HostSurface::release_presentation_lease()
 
 void HostSurface::mark_cpu_write_locked(std::optional<HostRectangle> damage)
 {
+    mutation_started_ = true;
     cpu_generation_ = ++next_generation_;
     const auto rectangle = damage.value_or(
         HostRectangle { 0, 0, descriptor_.width, descriptor_.height });

@@ -3413,7 +3413,8 @@ void append_diagnostic_process_summary(std::ostringstream& text,
 static void append_gles_sync(std::ostringstream& text, const PerformanceSnapshot& snapshot)
 {
     text << "gles-sync[flush/finish/target-export/target-import/"
-            "clean-elided/covered-elided/target-reused]:";
+            "clean-elided/covered-elided/target-reused/deferred-clear/"
+            "clear-elided-export/resident-sample/resident-publish-evict]:";
     for (std::size_t i = 0; i < snapshot.gles_sync.size(); ++i)
         text << (i ? "/" : "") << snapshot.gles_sync[i];
 }

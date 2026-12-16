@@ -146,16 +146,21 @@ static void sync_reasons()
     counters.record_submit(PerfSubmitReason::TextureHazard);
     counters.record_gles_sync(PerfGlesSync::CoveredElided);
     counters.record_gles_sync(PerfGlesSync::TargetReused);
+    counters.record_gles_sync(PerfGlesSync::DeferredClear);
+    counters.record_gles_sync(PerfGlesSync::ClearElidedExport);
+    counters.record_gles_sync(PerfGlesSync::ResidentSample);
+    counters.record_gles_sync(PerfGlesSync::ResidentPublishEvict);
     const auto window = counters.end_display_window();
     assert(window && window->submits == 6);
     assert(window->submit_reasons[static_cast<size_t>(PerfSubmitReason::GlesSync)] == 4);
     constexpr std::string_view labels =
         "gles-sync[flush/finish/target-export/target-import/"
-        "clean-elided/covered-elided/target-reused]:";
+        "clean-elided/covered-elided/target-reused/deferred-clear/"
+        "clear-elided-export/resident-sample/resident-publish-evict]:";
     assert(format_display_performance_summary(*window, "test").find(
-               std::string { labels } + "1/1/1/1/0/1/1") != std::string::npos);
+               std::string { labels } + "1/1/1/1/0/1/1/1/1/1/1") != std::string::npos);
     assert(format_performance_summary(counters.snapshot()).find(
-               std::string { labels } + "1/1/1/1/1/1/1") != std::string::npos);
+               std::string { labels } + "1/1/1/1/1/1/1/1/1/1/1") != std::string::npos);
     counters.reset(false);
     counters.record_gles_sync(PerfGlesSync::Flush);
     for (auto count : counters.snapshot().gles_sync)

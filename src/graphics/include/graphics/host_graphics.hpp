@@ -167,10 +167,22 @@ public:
     // Queue admission only: no GPU/guest work while this short lock is held.
     // A previous failed write quarantines the image. Only an exact FIFO
     // successor can be admitted while its predecessor is pending.
+    struct WriteStamp {
+        std::uint64_t generation {};
+        std::shared_ptr<const GlesWorkCompletion> writer;
+        bool operator==(const WriteStamp&) const = default;
+        [[nodiscard]] bool succeeded() const;
+    };
+    [[nodiscard]] WriteStamp write_stamp() const;
     [[nodiscard]] bool begin_write(
         std::shared_ptr<const GlesWorkCompletion> completion,
         std::shared_ptr<const GlesWorkCompletion>& previous,
-        const std::shared_ptr<const GlesWorkCompletion>& predecessor = { });
+        const std::shared_ptr<const GlesWorkCompletion>& predecessor = { },
+        const WriteStamp* expected = nullptr, bool full_overwrite = false);
+    // Set by the executing producer at the first possible canonical mutation.
+    void begin_mutation();
+    void abandon_unmodified_write(const std::shared_ptr<const GlesWorkCompletion>& completion,
+        std::shared_ptr<const GlesWorkCompletion> previous);
     void abandon_write(const std::shared_ptr<const GlesWorkCompletion>& completion,
         std::shared_ptr<const GlesWorkCompletion> previous);
     // A queued reader ignores writers admitted after its own FIFO position.
@@ -241,6 +253,7 @@ private:
     HostSurfaceDescriptor descriptor_;
     mutable std::mutex mutex_;
     DisplayFrame cpu_frame_;
+    bool mutation_started_ { };
     std::shared_ptr<const GlesWorkCompletion> writer_;
     std::shared_ptr<const GlesWorkCompletion> reader_;
     std::uint64_t next_generation_ { 1 };

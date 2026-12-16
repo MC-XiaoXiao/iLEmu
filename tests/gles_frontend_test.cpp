@@ -5,6 +5,7 @@
 #include "graphics/gles_program_renderer.hpp"
 #include "graphics/gles_renderer_owner.hpp"
 #include "graphics/surface_store.hpp"
+#include "graphics/surface_transport_abi.hpp"
 
 #include "../src/execution/native_a32/protocol.h"
 #include "../src/kernel/graphics/opengles_dispatch_hle.hpp"
@@ -64,9 +65,34 @@ struct PacketRenderer : GlesProgramRenderer {
     bool readback(DisplayFrame&, GlesRenderTargetKey) override { return false; }
     void discard_target(GlesRenderTargetKey) override { }
     std::string_view name() const override { return "packet test"; }
-    bool draw(const DisplayFrame&, GlesRenderTargetKey, const GlesProgramDraw& draw,
-        std::uint32_t, const GlesRasterState&) override
+    bool draw(const DisplayFrame& frame, GlesRenderTargetKey, const GlesProgramDraw& draw,
+        std::uint32_t, const GlesRasterState& state) override
     {
+        if (draw.stencil_clears) {
+            assert(frame.pixels.size() == 2048U * 2048U && frame.pixels.back() == 42);
+            const auto covers = [](const auto& entry) {
+                const auto [x, y, w, h] = *entry.scissor;
+                return x <= 171 && x + w > 171 && y <= 6 && y + h > 6;
+            };
+            auto depth = state.depth.attachment->snapshot->value(6 * 2048 + 171);
+            unsigned stencil = 0;
+            state.depth.clears->replay(0, [&](const auto& entry) {
+                if (covers(entry))
+                    depth = entry.value;
+            });
+            draw.stencil_clears->replay(0, [&](const auto& entry) {
+                if (covers(entry))
+                    stencil = (stencil & ~entry.mask) | (entry.value & entry.mask);
+            });
+            assert(depth == 0.75F && stencil == 0xa6);
+            return true;
+        }
+        if (state.depth.attachment) {
+            // Model eviction of a second image while the first is retained.
+            using Snapshot = GlesDepthStorage::Snapshot;
+            Snapshot spill(Snapshot::budget / sizeof(std::uint32_t));
+            assert(false);
+        }
         assert(!draw.state && draw.frozen_uniforms->at(0).integer == 3);
         assert(draw.indices.data() == indices && draw.indices.back() == 39);
         assert(draw.attributes[0].client.data() == client);
@@ -78,7 +104,7 @@ struct PacketRenderer : GlesProgramRenderer {
     static inline const std::byte* client;
 };
 
-static void wait_for_work(const std::shared_ptr<GlesWorkResult>& ticket)
+static void wait_for_work(const std::shared_ptr<GlesWorkResult>& ticket, bool success = true)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     assert(ticket);
@@ -88,7 +114,189 @@ static void wait_for_work(const std::shared_ptr<GlesWorkResult>& ticket)
         if (!ticket->ready())
             wait_gles_host_activity(generation, std::chrono::milliseconds(10));
     }
-    assert(ticket->succeeded());
+    assert(ticket->succeeded() == success);
+}
+
+static void check_compacted_clears(GlesProgramWorker& worker)
+{
+    GlesClearHistory<GlesDepthClear> depth(32, 16);
+    GlesClearHistory<GlesStencilClear> stencil(32, 16);
+    for (unsigned i = 0; i < 512; ++i) {
+        const std::array box { static_cast<int>(i % 32), static_cast<int>(i / 32), 1, 1 };
+        depth.append({ i + 1, float(i) / 512.F, box });
+        stencil.append({ i + 1, i, 1U << (i % 8), box });
+    }
+    assert(depth.size() == 32 && stencil.size() == 32);
+    unsigned count {};
+    depth.replay(256, [&](const auto& entry) {
+        const auto& box = *entry.scissor;
+        const auto index = static_cast<unsigned>(32 * box[1] + box[0]);
+        assert(index >= 256 && entry.value == float(index) / 512.F);
+        ++count;
+    });
+    assert(count == 256);
+    count = 0;
+    stencil.replay(0, [&](const auto& entry) {
+        const auto& box = *entry.scissor;
+        const auto index = static_cast<unsigned>(32 * box[1] + box[0]);
+        assert(entry.mask == (1U << (index % 8)) &&
+            (entry.value & entry.mask) == (index & entry.mask));
+        ++count;
+    });
+    assert(count == 512);
+
+    // Tall strips used to consume 32,768 sparse nodes per clear. Cross
+    // them with horizontal bands to force the dense checkpoint as well.
+    GlesClearHistory<GlesStencilClear> strips(2048, 2048);
+    for (unsigned i = 0; i < 256; ++i)
+        strips.append({ i + 1, i, 255, {{ static_cast<int>(i), 0, 1, 2048 }} });
+    assert(strips.bytes() < 512U * 1024U);
+    const auto frozen = strips;
+    for (unsigned i = 0; i < 64; ++i)
+        strips.append({ i + 257, i, 15, {{ 0, static_cast<int>(i), 2048, 1 }} });
+    const auto sample = [](const auto& history, int x, int y) {
+        unsigned value = 0;
+        history.replay(0, [&](const auto& entry) {
+            const auto [left, bottom, width, height] = *entry.scissor;
+            if (x >= left && x < left + width && y >= bottom && y < bottom + height)
+                value = (value & ~entry.mask) | (entry.mask & entry.value);
+        });
+        return value;
+    };
+    assert(strips.size() == 32 && strips.bytes() < 9U * 1024U * 1024U);
+    assert(sample(frozen, 171, 3) == 171 && sample(strips, 171, 3) == 0xa3);
+    assert(sample(strips, 171, 2047) == 171 && sample(strips, 2000, 7) == 7);
+
+    GlesClearHistory<GlesDepthClear> crossed(2048, 2048);
+    for (int x = 0; x < 256; ++x)
+        crossed.append({ static_cast<unsigned>(x + 1), 0.25F, {{ x, 0, 1, 2048 }} });
+    for (int y = 0; y < 96; ++y)
+        crossed.append({ static_cast<unsigned>(y + 257), 0.75F, {{ 0, 2 * y, 2048, 1 }} });
+    assert(crossed.size() == 32 && crossed.bytes() < 12U * 1024U * 1024U);
+    for (const auto after : { 0U, 256U }) {
+        float intersection = 1.F, untouched = 1.F;
+        crossed.replay(after, [&](const auto& entry) {
+            const auto [x, y, width, height] = *entry.scissor;
+            if (x <= 42 && x + width > 42) {
+                if (y <= 6 && y + height > 6)
+                    intersection = entry.value;
+                if (y <= 7 && y + height > 7)
+                    untouched = entry.value;
+            }
+        });
+        assert(intersection == 0.75F && untouched == (after ? 1.F : 0.25F));
+    }
+
+    // Crossing 65535 live records adds only one byte per pixel. Verify
+    // both the new index bits and the original admission limit.
+    for (int i = 0; i < 65536; ++i)
+        crossed.append({ static_cast<unsigned>(i + 353), 0.5F, {{ i % 2048, 512 + i / 2048, 1, 1 }} });
+    unsigned replayed {};
+    crossed.replay(65536, [&](const auto& entry) {
+        assert(entry.value == 0.5F);
+        ++replayed;
+    });
+    assert(replayed == 352);
+    // Retain both dense checkpoints (including the extra depth index
+    // plane), a 16 MiB depth snapshot and a real CPU Load in one credit.
+    using Snapshot = GlesDepthStorage::Snapshot;
+    {
+        GlesRasterState raster;
+        raster.depth.attachment = std::make_shared<GlesDepthStorage>();
+        raster.depth.attachment->publish(std::make_shared<Snapshot>(2048U * 2048U));
+        raster.depth.clears = std::make_shared<decltype(crossed)>(crossed);
+        GlesProgramState::Program program;
+        GlesProgramDraw draw;
+        draw.state = &program;
+        draw.stencil_clears = std::make_shared<decltype(strips)>(strips);
+        draw.attributes.emplace_back().client.resize(128);
+        const auto histories = raster.depth.clears->bytes() + draw.stencil_clears->bytes();
+        assert(histories > 16U * 1024U * 1024U);
+        std::size_t bytes {};
+        const auto packet = worker.prepare_draw(
+            { 2048, 2048, 0, std::vector<std::uint32_t>(2048U * 2048U, 42) },
+            {}, std::move(draw), 0, raster, 0, bytes, AttachmentInitMode::Load, false, SurfaceStore {});
+        assert(packet && bytes >= 32U * 1024U * 1024U + histories && bytes <= Snapshot::budget);
+        wait_for_work(worker.enqueue_input_readback(packet, shared_gles_renderer(), {}));
+        GlesResourceStore resources;
+        worker.complete_inputs(packet, resources);
+        wait_for_work(worker.enqueue_draw(packet));
+        worker.forget_target({}, true);
+    }
+    const auto baseline = Snapshot::retained_bytes();
+    GlesDepthStorage parent;
+    parent.publish(std::make_shared<Snapshot>(16));
+    GlesDepthStorage child(parent);
+    parent.publish({});
+    assert(Snapshot::retained_bytes() == baseline + 64 && child.snapshot_bytes == 64);
+    child.publish({});
+    assert(Snapshot::retained_bytes() == baseline);
+}
+
+static void check_reference_depth_fork()
+{
+    const auto renderer = shared_gles_renderer();
+    GlesRasterState state;
+    state.viewport_width = state.viewport_height = 2;
+    auto& depth = state.depth;
+    depth.attachment = std::make_shared<GlesDepthStorage>();
+    depth.test = true;
+    depth.range_near = depth.range_far = 0.25F;
+    std::array<GlesRasterVertex, 3> triangle {};
+    triangle[0].position = { -1, -1, 0, 1 };
+    triangle[1].position = { 3, -1, 0, 1 };
+    triangle[2].position = { -1, 3, 0, 1 };
+    DisplayFrame frame { 2, 2, 0, std::vector<std::uint32_t>(4) };
+    assert(renderer->draw(frame, {}, triangle, gles_abi::triangles, state));
+    assert(frame.pixels.front() && depth.attachment->synchronize());
+    const auto parent = depth.attachment;
+    assert(parent->snapshot && parent->snapshot->value(0) == 0.25F);
+    depth.attachment = std::make_shared<GlesDepthStorage>(*parent);
+    depth.range_near = depth.range_far = 0.75F;
+    std::ranges::fill(frame.pixels, 0U);
+    assert(renderer->draw(frame, {}, triangle, gles_abi::triangles, state));
+    assert(!frame.pixels.front() && !depth.attachment->snapshot && parent->snapshot);
+}
+
+static void check_uniform_snapshot_lifetime()
+{
+    GlesProgramState programs;
+    const auto name = programs.create_program();
+    auto& program = *programs.program(name);
+    program.linked = true;
+    program.writable_uniforms()[0].type = 0x1406;
+    program.writable_uniforms()[1].type = 0x1404;
+    const auto original = program.uniforms;
+    std::shared_ptr<const GlesProgramState::Program::Uniforms> snapshot;
+    std::atomic_bool ready { false };
+    constexpr int rounds = 4096;
+    std::thread worker([&] {
+        for (int i = 0; i < 2 * rounds; ++i) {
+            while (!ready.load())
+                std::this_thread::yield();
+            snapshot.reset();
+            ready.store(false);
+        }
+    });
+    const auto handoff = [&] {
+        while (ready.load())
+            std::this_thread::yield();
+        snapshot = program.uniforms;
+        ready.store(true);
+    };
+    for (int i = 1; i <= rounds; ++i) {
+        handoff();
+        assert(programs.set_uniform(name, 0, std::array { static_cast<float>(i) }));
+        handoff();
+        assert(programs.set_uniform(name, 1, i));
+    }
+    worker.join();
+    assert(original->at(0).values.empty() && !original->at(1).integer);
+    assert(program.uniforms->at(0).values.at(0) == rounds &&
+        program.uniforms->at(1).integer == rounds);
+    std::int32_t count = 2;
+    program.writable_uniforms()[0].type = 0;
+    assert(!programs.validate_uniform(name, 0, 4, count, false, false) && count == 2);
 }
 
 static void check_packet()
@@ -100,6 +308,7 @@ static void check_packet()
     auto worker = GlesProgramWorker::begin_create(init);
     wait_for_work(init->completion);
     worker->complete_initialization(std::move(init->value));
+    check_compacted_clears(*worker);
     GlesProgramState programs;
     const auto name = programs.create_program();
     auto& program = *programs.program(name);
@@ -128,13 +337,72 @@ static void check_packet()
     std::size_t bytes = 0;
     SurfaceStore surfaces;
     auto packet = worker->prepare_draw({}, {}, std::move(draw), 0, {}, 0, bytes,
-        false, false, surfaces);
+        AttachmentInitMode::Continue, false, surfaces);
     assert(packet && worker->inputs_ready(packet) && bytes && original.use_count() == 3);
     vbo[0] = std::byte { 9 };
     assert(programs.set_uniform(name, 0, 3) && original == program.uniforms);
     assert(programs.set_uniform(name, 0, 4) && original != program.uniforms);
     assert(program.samplers[4] && !program.samplers[3]);
     wait_for_work(worker->enqueue_draw(packet));
+    worker->forget_target({}, true);
+    {
+        GlesRasterState raster;
+        raster.depth.attachment = std::make_shared<GlesDepthStorage>();
+        const auto prepare_depth = [&] {
+            GlesProgramDraw probe;
+            probe.state = &program;
+            return worker->prepare_draw({}, { 7, 1 }, std::move(probe), 0, raster,
+                1, bytes, AttachmentInitMode::Clear, false, surfaces);
+        };
+        assert(prepare_depth());
+        const auto initial = bytes;
+        using Snapshot = GlesDepthStorage::Snapshot;
+        const auto baseline = Snapshot::retained_bytes();
+        raster.depth.attachment->publish(std::make_shared<Snapshot>(16));
+        const auto charged = prepare_depth();
+        assert(charged && bytes == initial + 64);
+        wait_for_work(worker->enqueue_draw(charged), false);
+        assert(worker->collect_errors().at(1) == gles_abi::out_of_memory);
+        assert(Snapshot::retained_bytes() == baseline + 64);
+        worker->forget_target({ 7, 1 });
+        worker->retire_issuer(1);
+    }
+    // A rejected admission must not create an observer for an unissued draw.
+    std::vector<std::shared_ptr<GlesWorkResult>> held;
+    while (auto ticket = enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }))
+        held.push_back(std::move(ticket));
+    for (unsigned i = 1; i <= 32; ++i) {
+        GlesProgramDraw abandoned;
+        abandoned.state = &program;
+        auto rejected = worker->prepare_draw({}, { 7, i }, std::move(abandoned),
+            0, {}, 0, bytes, AttachmentInitMode::Clear, false, surfaces);
+        assert(rejected && !worker->enqueue_draw(rejected));
+        assert(!worker->capture_count());
+    }
+    held.clear();
+    worker->retire_issuer(0);
+    const auto prepare = [&](unsigned issuer) {
+        GlesProgramDraw pending;
+        pending.state = &program;
+        return worker->prepare_draw({}, { 7, issuer }, std::move(pending),
+            0, {}, issuer, bytes, AttachmentInitMode::Clear, false, surfaces);
+    };
+    const auto stale = prepare(1);
+    assert(stale);
+    worker->retire_issuer(1);
+    for (unsigned i = 1; i <= 1024; ++i) {
+        assert(prepare(i));
+        worker->retire_issuer(i);
+        assert(!worker->issuer_count() && worker->issuer_ready(i));
+    }
+    const auto fresh = prepare(1);
+    assert(fresh && worker->issuer_count() == 1);
+    try {
+        (void)worker->enqueue_draw(stale);
+        assert(false);
+    } catch (const std::invalid_argument&) {
+    }
+    assert(!worker->issuer_boundary(1) && !worker->defer_error(1, gles_abi::invalid_enum));
     program.active_uniforms = { { "array[0]", 0x8b5e, 2 } };
     program.refresh_samplers();
     assert(program.samplers.all());
@@ -162,14 +430,15 @@ struct CopyRenderer final : GlesRenderer {
         return GlesProgramTarget::Api::ExternalMemoryFd;
     }
     std::shared_ptr<GlesProgramTarget> capture_program_target(
-        std::shared_ptr<HostSurface> surface, bool) override
+        std::shared_ptr<HostSurface> surface, bool, AttachmentInitMode) override
     {
         ++exports;
         return std::make_shared<Imported>(shared_from_this(), std::move(surface));
     }
     FlushStatus status { FlushStatus::Unknown };
     mutable std::map<HostSurfaceKey, HostNativeImage> images;
-    bool fail {};
+    bool fail {}, fail_encoder {}, fail_fill {};
+    unsigned fill_attempts {};
     struct Encoder final : CommandEncoder {
         CopyRenderer& renderer;
         explicit Encoder(CopyRenderer& owner) : renderer(owner) { }
@@ -177,6 +446,9 @@ struct CopyRenderer final : GlesRenderer {
             std::uint32_t color, HostCompositeMode, std::uint8_t) override
         {
             assert(area == (HostRectangle { 0, 0, 2, 2 }));
+            ++renderer.fill_attempts;
+            if (renderer.fail_fill)
+                return false;
             renderer.colors[target->key()].assign(4, color);
             (void)target->mark_gpu_write();
             return true;
@@ -210,7 +482,7 @@ struct CopyRenderer final : GlesRenderer {
     }
     std::unique_ptr<CommandEncoder> create_command_encoder() override
     {
-        return std::make_unique<Encoder>(*this);
+        return fail_encoder ? nullptr : std::make_unique<Encoder>(*this);
     }
     bool draw(DisplayFrame&, GlesRenderTargetKey, std::span<const GlesRasterVertex>,
         std::uint32_t, const GlesRasterState&) override { return false; }
@@ -277,6 +549,29 @@ static void check_target_clone(OpenGlesHle& hle, UserlandHleRegistry& registry,
             resume(call);
         }
     };
+    // A copy which cannot acquire an encoder leaves the canonical writer
+    // untouched. A full CPU fallback must also recover publication poison.
+    renderer->fail_encoder = true;
+    const auto destination = image.host_surface;
+    const auto before_copy = destination->write_stamp();
+    UserlandHleCall copy(registry, cpu, memory, output, 1, "_glCopyTexSubImage2D");
+    bool failed_copy = false;
+    hle.submit_host_work_async(copy, 0, [renderer](DisplayFrame&) {
+        return bool(renderer->create_command_encoder());
+    }, [&](UserlandHleCall&, const auto& result) {
+        failed_copy = result && !result->succeeded();
+    }, {}, {}, destination);
+    drain(copy, [] {});
+    assert(failed_copy && before_copy == destination->write_stamp());
+    image.publication_failed = true;
+    UserlandHleCall fallback(registry, cpu, memory, output, 1, "_glClear");
+    cpu.registers()[0] = gles_abi::color_buffer_bit;
+    const auto binding = hle.resolve_render_target(fallback, context, true);
+    assert(binding);
+    hle.write_native_async(fallback, *binding, { 0, 0, 2, 2 }, 0);
+    drain(fallback, [] {});
+    assert(!image.publication_failed && destination->work_succeeded() && !context.gl_error);
+    renderer->fail_encoder = false;
     enum class Case { Clone, Readback, Fallback, CpuWrite, GpuWrite };
     for (const auto attempt : { Case::Clone, Case::Readback, Case::Fallback,
              Case::CpuWrite, Case::GpuWrite }) {
@@ -403,24 +698,39 @@ static void check_residency()
     GlesWorkResult pending;
     pending.assign_sequence(3);
     std::shared_ptr<const GlesWorkCompletion> previous;
+    const auto before_write = b->write_stamp();
     assert(b->begin_write(pending.completion(), previous));
+    assert(!b->write_stamp().succeeded());
+    GlesWorkResult stale;
+    stale.assign_sequence(4);
+    try {
+        (void)b->begin_write(stale.completion(), previous, {}, &before_write);
+        assert(false);
+    } catch (const std::runtime_error&) { }
     assert(!reusable(second) && second.reusable_by(*renderer, *b, 2));
     pending.publish(false);
-    assert(!reusable(second));
+    assert(!b->write_stamp().succeeded() && !reusable(second));
 }
 
 // Exercise capture, draw and publication through the real worker FIFO.
 static void check_shared_draws()
 {
+    static std::atomic_uint retired;
     struct SharedRenderer final : PacketRenderer {
+        void discard_target(GlesRenderTargetKey key) override
+        {
+            images.erase(key);
+            ++retired;
+        }
         std::map<HostSurfaceKey, std::shared_ptr<GlesProgramTarget>> images;
         std::map<HostSurfaceKey, bool> stencils;
+        std::optional<HostSurfaceKey> cpu_target;
         GlesProgramTarget::Api program_target_api() const override
         {
             return GlesProgramTarget::Api::ExternalMemoryFd;
         }
         bool reuse_shared_target(const GlesRenderer& renderer,
-            const std::shared_ptr<HostSurface>& surface, bool, bool stencil) override
+            const std::shared_ptr<HostSurface>& surface, bool, bool stencil, AttachmentInitMode) override
         {
             const auto found = images.find(surface->key());
             return found != images.end() && stencils.at(surface->key()) == stencil &&
@@ -438,6 +748,10 @@ static void check_shared_draws()
         bool draw(const DisplayFrame& frame, HostSurfaceKey key,
             const GlesProgramDraw& draw, std::uint32_t, const GlesRasterState&) override
         {
+            if (draw.init == AttachmentInitMode::Clear) {
+                cpu_target = key;
+                return true;
+            }
             assert(stencils.at(key) == draw.stencil_attachment);
             assert(frame.pixels.empty());
             images.at(key)->invalidate_publication();
@@ -445,6 +759,11 @@ static void check_shared_draws()
         }
         bool readback(DisplayFrame& frame, HostSurfaceKey key) override
         {
+            if (cpu_target == key) {
+                frame.width = frame.height = 1500;
+                frame.pixels.resize(1500U * 1500U);
+                return true;
+            }
             auto& input = *images.at(key);
             frame.host_surface = input.surface();
             (void)frame.host_surface->mark_gpu_write();
@@ -473,12 +792,14 @@ static void check_shared_draws()
         DisplayFrame frame;
         frame.width = frame.height = 2;
         auto packet = worker->prepare_draw(frame, key, std::move(draw), 0,
-            {}, 0, bytes, true, true, surfaces);
+            {}, 0, bytes, AttachmentInitMode::Load, true, surfaces);
         assert(packet && !worker->inputs_ready(packet));
         wait_for_work(worker->enqueue_input_readback(packet, renderer, surface));
         worker->complete_inputs(packet, resources);
         wait_for_work(worker->enqueue_draw(packet));
         wait_for_work(worker->enqueue_readback(key, 0, renderer, surface, {}));
+        assert(worker->capture_count() == 1);
+        worker->forget_target(key, true);
     };
     const HostSurfaceDescriptor descriptor { 2, 2, 8, surface_pixel_format_bgra };
     auto a = renderer->create_surface({ 1, 1 }, descriptor);
@@ -501,6 +822,33 @@ static void check_shared_draws()
     assert(renderer->exports == 5);
     run(b, false);
     assert(renderer->exports == 6);
+    // A CPU commit must retire an oversized pin without another draw.
+    GlesProgramDraw transient;
+    transient.state = &program;
+    std::size_t bytes {};
+    const HostSurfaceKey cpu_key { 1, 3 };
+    const auto packet = worker->prepare_draw({ 1500, 1500, 0, {} }, cpu_key,
+        std::move(transient), 0, {}, 0, bytes, AttachmentInitMode::Clear, false, surfaces);
+    wait_for_work(worker->enqueue_draw(packet));
+    wait_for_work(worker->enqueue_readback(cpu_key, 1500U * 1500U * 4U, {}, {}, {}));
+    assert(!retired && worker->capture_count() == 1);
+    worker->forget_target(cpu_key, true, true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!retired.load()) {
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    assert(retired == 1);
+    // Transport-visible draws retire on the publication worker itself.
+    const auto large = renderer->create_surface({ 1, 4 },
+        { 1500, 1500, 6000, surface_pixel_format_bgra });
+    GlesProgramDraw shared;
+    shared.state = &program;
+    const auto immediate = worker->prepare_draw({ 1500, 1500, 0, {}, large },
+        large->key(), std::move(shared), 0, {}, 0, bytes, AttachmentInitMode::Clear,
+        true, surfaces, renderer);
+    wait_for_work(worker->enqueue_draw(immediate, large, large, renderer));
+    assert(retired == 2 && !worker->capture_count());
     worker.reset();
     shutdown_gles_program_worker();
     configure_gles_program_renderer_factory(nullptr);
@@ -550,7 +898,8 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
              "_glTranslatef", "_glLoadIdentity", "_glLineWidth", "_glGetError", "_glIsEnabled",
              "_glVertexAttrib2f", "_glDepthFunc",
              "_glClearColor", "_glClear", "_glDrawArrays", "_glDeleteTextures", "_glBindTexture",
-             "_glTexParameteri", "_glFlush", "_glFinish", "_glReadPixels" }) {
+             "_glTexParameteri", "_glFlush", "_glFinish", "_glReadPixels",
+             "_glTexImage2D", "_glTexSubImage2D", "_glGenerateMipmap" }) {
         const auto address = setup.callable_handler("/OpenGLES.framework/OpenGLES", name, 1);
         assert(address && memory.accessible(*address, 4, MemoryPermission::Execute));
         assert(!memory.accessible(*address, 4, MemoryPermission::Write));
@@ -737,33 +1086,46 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
     assert(work->succeeded() && renderer->flushes == 2);
 
     auto binding = OpenGlesHle::RenderTargetBinding {};
-    binding.key = { 1, 2 };
+    binding.kind = OpenGlesHle::RenderTargetKind::Framebuffer;
     binding.framebuffer_texture = first.framebuffers.at(first.bound_framebuffer).color_texture;
-    binding.backing_identifier = 17;
-    hle.pending_program_target_ = OpenGlesHle::PendingProgramTarget { binding, {} };
-    assert(!hle.program_draw_needs_flush(binding, {}));
+    binding.host_surface = hle.resources_.texture(binding.framebuffer_texture)->levels.at(0).host_surface;
+    binding.key = binding.host_surface->key();
+    binding.inverted_vertical = true;
+    auto& pending = hle.pending_targets_.emplace_back();
+    pending.binding = binding;
+    pending.issuer = { 1, first.identity };
+    pending.resident = true;
+    pending.stamp = binding.host_surface->write_stamp();
+    GlesProgramDraw probe;
+    assert(!hle.prepare_resident_samples(binding, first, probe));
+    // Stencil changes now rebind separate renderbuffer storage. They
+    // leave the same color capture usable in both directions.
     binding.stencil_attachment = true;
-    assert(hle.program_draw_needs_flush(binding, {}));
-    hle.pending_program_target_->binding = binding;
-    assert(!hle.program_draw_needs_flush(binding, {}));
+    assert(!hle.prepare_resident_samples(binding, first, probe));
+    pending.binding = binding;
     binding.stencil_attachment = false;
-    assert(hle.program_draw_needs_flush(binding, {}));
-    hle.pending_program_target_->binding = binding;
-    assert(hle.program_draw_needs_flush(binding, std::array { binding.framebuffer_texture }));
+    assert(!hle.prepare_resident_samples(binding, first, probe));
+    pending.binding = binding;
+    binding.inverted_vertical = false;
+    assert(hle.prepare_resident_samples(binding, first, probe) == &pending);
+    binding.inverted_vertical = true;
     const auto alias = hle.resources_.generate_texture();
     hle.resources_.ensure_texture(alias);
-    hle.resources_.texture(alias)->levels[0].surface_id = binding.backing_identifier;
-    assert(hle.program_draw_needs_flush(binding, std::array { alias }));
+    hle.resources_.texture(alias)->levels[0].host_surface = binding.host_surface;
+    probe.textures[0] = alias;
+    assert(hle.prepare_resident_samples(binding, first, probe) == &pending);
     ++binding.key.surface;
-    assert(hle.program_draw_needs_flush(binding, {}));
-    hle.pending_program_target_.reset();
+    assert(hle.prepare_resident_samples(binding, first, probe) == &pending);
+    probe.textures[0] = 0;
+    assert(!hle.prepare_resident_samples(binding, first, probe));
+    hle.pending_targets_.clear();
 
     // Hold the worker until a later setter has reported its error. A query
     // on the other context must neither wait nor consume either error.
-    enum class Fault { None, Draw, Import, Publish, ReturnFence };
+    enum class Fault { None, Draw, Import, Publish, ReturnFence, Cpu };
     static Fault fault;
     static std::atomic_bool proceed;
-    static unsigned publications, discards;
+    static unsigned publications, discards, cpu_size;
     struct TestRenderer final : PacketRenderer {
         std::shared_ptr<GlesProgramTarget> attachment;
         std::vector<std::uint32_t> pixels;
@@ -775,10 +1137,10 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
             std::uint32_t, const GlesRasterState&) override
         {
             proceed.wait(false);
-            assert(attachment);
+            assert(attachment || fault == Fault::Cpu);
             if (fault == Fault::Draw)
                 return false;
-            pixels.assign(4, 0xff123456U);
+            pixels.assign(fault == Fault::Cpu ? cpu_size * cpu_size : 4U, 0xff123456U);
             return true;
         }
         bool draw_shared_target(const DisplayFrame&, HostSurfaceKey,
@@ -797,6 +1159,11 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
         bool readback(DisplayFrame& frame, HostSurfaceKey) override
         {
             ++publications;
+            if (fault == Fault::Cpu) {
+                frame.width = frame.height = cpu_size;
+                frame.pixels = pixels;
+                return true;
+            }
             assert(attachment);
             if (fault == Fault::Publish)
                 return false;
@@ -836,7 +1203,7 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
             registry.park_call(issuing);
             resume();
         }
-        assert(hle.pending_program_target_);
+        assert(!hle.pending_targets_.empty());
     };
     const auto unblock = [&] {
         proceed.store(true);
@@ -851,6 +1218,12 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
     assert(hle.native_target_live(binding));
     for (const auto failure : { Fault::None, Fault::Draw }) {
         issue(failure);
+        if (failure == Fault::Draw) {
+            // Reject without a publication wait. The earlier draw failure
+            // must still win over the later oversized deletion error.
+            trap("_glDeleteTextures", a, { 0x1000001U, scratch });
+            assert(!registry.pending_call(0));
+        }
         trap("_glDepthMask", a, { 1 });
         assert(record("_glFrontFace", a, { 0 }));
         assert(record("_glLineWidth", a, { 0 }));
@@ -864,13 +1237,13 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
             (failure == Fault::Draw ? gl::invalid_operation : gl::invalid_enum));
         assert(trap("_glGetError", b) == gl::no_error);
         assert(trap("_glGetError", a) == gl::no_error);
-        assert(hle.pending_program_target_ && !discards && !publications);
+        assert(!hle.pending_targets_.empty() && !discards && !publications);
     }
     // Draw 2 failed before modifying the attachment. Draw 1's color is
     // still pending, even after the guest has consumed draw 2's error.
     trap("_glFlush", a);
     resume();
-    assert(!hle.pending_program_target_ && !discards && publications == 1);
+    assert(hle.pending_targets_.empty() && !discards && publications == 1);
     DisplayFrame published;
     assert(renderer->read_surface(*binding.host_surface, published));
     assert((published.pixels == std::vector<std::uint32_t> { 11, 22, 33, 44 }));
@@ -890,7 +1263,7 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
         trap("_glFlush", a);
         assert(registry.pending_call(0));
         unblock();
-        assert(!hle.pending_program_target_);
+        assert(hle.pending_targets_.empty());
         assert(binding.host_surface->work_succeeded());
         const bool failed = failure != Fault::None;
         assert(trap("_glGetError", a) == (failed ? gl::invalid_operation : gl::no_error));
@@ -906,6 +1279,47 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
     }
     assert(renderer->exports == initial_exports + attempts.size());
 
+    // Supersede a blocked import. Its failure must not turn a failed
+    // independent fill into a retry of the same readback forever.
+    issue(Fault::Import);
+    assert(hle.pending_targets_.front().resident);
+    first.clear_argb = 0xff1289abU;
+    trap("_glClear", a, { gl::color_buffer_bit });
+    assert(!registry.pending_call(0) && !hle.pending_targets_.front().resident);
+    assert(hle.program_renderer_->capture_count() == 1);
+    const auto fills = renderer->fill_attempts;
+    renderer->fail_fill = true;
+    assert(memory.copy_in(scratch, std::as_bytes(std::span { extra })));
+    trap("_glReadPixels", a, { 0, 0, 1 });
+    assert(registry.pending_call(0));
+    unblock();
+    assert(renderer->fill_attempts == fills + 1 && !hle.program_renderer_->capture_count());
+    assert(hle.pending_targets_.size() == 1 && hle.pending_targets_.front().clear);
+    assert(trap("_glGetError", a) == gl::invalid_operation);
+    assert(trap("_glGetError", a) == gl::no_error);
+    renderer->fail_fill = false;
+    trap("_glReadPixels", a, { 0, 0, 1 });
+    resume();
+    assert(memory.read32(scratch + 256) == first.clear_argb && hle.pending_targets_.empty());
+    issue(Fault::None);
+    trap("_glFlush", a);
+    unblock();
+
+    // Queue the read while the first Clear draw is still blocked. Import
+    // failure reports the draw error but publishes the already accepted fill.
+    first.clear_argb = 0xff0956acU;
+    trap("_glClear", a, { gl::color_buffer_bit });
+    assert(hle.pending_targets_.size() == 1 && hle.pending_targets_.front().clear);
+    issue(Fault::Import);
+    assert(memory.copy_in(scratch, std::as_bytes(std::span { extra })));
+    trap("_glReadPixels", a, { 0, 0, 1 });
+    assert(registry.pending_call(0));
+    unblock();
+    assert(memory.read32(scratch + 256) == first.clear_argb);
+    assert(hle.pending_targets_.empty() && !hle.program_renderer_->capture_count());
+    assert(trap("_glGetError", a) == gl::invalid_operation);
+    assert(trap("_glGetError", a) == gl::no_error);
+
     // An unrelated flush must also drain B's own outstanding commands.
     const auto flushes = renderer->flushes;
     renderer->status = Status::Unknown;
@@ -913,7 +1327,7 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
     trap("_glFlush", b);
     assert(registry.pending_call(0));
     unblock();
-    assert(!hle.pending_program_target_ && renderer->flushes == flushes + 1);
+    assert(hle.pending_targets_.empty() && renderer->flushes == flushes + 1);
     assert(trap("_glGetError", b) == gl::no_error);
     assert(trap("_glGetError", a) == gl::invalid_operation);
     assert(trap("_glGetError", a) == gl::no_error);
@@ -923,7 +1337,7 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
     hle.display_ = std::make_shared<DisplayState>(DisplayGeometry { 2, 2 });
     constexpr auto swap = "_eglSwapBuffers";
     constexpr auto present = "-[EAGLContext presentRenderbuffer:]";
-    for (const auto* symbol : { swap, present }) {
+    for (const auto* symbol : { swap, present, "_eglDestroyContext" }) {
         const auto entry = std::ranges::find(registry.registrations_, symbol,
             &UserlandHleRegistry::Registration::symbol);
         assert(entry != registry.registrations_.end());
@@ -974,13 +1388,230 @@ static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& regist
     trap("_glClear", b, { gl::color_buffer_bit });
     assert(registry.pending_call(0));
     unblock();
-    assert(!hle.pending_program_target_);
+    assert(hle.pending_targets_.size() == 1 && hle.pending_targets_.front().clear);
+    trap("_glFinish", b);
+    resume();
+    assert(hle.pending_targets_.empty());
     assert(trap("_glGetError", b) == gl::no_error);
     assert(trap("_glGetError", a) == gl::invalid_operation);
     assert(trap("_glGetError", a) == gl::no_error);
     const auto cleared = hle.resources_.texture(binding.framebuffer_texture)->levels.at(0).host_surface;
     assert(renderer->read_surface(*cleared, published));
     assert(published.pixels == std::vector<std::uint32_t>(4, second.clear_argb));
+    // A failed publication must block the consuming mutation and later
+    // retries through the other context, even after its pending entry is gone.
+    auto& destination = *hle.resources_.texture(binding.framebuffer_texture);
+    second.texture_units[second.active_texture_unit].bound_texture_2d = binding.framebuffer_texture;
+    ++second.texture_revision;
+    const auto original_revision = destination.levels.at(0).revision;
+    const auto level_count = destination.levels.size();
+    const std::array patch { 0U, 1U, 1U, gl::rgba, gl::unsigned_byte, scratch + 256 };
+    assert(memory.copy_in(scratch, std::as_bytes(std::span { patch })));
+    issue(Fault::Publish);
+    trap("_glTexSubImage2D", b, { gl::texture_2d, 0, 0 });
+    assert(registry.pending_call(0));
+    unblock();
+    assert(trap("_glGetError", a) == gl::invalid_operation);
+    assert(trap("_glGetError", b) == gl::invalid_operation);
+    assert(hle.pending_targets_.empty() && destination.levels.at(0).publication_failed);
+    trap("_glGenerateMipmap", b, { gl::texture_2d });
+    assert(trap("_glGetError", b) == gl::invalid_operation);
+    assert(memory.copy_in(scratch, std::as_bytes(std::span { extra })));
+    trap("_glReadPixels", b, { 0, 0, 1 });
+    assert(trap("_glGetError", b) == gl::invalid_operation);
+    assert(destination.levels.at(0).revision == original_revision &&
+        destination.levels.size() == level_count);
+    trap("_glClear", b, { gl::color_buffer_bit });
+    trap("_glFinish", b);
+    resume();
+    assert(!destination.levels.at(0).publication_failed);
+    assert(trap("_glGetError", b) == gl::no_error);
+
+    // Losing the observer cannot turn a failed publication into a stale
+    // successful read by another context.
+    issue(Fault::Publish);
+    UserlandHleCall cancelled_failure(registry, cpu, memory, output, 1, "cancelled_failure");
+    hle.await_program_flush(cancelled_failure, [](UserlandHleCall&) { assert(false); });
+    const auto failure_ticket = hle.sync_lease_->result;
+    hle.cancel_pending_work(0);
+    proceed.store(true);
+    proceed.notify_all();
+    wait_for_work(failure_ticket, false);
+    hle.service_graphics_completions();
+    assert(hle.pending_targets_.empty() && !hle.program_renderer_->capture_count());
+    assert(destination.levels.at(0).publication_failed);
+    assert(trap("_glGetError", a) == gl::invalid_operation);
+    trap("_glReadPixels", b, { 0, 0, 1 });
+    assert(trap("_glGetError", b) == gl::invalid_operation);
+    trap("_glClear", b, { gl::color_buffer_bit });
+    trap("_glFinish", b);
+    resume();
+    assert(!destination.levels.at(0).publication_failed);
+    assert(trap("_glGetError", b) == gl::no_error);
+
+    // A persistent fill failure must stop at one attempt per consumer.
+    // The clear survives reads and invalid definitions, then retires only
+    // after a successful base-level replacement.
+    renderer->fail_fill = true;
+    auto attempts_before = renderer->fill_attempts;
+    trap("_glClear", b, { gl::color_buffer_bit });
+    trap("_glReadPixels", b, { 0, 0, 1 });
+    resume();
+    assert(renderer->fill_attempts == ++attempts_before);
+    assert(trap("_glGetError", b) == gl::invalid_operation);
+    assert(hle.pending_targets_.size() == 1 && hle.pending_targets_.front().clear);
+    // A mismatched stamp fails synchronously, even for a different
+    // context's finish. It must not recurse through the same dependency.
+    auto& stamp = hle.pending_targets_.front().stamp;
+    ++stamp.generation;
+    trap("_glFinish", a);
+    assert(!registry.pending_call(0) && renderer->fill_attempts == attempts_before);
+    assert(trap("_glGetError", a) == gl::invalid_operation);
+    assert(trap("_glGetError", b) == gl::invalid_operation);
+    --stamp.generation;
+    const auto redefine = [&](unsigned width) {
+        const std::array params { width, 2U, 0U, gl::rgba, gl::unsigned_byte, 0U };
+        assert(memory.copy_in(scratch, std::as_bytes(std::span { params })));
+        trap("_glTexImage2D", b, { gl::texture_2d, 0, gl::rgba });
+        resume();
+        assert(renderer->fill_attempts == ++attempts_before);
+        assert(trap("_glGetError", b) == gl::invalid_operation);
+    };
+    redefine(~0U);
+    assert(hle.pending_targets_.size() == 1);
+    redefine(2);
+    assert(hle.pending_targets_.empty() && !destination.levels.at(0).host_surface);
+
+    // Deleting one alias must transfer the failed fill to the surviving
+    // binding. The last deletion must leave no dangling publication.
+    trap("_glClear", b, { gl::color_buffer_bit });
+    resume();
+    assert(hle.pending_targets_.size() == 1);
+    hle.resources_.texture(alias)->levels[0] = destination.levels.at(0);
+    const auto erase = [&](unsigned image) {
+        constexpr unsigned guest_name = 0x9001;
+        hle.texture_names_[guest_name] = image;
+        assert(memory.write32(scratch, guest_name));
+        trap("_glDeleteTextures", b, { 1, scratch });
+        resume();
+        assert(renderer->fill_attempts == ++attempts_before);
+        assert(trap("_glGetError", b) == gl::invalid_operation);
+        assert(!hle.resources_.texture(image));
+    };
+    erase(binding.framebuffer_texture);
+    assert(hle.pending_targets_.size() == 1 && hle.pending_texture(alias) &&
+        hle.pending_targets_.front().binding.framebuffer_texture == alias);
+    erase(alias);
+    assert(hle.pending_targets_.empty());
+
+    // Destruction of a private context also supersedes its failed clear.
+    auto& retiring = hle.contexts_[3];
+    retiring.bound_framebuffer = 1;
+    retiring.framebuffers[1].color_texture = other;
+    hle.threads_[0].context = 3;
+    UserlandHleCall retire(registry, cpu, memory, output, 1, "_glClear");
+    const auto private_target = hle.resolve_render_target(retire, retiring, true);
+    assert(private_target && private_target->host_surface);
+    hle.defer_clear(retire, *private_target, retiring, 0xff00ff00U);
+    trap("_eglDestroyContext", 1, { 3 });
+    resume();
+    assert(cpu.registers()[0] == 1 && renderer->fill_attempts == attempts_before + 1);
+    assert(!hle.contexts_.contains(3) && hle.pending_targets_.empty());
+    hle.threads_[0].context = 2;
+    renderer->fail_fill = false;
+
+    // Cancel a CPU publication after the FIFO finished but before the core
+    // committed it. A second observer must still see the same capture.
+    fault = Fault::Cpu;
+    cpu_size = 2;
+    auto& display_surface = hle.surfaces_.at(9);
+    auto display_binding = OpenGlesHle::RenderTargetBinding {};
+    display_binding.key = hle.render_target_key(9);
+    display_binding.display_surface = &display_surface;
+    display_binding.surface_identity = display_surface.identity;
+    GlesProgramDraw cpu_draw;
+    cpu_draw.state = &program;
+    std::size_t bytes {};
+    auto packet = hle.program_renderer_->prepare_draw({ 2, 2, 0, {} },
+        display_binding.key, std::move(cpu_draw), gl::triangles, {}, 1, bytes,
+        AttachmentInitMode::Clear, false, *hle.surface_store_);
+    assert(packet);
+    wait_for_work(hle.program_renderer_->enqueue_draw(packet));
+    auto& cpu_target = hle.pending_targets_.emplace_back();
+    cpu_target.binding = display_binding;
+    cpu_target.frame.width = cpu_target.frame.height = 2;
+    cpu_target.issuer = { 1, first.identity };
+    cpu_target.resident = true;
+    UserlandHleCall cancelled(registry, cpu, memory, output, 1, "cancelled");
+    hle.await_program_flush(cancelled, [](UserlandHleCall&) { assert(false); });
+    wait_for_work(hle.sync_lease_->result);
+    hle.cancel_pending_work(0);
+    hle.service_graphics_completions();
+    assert(hle.pending_targets_.size() == 1 && hle.program_renderer_->capture_count() == 1);
+    UserlandHleCall retry(registry, cpu, memory, output, 1, "retry");
+    bool committed = false;
+    hle.await_program_flush(retry, [&](UserlandHleCall&) { committed = true; });
+    wait_for_work(hle.sync_lease_->result);
+    auto complete = std::move(retry.pending_completion_);
+    complete(retry);
+    assert(committed && hle.pending_targets_.empty() && !hle.program_renderer_->capture_count());
+    assert(display_surface.pixels == std::vector<unsigned>(4, 0xff123456U));
+
+    // Oversized CPU targets retire even if the only observer exits.
+    // A later observer must use the saved pixels without another readback.
+    cpu_size = 1500;
+    display_surface.width = display_surface.height = cpu_size;
+    GlesProgramDraw oversized;
+    oversized.state = &program;
+    packet = hle.program_renderer_->prepare_draw({ cpu_size, cpu_size, 0, {} },
+        display_binding.key, std::move(oversized), gl::triangles, {}, 1, bytes,
+        AttachmentInitMode::Clear, false, *hle.surface_store_);
+    assert(packet);
+    wait_for_work(hle.program_renderer_->enqueue_draw(packet));
+    auto& transient = hle.pending_targets_.emplace_back();
+    transient.binding = display_binding;
+    transient.frame.width = transient.frame.height = cpu_size;
+    transient.issuer = { 1, first.identity };
+    transient.resident = true;
+    UserlandHleCall abandoned(registry, cpu, memory, output, 1, "abandoned");
+    hle.await_program_flush(abandoned, [](UserlandHleCall&) { assert(false); });
+    wait_for_work(hle.sync_lease_->result);
+    const auto before_discard = discards, before_retry = publications;
+    hle.retire_thread(0, memory);
+    hle.service_graphics_completions();
+    wait_for_work(enqueue_gles_host_work(0, [](DisplayFrame&) { return true; }));
+    assert(discards == before_discard + 1 && !hle.program_renderer_->capture_count());
+    assert(!transient.resident && transient.frame.pixels.size() == cpu_size * cpu_size);
+    UserlandHleCall later(registry, cpu, memory, output, 1, "observer");
+    committed = false;
+    hle.threads_[0].context = 2;
+    hle.await_program_flush(later, [&](UserlandHleCall&) { committed = true; });
+    assert(committed && hle.pending_targets_.empty() && publications == before_retry);
+    assert(display_surface.pixels.size() == cpu_size * cpu_size &&
+        display_surface.pixels.back() == 0xff123456U);
+
+    // Dependent operations never execute after a failed publication.
+    const OpenGlesHle::ProgramFlush failed { { 1, first.identity }, binding.key,
+        OpenGlesHle::FlushScope::Context };
+    for (const auto* symbol : { "_glTexSubImage2D", "_glGenerateMipmap", "_glReadPixels" }) {
+        UserlandHleCall blocked(registry, cpu, memory, output, 1, symbol);
+        hle.fail_program_flush(blocked, [](UserlandHleCall&) { assert(false); },
+            failed, gl::invalid_operation);
+        assert(std::exchange(second.gl_error, 0U) == gl::invalid_operation);
+        first.gl_error = 0;
+    }
+    for (const auto* op : { "Lock", "LockPlane", "Unlock", "UnlockPlane",
+             "FlushProcessorCaches", "GetBaseAddress", "Release" }) {
+        const auto symbol = std::string { surface_transport::core_surface_client_buffer.symbol_prefix } + op;
+        UserlandHleCall gate(registry, cpu, memory, output, 1, symbol);
+        bool released = false;
+        hle.fail_program_flush(gate, [&](UserlandHleCall&) { released = true; },
+            failed, gl::invalid_operation);
+        assert(released == symbol.ends_with("Release"));
+        if (!released)
+            assert(cpu.registers()[0] == (symbol.ends_with("GetBaseAddress") ? 0U : 1U));
+        first.gl_error = 0;
+    }
     hle.program_renderer_.reset();
     configure_gles_program_renderer_factory(nullptr);
 }
@@ -1019,6 +1650,8 @@ static void check_worker_credits()
 int main()
 {
     check_lazy_surface();
+    check_reference_depth_fork();
+    check_uniform_snapshot_lifetime();
     check_residency();
     check_packet();
     check_shared_draws();
@@ -1174,6 +1807,40 @@ int main()
     assert(std::bit_cast<unsigned>(program.uniforms->at(0).values[1]) == 0x80000000U);
     assert(hle.programs_.set_uniform(program_name, 0, std::array { 2.0F }));
     assert(program.uniforms->at(0).values.size() == 16);
+    invoke("_glUniformMatrix4fv", { negative_one, 0, 1, 0 }, false, gl::invalid_value);
+    invoke("_glUniform4fv", { negative_one, negative_one, 0 }, false, gl::invalid_value);
+    // Last aligned word is a legal 32-bit range. A second word wraps.
+    assert(memory->map_anonymous(0xfffff000U, AddressSpace::page_size,
+        MemoryPermission::Read | MemoryPermission::Write,
+        AddressSpace::AnonymousMappingMode::Exclusive));
+    assert(memory->write32(0xfffffffcU, std::bit_cast<unsigned>(3.F)));
+    invoke("_glUniform1fv", { 0, 1, 0xfffffffcU });
+    assert(program.uniforms->at(0).values.front() == 3.F);
+    invoke("_glUniform2fv", { 0, 1, 0xfffffffcU }, false, gl::invalid_operation);
+    invoke("_glDeleteTextures", { 0x1000001U, base }, false, gl::out_of_memory);
+    invoke("_glDeleteTextures", { 2, 0xfffffffcU }, false, gl::invalid_value);
+    invoke("_glDeleteTextures", { negative_one, base }, false, gl::invalid_value);
+    invoke("_glDeleteTextures", { 0, 0 });
+    // Both contexts cache a complete shared attachment before deletion.
+    second.sharegroup->renderbuffers.try_emplace(88);
+    assert(!hle.ensure_renderbuffer_storage(second, 88, 2, 2, gl::rgba));
+    for (auto* owner : { &first, &second }) {
+        auto& fb = owner->framebuffers[88];
+        fb.color_renderbuffer = 88;
+        fb.color_texture = second.sharegroup->renderbuffers.at(88).color_texture;
+        assert(hle.framebuffer_level(*owner, 88));
+    }
+    assert(memory->write32(base + 3072, 88));
+    invoke("_glDeleteRenderbuffers", { 1, base + 3072 });
+    assert(!hle.framebuffer_level(first, 88) && !first.framebuffers.at(88).color_renderbuffer);
+    second.sharegroup->renderbuffers.try_emplace(88);
+    assert(!hle.ensure_renderbuffer_storage(second, 88, 2, 2, gl::rgba));
+    assert(!hle.framebuffer_level(first, 88));
+    first.framebuffers[88].color_renderbuffer = 88;
+    hle.refresh_renderbuffer_attachments(second, 88, second.sharegroup->renderbuffers.at(88).color_texture);
+    assert(hle.framebuffer_level(first, 88));
+    hle.refresh_renderbuffer_attachments(second, 88, 0);
+    assert(!hle.framebuffer_level(first, 88));
     // Packed runs may straddle an unmapped gap only at unused indices.
     constexpr auto page = AddressSpace::page_size;
     assert(memory->map_anonymous(base + 2 * page, page,

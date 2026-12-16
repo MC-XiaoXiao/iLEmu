@@ -6,6 +6,7 @@
 // lifetimes.
 
 #include "graphics/gles_resources.hpp"
+#include "graphics/gles_sampler_state.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -25,6 +26,38 @@
 #include "graphics/surface_store.hpp"
 
 namespace ilemu {
+bool GlesResourceStore::Texture::sampling_complete(bool cube) const
+{
+    const auto base = levels.find(0);
+    if (base == levels.end())
+        return false;
+    const auto& image = base->second;
+    if (!image.width || !image.height || (cube && image.width != image.height))
+        return false;
+    const auto sampler = GlesSamplerState::from_parameters(parameters, false);
+    const bool mip = sampler.min_filter != gles_abi::nearest &&
+                     sampler.min_filter != gles_abi::linear;
+    if ((!std::has_single_bit(image.width) || !std::has_single_bit(image.height)) &&
+        (mip || sampler.wrap_s != gles_abi::clamp_to_edge ||
+            sampler.wrap_t != gles_abi::clamp_to_edge))
+        return false;
+    for (auto face = 0U; face < (cube ? 6U : 1U); ++face) {
+        auto width = image.width, height = image.height;
+        for (auto index = face * gles_abi::cube_face_stride; ; ++index) {
+            const auto found = levels.find(index);
+            if (found == levels.end() || found->second.width != width ||
+                found->second.height != height ||
+                found->second.internal_format != image.internal_format)
+                return false;
+            if (!mip || (width == 1 && height == 1))
+                break;
+            width = std::max(1U, width / 2U);
+            height = std::max(1U, height / 2U);
+        }
+    }
+    return true;
+}
+
 // Both retirements use the existing bounded owner lane. Retain the process
 // owner while any image survives; renderer caches retain neither owner.
 class GlesTextureTarget {
@@ -418,15 +451,13 @@ namespace {
         const auto wrap = [](int value, std::uint32_t extent) {
             const auto signed_extent = static_cast<int>(extent);
             value %= signed_extent;
-            return value < 0 ? value + signed_extent : value;
+            return static_cast<std::uint32_t>(value < 0 ? value + signed_extent : value);
         };
         const auto twiddled =
             is_power_of_two(word_count_x) && is_power_of_two(word_count_y);
         const auto word_at = [&](int x, int y) {
-            const auto wrapped_x =
-                static_cast<std::uint32_t>(wrap(x, word_count_x));
-            const auto wrapped_y =
-                static_cast<std::uint32_t>(wrap(y, word_count_y));
+            const auto wrapped_x = wrap(x, word_count_x);
+            const auto wrapped_y = wrap(y, word_count_y);
             const auto index = twiddled
                                    ? pvrtc_twiddle(word_count_x, word_count_y,
                                          wrapped_x, wrapped_y)
@@ -607,7 +638,7 @@ namespace {
                             upscaled_a[index], upscaled_b[index], value);
                     }
                 }
-                const auto store = [&](int x, int y,
+                const auto store = [&](std::uint32_t x, std::uint32_t y,
                                        const PvrtcColour& colour) {
                     const auto red = static_cast<std::uint32_t>(
                         std::clamp(colour.red, 0, 255));
@@ -622,18 +653,18 @@ namespace {
                 };
                 for (std::uint32_t y = 0; y < half_height; ++y) {
                     for (std::uint32_t x = 0; x < half_width; ++x) {
-                        const auto p_x = static_cast<int>(
+                        const auto p_x =
                             wrap(word_x, word_count_x) * block_width + x +
-                            half_width);
-                        const auto p_y = static_cast<int>(
+                            half_width;
+                        const auto p_y =
                             wrap(word_y, word_count_y) * word_height + y +
-                            half_height);
-                        const auto q_x = static_cast<int>(
-                            wrap(word_x + 1, word_count_x) * block_width + x);
+                            half_height;
+                        const auto q_x =
+                            wrap(word_x + 1, word_count_x) * block_width + x;
                         const auto q_y = p_y;
                         const auto r_x = p_x;
-                        const auto r_y = static_cast<int>(
-                            wrap(word_y + 1, word_count_y) * word_height + y);
+                        const auto r_y =
+                            wrap(word_y + 1, word_count_y) * word_height + y;
                         const auto s_x = q_x;
                         const auto s_y = r_y;
                         store(p_x, p_y, pixels_in_word[y * block_width + x]);
@@ -654,8 +685,8 @@ namespace {
             static_cast<std::size_t>(width) * height, 0U);
         for (std::uint32_t y = 0; y < height; ++y) {
             std::copy_n(
-                decoded.begin() + static_cast<std::size_t>(y) * decoded_width,
-                width, result.begin() + static_cast<std::size_t>(y) * width);
+                decoded.data() + static_cast<std::size_t>(y) * decoded_width,
+                width, result.data() + static_cast<std::size_t>(y) * width);
         }
         return result;
     }
@@ -691,6 +722,8 @@ std::uint32_t GlesResourceStore::TextureLevel::base_format() const
     case gles_abi::luminance_alpha:
     case gles_abi::rgb:
         return internal_format;
+    case 0x8d62: // GL_RGB565
+    case 0x8051: // GL_RGB8_OES
     case compressed_rgb_pvrtc_2bpp:
     case compressed_rgb_pvrtc_4bpp:
         return gles_abi::rgb;
@@ -727,6 +760,7 @@ void GlesResourceStore::inherit_state(const GlesResourceStore& parent)
     next_texture_ = parent.next_texture_;
     next_buffer_ = parent.next_buffer_;
     next_texture_revision_ = parent.next_texture_revision_;
+    next_buffer_revision_ = parent.next_buffer_revision_;
 }
 
 std::uint32_t GlesResourceStore::generate_texture()
@@ -761,9 +795,23 @@ void GlesResourceStore::ensure_buffer(std::uint32_t name)
     next_buffer_ = std::max(next_buffer_, name + 1U);
 }
 
+std::uint32_t GlesResourceStore::texture_alias(std::uint32_t excluded,
+    const std::shared_ptr<HostSurface>& surface) const
+{
+    if (surface)
+        for (const auto& [name, texture] : textures_) {
+            const auto level = texture.levels.find(0);
+            if (name != excluded && level != texture.levels.end() &&
+                level->second.host_surface == surface && level->second.native_lifetime)
+                return name;
+        }
+    return 0;
+}
+
 void GlesResourceStore::erase_texture(std::uint32_t name)
 {
-    textures_.erase(name);
+    if (textures_.erase(name))
+        static_cast<void>(allocate_texture_revision());
     generated_textures_.erase(name);
 }
 
@@ -798,8 +846,8 @@ std::size_t GlesResourceStore::texture_snapshot_bytes(
         bytes += size * count;
     };
     for (std::size_t index = 0; index < names.size(); ++index) {
-        if (std::find(names.begin(), names.begin() + index, names[index]) !=
-            names.begin() + index)
+        const auto previous = names.first(index);
+        if (std::ranges::find(previous, names[index]) != previous.end())
             continue;
         const auto* source = texture(names[index]);
         if (!source)
@@ -899,10 +947,15 @@ std::uint32_t GlesResourceStore::allocate_texture_2d(std::uint32_t name,
             gles_abi::maximum_resource_bytes) {
         return gles_abi::invalid_value;
     }
+    // Non-color renderbuffers keep their own plane storage. Do not also
+    // reserve an unused RGBA shadow alongside a spilled depth image.
+    const bool color = internal_format != gles_abi::depth_component16 &&
+        internal_format != gles_abi::depth_component24 && internal_format != gles_abi::depth24_stencil8 &&
+        internal_format != gles_abi::stencil_index8;
     textures_.at(name).levels.insert_or_assign(
         level, TextureLevel { width, height, internal_format,
                    std::vector<std::uint32_t>(
-                       static_cast<std::size_t>(width) * height),
+                       color ? static_cast<std::size_t>(width) * height : 0U),
                    std::nullopt, allocate_texture_revision(), { }, 0 });
     return gles_abi::no_error;
 }
@@ -956,14 +1009,31 @@ std::uint32_t GlesResourceStore::update_texture_2d(AddressSpace& memory,
             client_bitmap_profile);
     if (!decoded)
         return gles_abi::invalid_value;
+    if (!width || !height)
+        return gles_abi::no_error;
+    auto& image = destination->second;
+    auto& target = image.writable_pixels();
+    if (target.size() != static_cast<std::size_t>(image.width) * image.height)
+        return gles_abi::invalid_operation;
     for (std::uint32_t row = 0; row < height; ++row) {
-        std::copy_n(decoded->begin() + static_cast<std::size_t>(row) * width,
-            width,
-            destination->second.writable_pixels().begin() +
-                static_cast<std::size_t>(y + row) * destination->second.width +
-                x);
+        std::copy_n(decoded->data() + static_cast<std::size_t>(row) * width,
+            width, target.data() + static_cast<std::size_t>(y + row) * image.width + x);
     }
-    destination->second.revision = allocate_texture_revision();
+    if (image.host_surface) {
+        if (image.native_lifetime && image.native_lifetime.use_count() > 1) {
+            // The CPU image was made current at the call boundary. A fork
+            // or in-flight job still owns the original native allocation.
+            image.native_lifetime.reset();
+            image.host_surface.reset();
+            image.host_generation = image.argb_generation = 0;
+        } else {
+            image.host_surface->replace_cpu_region(
+                { static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), width, height },
+                *decoded);
+            image.host_generation = image.argb_generation = image.host_surface->cpu_generation();
+        }
+    }
+    image.revision = allocate_texture_revision();
     return gles_abi::no_error;
 }
 
@@ -974,7 +1044,11 @@ std::uint32_t GlesResourceStore::set_texture_parameter(
     if (name == 0 || texture == textures_.end()) {
         return gles_abi::invalid_operation;
     }
-    texture->second.parameters.insert_or_assign(parameter, value);
+    const auto previous = texture->second.parameters.find(parameter);
+    if (previous == texture->second.parameters.end() || previous->second != value) {
+        texture->second.parameters.insert_or_assign(parameter, value);
+        static_cast<void>(allocate_texture_revision());
+    }
     return gles_abi::no_error;
 }
 
@@ -1218,9 +1292,12 @@ void GlesResourceStore::update_texture_render_target_generation(
     if (level == texture->second.levels.end() || !level->second.host_surface) {
         return;
     }
-    level->second.host_generation =
-        std::max(level->second.host_surface->cpu_generation(),
-            level->second.host_surface->gpu_generation());
+    const auto generation = std::max(level->second.host_surface->cpu_generation(),
+        level->second.host_surface->gpu_generation());
+    if (generation != level->second.host_generation) {
+        level->second.host_generation = generation;
+        level->second.revision = allocate_texture_revision();
+    }
 }
 
 std::uint32_t GlesResourceStore::upload_buffer(AddressSpace& memory,
@@ -1248,6 +1325,7 @@ std::uint32_t GlesResourceStore::upload_buffer(AddressSpace& memory,
     buffer->second.mapping_lease = 0;
     buffer->second.usage = usage;
     buffer->second.bytes = std::move(bytes);
+    buffer->second.revision = next_buffer_revision_++;
     return gles_abi::no_error;
 }
 
@@ -1264,6 +1342,7 @@ std::uint32_t GlesResourceStore::update_buffer(AddressSpace& memory,
         size > buffer->second.bytes.size() - offset || data == 0) {
         return gles_abi::invalid_value;
     }
+    buffer->second.revision = next_buffer_revision_++;
     auto destination = std::span { buffer->second.bytes }.subspan(offset, size);
     if (!memory.copy_out(data, destination))
         return gles_abi::invalid_value;
@@ -1294,6 +1373,7 @@ bool GlesResourceStore::unmap_buffer(AddressSpace& memory, std::uint32_t name)
         return false;
     auto& buffer = found->second;
     buffer.mapped_address = 0;
+    buffer.revision = next_buffer_revision_++;
     return memory.unmap_mapping_lease(
         std::exchange(buffer.mapping_lease, 0), buffer.bytes);
 }

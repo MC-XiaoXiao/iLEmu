@@ -29,13 +29,18 @@ bool EglAndroidProgramTarget::supported(EGLDisplay display)
              " EGL_KHR_wait_sync " })
         if (egl_extensions.find(extension) == std::string::npos)
             return false;
+    for (const auto* name : { "eglGetNativeClientBufferANDROID", "eglCreateImageKHR",
+             "eglDestroyImageKHR", "glEGLImageTargetTexture2DOES", "eglCreateSyncKHR",
+             "eglDestroySyncKHR", "eglWaitSyncKHR", "eglDupNativeFenceFDANDROID" })
+        if (!eglGetProcAddress(name))
+            return false;
     return gl_extensions.find(" GL_OES_EGL_image ") != std::string::npos;
 }
 
 class EglAndroidProgramTarget::Image final {
 public:
     Image(EGLDisplay display, std::shared_ptr<void> display_owner,
-        AHardwareBuffer* buffer)
+        AHardwareBuffer* buffer, AttachmentInitMode init)
         : display_ { display }
         , display_owner_ { std::move(display_owner) }
     {
@@ -43,7 +48,10 @@ public:
             "eglGetNativeClientBufferANDROID");
         const auto create_image =
             proc<PFNEGLCREATEIMAGEKHRPROC>("eglCreateImageKHR");
-        const EGLint attributes[] { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+        // Clear initializes every color channel on a fresh AHB. Only Load
+        // needs the contents produced by a preceding Vulkan transfer.
+        const EGLint attributes[] { EGL_IMAGE_PRESERVED_KHR,
+            init == AttachmentInitMode::Clear ? EGL_FALSE : EGL_TRUE, EGL_NONE };
         image_ = create_image(display_, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
             client_buffer(buffer), attributes);
         if (image_ == EGL_NO_IMAGE_KHR)
@@ -63,13 +71,13 @@ private:
 
 EglAndroidProgramTarget::EglAndroidProgramTarget(EGLDisplay display,
     std::shared_ptr<void> display_owner,
-    std::shared_ptr<GlesProgramTarget> input)
+    std::shared_ptr<GlesProgramTarget> input, AttachmentInitMode init)
     : display_ { display }
     , input_ { std::move(input) }
 {
     auto& native = static_cast<AndroidProgramTarget&>(*input_);
     image_ = std::make_shared<Image>(
-        display_, std::move(display_owner), native.buffer());
+        display_, std::move(display_owner), native.buffer(), init);
     acquire();
     proc<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
         "glEGLImageTargetTexture2DOES")(GL_TEXTURE_2D, image_->get());
@@ -85,27 +93,26 @@ void EglAndroidProgramTarget::acquire()
     if (acquire_failed_)
         throw std::runtime_error { "shader input fence unavailable" };
     ProgramTargetFence fence { static_cast<AndroidProgramTarget&>(*input_).take_ready_fd() };
-    if (fence.get() >= 0) {
-        acquire_failed_ = true;
-        const auto create_sync =
-            proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
-        if (!create_sync)
-            throw std::runtime_error { "missing EGL fence import" };
-        // Ownership transfers at invocation, including a failed import.
-        const EGLint sync_attributes[] { EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
-            fence.take(), EGL_NONE };
-        const auto sync = create_sync(
-            display_, EGL_SYNC_NATIVE_FENCE_ANDROID, sync_attributes);
-        if (sync == EGL_NO_SYNC_KHR)
-            throw std::runtime_error { "import shader input fence" };
-        const auto wait_sync =
-            proc<PFNEGLWAITSYNCKHRPROC>("eglWaitSyncKHR");
-        const auto waited = wait_sync(display_, sync, 0);
-        proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR")(display_, sync);
-        if (waited != EGL_TRUE)
-            throw std::runtime_error { "queue shader input GPU wait" };
-        acquire_failed_ = false;
-    }
+    // EGL writes fresh Clear allocations first. A reused one can still
+    // have a Vulkan return fence, even if its contents will be discarded.
+    if (fence.get() < 0)
+        return;
+    acquire_failed_ = true;
+    const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
+    const auto wait_sync = proc<PFNEGLWAITSYNCKHRPROC>("eglWaitSyncKHR");
+    const auto destroy_sync = proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
+    if (!create_sync || !wait_sync || !destroy_sync)
+        throw std::runtime_error { "missing EGL fence import" };
+    // EGL consumes the fd at invocation, including a failed import.
+    const EGLint attributes[] { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence.take(), EGL_NONE };
+    const auto sync = create_sync(display_, EGL_SYNC_NATIVE_FENCE_ANDROID, attributes);
+    if (sync == EGL_NO_SYNC_KHR)
+        throw std::runtime_error { "import shader input fence" };
+    const auto waited = wait_sync(display_, sync, 0);
+    destroy_sync(display_, sync);
+    if (waited != EGL_TRUE)
+        throw std::runtime_error { "queue shader input GPU wait" };
+    acquire_failed_ = false;
 }
 
 EglAndroidProgramTarget::~EglAndroidProgramTarget() = default;
@@ -114,18 +121,21 @@ bool EglAndroidProgramTarget::publish(DisplayFrame& frame)
 {
     acquire();
     const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
-    const auto sync =
-        create_sync(display_, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+    const auto duplicate = proc<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(
+        "eglDupNativeFenceFDANDROID");
+    const auto destroy_sync = proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR");
+    if (!create_sync || !duplicate || !destroy_sync)
+        return false;
+    const auto sync = create_sync(display_, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
     if (sync == EGL_NO_SYNC_KHR)
         return false;
     glFlush();
-    const auto fd = proc<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(
-        "eglDupNativeFenceFDANDROID")(display_, sync);
-    proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR")(display_, sync);
-    if (fd < 0)
+    ProgramTargetFence fence { duplicate(display_, sync) };
+    destroy_sync(display_, sync);
+    if (fence.get() < 0)
         return false;
     auto& target = static_cast<AndroidProgramTarget&>(*input_);
-    if (!target.publish(fd))
+    if (!target.publish(fence.take()))
         return false;
     frame.pixels.clear();
     frame.host_surface = target.surface();

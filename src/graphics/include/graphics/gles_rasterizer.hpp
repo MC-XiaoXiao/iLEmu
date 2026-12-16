@@ -7,7 +7,10 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -76,9 +79,106 @@ struct GlesDepthClear {
     std::optional<std::array<std::int32_t, 4>> scissor;
 };
 
+struct GlesStencilClear {
+    std::uint64_t generation;
+    std::uint32_t value, mask;
+    std::optional<std::array<std::int32_t, 4>> scissor;
+};
+
+// The short command tail is immutable while a draw owns it. On overflow
+// materialize old clears as disjoint pixel runs, independently per stencil
+// bit. A run retains its generation so replay never overwrites newer draws.
+template<class Record>
+class GlesClearHistory {
+public:
+    static constexpr std::size_t capacity = 32;
+    GlesClearHistory(std::uint32_t width, std::uint32_t height)
+        : width_ { width }, height_ { height } { }
+    void append(Record record);
+    void replay(std::uint64_t after, const std::function<void(const Record&)>& apply) const;
+    std::size_t size() const { return recent_.size(); }
+    const Record& front() const { return recent_.front(); }
+    const Record& back() const { return recent_.back(); }
+    std::size_t bytes() const
+    {
+        return recent_.capacity() * sizeof(Record) + (runs_ ? runs_->size() * 64U : 0U) +
+            (dense_ ? dense_->size() * sizeof(std::uint16_t) : 0U) +
+            (depth_ ? depth_->indices.size() * sizeof(std::uint16_t) +
+                depth_->upper.size() + depth_->high.size() +
+                depth_->values.capacity() * sizeof(Pixel) : 0U);
+    }
+
+private:
+    struct Pixel {
+        std::uint64_t generation {};
+        decltype(Record::value) value {};
+    };
+    struct DenseDepth {
+        // A 2048-square checkpoint normally costs 8 MiB. Allocate high
+        // bits only when the palette actually outgrows a 16-bit index.
+        std::vector<std::uint16_t> indices;
+        std::vector<std::uint8_t> upper, high;
+        std::vector<Pixel> values;
+        std::uint32_t index(std::size_t pos) const
+        {
+            return indices[pos] | (upper.empty() ? 0U : std::uint32_t { upper[pos] } << 16U) |
+                (high.empty() ? 0U : std::uint32_t { high[pos] } << 24U);
+        }
+        void fill(std::size_t start, std::size_t count, std::uint32_t value);
+    };
+    std::shared_ptr<DenseDepth> depth_;
+    using Runs = std::map<std::uint64_t, Pixel>;
+    void materialize(const Record& record);
+    std::uint32_t width_, height_;
+    std::vector<Record> recent_;
+    std::shared_ptr<Runs> runs_;
+    bool transposed_ {};
+    // Stencil is clear-only. A dense checkpoint holds the touched bits and
+    // their values when sparse intervals would exceed the node budget.
+    std::shared_ptr<std::vector<std::uint16_t>> dense_;
+    std::uint64_t checkpoint_ {};
+};
+
+// Worker-owned until the fork barrier completes. A child gets a new
+// storage identity sharing only an immutable copy of the last depth image.
+struct GlesDepthStorage {
+    struct Snapshot {
+        static constexpr std::size_t budget = 64U * 1024U * 1024U;
+        explicit Snapshot(std::size_t count);
+        ~Snapshot();
+        Snapshot(const Snapshot&) = delete;
+        Snapshot& operator=(const Snapshot&) = delete;
+        std::uint64_t generation {};
+        // Guest row order. Preserve floating-point depth exactly on D32F
+        // and reference round trips, packed UNORM depth on EGL round trips.
+        bool floating {};
+        std::vector<std::uint32_t> pixels;
+        float value(std::size_t index) const;
+        std::uint32_t normalized(std::size_t index) const;
+        static std::size_t retained_bytes();
+    };
+
+    // A physical allocation owns its writer. The logical image observes it
+    // weakly, so neither fork nor a queued snapshot retains a renderer.
+    struct Writer {
+        const void* backend {};
+        std::function<bool()> save;
+    };
+    GlesDepthStorage() = default;
+    GlesDepthStorage(const GlesDepthStorage& parent);
+    bool synchronize(const void* reader = nullptr) const;
+    void publish(std::shared_ptr<const Snapshot> image);
+    std::uint64_t written(const std::shared_ptr<Writer>& source);
+    std::shared_ptr<const Snapshot> snapshot;
+    std::weak_ptr<Writer> writer;
+    std::uint64_t revision {};
+    // Only the byte count crosses from the worker to draw admission.
+    std::atomic_size_t snapshot_bytes {};
+};
+
 struct GlesRasterDepth {
-    std::shared_ptr<const void> attachment;
-    std::shared_ptr<const std::vector<GlesDepthClear>> clears;
+    std::shared_ptr<GlesDepthStorage> attachment;
+    std::shared_ptr<const GlesClearHistory<GlesDepthClear>> clears;
     float range_near { };
     float range_far { 1.0F };
     bool test { };

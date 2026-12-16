@@ -62,8 +62,8 @@ void OpenGlesHle::service_frame_draw(bool process_live)
                 continue;
             auto& error = context->second.gl_error;
             if (error == gles_abi::no_error)
-                error = succeeded ? pending->following_error
-                                  : gles_abi::invalid_operation;
+                error = succeeded ? pending->following_error :
+                    pending->result->out_of_memory ? gles_abi::out_of_memory : gles_abi::invalid_operation;
         }
     }
 }
@@ -112,7 +112,7 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
     const auto& prior = pending_frame_draws_.back();
     if (prior->cancelled || prior->issuer != call.cpu().processor_id() ||
         prior->result->ready() || !prior->binding.host_surface ||
-        pending_program_target_)
+        !pending_targets_.empty())
         return std::nullopt;
     const auto* context = current_context(call);
     if (!context || context->identity != prior->context ||
@@ -312,7 +312,8 @@ try {
                 !pending->result->succeeded() ||
                 !commit_render_target(resumed, pending->binding,
                     std::move(pending->result->frame))) {
-                set_gl_error(resumed, gles_abi::invalid_operation);
+                set_gl_error(resumed, pending->result->out_of_memory
+                    ? gles_abi::out_of_memory : gles_abi::invalid_operation);
             }
         } catch (const std::bad_alloc&) {
             set_gl_error(resumed, gles_abi::out_of_memory);

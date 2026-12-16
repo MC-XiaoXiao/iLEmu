@@ -83,6 +83,7 @@ public:
         bool render_target_inverted_vertical { };
         // Generation represented by argb, independently of the native image.
         std::uint64_t argb_generation { };
+        bool publication_failed {};
         // A copied/forked texture retains its exact native incarnation until
         // its last logical or pending host user releases it.
         std::shared_ptr<GlesTextureTarget> native_lifetime { };
@@ -96,6 +97,7 @@ public:
         std::uint32_t name { };
         std::map<std::uint32_t, TextureLevel> levels;
         std::map<std::uint32_t, std::uint32_t> parameters;
+        [[nodiscard]] bool sampling_complete(bool cube) const;
     };
     struct Buffer {
         std::uint32_t name { };
@@ -103,6 +105,7 @@ public:
         std::vector<std::byte> bytes;
         std::uint32_t mapped_address { };
         std::uint64_t mapping_lease { };
+        std::uint64_t revision { };
     };
 
     void reset();
@@ -113,6 +116,8 @@ public:
     void ensure_texture(std::uint32_t name);
     void ensure_buffer(std::uint32_t name);
     void erase_texture(std::uint32_t name);
+    [[nodiscard]] std::uint32_t texture_alias(std::uint32_t excluded,
+        const std::shared_ptr<HostSurface>& surface) const;
     void erase_buffer(AddressSpace& memory, std::uint32_t name);
     [[nodiscard]] bool has_texture(std::uint32_t name) const;
     [[nodiscard]] bool has_buffer(std::uint32_t name) const;
@@ -176,6 +181,7 @@ public:
         std::uint32_t address, std::uint32_t mapping_size);
     [[nodiscard]] bool unmap_buffer(AddressSpace& memory, std::uint32_t name);
 
+    [[nodiscard]] std::uint64_t texture_revision() const { return next_texture_revision_; }
     [[nodiscard]] Texture* texture(std::uint32_t name);
     [[nodiscard]] const Texture* texture(std::uint32_t name) const;
     [[nodiscard]] const Buffer* buffer(std::uint32_t name) const;
@@ -191,6 +197,7 @@ private:
     std::uint32_t next_texture_ { 1 };
     std::uint32_t next_buffer_ { 1 };
     std::uint64_t next_texture_revision_ { 1 };
+    std::uint64_t next_buffer_revision_ { 1 };
 };
 
 } // namespace ilemu
