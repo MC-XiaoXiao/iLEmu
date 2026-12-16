@@ -411,6 +411,7 @@ struct PendingSemaphoreWait {
 };
 
 struct PendingPsynchWait {
+    bool process_shared { };
     std::uint32_t address { };
     DarwinPsynchWaitKind kind { DarwinPsynchWaitKind::Mutex };
     std::size_t processor { };

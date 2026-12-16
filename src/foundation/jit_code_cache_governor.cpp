@@ -75,21 +75,22 @@ JitCodeCacheGovernor::JitCodeCacheGovernor(
                 ? execution::NativeCacheLayout::Storage::Shared
                 : execution::NativeCacheLayout::Storage::Local,
               JitBackendCapabilities::minimum_native_cache_bytes },
-          minimum_demand_working_set_bytes)
+          minimum_demand_working_set_bytes, default_sizing)
 {
 }
 
 JitCodeCacheGovernor::JitCodeCacheGovernor(std::size_t runtime_cap,
-    std::size_t total_budget, execution::NativeCacheLayout layout) noexcept
+    std::size_t total_budget, execution::NativeCacheLayout layout, Sizing sizing) noexcept
     : JitCodeCacheGovernor(
-          runtime_cap, total_budget, layout, layout.minimum_bytes)
+          runtime_cap, total_budget, layout, layout.minimum_bytes, sizing)
 {
 }
 
 JitCodeCacheGovernor::JitCodeCacheGovernor(std::size_t runtime_cap,
     std::size_t total_budget, execution::NativeCacheLayout layout,
-    std::size_t working_set_floor) noexcept
-    : layout_ { layout }
+    std::size_t working_set_floor, Sizing sizing) noexcept
+    : sizing_ { sizing }
+    , layout_ { layout }
     , shared_slab_cap_ {
         layout.storage == execution::NativeCacheLayout::Storage::None
             ? 0U : std::max(runtime_cap, layout.minimum_bytes) }
@@ -110,17 +111,7 @@ std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve(
     const auto mapping_count = layout_.mapping_count(processor_count);
     const auto emitter_bytes = mapping_count == 0 ? 0U
         : std::max(shared_slab_cap_ / mapping_count, layout_.minimum_bytes);
-    auto capacity = emitter_bytes;
-#if defined(__ANDROID__) && defined(__aarch64__)
-    if (layout_.storage == execution::NativeCacheLayout::Storage::Shared) {
-        if (cache_class == JitCodeCacheClass::Background) {
-            capacity = std::min(capacity, std::max(layout_.minimum_bytes,
-                32U * bytes_per_mebibyte));
-        } else {
-            capacity = std::max(capacity, 64U * bytes_per_mebibyte);
-        }
-    }
-#endif
+    const auto capacity = shared_capacity(cache_class).value_or(emitter_bytes);
     const auto mapped_bytes = saturating_multiply(capacity, mapping_count);
     auto reservation = std::shared_ptr<JitCodeCacheReservation> {
         new JitCodeCacheReservation { *this, capacity, mapped_bytes, cache_class }
@@ -140,24 +131,30 @@ std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve_immutable
     return reservation;
 }
 
+std::optional<std::size_t> JitCodeCacheGovernor::shared_capacity(
+    JitCodeCacheClass cache_class) const noexcept
+{
+    if (layout_.storage != execution::NativeCacheLayout::Storage::Shared)
+        return std::nullopt;
+    if (sizing_ == Sizing::Uniform)
+        return shared_slab_cap_;
+    if (cache_class == JitCodeCacheClass::Background)
+        return std::min(shared_slab_cap_, std::max(layout_.minimum_bytes,
+            32U * bytes_per_mebibyte));
+    return std::max(shared_slab_cap_, minimum_demand_working_set_bytes);
+}
+
 std::optional<std::size_t> JitCodeCacheGovernor::reclassify(
     JitCodeCacheReservation& reservation, JitCodeCacheClass cache_class,
     bool slab_can_resize) noexcept
 {
     std::lock_guard lock { mutex_ };
-    static_cast<void>(slab_can_resize);
     reservation.cache_class_ = cache_class;
-#if defined(__ANDROID__) && defined(__aarch64__)
-    // Only fresh images can grow. Live emitters own immutable mappings.
-    if (slab_can_resize && cache_class != JitCodeCacheClass::Background &&
-        layout_.storage == execution::NativeCacheLayout::Storage::Shared) {
-        const auto foreground_cap = std::max(shared_slab_cap_,
-            64U * bytes_per_mebibyte);
+    if (const auto capacity = shared_capacity(cache_class); slab_can_resize && capacity) {
         mapped_bytes_total_ = saturating_add(mapped_bytes_total_ - reservation.mapped_bytes_,
-            foreground_cap);
-        reservation.mapped_bytes_ = reservation.shared_slab_bytes_ = foreground_cap;
+            *capacity);
+        reservation.mapped_bytes_ = reservation.shared_slab_bytes_ = *capacity;
     }
-#endif
     return reservation.shared_slab_bytes_;
 }
 

@@ -169,27 +169,32 @@ struct Runtime {
     std::size_t native_retry_slot { };
     std::uint32_t last_native_runner_pid { };
 
+    // Called by the coordinator between execution windows. Live promotions
+    // retain the preparation token and activation hold for normal completion.
+    void quiesce_jit_work(HostResourceController& host_resources)
+    {
+        for (const auto& task : precompile_tasks)
+            task.cancel();
+        host_resources.wake();
+        if (cpus)
+            cpus->quiesce_precompilation();
+        for (const auto& task : precompile_tasks)
+            task.wait_finished();
+        if (execution_prepare_task)
+            execution_prepare_task->wait_finished();
+        precompile_tasks.clear();
+    }
+
     [[nodiscard]] std::uint64_t begin_image_transition(
         HostResourceController& host_resources)
     {
         const auto next_epoch = work_epoch.begin_transition();
         if (jit_work_signal)
             jit_work_signal->notify_work();
-        const auto precompiles = precompile_tasks;
-        const auto execution_prepare = execution_prepare_task;
-        for (const auto& precompile : precompiles)
-            precompile.cancel();
-        if (execution_prepare)
-            execution_prepare->cancel();
-        host_resources.wake();
-        if (cpus)
-            cpus->quiesce_precompilation();
-        for (const auto& precompile : precompiles)
-            precompile.wait_finished();
-        if (execution_prepare)
-            execution_prepare->wait_finished();
+        if (execution_prepare_task)
+            execution_prepare_task->cancel();
+        quiesce_jit_work(host_resources);
         execution_prepare_task.reset();
-        precompile_tasks.clear();
         resume_after_execution_prepare = false;
         reported_native_runner = false;
         native_compute_thread.reset();

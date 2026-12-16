@@ -41,3 +41,34 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     target_link_libraries(jit_poll_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
     add_test(NAME jit.poll COMMAND jit_poll_test)
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(jit_lifecycle_test jit_lifecycle_test.cpp)
+    ilemu_configure_target(jit_lifecycle_test)
+    target_compile_options(jit_lifecycle_test PRIVATE -UNDEBUG)
+    target_include_directories(jit_lifecycle_test PRIVATE ../src/runtime)
+    target_link_libraries(jit_lifecycle_test PRIVATE iLEmu::runtime iLEmu::core iLEmu::media iLEmu::arm)
+    add_test(NAME jit.lifecycle COMMAND jit_lifecycle_test)
+
+    # The platform codec is Android-only. Exercise the actual pack reader,
+    # compressor, signing, rotation and writer with a non-executable test codec.
+    find_library(ILEMU_TEST_LZ4 lz4)
+    find_path(ILEMU_TEST_LZ4_INCLUDE lz4.h)
+    if(ILEMU_TEST_LZ4 AND ILEMU_TEST_LZ4_INCLUDE)
+        find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+        add_executable(jit_native_cache_test jit_native_cache_test.cpp
+            ../src/foundation/jit_native_cache.cpp)
+        ilemu_configure_target(jit_native_cache_test)
+        target_compile_options(jit_native_cache_test PRIVATE -UNDEBUG)
+        target_compile_definitions(jit_native_cache_test PRIVATE
+            ILEMU_NATIVE_CACHE_TESTING
+            ILEMU_DYNARMIC_BUILD_FINGERPRINT=${ILEMU_DYNARMIC_BUILD_FINGERPRINT}
+            SerializeNativeCodeTemplate=SerializeTestTemplate
+            DeserializeNativeCodeTemplate=DeserializeTestTemplate
+            NativeCodeTemplateCacheIdentity=TestTemplateIdentity)
+        target_include_directories(jit_native_cache_test PRIVATE ${ILEMU_TEST_LZ4_INCLUDE})
+        target_link_libraries(jit_native_cache_test PRIVATE iLEmu::foundation
+            OpenSSL::Crypto ${ILEMU_TEST_LZ4})
+        add_test(NAME jit.native_cache COMMAND jit_native_cache_test)
+    endif()
+endif()

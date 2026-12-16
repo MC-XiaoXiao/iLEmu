@@ -70,10 +70,16 @@ public:
     static constexpr std::size_t maximum_adaptive_budget_bytes =
         8192U * bytes_per_mebibyte;
 
+    enum class Sizing { Uniform, Interactive };
+#if defined(__ANDROID__) && defined(__aarch64__)
+    static constexpr auto default_sizing = Sizing::Interactive;
+#else
+    static constexpr auto default_sizing = Sizing::Uniform;
+#endif
     JitCodeCacheGovernor(
         std::size_t shared_slab_cap, std::size_t total_budget) noexcept;
     JitCodeCacheGovernor(std::size_t runtime_cap, std::size_t total_budget,
-        execution::NativeCacheLayout) noexcept;
+        execution::NativeCacheLayout, Sizing = default_sizing) noexcept;
 
     JitCodeCacheGovernor(const JitCodeCacheGovernor&) = delete;
     JitCodeCacheGovernor& operator=(const JitCodeCacheGovernor&) = delete;
@@ -83,6 +89,8 @@ public:
         JitCodeCacheClass cache_class = JitCodeCacheClass::Background);
     [[nodiscard]] std::shared_ptr<JitCodeCacheReservation> reserve_immutable(
         std::size_t capacity);
+    // Empty for local or absent native caches. Safe to query before retirement.
+    [[nodiscard]] std::optional<std::size_t> shared_capacity(JitCodeCacheClass) const noexcept;
     [[nodiscard]] std::optional<std::size_t> reclassify(
         JitCodeCacheReservation& reservation, JitCodeCacheClass cache_class,
         bool slab_can_resize) noexcept;
@@ -111,9 +119,10 @@ private:
     friend class JitCodeCacheReservation;
 
     JitCodeCacheGovernor(std::size_t runtime_cap, std::size_t total_budget,
-        execution::NativeCacheLayout, std::size_t working_set_floor) noexcept;
+        execution::NativeCacheLayout, std::size_t working_set_floor, Sizing) noexcept;
     void release(std::size_t mapped_bytes, std::uint64_t actual_bytes) noexcept;
 
+    const Sizing sizing_;
     const execution::NativeCacheLayout layout_;
     const std::size_t shared_slab_cap_;
     const std::size_t total_budget_;

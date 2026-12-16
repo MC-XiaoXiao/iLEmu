@@ -1944,13 +1944,14 @@ std::optional<std::uint32_t> CompatibilityKernel::import_descriptor(
         if (!transfer.kqueue_registrations.empty() ||
             transfer.virtual_type == "kqueue") {
             kqueues_[*fd] = transfer.kqueue_registrations;
-            if (poll_gate_.attached())
-                note_local_io_event_transition_locked();
         }
     }
     // SCM_RIGHTS never propagates FD_CLOEXEC to the newly installed fd.
     descriptor_flags_[*fd] = 0;
-    ++host_poll_descriptor_generation_;
+    if (poll_gate_.attached())
+        note_local_io_event_transition_locked(true);
+    else
+        ++host_poll_descriptor_generation_;
     return fd;
 }
 
@@ -2362,7 +2363,7 @@ void CompatibilityKernel::poll_candidates_locked(
             (!pending_event_mach_snapshot_valid_ || !snapshot_io_current_locked()))
             return false;
         return !workqueue || (workqueue->scoped_generation ==
-            scoped_io_generation_locked(workqueue->interest) &&
+            scoped_io_generation_locked(workqueue->interest) - local_io_event_generation_ &&
             shared_state_->io_object_generation->latest(workqueue->io_objects) <=
                 workqueue->object_generation);
     };
@@ -2391,7 +2392,8 @@ void CompatibilityKernel::poll_candidates_locked(
     // Each filter retains its own wake source. Unrelated IPC need not rescan
     // unchanged I/O filters; timers are independently driven by their deadline.
     poll_diagnostics.checkpoint(EventPollDiagnostics::Phase::Probe);
-    const bool rebuild_workqueue = mode == PollMode::Jit && !workqueue_mach_poll_cache_ &&
+    const bool rebuild_workqueue = jit &&
+        (!workqueue || workqueue->local_generation != workqueue_observation_generation_) &&
         kqueues_.contains(darwin::kqueue::workqueue_descriptor);
     if (workqueue_kevent_redrive_ || workqueue_timer_due || workqueue_probe_due || rebuild_workqueue ||
         pending_event_poll_mach_generation_ != mach_generation ||
@@ -2551,7 +2553,7 @@ void CompatibilityKernel::poll_candidates_locked(
             ? pending_timers_.find(processor) : pending_timers_.end();
         const bool clock_wait = timer != pending_timers_.end() && !timer->second.bootstrap_retry;
         if (jit && receive == pending_mach_receives_.end() && !clock_wait) {
-            snapshot_io_interest_ |= cached ? cached->interest : EventPollGate::SharedIo;
+            snapshot_io_interest_ |= cached ? cached->interest : std::uint8_t { EventPollGate::SharedIo };
             if (cached)
                 snapshot_io_objects_.merge(cached->io_objects);
         }
@@ -2594,9 +2596,13 @@ void CompatibilityKernel::poll_candidates_locked(
                 cached->topology_generation == pending_event_topology_generation_ &&
                 cached->descriptor_generation == host_poll_descriptor_generation_ &&
                 pending_file_page_faults_.empty()) {
-                needs_periodic_probe = cached->host_probe_required;
+                next_host_probe = std::min(next_host_probe, cached->next_host_probe);
             } else {
-                needs_periodic_probe = pending_io_requires_host_poll_locked(processor);
+                if (jit)
+                    next_host_probe = std::min(next_host_probe,
+                        pending_io_host_probe_deadline_locked(processor));
+                else
+                    needs_periodic_probe = pending_io_requires_host_poll_locked(processor);
             }
         }
     }
@@ -2688,10 +2694,10 @@ bool CompatibilityKernel::mach_poll_clean_locked() const
     const auto& cache = workqueue_mach_poll_cache_;
     return workqueue_timer_snapshot_ &&
         (poll_gate_.attached() || !workqueue_timer_snapshot_->deadline) &&
-        workqueue_timer_snapshot_->generation == local_io_event_generation_ &&
+        workqueue_timer_snapshot_->generation == workqueue_observation_generation_ &&
         cache && cache->registrations == queue->second.data() &&
         cache->registration_count == queue->second.size() &&
-        (poll_gate_.attached() ? cache->local_generation == local_io_event_generation_
+        (poll_gate_.attached() ? cache->local_generation == workqueue_observation_generation_
                                : cache->other_indices.empty()) &&
         !shared_state_->mach_queue_generation.dirty_since(
             workqueue_mach_subscription_, cache->generation);
@@ -3025,15 +3031,22 @@ std::uint8_t CompatibilityKernel::wait_interest_locked(std::size_t processor,
     // ulock wakes only this task's wait table. psynch supports shared queues.
     if (pending_ulock_waits_.contains(processor))
         return 0;
-    if (pending_psynch_waits_.contains(processor) || pending_semaphore_waits_.contains(processor))
-        return EventPollGate::Io;
+    if (const auto wait = pending_psynch_waits_.find(processor); wait != pending_psynch_waits_.end())
+        return wait->second.process_shared ? EventPollGate::Io : 0;
+    // Mach semaphore signals and destruction publish the object generation.
+    // POSIX semaphores have no reverse subscription.
+    if (const auto wait = pending_semaphore_waits_.find(processor); wait != pending_semaphore_waits_.end())
+        return wait->second.posix_semaphore || !poll_gate_.attached() ? EventPollGate::Io : 0;
     return EventPollGate::SharedIo;
 }
 
-void CompatibilityKernel::note_local_io_event_transition_locked() noexcept
+void CompatibilityKernel::note_local_io_event_transition_locked(bool descriptors_changed) noexcept
 {
     ++local_io_event_generation_;
-    ++host_poll_descriptor_generation_;
+    if (descriptors_changed) {
+        ++workqueue_observation_generation_;
+        ++host_poll_descriptor_generation_;
+    }
     invalidate_event_poll();
 }
 
@@ -4999,7 +5012,7 @@ void CompatibilityKernel::dispatch(Cpu& cpu, std::uint32_t svc_immediate)
     // readiness has a narrower producer generation so drawing and unrelated
     // syscalls cannot force every blocked descriptor tree to be rescanned.
     note_timer_deadline_transition();
-    std::lock_guard lock { mutex_ };
+    std::lock_guard dispatch_lock { mutex_ };
     const auto sample_time = shared_state_->clock.now();
     if (shared_state_->microstackshots.claim_sample(sample_time))
         sample_microstackshot(cpu, sample_time);
@@ -5547,7 +5560,7 @@ void CompatibilityKernel::copy_kqueue_descriptor_state(
             queue != kqueues_.end()) {
             kqueues_[destination] = queue->second;
             if (poll_gate_.attached())
-                note_local_io_event_transition_locked();
+                note_local_io_event_transition_locked(true);
             return;
         }
         const auto duplicate = duplicated_descriptors_.find(source);

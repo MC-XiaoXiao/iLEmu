@@ -4,7 +4,9 @@
 #include "foundation/output.hpp"
 #include "jit_event_poll.hpp"
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_psynch_runtime.hpp"
 #include "kernel/kernel.hpp"
+#include "kernel/kevent_wire.hpp"
 #include "mach/guest_dispatch_policy.hpp"
 #include "mach/support.hpp"
 
@@ -150,8 +152,8 @@ int main()
             candidates, CompatibilityKernel::PollMode::Jit, false);
         index.record(0, kernel->event_poll_gate());
     };
-    const auto selected = [&] {
-        index.begin(*dirty, false, false, false, false, false, false, false);
+    const auto selected = [&](bool io_changed = false) {
+        index.begin(*dirty, false, io_changed, false, false, false, false, false);
         index.include_deadlines([&](std::size_t) {
             return kernel->needs_event_poll(state.clock.now(), 0);
         });
@@ -169,6 +171,8 @@ int main()
         poll();
         assert(candidates.empty());
         assert(!selected());
+        state.note_io_event_transition();
+        assert(!selected(true));
     };
     const auto complete = [&](std::uint32_t expected) {
         assert(selected());
@@ -203,6 +207,9 @@ int main()
             complete(darwin::mach::success);
         }
     }
+    park();
+    assert(kernel->interrupt_thread_wait(cpu, false));
+    assert(cpu.registers()[0] == darwin::mach::aborted && selected());
     park(1000);
     kernel->advance_time_by(999);
     assert(!selected());
@@ -219,6 +226,97 @@ int main()
     }
     complete(darwin::mach::terminated);
 
+    // Explicit destruction uses the same receive-object invalidation as
+    // task exit, without any scheduler wake or generic I/O transition.
+    const auto destroyed = state.allocate_mach_object();
+    assert(state.mach_port_objects.create(destroyed));
+    state.mach_semaphores[destroyed].owner_pid = other->process_.pid;
+    kernel->wait_on_semaphore_object(cpu, destroyed, {}, {}, false, name(*kernel, destroyed));
+    kernel->refresh_pending_event_processor_locked(0);
+    assert(selected());
+    poll();
+    assert(!kernel->deliver_pending_event(cpu));
+    assert(selected());
+    poll();
+    assert(!selected(true));
+    {
+        std::lock_guard lock { state.mach_mutex };
+        for (const auto& waiter : state.mach_semaphores.at(destroyed).waiters)
+            state.semaphore_terminations.insert(waiter);
+        mach_support::terminate_receive_object_locked(state, destroyed);
+    }
+    complete(darwin::mach::terminated);
+
+    constexpr auto address = AddressSpace::page_size;
+    memory->map(address, address, MemoryPermission::Read | MemoryPermission::Write);
+    const auto mapping = memory->share_mapping(address, address);
+    assert(mapping && other_memory->map_shared_mapping(address, *mapping,
+        AddressSpace::PageMappingMode::Shared, VmInheritance::Share));
+    const auto mutex_args = [&](Cpu& target, bool shared) {
+        target.registers().fill(0);
+        target.registers()[0] = address;
+        target.registers()[1] = DarwinPsynchRuntime::generation_increment;
+        target.registers()[5] = shared ? DarwinPsynchRuntime::process_shared_flag : 0;
+    };
+    const auto park_mutex = [&](bool shared, bool timed = false) {
+        mutex_args(cpu, shared);
+        kernel->dispatch_bsd_psynch(cpu, 301); // psynch_mutexwait
+        auto& wait = kernel->pending_psynch_waits_.at(0);
+        assert(wait.process_shared == shared);
+        if (timed) wait.deadline = state.clock.now() + 1000;
+        kernel->refresh_pending_event_processor_locked(0);
+        assert(selected());
+        poll();
+        assert(!kernel->deliver_pending_event(cpu));
+        assert(selected());
+        poll();
+        assert(candidates.empty() && !selected());
+        assert(selected(true) == shared);
+    };
+    for (bool shared : {false, true}) {
+        park_mutex(shared);
+        auto& source = shared ? other_cpu : sibling;
+        mutex_args(source, shared);
+        (shared ? other : kernel)->dispatch_bsd_psynch(source, 302); // psynch_mutexdrop
+        assert(selected(shared));
+        poll();
+        assert(candidates == std::vector<std::size_t>{0});
+        assert(kernel->deliver_pending_event(cpu));
+        assert(kernel->pending_psynch_waits_.empty());
+    }
+    park_mutex(false, true);
+    kernel->advance_time_by(999);
+    assert(!selected(true));
+    kernel->advance_time_by(1);
+    complete(60); // ETIMEDOUT
+    park_mutex(false);
+    assert(kernel->interrupt_thread_wait(cpu, false) && selected());
+    assert(kernel->pending_psynch_waits_.empty());
+
+    auto& queue = kernel->kqueues_[darwin::kqueue::workqueue_descriptor];
+    queue.emplace_back().filter = darwin::kqueue::filter_user;
+    kernel->note_local_io_event_transition_locked(true);
+    assert(selected());
+    poll();
+    assert(kernel->workqueue_mach_poll_cache_ && kernel->workqueue_timer_snapshot_);
+    const auto observed = kernel->workqueue_mach_poll_cache_->local_generation;
+    const auto scoped = kernel->workqueue_mach_poll_cache_->scoped_generation;
+    kernel->note_local_io_event_transition_locked();
+    assert(selected());
+    poll();
+    assert(kernel->workqueue_mach_poll_cache_->local_generation == observed);
+    assert(kernel->workqueue_mach_poll_cache_->scoped_generation == scoped);
+    assert(kernel->workqueue_timer_snapshot_->generation == observed);
+    assert(!selected(true));
+    kernel->note_local_io_event_transition_locked(true);
+    assert(selected());
+    poll();
+    assert(kernel->workqueue_mach_poll_cache_->local_generation != observed);
+    kernel->note_workqueue_kevent_transition();
+    assert(!kernel->workqueue_timer_snapshot_ && selected());
+    kernel->kqueues_.erase(darwin::kqueue::workqueue_descriptor);
+    poll();
+
     // POSIX semaphores have no Mach object generation to subscribe to.
     kernel->wait_on_semaphore_object(
         cpu, 0, { }, { }, true, 0, { }, std::make_shared<SemaphoreState>());
@@ -226,4 +324,65 @@ int main()
     assert(!kernel->pending_io_mach_observation_current_locked(
         0, state.mach_queue_generation_snapshot()));
     assert(kernel->abort_thread(cpu, true, false));
+
+    // A local NOTE_TRIGGER changes no shared I/O generation. The workqueue
+    // must still redrive its EVFILT_READ on the inner kqueue in this pass.
+    namespace kq = darwin::kqueue;
+    assert(kernel->pthread_runtime_.register_process({}));
+    assert(kernel->pthread_runtime_.open_workqueue(1,
+        DarwinPthreadRuntime::maximum_workqueue_priority_count));
+    kernel->dispatch_bsd_kqueue(sibling, 362); // kqueue
+    const auto inner = sibling.registers()[0];
+    const auto change_user = [&](bool trigger) {
+        KeventValue change{};
+        change.filter = kq::filter_user;
+        change.flags = trigger ? 0 : kq::event_add;
+        change.filter_flags = trigger ? kq::user_note_trigger : 0;
+        const KeventWireFormat wire{kq::WireFormat::Legacy32};
+        assert(wire.write(*memory, address, change));
+        sibling.registers().fill(0);
+        sibling.registers()[0] = inner;
+        sibling.registers()[1] = address;
+        sibling.registers()[2] = 1;
+        kernel->dispatch_bsd_kqueue(sibling, 363); // kevent
+        assert(sibling.registers()[0] == 0);
+    };
+    change_user(false);
+    kernel->kqueues_.try_emplace(kq::workqueue_descriptor);
+    assert(kernel->apply_kevent_change(kq::workqueue_descriptor,
+        KeventValue{.ident = inner, .filter = kq::filter_read, .flags = kq::event_add}) == 0);
+    kernel->note_workqueue_kevent_transition();
+    assert(selected());
+    poll();
+    assert(kernel->workqueue_mach_poll_cache_ && !kernel->workqueue_kevent_queued_);
+    const auto retained = kernel->workqueue_mach_poll_cache_->local_generation;
+
+    const auto unrelated = state.allocate_mach_object();
+    assert(state.mach_port_objects.create(unrelated));
+    state.mach_semaphores[unrelated].owner_pid = kernel->process_.pid;
+    const auto port = name(*kernel, unrelated);
+    kernel->wait_on_semaphore_object(cpu, unrelated, {}, {}, false, port);
+    kernel->refresh_pending_event_processor_locked(0);
+    assert(selected());
+    poll();
+    assert(!kernel->deliver_pending_event(cpu));
+    assert(selected());
+    poll();
+    sibling.registers()[0] = port;
+    kernel->dispatch_mach_semaphore_trap(sibling, 33);
+    complete(darwin::mach::success);
+    assert(selected());
+    poll();
+    assert(kernel->workqueue_mach_poll_cache_ &&
+        kernel->workqueue_mach_poll_cache_->local_generation == retained);
+    assert(!kernel->pthread_runtime_.has_pending_workitems());
+    assert(!selected());
+
+    change_user(true);
+    assert(selected());
+    poll();
+    // No thread creation callback is installed, so the requested worker
+    // remains queued for service instead of consuming the event.
+    assert(kernel->workqueue_kevent_queued_);
+    assert(kernel->pthread_runtime_.has_pending_workitems());
 }

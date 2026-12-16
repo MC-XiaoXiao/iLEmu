@@ -23,7 +23,7 @@
 #include "jit_policy.hpp"
 #include "native_process_runtime.hpp"
 #include "process.hpp"
-#include "runtime_reaper.hpp"
+#include "jit_lifecycle.hpp"
 #include "resource_policy.hpp"
 #include "runtime/live_button_scheduler.hpp"
 #include "runtime/physical_input.hpp"
@@ -1461,26 +1461,6 @@ void EmulatorSession::run()
         runtime.translation_profile_mapping_generation =
             runtime.memory->translation_profile_mapping_generation();
     };
-    const auto apply_jit_runtime_class = [native_a32, &jit_code_cache_governor](
-                                             Runtime& runtime,
-                                             JitCodeCacheClass cache_class) {
-        if (native_a32 || runtime.jit_cache_class == cache_class)
-            return;
-        runtime.jit_cache_class = cache_class;
-        if (runtime.jit_cache_reservation) {
-            const auto shared_slab = jit_code_cache_governor.reclassify(
-                *runtime.jit_cache_reservation, cache_class,
-                runtime.fresh_spawn_address_space);
-            if (shared_slab && runtime.fresh_spawn_address_space)
-                runtime.cpus->set_jit_code_cache_size(*shared_slab);
-        }
-        runtime.cpus->set_jit_artifact_retention(
-            cache_class == JitCodeCacheClass::BootCritical
-                ? JitArtifactRetention::BootWorkingSet
-                : cache_class == JitCodeCacheClass::Foreground
-                    ? JitArtifactRetention::Normal
-                    : JitArtifactRetention::Background);
-    };
     const auto set_interaction_throttle = [&](bool active) {
         if (std::exchange(interaction_throttle_active, active) == active ||
             !active || precompiling_runtimes.empty())
@@ -1772,6 +1752,25 @@ void EmulatorSession::run()
     }
     initial->allocated.assign(initial_guest_thread_slots, false);
     Runtime* initial_runtime = initial.get();
+    Runtime* display_scanout_owner = nullptr;
+    const auto apply_jit_runtime_class = [&](Runtime& runtime,
+        JitClassTransition transition, bool activating) {
+        if (native_a32) {
+            if (transition != JitClassTransition::Live)
+                runtime.cpus->clear_cache();
+            return;
+        }
+        const bool critical = &runtime == initial_runtime || &runtime == display_scanout_owner;
+        const auto desired = classify_jit_image(*runtime.kernel->process().execution_policy,
+            critical, activating || runtime.image_activation_pending);
+        const bool resized = apply_jit_class(runtime, desired, transition,
+            jit_code_cache_governor, runtime_reaper, host_resources);
+        if (resized && transition == JitClassTransition::Live) {
+            std::erase(precompiling_runtimes, &runtime);
+            runtime.cpus->set_translation_profile(runtime.jit_translation_profile,
+                runtime.precompile_phase, profile_recording_enabled, profile_background_warming_enabled);
+        }
+    };
     CatalogMaintenance catalog_maintenance {
         session_catalog, guest_architecture, host_resources };
     runtimes.push_back(std::move(initial));
@@ -2146,7 +2145,7 @@ void EmulatorSession::run()
             -> std::optional<std::uint32_t> {
             const auto child_pid = next_pid++;
             auto child = std::make_unique<Runtime>();
-            // Start lean. A fresh interactive image can grow before first execution.
+            // Both image installation paths size the replacement before translation.
             child->jit_cache_class = JitCodeCacheClass::Background;
             if (!native_a32) {
                 if (runtime_ptr->kernel->process().pid == 1U && interaction_throttle_active)
@@ -2335,7 +2334,6 @@ void EmulatorSession::run()
                     }
                     auto& child_cpu = child_runtime->cpus->cpu(0);
                     child_cpu.reset();
-                    child_cpu.clear_cache();
                     child_cpu.registers().fill(0);
                     child_cpu.registers()[13] = loaded.stack_pointer;
                     child_cpu.registers()[15] = loaded.entry_point;
@@ -2343,12 +2341,9 @@ void EmulatorSession::run()
                     // Install the new image's frozen prediction only after the
                     // old native cache has been cleared. Otherwise the clear
                     // immediately restarts the same complete plan.
-                    const bool system_ui = path.ends_with("/backboardd") ||
-                        path.ends_with("/SpringBoard");
-                    apply_jit_runtime_class(*child_runtime,
-                        system_ui ? JitCodeCacheClass::BootCritical :
-                        interactive_activation ? JitCodeCacheClass::Foreground
-                                               : JitCodeCacheClass::Background);
+                    apply_jit_runtime_class(*child_runtime, JitClassTransition::FreshImage,
+                        interactive_activation ||
+                            initial_runtime->kernel->active_client_process_id() == child_pid);
                     assign_jit_process_profile(*child_runtime, loaded,
                         precompile_phase_for_lifecycle(interactive_activation));
                     child_runtime->kernel->install_loaded_image_hle(
@@ -2918,7 +2913,6 @@ void EmulatorSession::run()
         std::uint64_t host_sync_deficit_max_nanoseconds { };
     };
     std::optional<DisplayClockWindow> display_clock_window;
-    Runtime* display_scanout_owner = nullptr;
     std::vector<std::uint32_t> foreground_processes;
     std::vector<std::uint32_t> visible_processes;
     using ClassSnapshot = std::tuple<std::optional<std::uint32_t>,
@@ -2969,19 +2963,15 @@ void EmulatorSession::run()
                 scheduler.set_task_qos_policy(process_id, policy.qos_policy());
             if (policy.role() == DarwinProcessRole::FocalUi)
                 foreground_processes.push_back(process_id);
-            const auto critical = runtime.get() == initial_runtime ||
-                                  runtime.get() == display_scanout_owner;
             const auto interactive =
                 runtime->image_activation_pending ||
                 policy.visible().value_or(false) ||
                 (active_process && *active_process == process_id) ||
                 (transition_destination && *transition_destination == process_id);
-            if (!native_a32 && (interactive || runtime->kernel->system_ui_process()))
+            const bool visible = !native_a32 && (interactive || runtime->kernel->system_ui_process());
+            if (visible)
                 visible_processes.push_back(process_id);
-            apply_jit_runtime_class(
-                *runtime, critical      ? JitCodeCacheClass::BootCritical
-                          : interactive ? JitCodeCacheClass::Foreground
-                                        : JitCodeCacheClass::Background);
+            apply_jit_runtime_class(*runtime, JitClassTransition::Live, visible);
         }
     };
     observed_display_submissions = initial_runtime->kernel->display_submitted_frames();
@@ -5648,7 +5638,6 @@ void EmulatorSession::run()
                     runtime.kernel->prepare_exec(pending.processor);
                     auto& exec_cpu = runtime.cpus->cpu(pending.processor);
                     exec_cpu.reset();
-                    exec_cpu.clear_cache();
                     exec_cpu.registers().fill(0);
                     exec_cpu.registers()[13] = loaded.stack_pointer;
                     exec_cpu.registers()[15] = loaded.entry_point;
@@ -5661,14 +5650,8 @@ void EmulatorSession::run()
                         initial_runtime->kernel->active_client_process_id();
                     const auto interactive_activation =
                         transition_destination || exec_active_process == process_id;
-                    const auto critical_runtime =
-                        &runtime == initial_runtime ||
-                        display_scanout_owner == &runtime;
-                    apply_jit_runtime_class(runtime,
-                        critical_runtime ? JitCodeCacheClass::BootCritical
-                        : interactive_activation
-                            ? JitCodeCacheClass::Foreground
-                            : JitCodeCacheClass::Background);
+                    apply_jit_runtime_class(runtime, JitClassTransition::ReplacedImage,
+                        interactive_activation);
                     assign_jit_process_profile(runtime, loaded,
                         precompile_phase_for_lifecycle(interactive_activation));
                     runtime.kernel->install_loaded_image_hle(

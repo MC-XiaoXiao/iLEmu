@@ -753,7 +753,8 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                 0U;
             if (priority >= pthread_runtime_.workqueue_priority_count() ||
                 !pthread_runtime_.enqueue_workitem(DarwinWorkqueueItem {
-                    item_address, priority, affinity, overcommit })) {
+                    .address = item_address, .priority = priority, .affinity = affinity,
+                    .overcommit = overcommit, .kevent_qos_override = std::nullopt })) {
                 bsd_error(cpu,
                     priority >= pthread_runtime_.workqueue_priority_count()
                         ? bsd_support::invalid_argument
@@ -850,7 +851,7 @@ bool CompatibilityKernel::dispatch_bsd_pthread(Cpu& cpu, std::uint32_t number)
                         ++errors;
                     }
                 }
-                note_local_io_event_transition_locked();
+                note_local_io_event_transition_locked(true);
                 if (errors != 0U) {
                     bsd_success(cpu, errors);
                     return true;

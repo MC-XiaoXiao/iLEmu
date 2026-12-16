@@ -706,7 +706,7 @@ void CompatibilityKernel::dispatch_bsd_socket(Cpu& cpu, std::uint32_t number)
             // Replace the unconnected socket subscription with the new pair.
             shared_state_->note_io_object_transition(socket_options_.at(fd)->unix_io_object_id);
             shared_state_->note_io_object_transition(socket_pair_endpoints_.at(fd).io_object_id());
-            note_local_io_event_transition_locked();
+            note_local_io_event_transition_locked(true);
         }
         output_.write("[network] connected pair=" + std::to_string(pair) +
                       " listener-pid=" + std::to_string(listener->owner_pid) +

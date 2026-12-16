@@ -1157,7 +1157,7 @@ private:
     [[nodiscard]] bool append_pending_io_mach_dependencies_locked(
         std::size_t processor, std::uint64_t io_generation);
     [[nodiscard]] std::uint64_t io_event_generation_snapshot_locked() const;
-    void note_local_io_event_transition_locked() noexcept;
+    void note_local_io_event_transition_locked(bool descriptors_changed = false) noexcept;
     [[nodiscard]] std::uint32_t socket_io_object_locked(std::uint32_t fd) const;
     [[nodiscard]] std::uint8_t descriptor_interest_locked(std::uint32_t fd,
         IoObjectGeneration::Mask& objects) const;
@@ -1443,6 +1443,7 @@ private:
     bool workqueue_kevent_redrive_ { };
     std::map<std::uint32_t, std::set<std::uint32_t>> workqueue_kevent_processors_;
     // Knote changes key the timer view; workqueue slot changes invalidate it.
+    std::uint64_t workqueue_observation_generation_ { };
     mutable std::optional<TimerDeadlineSnapshot> workqueue_timer_snapshot_;
     struct WorkqueueMachPollCache {
         std::uint64_t generation { };

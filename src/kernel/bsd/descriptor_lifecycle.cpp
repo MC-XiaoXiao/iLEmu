@@ -87,14 +87,14 @@ bool CompatibilityKernel::release_file_descriptor(std::uint32_t descriptor)
     listening_sockets_.erase(descriptor);
     socket_options_.erase(descriptor);
     if (erased != 0 && object) {
-        note_local_io_event_transition_locked();
+        note_local_io_event_transition_locked(true);
         shared_state_->note_io_object_transition(object);
     } else if (erased != 0 && local_only) {
-        note_local_io_event_transition_locked();
+        note_local_io_event_transition_locked(true);
     } else if (erased != 0) {
         // Closing a watched descriptor can detach even a vnode-only knote.
         if (poll_gate_.attached())
-            note_local_io_event_transition_locked();
+            note_local_io_event_transition_locked(true);
         else
             ++host_poll_descriptor_generation_;
         shared_state_->note_io_event_transition();

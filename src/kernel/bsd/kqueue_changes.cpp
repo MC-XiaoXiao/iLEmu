@@ -13,8 +13,10 @@ namespace ilemu {
 std::uint32_t CompatibilityKernel::apply_kevent_change(
     std::uint32_t queue_fd, const KeventValue& value)
 {
-    if (queue_fd == darwin::kqueue::workqueue_descriptor)
+    if (queue_fd == darwin::kqueue::workqueue_descriptor) {
+        ++workqueue_observation_generation_;
         workqueue_mach_poll_cache_.reset();
+    }
     auto queue = kqueues_.find(queue_fd);
     if (queue == kqueues_.end())
         return bsd_support::bad_file_descriptor;
@@ -75,14 +77,13 @@ std::uint32_t CompatibilityKernel::apply_kevent_change(
                     descriptor->second == "fsevents-device"))
                 return darwin::error::not_supported;
         }
-        KeventRegistration registration {
-            ident,
-            signed_filter,
-            flags,
-            filter_flags,
-            data,
-            user_data,
-        };
+        KeventRegistration registration { };
+        registration.ident = ident;
+        registration.filter = signed_filter;
+        registration.flags = flags;
+        registration.filter_flags = filter_flags;
+        registration.data = data;
+        registration.user_data = user_data;
         registration.qos = value.qos;
         registration.extension = value.extension;
         if (found != queue->second.end()) {

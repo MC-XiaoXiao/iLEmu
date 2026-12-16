@@ -172,7 +172,7 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
             }
         }
         if (posted)
-            note_local_io_event_transition_locked();
+            note_local_io_event_transition_locked(true);
     }
     const auto handler = signal_actions_[signal][0];
     if (signal != darwin::signal::resume &&

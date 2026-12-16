@@ -35,9 +35,11 @@ public:
     [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
         const JitArtifactKey& key) noexcept;
     // Only compiler-produced native artifacts may enter the signing queue.
-    // Low-priority (background daemon) offers yield the top 24 MiB of a
-    // >=64 MiB pack quota so BootCritical and Foreground UI blocks persist.
-    void offer(std::shared_ptr<const BlockArtifact> artifact,
+    // Interactive demand and background work have independent queues,
+    // authenticated commits and bounded disk partitions.
+    // Admission never waits on the writer. Only Busy denotes lock contention.
+    enum class Admission { Accepted, Busy, Rejected };
+    Admission offer(std::shared_ptr<const BlockArtifact> artifact,
         bool high_priority = true) noexcept;
     void cancel_writeback() noexcept;
     // Persistence-worker operations: retire optional native files before a
@@ -53,6 +55,8 @@ private:
     struct Impl;
     explicit JitNativeCache(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
+    // Destroy the secondary writer before releasing the namespace lease.
+    std::unique_ptr<JitNativeCache> interactive_;
 };
 
 } // namespace ilemu
