@@ -516,7 +516,9 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
                 orientation = state_->system_interface_orientation.value_or(
                     DisplayOrientation::Portrait);
             }
-            event = accelerometer_.sample(now, state_->sensors.get(), orientation);
+            event = accelerometer_.sample(now, state_->sensors.get(), orientation,
+                registry_.routine_policy() ==
+                    UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration);
         }
         // An available sensor can lack a fresh reading. Its next deadline
         // still advances and the scheduler must retire the old wakeup.
