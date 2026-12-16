@@ -81,11 +81,19 @@ public:
     [[nodiscard]] std::uint32_t create_shader(std::uint32_t type);
     [[nodiscard]] Shader* shader(std::uint32_t name);
     [[nodiscard]] const Shader* shader(std::uint32_t name) const;
+    [[nodiscard]] bool is_shader(std::uint32_t name) const
+    {
+        return shaders_.contains(name);
+    }
     void delete_shader(std::uint32_t name);
 
     [[nodiscard]] std::uint32_t create_program();
     [[nodiscard]] Program* program(std::uint32_t name);
     [[nodiscard]] const Program* program(std::uint32_t name) const;
+    [[nodiscard]] bool is_program(std::uint32_t name) const
+    {
+        return programs_.contains(name);
+    }
     void delete_program(std::uint32_t name);
 
     [[nodiscard]] bool attach_shader(
@@ -110,12 +118,12 @@ public:
         std::uint32_t program, std::uint32_t type) const;
 
 private:
+    [[nodiscard]] std::uint32_t allocate_object_name();
     void collect_deleted_shaders();
 
     std::map<std::uint32_t, Shader> shaders_;
     std::map<std::uint32_t, Program> programs_;
-    std::uint32_t next_shader_ { 1U };
-    std::uint32_t next_program_ { 1U };
+    std::uint32_t next_object_name_ { 1U };
 };
 
 } // namespace ilemu

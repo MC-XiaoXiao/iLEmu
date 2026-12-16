@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -17,6 +18,10 @@ inline constexpr std::uint32_t invalid_value = 0x0501U;
 inline constexpr std::uint32_t invalid_operation = 0x0502U;
 inline constexpr std::uint32_t out_of_memory = 0x0505U;
 
+// PVRTC RGB 4/2 bpp, followed by RGBA 4/2 bpp.
+inline constexpr std::array compressed_formats { 0x8c00U, 0x8c01U, 0x8c02U, 0x8c03U };
+inline constexpr std::uint32_t dither = 0x0bd0U;
+inline constexpr std::uint32_t multisample = 0x809dU;
 inline constexpr std::uint32_t texture_cube_map = 0x8513U;
 inline constexpr std::uint32_t cube_positive_x = 0x8515U;
 inline constexpr std::uint32_t cube_negative_z = 0x851aU;

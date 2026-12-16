@@ -20,6 +20,7 @@ namespace ilemu {
 // graphics dependency and queue-capacity wait. It owns no guest host pointer.
 struct OpenGlesHle::ReadPixelsOutput {
     AddressSpace::MappingObservation mapping;
+    std::uint32_t address { };
     std::size_t stride { }, extent { };
 };
 
@@ -36,17 +37,24 @@ OpenGlesHle::capture_read_pixels_output(UserlandHleCall& call)
     if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8)
         return output;
     const auto row = static_cast<std::uint64_t>(width) * 4U;
-    const auto stride = (row + alignment - 1U) & ~(alignment - 1U);
+    const auto row_bytes = context->pack_row_length
+        ? static_cast<std::uint64_t>(context->pack_row_length) * 4U : row;
+    const auto stride = (row_bytes + alignment - 1U) & ~(alignment - 1U);
     const auto extent =
         stride * (static_cast<std::uint32_t>(height) - 1U) + row;
-    if (extent > gles_abi::maximum_resource_bytes ||
-        static_cast<std::uint64_t>(call.argument(6)) + extent >
-            (std::uint64_t { 1 } << 32U))
+    constexpr auto end = std::uint64_t { 1 } << 32U;
+    const auto skipped_rows = stride * context->pack_skip_rows;
+    if (skipped_rows >= end || extent > gles_abi::maximum_resource_bytes)
         return output;
+    const auto address = call.argument(6) + skipped_rows +
+                         4ULL * context->pack_skip_pixels;
+    if (address >= end || extent > end - address)
+        return output;
+    output->address = static_cast<std::uint32_t>(address);
     output->stride = static_cast<std::size_t>(stride);
     output->extent = static_cast<std::size_t>(extent);
     output->mapping =
-        call.memory().observe_mapping(call.argument(6), output->extent);
+        call.memory().observe_mapping(output->address, output->extent);
     return output;
 }
 
@@ -199,7 +207,7 @@ void OpenGlesHle::write_read_pixels(UserlandHleCall& call,
     const auto width = static_cast<std::int32_t>(call.argument(2));
     const auto height = static_cast<std::int32_t>(call.argument(3));
     const auto format = call.argument(4);
-    const auto output = call.argument(6);
+    const auto output = destination.address;
     if (frame.pixels.size() !=
         static_cast<std::size_t>(frame.width) * frame.height) {
         set_gl_error(call, gles_abi::invalid_operation);

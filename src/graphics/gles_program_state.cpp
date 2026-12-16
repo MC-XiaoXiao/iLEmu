@@ -18,13 +18,21 @@ void GlesProgramState::reset()
 {
     shaders_.clear();
     programs_.clear();
-    next_shader_ = 1U;
-    next_program_ = 1U;
+    next_object_name_ = 1U;
+}
+
+std::uint32_t GlesProgramState::allocate_object_name()
+{
+    // Programs and shaders share a namespace, including after wraparound.
+    while (!next_object_name_ || is_shader(next_object_name_) ||
+           is_program(next_object_name_))
+        ++next_object_name_;
+    return next_object_name_++;
 }
 
 std::uint32_t GlesProgramState::create_shader(std::uint32_t type)
 {
-    const auto name = next_shader_++;
+    const auto name = allocate_object_name();
     Shader value;
     value.type = type;
     shaders_.emplace(name, std::move(value));
@@ -55,7 +63,7 @@ void GlesProgramState::delete_shader(std::uint32_t name)
 
 std::uint32_t GlesProgramState::create_program()
 {
-    const auto name = next_program_++;
+    const auto name = allocate_object_name();
     programs_.try_emplace(name);
     return name;
 }

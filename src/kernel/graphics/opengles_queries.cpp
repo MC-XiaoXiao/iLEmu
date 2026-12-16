@@ -1,0 +1,747 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "kernel/opengles_hle.hpp"
+#include "opengles_numeric.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <sstream>
+#include <type_traits>
+
+namespace ilemu {
+namespace {
+    namespace gl = gles_abi;
+    constexpr std::uint32_t uniform_bindings = 24U;
+    constexpr std::uint32_t feedback_bindings = 4U;
+    constexpr std::uint32_t draw_buffers = 4U;
+    constexpr std::uint32_t uniform_block_bytes = 16384U;
+    constexpr std::uint32_t stage_blocks = 12U;
+
+    enum class Getter { Boolean, Integer, Integer64, Float, Fixed };
+    // Keep the source's native C++ type until the final conversion. Enums
+    // and normalized reals have additional GLES conversion rules.
+    enum class Conversion { Numeric, Enum, Normalized };
+
+    template <class Integer, class T>
+    Integer query_integer(T value, Conversion conversion)
+    {
+        if constexpr (std::is_floating_point_v<T>) {
+            using Limits = std::numeric_limits<Integer>;
+            if (std::isnan(value))
+                return 0;
+            auto number = static_cast<double>(value);
+            if (conversion == Conversion::Normalized) {
+                if (number <= -1.0)
+                    return Limits::min();
+                number *= static_cast<double>(Limits::max());
+            }
+            if (number >= static_cast<double>(Limits::max()))
+                return Limits::max();
+            if (number <= static_cast<double>(Limits::min()))
+                return Limits::min();
+            return static_cast<Integer>(std::round(number));
+        } else if constexpr (std::is_same_v<T, std::int64_t> &&
+                             sizeof(Integer) < sizeof(T)) {
+            return static_cast<Integer>(
+                std::clamp<T>(value, std::numeric_limits<Integer>::min(),
+                    std::numeric_limits<Integer>::max()));
+        } else {
+            // Preserve all bits of unsigned names and stencil masks.
+            return static_cast<Integer>(value);
+        }
+    }
+
+    template <class T, std::size_t N>
+    bool write_query(UserlandHleCall& call, std::uint32_t address,
+        Getter getter, const std::array<T, N>& values, Conversion conversion)
+    {
+        const auto write = [&](auto convert) {
+            std::array<decltype(convert(T { })), N> result;
+            std::transform(
+                values.begin(), values.end(), result.begin(), convert);
+            const auto bytes = std::as_bytes(std::span { result });
+            return address &&
+                   call.memory().accessible(
+                       address, bytes.size(), MemoryPermission::Write) &&
+                   call.memory().copy_to_user(address, bytes);
+        };
+        switch (getter) {
+        case Getter::Boolean:
+            return write(
+                [](T v) { return static_cast<std::uint8_t>(v != T { }); });
+        case Getter::Integer:
+            return write([=](T v) {
+                return query_integer<std::int32_t>(v, conversion);
+            });
+        case Getter::Integer64:
+            return write([=](T v) {
+                return query_integer<std::int64_t>(v, conversion);
+            });
+        case Getter::Float:
+            return write([](T v) { return static_cast<float>(v); });
+        case Getter::Fixed:
+            return write([=](T v) {
+                if (conversion == Conversion::Enum)
+                    return static_cast<std::uint32_t>(v);
+                if constexpr (std::is_same_v<T, std::uint32_t>)
+                    return encode_gles_real(
+                        static_cast<float>(static_cast<std::int32_t>(v)), true);
+                return encode_gles_real(static_cast<float>(v), true);
+            });
+        }
+        return false;
+    }
+
+    template <class T>
+    bool write_query(UserlandHleCall& call, std::uint32_t address,
+        Getter getter, T value, Conversion conversion = Conversion::Numeric)
+    {
+        return write_query(
+            call, address, getter, std::array { value }, conversion);
+    }
+
+    bool hint_target(std::uint32_t target)
+    {
+        switch (target) {
+        case 0x8192U: // GENERATE_MIPMAP_HINT
+        case 0x8b8bU: // FRAGMENT_SHADER_DERIVATIVE_HINT
+        case 0x0c50U: // PERSPECTIVE_CORRECTION_HINT
+        case 0x0c51U: // POINT_SMOOTH_HINT
+        case 0x0c52U: // LINE_SMOOTH_HINT
+        case 0x0c54U: // FOG_HINT
+            return true;
+        default: return false;
+        }
+    }
+
+    std::vector<std::string> extensions(
+        OpenGlesGuestCapabilitySet profile, std::uint32_t api)
+    {
+        std::istringstream stream { open_gles_extensions(profile, api) };
+        std::vector<std::string> names;
+        for (std::string name; stream >> name;)
+            names.push_back(std::move(name));
+        return names;
+    }
+
+    std::uint32_t framebuffer_bits(const auto& context, std::uint32_t name,
+        const GlesResourceStore::TextureLevel* level)
+    {
+        const auto framebuffer =
+            context.framebuffers.find(context.bound_framebuffer);
+        if (framebuffer == context.framebuffers.end())
+            return name == 0x0d56U ? 24U : 8U;
+        const auto& attachments = framebuffer->second;
+        const auto format = [&](std::uint32_t buffer) {
+            const auto& buffers = context.sharegroup->renderbuffers;
+            const auto it = buffers.find(buffer);
+            return it == buffers.end() ? 0U : it->second.internal_format;
+        };
+        if (name == 0x0d56U) {
+            const auto depth = format(attachments.depth_renderbuffer);
+            return depth == gl::depth_component16 ? 16U : depth ? 24U : 0U;
+        }
+        if (name == 0x0d57U)
+            return format(attachments.stencil_renderbuffer) ? 8U : 0U;
+        if (!attachments.color_texture && !attachments.color_renderbuffer)
+            return 0U;
+        const auto color = attachments.color_renderbuffer
+                               ? format(attachments.color_renderbuffer)
+                           : level ? level->internal_format
+                                   : 0U;
+        switch (color) {
+        case 0x8056U: return 4U; // RGBA4
+        case 0x8057U: return name == 0x0d55U ? 1U : 5U; // RGB5_A1
+        case 0x8d62U: // RGB565
+            return name == 0x0d55U ? 0U : name == 0x0d53U ? 6U : 5U;
+        case gl::rgb:
+        case 0x8051U: return name == 0x0d55U ? 0U : 8U; // RGB8
+        default: return 8U;
+        }
+    }
+} // namespace
+
+void OpenGlesHle::register_queries(UserlandHleRegistry& registry)
+{
+    const auto add = [&registry](std::string symbol,
+                         UserlandHleRegistry::Handler handler) {
+        registry.register_function("/OpenGLES.framework/OpenGLES",
+            std::move(symbol), std::move(handler));
+    };
+    const auto query = [this](UserlandHleCall& call, Getter getter) {
+        const auto* context = current_context(call);
+        if (!context)
+            return set_gl_error(call, gl::invalid_operation);
+        const auto& state = *context;
+        const auto name = call.argument(0);
+        const auto address = call.argument(1);
+        if (!address)
+            return set_gl_error(call, gl::invalid_value);
+        const auto send = [&](const auto& values,
+                              Conversion mode = Conversion::Numeric) {
+            if (!write_query(call, address, getter, values, mode))
+                set_gl_error(call, gl::invalid_value);
+        };
+        const auto enumerated = [&](std::uint32_t value) {
+            send(value, Conversion::Enum);
+        };
+        const auto normalized = [&](const auto& values) {
+            send(values, Conversion::Normalized);
+        };
+        const auto& profile =
+            open_gles_guest_capabilities(state.guest_capabilities);
+        const auto& unit = state.texture_units[state.active_texture_unit];
+        const auto& arrays = state.vertex_arrays();
+        const auto& coords =
+            arrays.texture_arrays[state.client_active_texture_unit];
+        if (hint_target(name)) {
+            const auto it = state.hints.find(name);
+            return enumerated(it == state.hints.end() ? 0x1100U : it->second);
+        }
+        if ((name >= gl::light0 && name <= gl::light7) ||
+            (name >= 0x3000U && name <= 0x3005U)) // CLIP_PLANE0..5
+            return send(state.enabled_capabilities.contains(name));
+        if (name >= 0x8825U && name < 0x8825U + draw_buffers) // DRAW_BUFFERi
+            return enumerated(name != 0x8825U           ? 0U
+                              : state.bound_framebuffer ? gl::color_attachment0
+                                                        : gl::back);
+        switch (name) {
+        case 0x821bU: return send(state.client_api); // MAJOR_VERSION
+        case 0x821cU:
+            return send(state.client_api == 1U ? 1U : 0U); // MINOR_VERSION
+        case 0x821dU: // NUM_EXTENSIONS
+            return send(
+                extensions(state.guest_capabilities, state.client_api).size());
+        case 0x86a2U: return send(gl::compressed_formats.size());
+        case 0x86a3U: return send(gl::compressed_formats, Conversion::Enum);
+        case 0x8dfaU: return send(true); // SHADER_COMPILER
+        case 0x8df9U: // NUM_SHADER_BINARY_FORMATS
+        case 0x87feU: return send(0); // NUM_PROGRAM_BINARY_FORMATS
+        case 0x8df8U: // SHADER_BINARY_FORMATS
+        case 0x87ffU: return; // PROGRAM_BINARY_FORMATS (empty)
+        case 0x8b8dU: return send(state.current_program);
+        case gl::viewport_query: return send(state.viewport);
+        case gl::scissor_box: return send(state.scissor_box);
+        case gl::color_write_mask: return send(state.color_mask);
+        case 0x0c22U: return normalized(state.clear_color);
+        case gl::current_color: return normalized(state.current_color);
+        case gl::current_normal: return normalized(state.current_normal);
+        case 0x0b03U:
+            return send(Vec4 { 0, 0, 0, 1 }); // CURRENT_TEXTURE_COORDS
+        case gl::front_face_query: return enumerated(state.front_face);
+        case gl::cull_face_mode: return enumerated(state.cull_mode);
+        case gl::line_width_query: return send(state.line_width);
+        case 0x8038U: return send(state.polygon_factor);
+        case 0x2a00U: return send(state.polygon_units);
+        case 0x0b12U: // SMOOTH_POINT_SIZE_RANGE
+        case 0x846dU:
+            return send(std::array { 1.0F, 64.0F }); // ALIASED_POINT_SIZE_RANGE
+        case 0x0b22U: // SMOOTH_LINE_WIDTH_RANGE
+        case 0x846eU:
+            return send(std::array { 1.0F, 1.0F }); // ALIASED_LINE_WIDTH_RANGE
+        case 0x0b11U: // POINT_SIZE
+        case 0x8128U: return send(1.0F); // POINT_FADE_THRESHOLD_SIZE
+        case 0x8126U: return send(0.0F); // POINT_SIZE_MIN
+        case 0x8127U: return send(64.0F); // POINT_SIZE_MAX
+        case 0x8129U:
+            return send(Vec3 { 1, 0, 0 }); // POINT_DISTANCE_ATTENUATION
+        case gl::dither: return send(state.dither);
+        case gl::blend:
+        case gl::cull_face:
+        case gl::scissor_test:
+        case gl::polygon_offset_fill:
+        case gl::lighting:
+        case gl::color_material:
+        case gl::normalize:
+        case gl::rescale_normal:
+        case gl::multisample:
+        case gl::texture_cube_map:
+        case 0x0b10U: // POINT_SMOOTH
+        case 0x0b20U: // LINE_SMOOTH
+        case 0x0b60U: // FOG
+        case 0x0b71U: // DEPTH_TEST
+        case 0x0b90U: // STENCIL_TEST
+        case 0x0bf2U: // COLOR_LOGIC_OP
+        case 0x809eU: // SAMPLE_ALPHA_TO_COVERAGE
+        case 0x809fU: // SAMPLE_ALPHA_TO_ONE
+        case 0x80a0U: // SAMPLE_COVERAGE
+        case 0x8840U: // MATRIX_PALETTE_OES
+        case 0x8861U: // POINT_SPRITE_OES
+        case 0x8c89U: // RASTERIZER_DISCARD
+        case 0x8d69U: // PRIMITIVE_RESTART_FIXED_INDEX
+            return send(state.enabled_capabilities.contains(name));
+        case gl::texture_2d: return send(unit.texture_2d_enabled);
+        case gl::texture_rectangle_apple:
+            return send(unit.texture_rectangle_enabled);
+        case gl::alpha_test:
+        case gl::alpha_test_function:
+        case gl::alpha_test_reference:
+            if (state.client_api != 1U)
+                return set_gl_error(call, gl::invalid_enum);
+            if (name == gl::alpha_test)
+                return send(state.enabled_capabilities.contains(name));
+            if (name == gl::alpha_test_function)
+                return enumerated(state.alpha_test.function);
+            return send(state.alpha_test.reference);
+        case 0x0be1U: // BLEND_SRC
+        case 0x80c9U: return enumerated(state.blend_source);
+        case 0x0be0U: // BLEND_DST
+        case 0x80c8U: return enumerated(state.blend_destination);
+        case 0x80cbU:
+            return enumerated(state.blend_alpha ? (*state.blend_alpha)[0]
+                                                : state.blend_source);
+        case 0x80caU:
+            return enumerated(state.blend_alpha ? (*state.blend_alpha)[1]
+                                                : state.blend_destination);
+        case gl::blend_equation_rgb:
+            return enumerated(state.blend_equation_rgb);
+        case gl::blend_equation_alpha:
+            return enumerated(state.blend_equation_alpha);
+        case 0x8005U: return normalized(state.blend_color);
+        case 0x80aaU: return send(state.sample_coverage_value);
+        case 0x80abU: return send(state.sample_coverage_invert);
+        case gl::depth_range:
+            return normalized(
+                std::array { state.depth_range_near, state.depth_range_far });
+        case gl::depth_write_mask: return send(state.depth_mask);
+        case 0x0b73U: return send(state.depth_clear);
+        case 0x0b74U: return enumerated(state.depth_function);
+        case 0x0b91U:
+            return send(static_cast<std::int32_t>(state.stencil_clear));
+        case 0x0b92U: return enumerated(state.stencil_func_front);
+        case 0x0b93U: return send(state.stencil_value_mask_front);
+        case 0x0b94U: return enumerated(state.stencil_fail_front);
+        case 0x0b95U: return enumerated(state.stencil_zfail_front);
+        case 0x0b96U: return enumerated(state.stencil_zpass_front);
+        case 0x0b97U: return send(state.stencil_ref_front);
+        case gl::stencil_write_mask: return send(state.stencil_mask);
+        case 0x8800U: return enumerated(state.stencil_func_back);
+        case 0x8801U: return enumerated(state.stencil_fail_back);
+        case 0x8802U: return enumerated(state.stencil_zfail_back);
+        case 0x8803U: return enumerated(state.stencil_zpass_back);
+        case 0x8ca3U: return send(state.stencil_ref_back);
+        case 0x8ca4U: return send(state.stencil_value_mask_back);
+        case 0x8ca5U: return send(state.stencil_writemask_back);
+
+        // Fixed-function lighting, fog and matrix stacks.
+        case 0x0b55U:
+            return enumerated(gl::front_and_back); // COLOR_MATERIAL_FACE
+        case 0x0b56U:
+            return enumerated(
+                gl::ambient_and_diffuse); // COLOR_MATERIAL_PARAMETER
+        case gl::max_lights: return send(gl::light_count);
+        case gl::light_model_two_side: return send(state.light_model_two_side);
+        case gl::light_model_ambient:
+            return normalized(state.light_model_ambient);
+        case 0x0b54U: return enumerated(state.shade_model);
+        case 0x0bf0U: return enumerated(state.logic_op_mode);
+        case 0x0b62U: return send(1.0F); // FOG_DENSITY
+        case 0x0b63U: return send(0.0F); // FOG_START
+        case 0x0b64U: return send(1.0F); // FOG_END
+        case 0x0b65U: return enumerated(0x0800U); // FOG_MODE = EXP
+        case 0x0b66U: return normalized(Vec4 { }); // FOG_COLOR
+        case 0x0d32U: return send(6); // MAX_CLIP_PLANES
+        case 0x0d36U: // MAX_MODELVIEW_STACK_DEPTH
+        case 0x0d38U: // MAX_PROJECTION_STACK_DEPTH
+        case 0x0d39U: return send(gl::maximum_matrix_stack_depth);
+        case 0x0ba3U: return send(state.modelview_stack.size() + 1U);
+        case 0x0ba4U: return send(state.projection_stack.size() + 1U);
+        case 0x0ba5U: return send(unit.texture_stack.size() + 1U);
+        case gl::matrix_mode_query: return enumerated(state.matrix_mode);
+        case gl::modelview_matrix_query:
+            return send(state.modelview_matrix.values());
+        case gl::projection_matrix_query:
+            return send(state.projection_matrix.values());
+        case gl::texture_matrix_query:
+            return send(unit.texture_matrix.values());
+        case 0x898dU: // MODELVIEW_MATRIX_FLOAT_AS_INT_BITS_OES
+        case 0x898eU: // PROJECTION_MATRIX_FLOAT_AS_INT_BITS_OES
+        case 0x898fU: { // TEXTURE_MATRIX_FLOAT_AS_INT_BITS_OES
+            const auto& matrix = name == 0x898dU   ? state.modelview_matrix
+                                 : name == 0x898eU ? state.projection_matrix
+                                                   : unit.texture_matrix;
+            return send(
+                std::bit_cast<std::array<std::int32_t, 16>>(matrix.values()));
+        }
+
+        // Client arrays are VAO state. Texture coordinates use the client unit.
+        case gl::vertex_array: return send(arrays.vertex_array.enabled);
+        case 0x807aU: return send(arrays.vertex_array.size);
+        case 0x807bU: return enumerated(arrays.vertex_array.type);
+        case 0x807cU: return send(arrays.vertex_array.stride);
+        case 0x8896U: return send(arrays.vertex_array.buffer);
+        case gl::normal_array: return send(arrays.normal_array.enabled);
+        case 0x807eU: return enumerated(arrays.normal_array.type);
+        case 0x807fU: return send(arrays.normal_array.stride);
+        case 0x8897U: return send(arrays.normal_array.buffer);
+        case gl::color_array: return send(arrays.color_array.enabled);
+        case 0x8081U: return send(arrays.color_array.size);
+        case 0x8082U: return enumerated(arrays.color_array.type);
+        case 0x8083U: return send(arrays.color_array.stride);
+        case 0x8898U: return send(arrays.color_array.buffer);
+        case gl::texture_coord_array: return send(coords.enabled);
+        case 0x8088U: return send(coords.size);
+        case 0x8089U: return enumerated(coords.type);
+        case 0x808aU: return send(coords.stride);
+        case 0x889aU: return send(coords.buffer);
+        case 0x8842U: return send(9); // MAX_PALETTE_MATRICES_OES
+        case 0x86a4U: return send(3); // MAX_VERTEX_UNITS_OES
+        case 0x8844U: // MATRIX_INDEX_ARRAY_OES
+        case 0x86adU: // WEIGHT_ARRAY_OES
+        case 0x8b9cU: return send(false); // POINT_SIZE_ARRAY_OES
+        case 0x8846U: // MATRIX_INDEX_ARRAY_SIZE_OES
+        case 0x86abU: return send(1); // WEIGHT_ARRAY_SIZE_OES
+        case 0x8847U: return enumerated(gl::unsigned_byte);
+        case 0x86a9U: // WEIGHT_ARRAY_TYPE_OES
+        case 0x898aU: return enumerated(gl::float_type);
+        case 0x8843U: // CURRENT_PALETTE_MATRIX_OES
+        case 0x8848U: // MATRIX_INDEX_ARRAY_STRIDE_OES
+        case 0x86aaU: // WEIGHT_ARRAY_STRIDE_OES
+        case 0x898bU: // POINT_SIZE_ARRAY_STRIDE_OES
+        case 0x8b9eU: // MATRIX_INDEX_ARRAY_BUFFER_BINDING_OES
+        case 0x889eU: // WEIGHT_ARRAY_BUFFER_BINDING_OES
+        case 0x8b9fU: return send(0); // POINT_SIZE_ARRAY_BUFFER_BINDING_OES
+
+        case gl::pack_alignment: return send(state.pack_alignment);
+        case 0x0d02U: return send(state.pack_row_length);
+        case 0x0d03U: return send(state.pack_skip_rows);
+        case 0x0d04U: return send(state.pack_skip_pixels);
+        case gl::unpack_alignment: return send(state.unpack.alignment);
+        case gl::unpack_row_length: return send(state.unpack.row_length);
+        case gl::unpack_skip_pixels: return send(state.unpack.skip_pixels);
+        case gl::unpack_skip_rows: return send(state.unpack.skip_rows);
+        case gl::unpack_row_bytes_apple: return send(state.unpack.row_bytes);
+        case gl::unpack_client_storage_apple:
+            return send(state.unpack_client_storage);
+        case 0x806dU: return send(state.unpack_skip_images);
+        case 0x806eU: return send(state.unpack_image_height);
+        case 0x8b9aU:
+            return enumerated(
+                gl::unsigned_byte); // IMPLEMENTATION_COLOR_READ_TYPE
+        case 0x8b9bU:
+            return enumerated(gl::rgba); // IMPLEMENTATION_COLOR_READ_FORMAT
+        case 0x0d50U: return send(4); // SUBPIXEL_BITS
+        case 0x0d52U: // RED_BITS
+        case 0x0d53U: // GREEN_BITS
+        case 0x0d54U: // BLUE_BITS
+        case 0x0d55U: // ALPHA_BITS
+        case 0x0d56U: // DEPTH_BITS
+        case 0x0d57U:
+            return send(framebuffer_bits(
+                state, name, current_framebuffer_level(state))); // STENCIL_BITS
+        case gl::samples:
+            return send(state.framebuffer_samples(state.bound_framebuffer));
+        case gl::sample_buffers:
+            return send(
+                state.framebuffer_samples(state.bound_framebuffer) ? 1 : 0);
+        case 0x0c02U:
+            return enumerated(
+                state.read_framebuffer ? gl::color_attachment0 : gl::back);
+        case gl::framebuffer_binding: return send(state.bound_framebuffer);
+        case gl::read_framebuffer_binding_apple:
+            return send(state.read_framebuffer);
+        case gl::renderbuffer_binding: return send(state.bound_renderbuffer);
+        case gl::vertex_array_binding_oes:
+            return send(state.bound_vertex_array);
+        case gl::array_buffer_binding: return send(state.bound_array_buffer);
+        case gl::element_array_buffer_binding:
+            return send(arrays.bound_element_array_buffer);
+        case gl::texture_binding_2d:
+            return send(guest_texture_name(unit.bound_texture_2d));
+        case gl::texture_binding_cube_map:
+            return send(guest_texture_name(unit.bound_texture_cube));
+        case gl::texture_binding_rectangle_apple:
+            return send(guest_texture_name(unit.bound_texture_rectangle));
+        case gl::active_texture:
+            return enumerated(gl::texture0 + static_cast<std::uint32_t>(
+                                                 state.active_texture_unit));
+        case gl::client_active_texture:
+            return enumerated(
+                gl::texture0 +
+                static_cast<std::uint32_t>(state.client_active_texture_unit));
+        // Targets without a backing store retain their initial bindings.
+        case 0x8a15U: // PACK_ROW_BYTES_APPLE
+        case 0x8d67U: // TEXTURE_BINDING_EXTERNAL_OES
+        case 0x825aU: // PROGRAM_PIPELINE_BINDING_EXT
+        case 0x806aU: // TEXTURE_BINDING_3D
+        case 0x8c1dU: // TEXTURE_BINDING_2D_ARRAY
+        case 0x8919U: // SAMPLER_BINDING
+        case 0x8a28U: // UNIFORM_BUFFER_BINDING
+        case 0x8f36U: // COPY_READ_BUFFER_BINDING
+        case 0x8f37U: // COPY_WRITE_BUFFER_BINDING
+        case 0x88edU: // PIXEL_PACK_BUFFER_BINDING
+        case 0x88efU: // PIXEL_UNPACK_BUFFER_BINDING
+        case 0x8c8fU: // TRANSFORM_FEEDBACK_BUFFER_BINDING
+        case 0x8e25U: return send(0); // TRANSFORM_FEEDBACK_BINDING
+        case 0x8fbbU: // GPU_DISJOINT_EXT
+        case 0x8e23U: // TRANSFORM_FEEDBACK_PAUSED
+        case 0x8e24U: return send(false); // TRANSFORM_FEEDBACK_ACTIVE
+
+        case gl::maximum_texture_units: return send(profile.texture_units);
+        case gl::maximum_texture_image_units:
+            return send(state.client_api >= 2U
+                            ? gl::programmable_texture_unit_count
+                            : profile.texture_units);
+        case gl::maximum_cube_map_texture_size:
+        case gl::maximum_texture_size:
+        case gl::maximum_renderbuffer_size:
+        case gl::maximum_rectangle_texture_size_apple:
+            return send(profile.maximum_texture_dimension);
+        case gl::maximum_viewport_dimensions:
+            return send(std::array { profile.maximum_viewport_dimension,
+                profile.maximum_viewport_dimension });
+        case gl::max_texture_lod_bias: return send(gl::texture_lod_bias_limit);
+        case gl::maximum_texture_anisotropy:
+            if (!profile.maximum_texture_anisotropy)
+                return set_gl_error(call, gl::invalid_enum);
+            return send(profile.maximum_texture_anisotropy);
+        case gl::maximum_vertex_attributes_query:
+        case gl::maximum_vertex_uniform_vectors:
+        case gl::maximum_fragment_uniform_vectors:
+        case gl::maximum_varying_vectors:
+        case gl::maximum_vertex_texture_image_units:
+        case gl::maximum_combined_texture_image_units:
+            if (state.client_api < 2U)
+                return set_gl_error(call, gl::invalid_enum);
+            return with_program_limits(
+                call, [this, getter, name, address](
+                          UserlandHleCall& resumed, bool ready) {
+                    const auto limit =
+                        ready ? program_integer_limit(name) : std::nullopt;
+                    if (!limit)
+                        set_gl_error(resumed, gl::invalid_operation);
+                    else if (!write_query(resumed, address, getter, *limit))
+                        set_gl_error(resumed, gl::invalid_value);
+                });
+
+        // Guest ES 3 limits, independent of the host graphics driver.
+        case 0x8073U: return send(256); // MAX_3D_TEXTURE_SIZE
+        case 0x88ffU: return send(256); // MAX_ARRAY_TEXTURE_LAYERS
+        case 0x8cdfU: // MAX_COLOR_ATTACHMENTS
+        case 0x8824U: return send(draw_buffers); // MAX_DRAW_BUFFERS
+        case gl::max_samples_apple: return send(4);
+        case 0x80e8U: // MAX_ELEMENTS_VERTICES
+        case 0x80e9U:
+            return send(gl::maximum_draw_vertices); // MAX_ELEMENTS_INDICES
+        case 0x8a2fU: return send(uniform_bindings);
+        case 0x8a30U: return send(std::int64_t { uniform_block_bytes });
+        case 0x8a34U: return send(256); // UNIFORM_BUFFER_OFFSET_ALIGNMENT
+        case 0x8a2bU: // MAX_VERTEX_UNIFORM_BLOCKS
+        case 0x8a2dU: return send(stage_blocks); // MAX_FRAGMENT_UNIFORM_BLOCKS
+        case 0x8a2eU:
+            return send(2U * stage_blocks); // MAX_COMBINED_UNIFORM_BLOCKS
+        case 0x8b4aU: // MAX_VERTEX_UNIFORM_COMPONENTS
+        case 0x8b49U: return send(1024); // MAX_FRAGMENT_UNIFORM_COMPONENTS
+        case 0x8a31U: // MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS
+        case 0x8a33U: // MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS
+            return send(std::int64_t {
+                stage_blocks * (uniform_block_bytes / 4U) + 1024U });
+        case 0x8b4bU: return send(60); // MAX_VARYING_COMPONENTS
+        case 0x9122U: return send(64); // MAX_VERTEX_OUTPUT_COMPONENTS
+        case 0x9125U: return send(60); // MAX_FRAGMENT_INPUT_COMPONENTS
+        case 0x8c8aU:
+            return send(64); // MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS
+        case 0x8c8bU: return send(feedback_bindings);
+        case 0x8c80U:
+            return send(4); // MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS
+        case 0x9111U:
+            return send(std::int64_t { 0 }); // MAX_SERVER_WAIT_TIMEOUT
+        case 0x8d6bU:
+            return send(std::int64_t { 0xffffffffU }); // MAX_ELEMENT_INDEX
+        case 0x8904U: return send(-8); // MIN_PROGRAM_TEXEL_OFFSET
+        case 0x8905U: return send(7); // MAX_PROGRAM_TEXEL_OFFSET
+        default: return set_gl_error(call, gl::invalid_enum);
+        }
+    };
+    const auto general = [query, &add](const char* symbol, Getter getter) {
+        add(symbol,
+            [query, getter](UserlandHleCall& call) { query(call, getter); });
+    };
+    general("_glGetBooleanv", Getter::Boolean);
+    general("_glGetIntegerv", Getter::Integer);
+    general("_glGetInteger64v", Getter::Integer64);
+    general("_glGetInteger64vAPPLE", Getter::Integer64);
+    general("_glGetFloatv", Getter::Float);
+    general("_glGetFixedv", Getter::Fixed);
+
+    const auto indexed = [this](UserlandHleCall& call) {
+        if (!current_context(call))
+            return set_gl_error(call, gl::invalid_operation);
+        std::uint32_t count { };
+        switch (call.argument(0)) {
+        case 0x8a28U: // UNIFORM_BUFFER_BINDING
+        case 0x8a29U: // UNIFORM_BUFFER_START
+        case 0x8a2aU: // UNIFORM_BUFFER_SIZE
+            count = uniform_bindings;
+            break;
+        case 0x8c8fU: // TRANSFORM_FEEDBACK_BUFFER_BINDING
+        case 0x8c84U: // TRANSFORM_FEEDBACK_BUFFER_START
+        case 0x8c85U: // TRANSFORM_FEEDBACK_BUFFER_SIZE
+            count = feedback_bindings;
+            break;
+        default: return set_gl_error(call, gl::invalid_enum);
+        }
+        if (call.argument(1) >= count)
+            return set_gl_error(call, gl::invalid_value);
+        const auto getter = call.symbol() == "_glGetIntegeri_v"
+                                ? Getter::Integer
+                                : Getter::Integer64;
+        if (!write_query(call, call.argument(2), getter, 0))
+            set_gl_error(call, gl::invalid_value);
+    };
+    add("_glGetIntegeri_v", indexed);
+    add("_glGetInteger64i_v", indexed);
+    add("_glGetPointerv", [this](UserlandHleCall& call) {
+        const auto* context = current_context(call);
+        if (!context)
+            return set_gl_error(call, gl::invalid_operation);
+        const auto& arrays = context->vertex_arrays();
+        std::uint32_t pointer { };
+        switch (call.argument(0)) {
+        case 0x808eU: pointer = arrays.vertex_array.pointer; break;
+        case 0x808fU: pointer = arrays.normal_array.pointer; break;
+        case 0x8090U: pointer = arrays.color_array.pointer; break;
+        case 0x8092U:
+            pointer = arrays.texture_arrays[context->client_active_texture_unit]
+                          .pointer;
+            break;
+        case 0x898cU: // POINT_SIZE_ARRAY_POINTER_OES
+        case 0x8849U: // MATRIX_INDEX_ARRAY_POINTER_OES
+        case 0x86acU: break; // WEIGHT_ARRAY_POINTER_OES
+        default: return set_gl_error(call, gl::invalid_enum);
+        }
+        if (!write_query(call, call.argument(1), Getter::Integer, pointer))
+            set_gl_error(call, gl::invalid_value);
+    });
+    add("_glGetStringi", [this](UserlandHleCall& call) {
+        const auto* context = current_context(call);
+        const auto index = call.argument(1);
+        if (!context || call.argument(0) != 0x1f03U) {
+            set_gl_error(
+                call, context ? gl::invalid_enum : gl::invalid_operation);
+            call.set_return(0U);
+            return;
+        }
+        const auto names =
+            extensions(context->guest_capabilities, context->client_api);
+        if (index >= names.size()) {
+            set_gl_error(call, gl::invalid_value);
+            call.set_return(0U);
+            return;
+        }
+        call.set_return(call.intern_string(names[index]));
+    });
+
+    add("_glHint", [this](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        if (!context)
+            return set_gl_error(call, gl::invalid_operation);
+        const auto target = call.argument(0);
+        const auto mode = call.argument(1);
+        if (!hint_target(target) || mode < 0x1100U || mode > 0x1102U)
+            return set_gl_error(call, gl::invalid_enum);
+        context->hints[target] = mode;
+    });
+    const auto coverage = [this](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        if (!context)
+            return set_gl_error(call, gl::invalid_operation);
+        const auto raw = call.argument(0);
+        const auto value =
+            call.symbol() == "_glSampleCoveragex"
+                ? static_cast<float>(static_cast<std::int32_t>(raw)) / 65536.0F
+                : std::bit_cast<float>(raw);
+        context->sample_coverage_value = std::clamp(value, 0.0F, 1.0F);
+        context->sample_coverage_invert = call.argument(1) != 0U;
+    };
+    add("_glSampleCoverage", coverage);
+    add("_glSampleCoveragex", coverage);
+    add("_glShadeModel", [this](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        if (!context)
+            return set_gl_error(call, gl::invalid_operation);
+        const auto model = call.argument(0);
+        if (model != 0x1d00U && model != 0x1d01U)
+            return set_gl_error(call, gl::invalid_enum);
+        context->shade_model = model;
+    });
+    add("_glLogicOp", [this](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        if (!context)
+            return set_gl_error(call, gl::invalid_operation);
+        const auto mode = call.argument(0);
+        if (mode < 0x1500U || mode > 0x150fU)
+            return set_gl_error(call, gl::invalid_enum);
+        context->logic_op_mode = mode;
+    });
+    const auto stencil = [this](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        if (!context)
+            return set_gl_error(call, gl::invalid_operation);
+        const auto symbol = call.symbol();
+        const auto first = symbol.ends_with("Separate") ? 1U : 0U;
+        const auto face = first ? call.argument(0) : gl::front_and_back;
+        if (face != gl::front && face != gl::back && face != gl::front_and_back)
+            return set_gl_error(call, gl::invalid_enum);
+        const auto a = call.argument(first);
+        if (symbol == "_glStencilMaskSeparate") {
+            if (face != gl::back)
+                context->stencil_mask = a;
+            if (face != gl::front)
+                context->stencil_writemask_back = a;
+            return;
+        }
+        const auto b = call.argument(first + 1U);
+        const auto c = call.argument(first + 2U);
+        if (symbol.starts_with("_glStencilFunc")) {
+            if (a < gl::never || a > gl::always)
+                return set_gl_error(call, gl::invalid_enum);
+            const auto reference =
+                std::clamp(static_cast<std::int32_t>(b), 0, 255);
+            if (face != gl::back) {
+                context->stencil_func_front = a;
+                context->stencil_ref_front = reference;
+                context->stencil_value_mask_front = c;
+            }
+            if (face != gl::front) {
+                context->stencil_func_back = a;
+                context->stencil_ref_back = reference;
+                context->stencil_value_mask_back = c;
+            }
+            return;
+        }
+        const auto valid = [](std::uint32_t op) {
+            return op == gl::zero || (op >= 0x1e00U && op <= 0x1e03U) ||
+                   op == 0x150aU || op == 0x8507U || op == 0x8508U;
+        };
+        if (!valid(a) || !valid(b) || !valid(c))
+            return set_gl_error(call, gl::invalid_enum);
+        if (face != gl::back) {
+            context->stencil_fail_front = a;
+            context->stencil_zfail_front = b;
+            context->stencil_zpass_front = c;
+        }
+        if (face != gl::front) {
+            context->stencil_fail_back = a;
+            context->stencil_zfail_back = b;
+            context->stencil_zpass_back = c;
+        }
+    };
+    for (const auto* symbol : { "_glStencilMaskSeparate", "_glStencilFunc",
+             "_glStencilFuncSeparate", "_glStencilOp", "_glStencilOpSeparate" })
+        add(symbol, stencil);
+    add("_glBlendColor", [this](UserlandHleCall& call) {
+        auto* context = current_context(call);
+        if (!context)
+            return set_gl_error(call, gl::invalid_operation);
+        for (std::size_t i = 0; i < context->blend_color.size(); ++i)
+            context->blend_color[i] =
+                std::clamp(std::bit_cast<float>(call.argument(i)), 0.0F, 1.0F);
+    });
+}
+
+} // namespace ilemu

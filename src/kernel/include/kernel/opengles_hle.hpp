@@ -181,11 +181,15 @@ private:
         };
         struct VertexArrayState {
             std::uint32_t bound_element_array_buffer { };
-            ArrayPointer vertex_array;
+            ArrayPointer vertex_array { 4, gles_abi::float_type };
             ArrayPointer normal_array { 3, gles_abi::float_type };
-            ArrayPointer color_array;
+            ArrayPointer color_array { 4, gles_abi::float_type };
             std::array<ArrayPointer, gles_abi::programmable_texture_unit_count>
-                texture_arrays;
+                texture_arrays = [] {
+                    std::array<ArrayPointer, gles_abi::programmable_texture_unit_count> arrays;
+                    arrays.fill({ 4, gles_abi::float_type });
+                    return arrays;
+                }();
             std::map<std::uint32_t, ArrayPointer> generic_arrays;
         };
         VertexArrayState& vertex_arrays()
@@ -254,6 +258,11 @@ private:
         std::shared_ptr<Sharegroup> sharegroup { std::make_shared<Sharegroup>() };
         GlesPixelUnpack unpack;
         bool unpack_client_storage { };
+        std::uint32_t pack_row_length { };
+        std::uint32_t pack_skip_rows { };
+        std::uint32_t pack_skip_pixels { };
+        std::uint32_t unpack_image_height { };
+        std::uint32_t unpack_skip_images { };
         std::uint32_t pack_alignment { gles_abi::default_pixel_alignment };
         std::array<std::int32_t, 4> viewport { };
         std::array<std::int32_t, 4> scissor_box { };
@@ -269,9 +278,16 @@ private:
         }();
         float line_width { 1.0F };
         std::array<bool, 4> color_mask { true, true, true, true };
-        std::array<std::uint32_t, 4> clear_color { };
+        Vec4 clear_color { };
         std::uint32_t clear_argb { 0xff000000U };
-        std::set<std::uint32_t> enabled_capabilities;
+        bool dither { true };
+        std::set<std::uint32_t> enabled_capabilities { gles_abi::dither, gles_abi::multisample };
+        Vec4 blend_color { };
+        float sample_coverage_value { 1.0F };
+        bool sample_coverage_invert { };
+        std::uint32_t shade_model { 0x1d01U }; // GL_SMOOTH
+        std::uint32_t logic_op_mode { 0x1503U }; // GL_COPY
+        std::map<std::uint32_t, std::uint32_t> hints;
         std::uint32_t draw_flags { };
         static constexpr std::uint32_t draw_flag(std::uint32_t capability)
         {
@@ -298,6 +314,19 @@ private:
         std::uint32_t cull_mode { gles_abi::back };
         std::uint32_t front_face { gles_abi::counter_clockwise };
         std::uint32_t stencil_mask { 0xffffffffU };
+        std::uint32_t stencil_writemask_back { 0xffffffffU };
+        std::uint32_t stencil_func_front { gles_abi::always };
+        std::uint32_t stencil_func_back { gles_abi::always };
+        std::int32_t stencil_ref_front { };
+        std::int32_t stencil_ref_back { };
+        std::uint32_t stencil_value_mask_front { 0xffffffffU };
+        std::uint32_t stencil_value_mask_back { 0xffffffffU };
+        std::uint32_t stencil_fail_front { 0x1e00U }; // GL_KEEP
+        std::uint32_t stencil_zfail_front { 0x1e00U };
+        std::uint32_t stencil_zpass_front { 0x1e00U };
+        std::uint32_t stencil_fail_back { 0x1e00U };
+        std::uint32_t stencil_zfail_back { 0x1e00U };
+        std::uint32_t stencil_zpass_back { 0x1e00U };
         bool depth_mask { true };
         float depth_range_near { };
         float depth_range_far { 1.0F };
@@ -722,6 +751,7 @@ private:
     void register_vertex_arrays(UserlandHleRegistry& registry);
     void register_framebuffers(UserlandHleRegistry& registry);
     void register_programmable_gles(UserlandHleRegistry& registry);
+    void register_queries(UserlandHleRegistry& registry);
     void register_program_queries(UserlandHleRegistry& registry);
     [[nodiscard]] std::optional<std::uint32_t> program_integer_limit(
         std::uint32_t parameter) const;

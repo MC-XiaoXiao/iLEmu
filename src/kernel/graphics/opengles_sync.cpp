@@ -17,6 +17,12 @@
 namespace ilemu {
 namespace {
     constexpr std::size_t result_limit = 64U * 1024U * 1024U;
+    bool presentation(std::string_view symbol)
+    {
+        return symbol == "-[EAGLContext presentRenderbuffer:]" ||
+               symbol == "-[EAGLContext presentRenderbuffer:atTime:]";
+    }
+
     // These handlers flush before effects. Draw target/alias changes and
     // MakeCurrent park at their validated preparation boundaries instead.
     bool flush_boundary(std::string_view symbol)
@@ -36,7 +42,7 @@ namespace {
                symbol == "_glDeleteRenderbuffersOES" ||
                symbol == "_glDeleteFramebuffers" ||
                symbol == "_glDeleteRenderbuffers" ||
-               symbol == "-[EAGLContext presentRenderbuffer:]" ||
+               presentation(symbol) ||
                symbol == "-[EAGLContext renderbufferStorage:fromDrawable:]";
     }
 }
@@ -176,7 +182,7 @@ void OpenGlesHle::enter_graphics_call(
 bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
 {
     const auto symbol = call.symbol();
-    const auto present = symbol == "-[EAGLContext presentRenderbuffer:]";
+    const auto present = presentation(symbol);
     if (!present && symbol != "_glClear" && symbol != "_glDrawArrays" &&
         symbol != "_glDrawElements" && symbol != "_glReadPixels" &&
         symbol != "_glResolveMultisampleFramebufferAPPLE" &&
@@ -257,7 +263,12 @@ bool OpenGlesHle::graphics_call_ready(
     // Consume their core metadata before a target access, image mutation,
     // lifecycle boundary, or the issuing thread's error observation. In
     // particular this releases our temporary owner before COW allocation.
+    // The context-first delete slot also serves shaders. Only a program
+    // deletion needs to flush pending work that may still use the program.
     const auto symbol = call.symbol();
+    const bool deleting_program =
+        (symbol == "_glDeleteProgram" || symbol == "_gliDeleteObject") &&
+        programs_.is_program(call.argument(0));
     if (!pending_frame_draws_.empty()) {
         const auto indexed_draw = symbol == "_glDrawElements";
         if (indexed_draw || symbol == "_glDrawArrays") {
@@ -266,7 +277,7 @@ bool OpenGlesHle::graphics_call_ready(
                 return false;
             }
         }
-        const auto target_access = flush_boundary(symbol) ||
+        const auto target_access = deleting_program || flush_boundary(symbol) ||
                                    symbol == "_glDrawArrays" ||
                                    symbol == "_glDrawElements" ||
                                    symbol == "_glTexImage2D" ||
@@ -322,7 +333,7 @@ bool OpenGlesHle::graphics_call_ready(
             boundary);
         return false;
     }
-    if (pending_program_target_ && flush_boundary(symbol)) {
+    if (pending_program_target_ && (deleting_program || flush_boundary(symbol))) {
         await_program_flush(call, handler.retain());
         return false;
     }
@@ -436,7 +447,8 @@ void OpenGlesHle::fail_program_flush(UserlandHleCall& call,
     const UserlandHleRegistry::Handler& handler, std::uint32_t error)
 {
     set_gl_error(call, error);
-    if (call.symbol() == "_glFinish" || call.symbol() == "_glFlush" ||
+    if (call.symbol() == "_glDeleteProgram" || call.symbol() == "_gliDeleteObject" ||
+        call.symbol() == "_glFinish" || call.symbol() == "_glFlush" ||
         call.symbol() == "_glReadPixels" || call.symbol() == "_glDrawArrays" ||
         call.symbol() == "_glDrawElements")
         return;

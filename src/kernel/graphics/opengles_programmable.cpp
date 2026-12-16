@@ -504,9 +504,15 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             !shader->source.empty() &&
             shader->source.find("void main") != std::string::npos;
     });
+    add("_glIsShader", [this](UserlandHleCall& call) {
+        call.set_return(programs_.is_shader(call.argument(0)) ? 1U : 0U);
+    });
+    add("_glIsProgram", [this](UserlandHleCall& call) {
+        call.set_return(programs_.is_program(call.argument(0)) ? 1U : 0U);
+    });
     add("_glDeleteShader", [this](UserlandHleCall& call) {
         if (call.argument(0) != 0U &&
-            programs_.shader(call.argument(0)) == nullptr) {
+            !programs_.is_shader(call.argument(0))) {
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
