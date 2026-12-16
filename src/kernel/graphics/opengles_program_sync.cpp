@@ -221,8 +221,10 @@ void OpenGlesHle::enqueue_program_link(UserlandHleCall& call,
                 program->active_attributes =
                     std::move(linked.active_attributes);
                 program->active_uniforms = std::move(linked.active_uniforms);
-                program->uniform_locations.clear();
-                program->uniforms.clear();
+                program->uniform_blocks = std::move(linked.uniform_blocks);
+                program->fragment_locations =
+                    std::move(linked.fragment_locations);
+                programs_.initialize_uniforms(*program);
                 programs_.refresh_draw_attributes(name);
             }
         } catch (...) {
@@ -248,16 +250,30 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
         set_gl_error(call, gles_abi::invalid_value);
         return;
     }
+    if (const auto* context = current_context(call);
+        context && context->feedback().capturing() &&
+        context->feedback().program == name)
+        return set_gl_error(call, gles_abi::invalid_operation);
     static_cast<void>(programs_.link(name));
+    finish_program_link(call);
+}
+
+void OpenGlesHle::finish_program_link(UserlandHleCall& call,
+    std::shared_ptr<const GlesProgramState::BinaryState> saved)
+{
+    const auto name = call.argument(0);
     auto* prepared = programs_.program(name);
     prepared->native_execution = false;
-    prepared->info_log.clear();
-    // The compositor adapter does not provide general GLSL reflection.
-    // Link ordinary attribute interfaces through the host compiler.
+    // The host compiler links complete programs. Single separable stages
+    // retain the guest linker's interface and typed uniforms.
     if (!prepared->linked ||
+        (prepared->separable && (prepared->vertex_source.empty() ||
+                                    prepared->fragment_source.empty())) ||
         (!prepared->interface_profile.requires_glsl_execution &&
             prepared->interface_profile.position_attribute ==
                 "vertex_position")) {
+        if (saved && prepared->linked)
+            prepared->restore_values(*saved);
         sync_guest_frontend(call.memory());
         return;
     }
@@ -266,7 +282,7 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
     prepared->linked = false;
     sync_guest_frontend(call.memory());
     with_program_renderer(
-        call, [this, name](UserlandHleCall& ready, bool available) {
+        call, [this, name, saved](UserlandHleCall& ready, bool available) {
             if (!available) {
                 if (auto* failed = programs_.program(name)) {
                     failed->linked = false;
@@ -277,9 +293,11 @@ void OpenGlesHle::link_program(UserlandHleCall& call)
                 return;
             }
             enqueue_program_link(ready, name, false,
-                [this, name](UserlandHleCall& completed, bool linked) {
+                [this, name, saved](UserlandHleCall& completed, bool linked) {
+                    auto* program = programs_.program(name);
+                    if (linked && saved && program && program->linked)
+                        program->restore_values(*saved);
                     sync_guest_frontend(completed.memory());
-                    const auto* program = programs_.program(name);
                     if (!linked && program)
                         completed.output().marker(
                             "[gles] GLSL link failed: " + program->info_log);
@@ -311,24 +329,67 @@ void OpenGlesHle::restore_program_for_draw(UserlandHleCall& call, bool indexed)
         });
 }
 
-void OpenGlesHle::delete_program(UserlandHleCall& call, bool prepared)
+void OpenGlesHle::delete_program(UserlandHleCall& call)
 {
     const auto name = call.argument(0);
-    if (!prepared) {
-        if (name != 0U && !programs_.program(name)) {
-            set_gl_error(call, gles_abi::invalid_value);
-            return;
-        }
-        for (auto& [context_name, context] : contexts_) {
-            static_cast<void>(context_name);
-            if (context.current_program == name)
-                context.current_program = 0U;
-        }
-        programs_.delete_program(name);
-        sync_guest_frontend(call.memory());
-    }
-    if (!program_renderer_)
+    if (!name)
         return;
+    const auto* program = programs_.program(name);
+    if (!program)
+        return set_gl_error(call, programs_.is_shader(name)
+                                      ? gles_abi::invalid_operation
+                                      : gles_abi::invalid_value);
+    // Legacy programs without an executable have no installed shader
+    // state to retain. Real executables stay bound until their last release.
+    const bool release_bindings = program->linked && !program->has_executable();
+    std::vector<std::uint32_t> retired;
+    programs_.delete_program(name);
+    if (!programs_.is_program(name)) {
+        retired.push_back(name);
+    } else if (release_bindings) {
+        for (auto& [id, context] : contexts_) {
+            static_cast<void>(id);
+            if (context.current_program == name)
+                change_program_binding(context.current_program, 0, retired);
+        }
+    }
+    sync_guest_frontend(call.memory());
+    erase_host_programs(call, std::move(retired));
+}
+
+void OpenGlesHle::change_program_binding(std::uint32_t& binding,
+    std::uint32_t name, std::vector<std::uint32_t>& retired)
+{
+    if (binding == name)
+        return;
+    if (name)
+        ++programs_.program(name)->bindings;
+    const auto previous = std::exchange(binding, name);
+    if (programs_.unbind(previous))
+        retired.push_back(previous);
+}
+
+// Deleting a pipeline or context can release several last references. Only
+// park one erase at a time, keeping the remaining names in the continuation.
+void OpenGlesHle::erase_host_programs(
+    UserlandHleCall& call, std::vector<std::uint32_t> names,
+    UserlandHleRegistry::Handler completion)
+{
+    while (!names.empty()) {
+        for (auto& [id, context] : contexts_) {
+            static_cast<void>(id);
+            context.object_labels.erase({ 0x8b40U, names.back() });
+        }
+        if (program_renderer_ && program_renderer_->contains(names.back()))
+            break;
+        names.pop_back();
+    }
+    if (names.empty()) {
+        if (completion)
+            completion(call);
+        return;
+    }
+    const auto name = names.back();
     const auto lease = program_wait(call);
     std::shared_ptr<GlesValueResult<GlesProgramWorker::ErasedProgram>> result;
     try {
@@ -337,6 +398,8 @@ void OpenGlesHle::delete_program(UserlandHleCall& call, bool prepared)
     } catch (...) {
         lease->consume();
         set_gl_error(call, gles_abi::invalid_operation);
+        if (completion)
+            completion(call);
         return;
     }
     if (!result) {
@@ -345,8 +408,12 @@ void OpenGlesHle::delete_program(UserlandHleCall& call, bool prepared)
                 return gles_host_work_capacity(
                     sizeof(GlesProgramWorker::ErasedProgram));
             },
-            [this](
-                UserlandHleCall& resumed) { delete_program(resumed, true); });
+            [this, names = std::move(names),
+                completion = std::move(completion)](
+                UserlandHleCall& resumed) mutable {
+                erase_host_programs(
+                    resumed, std::move(names), std::move(completion));
+            });
         return;
     }
     lease->result = result->completion;
@@ -355,10 +422,16 @@ void OpenGlesHle::delete_program(UserlandHleCall& call, bool prepared)
             program_renderer_->record_program(
                 name, result->completion->succeeded() && result->value.present);
     };
-    park_program_job(call, lease, [this, result](UserlandHleCall& resumed) {
-        if (!result->completion->succeeded() || !result->value.erased)
-            set_gl_error(resumed, gles_abi::invalid_operation);
-    });
+    names.pop_back();
+    park_program_job(call, lease,
+        [this, result, names = std::move(names),
+            completion = std::move(completion)](
+            UserlandHleCall& resumed) mutable {
+            if (!result->completion->succeeded() || !result->value.erased)
+                set_gl_error(resumed, gles_abi::invalid_operation);
+            erase_host_programs(
+                resumed, std::move(names), std::move(completion));
+        });
 }
 
 void OpenGlesHle::shader_precision(UserlandHleCall& call)

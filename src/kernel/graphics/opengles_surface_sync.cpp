@@ -66,16 +66,40 @@ bool OpenGlesHle::prepare_pixmap_surface(
     UserlandHleCall& call, const GraphicsHandler& handler)
 {
     const auto symbol = call.symbol();
+    const bool levels = symbol == "_glCopyTextureLevelsAPPLE";
+    const bool read =
+        symbol == "_glReadPixels" || symbol == "_glCopyTexImage2D" ||
+        symbol == "_glCopyTexSubImage2D" || symbol == "_glCopyTexSubImage3D";
     if (symbol != "_glClear" && symbol != "_glDrawArrays" &&
-        symbol != "_glDrawElements" && symbol != "_glReadPixels" &&
+        symbol != "_glDrawElements" && !is_draw_texture(symbol) && !read &&
+        !levels && !es3_draw(symbol) && !es3_framebuffer_access(symbol) &&
         symbol != "_glFinish" && symbol != "_glFlush")
         return false;
     const auto* context = current_context(call);
-    if (!context || context->bound_framebuffer)
+    if (!context)
         return false;
     auto* state = current_pixmap_surface(call);
     if (!state)
         return false;
+    if (levels) {
+        // Named copies can read a pixmap imported at level zero even when
+        // another framebuffer is bound. Leave unrelated pixmaps untouched.
+        const auto source = texture_names_.find(call.argument(1));
+        if (call.argument(2) || source == texture_names_.end())
+            return false;
+        const auto* texture = resources_.texture(source->second);
+        if (!texture)
+            return false;
+        const auto base = texture->levels.find(0);
+        if (base == texture->levels.end() ||
+            base->second.surface_id != state->backing_identifier)
+            return false;
+    } else if (symbol == "_glBlitFramebuffer"
+                   ? context->read_framebuffer && context->bound_framebuffer
+                   : (read ? context->read_framebuffer
+                           : context->bound_framebuffer) != 0) {
+        return false;
+    }
     const auto surface =
         surface_store_->host_surface(*state->backing_identifier);
     if (!surface)

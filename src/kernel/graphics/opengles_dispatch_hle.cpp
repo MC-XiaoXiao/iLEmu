@@ -69,11 +69,30 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
             }
             const auto handle = found->second.host_context;
             release_shared(found->second.shared);
-            owner_.destroy_context(handle);
+            owner_.destroy_context(call, handle);
             std::erase_if(owner_.eagl_contexts_,
                 [&](const auto& entry) { return entry.second == handle; });
             contexts_.erase(found);
             call.set_return(0U);
+        });
+    registry.register_function(
+        engine_image, "_gliPresentViewES", [this](UserlandHleCall& call) {
+            if (contexts_.contains(call.argument(0)))
+                call.set_return(0U);
+            else
+                call.resume_original_persistently();
+        });
+    registry.register_function(
+        engine_image, "_gliDeleteObject", [this](UserlandHleCall& call) {
+            const auto name = call.argument(0);
+            if (name == 0U)
+                return;
+            if (owner_.programs_.is_program(name))
+                owner_.delete_program(call);
+            else if (owner_.programs_.is_shader(name))
+                owner_.programs_.delete_shader(name);
+            else
+                owner_.set_gl_error(call, gles_abi::invalid_value);
         });
     registry.register_function(
         engine_image, "_gliNoop", [this](UserlandHleCall& call) {
@@ -88,15 +107,40 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                 call.resume_original_persistently();
                 return;
             }
+            const auto parameter = call.argument(1);
+            // The queue and block are opaque arguments, not integer pointers.
+            if (parameter == 611U) {
+                found->second.fence_queue = call.argument(2);
+                call.set_return(0U);
+                return;
+            }
+            if (parameter == 612U) {
+                // Never promise a callback the host cannot deliver.
+                call.set_return(bad_attribute);
+                return;
+            }
+            if (parameter == 705U) {
+                std::array<std::uint32_t, 3> notification { };
+                call.set_return(call.memory().copy_out(call.argument(2),
+                    std::as_writable_bytes(std::span { notification }))
+                    ? 0U : bad_address);
+                return;
+            }
             const auto value = call.memory().read32(call.argument(2));
             if (!value) {
                 call.set_return(bad_address);
                 return;
             }
-            const auto parameter = call.argument(1);
             // Driver scheduling/storage hints selected by native EAGL. Host
             // command submission and surface ownership implement these roles.
             switch (parameter) {
+            case 313U:
+                call.set_return(*value == 0U ? 0U : 10019U);
+                return;
+            case 1962U:
+                found->second.profiler_storage = *value;
+                call.set_return(0U);
+                return;
             case 321U:
                 // IOAccelContextSetBackgroundRendering: clearing the flag
                 // restores the entitlement's permission, as the user client
@@ -139,6 +183,14 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                 call.set_return(set_surface_parameter(call,
                     found->second.host_context, parameter, call.argument(2)));
                 return;
+            case 322U:
+            case 607U:
+            case 610U:
+            case 978U:
+            case 993U:
+            case 1501U:
+            case 1702U:
+            case 1706U:
             case 701U: // client linked-OS compatibility hint
             case 927U: // shared ES3 object semantics
             case 0x3a0U:
@@ -168,16 +220,45 @@ OpenGlesDispatchHle::OpenGlesDispatchHle(
                 call.resume_original_persistently();
                 return;
             }
-            const auto value = found->second.parameters.find(parameter);
-            if (value != found->second.parameters.end()) {
-                call.set_return(call.write32(call.argument(2), value->second)
-                                    ? 0U
-                                    : bad_address);
-                return;
+            std::uint32_t value { };
+            switch (parameter) {
+            case 313U: // Single-threaded only.
+                break;
+            case 321U:
+                value = owner_.contexts_.at(found->second.host_context)
+                            .background_rendering ? 1U : 0U;
+                break;
+            case 608U:
+                value = owner_.contexts_.at(found->second.host_context).gpu_priority;
+                break;
+            case 611U: {
+                // Unlike SET, GET takes an in/out program query.
+                const auto name = call.memory().read32(call.argument(2));
+                if (!name) {
+                    call.set_return(bad_address);
+                    return;
+                }
+                const auto* program = owner_.programs_.program(*name);
+                if (!program || !program->linked) {
+                    call.set_return(program ? 10007U : bad_value);
+                    return;
+                }
+                break;
             }
-            call.output().write("[gles] unsupported GLI integer query=" +
-                                std::to_string(parameter) + "\n");
-            call.set_return(bad_attribute);
+            case 1962U:
+                value = found->second.profiler_storage;
+                break;
+            default: {
+                const auto entry = found->second.parameters.find(parameter);
+                if (entry == found->second.parameters.end()) {
+                    call.set_return(bad_attribute);
+                    return;
+                }
+                value = entry->second;
+                break;
+            }
+            }
+            call.set_return(call.write32(call.argument(2), value) ? 0U : bad_address);
         });
     registry.register_function(
         shared_image, "_gfxCreateSharedState", [this](UserlandHleCall& call) {
@@ -282,6 +363,7 @@ bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
         return false;
     std::vector<std::uint32_t> table(
         profile_->dispatch_bytes() / 4U, *unsupported);
+    std::vector<std::string> slot_symbols(table.size());
     constexpr std::array<std::string_view, 9> required_functions {
         "_glGetError", "_glGetString", "_glBindTexture", "_glDrawArrays",
         "_glDrawElements", "_glClear", "_glViewport", "_glFlush", "_glFinish"
@@ -296,10 +378,17 @@ bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
             code ? profile_->dispatch_slot(*code) : std::nullopt;
         if (!slot)
             continue;
-        const auto alias = call.callable_alias(symbol, 1U);
+        auto& previous = slot_symbols[*slot];
+        const bool shared_delete =
+            (previous == "_glDeleteShader" && symbol == "_glDeleteProgram") ||
+            (previous == "_glDeleteProgram" && symbol == "_glDeleteShader");
+        const auto alias = shared_delete
+            ? call.callable_handler(engine_image, "_gliDeleteObject", 1U)
+            : call.callable_alias(symbol, 1U);
         if (!alias)
             return false;
         table[*slot] = *alias;
+        previous = symbol;
         const auto required = std::find(
             required_functions.begin(), required_functions.end(), symbol);
         if (required != required_functions.end())
@@ -504,7 +593,15 @@ void OpenGlesDispatchHle::create_context(
         shared_references_.emplace(shared, 0U);
     }
     const auto host_context = owner_.next_context_++;
-    owner_.contexts_.emplace(host_context, owner_.default_context_state(*api));
+    auto state = owner_.default_context_state(*api);
+    for (const auto& [other_handle, other] : contexts_) {
+        static_cast<void>(other_handle);
+        if (other.shared == shared) {
+            state.sharegroup = owner_.contexts_.at(other.host_context).sharegroup;
+            break;
+        }
+    }
+    owner_.contexts_.emplace(host_context, std::move(state));
     contexts_.emplace(handle, Context { host_context, shared, { } });
     ++shared_references_[shared];
     call.output().write(

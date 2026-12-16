@@ -8,6 +8,7 @@
 
 #include "graphics/gles_program_state.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "graphics/gles_resources.hpp"
 
 #include <array>
 #include <atomic>
@@ -24,29 +25,53 @@ class GlesResourceStore;
 
 // Guest memory and object names are decoded before crossing this boundary.
 // The host compiler executes GLSL; no host API is exposed to the guest kernel.
-struct GlesProgramDraw {
+struct GlesProgramDraw : GlesFragmentState {
     struct Attribute {
         std::uint32_t location;
         std::uint32_t size { }, type { }, stride { };
         bool normalized { };
+        bool integer { };
+        std::uint32_t divisor { };
+        std::array<std::int32_t, 4> ivalue { 0, 0, 0, 1 };
+        std::array<std::uint32_t, 4> uvalue { 0, 0, 0, 1 };
+        bool unsigned_int { };
         std::array<float, 4> value { };
         // Preparation-only view. The command publisher snapshots buffer storage
         // before returning; host code never dereferences guest memory.
         std::span<const std::byte> buffer;
         std::vector<std::byte> client;
     };
+    // Additional fragment outputs are captured on the render FIFO and
+    // consumed on the core only after the draw ticket has completed.
+    struct ColorOutput {
+        std::uint32_t slot;
+        bool inverted_vertical;
+        std::shared_ptr<HostSurface> surface;
+        std::shared_ptr<void> lifetime;
+        std::shared_ptr<DisplayFrame> frame;
+    };
+    std::uint32_t primary_slot { };
+    std::vector<ColorOutput> color_outputs;
     std::uint32_t program { };
     std::uint32_t vertex_count { };
-    // The first bank holds 2D bindings, the second cube maps.
-    std::array<std::uint32_t, 2 * gles_abi::programmable_texture_unit_count>
+    struct UniformBuffer {
+        std::string block;
+        std::uint32_t binding;
+        std::vector<std::byte> data;
+    };
+    std::vector<UniformBuffer> uniform_buffers;
+    std::array<std::optional<GlesResourceStore::Sampler>,
+        gles_abi::programmable_texture_unit_count>
+        samplers;
+    // One bank each for 2D, cube, 3D and 2D array bindings.
+    std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>
         textures { };
     std::vector<Attribute> attributes;
     std::vector<std::uint16_t> indices;
+    std::vector<std::uint32_t> indices_u32;
+    std::uint32_t instance_count { 1 };
     const GlesProgramState::Program* state { };
     bool stencil_attachment { };
-    std::uint32_t stencil_clear { };
-    std::uint32_t stencil_mask { };
-    std::uint64_t stencil_generation { };
     bool depth_test { };
     bool depth_write { true };
     std::uint32_t depth_function { 0x0201U };
@@ -70,6 +95,8 @@ public:
         std::string log;
         std::vector<GlesProgramState::ActiveVariable> active_attributes;
         std::vector<GlesProgramState::ActiveVariable> active_uniforms;
+        std::vector<GlesProgramState::UniformBlock> uniform_blocks;
+        GlesProgramState::FragmentLocations fragment_locations;
     };
     virtual ~GlesProgramRenderer() = default;
     [[nodiscard]] virtual GlesProgramTarget::Api program_target_api() const
@@ -291,6 +318,8 @@ public:
     // same ticket on repeated observation, never publishes a second command.
     [[nodiscard]] std::shared_ptr<GlesWorkResult> enqueue_draw(
         const std::shared_ptr<PreparedDraw>& draw);
+    [[nodiscard]] static std::span<const GlesProgramDraw::ColorOutput>
+    color_outputs(const std::shared_ptr<PreparedDraw>& draw);
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
     [[nodiscard]] bool has_pending_work() const noexcept;

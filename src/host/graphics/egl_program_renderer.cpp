@@ -10,14 +10,17 @@
 #endif
 #include "graphics/display.hpp"
 #include "graphics/gles_resources.hpp"
+#include "graphics/gles_texture_formats.hpp"
 #if defined(__ANDROID__)
 #include "egl_android_program_target.hpp"
 #endif
 
+#include "graphics/gles_vertex_format.hpp"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <GLES3/gl3.h>
+
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -31,7 +34,6 @@ namespace {
 
     struct EglDisplayOwner {
         EGLDisplay display { EGL_NO_DISPLAY };
-        EGLConfig config { };
         EglDisplayOwner()
         {
 #if defined(__ANDROID__)
@@ -47,16 +49,6 @@ namespace {
                 throw std::runtime_error {
                     "cannot initialize surfaceless EGL"
                 };
-            const EGLint attributes[] { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8,
-                EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-                EGL_NONE };
-            EGLint count { };
-            if (!eglChooseConfig(display, attributes, &config, 1, &count) ||
-                count == 0) {
-                eglTerminate(display);
-                throw std::runtime_error { "no host GLES2 configuration" };
-            }
         }
         ~EglDisplayOwner() { eglTerminate(display); }
     };
@@ -74,6 +66,96 @@ namespace {
         return display;
     }
 
+    // Android exposes GLES 3 through the EGL dispatch table. Keep the
+    // application link interface compatible with GLESv2-only devices.
+    struct Es3Functions {
+        PFNGLDRAWARRAYSINSTANCEDPROC DrawArraysInstanced { };
+        PFNGLDRAWELEMENTSINSTANCEDPROC DrawElementsInstanced { };
+        PFNGLVERTEXATTRIBDIVISORPROC VertexAttribDivisor { };
+        PFNGLVERTEXATTRIBIPOINTERPROC VertexAttribIPointer { };
+        PFNGLVERTEXATTRIBI4IVPROC VertexAttribI4iv { };
+        PFNGLVERTEXATTRIBI4UIVPROC VertexAttribI4uiv { };
+        PFNGLUNIFORM1UIVPROC Uniform1uiv { };
+        PFNGLUNIFORM2UIVPROC Uniform2uiv { };
+        PFNGLUNIFORM3UIVPROC Uniform3uiv { };
+        PFNGLUNIFORM4UIVPROC Uniform4uiv { };
+        PFNGLUNIFORMMATRIX2X3FVPROC UniformMatrix2x3fv { };
+        PFNGLUNIFORMMATRIX3X2FVPROC UniformMatrix3x2fv { };
+        PFNGLUNIFORMMATRIX2X4FVPROC UniformMatrix2x4fv { };
+        PFNGLUNIFORMMATRIX4X2FVPROC UniformMatrix4x2fv { };
+        PFNGLUNIFORMMATRIX3X4FVPROC UniformMatrix3x4fv { };
+        PFNGLUNIFORMMATRIX4X3FVPROC UniformMatrix4x3fv { };
+        PFNGLDRAWBUFFERSPROC DrawBuffers { };
+        PFNGLREADBUFFERPROC ReadBuffer { };
+        PFNGLBLITFRAMEBUFFERPROC BlitFramebuffer { };
+        PFNGLCLEARBUFFERIVPROC ClearBufferiv { };
+        PFNGLCLEARBUFFERUIVPROC ClearBufferuiv { };
+        PFNGLCLEARBUFFERFVPROC ClearBufferfv { };
+        PFNGLCLEARBUFFERFIPROC ClearBufferfi { };
+        PFNGLBINDBUFFERBASEPROC BindBufferBase { };
+        PFNGLBINDBUFFERRANGEPROC BindBufferRange { };
+        PFNGLGETUNIFORMBLOCKINDEXPROC GetUniformBlockIndex { };
+        PFNGLUNIFORMBLOCKBINDINGPROC UniformBlockBinding { };
+        PFNGLGETACTIVEUNIFORMBLOCKIVPROC GetActiveUniformBlockiv { };
+        PFNGLGETACTIVEUNIFORMBLOCKNAMEPROC GetActiveUniformBlockName { };
+        PFNGLGETUNIFORMINDICESPROC GetUniformIndices { };
+        PFNGLGETACTIVEUNIFORMSIVPROC GetActiveUniformsiv { };
+        PFNGLGETFRAGDATALOCATIONPROC GetFragDataLocation { };
+        PFNGLTEXIMAGE3DPROC TexImage3D { };
+        PFNGLTEXSUBIMAGE3DPROC TexSubImage3D { };
+        PFNGLGENSAMPLERSPROC GenSamplers { };
+        PFNGLDELETESAMPLERSPROC DeleteSamplers { };
+        PFNGLBINDSAMPLERPROC BindSampler { };
+        PFNGLSAMPLERPARAMETERIPROC SamplerParameteri { };
+        PFNGLSAMPLERPARAMETERFPROC SamplerParameterf { };
+
+        void load()
+        {
+            const auto resolve = []<class T>(T& entry, const char* symbol) {
+                entry = reinterpret_cast<T>(eglGetProcAddress(symbol));
+            };
+            resolve(DrawArraysInstanced, "glDrawArraysInstanced");
+            resolve(DrawElementsInstanced, "glDrawElementsInstanced");
+            resolve(VertexAttribDivisor, "glVertexAttribDivisor");
+            resolve(VertexAttribIPointer, "glVertexAttribIPointer");
+            resolve(VertexAttribI4iv, "glVertexAttribI4iv");
+            resolve(VertexAttribI4uiv, "glVertexAttribI4uiv");
+            resolve(Uniform1uiv, "glUniform1uiv");
+            resolve(Uniform2uiv, "glUniform2uiv");
+            resolve(Uniform3uiv, "glUniform3uiv");
+            resolve(Uniform4uiv, "glUniform4uiv");
+            resolve(UniformMatrix2x3fv, "glUniformMatrix2x3fv");
+            resolve(UniformMatrix3x2fv, "glUniformMatrix3x2fv");
+            resolve(UniformMatrix2x4fv, "glUniformMatrix2x4fv");
+            resolve(UniformMatrix4x2fv, "glUniformMatrix4x2fv");
+            resolve(UniformMatrix3x4fv, "glUniformMatrix3x4fv");
+            resolve(UniformMatrix4x3fv, "glUniformMatrix4x3fv");
+            resolve(DrawBuffers, "glDrawBuffers");
+            resolve(ReadBuffer, "glReadBuffer");
+            resolve(BlitFramebuffer, "glBlitFramebuffer");
+            resolve(ClearBufferiv, "glClearBufferiv");
+            resolve(ClearBufferuiv, "glClearBufferuiv");
+            resolve(ClearBufferfv, "glClearBufferfv");
+            resolve(ClearBufferfi, "glClearBufferfi");
+            resolve(BindBufferBase, "glBindBufferBase");
+            resolve(BindBufferRange, "glBindBufferRange");
+            resolve(GetUniformBlockIndex, "glGetUniformBlockIndex");
+            resolve(UniformBlockBinding, "glUniformBlockBinding");
+            resolve(GetActiveUniformBlockiv, "glGetActiveUniformBlockiv");
+            resolve(GetActiveUniformBlockName, "glGetActiveUniformBlockName");
+            resolve(GetUniformIndices, "glGetUniformIndices");
+            resolve(GetActiveUniformsiv, "glGetActiveUniformsiv");
+            resolve(GetFragDataLocation, "glGetFragDataLocation");
+            resolve(TexImage3D, "glTexImage3D");
+            resolve(TexSubImage3D, "glTexSubImage3D");
+            resolve(GenSamplers, "glGenSamplers");
+            resolve(DeleteSamplers, "glDeleteSamplers");
+            resolve(BindSampler, "glBindSampler");
+            resolve(SamplerParameteri, "glSamplerParameteri");
+            resolve(SamplerParameterf, "glSamplerParameterf");
+        }
+    };
+
     class EglProgramRenderer final : public GlesProgramRenderer {
         struct Uniform {
             GLint location;
@@ -88,6 +170,7 @@ namespace {
             GLuint framebuffer { }, color { }, depth { };
             std::uint32_t width { }, height { };
             bool stencil { };
+            std::weak_ptr<const void> stencil_identity, depth_identity;
             std::uint64_t stencil_generation { };
             std::uint64_t depth_generation {
                 std::numeric_limits<std::uint64_t>::max()
@@ -97,6 +180,60 @@ namespace {
             bool native_argb_readback { };
             EglFramebufferFetch fetch;
             std::unique_ptr<EglProgramTarget> shared_target;
+        };
+        // Indexed bindings survive both glUseProgram and framebuffer changes.
+        // Unwind even partially installed draws before releasing the context.
+        struct DrawBindings {
+            const Es3Functions& api;
+            const GlesProgramDraw& draw;
+            GLuint attribute_count;
+
+            ~DrawBindings()
+            {
+                if (api.BindSampler)
+                    for (GLuint i = 0; i < draw.samplers.size(); ++i)
+                        if (draw.samplers[i])
+                            api.BindSampler(i, 0);
+                if (api.BindBufferBase)
+                    for (const auto& block : draw.uniform_buffers)
+                        if (block.binding < gles_abi::uniform_bindings)
+                            api.BindBufferBase(GL_UNIFORM_BUFFER, block.binding, 0);
+                if (api.VertexAttribDivisor)
+                    for (const auto& attribute : draw.attributes)
+                        if (attribute.divisor && attribute.location < attribute_count)
+                            api.VertexAttribDivisor(attribute.location, 0);
+                glActiveTexture(GL_TEXTURE0);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            }
+        };
+        // The cached primary image always occupies slot zero between draws.
+        // Restore it even on a failed upload or draw.
+        struct DrawBuffers {
+            const Es3Functions& api;
+            const Target& target;
+            std::array<GLuint, gles_abi::draw_buffer_count> textures { };
+            std::uint32_t primary { };
+            bool active { };
+
+            ~DrawBuffers()
+            {
+                if (!active)
+                    return;
+                glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+                for (auto i = 1U; i < textures.size(); ++i) {
+                    if (textures[i] || i == primary)
+                        glFramebufferTexture2D(GL_FRAMEBUFFER,
+                            GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, 0, 0);
+                    if (textures[i])
+                        glDeleteTextures(1, &textures[i]);
+                }
+                if (primary)
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                        GL_TEXTURE_2D, target.color, 0);
+                constexpr GLenum first = GL_COLOR_ATTACHMENT0;
+                api.DrawBuffers(1, &first);
+                api.ReadBuffer(first);
+            }
         };
         struct Texture {
             GLuint object { };
@@ -154,19 +291,51 @@ namespace {
                 context_attributes.push_back(EGL_NONE);
                 const EGLint surface_attributes[] { EGL_WIDTH, 1, EGL_HEIGHT, 1,
                     EGL_NONE };
-                context_ = eglCreateContext(display_, display_owner_->config,
-                    EGL_NO_CONTEXT, context_attributes.data());
-                surface_ = eglCreatePbufferSurface(
-                    display_, display_owner_->config, surface_attributes);
-                if (context_ == EGL_NO_CONTEXT || surface_ == EGL_NO_SURFACE)
+                for (const EGLint version : { 3, 2 }) {
+                    const EGLint attributes[] { EGL_SURFACE_TYPE,
+                        EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                        version == 3 ? EGL_OPENGL_ES3_BIT_KHR
+                                     : EGL_OPENGL_ES2_BIT,
+                        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+                        EGL_ALPHA_SIZE, 8, EGL_NONE };
+                    EGLConfig config { };
+                    EGLint count { };
+                    if (!eglChooseConfig(
+                            display_, attributes, &config, 1, &count) ||
+                        !count)
+                        continue;
+                    context_attributes[1] = version;
+                    context_ = eglCreateContext(display_, config,
+                        EGL_NO_CONTEXT, context_attributes.data());
+                    if (context_ == EGL_NO_CONTEXT)
+                        continue;
+                    surface_ = eglCreatePbufferSurface(
+                        display_, config, surface_attributes);
+                    if (surface_ != EGL_NO_SURFACE &&
+                        eglMakeCurrent(display_, surface_, surface_, context_))
+                        break;
+                    if (surface_ != EGL_NO_SURFACE)
+                        eglDestroySurface(display_, surface_);
+                    eglDestroyContext(display_, context_);
+                    surface_ = EGL_NO_SURFACE;
+                    context_ = EGL_NO_CONTEXT;
+                }
+                if (context_ == EGL_NO_CONTEXT)
                     throw std::runtime_error {
-                        "cannot create host GLES2 context"
+                        "cannot create host GLES context"
                     };
                 Binding binding { *this };
-                if (!binding)
-                    throw std::runtime_error {
-                        "cannot bind host GLES context"
-                    };
+                const auto* version =
+                    reinterpret_cast<const char*>(glGetString(GL_VERSION));
+                if (version &&
+                    std::string_view { version }.starts_with("OpenGL ES 3.")) {
+                    host_es_major_version_ = 3;
+                    es3_.load();
+                }
+                GLint attributes { };
+                glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &attributes);
+                attribute_count_ = std::min(static_cast<GLuint>(attributes),
+                    static_cast<GLuint>(gles_abi::maximum_vertex_attributes));
                 const auto* renderer = glGetString(GL_RENDERER);
                 name_ = renderer ? reinterpret_cast<const char*>(renderer)
                                  : "host GLES2";
@@ -187,10 +356,15 @@ namespace {
                     (gl_extensions
                         ? reinterpret_cast<const char*>(gl_extensions) : "") +
                     " ";
+                anisotropy_ = extension_list.find(
+                                  " GL_EXT_texture_filter_anisotropic ") !=
+                              std::string::npos;
                 native_framebuffer_fetch_ = extension_list.find(
                     " GL_EXT_shader_framebuffer_fetch ") != std::string::npos;
-                uint_indices_ = extension_list.find(
-                    " GL_OES_element_index_uint ") != std::string::npos;
+                uint_indices_ =
+                    host_es_major_version_ >= 3 ||
+                    extension_list.find(" GL_OES_element_index_uint ") !=
+                        std::string::npos;
                 GLint fragment_units {}, combined_units {};
                 glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &fragment_units);
                 glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &combined_units);
@@ -204,6 +378,10 @@ namespace {
                         std::string::npos) {
                     texture_format_ = GL_BGRA_EXT;
                 }
+                // Guest row lengths, skips and PBO offsets are resolved in
+                // the frontend. This private context only sees tight rows.
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                 glGenBuffers(1, &attribute_buffer_);
                 glGenBuffers(1, &index_buffer_);
             } catch (...) {
@@ -230,6 +408,11 @@ namespace {
                     static_cast<void>(key);
                     destroy(target);
                 }
+                if (es3_.DeleteSamplers)
+                    es3_.DeleteSamplers(static_cast<GLsizei>(samplers_.size()),
+                        samplers_.data());
+                glDeleteBuffers(static_cast<GLsizei>(uniform_buffers_.size()),
+                    uniform_buffers_.data());
                 glDeleteBuffers(1, &attribute_buffer_);
                 glDeleteBuffers(1, &index_buffer_);
                 eglMakeCurrent(
@@ -367,6 +550,8 @@ namespace {
                 program.uniforms.emplace(
                     std::move(key), Uniform { location, type });
             }
+            if (host_es_major_version_ >= 3)
+                reflect_es3(program.object, fragment, result);
             programs_.emplace(name, std::move(program));
             result.linked = true;
             return result;
@@ -463,6 +648,7 @@ namespace {
             while (glGetError() != GL_NO_ERROR) { }
             if (frame.pixels.empty() && !input && !targets_.contains(key))
                 return false;
+            DrawBindings bindings { es3_, draw, attribute_count_ };
             auto& target = targets_[key];
             target.inverted_vertical = state.render_target_inverted_vertical;
             target.last_used = ++use_sequence_;
@@ -574,6 +760,11 @@ namespace {
                     static_cast<GLsizei>(frame.height), texture_format_,
                     GL_UNSIGNED_BYTE, pixels);
             }
+            DrawBuffers outputs { es3_, target };
+            if (draw.primary_slot || !draw.color_outputs.empty()) {
+                if (!bind_draw_buffers(outputs, draw))
+                    return false;
+            }
             glUseProgram(program->second.object);
             glViewport(state.viewport_x, state.viewport_y,
                 static_cast<GLsizei>(state.viewport_width),
@@ -581,6 +772,9 @@ namespace {
             set_enabled(GL_SCISSOR_TEST, state.scissor_enabled);
             glScissor(state.scissor_box[0], state.scissor_box[1],
                 state.scissor_box[2], state.scissor_box[3]);
+            glLineWidth(state.line_width);
+            const auto& color = state.blend_color;
+            glBlendColor(color[0], color[1], color[2], color[3]);
             set_enabled(GL_BLEND, state.blend_enabled);
             const auto alpha = state.blend_alpha.value_or(
                 std::array { state.blend_source, state.blend_destination });
@@ -589,13 +783,58 @@ namespace {
             set_enabled(GL_POLYGON_OFFSET_FILL,
                 state.polygon_factor != 0 || state.polygon_units != 0);
             glPolygonOffset(state.polygon_factor, state.polygon_units);
+            const auto clear_box = [&](const auto& box) {
+                set_enabled(GL_SCISSOR_TEST, box.has_value());
+                if (box)
+                    glScissor((*box)[0], (*box)[1], (*box)[2], (*box)[3]);
+            };
+            const auto restore_scissor = [&] {
+                set_enabled(GL_SCISSOR_TEST, state.scissor_enabled);
+                glScissor(state.scissor_box[0], state.scissor_box[1],
+                    state.scissor_box[2], state.scissor_box[3]);
+            };
             if (target.stencil &&
-                target.stencil_generation != draw.stencil_generation) {
-                glStencilMask(draw.stencil_mask);
-                glClearStencil(static_cast<GLint>(draw.stencil_clear));
-                glClear(GL_STENCIL_BUFFER_BIT);
+                (target.stencil_identity.lock() != draw.stencil_identity ||
+                    target.stencil_generation != draw.stencil_generation)) {
+                const bool changed =
+                    target.stencil_identity.lock() != draw.stencil_identity;
+                target.stencil_identity = draw.stencil_identity;
+                if (changed) {
+                    glDisable(GL_SCISSOR_TEST);
+                    glStencilMask(0xffU);
+                    glClearStencil(0);
+                    glClear(GL_STENCIL_BUFFER_BIT);
+                    target.stencil_generation = 0;
+                }
+                if (draw.stencil_clears) {
+                    for (const auto& clear : *draw.stencil_clears) {
+                        if (clear.generation <= target.stencil_generation)
+                            continue;
+                        clear_box(clear.scissor);
+                        glStencilMask(clear.mask);
+                        glClearStencil(static_cast<GLint>(clear.value));
+                        glClear(GL_STENCIL_BUFFER_BIT);
+                    }
+                } else {
+                    clear_box(draw.stencil_clear_scissor);
+                    glStencilMask(draw.stencil_clear_mask);
+                    glClearStencil(static_cast<GLint>(draw.stencil_clear));
+                    glClear(GL_STENCIL_BUFFER_BIT);
+                }
                 target.stencil_generation = draw.stencil_generation;
+                restore_scissor();
             }
+            set_enabled(GL_STENCIL_TEST, state.stencil_test && target.stencil);
+            glStencilFuncSeparate(GL_FRONT, state.stencil_func_front,
+                state.stencil_ref_front, state.stencil_value_mask_front);
+            glStencilFuncSeparate(GL_BACK, state.stencil_func_back,
+                state.stencil_ref_back, state.stencil_value_mask_back);
+            glStencilOpSeparate(GL_FRONT, state.stencil_fail_front,
+                state.stencil_zfail_front, state.stencil_zpass_front);
+            glStencilOpSeparate(GL_BACK, state.stencil_fail_back,
+                state.stencil_zfail_back, state.stencil_zpass_back);
+            glStencilMaskSeparate(GL_FRONT, state.stencil_writemask_front);
+            glStencilMaskSeparate(GL_BACK, state.stencil_writemask_back);
             glBlendEquationSeparate(
                 state.blend_equation_rgb, state.blend_equation_alpha);
             set_enabled(GL_CULL_FACE, state.cull_enabled);
@@ -607,12 +846,36 @@ namespace {
             glDepthMask(draw.depth_write);
             glDepthFunc(draw.depth_function);
             set_enabled(GL_DEPTH_TEST, draw.depth_test);
-            if (target.depth_generation != draw.depth_generation) {
+            const auto depth_generation =
+                state.depth.attachment
+                    ? (state.depth.clears && !state.depth.clears->empty()
+                              ? state.depth.clears->back().generation
+                              : 0U)
+                    : draw.depth_generation;
+            const bool changed =
+                target.depth_identity.lock() != state.depth.attachment;
+            if (changed || target.depth_generation != depth_generation) {
                 glDepthMask(GL_TRUE);
-                glClearDepthf(draw.depth_clear);
-                glClear(GL_DEPTH_BUFFER_BIT);
+                if (changed || !state.depth.attachment) {
+                    glDisable(GL_SCISSOR_TEST);
+                    glClearDepthf(
+                        state.depth.attachment ? 1.0F : draw.depth_clear);
+                    glClear(GL_DEPTH_BUFFER_BIT);
+                    target.depth_generation = 0;
+                }
+                if (state.depth.clears) {
+                    for (const auto& clear : *state.depth.clears) {
+                        if (clear.generation <= target.depth_generation)
+                            continue;
+                        clear_box(clear.scissor);
+                        glClearDepthf(clear.value);
+                        glClear(GL_DEPTH_BUFFER_BIT);
+                    }
+                }
+                restore_scissor();
                 glDepthMask(draw.depth_write);
-                target.depth_generation = draw.depth_generation;
+                target.depth_identity = state.depth.attachment;
+                target.depth_generation = depth_generation;
             }
             for (const auto& [location, uniform] : draw.state->uniforms) {
                 static_cast<void>(location);
@@ -621,62 +884,9 @@ namespace {
                     continue;
                 upload_uniform(active->second, uniform);
             }
-            for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
-                constexpr auto units =
-                    gles_abi::programmable_texture_unit_count;
-                const bool cube = unit >= units;
-                const GLenum texture_target =
-                    cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
-                glActiveTexture(
-                    GL_TEXTURE0 + static_cast<GLenum>(unit % units));
-                const auto* texture =
-                    state.resources
-                        ? state.resources->texture(draw.textures[unit])
-                        : nullptr;
-                if (!texture) {
-                    glBindTexture(texture_target, 0);
-                    continue;
-                }
-                auto& host = textures_[texture->name];
-                host.last_used = use_sequence_;
-                if (!host.object)
-                    glGenTextures(1, &host.object);
-                glBindTexture(texture_target, host.object);
-                for (const auto& [level, image] : texture->levels) {
-                    if (image.pixels().size() !=
-                        static_cast<std::size_t>(image.width) * image.height)
-                        return false;
-                    const auto previous = host.revisions.find(level);
-                    if (previous != host.revisions.end() &&
-                        previous->second == image.revision)
-                        continue;
-                    const auto* pixels = upload_pixels(image.pixels(),
-                        texture_rgba_, image.width, image.height, false);
-                    const auto face =
-                        cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X +
-                                   level / gles_abi::cube_face_stride
-                             : GL_TEXTURE_2D;
-                    const auto mip =
-                        cube ? level % gles_abi::cube_face_stride : level;
-                    glTexImage2D(face, static_cast<GLint>(mip),
-                        static_cast<GLint>(texture_format_),
-                        static_cast<GLsizei>(image.width),
-                        static_cast<GLsizei>(image.height), 0, texture_format_,
-                        GL_UNSIGNED_BYTE, pixels);
-                    host.revisions[level] = image.revision;
-                    host.sizes[level] =
-                        image.pixels().size() * sizeof(std::uint32_t);
-                }
-                for (const auto parameter :
-                    { GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER,
-                        GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T }) {
-                    const auto value = texture->parameters.find(
-                        static_cast<std::uint32_t>(parameter));
-                    if (value != texture->parameters.end())
-                        glTexParameteri(texture_target, static_cast<GLenum>(parameter),
-                            static_cast<GLint>(value->second));
-                }
-            }
+            if (!bind_uniform_buffers(program->second.object, draw) ||
+                !bind_textures(draw, state))
+                return false;
             attributes_.clear();
             for (const auto& attribute : draw.attributes) {
                 const auto bytes =
@@ -692,53 +902,132 @@ namespace {
             glBufferData(GL_ARRAY_BUFFER,
                 static_cast<GLsizeiptr>(attributes_.size()), attributes_.data(),
                 GL_STREAM_DRAW);
-            for (GLuint index = 0; index < gles_abi::maximum_vertex_attributes;
-                ++index)
+            for (GLuint index = 0; index < attribute_count_; ++index)
                 glDisableVertexAttribArray(index);
-            std::size_t offset { };
-            for (const auto& attribute : draw.attributes) {
-                if (attribute.location >= gles_abi::maximum_vertex_attributes)
-                    return false;
-                if (!attribute.size) {
-                    glVertexAttrib4fv(
-                        attribute.location, attribute.value.data());
-                    continue;
-                }
-                const auto bytes =
-                    attribute.buffer.empty()
-                        ? std::span<const std::byte> { attribute.client }
-                        : attribute.buffer;
-                glEnableVertexAttribArray(attribute.location);
-                glVertexAttribPointer(attribute.location,
-                    static_cast<GLint>(attribute.size), attribute.type,
-                    attribute.normalized ? GL_TRUE : GL_FALSE,
-                    static_cast<GLsizei>(attribute.stride),
-                    reinterpret_cast<const void*>(offset));
-                offset = (offset + bytes.size() + 3U) & ~std::size_t { 3U };
-            }
-            if (program->second.fetch_sampler >= 0) {
-                glUniform1i(program->second.fetch_sampler, fetch_texture_unit_);
-                glUniform2f(program->second.fetch_inverse_size,
-                    1.0F / static_cast<float>(frame.width),
-                    1.0F / static_cast<float>(frame.height));
-                if (!target.fetch.draw(mode, draw.vertex_count, draw.indices,
-                        index_buffer_, static_cast<GLuint>(fetch_texture_unit_),
-                        frame.width, frame.height, state.scissor_enabled,
-                        state.scissor_box, uint_indices_))
-                    return false;
-            } else if (draw.indices.empty()) {
-                glDrawArrays(mode, 0, static_cast<GLsizei>(draw.vertex_count));
-            } else {
+            const bool wide = !draw.indices_u32.empty();
+            if (wide && !uint_indices_)
+                return false;
+            const auto indices =
+                wide ? std::as_bytes(std::span { draw.indices_u32 })
+                     : std::as_bytes(std::span { draw.indices });
+            const auto type =
+                static_cast<GLenum>(wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT);
+            if (!indices.empty()) {
                 glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, index_buffer_);
                 glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                    static_cast<GLsizeiptr>(
-                        draw.indices.size() * sizeof(draw.indices.front())),
-                    draw.indices.data(), GL_STREAM_DRAW);
-                glDrawElements(mode, static_cast<GLsizei>(draw.indices.size()),
-                    GL_UNSIGNED_SHORT, nullptr);
+                    static_cast<GLsizeiptr>(indices.size()), indices.data(),
+                    GL_STREAM_DRAW);
+            }
+            const bool fetch = program->second.fetch_sampler >= 0;
+            const bool instanced =
+                draw.instance_count > 1 && !fetch && es3_.VertexAttribDivisor &&
+                es3_.DrawArraysInstanced && es3_.DrawElementsInstanced;
+            const auto count = static_cast<GLsizei>(draw.vertex_count);
+            const auto instances = static_cast<GLsizei>(draw.instance_count);
+            for (auto instance = 0U;
+                instance < (instanced ? 1U : draw.instance_count); ++instance) {
+                std::size_t offset { };
+                for (const auto& attribute : draw.attributes) {
+                    const auto location = attribute.location;
+                    if (location >= attribute_count_)
+                        return false;
+                    if (!attribute.size) {
+                        if (!attribute.integer)
+                            glVertexAttrib4fv(location, attribute.value.data());
+                        else if (attribute.unsigned_int &&
+                                 es3_.VertexAttribI4uiv)
+                            es3_.VertexAttribI4uiv(
+                                location, attribute.uvalue.data());
+                        else if (!attribute.unsigned_int &&
+                                 es3_.VertexAttribI4iv)
+                            es3_.VertexAttribI4iv(
+                                location, attribute.ivalue.data());
+                        else
+                            return false;
+                        continue;
+                    }
+                    const auto bytes =
+                        attribute.buffer.empty()
+                            ? std::span<const std::byte> { attribute.client }
+                            : attribute.buffer;
+                    if (attribute.divisor && !es3_.VertexAttribDivisor) {
+                        const auto step =
+                            attribute.stride ? attribute.stride
+                                             : gles_vertex_width(attribute.type,
+                                                   attribute.size);
+                        const auto index = static_cast<std::size_t>(
+                                               instance / attribute.divisor) *
+                                           step;
+                        std::array<float, 4> value { 0, 0, 0, 1 };
+                        if (index >= bytes.size() ||
+                            attribute.size > value.size() ||
+                            !decode_gles_vertex(bytes.subspan(index),
+                                std::span { value }.first(attribute.size),
+                                attribute.type, attribute.normalized))
+                            return false;
+                        glVertexAttrib4fv(location, value.data());
+                        offset =
+                            (offset + bytes.size() + 3U) & ~std::size_t { 3U };
+                        continue;
+                    }
+                    glEnableVertexAttribArray(location);
+                    auto start = offset;
+                    if (attribute.divisor) {
+                        if (!instanced)
+                            start += static_cast<std::size_t>(
+                                         instance / attribute.divisor) *
+                                     attribute.stride;
+                        if (es3_.VertexAttribDivisor)
+                            es3_.VertexAttribDivisor(
+                                location, attribute.divisor);
+                    }
+                    const auto size = static_cast<GLint>(attribute.size);
+                    const auto stride = static_cast<GLsizei>(attribute.stride);
+                    const auto* pointer = reinterpret_cast<const void*>(start);
+                    if (attribute.integer) {
+                        if (!es3_.VertexAttribIPointer)
+                            return false;
+                        es3_.VertexAttribIPointer(
+                            location, size, attribute.type, stride, pointer);
+                    } else {
+                        glVertexAttribPointer(location, size, attribute.type,
+                            attribute.normalized ? GL_TRUE : GL_FALSE, stride,
+                            pointer);
+                    }
+                    offset = (offset + bytes.size() + 3U) & ~std::size_t { 3U };
+                }
+                if (fetch) {
+                    glUniform1i(
+                        program->second.fetch_sampler, fetch_texture_unit_);
+                    glUniform2f(program->second.fetch_inverse_size,
+                        1.0F / static_cast<float>(frame.width),
+                        1.0F / static_cast<float>(frame.height));
+                    if (!target.fetch.draw(mode, draw.vertex_count,
+                            draw.indices, draw.indices_u32, index_buffer_,
+                            static_cast<GLuint>(fetch_texture_unit_),
+                            frame.width, frame.height, state.scissor_enabled,
+                            state.scissor_box, uint_indices_))
+                        return false;
+                } else if (indices.empty()) {
+                    if (instanced)
+                        es3_.DrawArraysInstanced(mode, 0, count, instances);
+                    else
+                        glDrawArrays(mode, 0, count);
+                } else if (instanced) {
+                    es3_.DrawElementsInstanced(
+                        mode, count, type, nullptr, instances);
+                } else {
+                    glDrawElements(mode, count, type, nullptr);
+                }
             }
             if (glGetError() != GL_NO_ERROR)
                 return false;
+            for (const auto& output : draw.color_outputs) {
+                es3_.ReadBuffer(GL_COLOR_ATTACHMENT0 + output.slot);
+                if (!read_pixels(
+                        *output.frame, output.inverted_vertical, false))
+                    return false;
+            }
             // Drivers without release control previously submitted every
             // call. Keep their GPU fed without detaching the worker context.
             if (dedicated_thread_ && flush_on_release_ &&
@@ -764,16 +1053,409 @@ namespace {
             frame.height = target.height;
             if (target.shared_target)
                 return target.shared_target->publish(frame);
+            glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
+            const bool success = read_pixels(
+                frame, target.inverted_vertical, target.native_argb_readback);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return success;
+        }
+        std::string_view name() const override { return name_; }
+        void use_dedicated_thread() override { dedicated_thread_ = true; }
+
+    private:
+        void reflect_es3(
+            GLuint program, std::string_view fragment, LinkResult& result)
+        {
+            if (es3_.GetFragDataLocation) {
+                for (const auto& output :
+                    GlesProgramInterfaceProfile::fragment_outputs(fragment)) {
+                    const auto location =
+                        es3_.GetFragDataLocation(program, output.first.c_str());
+                    if (location >= 0)
+                        result.fragment_locations.emplace(
+                            output.first, location);
+                }
+            }
+            if (!es3_.GetActiveUniformBlockiv ||
+                !es3_.GetActiveUniformBlockName || !es3_.GetUniformIndices ||
+                !es3_.GetActiveUniformsiv)
+                return;
+            GLint blocks = 0, maximum = 0;
+            glGetProgramiv(program, GL_ACTIVE_UNIFORM_BLOCKS, &blocks);
+            if (!blocks)
+                return;
+            glGetProgramiv(
+                program, GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH, &maximum);
+            std::string name(
+                static_cast<std::size_t>(std::max(1, maximum)), '\0');
+            for (GLint i = 0; i < blocks; ++i) {
+                const auto index = static_cast<GLuint>(i);
+                const auto get = [&](GLenum parameter) {
+                    GLint value = 0;
+                    es3_.GetActiveUniformBlockiv(
+                        program, index, parameter, &value);
+                    return static_cast<GLuint>(value);
+                };
+                GLsizei length = 0;
+                es3_.GetActiveUniformBlockName(
+                    program, index, maximum, &length, name.data());
+                result.uniform_blocks.push_back(
+                    { name.substr(0, static_cast<std::size_t>(length)),
+                        get(GL_UNIFORM_BLOCK_BINDING),
+                        get(GL_UNIFORM_BLOCK_DATA_SIZE),
+                        get(GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER) != 0,
+                        get(GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER) !=
+                            0,
+                        { } });
+            }
+            // The guest list omits framebuffer-fetch helpers. Translate the
+            // driver's indices into that filtered list before publishing it.
+            std::map<GLuint, GLuint> guest_indices;
+            for (std::size_t i = 0; i < result.active_uniforms.size(); ++i) {
+                auto& variable = result.active_uniforms[i];
+                const auto* key = variable.name.c_str();
+                GLuint index = GL_INVALID_INDEX;
+                es3_.GetUniformIndices(program, 1, &key, &index);
+                if (index == GL_INVALID_INDEX)
+                    continue;
+                const auto get = [&](GLenum parameter) {
+                    GLint value = 0;
+                    es3_.GetActiveUniformsiv(
+                        program, 1, &index, parameter, &value);
+                    return static_cast<GLuint>(value);
+                };
+                variable.block_index = get(GL_UNIFORM_BLOCK_INDEX);
+                if (variable.block_index >= result.uniform_blocks.size())
+                    continue;
+                variable.offset = get(GL_UNIFORM_OFFSET);
+                variable.array_stride = get(GL_UNIFORM_ARRAY_STRIDE);
+                variable.matrix_stride = get(GL_UNIFORM_MATRIX_STRIDE);
+                variable.row_major = get(GL_UNIFORM_IS_ROW_MAJOR) != 0;
+                guest_indices.emplace(index, static_cast<GLuint>(i));
+            }
+            // Block arrays share member indices. Ask for each block's list
+            // instead of inferring it from UNIFORM_BLOCK_INDEX.
+            for (GLuint i = 0; i < result.uniform_blocks.size(); ++i) {
+                GLint count = 0;
+                es3_.GetActiveUniformBlockiv(
+                    program, i, GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &count);
+                if (count <= 0)
+                    continue;
+                std::vector<GLint> indices(static_cast<std::size_t>(count));
+                es3_.GetActiveUniformBlockiv(program, i,
+                    GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES, indices.data());
+                for (const auto index : indices) {
+                    const auto guest =
+                        guest_indices.find(static_cast<GLuint>(index));
+                    if (guest != guest_indices.end())
+                        result.uniform_blocks[i].indices.push_back(
+                            guest->second);
+                }
+            }
+        }
+
+        bool bind_uniform_buffers(GLuint program, const GlesProgramDraw& draw)
+        {
+            std::array<std::size_t, gles_abi::uniform_bindings> uploaded { };
+            for (const auto& block : draw.uniform_buffers) {
+                if (!es3_.GetUniformBlockIndex || !es3_.UniformBlockBinding ||
+                    !es3_.BindBufferBase ||
+                    block.binding >= uniform_buffers_.size())
+                    return false;
+                const auto index =
+                    es3_.GetUniformBlockIndex(program, block.block.c_str());
+                if (index == GL_INVALID_INDEX)
+                    return false;
+                es3_.UniformBlockBinding(program, index, block.binding);
+                // Range offsets were applied while freezing the guest bytes.
+                // Blocks sharing a binding read prefixes of the same buffer.
+                if (uploaded[block.binding] >= block.data.size())
+                    continue;
+                uploaded[block.binding] = block.data.size();
+                auto& buffer = uniform_buffers_[block.binding];
+                if (!buffer)
+                    glGenBuffers(1, &buffer);
+                glBindBuffer(GL_UNIFORM_BUFFER, buffer);
+                glBufferData(GL_UNIFORM_BUFFER,
+                    static_cast<GLsizeiptr>(block.data.size()),
+                    block.data.data(), GL_STREAM_DRAW);
+                es3_.BindBufferBase(GL_UNIFORM_BUFFER, block.binding, buffer);
+            }
+            return true;
+        }
+
+        void sampling(GLenum target, GLuint sampler,
+            const GlesResourceStore::Sampler& parameters)
+        {
+            const auto integer = [&](GLenum parameter, GLuint value) {
+                if (sampler)
+                    es3_.SamplerParameteri(
+                        sampler, parameter, static_cast<GLint>(value));
+                else
+                    glTexParameteri(
+                        target, parameter, static_cast<GLint>(value));
+            };
+            const auto real = [&](GLenum parameter, GLfloat value) {
+                if (sampler)
+                    es3_.SamplerParameterf(sampler, parameter, value);
+                else
+                    glTexParameterf(target, parameter, value);
+            };
+            if (anisotropy_)
+                real(GL_TEXTURE_MAX_ANISOTROPY_EXT, parameters.max_anisotropy);
+            integer(GL_TEXTURE_MIN_FILTER, parameters.min_filter);
+            integer(GL_TEXTURE_MAG_FILTER, parameters.mag_filter);
+            integer(GL_TEXTURE_WRAP_S, parameters.wrap_s);
+            integer(GL_TEXTURE_WRAP_T, parameters.wrap_t);
+            if (host_es_major_version_ >= 3) {
+                integer(GL_TEXTURE_WRAP_R, parameters.wrap_r);
+                integer(GL_TEXTURE_COMPARE_MODE, parameters.compare_mode);
+                integer(GL_TEXTURE_COMPARE_FUNC, parameters.compare_func);
+                real(GL_TEXTURE_MIN_LOD, parameters.min_lod);
+                real(GL_TEXTURE_MAX_LOD, parameters.max_lod);
+            }
+        }
+
+        bool bind_textures(
+            const GlesProgramDraw& draw, const GlesRasterState& state)
+        {
+            constexpr GLenum targets[] { GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP,
+                GL_TEXTURE_3D, GL_TEXTURE_2D_ARRAY };
+            constexpr auto units = gles_abi::programmable_texture_unit_count;
+            for (GLuint i = 0; i < draw.samplers.size(); ++i) {
+                if (!draw.samplers[i])
+                    continue;
+                if (!es3_.GenSamplers || !es3_.BindSampler ||
+                    !es3_.DeleteSamplers || !es3_.SamplerParameteri ||
+                    !es3_.SamplerParameterf)
+                    return false;
+                if (!samplers_[i])
+                    es3_.GenSamplers(1, &samplers_[i]);
+                sampling(0, samplers_[i], *draw.samplers[i]);
+                es3_.BindSampler(i, samplers_[i]);
+            }
+            for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
+                const auto target = targets[unit / units];
+                const bool layered = unit >= 2 * units;
+                if (layered && !es3_.TexImage3D) {
+                    if (draw.textures[unit])
+                        return false;
+                    continue;
+                }
+                glActiveTexture(
+                    GL_TEXTURE0 + static_cast<GLenum>(unit % units));
+                const auto* texture =
+                    state.resources
+                        ? state.resources->texture(draw.textures[unit])
+                        : nullptr;
+                if (!texture) {
+                    glBindTexture(target, 0);
+                    continue;
+                }
+                auto& host = textures_[texture->name];
+                host.last_used = use_sequence_;
+                if (std::ranges::any_of(host.revisions, [&](const auto& entry) {
+                        return !texture->levels.contains(entry.first);
+                    })) {
+                    glDeleteTextures(1, &host.object);
+                    host.object = 0;
+                    host.revisions.clear();
+                    host.sizes.clear();
+                }
+                if (!host.object)
+                    glGenTextures(1, &host.object);
+                glBindTexture(target, host.object);
+                for (const auto& [key, image] : texture->levels) {
+                    if (layered && key >= gles_abi::cube_face_stride)
+                        continue;
+                    const auto depth = layered ? image.depth : 1U;
+                    bool dirty = false;
+                    bool typed_pixels = false, cpu_pixels = false;
+                    for (auto z = 0U; z < depth; ++z) {
+                        const auto slice = key + z * gles_abi::cube_face_stride;
+                        const auto it = texture->levels.find(slice);
+                        if (it == texture->levels.end() ||
+                            it->second.pixels().size() !=
+                                static_cast<std::size_t>(image.width) *
+                                    image.height)
+                            return false;
+                        typed_pixels |= static_cast<bool>(it->second.texels);
+                        cpu_pixels |=
+                            !it->second.texels &&
+                            (it->second.host_surface || it->second.pixel_type);
+                        const auto previous = host.revisions.find(slice);
+                        dirty |= previous == host.revisions.end() ||
+                                 previous->second != it->second.revision;
+                    }
+                    if (!dirty)
+                        continue;
+                    const auto face = target == GL_TEXTURE_CUBE_MAP
+                                          ? GL_TEXTURE_CUBE_MAP_POSITIVE_X +
+                                                key / gles_abi::cube_face_stride
+                                          : target;
+                    const auto mip =
+                        static_cast<GLint>(key % gles_abi::cube_face_stride);
+                    const auto width = static_cast<GLsizei>(image.width),
+                               height = static_cast<GLsizei>(image.height);
+                    const auto* sized =
+                        host_es_major_version_ >= 3
+                            ? GlesTextureFormat::find(image.internal_format)
+                            : nullptr;
+                    const bool typed =
+                        sized && ((typed_pixels && !cpu_pixels) ||
+                                     sized->external == GL_RED_INTEGER ||
+                                     sized->external == GL_RG_INTEGER ||
+                                     sized->external == GL_RGB_INTEGER ||
+                                     sized->external == GL_RGBA_INTEGER ||
+                                     sized->external == GL_DEPTH_COMPONENT ||
+                                     sized->external == GL_DEPTH_STENCIL);
+                    const bool srgb =
+                        image.internal_format == GL_SRGB8_ALPHA8 ||
+                        image.internal_format == GL_SRGB8 ||
+                        image.internal_format == 0x9275 ||
+                        image.internal_format == 0x9277 ||
+                        image.internal_format == 0x9279;
+                    const bool bgra = !typed && !layered && !srgb &&
+                                      texture_format_ == GL_BGRA_EXT;
+                    const auto internal = typed ? sized->internal
+                                          : srgb && host_es_major_version_ >= 3
+                                              ? GL_SRGB8_ALPHA8
+                                          : bgra ? GL_BGRA_EXT
+                                                 : GL_RGBA;
+                    const auto format = typed  ? sized->external
+                                        : bgra ? GL_BGRA_EXT
+                                               : GL_RGBA;
+                    const auto type = typed ? sized->type : GL_UNSIGNED_BYTE;
+                    if (layered) {
+                        if (!es3_.TexSubImage3D)
+                            return false;
+                        es3_.TexImage3D(target, mip,
+                            static_cast<GLint>(internal), width, height,
+                            static_cast<GLsizei>(depth), 0, format, type,
+                            nullptr);
+                    }
+                    for (auto z = 0U; z < depth; ++z) {
+                        const auto slice = key + z * gles_abi::cube_face_stride;
+                        const auto& part = texture->levels.at(slice);
+                        const void* pixels = nullptr;
+                        auto input_type = type;
+                        if (typed) {
+                            if (part.texels) {
+                                pixels = part.texels->data();
+                                input_type = part.pixel_type;
+                            }
+                        } else if (bgra) {
+                            pixels = part.pixels().data();
+                        } else {
+                            texture_rgba_.resize(part.pixels().size_bytes());
+                            convert(part.pixels(), texture_rgba_, part.width,
+                                part.height, false);
+                            pixels = texture_rgba_.data();
+                        }
+                        if (!layered)
+                            glTexImage2D(face, mip,
+                                static_cast<GLint>(internal), width, height, 0,
+                                format, input_type, pixels);
+                        else if (pixels)
+                            es3_.TexSubImage3D(target, mip, 0, 0,
+                                static_cast<GLint>(z), width, height, 1, format,
+                                input_type, pixels);
+                        host.revisions[slice] = part.revision;
+                        host.sizes[slice] = part.texels
+                                                ? part.texels->size()
+                                                : part.pixels().size_bytes();
+                    }
+                }
+                sampling(target, 0, *texture);
+                if (host_es_major_version_ >= 3) {
+                    const auto last = texture->immutable_format
+                                          ? texture->immutable_levels - 1
+                                          : UINT32_MAX;
+                    const auto base = std::min(last, texture->base_level);
+                    const auto maximum =
+                        texture->immutable_format
+                            ? std::clamp(texture->max_level, base, last)
+                            : texture->max_level;
+                    glTexParameteri(target, GL_TEXTURE_BASE_LEVEL,
+                        static_cast<GLint>(base));
+                    glTexParameteri(target, GL_TEXTURE_MAX_LEVEL,
+                        static_cast<GLint>(maximum));
+                    for (GLenum i = 0; i < 4; ++i)
+                        glTexParameteri(target, GL_TEXTURE_SWIZZLE_R + i,
+                            static_cast<GLint>(texture->swizzle[i]));
+                }
+            }
+            return true;
+        }
+
+        bool bind_draw_buffers(
+            DrawBuffers& outputs, const GlesProgramDraw& draw)
+        {
+            std::array<GLenum, gles_abi::draw_buffer_count> buffers { };
+            const auto primary = draw.primary_slot;
+            if (!es3_.DrawBuffers || !es3_.ReadBuffer ||
+                primary >= buffers.size())
+                return false;
+            outputs.active = true;
+            outputs.primary = primary;
+            buffers[primary] = GL_COLOR_ATTACHMENT0 + primary;
+            if (primary) {
+                glFramebufferTexture2D(
+                    GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, buffers[primary],
+                    GL_TEXTURE_2D, outputs.target.color, 0);
+                es3_.ReadBuffer(buffers[primary]);
+            }
+            auto count = primary + 1U;
+            for (const auto& output : draw.color_outputs) {
+                const auto slot = output.slot;
+                if (slot <= primary || slot >= buffers.size() ||
+                    buffers[slot] || !output.frame)
+                    return false;
+                const auto& frame = *output.frame;
+                if (frame.width != outputs.target.width ||
+                    frame.height != outputs.target.height ||
+                    frame.pixels.size() !=
+                        static_cast<std::size_t>(frame.width) * frame.height)
+                    return false;
+                buffers[slot] = GL_COLOR_ATTACHMENT0 + slot;
+                count = std::max(count, slot + 1U);
+                const auto* pixels = upload_pixels(frame.pixels, rgba_,
+                    frame.width, frame.height, !output.inverted_vertical);
+                auto& texture = outputs.textures[slot];
+                glGenTextures(1, &texture);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, texture);
+                glTexParameteri(
+                    GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(
+                    GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0,
+                    static_cast<GLint>(texture_format_),
+                    static_cast<GLsizei>(frame.width),
+                    static_cast<GLsizei>(frame.height), 0, texture_format_,
+                    GL_UNSIGNED_BYTE, pixels);
+                glFramebufferTexture2D(
+                    GL_FRAMEBUFFER, buffers[slot], GL_TEXTURE_2D, texture, 0);
+            }
+            es3_.DrawBuffers(static_cast<GLsizei>(count), buffers.data());
+            return glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
+                       GL_FRAMEBUFFER_COMPLETE &&
+                   glGetError() == GL_NO_ERROR;
+        }
+
+        bool read_pixels(
+            DisplayFrame& frame, bool inverted_vertical, bool native_argb)
+        {
             frame.pixels.resize(
                 static_cast<std::size_t>(frame.width) * frame.height);
-            glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
-            if (target.native_argb_readback) {
+            if (native_argb) {
                 glReadPixels(0, 0, static_cast<GLsizei>(frame.width),
                     static_cast<GLsizei>(frame.height), GL_BGRA_EXT,
                     GL_UNSIGNED_BYTE, frame.pixels.data());
                 if (glGetError() != GL_NO_ERROR)
                     return false;
-                if (!target.inverted_vertical) {
+                if (!inverted_vertical) {
                     const auto pixels = std::span { frame.pixels };
                     for (std::uint32_t y = 0; y < frame.height / 2U; ++y) {
                         auto row = pixels.subspan(
@@ -797,7 +1479,7 @@ namespace {
                 return false;
             for (std::uint32_t y = 0; y < frame.height; ++y) {
                 const auto source_y =
-                    target.inverted_vertical ? y : frame.height - 1U - y;
+                    inverted_vertical ? y : frame.height - 1U - y;
                 for (std::uint32_t x = 0; x < frame.width; ++x) {
                     const auto offset_bytes =
                         (static_cast<std::size_t>(source_y) * frame.width + x) *
@@ -815,10 +1497,6 @@ namespace {
             }
             return true;
         }
-        std::string_view name() const override { return name_; }
-        void use_dedicated_thread() override { dedicated_thread_ = true; }
-
-    private:
         void trim_caches()
         {
             constexpr std::size_t maximum_targets = 8U;
@@ -917,45 +1595,96 @@ namespace {
                 }
             }
         }
-        static void upload_uniform(
-            const Uniform& active, const GlesProgramState::Uniform& value)
+        void upload_uniform(
+            const Uniform& active, const GlesProgramState::UniformValue& value)
         {
-            if (value.integer) {
-                glUniform1i(active.location, *value.integer);
+            const auto count = static_cast<GLsizei>(value.count);
+            const auto location = active.location;
+            const auto* data = value.values.data();
+            const auto* integers = value.integers.data();
+            if (value.sampler) {
+                glUniform1iv(location, count, integers);
                 return;
             }
-            if (value.values.empty())
-                return;
-            const auto* data = value.values.data();
-            const auto count = value.value_count;
+            const auto* words = value.unsigned_values.data();
             switch (active.type) {
+            case GL_UNSIGNED_INT:
+                if (es3_.Uniform1uiv)
+                    es3_.Uniform1uiv(location, count, words);
+                break;
+            case GL_UNSIGNED_INT_VEC2:
+                if (es3_.Uniform2uiv)
+                    es3_.Uniform2uiv(location, count, words);
+                break;
+            case GL_UNSIGNED_INT_VEC3:
+                if (es3_.Uniform3uiv)
+                    es3_.Uniform3uiv(location, count, words);
+                break;
+            case GL_UNSIGNED_INT_VEC4:
+                if (es3_.Uniform4uiv)
+                    es3_.Uniform4uiv(location, count, words);
+                break;
+            case GL_FLOAT_MAT2x3:
+                if (es3_.UniformMatrix2x3fv)
+                    es3_.UniformMatrix2x3fv(location, count, GL_FALSE, data);
+                break;
+            case GL_FLOAT_MAT3x2:
+                if (es3_.UniformMatrix3x2fv)
+                    es3_.UniformMatrix3x2fv(location, count, GL_FALSE, data);
+                break;
+            case GL_FLOAT_MAT2x4:
+                if (es3_.UniformMatrix2x4fv)
+                    es3_.UniformMatrix2x4fv(location, count, GL_FALSE, data);
+                break;
+            case GL_FLOAT_MAT4x2:
+                if (es3_.UniformMatrix4x2fv)
+                    es3_.UniformMatrix4x2fv(location, count, GL_FALSE, data);
+                break;
+            case GL_FLOAT_MAT3x4:
+                if (es3_.UniformMatrix3x4fv)
+                    es3_.UniformMatrix3x4fv(location, count, GL_FALSE, data);
+                break;
+            case GL_FLOAT_MAT4x3:
+                if (es3_.UniformMatrix4x3fv)
+                    es3_.UniformMatrix4x3fv(location, count, GL_FALSE, data);
+                break;
+
+            case GL_INT:
+            case GL_BOOL:
+                glUniform1iv(location, count, integers);
+                break;
+            case GL_INT_VEC2:
+            case GL_BOOL_VEC2:
+                glUniform2iv(location, count, integers);
+                break;
+            case GL_INT_VEC3:
+            case GL_BOOL_VEC3:
+                glUniform3iv(location, count, integers);
+                break;
+            case GL_INT_VEC4:
+            case GL_BOOL_VEC4:
+                glUniform4iv(location, count, integers);
+                break;
             case GL_FLOAT:
-                glUniform1fv(
-                    active.location, static_cast<GLsizei>(count), data);
+                glUniform1fv(location, count, data);
                 break;
             case GL_FLOAT_VEC2:
-                glUniform2fv(
-                    active.location, static_cast<GLsizei>(count / 2U), data);
+                glUniform2fv(location, count, data);
                 break;
             case GL_FLOAT_VEC3:
-                glUniform3fv(
-                    active.location, static_cast<GLsizei>(count / 3U), data);
+                glUniform3fv(location, count, data);
                 break;
             case GL_FLOAT_VEC4:
-                glUniform4fv(
-                    active.location, static_cast<GLsizei>(count / 4U), data);
+                glUniform4fv(location, count, data);
                 break;
             case GL_FLOAT_MAT2:
-                glUniformMatrix2fv(active.location,
-                    static_cast<GLsizei>(count / 4U), GL_FALSE, data);
+                glUniformMatrix2fv(location, count, GL_FALSE, data);
                 break;
             case GL_FLOAT_MAT3:
-                glUniformMatrix3fv(active.location,
-                    static_cast<GLsizei>(count / 9U), GL_FALSE, data);
+                glUniformMatrix3fv(location, count, GL_FALSE, data);
                 break;
             case GL_FLOAT_MAT4:
-                glUniformMatrix4fv(active.location,
-                    static_cast<GLsizei>(count / 16U), GL_FALSE, data);
+                glUniformMatrix4fv(location, count, GL_FALSE, data);
                 break;
             default:
                 break;
@@ -967,7 +1696,13 @@ namespace {
         EGLSurface surface_ { EGL_NO_SURFACE };
         GLuint attribute_buffer_ { };
         GLuint index_buffer_ { };
+        std::array<GLuint, gles_abi::programmable_texture_unit_count> samplers_ { };
+        std::array<GLuint, gles_abi::uniform_bindings> uniform_buffers_ { };
         GLenum texture_format_ { GL_RGBA };
+        Es3Functions es3_;
+        GLuint attribute_count_ { };
+        int host_es_major_version_ { 2 };
+        bool anisotropy_ { };
         bool native_framebuffer_fetch_ {}, uint_indices_ {};
         GLint fetch_texture_unit_ { -1 };
         std::string name_;

@@ -101,10 +101,16 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/mobile_framebuffer_sync.cpp
     graphics/mobile_framebuffer_devices.cpp
     graphics/opengles_hle.cpp
+    graphics/opengles_es1_extra.cpp
+    graphics/opengles_queries.cpp
     graphics/opengles_lighting.cpp
     graphics/opengles_vertex_arrays.cpp
     graphics/opengles_dispatch_hle.cpp
     graphics/opengles_programmable.cpp
+    graphics/opengles_es2_extra.cpp
+    graphics/opengles_es3_core.cpp
+    graphics/opengles_es3_textures_uniforms.cpp
+    graphics/opengles_es3_sync_tf_queries.cpp
     graphics/opengles_sync.cpp
     graphics/opengles_fork.cpp
     graphics/opengles_texture_target.cpp
@@ -118,6 +124,7 @@ add_library(ilemu_kernel_graphics STATIC
     graphics/opengles_framebuffers.cpp
     graphics/opengles_display_publication.cpp
     graphics/opengles_program_queries.cpp
+    graphics/opengles_ext_sso_debug.cpp
     graphics/mbx_connect_hle.cpp)
 add_library(iLEmu::kernel_graphics ALIAS ilemu_kernel_graphics)
 ilemu_configure_module(ilemu_kernel_graphics)

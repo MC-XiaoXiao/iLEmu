@@ -151,9 +151,9 @@ OpenGlesHle::ContextState* OpenGlesHle::guest_context()
 
 bool OpenGlesHle::has_linked_program(const ContextState* context) const
 {
-    if (!context || !context->current_program)
+    if (!context)
         return false;
-    const auto* program = programs_.program(context->current_program);
+    const auto* program = programs_.program(context->uniform_program());
     return program && program->linked;
 }
 

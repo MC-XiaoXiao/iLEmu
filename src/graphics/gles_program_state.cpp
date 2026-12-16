@@ -9,6 +9,8 @@
 #include "graphics/gles_abi.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <limits>
 #include <utility>
 
@@ -18,13 +20,21 @@ void GlesProgramState::reset()
 {
     shaders_.clear();
     programs_.clear();
-    next_shader_ = 1U;
-    next_program_ = 1U;
+    next_object_name_ = 1U;
+}
+
+std::uint32_t GlesProgramState::allocate_object_name()
+{
+    // Programs and shaders share a namespace, including after wraparound.
+    while (!next_object_name_ || is_shader(next_object_name_) ||
+           is_program(next_object_name_))
+        ++next_object_name_;
+    return next_object_name_++;
 }
 
 std::uint32_t GlesProgramState::create_shader(std::uint32_t type)
 {
-    const auto name = next_shader_++;
+    const auto name = allocate_object_name();
     Shader value;
     value.type = type;
     shaders_.emplace(name, std::move(value));
@@ -55,7 +65,7 @@ void GlesProgramState::delete_shader(std::uint32_t name)
 
 std::uint32_t GlesProgramState::create_program()
 {
-    const auto name = next_program_++;
+    const auto name = allocate_object_name();
     programs_.try_emplace(name);
     return name;
 }
@@ -75,8 +85,32 @@ const GlesProgramState::Program* GlesProgramState::program(
 
 void GlesProgramState::delete_program(std::uint32_t name)
 {
+    if (auto* object = program(name); object && object->bindings) {
+        object->delete_pending = true;
+        return;
+    }
     programs_.erase(name);
     collect_deleted_shaders();
+}
+
+bool GlesProgramState::unbind(std::uint32_t name)
+{
+    auto* object = program(name);
+    if (!object || !object->bindings || --object->bindings ||
+        !object->delete_pending)
+        return false;
+    delete_program(name);
+    return true;
+}
+
+bool GlesProgramState::detach_shader(
+    std::uint32_t program_name, std::uint32_t shader_name)
+{
+    auto* object = program(program_name);
+    if (!object || !std::erase(object->shaders, shader_name))
+        return false;
+    collect_deleted_shaders();
+    return true;
 }
 
 bool GlesProgramState::attach_shader(
@@ -85,11 +119,13 @@ bool GlesProgramState::attach_shader(
     auto* program_value = program(program_name);
     if (program_value == nullptr || shader(shader_name) == nullptr)
         return false;
-    if (std::find(program_value->shaders.begin(), program_value->shaders.end(),
-            shader_name) == program_value->shaders.end()) {
-        program_value->shaders.push_back(shader_name);
-    }
-    program_value->linked = false;
+    for (const auto attached : program_value->shaders)
+        if (shader(attached)->type == shader(shader_name)->type)
+            return false;
+    program_value->shaders.push_back(shader_name);
+    // Attaching a shader leaves an existing executable in place.
+    if (!program_value->has_executable())
+        program_value->linked = false;
     return true;
 }
 
@@ -109,6 +145,18 @@ bool GlesProgramState::link(std::uint32_t program_name)
     auto* program_value = program(program_name);
     if (program_value == nullptr)
         return false;
+    program_value->info_log.clear();
+    program_value->validated = false;
+    program_value->linked_separable = program_value->separable;
+    program_value->vertex_source.clear();
+    program_value->fragment_source.clear();
+    program_value->active_uniforms.clear();
+    program_value->uniform_blocks.clear();
+    program_value->fragment_locations.clear();
+    program_value->active_attributes.clear();
+    program_value->feedback_varyings.clear();
+    program_value->uniforms.clear();
+    program_value->uniform_locations.clear();
     const auto has_compiled = [&](std::uint32_t type) {
         return std::any_of(program_value->shaders.begin(),
             program_value->shaders.end(), [&](std::uint32_t shader_name) {
@@ -117,16 +165,99 @@ bool GlesProgramState::link(std::uint32_t program_name)
                        value->compiled;
             });
     };
-    program_value->linked = has_compiled(gles_abi::vertex_shader) &&
-                            has_compiled(gles_abi::fragment_shader);
+    const bool vertex = has_compiled(gles_abi::vertex_shader);
+    const bool fragment = has_compiled(gles_abi::fragment_shader);
+    program_value->linked = (vertex && fragment) ||
+                            (program_value->separable &&
+                                program_value->shaders.size() == 1U &&
+                                (vertex || fragment));
     if (program_value->linked) {
-        program_value->interface_profile =
-            GlesProgramInterfaceProfile::from_sources(
-                shader_source(program_name, gles_abi::vertex_shader),
-                shader_source(program_name, gles_abi::fragment_shader));
-    }
-    refresh_draw_attributes(program_name);
+        program_value->vertex_source =
+            shader_source(program_name, gles_abi::vertex_shader);
+        program_value->fragment_source =
+            shader_source(program_name, gles_abi::fragment_shader);
+        reflect_sources(program_name);
+    } else
+        refresh_draw_attributes(program_name);
     return program_value->linked;
+}
+
+void GlesProgramState::reflect_sources(std::uint32_t name)
+{
+    auto& object = programs_.at(name);
+    object.interface_profile = GlesProgramInterfaceProfile::from_sources(
+        object.vertex_source, object.fragment_source);
+    object.active_uniforms =
+        std::move(object.interface_profile.uniform_declarations);
+    object.uniform_blocks = std::move(object.interface_profile.uniform_blocks);
+    object.feedback_varyings.clear();
+    object.feedback_mode = object.pending_feedback_mode;
+    const auto outputs = std::move(object.interface_profile.vertex_outputs);
+    auto remaining = 64U; // MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS
+    const auto fail_feedback = [&] {
+        object.linked = false;
+        object.info_log = "Invalid transform feedback varying list";
+        object.feedback_varyings.clear();
+        refresh_draw_attributes(name);
+    };
+    for (const auto& varying_name : object.pending_feedback_varyings) {
+        const auto bracket = varying_name.find('[');
+        const auto base = std::string_view { varying_name }.substr(0, bracket);
+        const auto output =
+            std::ranges::find(outputs, base, &ActiveVariable::name);
+        ActiveVariable varying { varying_name, 0x8b52U, 1U }; // gl_Position
+        if (output != outputs.end()) {
+            varying.type = output->type;
+            if (bracket == std::string::npos) {
+                varying.size = output->size;
+            } else {
+                if (!varying_name.ends_with(']'))
+                    return fail_feedback();
+                const auto* end = varying_name.data() + varying_name.size() - 1;
+                std::uint32_t index { };
+                const auto parsed = std::from_chars(
+                    varying_name.data() + bracket + 1U, end, index);
+                if (parsed.ec != std::errc { } || parsed.ptr != end ||
+                    index >= output->size)
+                    return fail_feedback();
+            }
+        } else if (varying_name == "gl_PointSize") {
+            varying.type = gles_abi::float_type;
+        } else if (varying_name != "gl_Position") {
+            return fail_feedback();
+        }
+        for (const auto& previous : object.feedback_varyings) {
+            const auto pos = previous.name.find('[');
+            if (std::string_view { previous.name }.substr(0, pos) == base &&
+                (pos == std::string::npos || bracket == std::string::npos ||
+                    previous.name == varying_name))
+                return fail_feedback();
+        }
+        const auto type = varying.type;
+        auto components = 1U;
+        if (type >= 0x8b50U && type <= 0x8b55U)
+            components = 2U + (type - 0x8b50U) % 3U;
+        else if (type >= 0x8dc6U && type <= 0x8dc8U)
+            components = 2U + type - 0x8dc6U;
+        else if (type >= 0x8b5aU && type <= 0x8b5cU)
+            components = (type - 0x8b58U) * (type - 0x8b58U);
+        else if (type >= 0x8b65U && type <= 0x8b6aU) {
+            constexpr std::uint32_t sizes[] { 6, 8, 6, 12, 8, 12 };
+            components = sizes[type - 0x8b65U];
+        }
+        if (object.feedback_mode == gles_abi::separate_attribs)
+            remaining = 4U;
+        if (varying.size > remaining / components)
+            return fail_feedback();
+        remaining -= varying.size * components;
+        object.feedback_varyings.push_back(std::move(varying));
+    }
+    object.fragment_locations.clear();
+    for (auto& [output, location] :
+        GlesProgramInterfaceProfile::fragment_outputs(object.fragment_source))
+        object.fragment_locations.emplace(std::move(output), location);
+    initialize_uniforms(object);
+    refresh_draw_attributes(name);
 }
 
 void GlesProgramState::refresh_draw_attributes(std::uint32_t program_name)
@@ -168,87 +299,220 @@ std::optional<std::uint32_t> GlesProgramState::attribute(
                : std::optional<std::uint32_t> { found->second };
 }
 
+void GlesProgramState::initialize_uniforms(Program& object)
+{
+    object.uniform_locations.clear();
+    object.uniforms.clear();
+    std::int32_t location = 0;
+    std::size_t remaining = 2U * maximum_uniform_components;
+    for (const auto& active : object.active_uniforms) {
+        if (active.block_index != UINT32_MAX)
+            continue;
+        UniformValue value;
+        value.name = active.name;
+        value.array = value.name.ends_with("[0]") || active.size > 1;
+        if (value.name.ends_with("[0]"))
+            value.name.resize(value.name.size() - 3U);
+        value.type = active.type;
+        value.count = active.size;
+        const auto type = active.type;
+        Scalar scalar = Scalar::Float;
+        if (type >= 0x8b50 && type <= 0x8b52)
+            value.rows = type - 0x8b50 + 2;
+        else if (type == 0x1404 || (type >= 0x8b53 && type <= 0x8b59)) {
+            scalar = Scalar::Int;
+            value.boolean = type >= 0x8b56;
+            if (type != 0x1404)
+                value.rows =
+                    value.boolean ? type - 0x8b56 + 1 : type - 0x8b53 + 2;
+        } else if (type == 0x1405 || (type >= 0x8dc6 && type <= 0x8dc8)) {
+            scalar = Scalar::UInt;
+            value.rows = type == 0x1405 ? 1 : type - 0x8dc6 + 2;
+        } else if (type >= 0x8b5a && type <= 0x8b5c) {
+            value.columns = value.rows = type - 0x8b5a + 2;
+        } else if (type >= 0x8b65 && type <= 0x8b6a) {
+            constexpr std::uint32_t rows[] { 3, 4, 2, 4, 2, 3 };
+            value.columns = 2 + (type - 0x8b65) / 2;
+            value.rows = rows[type - 0x8b65];
+        } else if ((type >= 0x8b5d && type <= 0x8b64) ||
+                   (type >= 0x8dc0 && type <= 0x8dc5) ||
+                   (type >= 0x8dc9 && type <= 0x8dd8) || type == 0x8d66) {
+            scalar = Scalar::Int;
+            value.sampler = true;
+        } else if (type != gles_abi::float_type)
+            continue;
+        if (!value.count || value.count > remaining / value.components()) {
+            object.linked = false;
+            object.info_log = "Uniform storage exceeds GLES limits";
+            return;
+        }
+        const auto size = value.count * value.components();
+        remaining -= size;
+        switch (scalar) {
+        case Scalar::Float:
+            value.values.resize(size);
+            break;
+        case Scalar::Int:
+            value.integers.resize(size);
+            break;
+        case Scalar::UInt:
+            value.unsigned_values.resize(size);
+            break;
+        }
+        object.uniform_locations.emplace(value.name, location);
+        if (value.array) {
+            for (std::uint32_t index = 0; index < value.count; ++index)
+                object.uniform_locations.emplace(
+                    value.name + "[" + std::to_string(index) + "]",
+                    location + static_cast<std::int32_t>(index));
+        }
+        object.uniforms.emplace(location, std::move(value));
+        location += static_cast<std::int32_t>(active.size);
+    }
+}
+
 std::int32_t GlesProgramState::uniform_location(
     std::uint32_t program_name, std::string_view name)
 {
-    if (name.ends_with("[0]"))
-        name.remove_suffix(3U);
-    auto* program_value = program(program_name);
-    if (program_value == nullptr || !program_value->linked || name.empty())
+    const auto* object = program(program_name);
+    if (!object || !object->linked)
         return -1;
-    const auto declared = std::any_of(program_value->shaders.begin(),
-        program_value->shaders.end(), [&](std::uint32_t shader_name) {
-            const auto* value = shader(shader_name);
-            return value != nullptr &&
-                   value->source.find(name) != std::string::npos;
-        });
-    if (!declared)
-        return -1;
-    if (const auto found = program_value->uniform_locations.find(name);
-        found != program_value->uniform_locations.end()) {
-        return found->second;
-    }
-    if (program_value->uniform_locations.size() >=
-        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
-        return -1;
-    }
-    const auto location =
-        static_cast<std::int32_t>(program_value->uniform_locations.size());
-    auto owned_name = std::string { name };
-    program_value->uniform_locations.emplace(owned_name, location);
-    Uniform uniform;
-    uniform.name = std::move(owned_name);
-    program_value->uniforms.emplace(location, std::move(uniform));
-    return location;
+    const auto it = object->uniform_locations.find(name);
+    return it == object->uniform_locations.end() ? -1 : it->second;
+}
+
+const GlesProgramState::UniformValue* GlesProgramState::uniform_at(
+    std::uint32_t program_name, std::int32_t location,
+    std::size_t& offset) const
+{
+    const auto* object = program(program_name);
+    if (!object || !object->linked)
+        return nullptr;
+    auto it = object->uniforms.upper_bound(location);
+    if (it == object->uniforms.begin())
+        return nullptr;
+    --it;
+    const auto index = static_cast<std::uint32_t>(location - it->first);
+    if (index >= it->second.count)
+        return nullptr;
+    offset = index * it->second.components();
+    return &it->second;
 }
 
 bool GlesProgramState::set_uniform(std::uint32_t program_name,
-    std::int32_t location, std::span<const float> values)
+    std::int32_t location, Scalar scalar, std::uint32_t columns,
+    std::uint32_t rows, std::span<const std::uint32_t> words, bool transpose)
 {
-    auto* program_value = program(program_name);
-    if (program_value == nullptr || !program_value->linked)
+    auto* object = program(program_name);
+    if (!object || !object->linked)
         return false;
-    const auto found = program_value->uniforms.find(location);
-    if (found == program_value->uniforms.end() ||
-        values.size() > maximum_uniform_components) {
+    auto it = object->uniforms.upper_bound(location);
+    if (it == object->uniforms.begin())
         return false;
+    --it;
+    auto& value = it->second;
+    const auto first = static_cast<std::uint32_t>(location - it->first);
+    // A legacy location has no reflected shape. Size its storage from
+    // the upload, then use the same typed writes as a linked declaration.
+    if (!value.type) {
+        if (first || words.empty() ||
+            words.size() > maximum_uniform_components || !columns ||
+            columns > 4 || !rows || rows > 4 || words.size() % (columns * rows))
+            return false;
+        auto size = words.size();
+        if (scalar == Scalar::Float) {
+            if (value.columns == columns && value.rows == rows)
+                size = std::max(size, value.values.size());
+            value.values.resize(size);
+            value.integers.clear();
+        } else if (scalar == Scalar::Int && size == 1) {
+            value.integers.resize(1);
+            value.values.clear();
+        } else {
+            return false;
+        }
+        value.columns = columns;
+        value.rows = rows;
+        value.count = static_cast<std::uint32_t>(size / value.components());
+        value.array = value.count > 1;
     }
-    // A partial upload preserves the remaining array elements.
-    if (found->second.values.size() < values.size())
-        found->second.values.resize(values.size());
-    std::copy(values.begin(), values.end(), found->second.values.begin());
-    found->second.value_count = found->second.values.size();
-    found->second.integer.reset();
+    if (first >= value.count || columns != value.columns ||
+        rows != value.rows || words.size() % value.components() ||
+        (!value.array && words.size() > value.components()) ||
+        (!value.boolean &&
+            ((scalar == Scalar::Float && value.values.empty()) ||
+                (scalar == Scalar::Int && value.integers.empty()) ||
+                (scalar == Scalar::UInt && value.unsigned_values.empty()))))
+        return false;
+    const auto count = std::min(words.size() / value.components(),
+        static_cast<std::size_t>(value.count - first));
+    for (std::size_t element = 0; element < count; ++element) {
+        const auto base = element * value.components();
+        for (std::size_t i = 0; i < value.components(); ++i) {
+            const auto word =
+                words[base + (transpose ? (i % rows) * columns + i / rows : i)];
+            const auto index = first * value.components() + base + i;
+            if (value.boolean)
+                value.integers[index] = scalar == Scalar::Float
+                                            ? std::bit_cast<float>(word) != 0
+                                            : word != 0;
+            else if (scalar == Scalar::Float)
+                value.values[index] = std::bit_cast<float>(word);
+            else if (scalar == Scalar::Int)
+                value.integers[index] = std::bit_cast<std::int32_t>(word);
+            else
+                value.unsigned_values[index] = word;
+        }
+    }
+    if (!value.type) {
+        value.value_count = value.values.size();
+        value.integer = value.integers.empty()
+                            ? std::nullopt
+                            : std::optional { value.integers.front() };
+    }
     return true;
 }
 
-bool GlesProgramState::set_uniform(
-    std::uint32_t program_name, std::int32_t location, std::int32_t value)
-{
-    auto* program_value = program(program_name);
-    if (program_value == nullptr || !program_value->linked)
-        return false;
-    const auto found = program_value->uniforms.find(location);
-    if (found == program_value->uniforms.end())
-        return false;
-    found->second.integer = value;
-    found->second.value_count = 0U;
-    return true;
-}
-
-const GlesProgramState::Uniform* GlesProgramState::uniform(
+const GlesProgramState::UniformValue* GlesProgramState::uniform(
     std::uint32_t program_name, std::string_view name) const
 {
-    if (name.ends_with("[0]"))
-        name.remove_suffix(3U);
-    const auto* program_value = program(program_name);
-    if (program_value == nullptr)
+    const auto* object = program(program_name);
+    if (!object)
         return nullptr;
-    const auto location = program_value->uniform_locations.find(name);
-    if (location == program_value->uniform_locations.end())
+    const auto location = object->uniform_locations.find(name);
+    if (location == object->uniform_locations.end())
         return nullptr;
-    const auto value = program_value->uniforms.find(location->second);
-    return value == program_value->uniforms.end() ? nullptr : &value->second;
+    const auto value = object->uniforms.find(location->second);
+    return value == object->uniforms.end() ? nullptr : &value->second;
+}
+
+void GlesProgramState::validate(Program& object, std::uint32_t units)
+{
+    object.validated = false;
+    if (!object.linked) {
+        object.info_log = "Program is not linked";
+        return;
+    }
+    std::map<std::int32_t, std::uint32_t> samplers;
+    for (const auto& [location, value] : object.uniforms) {
+        static_cast<void>(location);
+        if (!value.sampler)
+            continue;
+        for (const auto unit : value.integers) {
+            if (unit < 0 || static_cast<std::uint32_t>(unit) >= units) {
+                object.info_log = "Sampler texture unit is out of range";
+                return;
+            }
+            if (samplers.emplace(unit, value.type).first->second !=
+                value.type) {
+                object.info_log =
+                    "Different sampler types share a texture unit";
+                return;
+            }
+        }
+    }
+    object.info_log.clear();
+    object.validated = true;
 }
 
 std::string_view GlesProgramState::shader_source(
@@ -257,6 +521,11 @@ std::string_view GlesProgramState::shader_source(
     const auto* program_value = program(program_name);
     if (program_value == nullptr)
         return { };
+    const auto& linked = type == gles_abi::vertex_shader
+                             ? program_value->vertex_source
+                             : program_value->fragment_source;
+    if (!linked.empty())
+        return linked;
     for (const auto shader_name : program_value->shaders) {
         const auto* value = shader(shader_name);
         if (value != nullptr && value->type == type)

@@ -273,8 +273,8 @@ namespace {
         return pack_color(result);
     }
 
-    std::optional<Color> blend_factor(
-        std::uint32_t factor, const Color& source, const Color& destination)
+    std::optional<Color> blend_factor(std::uint32_t factor, const Color& source,
+        const Color& destination, const Color& constant)
     {
         const auto broadcast = [](float value) {
             return Color { value, value, value, value };
@@ -305,6 +305,14 @@ namespace {
             return destination;
         case gles_abi::one_minus_destination_color:
             return inverse(destination);
+        case 0x8001U:
+            return constant;
+        case 0x8002U:
+            return inverse(constant);
+        case 0x8003U:
+            return broadcast(constant[3]);
+        case 0x8004U:
+            return broadcast(1.0F - constant[3]);
         case gles_abi::source_alpha_saturate: {
             const auto rgb = std::min(source[3], 1.0F - destination[3]);
             return Color { rgb, rgb, rgb, 1.0F };
@@ -319,19 +327,19 @@ namespace {
     {
         const auto source = unpack_color(source_pixel);
         const auto destination = unpack_color(destination_pixel);
-        auto source_factor =
-            blend_factor(state.blend_source, source, destination);
-        auto destination_factor =
-            blend_factor(state.blend_destination, source, destination);
+        auto source_factor = blend_factor(
+            state.blend_source, source, destination, state.blend_color);
+        auto destination_factor = blend_factor(
+            state.blend_destination, source, destination, state.blend_color);
         if (!source_factor || !destination_factor)
             return source_pixel;
         // Composited premultiplied targets retain coverage when drawing
         // straight-alpha source-over content into their backing image.
         if (state.blend_alpha) {
-            const auto src =
-                blend_factor((*state.blend_alpha)[0], source, destination);
-            const auto dst =
-                blend_factor((*state.blend_alpha)[1], source, destination);
+            const auto src = blend_factor((*state.blend_alpha)[0], source,
+                destination, state.blend_color);
+            const auto dst = blend_factor((*state.blend_alpha)[1], source,
+                destination, state.blend_color);
             if (!src || !dst)
                 return source_pixel;
             (*source_factor)[3] = (*src)[3];
@@ -619,9 +627,60 @@ namespace {
         return pack_color(result);
     }
 
+    bool stencil_passes(const GlesRasterState& state, bool front,
+        bool depth_pass, std::uint8_t& stored)
+    {
+        const auto reference = static_cast<std::uint32_t>(
+            front ? state.stencil_ref_front : state.stencil_ref_back);
+        const auto mask = front ? state.stencil_value_mask_front
+                                : state.stencil_value_mask_back;
+        const auto write_mask = front ? state.stencil_writemask_front
+                                      : state.stencil_writemask_back;
+        const auto pass = comparison_passes(
+            front ? state.stencil_func_front : state.stencil_func_back,
+            static_cast<float>(reference & mask),
+            static_cast<float>(stored & mask));
+        const auto op =
+            !pass ? (front ? state.stencil_fail_front : state.stencil_fail_back)
+            : !depth_pass
+                ? (front ? state.stencil_zfail_front : state.stencil_zfail_back)
+                : (front ? state.stencil_zpass_front
+                         : state.stencil_zpass_back);
+        std::uint32_t value = stored;
+        switch (op) {
+        case gles_abi::zero:
+            value = 0;
+            break;
+        case 0x1e01U:
+            value = reference;
+            break;
+        case 0x1e02U:
+            value = std::min(255U, value + 1U);
+            break;
+        case 0x1e03U:
+            value = value ? value - 1U : 0U;
+            break;
+        case 0x150aU:
+            value = ~value;
+            break;
+        case 0x8507U:
+            ++value;
+            break;
+        case 0x8508U:
+            --value;
+            break;
+        default:
+            break;
+        }
+        stored = static_cast<std::uint8_t>(
+            (stored & ~write_mask) | (value & write_mask));
+        return pass;
+    }
+
     void draw_triangle(DisplayFrame& frame,
         const std::array<ScreenVertex, 3>& triangle,
         const GlesRasterState& state, std::span<float> depth_buffer,
+        std::span<std::uint8_t> stencil_buffer, bool front_only,
         const DisplayFrame* render_target_snapshot)
     {
         const auto area =
@@ -739,6 +798,7 @@ namespace {
                     continue;
                 float depth { };
                 float* stored_depth = nullptr;
+                bool depth_pass = true;
                 if (!depth_buffer.empty()) {
                     // Interpolate normalized depth in screen space. Clip before
                     // mapping it into a possibly reversed or collapsed range.
@@ -757,8 +817,9 @@ namespace {
                     stored_depth = &depth_buffer[
                         static_cast<std::size_t>(guest_y) * frame.width +
                         static_cast<std::size_t>(x)];
-                    if (!comparison_passes(
-                            state.depth.function, depth, *stored_depth))
+                    depth_pass = comparison_passes(
+                        state.depth.function, depth, *stored_depth);
+                    if (!depth_pass && stencil_buffer.empty())
                         continue;
                 }
                 std::array<float, 4> color { };
@@ -923,6 +984,20 @@ namespace {
                     !comparison_passes(state.alpha_test.function,
                         static_cast<float>(pixel >> 24U), alpha_reference))
                     continue;
+                if (!stencil_buffer.empty()) {
+                    const auto guest_row =
+                        state.render_target_inverted_vertical
+                            ? static_cast<std::uint32_t>(y)
+                            : frame.height - 1U - static_cast<std::uint32_t>(y);
+                    auto& stencil =
+                        stencil_buffer[static_cast<std::size_t>(guest_row) *
+                                           frame.width +
+                                       static_cast<std::uint32_t>(x)];
+                    if (!stencil_passes(state, front_only || front_facing,
+                            depth_pass, stencil) ||
+                        !depth_pass)
+                        continue;
+                }
                 if (stored_depth && state.depth.write)
                     *stored_depth = depth;
                 // Blending already applies the source representation selected
@@ -992,7 +1067,8 @@ void clear_gles_frame(DisplayFrame& frame, std::uint32_t color,
 
 bool GlesSoftwareRasterizer::draw(DisplayFrame& frame,
     std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
-    const GlesRasterState& state, std::span<float> depth_buffer)
+    const GlesRasterState& state, std::span<float> depth_buffer,
+    std::span<std::uint8_t> stencil_buffer)
 {
     if (state.viewport_width == 0 || state.viewport_height == 0) {
         return false;
@@ -1002,6 +1078,10 @@ bool GlesSoftwareRasterizer::draw(DisplayFrame& frame,
             static_cast<std::size_t>(frame.width) * frame.height) {
         return false;
     }
+    if (!state.stencil_test || !state.stencil_identity)
+        stencil_buffer = { };
+    else if (stencil_buffer.size() != frame.pixels.size())
+        return false;
     if (!state.depth.attachment || !state.depth.test)
         depth_buffer = { };
     else if (depth_buffer.size() != frame.pixels.size())
@@ -1044,7 +1124,7 @@ bool GlesSoftwareRasterizer::draw(DisplayFrame& frame,
     }
     const auto emit = [&](std::size_t a, std::size_t b, std::size_t c) {
         draw_triangle(frame, { screen[a], screen[b], screen[c] }, raster_state,
-            depth_buffer,
+            depth_buffer, stencil_buffer, primitive->ignores_culling(),
             render_target_snapshot ? &*render_target_snapshot : nullptr);
     };
     if (primitive->mode() == gles_abi::triangles) {

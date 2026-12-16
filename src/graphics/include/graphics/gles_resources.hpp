@@ -9,6 +9,7 @@
 
 #include "graphics/gles_pixel_unpack.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -53,11 +54,13 @@ public:
         [[nodiscard]] std::uint32_t base_format() const;
         void set_pixels(std::vector<std::uint32_t> pixels)
         {
+            texels.reset();
             argb_ = pixels.empty() ? nullptr
                 : std::make_shared<std::vector<std::uint32_t>>(std::move(pixels));
         }
         void assign_pixels(std::span<const std::uint32_t> pixels)
         {
+            texels.reset();
             if (argb_ && argb_.use_count() == 1)
                 argb_->assign(pixels.begin(), pixels.end());
             else
@@ -66,6 +69,7 @@ public:
         }
         [[nodiscard]] std::vector<std::uint32_t>& writable_pixels()
         {
+            texels.reset();
             if (!argb_)
                 argb_ = std::make_shared<std::vector<std::uint32_t>>();
             else if (argb_.use_count() != 1)
@@ -75,7 +79,13 @@ public:
 
         std::uint32_t width { };
         std::uint32_t height { };
+        // Each layer has its own M4 framebuffer key. Depth describes the mip.
+        std::uint32_t depth { 1 };
         std::uint32_t internal_format { };
+        // Preserve typed texels for native sampling alongside the ARGB cache.
+        std::shared_ptr<const std::vector<std::byte>> texels;
+        std::uint32_t pixel_type { };
+        [[nodiscard]] std::uint32_t compressed_size() const;
         std::optional<std::uint32_t> surface_id;
         std::uint64_t revision { };
         std::shared_ptr<HostSurface> host_surface;
@@ -92,21 +102,70 @@ public:
         // separates shared storage; snapshots never copy the image payload.
         std::shared_ptr<std::vector<std::uint32_t>> argb_;
     };
-    struct Texture {
+    struct Sampler {
+        std::uint32_t min_filter { gles_abi::nearest_mipmap_linear };
+        std::uint32_t mag_filter { gles_abi::linear };
+        std::uint32_t wrap_s { gles_abi::repeat }, wrap_t { gles_abi::repeat },
+            wrap_r { gles_abi::repeat };
+        float min_lod { -1000 }, max_lod { 1000 }, max_anisotropy { 1 };
+        std::uint32_t compare_mode { }, compare_func { 0x0203 };
+        [[nodiscard]] std::uint32_t set(
+            std::uint32_t parameter, std::uint32_t word);
+        [[nodiscard]] std::optional<double> get(std::uint32_t parameter) const;
+    };
+    struct TextureParameters : Sampler {
+        bool immutable_format { };
+        std::uint32_t immutable_levels { }, base_level { }, max_level { 1000 };
+        std::array<std::uint32_t, 4> swizzle { 0x1903, 0x1904, 0x1905, 0x1906 };
+    };
+    struct Texture : TextureParameters {
         std::uint32_t name { };
         std::map<std::uint32_t, TextureLevel> levels;
         std::map<std::uint32_t, std::uint32_t> parameters;
+        std::array<std::int32_t, 4> crop_rect { };
+        std::uint32_t target { };
     };
     struct Buffer {
         std::uint32_t name { };
         std::uint32_t usage { };
         std::vector<std::byte> bytes;
         std::uint32_t mapped_address { };
+        std::uint32_t mapped_offset { }, mapped_length { }, mapped_access { };
         std::uint64_t mapping_lease { };
     };
 
+    [[nodiscard]] static std::array<std::uint32_t, 6> component_bits(
+        std::uint32_t format, std::uint32_t type = 0);
+    [[nodiscard]] std::uint32_t write_texture_pixels(std::uint32_t name,
+        std::uint32_t level, std::uint32_t x, std::uint32_t y,
+        std::uint32_t width, std::uint32_t height,
+        std::vector<std::uint32_t> pixels,
+        std::optional<std::uint32_t> redefine = std::nullopt);
+    [[nodiscard]] std::uint32_t update_compressed_texture_2d(
+        AddressSpace& memory, std::uint32_t name, std::uint32_t level,
+        std::uint32_t x, std::uint32_t y, std::uint32_t width,
+        std::uint32_t height, std::uint32_t format, std::uint32_t image_size,
+        std::uint32_t pixels, const Buffer* unpack_buffer = nullptr);
     void reset();
-    void inherit_state(const GlesResourceStore& parent);
+    void inherit_state(const GlesResourceStore& parent, AddressSpace& memory);
+
+    [[nodiscard]] std::uint32_t generate_sampler();
+    [[nodiscard]] Sampler* sampler(std::uint32_t name);
+    void erase_sampler(std::uint32_t name) { samplers_.erase(name); }
+
+    struct VolumeUpload {
+        std::uint32_t level, x, y, z, width, height, depth, internal_format,
+            format, type, pixels, image_size, image_height, skip_images;
+        bool subimage, compressed;
+    };
+    [[nodiscard]] std::uint32_t upload_texture_3d(AddressSpace& memory,
+        std::uint32_t name, const VolumeUpload& upload,
+        const GlesPixelUnpack& unpack, const Buffer* buffer);
+    [[nodiscard]] std::uint32_t texture_storage(std::uint32_t name,
+        std::uint32_t levels, std::uint32_t format, std::uint32_t width,
+        std::uint32_t height, std::uint32_t depth);
+    [[nodiscard]] std::uint32_t copy_texture_levels(std::uint32_t destination,
+        std::uint32_t source, std::uint32_t base, std::uint32_t count);
 
     [[nodiscard]] std::uint32_t generate_texture();
     [[nodiscard]] std::uint32_t generate_buffer();
@@ -130,20 +189,22 @@ public:
         std::uint32_t name, std::uint32_t level, std::uint32_t internal_format,
         std::uint32_t width, std::uint32_t height, std::uint32_t format,
         std::uint32_t type, std::uint32_t pixels, const GlesPixelUnpack& unpack,
-        GlesClientBitmapProfile client_bitmap_profile);
+        GlesClientBitmapProfile client_bitmap_profile,
+        const Buffer* unpack_buffer = nullptr);
     [[nodiscard]] std::uint32_t allocate_texture_2d(std::uint32_t name,
         std::uint32_t level, std::uint32_t internal_format, std::uint32_t width,
         std::uint32_t height);
     [[nodiscard]] std::uint32_t upload_compressed_texture_2d(
         AddressSpace& memory, std::uint32_t name, std::uint32_t level,
         std::uint32_t internal_format, std::uint32_t width,
-        std::uint32_t height, std::uint32_t image_size, std::uint32_t pixels);
+        std::uint32_t height, std::uint32_t image_size, std::uint32_t pixels, const Buffer* unpack_buffer = nullptr);
     [[nodiscard]] std::uint32_t update_texture_2d(AddressSpace& memory,
         std::uint32_t name, std::uint32_t level, std::uint32_t x,
         std::uint32_t y, std::uint32_t width, std::uint32_t height,
         std::uint32_t format, std::uint32_t type, std::uint32_t pixels,
         const GlesPixelUnpack& unpack,
-        GlesClientBitmapProfile client_bitmap_profile);
+        GlesClientBitmapProfile client_bitmap_profile,
+        const Buffer* unpack_buffer = nullptr);
     [[nodiscard]] std::uint32_t set_texture_parameter(
         std::uint32_t name, std::uint32_t parameter, std::uint32_t value);
     [[nodiscard]] std::uint32_t import_surface_texture(AddressSpace& memory,
@@ -169,18 +230,24 @@ public:
         std::uint32_t name, std::uint32_t offset, std::uint32_t size,
         std::uint32_t data);
     [[nodiscard]] bool map_buffer(AddressSpace& memory, std::uint32_t name,
-        std::uint32_t address, std::uint32_t mapping_size);
+        std::uint32_t address, std::uint32_t mapping_size,
+        std::uint32_t offset, std::uint32_t length, std::uint32_t access);
     [[nodiscard]] bool unmap_buffer(AddressSpace& memory, std::uint32_t name);
 
     [[nodiscard]] Texture* texture(std::uint32_t name);
     [[nodiscard]] const Texture* texture(std::uint32_t name) const;
+    [[nodiscard]] Buffer* buffer(std::uint32_t name);
     [[nodiscard]] const Buffer* buffer(std::uint32_t name) const;
 
 private:
     friend class GlesPreparedTextures;
     [[nodiscard]] std::uint64_t allocate_texture_revision();
 
+    std::map<std::uint32_t, Sampler> samplers_;
+    std::uint32_t next_sampler_ { 1 };
     std::map<std::uint32_t, Texture> textures_;
+    // Mapping tokens are local to the owning task's VM.
+    AddressSpace* mapping_memory_ { };
     std::map<std::uint32_t, Buffer> buffers_;
     std::set<std::uint32_t> generated_textures_;
     std::set<std::uint32_t> generated_buffers_;

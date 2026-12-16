@@ -53,7 +53,8 @@ void OpenGlesHle::service_frame_draw(bool process_live)
         if (succeeded && pending->binding.framebuffer_texture != 0U &&
             binding_live(pending->binding) && native_target_live(pending->binding)) {
             resources_.update_texture_render_target_generation(
-                pending->binding.framebuffer_texture, 0U);
+                pending->binding.framebuffer_texture,
+                pending->binding.framebuffer_level);
         }
         if (!pending->cancelled) {
             auto& error = threads_.at(pending->issuer).gl_error;
@@ -137,8 +138,12 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
     } else if (binding.kind == RenderTargetKind::Framebuffer) {
         const auto framebuffer = context->framebuffers.find(prior->framebuffer);
         if (framebuffer == context->framebuffers.end() ||
-            framebuffer->second.color_texture != binding.framebuffer_texture ||
-            framebuffer->second.color_renderbuffer != prior->color_renderbuffer)
+            framebuffer->second.color_attachments[0].texture !=
+                binding.framebuffer_texture ||
+            framebuffer->second.color_attachments[0].image_level() !=
+                binding.framebuffer_level ||
+            framebuffer->second.color_attachments[0].renderbuffer !=
+                prior->color_renderbuffer)
             return std::nullopt;
         const auto* level = current_framebuffer_level(*context);
         if (!level)
@@ -221,7 +226,8 @@ try {
     pending->draw_surface = thread(call).draw_surface;
     if (const auto found = context.framebuffers.find(pending->framebuffer);
         found != context.framebuffers.end())
-        pending->color_renderbuffer = found->second.color_renderbuffer;
+        pending->color_renderbuffer =
+            found->second.color_attachments[0].renderbuffer;
     pending->predecessor = std::move(predecessor);
     pending->host = std::move(host);
     pending->lease = program_wait(call);
@@ -291,6 +297,7 @@ try {
                 });
             return;
         }
+        record_submitted_draw(call, pending->binding.key);
         performance_counters().record_draw();
     }
     if (pending->binding.host_surface) {

@@ -29,7 +29,6 @@ namespace {
     constexpr std::string_view opengles_image {
         "/OpenGLES.framework/OpenGLES"
     };
-    constexpr std::size_t maximum_shader_strings = 64U;
 
     std::optional<std::vector<float>> read_floats(
         UserlandHleCall& call, std::uint32_t address, std::size_t count)
@@ -90,7 +89,7 @@ namespace {
         std::uint32_t program, std::string_view name, float fallback)
     {
         const auto* uniform = programs.uniform(program, name);
-        return uniform != nullptr && uniform->value_count != 0U
+        return uniform != nullptr && uniform->values.size() != 0U
                    ? uniform->values[0]
                    : fallback;
     }
@@ -137,21 +136,21 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
         }
         if (const auto* transform = programs_.uniform(
                 context.current_program, std::string { "texmat" } + suffix);
-            transform != nullptr && transform->value_count >= 4U) {
+            transform != nullptr && transform->values.size() >= 4U) {
             result.texture_transforms[unit] = { transform->values[0],
                 transform->values[1], transform->values[2],
                 transform->values[3] };
         } else if (const auto* scale =
                        programs_.uniform(context.current_program,
                            std::string { "texscale" } + suffix);
-            scale != nullptr && scale->value_count >= 2U) {
+            scale != nullptr && scale->values.size() >= 2U) {
             result.texture_transforms[unit][0] = scale->values[0];
             result.texture_transforms[unit][1] = scale->values[1];
         }
     }
     if (const auto* matrix =
             programs_.uniform(context.current_program, "vertex_matrix");
-        matrix != nullptr && matrix->value_count == 16U) {
+        matrix != nullptr && matrix->values.size() == 16U) {
         std::array<float, 16> values;
         std::copy_n(matrix->values.begin(), values.size(), values.begin());
         result.vertex_matrix = GlesMatrix { values };
@@ -211,8 +210,9 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
             continue;
         const auto* sampler =
             programs_.uniform(context.current_program, input.sampler);
-        const auto sampled_unit =
-            sampler && sampler->integer ? *sampler->integer : 0;
+        const auto sampled_unit = sampler && !sampler->integers.empty()
+                                      ? sampler->integers.front()
+                                      : 0;
         if (sampled_unit < 0 || static_cast<std::size_t>(sampled_unit) >=
                                     result.sampled_textures.size()) {
             continue;
@@ -230,7 +230,7 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
                 GlesProgramInterfaceProfile::MatrixOrder order) {
                 const auto* matrix =
                     programs_.uniform(context.current_program, name);
-                if (matrix == nullptr || matrix->value_count != 9U ||
+                if (matrix == nullptr || matrix->values.size() != 9U ||
                     order == GlesProgramInterfaceProfile::MatrixOrder::None) {
                     return;
                 }
@@ -243,7 +243,7 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
 
         const auto* color_uniform =
             programs_.uniform(context.current_program, input.color_uniform);
-        if (color_uniform != nullptr && color_uniform->value_count >= 4U) {
+        if (color_uniform != nullptr && color_uniform->values.size() >= 4U) {
             auto& environment = result.texture_environments[unit];
             environment.mode = gles_abi::combine;
             environment.combine_rgb = gles_abi::modulate;
@@ -263,8 +263,9 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
             continue;
         const auto* sampler =
             programs_.uniform(context.current_program, input.sampler);
-        const auto sampled_unit =
-            sampler && sampler->integer ? *sampler->integer : 0;
+        const auto sampled_unit = sampler && !sampler->integers.empty()
+                                      ? sampler->integers.front()
+                                      : 0;
         if (sampled_unit < 0 || static_cast<std::size_t>(sampled_unit) >=
                                     result.sampled_textures.size()) {
             continue;
@@ -272,7 +273,7 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
         const auto unit = static_cast<std::size_t>(sampled_unit);
         const auto* transform =
             programs_.uniform(context.current_program, input.transform_uniform);
-        if (transform == nullptr || transform->value_count < 4U)
+        if (transform == nullptr || transform->values.size() < 4U)
             continue;
         result.sampled_textures[unit] = true;
         result.rectangle_textures[unit] = input.rectangle;
@@ -290,7 +291,9 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
         if (name.empty())
             continue;
         const auto* sampler = programs_.uniform(context.current_program, name);
-        const auto unit = sampler && sampler->integer ? *sampler->integer : 0;
+        const auto unit = sampler && !sampler->integers.empty()
+                              ? sampler->integers.front()
+                              : 0;
         if (unit < 0 || static_cast<std::size_t>(unit) >=
                             result.texture_environments.size())
             continue;
@@ -344,8 +347,9 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
     if (filter.operation != GlesFilterProfile::Operation::None) {
         const auto* sampler =
             programs_.uniform(context.current_program, filter.sampler);
-        const auto unit_index =
-            sampler && sampler->integer ? *sampler->integer : 0;
+        const auto unit_index = sampler && !sampler->integers.empty()
+                                    ? sampler->integers.front()
+                                    : 0;
         if (unit_index >= 0 && static_cast<std::size_t>(unit_index) <
                                    result.sampled_textures.size()) {
             const auto unit = static_cast<std::size_t>(unit_index);
@@ -358,7 +362,7 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
                     result.texture_arrays[unit] = *array;
                 const auto* transform = programs_.uniform(
                     context.current_program, filter.coordinate_transform);
-                if (transform && transform->value_count >= 4U)
+                if (transform && transform->values.size() >= 4U)
                     std::copy_n(transform->values.begin(), 4U,
                         result.texture_transforms[unit].begin());
                 const auto* offsets =
@@ -369,7 +373,7 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
                     auto& resolved =
                         result.filter.taps[result.filter.tap_count++];
                     if (offsets &&
-                        tap.offset_index * 2U + 1U < offsets->value_count) {
+                        tap.offset_index * 2U + 1U < offsets->values.size()) {
                         resolved[0] = tap.offset_sign *
                                       offsets->values[tap.offset_index * 2U] *
                                       result.texture_transforms[unit][0];
@@ -378,14 +382,14 @@ OpenGlesHle::programmable_draw_state(const ContextState& context) const
                             offsets->values[tap.offset_index * 2U + 1U] *
                             result.texture_transforms[unit][1];
                     }
-                    if (weights && tap.weight_index < weights->value_count)
+                    if (weights && tap.weight_index < weights->values.size())
                         resolved[2] = weights->values[tap.weight_index];
                 }
             } else if (filter.operation ==
                        GlesFilterProfile::Operation::ColorMatrix) {
                 const auto* matrix = programs_.uniform(
                     context.current_program, filter.color_matrix);
-                if (matrix && matrix->value_count >= 12U) {
+                if (matrix && matrix->values.size() >= 12U) {
                     for (std::size_t column = 0; column < 4U; ++column)
                         std::copy_n(matrix->values.data() + column * 3U, 3U,
                             result.filter.color_columns[column].begin());
@@ -416,12 +420,19 @@ void OpenGlesHle::set_use_program(const StateCall& call)
     const auto* program = programs_.program(name);
     if (context == nullptr) {
         set_gl_error(call.processor, gles_abi::invalid_operation);
-    } else if (name != 0U && (program == nullptr || !program->linked)) {
+    } else if (context->feedback().capturing() ||
+               (name != 0U && (program == nullptr || !program->linked))) {
         set_gl_error(call.processor, gles_abi::invalid_operation);
     } else {
-        context->current_program = name;
-        if (call.live)
-            sync_guest_frontend(call.live->memory());
+        // A queue drain can run without a live call. Defer host erases
+        // until the next graphics call owns the renderer gate.
+        if (!call.live)
+            return change_program_binding(
+                context->current_program, name, retired_guest_programs_);
+        std::vector<std::uint32_t> retired;
+        change_program_binding(context->current_program, name, retired);
+        sync_guest_frontend(call.live->memory());
+        erase_host_programs(*call.live, std::move(retired));
     }
 }
 
@@ -433,7 +444,11 @@ void OpenGlesHle::set_attribute_pointer(const StateCall& call)
     const auto type = call.argument(2);
     const auto normalized = call.argument(3) != 0U;
     const auto stride = static_cast<std::int32_t>(call.argument(4));
+    const bool packed =
+        type == gles_abi::int_2101010 || type == gles_abi::unsigned_int_2101010;
     const auto valid_type =
+        packed || type == gles_abi::int_type ||
+        type == gles_abi::unsigned_int || type == gles_abi::half_float ||
         type == gles_abi::byte || type == gles_abi::unsigned_byte ||
         type == gles_abi::short_type || type == gles_abi::unsigned_short ||
         type == gles_abi::fixed || type == gles_abi::float_type;
@@ -443,16 +458,18 @@ void OpenGlesHle::set_attribute_pointer(const StateCall& call)
                size > 4 || stride < 0 || !valid_type) {
         set_gl_error(call.processor,
             !valid_type ? gles_abi::invalid_enum : gles_abi::invalid_value);
+    } else if (packed && size != 4) {
+        set_gl_error(call.processor, gles_abi::invalid_operation);
     } else if (context->bound_vertex_array != 0 &&
                context->bound_array_buffer == 0 && call.argument(5) != 0) {
         set_gl_error(call.processor, gles_abi::invalid_operation);
     } else {
         auto& array = context->vertex_arrays().generic_arrays[index];
         const auto enabled = array.enabled;
-        array =
-            ContextState::ArrayPointer { static_cast<std::uint32_t>(size),
-                type, static_cast<std::uint32_t>(stride), call.argument(5),
-                context->bound_array_buffer, normalized, enabled };
+        array = ContextState::ArrayPointer { static_cast<std::uint32_t>(size),
+            type, static_cast<std::uint32_t>(stride), call.argument(5),
+            context->bound_array_buffer, normalized, enabled, false,
+            array.divisor };
     }
 }
 
@@ -464,8 +481,11 @@ void OpenGlesHle::set_attribute_enabled(const StateCall& call)
     } else if (call.argument(0) >= gles_abi::maximum_vertex_attributes) {
         set_gl_error(call.processor, gles_abi::invalid_value);
     } else {
-        context->vertex_arrays().generic_arrays[call.argument(0)].enabled =
-            call.symbol == "_glEnableVertexAttribArray";
+        auto& array = context->vertex_arrays().generic_arrays[call.argument(0)];
+        array.enabled = call.symbol == "_glEnableVertexAttribArray";
+        // ES3 enables must preserve the format set by VertexAttribIPointer.
+        if (context->client_api < 3U)
+            array.integer = false;
     }
 }
 
@@ -499,65 +519,26 @@ void OpenGlesHle::set_current_attribute(const StateCall& call)
                 std::bit_cast<float>(call.argument(component + 1U));
         }
     }
+    context->current_integers[index] = { };
     context->current_generic_attributes[index] = value;
 }
 
 void OpenGlesHle::set_uniform_scalar(const StateCall& call)
 {
-    const auto location = static_cast<std::int32_t>(call.argument(0));
-    if (location == -1)
-        return;
-    const auto program = call.context ? call.context->current_program : 0U;
-    bool success = false;
-    if (call.symbol == "_glUniform1i") {
-        success = program && programs_.set_uniform(program, location,
-            static_cast<std::int32_t>(call.argument(1)));
-    } else {
-        std::array<float, 4> values;
-        const auto count = call.symbol == "_glUniform4f" ? 4U : 1U;
-        for (unsigned i = 0; i < count; ++i)
-            values[i] = std::bit_cast<float>(call.argument(i + 1));
-        success = program && programs_.set_uniform(program, location,
-            std::span { values }.first(count));
-    }
-    if (!success)
-        set_gl_error(call.processor, gles_abi::invalid_operation);
+    using Scalar = GlesProgramState::Scalar;
+    const auto scalar =
+        call.symbol == "_glUniform1i" ? Scalar::Int : Scalar::Float;
+    set_uniform(call, call.context ? call.context->uniform_program() : 0U, 0,
+        scalar, 1, call.symbol == "_glUniform4f" ? 4U : 1U, false);
 }
 
 void OpenGlesHle::set_uniform_data(const StateCall& call)
 {
-    const auto program = call.context ? call.context->current_program : 0U;
-    if (!has_linked_program(call.context)) {
-        set_gl_error(call.processor, gles_abi::invalid_operation);
-        return;
-    }
-    const auto location = static_cast<std::int32_t>(call.argument(0));
-    const auto count = static_cast<std::int32_t>(call.argument(1));
-    if (location == -1 || count == 0)
-        return;
     const bool matrix = call.symbol.starts_with("_glUniformMatrix");
-    const auto width = static_cast<std::size_t>(call.symbol[call.symbol.size() - 3] - '0');
-    const auto components = matrix ? width * width : width;
-    if (count < 0 || static_cast<std::size_t>(count) >
-            GlesProgramState::maximum_uniform_components / components ||
-        (matrix && (count != 1 || call.argument(2) != 0)) ||
-        (!call.live && count != 1)) {
-        set_gl_error(call.processor, gles_abi::invalid_value);
-        return;
-    }
-    const auto pointer = matrix ? 3U : 2U;
-    if (call.live) {
-        const auto values = read_floats(*call.live, call.argument(pointer),
-            components * static_cast<std::size_t>(count));
-        if (!values || !programs_.set_uniform(program, location, *values))
-            set_gl_error(call.processor, gles_abi::invalid_operation);
-        return;
-    }
-    std::array<float, 16> values;
-    for (std::size_t i = 0; i < components; ++i)
-        values[i] = std::bit_cast<float>(call.argument(pointer + i));
-    if (!programs_.set_uniform(program, location, std::span { values }.first(components)))
-        set_gl_error(call.processor, gles_abi::invalid_operation);
+    const auto width =
+        static_cast<std::uint32_t>(call.symbol[call.symbol.size() - 3] - '0');
+    set_uniform(call, call.context ? call.context->uniform_program() : 0U, 0,
+        GlesProgramState::Scalar::Float, matrix ? width : 1U, width, true);
 }
 
 void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
@@ -588,7 +569,7 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             return;
         }
         if (count < 0 ||
-            static_cast<std::size_t>(count) > maximum_shader_strings ||
+            static_cast<std::size_t>(count) > gles_abi::maximum_shader_strings ||
             (count != 0 && strings == 0U)) {
             set_gl_error(call, gles_abi::invalid_value);
             return;
@@ -654,13 +635,19 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
-        shader->compiled =
-            !shader->source.empty() &&
-            shader->source.find("void main") != std::string::npos;
+        shader->compile();
+    });
+    add("_glIsShader", [this](UserlandHleCall& call) {
+        call.set_return(current_context(call) &&
+                        programs_.is_shader(call.argument(0)));
+    });
+    add("_glIsProgram", [this](UserlandHleCall& call) {
+        call.set_return(current_context(call) &&
+                        programs_.is_program(call.argument(0)));
     });
     add("_glDeleteShader", [this](UserlandHleCall& call) {
         if (call.argument(0) != 0U &&
-            programs_.shader(call.argument(0)) == nullptr) {
+            !programs_.is_shader(call.argument(0))) {
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
@@ -670,8 +657,14 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         call.set_return(programs_.create_program());
     });
     add("_glAttachShader", [this](UserlandHleCall& call) {
-        if (!programs_.attach_shader(call.argument(0), call.argument(1)))
-            set_gl_error(call, gles_abi::invalid_value);
+        const auto program = call.argument(0), shader = call.argument(1);
+        if (!programs_.is_program(program) || !programs_.is_shader(shader))
+            return set_gl_error(call,
+                programs_.is_shader(program) || programs_.is_program(shader)
+                    ? gles_abi::invalid_operation
+                    : gles_abi::invalid_value);
+        if (!programs_.attach_shader(program, shader))
+            set_gl_error(call, gles_abi::invalid_operation);
         else
             sync_guest_frontend(call.memory());
     });
@@ -689,6 +682,14 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
     add("_glDeleteProgram",
         [this](UserlandHleCall& call) { delete_program(call); });
     add("_glGetUniformLocation", [this](UserlandHleCall& call) {
+        const auto* program = programs_.program(call.argument(0));
+        if (!program || !program->linked) {
+            set_gl_error(call, program || programs_.is_shader(call.argument(0))
+                                   ? gles_abi::invalid_operation
+                                   : gles_abi::invalid_value);
+            call.set_return(UINT32_MAX);
+            return;
+        }
         const auto name = call.string_argument(1, 256U);
         if (!name) {
             set_gl_error(call, gles_abi::invalid_value);
@@ -716,19 +717,17 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
     add("_glVertexAttrib2fv", setter(&OpenGlesHle::set_current_attribute));
     add("_glVertexAttrib3fv", setter(&OpenGlesHle::set_current_attribute));
     add("_glVertexAttrib4fv", setter(&OpenGlesHle::set_current_attribute));
-    add("_glUniform1fv", setter(&OpenGlesHle::set_uniform_data));
-    add("_glUniform2fv", setter(&OpenGlesHle::set_uniform_data));
-    add("_glUniform3fv", setter(&OpenGlesHle::set_uniform_data));
-    add("_glUniform4fv", setter(&OpenGlesHle::set_uniform_data));
-    add("_glUniform4f", setter(&OpenGlesHle::set_uniform_scalar));
-    add("_glUniform1f", setter(&OpenGlesHle::set_uniform_scalar));
-    add("_glUniform1i", setter(&OpenGlesHle::set_uniform_scalar));
-    add("_glUniformMatrix3fv", setter(&OpenGlesHle::set_uniform_data));
-    add("_glUniformMatrix4fv", setter(&OpenGlesHle::set_uniform_data));
 
     add("_glValidateProgram", [this](UserlandHleCall& call) {
-        if (programs_.program(call.argument(0)) == nullptr)
-            set_gl_error(call, gles_abi::invalid_value);
+        auto* program = programs_.program(call.argument(0));
+        if (!program)
+            return set_gl_error(call, programs_.is_shader(call.argument(0))
+                                          ? gles_abi::invalid_operation
+                                          : gles_abi::invalid_value);
+        programs_.validate(
+            *program, program_integer_limit(
+                          gles_abi::maximum_combined_texture_image_units)
+                          .value_or(gles_abi::programmable_texture_unit_count));
     });
 }
 

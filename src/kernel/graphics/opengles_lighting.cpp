@@ -210,6 +210,32 @@ void OpenGlesHle::register_lighting(UserlandHleRegistry& registry)
     bind("_glNormal3x", Target::Normal);
 }
 
+OpenGlesHle::LightingDraw::NormalMatrix
+OpenGlesHle::LightingDraw::make_normal_matrix(const GlesMatrix& matrix, bool rescale)
+{
+    // Cross products of the modelview columns give the cofactor columns.
+    const auto& m = matrix.values();
+    const Vec3 x { m[0], m[1], m[2] }, y { m[4], m[5], m[6] },
+        z { m[8], m[9], m[10] };
+    NormalMatrix result = { cross(y, z), cross(z, x), cross(x, y) };
+    const float det = dot(x, result[0]);
+    if (det == 0 || !std::isfinite(det)) {
+        result = { x, y, z };
+    } else {
+        for (auto& column : result)
+            for (auto& v : column)
+                v /= det;
+    }
+    if (rescale) {
+        const float length = std::sqrt(dot(result[2], result[2]));
+        if (length > 0)
+            for (auto& column : result)
+                for (auto& v : column)
+                    v /= length;
+    }
+    return result;
+}
+
 OpenGlesHle::LightingDraw::LightingDraw(
     const ContextState& ctx, std::uint32_t mode)
     : context(ctx)
@@ -221,25 +247,12 @@ OpenGlesHle::LightingDraw::LightingDraw(
           (mode == gles_abi::triangles || mode == gles_abi::triangle_strip ||
               mode == gles_abi::triangle_fan))
 {
-    // Cross products of the modelview columns give the cofactor columns.
-    const auto& m = ctx.modelview_matrix.values();
-    const Vec3 x { m[0], m[1], m[2] }, y { m[4], m[5], m[6] },
-        z { m[8], m[9], m[10] };
-    normal_matrix = { cross(y, z), cross(z, x), cross(x, y) };
-    const float det = dot(x, normal_matrix[0]);
-    if (det == 0 || !std::isfinite(det)) {
-        normal_matrix = { x, y, z };
-    } else {
-        for (auto& column : normal_matrix)
-            for (auto& v : column)
-                v /= det;
-    }
-    if (ctx.enabled_capabilities.contains(gles_abi::rescale_normal)) {
-        const float length = std::sqrt(dot(normal_matrix[2], normal_matrix[2]));
-        if (length > 0)
-            for (auto& column : normal_matrix)
-                for (auto& v : column)
-                    v /= length;
+    const bool rescale = ctx.enabled_capabilities.contains(gles_abi::rescale_normal);
+    normal_matrix = make_normal_matrix(ctx.modelview_matrix, rescale);
+    if (ctx.enabled_capabilities.contains(gles_abi::matrix_palette_oes)) {
+        for (std::size_t i = 0; i < palette_normals.size(); ++i)
+            palette_normals[i] = make_normal_matrix(ctx.palette_matrices[i], rescale);
+        normal_matrix = make_normal_matrix(GlesMatrix { }, false);
     }
     for (std::uint32_t i = 0; i < ctx.lights.size(); ++i) {
         if (!ctx.enabled_capabilities.contains(gles_abi::light0 + i))
@@ -339,7 +352,7 @@ void OpenGlesHle::LightingDraw::shade(GlesRasterVertex& vertex, Vec3 normal)
 }
 
 void OpenGlesHle::LightingDraw::select_faces(
-    std::vector<GlesRasterVertex>& vertices, std::uint32_t& mode) const
+    std::vector<GlesRasterVertex>& vertices, std::uint32_t& mode, bool eye_space) const
 {
     // Shared strip/fan vertices can belong to faces of opposite winding.
     std::vector<GlesRasterVertex> expanded;
@@ -350,9 +363,13 @@ void OpenGlesHle::LightingDraw::select_faces(
         std::size_t a = mode == gles_abi::triangle_fan ? 0 : i, b = i + 1;
         if (mode == gles_abi::triangle_strip && (i & 1U))
             std::swap(a, b);
-        const auto& p = vertices[a].position;
-        const auto& q = vertices[b].position;
-        const auto& r = vertices[i + 2].position;
+        const auto projected = [&](std::size_t index) {
+            const auto& p = vertices[index].position;
+            return eye_space ? context.projection_matrix.transform(p) : p;
+        };
+        const auto p = projected(a);
+        const auto q = projected(b);
+        const auto r = projected(i + 2);
         // Homogeneous signed area preserves winding through clip-space
         // clipping.
         const float area = dot({ p[0], p[1], p[3] },

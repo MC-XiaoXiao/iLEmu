@@ -20,6 +20,7 @@ namespace ilemu {
 // graphics dependency and queue-capacity wait. It owns no guest host pointer.
 struct OpenGlesHle::ReadPixelsOutput {
     AddressSpace::MappingObservation mapping;
+    std::uint32_t address { }, pack_buffer { };
     std::size_t stride { }, extent { };
 };
 
@@ -30,23 +31,35 @@ OpenGlesHle::capture_read_pixels_output(UserlandHleCall& call)
     const auto* context = current_context(call);
     const auto width = static_cast<std::int32_t>(call.argument(2));
     const auto height = static_cast<std::int32_t>(call.argument(3));
-    if (!context || width <= 0 || height <= 0 || !call.argument(6))
+    if (context)
+        output->pack_buffer =
+            context->additional_binding(gles_abi::pixel_pack_buffer);
+    if (!context || width <= 0 || height <= 0 ||
+        (!output->pack_buffer && !call.argument(6)))
         return output; // Normal handler preserves input/no-op error ordering.
     const auto alignment = static_cast<std::uint64_t>(context->pack_alignment);
     if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8)
         return output;
     const auto row = static_cast<std::uint64_t>(width) * 4U;
-    const auto stride = (row + alignment - 1U) & ~(alignment - 1U);
+    const auto row_bytes = context->pack_row_length
+        ? static_cast<std::uint64_t>(context->pack_row_length) * 4U : row;
+    const auto stride = (row_bytes + alignment - 1U) & ~(alignment - 1U);
     const auto extent =
         stride * (static_cast<std::uint32_t>(height) - 1U) + row;
-    if (extent > gles_abi::maximum_resource_bytes ||
-        static_cast<std::uint64_t>(call.argument(6)) + extent >
-            (std::uint64_t { 1 } << 32U))
+    constexpr auto end = std::uint64_t { 1 } << 32U;
+    const auto skipped_rows = stride * context->pack_skip_rows;
+    if (skipped_rows >= end || extent > gles_abi::maximum_resource_bytes)
         return output;
+    const auto address = call.argument(6) + skipped_rows +
+                         4ULL * context->pack_skip_pixels;
+    if (address >= end || extent > end - address)
+        return output;
+    output->address = static_cast<std::uint32_t>(address);
     output->stride = static_cast<std::size_t>(stride);
     output->extent = static_cast<std::size_t>(extent);
-    output->mapping =
-        call.memory().observe_mapping(call.argument(6), output->extent);
+    if (!output->pack_buffer)
+        output->mapping =
+            call.memory().observe_mapping(output->address, output->extent);
     return output;
 }
 
@@ -69,7 +82,8 @@ try {
         return;
     }
     if (x < 0 || y < 0 || width < 0 || height < 0 ||
-        (width && height && call.argument(6) == 0)) {
+        (width && height && call.argument(6) == 0 &&
+            !context->additional_binding(gles_abi::pixel_pack_buffer))) {
         set_gl_error(call, gles_abi::invalid_value);
         return;
     }
@@ -77,17 +91,40 @@ try {
         return;
     if (!destination)
         destination = capture_read_pixels_output(call);
-    if (!destination->mapping.valid()) {
+    if (!destination->pack_buffer && !destination->mapping.valid()) {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
+    read_framebuffer_pixels(
+        call, [this, destination](UserlandHleCall& resumed,
+                  const DisplayFrame& frame, bool inverted) {
+            if (!destination->pack_buffer && !destination->mapping.valid())
+                return set_gl_error(resumed, gles_abi::invalid_operation);
+            write_read_pixels(resumed, frame, inverted, *destination);
+        });
+} catch (const std::bad_alloc&) {
+    set_gl_error(call, gles_abi::out_of_memory);
+}
+
+void OpenGlesHle::read_framebuffer_pixels(
+    UserlandHleCall& call, FramebufferRead completed)
+try {
+    auto* context = current_context(call);
+    if (!context)
+        return set_gl_error(call, gles_abi::invalid_operation);
+    const auto slot =
+        context->framebuffer_state(context->read_framebuffer).read_buffer;
+    if (!slot)
+        return set_gl_error(call, gles_abi::invalid_operation);
+    const auto index =
+        context->read_framebuffer ? slot - gles_abi::color_attachment0 : 0U;
     if (context->read_framebuffer &&
-        !framebuffer_level(*context, context->read_framebuffer))
+        !framebuffer_level(*context, context->read_framebuffer, index))
         return set_gl_error(call, gles_abi::invalid_framebuffer_operation);
     if (context->framebuffer_samples(context->read_framebuffer))
         return set_gl_error(call, gles_abi::invalid_operation);
     const auto binding = resolve_render_target(
-        call, *context, false, context->read_framebuffer);
+        call, *context, false, context->read_framebuffer, index);
     if (!binding) {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
@@ -136,11 +173,12 @@ try {
             return renderer->synchronize(output, key);
         });
     if (!result) {
-        call.suspend_for_host([bytes] { return gles_host_work_capacity(bytes); },
-            [this, destination](UserlandHleCall& resumed) {
+        call.suspend_for_host(
+            [bytes] { return gles_host_work_capacity(bytes); },
+            [this, completed](UserlandHleCall& resumed) {
                 await_graphics_call(
-                    resumed, [this, destination](UserlandHleCall& ready) {
-                        read_pixels(ready, destination);
+                    resumed, [this, completed](UserlandHleCall& ready) {
+                        read_framebuffer_pixels(ready, completed);
                     });
             });
         return;
@@ -152,8 +190,8 @@ try {
     lease->result = result;
     sync_lease_ = lease;
     call.suspend_for_host([result] { return result->ready(); },
-        [this, result, lease, inverted = binding->inverted_vertical,
-            destination, backing = binding->backing_identifier,
+        [this, result, lease, inverted = binding->inverted_vertical, completed,
+            backing = binding->backing_identifier,
             key = binding->key](UserlandHleCall& resumed) {
             try {
                 const auto current =
@@ -162,12 +200,10 @@ try {
                     !backing ||
                     (current && current->provenance.publication_sequence ==
                                     key.surface);
-                if (!result->succeeded() || !live ||
-                    !destination->mapping.valid())
+                if (!result->succeeded() || !live)
                     set_gl_error(resumed, gles_abi::invalid_operation);
                 else
-                    write_read_pixels(
-                        resumed, result->frame, inverted, *destination);
+                    completed(resumed, result->frame, inverted);
             } catch (const std::bad_alloc&) {
                 set_gl_error(resumed, gles_abi::out_of_memory);
             } catch (...) {
@@ -199,7 +235,7 @@ void OpenGlesHle::write_read_pixels(UserlandHleCall& call,
     const auto width = static_cast<std::int32_t>(call.argument(2));
     const auto height = static_cast<std::int32_t>(call.argument(3));
     const auto format = call.argument(4);
-    const auto output = call.argument(6);
+    const auto output = destination.address;
     if (frame.pixels.size() !=
         static_cast<std::size_t>(frame.width) * frame.height) {
         set_gl_error(call, gles_abi::invalid_operation);
@@ -219,8 +255,15 @@ void OpenGlesHle::write_read_pixels(UserlandHleCall& call,
     constexpr std::uint64_t bytes_per_pixel = 4U;
     const auto stride = destination.stride;
     const auto total = destination.extent;
-    if (!destination.mapping.valid() || !total ||
-        !call.memory().accessible(output, total, MemoryPermission::Write)) {
+    auto* pack = resources_.buffer(destination.pack_buffer);
+    const bool writable = destination.pack_buffer
+                              ? pack && !pack->mapped_address &&
+                                    output <= pack->bytes.size() &&
+                                    total <= pack->bytes.size() - output
+                              : destination.mapping.valid() &&
+                                    call.memory().accessible(
+                                        output, total, MemoryPermission::Write);
+    if (!total || !writable) {
         set_gl_error(call, gles_abi::invalid_operation);
         return;
     }
@@ -245,6 +288,14 @@ void OpenGlesHle::write_read_pixels(UserlandHleCall& call,
         }
     }
     const auto row_bytes = static_cast<std::size_t>(unsigned_width) * 4U;
+    if (pack) {
+        for (std::uint32_t row = 0; row < unsigned_height; ++row) {
+            const auto offset = static_cast<std::size_t>(row) * stride;
+            std::copy_n(bytes.data() + offset, row_bytes,
+                pack->bytes.data() + output + offset);
+        }
+        return;
+    }
     if (stride == row_bytes) {
         if (!call.memory().copy_to_user(output, bytes))
             set_gl_error(call, gles_abi::invalid_operation);

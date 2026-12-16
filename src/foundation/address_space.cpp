@@ -580,9 +580,9 @@ void AddressSpace::track_exclusive_access(
     for (std::uint64_t base = first; base < end; base += page_size) {
         const auto page_address = static_cast<std::uint32_t>(base);
         const auto mask = reservation_granule_mask(address, size, page_address);
-        const auto [marker, inserted] =
+        const auto [tracked, inserted] =
             exclusive_write_tracked_pages_.try_emplace(page_address, 0U);
-        marker.value() |= mask;
+        tracked.value() |= mask;
         const auto* page = find_page_locked(page_address);
         if (page != nullptr && page->shared_writable && page->backing)
             track_exclusive_backing_locked(page->backing.get());
@@ -1894,6 +1894,27 @@ std::uint64_t AddressSpace::map_anonymous_with_lease(
     }
     unmap_range_locked(address, end, false);
     return 0;
+}
+
+bool AddressSpace::read_mapping_lease(std::uint64_t token,
+    std::uint32_t offset, std::span<std::byte> data)
+{
+    auto lock = read_lock();
+    const auto lease = mapping_leases_.find(token);
+    if (lease == mapping_leases_.end() || lease->second.observation_only)
+        return false;
+    const auto& range = lease->second;
+    if (offset > range.end - range.begin ||
+        data.size() > range.end - range.begin - offset)
+        return false;
+    if (data.empty())
+        return true;
+    const auto address = static_cast<std::uint32_t>(range.begin + offset);
+    if (!range_accessible_locked(address, data.size(), MemoryPermission::Read) ||
+        range_needs_file_fault_locked(address, data.size()))
+        return false;
+    copy_resident_bytes_locked(address, data);
+    return true;
 }
 
 bool AddressSpace::unmap_mapping_lease(std::uint64_t mapping_lease_token,

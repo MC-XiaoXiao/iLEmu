@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -17,6 +18,20 @@ inline constexpr std::uint32_t invalid_value = 0x0501U;
 inline constexpr std::uint32_t invalid_operation = 0x0502U;
 inline constexpr std::uint32_t out_of_memory = 0x0505U;
 
+inline constexpr std::uint32_t program_binary_format = 0x494c4533U;
+inline constexpr std::uint32_t maximum_3d_size = 256;
+inline constexpr std::uint32_t maximum_array_layers = 256;
+inline constexpr std::uint32_t uniform_block_bytes = 16384;
+inline constexpr bool etc2(std::uint32_t format)
+{
+    return format >= 0x9270U && format <= 0x9279U;
+}
+// PVRTC RGB 4/2 bpp, RGBA 4/2 bpp, then EAC and ETC2.
+inline constexpr std::array compressed_formats { 0x8c00U, 0x8c01U, 0x8c02U,
+    0x8c03U, 0x9270U, 0x9271U, 0x9272U, 0x9273U, 0x9274U, 0x9275U, 0x9276U,
+    0x9277U, 0x9278U, 0x9279U };
+inline constexpr std::uint32_t dither = 0x0bd0U;
+inline constexpr std::uint32_t multisample = 0x809dU;
 inline constexpr std::uint32_t texture_cube_map = 0x8513U;
 inline constexpr std::uint32_t cube_positive_x = 0x8515U;
 inline constexpr std::uint32_t cube_negative_z = 0x851aU;
@@ -25,6 +40,10 @@ inline constexpr std::uint32_t maximum_cube_map_texture_size = 0x851cU;
 inline constexpr std::uint32_t polygon_offset_fill = 0x8037U;
 // One mip chain per cube face in the texture's level map.
 inline constexpr std::uint32_t cube_face_stride = 32U;
+inline constexpr std::uint32_t texture_3d = 0x806fU;
+inline constexpr std::uint32_t texture_2d_array = 0x8c1aU;
+inline constexpr std::uint32_t texture_crop_rect_oes = 0x8b9dU;
+inline constexpr std::uint32_t generate_mipmap = 0x8191U;
 inline constexpr std::uint32_t texture_2d = 0x0de1U;
 inline constexpr std::uint32_t texture_rectangle_apple = 0x84f5U;
 inline constexpr std::uint32_t texture_min_filter = 0x2801U;
@@ -75,6 +94,10 @@ inline constexpr std::size_t texture_unit_count = 4;
 inline constexpr std::size_t programmable_texture_unit_count = 8;
 inline constexpr std::uint32_t fragment_shader = 0x8b30U;
 inline constexpr std::uint32_t vertex_shader = 0x8b31U;
+inline constexpr std::uint32_t program_binary_retrievable_hint = 0x8257U;
+inline constexpr std::uint32_t program_separable_ext = 0x8258U;
+inline constexpr std::uint32_t active_program_ext = 0x8259U;
+inline constexpr std::uint32_t program_pipeline_binding_ext = 0x825aU;
 inline constexpr std::uint32_t delete_status = 0x8b80U;
 inline constexpr std::uint32_t compile_status = 0x8b81U;
 inline constexpr std::uint32_t link_status = 0x8b82U;
@@ -87,13 +110,33 @@ inline constexpr std::uint32_t active_attribute_max_length = 0x8b8aU;
 inline constexpr std::uint32_t active_attributes = 0x8b89U;
 inline constexpr std::uint32_t shader_source_length = 0x8b88U;
 inline constexpr std::uint32_t shader_type = 0x8b4fU;
-inline constexpr std::size_t maximum_vertex_attributes = 8;
+inline constexpr std::size_t maximum_vertex_attributes = 16;
+inline constexpr std::uint32_t unsigned_int = 0x1405U;
+inline constexpr std::uint32_t int_type = 0x1404U;
+inline constexpr std::uint32_t half_float = 0x140bU;
+inline constexpr std::uint32_t int_2101010 = 0x8d9fU;
+inline constexpr std::uint32_t unsigned_int_2101010 = 0x8368U;
+inline constexpr std::uint32_t uniform_buffer = 0x8a11U;
+inline constexpr std::uint32_t feedback_buffer = 0x8c8eU;
+inline constexpr std::uint32_t pixel_pack_buffer = 0x88ebU;
+inline constexpr std::uint32_t pixel_unpack_buffer = 0x88ecU;
+inline constexpr std::uint32_t uniform_bindings = 24;
+inline constexpr std::uint32_t feedback_bindings = 4;
+inline constexpr std::uint32_t draw_buffer_count = 8;
+inline constexpr std::uint32_t depth_stencil_attachment = 0x821aU;
+inline constexpr std::uint32_t map_read = 1U;
+inline constexpr std::uint32_t map_write = 2U;
+inline constexpr std::uint32_t map_invalidate_range = 4U;
+inline constexpr std::uint32_t map_invalidate_buffer = 8U;
+inline constexpr std::uint32_t map_flush_explicit = 16U;
+inline constexpr std::uint32_t map_unsynchronized = 32U;
 inline constexpr std::uint32_t maximum_vertex_attributes_query = 0x8869U;
 inline constexpr std::uint32_t maximum_vertex_uniform_vectors = 0x8dfbU;
 inline constexpr std::uint32_t maximum_fragment_uniform_vectors = 0x8dfdU;
 inline constexpr std::uint32_t maximum_varying_vectors = 0x8dfcU;
 inline constexpr std::uint32_t maximum_vertex_texture_image_units = 0x8b4cU;
 inline constexpr std::uint32_t maximum_combined_texture_image_units = 0x8b4dU;
+inline constexpr std::size_t maximum_shader_strings = 64U;
 inline constexpr std::size_t maximum_shader_source_bytes = 256U * 1024U;
 inline constexpr std::uint32_t array_buffer = 0x8892U;
 inline constexpr std::uint32_t element_array_buffer = 0x8893U;
@@ -179,6 +222,13 @@ inline constexpr std::uint32_t shininess = 0x1601U;
 inline constexpr std::uint32_t ambient_and_diffuse = 0x1602U;
 inline constexpr std::uint32_t light_count = 8U;
 
+inline constexpr std::uint32_t fog = 0x0b60U;
+inline constexpr std::uint32_t clip_plane0 = 0x3000U;
+inline constexpr std::uint32_t point_sprite_oes = 0x8861U;
+inline constexpr std::uint32_t point_size_array_oes = 0x8b9cU;
+inline constexpr std::uint32_t matrix_palette_oes = 0x8840U;
+inline constexpr std::uint32_t matrix_index_array_oes = 0x8844U;
+inline constexpr std::uint32_t weight_array_oes = 0x86adU;
 inline constexpr std::uint32_t normal_array = 0x8075U;
 inline constexpr std::uint32_t color_array = 0x8076U;
 inline constexpr std::uint32_t texture_coord_array = 0x8078U;
@@ -286,5 +336,13 @@ inline constexpr std::uint32_t maximum_texture_dimension = 4096;
 inline constexpr std::uint64_t maximum_resource_bytes =
     256ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint32_t maximum_draw_vertices = 1'000'000U;
+
+inline constexpr std::uint32_t transform_feedback = 0x8e22U;
+inline constexpr std::uint32_t interleaved_attribs = 0x8c8cU;
+inline constexpr std::uint32_t separate_attribs = 0x8c8dU;
+inline constexpr std::uint32_t rasterizer_discard = 0x8c89U;
+inline constexpr std::uint32_t feedback_buffer_mode = 0x8c7fU;
+inline constexpr std::uint32_t feedback_varyings = 0x8c83U;
+inline constexpr std::uint32_t feedback_varying_max_length = 0x8c76U;
 
 } // namespace ilemu::gles_abi

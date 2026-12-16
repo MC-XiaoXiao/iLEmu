@@ -17,16 +17,44 @@
 namespace ilemu {
 namespace {
     constexpr std::size_t result_limit = 64U * 1024U * 1024U;
+    bool reads_framebuffer(std::string_view symbol)
+    {
+        return symbol == "_glReadPixels" || symbol == "_glCopyTexImage2D" ||
+               symbol == "_glCopyTexSubImage2D" ||
+               symbol == "_glCopyTexSubImage3D";
+    }
+
+    bool presentation(std::string_view symbol)
+    {
+        return symbol == "-[EAGLContext presentRenderbuffer:]" ||
+               symbol == "-[EAGLContext presentRenderbuffer:atTime:]";
+    }
+
     // These handlers flush before effects. Draw target/alias changes and
     // MakeCurrent park at their validated preparation boundaries instead.
     bool flush_boundary(std::string_view symbol)
     {
-        return symbol == "_gliSetInteger" || symbol == "_glFinish" ||
-               symbol == "_glFlush" || symbol == "_glReadPixels" ||
-               symbol == "_glClear" || symbol == "_glGenerateMipmap" ||
+        return symbol == "_glClientWaitSync" ||
+               symbol == "_glClientWaitSyncAPPLE" ||
+               symbol == "_glWaitSync" || symbol == "_glWaitSyncAPPLE" ||
+               symbol == "_glFinishFenceAPPLE" ||
+               symbol == "_glFinishObjectAPPLE" ||
+               symbol == "_glGetQueryObjectuiv" ||
+               symbol == "_glGetQueryObjectuivEXT" ||
+               symbol == "_glGetQueryObjectivEXT" ||
+               symbol == "_gliSetInteger" || symbol == "_glFinish" ||
+               symbol == "_glFlush" || reads_framebuffer(symbol) ||
+               symbol == "_glGetTexImage" ||
+               symbol == "_glCopyTextureLevelsAPPLE" ||
+               symbol == "_glTexSubImage3D" ||
+               symbol == "_glCompressedTexSubImage3D" ||
+               symbol == "_glCompressedTexSubImage2D" ||
+               symbol == "_glTexSubImage2D" || symbol == "_glClear" ||
+               symbol == "_glGenerateMipmap" ||
                symbol == "_glGenerateMipmapOES" ||
                symbol == "_glRenderbufferStorage" ||
                symbol == "_glRenderbufferStorageOES" ||
+               symbol == "_glRenderbufferStorageMultisample" ||
                symbol == "_glRenderbufferStorageMultisampleAPPLE" ||
                symbol == "_glResolveMultisampleFramebufferAPPLE" ||
                symbol == "_eglSwapBuffers" || symbol == "_eglDestroySurface" ||
@@ -35,8 +63,7 @@ namespace {
                symbol == "_glDeleteFramebuffersOES" ||
                symbol == "_glDeleteRenderbuffersOES" ||
                symbol == "_glDeleteFramebuffers" ||
-               symbol == "_glDeleteRenderbuffers" ||
-               symbol == "-[EAGLContext presentRenderbuffer:]" ||
+               symbol == "_glDeleteRenderbuffers" || presentation(symbol) ||
                symbol == "-[EAGLContext renderbufferStorage:fromDrawable:]";
     }
 }
@@ -79,7 +106,7 @@ bool OpenGlesHle::native_target_live(const RenderTargetBinding& binding) const
     const auto* texture = resources_.texture(binding.framebuffer_texture);
     if (!texture)
         return false;
-    const auto level = texture->levels.find(0U);
+    const auto level = texture->levels.find(binding.framebuffer_level);
     return level != texture->levels.end() &&
            level->second.host_surface == binding.host_surface &&
            (binding.backing_identifier
@@ -96,7 +123,8 @@ std::shared_ptr<void> OpenGlesHle::retain_native_target(
     if (binding.backing_identifier)
         return surface_store_->acquire_transport_lease(*binding.backing_identifier);
     return resources_.texture(binding.framebuffer_texture)
-        ->levels.at(0U).native_lifetime;
+        ->levels.at(binding.framebuffer_level)
+        .native_lifetime;
 }
 
 void OpenGlesHle::service_graphics_completions(bool process_live)
@@ -176,9 +204,11 @@ void OpenGlesHle::enter_graphics_call(
 bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
 {
     const auto symbol = call.symbol();
-    const auto present = symbol == "-[EAGLContext presentRenderbuffer:]";
+    const auto present = presentation(symbol);
     if (!present && symbol != "_glClear" && symbol != "_glDrawArrays" &&
-        symbol != "_glDrawElements" && symbol != "_glReadPixels" &&
+        symbol != "_glDrawElements" && !is_draw_texture(symbol) &&
+        !es3_draw(symbol) && !es3_framebuffer_access(symbol) &&
+        !reads_framebuffer(symbol) &&
         symbol != "_glResolveMultisampleFramebufferAPPLE" &&
         symbol != "_glFinish" && symbol != "_glFlush")
         return false;
@@ -187,15 +217,16 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
     const auto* context = present ? eagl_context(call) : current_context(call);
     if (!context)
         return false;
-    auto framebuffer = context->framebuffers.find(symbol == "_glReadPixels"
-        ? context->read_framebuffer : context->bound_framebuffer);
+    auto framebuffer = context->framebuffers.find(
+        reads_framebuffer(symbol) ? context->read_framebuffer
+                                  : context->bound_framebuffer);
     if (present) {
         if (call.argument(2) != gles_abi::renderbuffer ||
             !context->bound_renderbuffer)
             return false;
         const auto attached = std::find_if(context->framebuffers.begin(),
             context->framebuffers.end(), [context](const auto& entry) {
-                return entry.second.color_renderbuffer ==
+                return entry.second.color_attachments[0].renderbuffer ==
                        context->bound_renderbuffer;
             });
         if (attached != context->framebuffers.end())
@@ -203,28 +234,39 @@ bool OpenGlesHle::should_wait_for_target_allocation(UserlandHleCall& call)
     }
     if (framebuffer == context->framebuffers.end())
         return false;
-    const auto* texture = resources_.texture(framebuffer->second.color_texture);
+    const auto& fb = framebuffer->second;
+    const auto index = reads_framebuffer(symbol)
+                           ? fb.read_buffer - gles_abi::color_attachment0
+                       : symbol.starts_with("_glClearBuffer") ? call.argument(1)
+                                                              : 0U;
+    if (index >= fb.color_attachments.size())
+        return false;
+    const auto& color = fb.color_attachments[index];
+    const auto* texture = resources_.texture(color.texture);
     if (!texture)
         return false;
-    const auto found = texture->levels.find(0U);
+    const auto found = texture->levels.find(color.image_level());
     if (found == texture->levels.end())
         return false;
     const auto& image = found->second;
     if (image.surface_id || !image.width || !image.height ||
         image.pixels().size() != static_cast<std::uint64_t>(image.width) * image.height)
         return false;
-    const auto writable = symbol == "_glResolveMultisampleFramebufferAPPLE" ||
+    const auto writable = es3_draw(symbol) || es3_framebuffer_access(symbol) ||
+                          symbol == "_glResolveMultisampleFramebufferAPPLE" ||
                           symbol == "_glClear" || symbol == "_glDrawArrays" ||
-                          symbol == "_glDrawElements";
+                          symbol == "_glDrawElements" ||
+                          is_draw_texture(symbol);
     return resources_.needs_texture_render_target(
-        framebuffer->second.color_texture, 0U, writable);
+        color.texture, color.image_level(), writable);
 }
 
 bool OpenGlesHle::graphics_call_ready(
     UserlandHleCall& call, const GraphicsHandler& handler)
 {
     if (jit_draws_ && renderer_lifetime_->active() && !needs_completion_poll() &&
-        !pending_program_target_ && call.symbol() != "_glGetError" &&
+        !pending_program_target_ && retired_guest_programs_.empty() &&
+        call.symbol() != "_glGetError" &&
         !should_wait_for_target_allocation(call)) {
         return !prepare_pixmap_surface(call, handler) &&
                !prepare_texture_target(call, handler);
@@ -253,27 +295,45 @@ bool OpenGlesHle::graphics_call_ready(
         return false;
     }
     sync_lease_.reset();
+    if (!retired_guest_programs_.empty()) {
+        erase_host_programs(call, std::exchange(retired_guest_programs_, {}),
+            [this, handler = handler.retain()](UserlandHleCall& resumed) {
+                await_graphics_call(resumed, handler);
+            });
+        return false;
+    }
     // Native draws own their inputs, so CPU state commands may continue.
     // Consume their core metadata before a target access, image mutation,
     // lifecycle boundary, or the issuing thread's error observation. In
     // particular this releases our temporary owner before COW allocation.
+    // The context-first delete slot also serves shaders. Only a program
+    // deletion needs to flush pending work that may still use the program.
     const auto symbol = call.symbol();
+    const bool deleting_program =
+        (symbol == "_glDeleteProgram" || symbol == "_gliDeleteObject") &&
+        programs_.is_program(call.argument(0));
     if (!pending_frame_draws_.empty()) {
         const auto indexed_draw = symbol == "_glDrawElements";
-        if (indexed_draw || symbol == "_glDrawArrays") {
+        if (indexed_draw || symbol == "_glDrawArrays" || is_draw_texture(symbol)) {
             if (const auto predecessor = frame_draw_predecessor(call)) {
                 draw(call, indexed_draw, &*predecessor);
                 return false;
             }
         }
-        const auto target_access = flush_boundary(symbol) ||
-                                   symbol == "_glDrawArrays" ||
-                                   symbol == "_glDrawElements" ||
-                                   symbol == "_glTexImage2D" ||
-                                   symbol == "_glCompressedTexImage2D" ||
-                                   symbol == "_glTexSubImage2D" ||
-                                   symbol == "_glTexImageCoreSurfaceAPPLE" ||
-                                   !symbol.starts_with("_gl");
+        // A poll observes the FIFO finish ticket. Waiting for a native
+        // draw first would turn availability and timed waits into drains.
+        const bool poll = symbol == "_glClientWaitSync" ||
+                          symbol == "_glClientWaitSyncAPPLE" ||
+                          (symbol.starts_with("_glGetQueryObject") &&
+                              call.argument(1) == 0x8867U);
+        const auto target_access =
+            deleting_program || (!poll && flush_boundary(symbol)) || es3_draw(symbol) ||
+            es3_framebuffer_access(symbol) || symbol == "_glDrawArrays" ||
+            symbol == "_glDrawElements" || is_draw_texture(symbol) ||
+            symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D" ||
+            symbol == "_glTexImageCoreSurfaceAPPLE" ||
+            symbol == "_glTexImage3D" || symbol == "_glCompressedTexImage3D" ||
+            symbol.starts_with("_glTexStorage") || !symbol.starts_with("_gl");
         const auto dependency = target_access
                                     ? frame_draw_dependency()
                                     : symbol == "_glGetError"
@@ -322,7 +382,12 @@ bool OpenGlesHle::graphics_call_ready(
             boundary);
         return false;
     }
-    if (pending_program_target_ && flush_boundary(symbol)) {
+    if (pending_program_target_ &&
+        (deleting_program || flush_boundary(symbol) ||
+            symbol == "_glTestFenceAPPLE" || symbol == "_glTestObjectAPPLE" ||
+            ((symbol == "_glGetSynciv" || symbol == "_glGetSyncivAPPLE") &&
+                call.argument(1) == 0x9114U) ||
+            es3_framebuffer_access(symbol))) {
         await_program_flush(call, handler.retain());
         return false;
     }
@@ -386,7 +451,7 @@ void OpenGlesHle::await_program_flush(
             binding_live(binding) && native_target_live(binding) &&
             binding.framebuffer_texture)
             resources_.update_texture_render_target_generation(
-                binding.framebuffer_texture, 0U);
+                binding.framebuffer_texture, binding.framebuffer_level);
     };
     call.suspend_for_host([result] { return result->ready(); },
         [this, result, lease, key, handler = std::move(handler)](
@@ -436,9 +501,18 @@ void OpenGlesHle::fail_program_flush(UserlandHleCall& call,
     const UserlandHleRegistry::Handler& handler, std::uint32_t error)
 {
     set_gl_error(call, error);
-    if (call.symbol() == "_glFinish" || call.symbol() == "_glFlush" ||
-        call.symbol() == "_glReadPixels" || call.symbol() == "_glDrawArrays" ||
-        call.symbol() == "_glDrawElements")
+    if (call.symbol() == "_glDeleteProgram" ||
+        call.symbol() == "_gliDeleteObject" || call.symbol() == "_glFinish" ||
+        call.symbol() == "_glFlush" || reads_framebuffer(call.symbol()) ||
+        call.symbol() == "_glGetTexImage" ||
+        call.symbol() == "_glCopyTextureLevelsAPPLE" ||
+        call.symbol() == "_glTexSubImage3D" ||
+        call.symbol() == "_glCompressedTexSubImage3D" ||
+        call.symbol() == "_glTexSubImage2D" ||
+        call.symbol() == "_glCompressedTexSubImage2D" ||
+        call.symbol() == "_glDrawArrays" ||
+        call.symbol() == "_glDrawElements" || es3_draw(call.symbol()) ||
+        es3_framebuffer_access(call.symbol()) || is_draw_texture(call.symbol()))
         return;
     // Reuse the handler's EGL/GL failure ABI without resubmitting a readback.
     struct FailureScope {
@@ -459,10 +533,12 @@ void OpenGlesHle::finish_async(UserlandHleCall& call, bool finish)
         return;
     }
     submit_renderer_async(call, binding->key, finish, renderer_lifetime_,
-        [this, binding = *binding, owner = renderer_owner_](
+        [this, binding = *binding, owner = renderer_owner_, finish](
             UserlandHleCall& resumed, bool succeeded) {
             if (!succeeded || owner != renderer_owner_ || !binding_live(binding))
                 set_gl_error(resumed, gles_abi::invalid_operation);
+            else if (finish)
+                gpu_.finished = gpu_.submitted;
         });
 }
 

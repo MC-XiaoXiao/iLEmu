@@ -31,19 +31,41 @@ public:
         std::string source;
         bool compiled { };
         bool delete_pending { };
+
+        void compile()
+        {
+            compiled = source.find("void main") != std::string::npos;
+        }
     };
 
-    struct Uniform {
+    enum class Scalar { Float, Int, UInt };
+    struct UniformValue {
         std::string name;
+        std::uint32_t type { }, count { }, columns { 1 }, rows { 1 };
+        bool array { }, sampler { }, boolean { };
+        // Exactly one vector is populated, in column-major array order.
         std::vector<float> values;
+        std::vector<std::int32_t> integers;
+        std::vector<std::uint32_t> unsigned_values;
+        // Legacy locations (type == 0) have no reflected shape.
         std::size_t value_count { };
         std::optional<std::int32_t> integer;
+        [[nodiscard]] std::uint32_t components() const
+        {
+            return columns * rows;
+        }
     };
+    using ActiveVariable = GlesProgramInterfaceProfile::Variable;
 
-    struct ActiveVariable {
-        std::string name;
-        std::uint32_t type { };
-        std::uint32_t size { 1U };
+    using UniformBlock = GlesProgramInterfaceProfile::UniformBlock;
+    using FragmentLocations = std::map<std::string, std::int32_t, std::less<>>;
+    struct BinaryState {
+        struct Value {
+            std::uint32_t type;
+            std::vector<std::uint32_t> words;
+        };
+        std::map<std::string, std::uint32_t, std::less<>> bindings;
+        std::map<std::string, Value, std::less<>> values;
     };
 
     struct Program {
@@ -66,14 +88,36 @@ public:
         // linked program while retaining the map for arbitrary API queries.
         DrawAttributes draw_attributes;
         std::map<std::string, std::int32_t, std::less<>> uniform_locations;
-        std::map<std::int32_t, Uniform> uniforms;
+        std::map<std::int32_t, UniformValue> uniforms;
+        std::string vertex_source, fragment_source;
+        [[nodiscard]] bool has_executable() const
+        {
+            return native_execution || !vertex_source.empty() ||
+                   !fragment_source.empty();
+        }
+        std::uint32_t bindings { };
+        bool validated { };
         GlesProgramInterfaceProfile interface_profile;
         std::vector<ActiveVariable> active_attributes;
         std::vector<ActiveVariable> active_uniforms;
+        std::vector<UniformBlock> uniform_blocks;
+        FragmentLocations fragment_locations;
+        [[nodiscard]] std::vector<std::byte> binary() const;
+        [[nodiscard]] bool load_binary(
+            std::span<const std::byte> data, BinaryState& saved);
+        void restore_values(const BinaryState& saved);
+        bool separable { };
+        bool linked_separable { };
+        bool binary_retrievable_hint { };
         bool linked { };
         bool native_execution { };
         std::string info_log;
         bool delete_pending { };
+
+        std::uint32_t pending_feedback_mode { gles_abi::interleaved_attribs };
+        std::vector<std::string> pending_feedback_varyings;
+        std::uint32_t feedback_mode { gles_abi::interleaved_attribs };
+        std::vector<ActiveVariable> feedback_varyings;
     };
 
     void reset();
@@ -81,12 +125,26 @@ public:
     [[nodiscard]] std::uint32_t create_shader(std::uint32_t type);
     [[nodiscard]] Shader* shader(std::uint32_t name);
     [[nodiscard]] const Shader* shader(std::uint32_t name) const;
+    [[nodiscard]] bool is_shader(std::uint32_t name) const
+    {
+        return shaders_.contains(name);
+    }
     void delete_shader(std::uint32_t name);
 
     [[nodiscard]] std::uint32_t create_program();
     [[nodiscard]] Program* program(std::uint32_t name);
     [[nodiscard]] const Program* program(std::uint32_t name) const;
+    [[nodiscard]] bool is_program(std::uint32_t name) const
+    {
+        return programs_.contains(name);
+    }
     void delete_program(std::uint32_t name);
+    [[nodiscard]] bool unbind(std::uint32_t name);
+    [[nodiscard]] bool detach_shader(
+        std::uint32_t program, std::uint32_t shader);
+    void initialize_uniforms(Program& program);
+    void reflect_sources(std::uint32_t name);
+    void validate(Program& program, std::uint32_t units);
 
     [[nodiscard]] bool attach_shader(
         std::uint32_t program, std::uint32_t shader);
@@ -101,21 +159,22 @@ public:
     [[nodiscard]] std::int32_t uniform_location(
         std::uint32_t program, std::string_view name);
     [[nodiscard]] bool set_uniform(std::uint32_t program, std::int32_t location,
-        std::span<const float> values);
-    [[nodiscard]] bool set_uniform(
-        std::uint32_t program, std::int32_t location, std::int32_t value);
-    [[nodiscard]] const Uniform* uniform(
+        Scalar scalar, std::uint32_t columns, std::uint32_t rows,
+        std::span<const std::uint32_t> words, bool transpose);
+    [[nodiscard]] const UniformValue* uniform(
         std::uint32_t program, std::string_view name) const;
+    [[nodiscard]] const UniformValue* uniform_at(std::uint32_t program,
+        std::int32_t location, std::size_t& offset) const;
     [[nodiscard]] std::string_view shader_source(
         std::uint32_t program, std::uint32_t type) const;
 
 private:
+    [[nodiscard]] std::uint32_t allocate_object_name();
     void collect_deleted_shaders();
 
     std::map<std::uint32_t, Shader> shaders_;
     std::map<std::uint32_t, Program> programs_;
-    std::uint32_t next_shader_ { 1U };
-    std::uint32_t next_program_ { 1U };
+    std::uint32_t next_object_name_ { 1U };
 };
 
 } // namespace ilemu

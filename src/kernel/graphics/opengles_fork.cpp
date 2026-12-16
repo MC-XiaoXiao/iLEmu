@@ -9,6 +9,7 @@ namespace ilemu {
 bool OpenGlesHle::fork_preparation_required() const
 {
     return (guest_ && guest_->mapping.valid()) ||
+           !retired_guest_programs_.empty() ||
            pending_program_target_.has_value() || program_flush_failed_ ||
            !pending_frame_draws_.empty() ||
            (sync_lease_ && !sync_lease_->consumed);
@@ -30,6 +31,13 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
                     prepare_fork(resumed, completion);
                 },
                 lease->result ? lease->result->sequence() : 0);
+            return;
+        } else if (!retired_guest_programs_.empty()) {
+            erase_host_programs(call,
+                std::exchange(retired_guest_programs_, { }),
+                [this, completion](UserlandHleCall& resumed) {
+                    prepare_fork(resumed, completion);
+                });
             return;
         } else if (const auto dependency = frame_draw_dependency()) {
             call.suspend_for_host([dependency] { return dependency->ready(); },

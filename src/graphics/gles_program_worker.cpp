@@ -605,6 +605,14 @@ namespace {
             bytes += size;
             return true;
         };
+        for (const auto& block : result.uniform_blocks)
+            if (!add(sizeof(block)) || !add(block.name.size()) ||
+                !add(block.indices.size() * sizeof(std::uint32_t)))
+                return false;
+        for (const auto& entry : result.fragment_locations)
+            if (!add(sizeof(entry) + 4 * sizeof(void*)) ||
+                !add(entry.first.size()))
+                return false;
         if (!add(result.log.size()))
             return false;
         for (const auto& [name, location] : result.attributes) {
@@ -664,17 +672,30 @@ namespace {
         } else {
             add(sizeof(std::uint32_t), frame.pixels.size());
         }
+        for (const auto& output : draw.color_outputs) {
+            add(sizeof(output) + sizeof(DisplayFrame));
+            add(sizeof(std::uint32_t),
+                static_cast<std::size_t>(frame.width) * frame.height);
+        }
         add(sizeof(std::uint16_t), draw.indices.size());
+        add(sizeof(std::uint32_t), draw.indices_u32.size());
         for (const auto& attribute : draw.attributes) {
             add(sizeof(attribute));
             add(1, attribute.buffer.empty() ? attribute.client.size()
                                             : attribute.buffer.size());
+        }
+        for (const auto& buffer : draw.uniform_buffers) {
+            add(sizeof(buffer));
+            add(1, buffer.data.size());
+            add(1, buffer.block.size());
         }
         for (const auto& [location, uniform] : draw.state->uniforms) {
             static_cast<void>(location);
             add(sizeof(uniform) + 4 * sizeof(void*));
             add(1, uniform.name.size());
             add(sizeof(float), uniform.values.size());
+            add(sizeof(std::int32_t), uniform.integers.size());
+            add(sizeof(std::uint32_t), uniform.unsigned_values.size());
         }
         if (raster.resources)
             add(1, GlesPreparedTextures::payload_bytes(
@@ -1020,7 +1041,8 @@ std::unique_ptr<GlesProgramWorker> GlesProgramWorker::begin_create(
             if (info.name.size() > initialization_bytes - sizeof(info) ||
                 info.error.size() >
                     initialization_bytes - sizeof(info) - info.name.size()) {
-                info = { { }, "GLES initialization metadata exceeds budget" };
+                info = { { }, "GLES initialization metadata exceeds budget",
+                    { } };
                 return false;
             }
             return backend->renderer != nullptr;
@@ -1161,8 +1183,8 @@ GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
     prepared->packet = snapshot(
         frame, target, draw, mode, raster, std::move(credit), surfaces,
         read_target && !native_target && frame.host_surface);
-    prepared->inputs_ready =
-        !read_target && !prepared->packet->textures.needs_capture();
+    prepared->inputs_ready = !read_target && draw.color_outputs.empty() &&
+                             !prepared->packet->textures.needs_capture();
     return prepared;
 }
 
@@ -1187,6 +1209,13 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
             surface = std::move(surface)](DisplayFrame&) {
             if (!packet->textures.capture(renderer))
                 return false;
+            for (const auto& output : packet->draw.color_outputs) {
+                if (!renderer->read_surface(*output.surface, *output.frame) ||
+                    output.frame->width != packet->frame.width ||
+                    output.frame->height != packet->frame.height)
+                    return false;
+                renderer->invalidate(output.surface->key());
+            }
             if (!read_target)
                 return true;
             const auto width = packet->frame.width;
@@ -1228,6 +1257,9 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
         draw->bytes);
     if (result && input)
         input->record_read(result->completion());
+    if (result)
+        for (const auto& output : draw->packet->draw.color_outputs)
+            output.surface->record_read(result->completion());
     draw->input_readback = result;
     return result;
 }
@@ -1321,6 +1353,12 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
         throw;
     }
 }
+std::span<const GlesProgramDraw::ColorOutput> GlesProgramWorker::color_outputs(
+    const std::shared_ptr<PreparedDraw>& draw)
+{
+    return draw->packet->draw.color_outputs;
+}
+
 bool GlesProgramWorker::has_pending_work() const noexcept
 {
     return state_ && (!state_->pending.empty() || !state_->errors.empty());
