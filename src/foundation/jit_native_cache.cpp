@@ -39,15 +39,16 @@ namespace {
 using Bytes = std::vector<std::byte>;
 using Tag = std::array<std::byte, 32>;
 using Authenticate = std::optional<Tag> (*)(std::span<const std::byte>);
-constexpr std::size_t maximum_pack_bytes = 128U * 1024U * 1024U;
-constexpr std::uint64_t maximum_directory_bytes = 384ULL * 1024ULL * 1024ULL;
-constexpr std::size_t maximum_index_bytes = 16U * 1024U * 1024U;
+constexpr std::size_t maximum_pack_bytes = 256U * 1024U * 1024U;
+constexpr std::uint64_t maximum_directory_bytes = 512ULL * 1024ULL * 1024ULL;
+constexpr std::size_t maximum_index_bytes = 32U * 1024U * 1024U;
 constexpr std::size_t maximum_queue_bytes = 16U * 1024U * 1024U;
 constexpr std::size_t maximum_record_bytes = 512U * 1024U;
-constexpr std::size_t group_target_bytes = 128U * 1024U;
+constexpr std::size_t group_target_bytes = 32U * 1024U;
 constexpr std::size_t maximum_group_bytes = maximum_record_bytes + 4U;
-constexpr std::size_t maximum_logical_bytes = 512U * 1024U * 1024U;
-constexpr std::size_t maximum_records = 524288U;
+constexpr std::size_t maximum_logical_bytes = 1024U * 1024U * 1024U;
+constexpr std::size_t maximum_records = 1048576U;
+static_assert(maximum_pack_bytes + maximum_index_bytes <= maximum_directory_bytes);
 static_assert(maximum_record_bytes == JitNativeCache::minimum_quota_bytes);
 static_assert(8U + 8U + 32U + 32U == JitNativeCache::commit_metadata_bytes);
 static_assert(maximum_records < std::numeric_limits<std::uint32_t>::max() &&
@@ -124,6 +125,22 @@ bool read_at(int fd, std::span<std::byte> bytes, std::size_t offset = 0) {
         bytes = bytes.subspan(static_cast<std::size_t>(count));
     }
     return true;
+}
+struct DiskSpace {
+    std::uint64_t available{}, headroom{};
+};
+DiskSpace disk_space(int fd) {
+    struct statvfs space{};
+    if (::fstatvfs(fd, &space) != 0 || !space.f_frsize) return {};
+    constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+    constexpr std::uint64_t reserve = 128ULL * 1024ULL * 1024ULL;
+    const std::uint64_t block = space.f_frsize;
+    const auto available = space.f_bavail > maximum / block ? maximum
+        : static_cast<std::uint64_t>(space.f_bavail) * block;
+    // Round the spendable balance down to whole filesystem blocks. Never
+    // add a write size to the reserve or count space freed by a future rename.
+    const auto balance = available > reserve ? available - reserve : 0U;
+    return {available, balance - balance % block};
 }
 bool write_at(int fd, std::span<const std::byte> bytes, std::size_t offset = 0) {
     while (!bytes.empty()) {
@@ -274,7 +291,7 @@ struct JitNativeCache::Impl {
     std::unordered_set<JitArtifactKey, JitArtifactKeyHash> pending_keys;
     std::unordered_set<JitArtifactKey, JitArtifactKeyHash> unsupported_keys;
     std::deque<Pending> queue;
-    bool stopping{}, saturated{};
+    bool stopping{}, saturated{}, low_disk{};
     std::atomic<bool> writable{true};
     bool persistence_discarded{};
     std::thread worker;
@@ -336,7 +353,9 @@ struct JitNativeCache::Impl {
             written = initial.size();
             ::unlinkat(directory.value, index_name.c_str(), 0);
             records.clear(); groups.clear(); record_count = 0; logical_bytes = 0;
-            if (::ftruncate(pack.value, 0) != 0 || !write_at(pack.value, initial)) throw std::runtime_error{"native cache initialize"};
+            if (::ftruncate(pack.value, 0) != 0 || (!write_with_headroom(pack.value, initial) && !low_disk))
+                throw std::runtime_error{"native cache initialize"};
+            if (low_disk) written = 0;
             ::unlinkat(directory.value, commit_name.c_str(), 0);
             if (EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1 ||
                 EVP_DigestUpdate(digest.get(), initial.data(), initial.size()) != 1)
@@ -363,16 +382,16 @@ struct JitNativeCache::Impl {
             if (finish_digest(digest.get(), hash)) save_index(hash);
         }
         saturated = !can_admit();
-        if (saturated)
-            writable = false;
-        struct statvfs space{};
-        if (::fstatvfs(pack.value, &space) != 0 ||
-            static_cast<std::uint64_t>(space.f_bavail) * space.f_frsize < 128ULL * 1024ULL * 1024ULL)
-            writable = false;
-        std::fprintf(stderr, "[jit-native-cache] pack=%s loaded=%zu authenticated-bytes=%zu logical-bytes=%zu quota-bytes=%zu group-budget=%zu auth-rejected=%llu incompatible=%llu index-bytes=%zu write=%u\n",
+        const auto space = disk_space(pack.value);
+        low_disk = low_disk || space.headroom < commit_metadata_bytes;
+        writable = !saturated && !low_disk;
+        std::fprintf(stderr, "[jit-native-cache] pack=%s loaded=%zu authenticated-bytes=%zu logical-bytes=%zu quota-bytes=%zu group-budget=%zu auth-rejected=%llu incompatible=%llu index-bytes=%zu write=%u"
+            " write-reason=%s groups=%zu serialized-index-bytes=%zu disk-limit=%zu free-disk-bytes=%llu\n",
             interactive ? "interactive" : "background", records.size(), written, logical_bytes, quota, group_budget,
             static_cast<unsigned long long>(authentication_failures), static_cast<unsigned long long>(incompatible_packs),
-            records.capacity() * sizeof(IndexedRecord) + sizeof(bucket_offsets), writable ? 1U : 0U);
+            records.capacity() * sizeof(IndexedRecord) + sizeof(bucket_offsets), writable ? 1U : 0U,
+            saturated ? "saturated" : low_disk ? "low-disk" : "ok", groups.size(),
+            index_bytes(groups.size(), record_count), disk_limit, static_cast<unsigned long long>(space.available));
         if (writable)
             worker = std::thread{[this] { run(); }};
     }
@@ -428,10 +447,14 @@ struct JitNativeCache::Impl {
             Fd file{::openat(directory.value, name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
             struct stat status{};
             if (!private_file(file.value) || ::fstat(file.value, &status) != 0 || status.st_size < 0) continue;
-            auto bytes = static_cast<std::uint64_t>(status.st_size) + 80U;
+            auto bytes = static_cast<std::uint64_t>(status.st_size) + commit_metadata_bytes;
             if (::fstatat(directory.value, (name + ".idx").c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0 &&
-                S_ISREG(status.st_mode) && status.st_size > 0)
-                bytes += static_cast<std::uint64_t>(status.st_size);
+                S_ISREG(status.st_mode) && status.st_size > 0) {
+                const auto index = static_cast<std::uint64_t>(status.st_size);
+                if (index > std::numeric_limits<std::uint64_t>::max() - bytes)
+                    throw std::runtime_error{"native cache directory quota"};
+                bytes += index;
+            }
             if (bytes > std::numeric_limits<std::uint64_t>::max() - other_bytes)
                 throw std::runtime_error{"native cache directory quota"};
             other_bytes += bytes;
@@ -465,7 +488,8 @@ struct JitNativeCache::Impl {
         Fd file{::openat(directory.value, index_name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
         struct stat status{};
         if (!private_file(file.value) || ::fstat(file.value, &status) != 0 || status.st_size < 40 ||
-            static_cast<std::size_t>(status.st_size) > std::min(maximum_index_bytes, disk_limit - length))
+            length > disk_limit ||
+            static_cast<std::uint64_t>(status.st_size) > std::min(maximum_index_bytes, disk_limit - length))
             return false;
         Bytes data(static_cast<std::size_t>(status.st_size));
         if (!read_at(file.value, data)) return false;
@@ -555,6 +579,26 @@ struct JitNativeCache::Impl {
         constexpr std::size_t minimum_logical = sizeof(JitArtifactKey) + 4U + 24U + 1U;
         return fits_append(tail, 1U, minimum_logical) && index_space_available(written + 8U + tail, 0);
     }
+    void stop_writeback() {
+        const std::lock_guard lock{mutex};
+        writable = false;
+        queue.clear();
+        pending_keys.clear();
+        queue_bytes = 0;
+    }
+    bool write_with_headroom(int fd, std::span<const std::byte> bytes, std::size_t offset = 0) {
+        // Serialize the check and allocation across the interactive and
+        // background writers. Neither can spend the other's last free blocks.
+        static std::mutex allocation_mutex;
+        {
+            const std::lock_guard lock{allocation_mutex};
+            if (bytes.size() <= disk_space(fd).headroom)
+                return write_at(fd, bytes, offset);
+        }
+        low_disk = true;
+        stop_writeback();
+        return false;
+    }
     void save_index(const Tag& hash) {
         const auto count = groups.size() + additions.size();
         const auto size = index_bytes(count, record_count);
@@ -588,7 +632,7 @@ struct JitNativeCache::Impl {
         const auto& temp = index_temp_name;
         ::unlinkat(directory.value, temp.c_str(), 0);
         Fd file{::openat(directory.value, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
-        if (!private_file(file.value) || !write_at(file.value, data) || ::fsync(file.value) ||
+        if (!private_file(file.value) || !write_with_headroom(file.value, data) || ::fsync(file.value) ||
             ::renameat(directory.value, temp.c_str(), directory.value, index_name.c_str()))
             ::unlinkat(directory.value, temp.c_str(), 0);
     }
@@ -833,7 +877,7 @@ struct JitNativeCache::Impl {
             ::unlinkat(directory.value, temporary.c_str(), 0);
             return false;
         }
-        const bool saved_manifest = write_at(file.value, manifest) && ::fsync(file.value) == 0 &&
+        const bool saved_manifest = write_with_headroom(file.value, manifest) && ::fsync(file.value) == 0 &&
             ::renameat(directory.value, temporary.c_str(), directory.value, commit_name.c_str()) == 0;
         if (!saved_manifest) { ::unlinkat(directory.value, temporary.c_str(), 0); return false; }
         if (::fsync(directory.value) != 0) return false;
@@ -905,8 +949,16 @@ struct JitNativeCache::Impl {
                                 append_u64(chunk, count, 4);
                                 append_u64(chunk, stored, 4);
                                 append(chunk, payload);
-                                if (!seed_writer() || !write_at(pack.value, chunk, written) ||
-                                    EVP_DigestUpdate(digest.get(), chunk.data(), chunk.size()) != 1)
+                                if (!seed_writer()) throw std::runtime_error{"native cache seed"};
+                                if (!write_with_headroom(pack.value, chunk, written)) {
+                                    if (!low_disk) throw std::runtime_error{"native cache append"};
+                                    // Keep earlier complete chunks only if a fresh manifest
+                                    // still fits. The previous commit remains authoritative
+                                    // on failure, and its index is sufficient for reads.
+                                    static_cast<void>(commit(false));
+                                    return;
+                                }
+                                if (EVP_DigestUpdate(digest.get(), chunk.data(), chunk.size()) != 1)
                                     throw std::runtime_error{"native cache append"};
                                 const auto id = static_cast<std::uint32_t>(groups.size() + additions.size());
                                 additions.push_back({static_cast<std::uint32_t>(written + 8U),
@@ -972,13 +1024,14 @@ struct JitNativeCache::Impl {
                 if (written != committed && (written - committed >= commit_interval_bytes ||
                         std::chrono::steady_clock::now() - last_commit >= commit_interval)) {
                     if (!commit()) throw std::runtime_error{"native cache commit"};
+                    if (low_disk) return; // Optional replacement index did not fit.
                 } else if (written == committed) {
                     last_commit = std::chrono::steady_clock::now();
                 }
             }
             static_cast<void>(commit());
         } catch (...) {
-            const std::lock_guard lock{mutex}; writable = false; queue.clear(); pending_keys.clear(); queue_bytes = 0;
+            stop_writeback();
         }
     }
 };
@@ -1010,9 +1063,9 @@ std::shared_ptr<JitNativeCache> JitNativeCache::open(const std::filesystem::path
             maximum_pack_bytes + maximum_index_bytes);
         if (total < minimum_quota_bytes) return {};
         const auto usable = total - 4U * commit_metadata_bytes;
-        auto data = std::min(usable, maximum_pack_bytes);
-        if (resident_budget && resident_budget < maximum_pack_bytes / 2U)
-            data = std::min(data, std::max(std::size_t{16U * 1024U * 1024U}, resident_budget * 2U));
+        // RAM pressure bounds expanded groups independently. A smaller LRU
+        // must never rotate a valid on-disk prefix on the next launch.
+        const auto data = std::min(usable, maximum_pack_bytes);
         const auto resident = resident_budget ? std::clamp(resident_budget / 4U,
             std::size_t{8U * 1024U * 1024U}, std::size_t{32U * 1024U * 1024U}) : 32U * 1024U * 1024U;
         const auto make_pack = [&](bool ui) {
@@ -1113,8 +1166,7 @@ JitNativeCache::Admission JitNativeCache::offer(std::shared_ptr<const BlockArtif
 }
 void JitNativeCache::cancel_writeback() noexcept {
     if (interactive_) interactive_->cancel_writeback();
-    const std::lock_guard lock{impl_->mutex};
-    impl_->writable = false; impl_->queue.clear(); impl_->pending_keys.clear(); impl_->queue_bytes = 0;
+    impl_->stop_writeback();
 }
 bool JitNativeCache::discard_persistence() noexcept {
     const std::lock_guard retirement{impl_->retirement_mutex};

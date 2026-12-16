@@ -663,6 +663,8 @@ public:
     enum class PollMode { Local, Shared, Jit };
     void pending_event_poll_candidates(std::vector<std::size_t>& processors,
         PollMode mode, bool file_changed);
+    // Complete each nonempty JIT batch before recording the gate in the index.
+    void finish_event_poll_delivery(bool all_delivered);
     // Bound frontend sleeps while host work is pending, independently of
     // guest timer deadlines. Reuse the indexed readiness/polling state.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
@@ -1222,7 +1224,7 @@ private:
         std::uint32_t cpsr;
     };
     void refresh_pending_event_processor_locked(std::size_t processor,
-        const BsdSyscallContext* entry = nullptr);
+        const BsdSyscallContext* entry = nullptr, bool retiring_candidate = false);
     void note_timer_deadline_transition(bool poll = true) noexcept;
     void note_local_device_timer_transition() noexcept;
     [[nodiscard]] bool socket_defunct(std::uint32_t fd) const;
@@ -1732,6 +1734,9 @@ private:
     boost::container::flat_set<std::size_t> pending_event_processors_;
     // Zero forces a poll. Only the serial poller may publish a future deadline.
     EventPollGate poll_gate_;
+    bool jit_delivery_pending_ { };
+    [[nodiscard]] bool file_poll_pending_locked() const;
+    void publish_event_poll_locked(PollMode mode, const IoSample& before, bool file_wait);
     void poll_candidates_locked(std::vector<std::size_t>& processors,
         PollMode mode, const IoSample& before);
     std::uint64_t pending_event_topology_generation_ { 1 };

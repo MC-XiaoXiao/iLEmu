@@ -614,7 +614,19 @@ int main()
     const auto poll = [&] {
         kernel->pending_event_poll_candidates(
             candidates, CompatibilityKernel::PollMode::Jit, false);
+        if (candidates.empty())
+            index.record(0, kernel->event_poll_gate());
+    };
+    const auto finish = [&](bool all_delivered) {
+        assert(!candidates.empty());
+        kernel->finish_event_poll_delivery(all_delivered);
         index.record(0, kernel->event_poll_gate());
+    };
+    const auto deliver = [&](Cpu& target) {
+        assert(candidates.size() == 1 && candidates.front() == target.processor_id());
+        const bool delivered = kernel->deliver_pending_event(target);
+        finish(delivered);
+        return delivered;
     };
     const auto selected = [&](bool io_changed = false) {
         index.begin(*dirty, false, io_changed, false, false, false, false, false);
@@ -630,7 +642,7 @@ int main()
         assert(selected());
         poll();
         assert(candidates == std::vector<std::size_t> { 0 });
-        assert(!kernel->deliver_pending_event(cpu));
+        assert(!deliver(cpu));
         assert(selected());
         poll();
         assert(candidates.empty());
@@ -643,7 +655,7 @@ int main()
         poll();
         assert(candidates == std::vector<std::size_t> { 0 });
         cpu.registers()[0] = ~0U;
-        assert(kernel->deliver_pending_event(cpu));
+        assert(deliver(cpu));
         assert(cpu.registers()[0] == expected);
     };
     // Race a remote signal against subscription, before any prior object
@@ -651,7 +663,7 @@ int main()
     kernel->wait_on_semaphore_object(cpu, object, { }, { }, false, local);
     kernel->refresh_pending_event_processor_locked(0);
     poll();
-    assert(!kernel->deliver_pending_event(cpu));
+    assert(!deliver(cpu));
     {
         std::lock_guard lock { state.mach_mutex };
         assert(other->signal_semaphore_object_locked(
@@ -699,7 +711,7 @@ int main()
     kernel->refresh_pending_event_processor_locked(0);
     assert(selected());
     poll();
-    assert(!kernel->deliver_pending_event(cpu));
+    assert(!deliver(cpu));
     assert(selected());
     poll();
     assert(!selected(true));
@@ -731,7 +743,7 @@ int main()
         kernel->refresh_pending_event_processor_locked(0);
         assert(selected());
         poll();
-        assert(!kernel->deliver_pending_event(cpu));
+        assert(!deliver(cpu));
         assert(selected());
         poll();
         assert(candidates.empty() && !selected());
@@ -745,7 +757,7 @@ int main()
         assert(selected(shared));
         poll();
         assert(candidates == std::vector<std::size_t>{0});
-        assert(kernel->deliver_pending_event(cpu));
+        assert(deliver(cpu));
         assert(kernel->pending_psynch_waits_.empty());
     }
     park_mutex(false, true);
@@ -788,6 +800,8 @@ int main()
             poll();
             for (auto slot : candidates)
                 assert(!kernel->deliver_pending_event(slot ? sibling : cpu));
+            if (!candidates.empty())
+                finish(false);
         }
         assert(!kernel->event_poll_gate().armed());
         for (unsigned pass = 0; pass < 100; ++pass)
@@ -828,6 +842,7 @@ int main()
     assert(std::find(candidates.begin(), candidates.end(), 1) != candidates.end());
     for (auto slot : candidates)
         assert(kernel->deliver_pending_event(slot ? sibling : cpu) == (slot == 1));
+    finish(candidates.size() == 1);
     assert(memory->read32(address + 4) == signo);
     settle();
     other->posix_semaphore_descriptors_[fd] = sem;
@@ -954,6 +969,7 @@ int main()
         assert(candidates == std::vector<std::size_t>{1});
         const auto sampled = state.clock.now();
         assert(state.ambient_light_input.sample(sampled, 100));
+        finish(false); // The sample was consumed outside candidate delivery.
         assert(selected());
         poll();
         assert(candidates.empty() && !selected());
@@ -968,6 +984,7 @@ int main()
         poll();
         assert(candidates == std::vector<std::size_t>{1});
         assert(state.ambient_light_input.sample(state.clock.now(), 100));
+        finish(false);
         hid.reset(kernel->process_.pid);
         settle();
     }
@@ -990,10 +1007,11 @@ int main()
     poll();
     assert(!candidates.empty() && candidates.front() == 0);
     assert(kernel->deliver_pending_event(cpu));
+    finish(candidates.size() == 1);
     assert(selected());
     poll();
     assert(candidates == std::vector<std::size_t>{1});
-    assert(kernel->deliver_pending_event(sibling));
+    assert(deliver(sibling));
     assert(sibling.registers()[0] == darwin::mach::success);
     settle();
 
@@ -1040,7 +1058,7 @@ int main()
     assert(index.next() == 0);
     poll();
     assert(candidates == std::vector<std::size_t>{0});
-    assert(kernel->deliver_pending_event(cpu) && cpu.registers()[0] == 42);
+    assert(deliver(cpu) && cpu.registers()[0] == 42);
     settle();
     shutdown_gles_program_worker();
 
@@ -1108,6 +1126,110 @@ int main()
     assert(index.selections.epoch && index.selections.dirty &&
         index.selections.deadline && index.selections.self_rearm);
 
+    // Exercise the serial poll/deliver/record protocol with real clock waits.
+    // A rejected initial probe must retry once to install a negative snapshot.
+    const auto timer = [&](std::size_t slot, std::uint64_t delay) {
+        kernel->pending_timers_[slot].deadline = state.clock.now() + delay;
+        kernel->note_timer_deadline_transition();
+        kernel->refresh_pending_event_processor_locked(slot);
+    };
+    const auto check_clean = [&] {
+        const auto rearms = index.selections.self_rearm;
+        assert(!kernel->needs_event_poll(state.clock.now(), 0));
+        assert(!selected() && index.selections.self_rearm == rearms);
+    };
+    timer(0, 0);
+    complete(darwin::mach::success);
+    check_clean();
+
+    timer(0, 0);
+    timer(1, 0);
+    assert(selected());
+    poll();
+    assert((candidates == std::vector<std::size_t>{0, 1}));
+    assert(kernel->deliver_pending_event(cpu));
+    assert(kernel->deliver_pending_event(sibling));
+    finish(true);
+    check_clean();
+
+    timer(0, 100);
+    timer(1, 200);
+    assert(selected());
+    poll();
+    assert((candidates == std::vector<std::size_t>{0, 1}));
+    assert(!kernel->deliver_pending_event(cpu));
+    assert(!kernel->deliver_pending_event(sibling));
+    finish(false);
+    assert(selected());
+    poll();
+    assert(candidates.empty());
+    kernel->advance_time_by(100);
+    complete(darwin::mach::success);
+    check_clean();
+    // Retiring the first timer must leave the sibling's deadline armed.
+    assert(!kernel->needs_event_poll(state.clock.now() + 99, 0));
+    assert(kernel->needs_event_poll(state.clock.now() + 100, 0));
+    kernel->advance_time_by(100);
+    assert(selected());
+    poll();
+    assert(deliver(sibling));
+    check_clean();
+
+    // A producer invalidating after the scan and before publication wins,
+    // including when the last waiter has already left the topology.
+    for (bool after_removal : {false, true}) {
+        timer(0, 0);
+        assert(selected());
+        poll();
+        std::latch release_producer(1);
+        std::jthread producer([&] {
+            release_producer.wait();
+            kernel->invalidate_event_poll();
+        });
+        if (after_removal)
+            assert(kernel->deliver_pending_event(cpu));
+        release_producer.count_down();
+        producer.join();
+        if (!after_removal)
+            assert(kernel->deliver_pending_event(cpu));
+        finish(true);
+        assert(kernel->needs_event_poll(0, 0) && selected());
+        poll();
+        assert(candidates.empty());
+        check_clean();
+    }
+
+    // An object notifier only sets the dirty word. Signal a parked sibling
+    // after its negative probe, while the other CPU is being retired.
+    kernel->wait_on_semaphore_object(cpu, 0, {}, {}, true, fd, {}, sem);
+    kernel->refresh_pending_event_processor_locked(0);
+    settle();
+    timer(1, 0);
+    assert(selected());
+    poll();
+    assert(candidates == std::vector<std::size_t>{1});
+    std::jthread signal_waiter([&] {
+        std::lock_guard lock { state.mach_mutex };
+        assert(other->signal_semaphore_state_locked(*sem, false, true, nullptr) == 0);
+    });
+    assert(kernel->deliver_pending_event(sibling));
+    signal_waiter.join();
+    finish(true);
+    complete(0);
+    check_clean();
+
+    // A skipped candidate is still actionable on the next pass.
+    timer(0, 0);
+    timer(1, 0);
+    assert(selected());
+    poll();
+    assert(kernel->deliver_pending_event(cpu));
+    finish(false);
+    assert(selected());
+    poll();
+    assert(deliver(sibling));
+    check_clean();
+
     // A local NOTE_TRIGGER changes no shared I/O generation. The workqueue
     // must still redrive its EVFILT_READ on the inner kqueue in this pass.
     namespace kq = darwin::kqueue;
@@ -1148,14 +1270,15 @@ int main()
     kernel->refresh_pending_event_processor_locked(0);
     assert(selected());
     poll();
-    assert(!kernel->deliver_pending_event(cpu));
+    assert(!deliver(cpu));
     assert(selected());
     poll();
     sibling.registers()[0] = port;
     kernel->dispatch_mach_semaphore_trap(sibling, 33);
     complete(darwin::mach::success);
-    assert(selected());
-    poll();
+    // This unrelated semaphore wake leaves the installed workqueue
+    // observation intact. A real NOTE_TRIGGER below still selects it.
+    check_clean();
     assert(kernel->workqueue_mach_poll_cache_ &&
         kernel->workqueue_mach_poll_cache_->local_generation == retained);
     assert(!kernel->pthread_runtime_.has_pending_workitems());

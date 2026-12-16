@@ -4199,11 +4199,11 @@ void EmulatorSession::run()
             runtime->kernel->pending_event_poll_candidates(pending_event_candidates,
                 !native_a32 ? PollMode::Jit :
                 runtime_slot == 0 ? PollMode::Shared : PollMode::Local, file_changed);
-            if (!native_a32)
-                poll_index.record(runtime_slot, runtime->kernel->event_poll_gate());
+            bool all_delivered = true;
             for (const auto processor : pending_event_candidates) {
                 if (processor >= runtime->cpus->size() ||
                     !runtime->allocated[processor]) {
+                    all_delivered = false;
                     continue;
                 }
                 const XnuThreadId thread { runtime->kernel->process().pid,
@@ -4223,6 +4223,7 @@ void EmulatorSession::run()
                         scheduler.remove_process(thread.process);
                         guest_execution_policy.forget_process(thread.process);
                         guest_parallelism_policy.forget_process(thread.process);
+                        all_delivered = false;
                         break;
                     }
                     if (delivered_display_vsync) {
@@ -4282,7 +4283,14 @@ void EmulatorSession::run()
                             performance_counters().record_diagnostic_input_runnable(
                                 *sequence, thread.process, thread.thread);
                     }
+                } else {
+                    all_delivered = false;
                 }
+            }
+            if (!native_a32) {
+                if (!pending_event_candidates.empty())
+                    runtime->kernel->finish_event_poll_delivery(all_delivered);
+                poll_index.record(runtime_slot, runtime->kernel->event_poll_gate());
             }
         }
         serial_phase.detail("event-poll-and-delivery");

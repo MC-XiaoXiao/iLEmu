@@ -132,7 +132,8 @@ public:
         friend difference_type operator-(
             const iterator& left, const iterator& right)
         {
-            return left.index_ - right.index_;
+            return static_cast<difference_type>(left.index_) -
+                   static_cast<difference_type>(right.index_);
         }
         friend bool operator==(const iterator&, const iterator&) = default;
         friend auto operator<=>(const iterator&, const iterator&) = default;
@@ -192,7 +193,8 @@ public:
         friend difference_type operator-(
             const iterator& left, const iterator& right)
         {
-            return left.index_ - right.index_;
+            return static_cast<difference_type>(left.index_) -
+                   static_cast<difference_type>(right.index_);
         }
         friend bool operator==(const iterator&, const iterator&) = default;
         friend auto operator<=>(const iterator&, const iterator&) = default;

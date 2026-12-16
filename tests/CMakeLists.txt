@@ -52,6 +52,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     target_link_libraries(shared_cache_plan_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
     add_test(NAME hle.shared_cache_plan COMMAND shared_cache_plan_test)
 
+    add_executable(shared_region_slide_test shared_region_slide_test.cpp)
+    ilemu_configure_target(shared_region_slide_test)
+    target_compile_options(shared_region_slide_test PRIVATE -UNDEBUG -fno-access-control)
+    target_include_directories(shared_region_slide_test PRIVATE ../src/kernel)
+    target_link_libraries(shared_region_slide_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
+    add_test(NAME shared_region_slide COMMAND shared_region_slide_test)
+
     add_executable(jit_poll_test jit_poll_test.cpp)
     target_compile_options(jit_poll_test PRIVATE -UNDEBUG -fno-access-control)
     target_include_directories(jit_poll_test PRIVATE ../src/kernel ../src/runtime)
@@ -77,6 +84,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             ../src/foundation/jit_native_cache.cpp)
         ilemu_configure_target(jit_native_cache_test)
         target_compile_options(jit_native_cache_test PRIVATE -UNDEBUG)
+        target_link_options(jit_native_cache_test PRIVATE -Wl,--wrap=fstatvfs)
         target_compile_definitions(jit_native_cache_test PRIVATE
             ILEMU_NATIVE_CACHE_TESTING
             ILEMU_DYNARMIC_BUILD_FINGERPRINT=${ILEMU_DYNARMIC_BUILD_FINGERPRINT}

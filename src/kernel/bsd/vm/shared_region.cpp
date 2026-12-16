@@ -12,6 +12,7 @@
 
 #include "kernel/darwin_abi.hpp"
 #include "kernel/kernel.hpp"
+#include "shared_region_slide_v1.hpp"
 #include "shared_region_slide_v2.hpp"
 
 #include "../support.hpp"
@@ -21,6 +22,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -48,11 +50,6 @@ namespace {
     constexpr std::uint32_t shared_region_range_size =
         2U * sizeof(std::uint32_t);
     constexpr std::uint32_t map_and_slide_maximum_mapping_count = 8U;
-    constexpr std::uint32_t maximum_slide_info_size = 1024U * 1024U;
-    constexpr std::uint32_t slide_info_header_size =
-        5U * sizeof(std::uint32_t);
-    constexpr std::uint32_t slide_bitmap_size =
-        AddressSpace::page_size / sizeof(std::uint32_t) / 8U;
     constexpr std::uint32_t maximum_mapping_count =
         (2U * arm_shared_half_size) / AddressSpace::page_size;
 
@@ -88,14 +85,6 @@ namespace {
         std::shared_ptr<const ImmutableFileView> immutable_file_view;
     };
 
-    struct SlideInfoHeaderV1 {
-        std::uint32_t version { };
-        std::uint32_t table_offset { };
-        std::uint32_t table_count { };
-        std::uint32_t entries_offset { };
-        std::uint32_t entries_count { };
-    };
-
     enum class MappingLayout {
         Arm32Words,
         MachVm64,
@@ -115,15 +104,37 @@ namespace {
 
     class SharedRegionDiagnostics {
     public:
-        explicit SharedRegionDiagnostics(std::uint32_t process_id)
+        SharedRegionDiagnostics(Output& output, std::uint32_t process_id)
             : enabled_ {
                 performance_counters().cpu_source_diagnostics_enabled()
             }
             , process_id_ { process_id }
+            , output_ { output }
         {
             if (enabled_)
-                phase_started_ = std::chrono::steady_clock::now();
+                started_ = phase_started_ = std::chrono::steady_clock::now();
         }
+
+        ~SharedRegionDiagnostics()
+        {
+            if (!enabled())
+                return;
+            const auto elapsed = std::chrono::steady_clock::now() - started_;
+            if (elapsed < std::chrono::milliseconds { 10 })
+                return;
+            using Milliseconds = std::chrono::duration<double, std::milli>;
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                "[perf] shared-region slow pid=%u version=%u slide=%u "
+                "total-ms=%.3f map-ms=%.3f slide-ms=%.3f hle-ms=%.3f",
+                process_id_, version, slide, Milliseconds(elapsed).count(),
+                Milliseconds(map_time).count(), Milliseconds(slide_time).count(),
+                Milliseconds(hle_time).count());
+            output_.line(line);
+        }
+
+        std::uint32_t version { }, slide { };
+        std::chrono::nanoseconds map_time { }, slide_time { }, hle_time { };
 
         void checkpoint(SharedRegionDiagnosticPhase phase)
         {
@@ -152,7 +163,8 @@ namespace {
     private:
         bool enabled_ { };
         std::uint32_t process_id_ { };
-        std::chrono::steady_clock::time_point phase_started_;
+        Output& output_;
+        std::chrono::steady_clock::time_point started_, phase_started_;
     };
 
     [[nodiscard]] bool add_overflows(std::uint32_t left, std::uint32_t right)
@@ -519,131 +531,6 @@ namespace {
         }
     }
 
-    [[nodiscard]] bool slide_info_range_valid(std::uint32_t offset,
-        std::uint64_t byte_count, std::uint32_t slide_info_size)
-    {
-        return offset <= slide_info_size &&
-               byte_count <= slide_info_size - offset;
-    }
-
-    [[nodiscard]] std::optional<SlideInfoHeaderV1> read_slide_info_header(
-        const AddressSpace& memory, std::uint32_t address,
-        std::uint32_t size)
-    {
-        if (address == 0 || size < slide_info_header_size ||
-            size > maximum_slide_info_size || add_overflows(address, size) ||
-            !memory.accessible(address, size, MemoryPermission::Read)) {
-            return std::nullopt;
-        }
-        const auto version = memory.read32(address);
-        const auto table_offset = memory.read32(address + 4U);
-        const auto table_count = memory.read32(address + 8U);
-        const auto entries_offset = memory.read32(address + 12U);
-        const auto entries_count = memory.read32(address + 16U);
-        if (!version || !table_offset || !table_count || !entries_offset ||
-            !entries_count || *version != 1U ||
-            !slide_info_range_valid(*table_offset,
-                static_cast<std::uint64_t>(*table_count) *
-                    sizeof(std::uint16_t),
-                size) ||
-            !slide_info_range_valid(*entries_offset,
-                static_cast<std::uint64_t>(*entries_count) *
-                    slide_bitmap_size,
-                size)) {
-            return std::nullopt;
-        }
-        return SlideInfoHeaderV1 { *version, *table_offset, *table_count,
-            *entries_offset, *entries_count };
-    }
-
-    [[nodiscard]] std::uint32_t apply_slide_info_v1(AddressSpace& memory,
-        const std::vector<Mapping>& mappings, std::uint32_t slide,
-        std::uint32_t slide_info_address, std::uint32_t slide_info_size)
-    {
-        if (slide == 0)
-            return 0;
-
-        const auto mapping = std::find_if(mappings.begin(), mappings.end(),
-            [](const Mapping& candidate) {
-                return (candidate.initial_protection & vm_protection_slide) !=
-                       0;
-            });
-        const auto header = read_slide_info_header(
-            memory, slide_info_address, slide_info_size);
-        if (mapping == mappings.end() || !header)
-            return bsd_support::invalid_argument;
-
-        const auto mapped_page_count =
-            (static_cast<std::uint64_t>(mapping->size) +
-                AddressSpace::page_size - 1U) /
-            AddressSpace::page_size;
-        if (header->table_count > mapped_page_count)
-            return bsd_support::invalid_argument;
-
-        // XNU consumes the firmware-provided bitmap to rebase only the marked
-        // 32-bit words in the VM_PROT_SLIDE mapping. Eagerly applying the same
-        // bitmap preserves those semantics without leaking the host memory
-        // backend into the Darwin ABI layer.
-        auto writable_permissions = permissions(mapping->initial_protection);
-        writable_permissions |= MemoryPermission::Write;
-        if (!memory.protect(
-                mapping->address, mapping->size, writable_permissions)) {
-            return bsd_support::invalid_argument;
-        }
-        const auto restore_permissions = [&] {
-            static_cast<void>(memory.protect(mapping->address, mapping->size,
-                permissions(mapping->initial_protection)));
-        };
-
-        for (std::uint32_t page = 0; page < header->table_count; ++page) {
-            const auto table_address =
-                static_cast<std::uint64_t>(slide_info_address) +
-                header->table_offset +
-                static_cast<std::uint64_t>(page) * sizeof(std::uint16_t);
-            const auto entry_index =
-                memory.read16(static_cast<std::uint32_t>(table_address));
-            if (!entry_index || *entry_index >= header->entries_count) {
-                restore_permissions();
-                return bsd_support::bad_address;
-            }
-            const auto bitmap_address =
-                static_cast<std::uint64_t>(slide_info_address) +
-                header->entries_offset +
-                static_cast<std::uint64_t>(*entry_index) * slide_bitmap_size;
-            for (std::uint32_t byte = 0; byte < slide_bitmap_size; ++byte) {
-                const auto bitmap = memory.read8(
-                    static_cast<std::uint32_t>(bitmap_address + byte));
-                if (!bitmap) {
-                    restore_permissions();
-                    return bsd_support::bad_address;
-                }
-                for (std::uint32_t bit = 0; bit < 8U; ++bit) {
-                    if ((*bitmap & (1U << bit)) == 0)
-                        continue;
-                    const auto offset =
-                        static_cast<std::uint64_t>(page) *
-                            AddressSpace::page_size +
-                        static_cast<std::uint64_t>(byte * 8U + bit) *
-                            sizeof(std::uint32_t);
-                    if (offset + sizeof(std::uint32_t) > mapping->size) {
-                        restore_permissions();
-                        return bsd_support::invalid_argument;
-                    }
-                    const auto pointer_address = static_cast<std::uint32_t>(
-                        static_cast<std::uint64_t>(mapping->address) + offset);
-                    const auto pointer = memory.read32(pointer_address);
-                    if (!pointer ||
-                        !memory.write32(pointer_address, *pointer + slide)) {
-                        restore_permissions();
-                        return bsd_support::bad_address;
-                    }
-                }
-            }
-        }
-        restore_permissions();
-        return 0;
-    }
-
 } // namespace
 
 const DyldSharedCache* CompatibilityKernel::dyld_shared_cache_for(
@@ -705,6 +592,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
 {
     auto& registers = cpu.registers();
     const auto bounds = darwin_address_bounds(shared_state_->darwin_version);
+    SharedRegionDiagnostics diagnostics { output_, process_.pid };
     if (number == 294) { // shared_region_check_np
         const auto start_address = first_mapped_shared_region_page(memory_, bounds);
         if (!start_address) {
@@ -747,7 +635,6 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     if (number != 299 && number != 295 && number != 438)
         return false;
 
-    SharedRegionDiagnostics diagnostics { process_.pid };
     const auto fixed_mapping_contract = number == 438;
 
     const auto mapping_count = registers[1];
@@ -798,6 +685,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     }
     const auto slide_address = number == 299 ? registers[3] : 0U;
     const auto content_slide = fixed_mapping_contract ? registers[3] : 0U;
+    diagnostics.slide = content_slide;
     const auto slide_info_address =
         fixed_mapping_contract ? registers[4] : 0U;
     const auto slide_info_size = fixed_mapping_contract ? registers[5] : 0U;
@@ -924,8 +812,6 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     // immutable file view and keep the ordinary path disabled.
     FileMappingBatchContext file_mapping_context;
     std::chrono::nanoseconds source_resolution_time { };
-    std::chrono::nanoseconds map_time { };
-    std::chrono::nanoseconds install_time { };
     // Preserve the exact member views used for mapping through ordered install.
     std::vector<std::optional<MappingSource>> sources;
     sources.reserve(mappings->size());
@@ -981,7 +867,7 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
             }
         }
         if (diagnostics.enabled())
-            map_time += std::chrono::steady_clock::now() - map_started;
+            diagnostics.map_time += std::chrono::steady_clock::now() - map_started;
         if (!mapped) {
             rollback(memory_, applied);
             bsd_error(cpu, zero_fill ? 12 : bsd_support::invalid_argument);
@@ -998,11 +884,12 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
             diagnostics.enabled() ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point { };
         const auto version = memory_.read32(slide_info_address);
+        diagnostics.version = version.value_or(0U);
         const auto slide_mapping = std::find_if(
             mappings->begin(), mappings->end(), [](const Mapping& mapping) {
                 return (mapping.initial_protection & vm_protection_slide) != 0U;
             });
-        std::uint32_t slide_error;
+        std::uint32_t slide_error = 0U;
         if (version && *version == 2U && slide_mapping != mappings->end()) {
             auto transform = prepare_shared_region_slide_v2(memory_,
                 slide_mapping->size, slide_mapping->file_offset, content_slide,
@@ -1013,13 +900,32 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
                                  std::move(transform))
                     ? 0U
                     : bsd_support::invalid_argument;
-        } else {
-            slide_error = apply_slide_info_v1(memory_, *mappings, content_slide,
-                slide_info_address, slide_info_size);
+        } else if (content_slide != 0U) {
+            if (version != 1U || slide_mapping == mappings->end()) {
+                slide_error = bsd_support::invalid_argument;
+            } else {
+                const auto& mapping = *slide_mapping;
+                const auto& source = sources[static_cast<std::size_t>(
+                    slide_mapping - mappings->begin())];
+                // A mutable descriptor can be rewritten or truncated between
+                // syscall completion and a later page fault.
+                const std::uint64_t target = mapping.address + *address_slide;
+                const bool overlaps_metadata = slide_info_address < target + mapping.size &&
+                    target < static_cast<std::uint64_t>(slide_info_address) + slide_info_size;
+                const auto immutable_file_bytes =
+                    source && source->immutable_file_view && !overlaps_metadata
+                    ? file_backed_mapping_size(mapping, source->file_size) : 0U;
+                slide_error = prepare_shared_region_slide_v1(memory_,
+                    mapping.size, mapping.file_offset, content_slide,
+                    slide_info_address, slide_info_size)
+                    .install(memory_, mapping.address, *address_slide, immutable_file_bytes);
+            }
         }
-        if (diagnostics.enabled())
+        if (diagnostics.enabled()) {
+            diagnostics.slide_time = std::chrono::steady_clock::now() - slide_started;
             diagnostics.record(SharedRegionDiagnosticPhase::ApplySlide,
-                std::chrono::steady_clock::now() - slide_started);
+                diagnostics.slide_time);
+        }
         if (slide_error != 0) {
             rollback(memory_, applied);
             bsd_error(cpu, slide_error);
@@ -1031,6 +937,8 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     // bookkeeping committed. Report it after completing image installation.
     const auto slide_copyout_failed =
         slide_address != 0 && !memory_.write32(slide_address, *address_slide);
+    const auto hle_started = diagnostics.enabled() ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point { };
     for (std::size_t i = 0; i < mappings->size(); ++i) {
         const auto& mapping = (*mappings)[i];
         const auto& source = sources[i];
@@ -1057,20 +965,17 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
                                    source->path.generic_string()))) {
             continue;
         }
-        const auto install_started =
-            diagnostics.enabled() ? std::chrono::steady_clock::now()
-                                  : std::chrono::steady_clock::time_point { };
         static_cast<void>(install_mapped_user_image(cpu, source->path,
             mapping.address + *address_slide, mapping.size,
             source->file_offset,
             shared_cache != nullptr));
-        if (diagnostics.enabled())
-            install_time += std::chrono::steady_clock::now() - install_started;
     }
+    if (diagnostics.enabled())
+        diagnostics.hle_time = std::chrono::steady_clock::now() - hle_started;
     diagnostics.record(
         SharedRegionDiagnosticPhase::ResolveSource, source_resolution_time);
-    diagnostics.record(SharedRegionDiagnosticPhase::Map, map_time);
-    diagnostics.record(SharedRegionDiagnosticPhase::InstallImage, install_time);
+    diagnostics.record(SharedRegionDiagnosticPhase::Map, diagnostics.map_time);
+    diagnostics.record(SharedRegionDiagnosticPhase::InstallImage, diagnostics.hle_time);
     output_.write("[shared-region] map pid=" + std::to_string(process_.pid) +
                   " file=" + descriptor->second.string() +
                   " entries=" + std::to_string(mapping_count) +
