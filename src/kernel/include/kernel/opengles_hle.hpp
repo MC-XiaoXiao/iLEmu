@@ -164,6 +164,7 @@ private:
         std::uint32_t gpu_priority { 1U };
         bool background_rendering { };
         struct FramebufferState {
+            bool created { };
             struct Attachment {
                 std::uint32_t texture { }, target { }, level { }, layer { };
                 std::uint32_t renderbuffer { };
@@ -189,6 +190,7 @@ private:
             std::uint32_t stencil_renderbuffer { };
         };
         struct RenderbufferState {
+            bool created { };
             ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
             std::uint32_t width { };
             std::uint32_t height { };
@@ -258,7 +260,7 @@ private:
         };
         std::array<TextureUnitState, gles_abi::programmable_texture_unit_count>
             texture_units;
-        std::array<std::uint32_t, gles_abi::texture_unit_count>
+        std::array<std::uint32_t, gles_abi::programmable_texture_unit_count>
             bound_samplers { };
         // Zero bindings share a default object across units, never across contexts.
         std::uint32_t default_texture_2d { };
@@ -931,7 +933,10 @@ private:
         bool restore, ProgramCompletion completion);
     void link_program(UserlandHleCall& call);
     void delete_program(UserlandHleCall& call);
-    void erase_host_program(UserlandHleCall& call, std::uint32_t name);
+    void change_program_binding(std::uint32_t& binding, std::uint32_t name,
+        std::vector<std::uint32_t>& retired);
+    void erase_host_programs(UserlandHleCall& call,
+        std::vector<std::uint32_t> names);
     void shader_precision(UserlandHleCall& call);
     void restore_program_for_draw(UserlandHleCall& call, bool indexed);
     std::string program_renderer_error_;

@@ -99,6 +99,7 @@ public:
             std::span<const std::byte> data, BinaryState& saved);
         void restore_values(const BinaryState& saved);
         bool separable { };
+        bool linked_separable { };
         bool binary_retrievable_hint { };
         bool linked { };
         bool native_execution { };

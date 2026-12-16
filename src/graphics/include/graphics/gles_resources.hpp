@@ -147,7 +147,7 @@ public:
         std::uint32_t height, std::uint32_t format, std::uint32_t image_size,
         std::uint32_t pixels, const Buffer* unpack_buffer = nullptr);
     void reset();
-    void inherit_state(const GlesResourceStore& parent);
+    void inherit_state(const GlesResourceStore& parent, AddressSpace& memory);
 
     [[nodiscard]] std::uint32_t generate_sampler();
     [[nodiscard]] Sampler* sampler(std::uint32_t name);
@@ -246,6 +246,8 @@ private:
     std::map<std::uint32_t, Sampler> samplers_;
     std::uint32_t next_sampler_ { 1 };
     std::map<std::uint32_t, Texture> textures_;
+    // Mapping tokens are local to the owning task's VM.
+    AddressSpace* mapping_memory_ { };
     std::map<std::uint32_t, Buffer> buffers_;
     std::set<std::uint32_t> generated_textures_;
     std::set<std::uint32_t> generated_buffers_;

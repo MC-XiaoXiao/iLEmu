@@ -24,6 +24,7 @@ namespace {
     constexpr std::uint32_t gl_renderbuffer_height = 0x8d43;
     constexpr std::uint32_t gl_renderbuffer_internal_format = 0x8d44;
     constexpr std::uint32_t gl_renderbuffer_color_format = 0x8e10;
+    constexpr std::uint32_t gl_framebuffer_incomplete_missing_attachment = 0x8cd7;
     constexpr std::uint32_t gl_framebuffer_attachment_object_type = 0x8cd0;
     constexpr std::uint32_t gl_framebuffer_attachment_object_name = 0x8cd1;
     constexpr std::uint32_t gl_framebuffer_attachment_texture_level = 0x8cd2;
@@ -712,10 +713,9 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
     add("_glGenFramebuffersOES", generate_framebuffers);
     const auto is_framebuffer = [this](UserlandHleCall& call) {
         const auto* context = current_context(call);
-        call.set_return(context != nullptr &&
-                                context->framebuffers.contains(call.argument(0))
-                            ? 1U
-                            : 0U);
+        const auto name = call.argument(0);
+        call.set_return(context && name && context->framebuffers.contains(name) &&
+                        context->framebuffers.at(name).created);
     };
     add("_glIsFramebuffer", is_framebuffer);
     add("_glIsFramebufferOES", is_framebuffer);
@@ -731,7 +731,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
         }
         const auto name = call.argument(1);
         if (name != 0U)
-            context->framebuffers.try_emplace(name);
+            context->framebuffers[name].created = true;
         if (call.argument(0) != gles_abi::read_framebuffer_apple)
             context->bound_framebuffer = name;
         if (call.argument(0) != gles_abi::draw_framebuffer_apple)
@@ -761,6 +761,15 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             return;
         }
         const auto name = context->framebuffer_binding(call.argument(0));
+        const auto& fb = context->framebuffer_state(name);
+        if (!fb.depth_renderbuffer && !fb.stencil_renderbuffer &&
+            !fb.depth_texture.texture && !fb.stencil_texture.texture &&
+            std::ranges::none_of(fb.color_attachments, [](const auto& color) {
+                return color.texture || color.renderbuffer;
+            })) {
+            call.set_return(gl_framebuffer_incomplete_missing_attachment);
+            return;
+        }
         if (!context->matching_samples(name)) {
             call.set_return(gles_abi::framebuffer_incomplete_multisample_apple);
             return;
@@ -877,6 +886,7 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
                 set_gl_error(call, gles_abi::invalid_value);
                 return;
             }
+            context->object_labels.erase({ gles_abi::framebuffer, *name });
             context->framebuffers.erase(*name);
             if (context->bound_framebuffer == *name)
                 context->bound_framebuffer = 0U;
@@ -918,11 +928,10 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
     add("_glGenRenderbuffersOES", generate_renderbuffers);
     const auto is_renderbuffer = [this](UserlandHleCall& call) {
         const auto* context = current_context(call);
-        call.set_return(
-            context != nullptr && context->sharegroup->renderbuffers.contains(
-                                      call.argument(0))
-                ? 1U
-                : 0U);
+        const auto name = call.argument(0);
+        call.set_return(context && name &&
+                        context->sharegroup->renderbuffers.contains(name) &&
+                        context->sharegroup->renderbuffers.at(name).created);
     };
     add("_glIsRenderbuffer", is_renderbuffer);
     add("_glIsRenderbufferOES", is_renderbuffer);
@@ -941,6 +950,8 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
+        if (name)
+            context->sharegroup->renderbuffers.at(name).created = true;
         context->bound_renderbuffer = name;
     };
     add("_glBindRenderbuffer", bind_renderbuffer);
@@ -983,7 +994,8 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
-        if (name != 0U && !context->sharegroup->renderbuffers.contains(name)) {
+        if (name && (!context->sharegroup->renderbuffers.contains(name) ||
+                        !context->sharegroup->renderbuffers.at(name).created)) {
             set_gl_error(call, gles_abi::invalid_operation);
             return;
         }
@@ -1076,22 +1088,29 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
                 context->sharegroup->renderbuffers.find(*name);
             if (renderbuffer == context->sharegroup->renderbuffers.end())
                 continue;
-            for (auto& [framebuffer_name, framebuffer] :
-                context->framebuffers) {
-                static_cast<void>(framebuffer_name);
-                if (framebuffer.depth_renderbuffer == *name)
-                    framebuffer.depth_renderbuffer = 0U;
-                if (framebuffer.stencil_renderbuffer == *name)
-                    framebuffer.stencil_renderbuffer = 0U;
-                for (auto& color : framebuffer.color_attachments)
-                    if (color.renderbuffer == *name)
-                        color = { };
+            // Storage belongs to the sharegroup. No context may retain a
+            // binding to the erased entry or alias a later reuse of its name.
+            for (auto& [id, owner] : contexts_) {
+                static_cast<void>(id);
+                if (owner.sharegroup != context->sharegroup)
+                    continue;
+                if (owner.bound_renderbuffer == *name)
+                    owner.bound_renderbuffer = 0;
+                owner.object_labels.erase({ gles_abi::renderbuffer, *name });
+                for (auto& [fb_name, framebuffer] : owner.framebuffers) {
+                    static_cast<void>(fb_name);
+                    if (framebuffer.depth_renderbuffer == *name)
+                        framebuffer.depth_renderbuffer = 0;
+                    if (framebuffer.stencil_renderbuffer == *name)
+                        framebuffer.stencil_renderbuffer = 0;
+                    for (auto& color : framebuffer.color_attachments)
+                        if (color.renderbuffer == *name)
+                            color = { };
+                }
             }
             if (const auto window = GuestEaglWindow::open(
                     call, renderbuffer->second.native_window))
                 windows.push_back(*window);
-            if (context->bound_renderbuffer == *name)
-                context->bound_renderbuffer = 0U;
             if (renderbuffer->second.color_texture != 0U)
                 resources_.erase_texture(renderbuffer->second.color_texture);
             context->sharegroup->renderbuffers.erase(renderbuffer);

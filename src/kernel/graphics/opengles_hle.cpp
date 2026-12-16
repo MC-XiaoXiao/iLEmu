@@ -453,6 +453,8 @@ void OpenGlesHle::reset()
     resources_.reset();
     programs_.reset();
     pending_program_target_.reset();
+    program_renderer_error_.clear();
+    program_flush_failed_ = false;
     program_limits_.reset();
     program_renderer_.reset();
     renderer_owner_ = allocate_gles_renderer_owner();
@@ -541,9 +543,11 @@ void OpenGlesHle::inherit_state(const OpenGlesHle& parent,
     next_compatibility_surface_ = 0;
     texture_names_ = parent.texture_names_;
     next_texture_name_ = parent.next_texture_name_;
-    resources_.inherit_state(parent.resources_);
+    resources_.inherit_state(parent.resources_, memory);
     programs_ = parent.programs_;
     pending_program_target_.reset();
+    program_renderer_error_.clear();
+    program_flush_failed_ = false;
     program_limits_.reset();
     program_renderer_.reset();
     renderer_owner_ = allocate_gles_renderer_owner();
@@ -554,6 +558,7 @@ void OpenGlesHle::inherit_state(const OpenGlesHle& parent,
     next_surface_ = parent.next_surface_;
     egl_error_ = parent.egl_error_;
     frame_count_ = parent.frame_count_;
+    unsupported_trace_count_ = 0;
 }
 
 void OpenGlesHle::release_renderer_resources()
@@ -659,10 +664,18 @@ bool OpenGlesHle::destroy_context(UserlandHleCall& call, std::uint32_t handle)
              context.default_texture_array })
         if (image)
             resources_.erase_texture(image);
-    const auto program = context.current_program;
+    std::vector<std::uint32_t> retired;
+    change_program_binding(found->second.current_program, 0, retired);
+    for (auto& [id, pipeline] : found->second.program_pipelines) {
+        static_cast<void>(id);
+        if (!pipeline)
+            continue;
+        change_program_binding(pipeline->vertex_program, 0, retired);
+        change_program_binding(pipeline->fragment_program, 0, retired);
+        change_program_binding(pipeline->active_program, 0, retired);
+    }
     contexts_.erase(found);
-    if (programs_.unbind(program))
-        erase_host_program(call, program);
+    erase_host_programs(call, std::move(retired));
     return true;
 }
 
@@ -1592,10 +1605,9 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             program_draw->textures[3 * units + unit] =
                 bindings.bound_texture_array ? bindings.bound_texture_array
                                              : context->default_texture_array;
-            if (unit < context->bound_samplers.size())
-                if (const auto* sampler =
-                        resources_.sampler(context->bound_samplers[unit]))
-                    program_draw->samplers[unit] = *sampler;
+            if (const auto* sampler =
+                    resources_.sampler(context->bound_samplers[unit]))
+                program_draw->samplers[unit] = *sampler;
         }
         for (const auto& block : program->uniform_blocks) {
             if (block.binding >= context->uniform_buffers.size() ||
@@ -4580,11 +4592,12 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
     add("_glGenBuffers", generate_names);
     add("_glIsTexture", [this](UserlandHleCall& call) {
         const auto found = texture_names_.find(call.argument(0));
-        call.set_return(found != texture_names_.end() &&
+        call.set_return(current_context(call) && found != texture_names_.end() &&
                         resources_.has_texture(found->second));
     });
     add("_glIsBuffer", [this](UserlandHleCall& call) {
-        call.set_return(resources_.has_buffer(call.argument(0)) ? 1U : 0U);
+        call.set_return(current_context(call) &&
+                        resources_.has_buffer(call.argument(0)));
     });
 
     state("_glBindTexture", setter(&OpenGlesHle::set_bind_texture));

@@ -73,6 +73,7 @@ void OpenGlesHle::delete_names(UserlandHleCall& call)
             resources_.erase_buffer(call.memory(), *name);
             for (auto& [context_name, context] : contexts_) {
                 static_cast<void>(context_name);
+                context.object_labels.erase({ 0x9151U, *name });
                 std::erase_if(
                     context.additional_buffers, [&](const auto& binding) {
                         return binding.second == *name;
@@ -128,6 +129,10 @@ void OpenGlesHle::delete_names(UserlandHleCall& call)
         }
         if (const auto found = texture_names_.find(*name);
             found != texture_names_.end()) {
+            for (auto& [id, context] : contexts_) {
+                static_cast<void>(id);
+                context.object_labels.erase({ 0x1702U, *name });
+            }
             commit_texture_deletion(
                 std::span { &found->second, std::size_t { 1 } });
             texture_names_.erase(found);

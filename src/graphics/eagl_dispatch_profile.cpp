@@ -73,6 +73,15 @@ std::optional<std::uint32_t> EaglContextFirstArm32Profile::dispatch_slot(
         if (wide && offset + 4U > code.size())
             return std::nullopt;
         const auto second = wide ? halfword(offset + 2U) : 0U;
+        // Follow the non-null context path. Some wrappers use ITT EQ to
+        // return zero in r0, which still holds the private context on the
+        // path that reaches the dispatch load.
+        if (private_context[0] && first == 0xbf04U &&
+            offset + 6U <= code.size() && halfword(offset + 2U) == 0x2000U &&
+            halfword(offset + 4U) == 0x4770U) {
+            offset += 6U;
+            continue;
+        }
         std::optional<std::uint32_t> base;
         std::uint32_t destination { };
         std::uint32_t immediate { };

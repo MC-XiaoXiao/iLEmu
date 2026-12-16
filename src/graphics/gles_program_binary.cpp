@@ -9,7 +9,7 @@
 
 namespace ilemu {
 namespace {
-    // ILE3 version 1 uses little-endian words, length-prefixed strings and
+    // ILE3 uses little-endian words, length-prefixed strings and
     // a trailing FNV-1a checksum. No driver handles or host layout are stored.
     std::uint32_t checksum(std::span<const std::byte> bytes)
     {
@@ -64,8 +64,11 @@ std::vector<std::byte> GlesProgramState::Program::binary() const
         data.insert(data.end(), bytes.begin(), bytes.end());
     };
     word(gles_abi::program_binary_format);
-    word(1);
-    word(1U | (separable ? 2U : 0U));
+    // Preserve the original encoding for programs without feedback.
+    const bool feedback = !feedback_varyings.empty() ||
+                          feedback_mode != gles_abi::interleaved_attribs;
+    word(feedback ? 2U : 1U);
+    word(1U | (linked_separable ? 2U : 0U));
     string(vertex_source);
     string(fragment_source);
     word(static_cast<std::uint32_t>(attributes.size()));
@@ -91,6 +94,12 @@ std::vector<std::byte> GlesProgramState::Program::binary() const
         for (auto component : value.unsigned_values)
             word(component);
     }
+    if (feedback) {
+        word(feedback_mode);
+        word(static_cast<std::uint32_t>(feedback_varyings.size()));
+        for (const auto& varying : feedback_varyings)
+            string(varying.name);
+    }
     word(checksum(data));
     return data;
 }
@@ -102,13 +111,16 @@ bool GlesProgramState::Program::load_binary(
         checksum(data.first(data.size() - 4)) != Reader { data.last(4) }.word())
         return false;
     Reader in { data.first(data.size() - 4) };
-    if (in.word() != gles_abi::program_binary_format || in.word() != 1)
+    if (in.word() != gles_abi::program_binary_format)
+        return false;
+    const auto version = in.word();
+    if (version != 1 && version != 2)
         return false;
     const auto flags = in.word();
     if (flags != 1 && flags != 3)
         return false;
     Program candidate;
-    candidate.separable = (flags & 2) != 0;
+    candidate.linked_separable = candidate.separable = (flags & 2) != 0;
     candidate.vertex_source = in.string();
     candidate.fragment_source = in.string();
     if ((candidate.vertex_source.empty() &&
@@ -149,6 +161,18 @@ bool GlesProgramState::Program::load_binary(
         it->second.type = type;
         for (auto i = 0U; i < size; ++i)
             it->second.words.push_back(in.word());
+    }
+    if (version == 2) {
+        const auto mode = in.word();
+        const auto size = in.word();
+        if ((mode != gles_abi::interleaved_attribs &&
+                mode != gles_abi::separate_attribs) ||
+            size > (mode == gles_abi::separate_attribs
+                        ? gles_abi::feedback_bindings : 64U))
+            return false;
+        candidate.pending_feedback_mode = mode;
+        for (auto i = 0U; i < size; ++i)
+            candidate.pending_feedback_varyings.push_back(in.string());
     }
     if (!in.valid || !in.data.empty())
         return false;

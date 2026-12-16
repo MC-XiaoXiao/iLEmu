@@ -854,6 +854,14 @@ std::uint64_t GlesResourceStore::allocate_texture_revision()
 
 void GlesResourceStore::reset()
 {
+    if (mapping_memory_) {
+        for (const auto& [name, buffer] : buffers_) {
+            static_cast<void>(name);
+            if (buffer.mapping_lease)
+                mapping_memory_->unmap_mapping_lease(buffer.mapping_lease);
+        }
+        mapping_memory_ = nullptr;
+    }
     samplers_.clear();
     next_sampler_ = 1;
     textures_.clear();
@@ -865,12 +873,29 @@ void GlesResourceStore::reset()
     next_texture_revision_ = 1;
 }
 
-void GlesResourceStore::inherit_state(const GlesResourceStore& parent)
+void GlesResourceStore::inherit_state(
+    const GlesResourceStore& parent, AddressSpace& memory)
 {
+    reset();
     samplers_ = parent.samplers_;
     next_sampler_ = parent.next_sampler_;
     textures_ = parent.textures_;
     buffers_ = parent.buffers_;
+    // AddressSpace::clone copies the lease table along with the COW pages.
+    // Only the child's copy of a live mapping may be unmapped by this store.
+    for (auto& [name, buffer] : buffers_) {
+        static_cast<void>(name);
+        if (!buffer.mapping_lease)
+            continue;
+        if (parent.mapping_memory_ != &memory &&
+            memory.read_mapping_lease(buffer.mapping_lease, 0, { })) {
+            mapping_memory_ = &memory;
+        } else {
+            buffer.mapping_lease = 0;
+            buffer.mapped_address = buffer.mapped_offset = 0;
+            buffer.mapped_length = buffer.mapped_access = 0;
+        }
+    }
     generated_textures_ = parent.generated_textures_;
     generated_buffers_ = parent.generated_buffers_;
     next_texture_ = parent.next_texture_;
@@ -1904,6 +1929,7 @@ bool GlesResourceStore::map_buffer(AddressSpace& memory, std::uint32_t name,
     buffer.mapped_offset = offset;
     buffer.mapped_length = length;
     buffer.mapped_access = access;
+    mapping_memory_ = &memory;
     buffer.mapping_lease = lease;
     return true;
 }

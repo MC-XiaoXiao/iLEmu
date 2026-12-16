@@ -447,7 +447,6 @@ void OpenGlesHle::register_es3_core(UserlandHleRegistry& registry)
             const bool get =
                 call.symbol() == "_glGetFramebufferParameteriAPPLE";
             const auto target = call.argument(0), address = call.argument(2);
-            const bool writable = get && address && call.write32(address, 0U);
             if (!framebuffer_target(target) || call.argument(1) != 0x8a79U)
                 return set_gl_error(call, gl::invalid_enum);
             auto& context = *current_context(call);
@@ -455,7 +454,7 @@ void OpenGlesHle::register_es3_core(UserlandHleRegistry& registry)
                 context.framebuffer_state(context.framebuffer_binding(target))
                     .apple_parameter;
             if (get) {
-                if (!writable || !call.write32(address, value))
+                if (!address || !call.write32(address, value))
                     set_gl_error(call, gl::invalid_value);
                 return;
             }

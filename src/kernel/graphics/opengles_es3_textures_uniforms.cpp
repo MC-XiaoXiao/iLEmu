@@ -228,17 +228,21 @@ void OpenGlesHle::register_es3_textures_uniforms(UserlandHleRegistry& registry)
         for (auto symbol : symbols)
             registry.register_function("/OpenGLES.framework/OpenGLES", symbol,
                 [this, handler](UserlandHleCall& call) {
-                    if (!current_context(call)) {
+                    const auto failure = [&] {
                         if (call.symbol() == "_glIsSampler")
                             call.set_return(0);
                         if (call.symbol() == "_glGetUniformBlockIndex" ||
                             call.symbol() == "_glGetFragDataLocation")
                             call.set_return(UINT32_MAX);
+                    };
+                    if (!current_context(call)) {
+                        failure();
                         return set_gl_error(call, gl::invalid_operation);
                     }
                     try {
                         handler(call);
                     } catch (const std::bad_alloc&) {
+                        failure();
                         set_gl_error(call, gl::out_of_memory);
                     }
                 });
@@ -354,8 +358,10 @@ void OpenGlesHle::register_es3_textures_uniforms(UserlandHleRegistry& registry)
                 resources_.erase_sampler(name);
                 for (auto& [id, context] : contexts_) {
                     static_cast<void>(id);
-                    if (context.sharegroup == group)
+                    if (context.sharegroup == group) {
                         std::ranges::replace(context.bound_samplers, name, 0U);
+                        context.object_labels.erase({ 0x82e6U, name });
+                    }
                 }
             }
         }

@@ -337,13 +337,38 @@ void OpenGlesHle::delete_program(UserlandHleCall& call)
                                       : gles_abi::invalid_value);
     programs_.delete_program(name);
     if (!programs_.is_program(name))
-        erase_host_program(call, name);
+        erase_host_programs(call, { name });
 }
 
-void OpenGlesHle::erase_host_program(UserlandHleCall& call, std::uint32_t name)
+void OpenGlesHle::change_program_binding(std::uint32_t& binding,
+    std::uint32_t name, std::vector<std::uint32_t>& retired)
 {
-    if (!program_renderer_ || !program_renderer_->contains(name))
+    if (binding == name)
         return;
+    if (name)
+        ++programs_.program(name)->bindings;
+    const auto previous = std::exchange(binding, name);
+    if (programs_.unbind(previous))
+        retired.push_back(previous);
+}
+
+// Deleting a pipeline or context can release several last references. Only
+// park one erase at a time, keeping the remaining names in the continuation.
+void OpenGlesHle::erase_host_programs(
+    UserlandHleCall& call, std::vector<std::uint32_t> names)
+{
+    while (!names.empty()) {
+        for (auto& [id, context] : contexts_) {
+            static_cast<void>(id);
+            context.object_labels.erase({ 0x8b40U, names.back() });
+        }
+        if (program_renderer_ && program_renderer_->contains(names.back()))
+            break;
+        names.pop_back();
+    }
+    if (names.empty())
+        return;
+    const auto name = names.back();
     const auto lease = program_wait(call);
     std::shared_ptr<GlesValueResult<GlesProgramWorker::ErasedProgram>> result;
     try {
@@ -360,8 +385,8 @@ void OpenGlesHle::erase_host_program(UserlandHleCall& call, std::uint32_t name)
                 return gles_host_work_capacity(
                     sizeof(GlesProgramWorker::ErasedProgram));
             },
-            [this, name](UserlandHleCall& resumed) {
-                erase_host_program(resumed, name);
+            [this, names = std::move(names)](UserlandHleCall& resumed) mutable {
+                erase_host_programs(resumed, std::move(names));
             });
         return;
     }
@@ -371,10 +396,13 @@ void OpenGlesHle::erase_host_program(UserlandHleCall& call, std::uint32_t name)
             program_renderer_->record_program(
                 name, result->completion->succeeded() && result->value.present);
     };
-    park_program_job(call, lease, [this, result](UserlandHleCall& resumed) {
-        if (!result->completion->succeeded() || !result->value.erased)
-            set_gl_error(resumed, gles_abi::invalid_operation);
-    });
+    names.pop_back();
+    park_program_job(call, lease,
+        [this, result, names = std::move(names)](UserlandHleCall& resumed) mutable {
+            if (!result->completion->succeeded() || !result->value.erased)
+                set_gl_error(resumed, gles_abi::invalid_operation);
+            erase_host_programs(resumed, std::move(names));
+        });
 }
 
 void OpenGlesHle::shader_precision(UserlandHleCall& call)

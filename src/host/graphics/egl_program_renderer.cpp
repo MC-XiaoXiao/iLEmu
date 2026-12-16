@@ -181,6 +181,31 @@ namespace {
             EglFramebufferFetch fetch;
             std::unique_ptr<EglProgramTarget> shared_target;
         };
+        // Indexed bindings survive both glUseProgram and framebuffer changes.
+        // Unwind even partially installed draws before releasing the context.
+        struct DrawBindings {
+            const Es3Functions& api;
+            const GlesProgramDraw& draw;
+            GLuint attribute_count;
+
+            ~DrawBindings()
+            {
+                if (api.BindSampler)
+                    for (GLuint i = 0; i < draw.samplers.size(); ++i)
+                        if (draw.samplers[i])
+                            api.BindSampler(i, 0);
+                if (api.BindBufferBase)
+                    for (const auto& block : draw.uniform_buffers)
+                        if (block.binding < gles_abi::uniform_bindings)
+                            api.BindBufferBase(GL_UNIFORM_BUFFER, block.binding, 0);
+                if (api.VertexAttribDivisor)
+                    for (const auto& attribute : draw.attributes)
+                        if (attribute.divisor && attribute.location < attribute_count)
+                            api.VertexAttribDivisor(attribute.location, 0);
+                glActiveTexture(GL_TEXTURE0);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            }
+        };
         // The cached primary image always occupies slot zero between draws.
         // Restore it even on a failed upload or draw.
         struct DrawBuffers {
@@ -353,6 +378,9 @@ namespace {
                         std::string::npos) {
                     texture_format_ = GL_BGRA_EXT;
                 }
+                // Guest row lengths, skips and PBO offsets are resolved in
+                // the frontend. This private context only sees tight rows.
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
                 glGenBuffers(1, &attribute_buffer_);
                 glGenBuffers(1, &index_buffer_);
@@ -620,6 +648,7 @@ namespace {
             while (glGetError() != GL_NO_ERROR) { }
             if (frame.pixels.empty() && !input && !targets_.contains(key))
                 return false;
+            DrawBindings bindings { es3_, draw, attribute_count_ };
             auto& target = targets_[key];
             target.inverted_vertical = state.render_target_inverted_vertical;
             target.last_used = ++use_sequence_;
@@ -873,11 +902,8 @@ namespace {
             glBufferData(GL_ARRAY_BUFFER,
                 static_cast<GLsizeiptr>(attributes_.size()), attributes_.data(),
                 GL_STREAM_DRAW);
-            for (GLuint index = 0; index < attribute_count_; ++index) {
+            for (GLuint index = 0; index < attribute_count_; ++index)
                 glDisableVertexAttribArray(index);
-                if (es3_.VertexAttribDivisor)
-                    es3_.VertexAttribDivisor(index, 0);
-            }
             const bool wide = !draw.indices_u32.empty();
             if (wide && !uint_indices_)
                 return false;
@@ -1028,8 +1054,10 @@ namespace {
             if (target.shared_target)
                 return target.shared_target->publish(frame);
             glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
-            return read_pixels(
+            const bool success = read_pixels(
                 frame, target.inverted_vertical, target.native_argb_readback);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return success;
         }
         std::string_view name() const override { return name_; }
         void use_dedicated_thread() override { dedicated_thread_ = true; }
@@ -1195,11 +1223,8 @@ namespace {
                 GL_TEXTURE_3D, GL_TEXTURE_2D_ARRAY };
             constexpr auto units = gles_abi::programmable_texture_unit_count;
             for (GLuint i = 0; i < draw.samplers.size(); ++i) {
-                if (!draw.samplers[i]) {
-                    if (samplers_[i])
-                        es3_.BindSampler(i, 0);
+                if (!draw.samplers[i])
                     continue;
-                }
                 if (!es3_.GenSamplers || !es3_.BindSampler ||
                     !es3_.DeleteSamplers || !es3_.SamplerParameteri ||
                     !es3_.SamplerParameterf)
@@ -1671,7 +1696,7 @@ namespace {
         EGLSurface surface_ { EGL_NO_SURFACE };
         GLuint attribute_buffer_ { };
         GLuint index_buffer_ { };
-        std::array<GLuint, gles_abi::texture_unit_count> samplers_ { };
+        std::array<GLuint, gles_abi::programmable_texture_unit_count> samplers_ { };
         std::array<GLuint, gles_abi::uniform_bindings> uniform_buffers_ { };
         GLenum texture_format_ { GL_RGBA };
         Es3Functions es3_;

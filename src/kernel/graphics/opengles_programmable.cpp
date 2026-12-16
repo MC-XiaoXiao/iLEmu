@@ -507,10 +507,12 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         shader->compile();
     });
     add("_glIsShader", [this](UserlandHleCall& call) {
-        call.set_return(programs_.is_shader(call.argument(0)) ? 1U : 0U);
+        call.set_return(current_context(call) &&
+                        programs_.is_shader(call.argument(0)));
     });
     add("_glIsProgram", [this](UserlandHleCall& call) {
-        call.set_return(programs_.is_program(call.argument(0)) ? 1U : 0U);
+        call.set_return(current_context(call) &&
+                        programs_.is_program(call.argument(0)));
     });
     add("_glDeleteShader", [this](UserlandHleCall& call) {
         if (call.argument(0) != 0U &&
@@ -553,14 +555,9 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
                    (name != 0U && (program == nullptr || !program->linked))) {
             set_gl_error(call, gles_abi::invalid_operation);
         } else {
-            const auto previous = context->current_program;
-            if (name == previous)
-                return;
-            context->current_program = name;
-            if (program)
-                ++program->bindings;
-            if (programs_.unbind(previous))
-                erase_host_program(call, previous);
+            std::vector<std::uint32_t> retired;
+            change_program_binding(context->current_program, name, retired);
+            erase_host_programs(call, std::move(retired));
         }
     });
     add("_glDeleteProgram",

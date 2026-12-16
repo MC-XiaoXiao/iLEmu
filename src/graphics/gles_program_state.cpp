@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <limits>
 #include <utility>
 
@@ -143,6 +144,7 @@ bool GlesProgramState::link(std::uint32_t program_name)
         return false;
     program_value->info_log.clear();
     program_value->validated = false;
+    program_value->linked_separable = program_value->separable;
     program_value->vertex_source.clear();
     program_value->fragment_source.clear();
     program_value->active_uniforms.clear();
@@ -188,19 +190,63 @@ void GlesProgramState::reflect_sources(std::uint32_t name)
     object.feedback_varyings.clear();
     object.feedback_mode = object.pending_feedback_mode;
     const auto outputs = std::move(object.interface_profile.vertex_outputs);
+    auto remaining = 64U; // MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS
+    const auto fail_feedback = [&] {
+        object.linked = false;
+        object.info_log = "Invalid transform feedback varying list";
+        object.feedback_varyings.clear();
+        refresh_draw_attributes(name);
+    };
     for (const auto& varying_name : object.pending_feedback_varyings) {
         const auto bracket = varying_name.find('[');
         const auto base = std::string_view { varying_name }.substr(0, bracket);
         const auto output =
             std::ranges::find(outputs, base, &ActiveVariable::name);
-        ActiveVariable varying { varying_name, 0x8b52U, 1U }; // FLOAT_VEC4
+        ActiveVariable varying { varying_name, 0x8b52U, 1U }; // gl_Position
         if (output != outputs.end()) {
             varying.type = output->type;
-            if (bracket == std::string::npos)
+            if (bracket == std::string::npos) {
                 varying.size = output->size;
+            } else {
+                if (!varying_name.ends_with(']'))
+                    return fail_feedback();
+                const auto* end = varying_name.data() + varying_name.size() - 1;
+                std::uint32_t index { };
+                const auto parsed = std::from_chars(
+                    varying_name.data() + bracket + 1U, end, index);
+                if (parsed.ec != std::errc { } || parsed.ptr != end ||
+                    index >= output->size)
+                    return fail_feedback();
+            }
         } else if (varying_name == "gl_PointSize") {
             varying.type = gles_abi::float_type;
+        } else if (varying_name != "gl_Position") {
+            return fail_feedback();
         }
+        for (const auto& previous : object.feedback_varyings) {
+            const auto pos = previous.name.find('[');
+            if (std::string_view { previous.name }.substr(0, pos) == base &&
+                (pos == std::string::npos || bracket == std::string::npos ||
+                    previous.name == varying_name))
+                return fail_feedback();
+        }
+        const auto type = varying.type;
+        auto components = 1U;
+        if (type >= 0x8b50U && type <= 0x8b55U)
+            components = 2U + (type - 0x8b50U) % 3U;
+        else if (type >= 0x8dc6U && type <= 0x8dc8U)
+            components = 2U + type - 0x8dc6U;
+        else if (type >= 0x8b5aU && type <= 0x8b5cU)
+            components = (type - 0x8b58U) * (type - 0x8b58U);
+        else if (type >= 0x8b65U && type <= 0x8b6aU) {
+            constexpr std::uint32_t sizes[] { 6, 8, 6, 12, 8, 12 };
+            components = sizes[type - 0x8b65U];
+        }
+        if (object.feedback_mode == gles_abi::separate_attribs)
+            remaining = 4U;
+        if (varying.size > remaining / components)
+            return fail_feedback();
+        remaining -= varying.size * components;
         object.feedback_varyings.push_back(std::move(varying));
     }
     object.fragment_locations.clear();

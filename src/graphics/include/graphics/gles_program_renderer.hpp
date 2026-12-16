@@ -61,7 +61,7 @@ struct GlesProgramDraw : GlesFragmentState {
     };
     std::vector<UniformBuffer> uniform_buffers;
     std::array<std::optional<GlesResourceStore::Sampler>,
-        gles_abi::texture_unit_count>
+        gles_abi::programmable_texture_unit_count>
         samplers;
     // One bank each for 2D, cube, 3D and 2D array bindings.
     std::array<std::uint32_t, 4 * gles_abi::programmable_texture_unit_count>

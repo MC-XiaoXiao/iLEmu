@@ -15,26 +15,6 @@ namespace {
     constexpr std::size_t debug_string_limit = 1024;
     constexpr std::size_t debug_group_limit = 64;
 
-    bool label_type(std::uint32_t type)
-    {
-        switch (type) {
-        case 0x9151U: // BUFFER_OBJECT_EXT
-        case 0x8b48U: // SHADER_OBJECT_EXT
-        case 0x8b40U: // PROGRAM_OBJECT_EXT
-        case 0x9154U: // VERTEX_ARRAY_OBJECT_EXT
-        case 0x9153U: // QUERY_OBJECT_EXT
-        case pipeline_object:
-        case 0x1702U: // TEXTURE
-        case 0x8d40U: // FRAMEBUFFER
-        case 0x8d41U: // RENDERBUFFER
-        case 0x82e6U: // SAMPLER
-        case 0x8e22U: // TRANSFORM_FEEDBACK
-            return true;
-        default:
-            return false;
-        }
-    }
-
     std::optional<std::string> debug_string(
         AddressSpace& memory, std::uint32_t address, std::uint32_t length)
     {
@@ -101,16 +81,16 @@ namespace {
         stage->compile();
         std::uint32_t name = 0;
         try {
+            // A compilation failure still returns a queryable program.
+            name = programs.create_program();
+            auto& program = *programs.program(name);
+            program.separable = true;
             if (stage->compiled) {
-                name = programs.create_program();
-                programs.program(name)->separable = true;
-                const bool linked =
-                    programs.attach_shader(name, shader) && programs.link(name);
+                if (!programs.attach_shader(name, shader) || !programs.link(name))
+                    program.info_log = "Could not link separable shader";
                 static_cast<void>(programs.detach_shader(name, shader));
-                if (!linked) {
-                    programs.delete_program(name);
-                    name = 0;
-                }
+            } else {
+                program.info_log = "Could not compile separable shader";
             }
         } catch (...) {
             programs.delete_program(name);
@@ -147,6 +127,8 @@ void OpenGlesHle::register_ext_sso_debug(UserlandHleRegistry& registry)
             return set_gl_error(call, programs_.is_shader(call.argument(0))
                                           ? gl::invalid_operation
                                           : gl::invalid_value);
+        if (call.argument(2) > 1U)
+            return set_gl_error(call, gl::invalid_value);
         const bool enabled = call.argument(2) != 0;
         switch (call.argument(1)) {
         case gl::program_binary_retrievable_hint:
@@ -172,6 +154,7 @@ void OpenGlesHle::register_ext_sso_debug(UserlandHleRegistry& registry)
             if (count > UINT32_MAX / 4U || !address ||
                 !call.memory().accessible(address, count * 4U, access))
                 return set_gl_error(call, gl::invalid_value);
+            std::vector<std::uint32_t> retired;
             auto& pipelines = context.program_pipelines;
             for (std::uint32_t i = 0; i < count; ++i) {
                 const auto slot = address + i * 4U;
@@ -189,24 +172,34 @@ void OpenGlesHle::register_ext_sso_debug(UserlandHleRegistry& registry)
                     const auto name = call.memory().read32(slot);
                     if (!name)
                         return set_gl_error(call, gl::invalid_value);
-                    if (!pipelines.erase(*name))
+                    const auto it = pipelines.find(*name);
+                    if (it == pipelines.end())
                         continue;
+                    if (auto& pipeline = it->second) {
+                        change_program_binding(pipeline->vertex_program, 0, retired);
+                        change_program_binding(pipeline->fragment_program, 0, retired);
+                        change_program_binding(pipeline->active_program, 0, retired);
+                    }
+                    pipelines.erase(it);
                     if (context.bound_program_pipeline == *name)
                         context.bound_program_pipeline = 0;
                     context.object_labels.erase({ pipeline_object, *name });
                 }
             }
+            erase_host_programs(call, std::move(retired));
         };
     };
     add("_glGenProgramPipelinesEXT", pipeline_names(true));
     add("_glDeleteProgramPipelinesEXT", pipeline_names(false));
     add("_glBindProgramPipelineEXT",
-        [](UserlandHleCall& call, ContextState& context) {
+        [this](UserlandHleCall& call, ContextState& context) {
             const auto name = call.argument(0);
             if (name) {
-                auto& pipeline = context.program_pipelines[name];
-                if (!pipeline)
-                    pipeline.emplace();
+                const auto it = context.program_pipelines.find(name);
+                if (it == context.program_pipelines.end())
+                    return set_gl_error(call, gl::invalid_operation);
+                if (!it->second)
+                    it->second.emplace();
             }
             context.bound_program_pipeline = name;
         });
@@ -220,14 +213,20 @@ void OpenGlesHle::register_ext_sso_debug(UserlandHleRegistry& registry)
     const auto with_pipeline = [this](auto handler) {
         return [this, handler](UserlandHleCall& call, ContextState& context) {
             const auto it = context.program_pipelines.find(call.argument(0));
-            if (it == context.program_pipelines.end() || !it->second)
+            if (it == context.program_pipelines.end())
                 return set_gl_error(call, gl::invalid_operation);
+            if (!it->second) {
+                if (call.symbol() != "_glUseProgramStagesEXT" &&
+                    call.symbol() != "_glActiveShaderProgramEXT")
+                    return set_gl_error(call, gl::invalid_operation);
+                it->second.emplace();
+            }
             handler(call, *it->second);
         };
     };
     const auto separable = [this](std::uint32_t name) {
         const auto* program = programs_.program(name);
-        return !name || (program && program->linked && program->separable);
+        return !name || (program && program->linked && program->linked_separable);
     };
     add("_glUseProgramStagesEXT",
         with_pipeline([this, separable](
@@ -237,10 +236,15 @@ void OpenGlesHle::register_ext_sso_debug(UserlandHleRegistry& registry)
                 return set_gl_error(call, gl::invalid_value);
             if (!separable(name))
                 return set_gl_error(call, gl::invalid_operation);
+            const auto* program = programs_.program(name);
+            std::vector<std::uint32_t> retired;
             if (stages & vertex_bit)
-                pipeline.vertex_program = name;
+                change_program_binding(pipeline.vertex_program,
+                    program && !program->vertex_source.empty() ? name : 0U, retired);
             if (stages & fragment_bit)
-                pipeline.fragment_program = name;
+                change_program_binding(pipeline.fragment_program,
+                    program && !program->fragment_source.empty() ? name : 0U, retired);
+            erase_host_programs(call, std::move(retired));
         }));
     add("_glActiveShaderProgramEXT",
         with_pipeline([this](UserlandHleCall& call, Pipeline& pipeline) {
@@ -248,7 +252,9 @@ void OpenGlesHle::register_ext_sso_debug(UserlandHleRegistry& registry)
             const auto* program = programs_.program(name);
             if (name && (!program || !program->linked))
                 return set_gl_error(call, gl::invalid_operation);
-            pipeline.active_program = name;
+            std::vector<std::uint32_t> retired;
+            change_program_binding(pipeline.active_program, name, retired);
+            erase_host_programs(call, std::move(retired));
         }));
     add("_glValidateProgramPipelineEXT",
         with_pipeline([separable](UserlandHleCall&, Pipeline& pipeline) {
@@ -362,10 +368,43 @@ void OpenGlesHle::register_ext_sso_debug(UserlandHleRegistry& registry)
         return [this, get](UserlandHleCall& call, ContextState& context) {
             const auto type = call.argument(0), object = call.argument(1);
             const auto size = call.argument(2);
-            if (!label_type(type))
+            const auto exists = [&]() -> std::optional<bool> {
+                switch (type) {
+                case 0x9151U: return resources_.has_buffer(object);
+                case 0x8b48U: return programs_.is_shader(object);
+                case 0x8b40U: return programs_.is_program(object);
+                case 0x9154U:
+                    return context.vertex_array_objects.contains(object) &&
+                           context.vertex_array_objects.at(object).has_value();
+                case 0x9153U:
+                    return context.queries.contains(object) &&
+                           context.queries.at(object).target != 0;
+                case pipeline_object:
+                    return context.program_pipelines.contains(object) &&
+                           context.program_pipelines.at(object).has_value();
+                case 0x1702U:
+                    return texture_names_.contains(object) &&
+                           resources_.has_texture(texture_names_.at(object));
+                case gl::framebuffer:
+                    return context.framebuffers.contains(object) &&
+                           context.framebuffers.at(object).created;
+                case gl::renderbuffer:
+                    return context.sharegroup->renderbuffers.contains(object) &&
+                           context.sharegroup->renderbuffers.at(object).created;
+                case 0x82e6U:
+                    return context.sharegroup->samplers.contains(object);
+                case gl::transform_feedback:
+                    return context.feedback_objects.contains(object) &&
+                           context.feedback_objects.at(object).has_value();
+                default: return std::nullopt;
+                }
+            }();
+            if (!exists)
                 return set_gl_error(call, gl::invalid_enum);
-            if (!object || static_cast<std::int32_t>(size) < 0)
+            if (static_cast<std::int32_t>(size) < 0)
                 return set_gl_error(call, gl::invalid_value);
+            if (!object || !*exists)
+                return set_gl_error(call, gl::invalid_operation);
             const auto key = std::pair { type, object };
             auto& labels = context.object_labels;
             if (!get) {

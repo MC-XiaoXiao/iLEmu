@@ -62,9 +62,13 @@ void OpenGlesHle::record_draw_queries(ContextState& context, std::uint32_t mode,
     std::uint32_t count, std::uint32_t instance_count)
 {
     for (const auto& [target, id] : context.active_queries) {
+        if (!id) // Deleted while active. EndQuery still closes this target.
+            continue;
         auto& result = context.queries.at(id).result;
         if (target == samples || target == conservative_samples) {
-            if (!context.enabled_capabilities.contains(gl::rasterizer_discard))
+            if (!context.enabled_capabilities.contains(gl::rasterizer_discard) &&
+                (!context.enabled_capabilities.contains(gl::scissor_test) ||
+                    (context.scissor_box[2] && context.scissor_box[3])))
                 result = 1;
         } else if (target == primitives_written &&
                    context.feedback().capturing()) {
@@ -92,7 +96,7 @@ bool OpenGlesHle::poll_gpu(std::uint64_t sequence)
 {
     if (gpu_.signaled(sequence))
         return true;
-    if (gpu_.completion || pending_program_target_)
+    if ((gpu_.completion && sequence <= gpu_.polling) || pending_program_target_)
         return false;
     const auto result = enqueue_gles_host_work(
         0, [renderer = renderer_, lifetime = renderer_lifetime_,
@@ -295,18 +299,20 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
                        mode = call.argument(3);
             if (mode != gl::interleaved_attribs && mode != gl::separate_attribs)
                 return set_gl_error(call, gl::invalid_enum);
-            if (count > gl::feedback_bindings ||
+            if ((mode == gl::separate_attribs && count > gl::feedback_bindings) ||
+                count > gl::maximum_shader_source_bytes ||
                 !valid_names(call, count, names, MemoryPermission::Read))
                 return set_gl_error(call, gl::invalid_value);
             std::vector<std::string> pending;
+            auto remaining = gl::maximum_shader_source_bytes;
             for (std::uint32_t i = 0; i < count; ++i) {
                 const auto address = call.memory().read32(names + 4U * i);
                 if (!address || !*address)
                     return set_gl_error(call, gl::invalid_value);
-                auto name = call.memory().read_c_string(
-                    *address, gl::maximum_shader_source_bytes);
-                if (!name)
+                auto name = call.memory().read_c_string(*address, remaining);
+                if (!name || name->size() >= remaining)
                     return set_gl_error(call, gl::invalid_value);
+                remaining -= name->size() + 1U;
                 pending.push_back(std::move(*name));
             }
             program->pending_feedback_varyings = std::move(pending);
@@ -328,7 +334,7 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
             const auto current = context.active_queries.find(it->second.target);
             if (current != context.active_queries.end() &&
                 current->second == id)
-                context.active_queries.erase(current);
+                current->second = 0;
             context.queries.erase(it);
             context.object_labels.erase({ 0x9153U, id });
         }));
@@ -345,6 +351,10 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
             const auto it = context.queries.find(id);
             if (it == context.queries.end() ||
                 context.active_queries.contains(target) ||
+                (target == samples &&
+                    context.active_queries.contains(conservative_samples)) ||
+                (target == conservative_samples &&
+                    context.active_queries.contains(samples)) ||
                 (it->second.target && it->second.target != target))
                 return set_gl_error(call, gl::invalid_operation);
             context.active_queries.emplace(target, id);
@@ -358,6 +368,10 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
         const auto it = context.active_queries.find(call.argument(0));
         if (it == context.active_queries.end())
             return set_gl_error(call, gl::invalid_operation);
+        if (!it->second) {
+            context.active_queries.erase(it);
+            return;
+        }
         auto& query = context.queries.at(it->second);
         query.sequence = gpu_.submitted;
         if (query.target == time_elapsed)
@@ -401,7 +415,13 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
             const auto pname = call.argument(1), output = call.argument(2);
             if (pname != 0x8866U && pname != 0x8867U)
                 return set_gl_error(call, gl::invalid_enum);
-            auto value = pname == 0x8867U ? 1U : it->second.result;
+            if (pname == 0x8867U) { // QUERY_RESULT_AVAILABLE
+                if (!output || !call.memory().write32(
+                                   output, poll_gpu(it->second.sequence)))
+                    set_gl_error(call, gl::invalid_value);
+                return;
+            }
+            auto value = it->second.result;
             if (call.symbol().ends_with("ObjectivEXT"))
                 value = std::min(value, static_cast<std::uint32_t>(INT32_MAX));
             await_gpu(call, it->second.sequence,
@@ -448,9 +468,51 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
                 return;
             if (gpu_.signaled(it->second))
                 return call.set_return(already_signaled);
-            if (!timeout && !flags)
+            if (!timeout)
                 return call.set_return(
                     poll_gpu(it->second) ? already_signaled : timeout_expired);
+            if (timeout != UINT64_MAX) {
+                // Queue admission and execution share one deadline. Never
+                // fall through to an unbounded finish when the FIFO is full.
+                const auto expired = [start = monotonic_ns(), timeout] {
+                    return monotonic_ns() - start >= timeout;
+                };
+                const auto wait = [this, expired, sequence = it->second,
+                                      owner = renderer_owner_](
+                                      auto retry, UserlandHleCall& waiting) -> void {
+                    if (owner != renderer_owner_)
+                        return set_gl_error(waiting, gl::invalid_operation);
+                    if (poll_gpu(sequence))
+                        return waiting.set_return(condition_satisfied);
+                    if (!gpu_.completion || sequence > gpu_.polling) {
+                        waiting.suspend_for_host(
+                            [expired] {
+                                return expired() || gles_host_work_capacity(0);
+                            },
+                            [retry, expired](UserlandHleCall& resumed) {
+                                if (expired())
+                                    return resumed.set_return(timeout_expired);
+                                retry(retry, resumed);
+                            });
+                        return;
+                    }
+                    // Keep the finish in flight even if this waiter expires.
+                    const auto ticket = gpu_.completion;
+                    waiting.suspend_for_host(
+                        [ticket, expired] { return ticket->ready() || expired(); },
+                        [this, ticket, owner,
+                            through = gpu_.polling](UserlandHleCall& resumed) {
+                            if (!ticket->ready())
+                                return resumed.set_return(timeout_expired);
+                            if (owner != renderer_owner_ || !ticket->succeeded())
+                                return set_gl_error(
+                                    resumed, gl::invalid_operation);
+                            gpu_.finished = std::max(gpu_.finished, through);
+                            resumed.set_return(condition_satisfied);
+                        });
+                };
+                return wait(wait, call);
+            }
             await_gpu(call, it->second, [](UserlandHleCall& resumed) {
                 resumed.set_return(condition_satisfied);
             });
@@ -548,10 +610,12 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
                 exists = resources_.has_buffer(name);
                 break;
             case gl::framebuffer:
-                exists = context.framebuffers.contains(name);
+                exists = context.framebuffers.contains(name) &&
+                         context.framebuffers.at(name).created;
                 break;
             case gl::renderbuffer:
-                exists = context.sharegroup->renderbuffers.contains(name);
+                exists = context.sharegroup->renderbuffers.contains(name) &&
+                         context.sharegroup->renderbuffers.at(name).created;
                 break;
             default:
                 return set_gl_error(call, gl::invalid_operation);
@@ -564,9 +628,9 @@ void OpenGlesHle::register_es3_sync_tf_queries(UserlandHleRegistry& registry)
                 await_gpu(call, sequence, finished);
         };
     };
-    add({ "_glTestFenceAPPLE" }, object(true, true));
+    add({ "_glTestFenceAPPLE" }, object(true, true), 1U);
     add({ "_glFinishFenceAPPLE" }, object(true, false));
-    add({ "_glTestObjectAPPLE" }, object(false, true));
+    add({ "_glTestObjectAPPLE" }, object(false, true), 1U);
     add({ "_glFinishObjectAPPLE" }, object(false, false));
 }
 

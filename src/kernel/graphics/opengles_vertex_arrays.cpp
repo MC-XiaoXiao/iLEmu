@@ -96,6 +96,7 @@ void OpenGlesHle::register_vertex_arrays(
             }
             if (context->bound_vertex_array == *name)
                 context->bound_vertex_array = 0;
+            context->object_labels.erase({ 0x9154U, *name });
             context->vertex_array_objects.erase(*name);
         }
     });

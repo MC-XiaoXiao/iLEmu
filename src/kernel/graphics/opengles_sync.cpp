@@ -312,8 +312,14 @@ bool OpenGlesHle::graphics_call_ready(
                 return false;
             }
         }
+        // A poll observes the FIFO finish ticket. Waiting for a native
+        // draw first would turn availability and timed waits into drains.
+        const bool poll = symbol == "_glClientWaitSync" ||
+                          symbol == "_glClientWaitSyncAPPLE" ||
+                          (symbol.starts_with("_glGetQueryObject") &&
+                              call.argument(1) == 0x8867U);
         const auto target_access =
-            deleting_program || flush_boundary(symbol) || es3_draw(symbol) ||
+            deleting_program || (!poll && flush_boundary(symbol)) || es3_draw(symbol) ||
             es3_framebuffer_access(symbol) || symbol == "_glDrawArrays" ||
             symbol == "_glDrawElements" || is_draw_texture(symbol) ||
             symbol == "_glTexImage2D" || symbol == "_glCompressedTexImage2D" ||
