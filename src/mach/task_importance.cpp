@@ -143,7 +143,11 @@ void TaskImportance::recompute()
 {
     const bool boosted = !retired_ && assertions_ != 0 &&
                          (traits_.receiver || traits_.denap_receiver);
-    boosted_.store(boosted, std::memory_order_relaxed);
+    if (boosted != this->boosted()) {
+        boosted_.store(boosted, std::memory_order_relaxed);
+        if (boost_dirty_)
+            boost_dirty_->store(true, std::memory_order_release);
+    }
     publish(!retired_ && (traits_.donor || (traits_.receiver && boosted)));
 }
 

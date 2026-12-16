@@ -89,8 +89,8 @@ try {
         if (current == contexts_.end())
             return false;
         const auto buffer =
-            current->second.renderbuffers.find(renderbuffer_name);
-        return buffer != current->second.renderbuffers.end() &&
+            current->second.sharegroup->renderbuffers.find(renderbuffer_name);
+        return buffer != current->second.sharegroup->renderbuffers.end() &&
                buffer->second.identity == renderbuffer &&
                buffer->second.native_window == 0U &&
                buffer->second.color_texture == binding.framebuffer_texture;

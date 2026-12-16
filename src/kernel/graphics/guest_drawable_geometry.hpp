@@ -42,8 +42,8 @@ private:
 
     void read_bounds(UserlandHleCall& call);
     void read_scale(UserlandHleCall& call);
-    void read_window(UserlandHleCall& call, std::uint32_t scale);
-    void complete_with_window(UserlandHleCall& call, std::uint32_t scale,
+    void read_window(UserlandHleCall& call, float scale);
+    void complete_with_window(UserlandHleCall& call, DisplayGeometry pixels,
         std::uint32_t window);
     void complete(UserlandHleCall& call,
         std::optional<GuestDrawableGeometry> geometry);
@@ -54,7 +54,8 @@ private:
         ValueCompletion completion);
 
     std::uint32_t drawable_ { };
-    DisplayGeometry bounds_;
+    float width_ { };
+    float height_ { };
     Completion completion_;
 };
 

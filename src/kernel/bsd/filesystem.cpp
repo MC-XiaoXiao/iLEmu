@@ -174,6 +174,26 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         return;
     }
     auto& registers = cpu.registers();
+    // App containers inherit mobile's global preferences until they create
+    // their own plist. Never redirect a mutating lookup to the shared file.
+    const auto resolve_read_path = [&](const std::string& path, bool follow = true,
+                                       bool ordinary = false) {
+        const auto host = ordinary ? resolve_read_only_open(rootfs_, path)
+                                   : resolve_guest_path(cpu, path, follow);
+        if (!host.native().ends_with("/Library/Preferences/.GlobalPreferences.plist"))
+            return host;
+        const auto container = host.parent_path().parent_path().parent_path();
+        const auto applications = container.parent_path().lexically_relative(rootfs_);
+        if (applications != "var/mobile/Applications" &&
+            applications != "private/var/mobile/Applications")
+            return host;
+        std::error_code error;
+        if (std::filesystem::symlink_status(host, error).type() !=
+            std::filesystem::file_type::not_found)
+            return host;
+        return resolve_guest_path(cpu,
+            "/var/mobile/Library/Preferences/.GlobalPreferences.plist", follow);
+    };
     const auto charge_quota = [&](const std::filesystem::path& host,
                                   std::uint32_t owner, std::uint32_t group,
                                   std::int64_t bytes, std::int64_t inodes,
@@ -337,7 +357,12 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         {
             const auto node_path = resolve_guest_path(cpu, *path, false).generic_string();
             std::lock_guard socket_lock { shared_state_->socket_mutex };
-            if (shared_state_->unix_socket_nodes.erase(node_path) != 0) {
+            if (const auto node = shared_state_->unix_socket_nodes.find(node_path);
+                node != shared_state_->unix_socket_nodes.end()) {
+                const auto object = node->second.io_object_id;
+                shared_state_->unix_socket_nodes.erase(node);
+                if (object)
+                    shared_state_->note_io_object_transition(object);
                 // Existing connections and the listening open description
                 // remain alive, but new pathname lookups must stop now.
                 shared_state_->unix_listeners.erase(node_path);
@@ -468,8 +493,11 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         const auto ordinary = number == 5U && flags == 0U &&
             path->front() == '/' && !path->starts_with("/dev/") &&
             !path->ends_with("/..namedfork/rsrc");
-        const auto host = ordinary ? resolve_read_only_open(rootfs_, *path)
-                                   : resolve_guest_path(cpu, *path);
+        const auto read_only = (flags & (darwin::open_flag::access_mode |
+            darwin::open_flag::create | darwin::open_flag::truncate)) ==
+            darwin::open_flag::read_only;
+        const auto host = read_only ? resolve_read_path(*path, true, ordinary)
+                                    : resolve_guest_path(cpu, *path);
         std::shared_ptr<bsd::baseband_device::OpenDescription>
             baseband_description;
         if (*path == "/dev/fsevents") {
@@ -857,7 +885,9 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         std::error_code error;
-        if (!std::filesystem::exists(resolve_guest_path(cpu, *path), error)) {
+        const auto host = (registers[1] & 2U) != 0U // W_OK
+            ? resolve_guest_path(cpu, *path) : resolve_read_path(*path);
+        if (!std::filesystem::exists(host, error)) {
             bsd_error(cpu, 2); // ENOENT
         } else {
             // Firmware files are exposed read/execute; write checks will move
@@ -2144,7 +2174,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
         const auto follow_symlink = number == 470
             ? (registers[3] & at_symlink_nofollow) == 0U
             : number == 338 || number == 341;
-        const auto host = resolve_guest_path(cpu, *path, follow_symlink);
+        const auto host = resolve_read_path(*path, follow_symlink);
         const auto metadata = query_hfs_metadata(host, follow_symlink, false, -1,
             hfs::MetadataQueryFields::Stat);
         if (!metadata) {
@@ -2303,7 +2333,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem(
             return;
         }
         const auto follow_symlink = number == 188;
-        const auto host = resolve_guest_path(cpu, *path, follow_symlink);
+        const auto host = resolve_read_path(*path, follow_symlink);
         const auto metadata = query_hfs_metadata(host, follow_symlink, false, -1,
             hfs::MetadataQueryFields::Stat);
         if (!metadata) {

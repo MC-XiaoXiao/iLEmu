@@ -16,6 +16,7 @@
 #include "mach/xnu_qos_policy.hpp"
 #include "mach/xnu_scheduler_load.hpp"
 #include <array>
+#include <bit>
 #include <chrono>
 #include <compare>
 #include <cstddef>
@@ -294,6 +295,45 @@ public:
     // changing Guest state, queue position or runnable age.
     [[nodiscard]] std::optional<XnuThreadId> peek_next_for_processor(
         std::size_t processor) const;
+    // Read-only dispatch hint. Search only queued records, preserving local
+    // bindings, realtime deadlines and the queue's continuation/FIFO order.
+    template <class Eligible>
+    [[nodiscard]] std::optional<XnuThreadId> peek_matching_for_processor(
+        std::size_t processor, Eligible eligible) const
+    {
+        if (processor >= processor_run_queues_.size())
+            return std::nullopt;
+        const auto first = [&](const RunQueue& queue, bool local)
+            -> std::optional<QueueCandidate> {
+            const auto candidate = [local](const ThreadRecord& record) {
+                return QueueCandidate { record.id, record.info.scheduled_priority,
+                    record.info.realtime_deadline, record.enqueue_sequence,
+                    record.info.realtime, record.front_continuation, local };
+            };
+            for (const auto& key : queue.realtime_order)
+                if (eligible(key.thread))
+                    return candidate(threads_.at(key.thread));
+            for (auto word = queue.bitmap.size(); word-- > 0;) {
+                for (auto bits = queue.bitmap[word]; bits;) {
+                    const auto bit = static_cast<unsigned>(std::bit_width(bits) - 1);
+                    bits &= ~(std::uint32_t { 1 } << bit);
+                    for (const auto& record : queue.queues[word * 32U + bit])
+                        if (!record.realtime_queue_key && eligible(record.id))
+                            return candidate(record);
+                }
+            }
+            return std::nullopt;
+        };
+        const auto local = first(processor_run_queues_[processor], true);
+        const auto global = first(processor_set_run_queue_, false);
+        // On equal ordinary priority keep the unbound candidate available
+        // for a later lane. A bound peer has only this opportunity.
+        if (local && (!global || candidate_is_better(*local, *global) ||
+                (!local->realtime && !global->realtime && local->priority == global->priority)))
+            return local->thread;
+        return global ? std::optional { global->thread } : std::nullopt;
+    }
+
     [[nodiscard]] XnuPreemption preemption_for(
         XnuThreadId running_thread, std::size_t processor) const;
     // XNU's scheduler policy owns the yield decision. Resolve the physical

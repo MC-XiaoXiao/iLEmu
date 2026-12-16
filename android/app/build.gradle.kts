@@ -14,6 +14,7 @@ import javax.inject.Inject
 
 plugins {
     alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
 }
 
 abstract class BuildNativeA32Runner @Inject constructor(
@@ -125,6 +126,7 @@ android {
     // The runner and firmware tools need executable paths in nativeLibraryDir.
     packaging { jniLibs.useLegacyPackaging = true }
     buildFeatures {
+        compose = true
         viewBinding = true
         buildConfig = true
     }
@@ -149,6 +151,11 @@ dependencies {
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.core.ktx)
     implementation(libs.material)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.material3)
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("com.liulishuo.okdownload:okdownload:1.0.7")
     implementation("com.liulishuo.okdownload:sqlite:1.0.7")

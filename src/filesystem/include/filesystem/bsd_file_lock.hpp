@@ -90,6 +90,7 @@ public:
         device_number_ = device;
         filesystem_type_ = type;
     }
+    [[nodiscard]] bool written() const { return written_; }
     void mark_written() { written_ = true; }
     void set_close_owner(std::uint32_t pid) { close_owner_ = pid; }
     void set_final_close_handler(std::function<void(int, std::uint32_t)> handler)
@@ -121,6 +122,10 @@ public:
     [[nodiscard]] bool try_acquire(
         const RegularFileOpenDescription& description, AdvisoryLockKind kind);
     void release(const RegularFileOpenDescription& description);
+    // close(2) drops process locks even if another fd retains the fileglob.
+    // A final I/O reference drops only flock and open-description locks.
+    [[nodiscard]] bool has_locks_for_close(const RegularFileOpenDescription& description,
+        std::optional<std::uint32_t> closing_pid = std::nullopt) const;
 
     [[nodiscard]] std::optional<RecordLockConflict> record_conflict(
         std::uint32_t permanent_file_id, RecordLockOwner owner,

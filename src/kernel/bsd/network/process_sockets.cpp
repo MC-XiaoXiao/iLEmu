@@ -54,6 +54,7 @@ void CompatibilityKernel::dispatch_bsd_process_sockets(Cpu& cpu)
 
 void CompatibilityKernel::shutdown_process_sockets(std::uint32_t level)
 {
+    bool global = !poll_gate_.attached();
     for (const auto& [fd, descriptor] : virtual_descriptors_) {
         const auto local =
             descriptor.starts_with("unix-") || descriptor == "socketpair";
@@ -91,8 +92,17 @@ void CompatibilityKernel::shutdown_process_sockets(std::uint32_t level)
             endpoint->second.shutdown_read();
             endpoint->second.shutdown_write();
         }
+        const auto object = socket_io_object_locked(fd);
+        const auto shared = options->second->unix_io_object_id;
+        if (shared && shared != object)
+            shared_state_->note_io_object_transition(shared);
+        if (object)
+            shared_state_->note_io_object_transition(object);
+        else
+            global = true;
     }
-    shared_state_->note_io_event_transition();
+    if (global)
+        shared_state_->note_io_event_transition();
 }
 
 } // namespace ilemu

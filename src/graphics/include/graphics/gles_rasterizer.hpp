@@ -45,6 +45,7 @@ struct GlesTextureEnvironment {
         gles_abi::source_alpha, gles_abi::source_alpha };
     float rgb_scale { 1.0F };
     float alpha_scale { 1.0F };
+    float lod_bias { };
 };
 
 struct GlesRasterTextureUnit {
@@ -78,6 +79,8 @@ struct GlesDepthClear {
 struct GlesRasterDepth {
     std::shared_ptr<const void> attachment;
     std::shared_ptr<const std::vector<GlesDepthClear>> clears;
+    float range_near { };
+    float range_far { 1.0F };
     bool test { };
     bool write { true };
     std::uint32_t function { 0x0201U };
@@ -104,6 +107,9 @@ struct GlesRasterState {
     bool scissor_enabled { };
     std::array<std::int32_t, 4> scissor_box { };
     std::array<bool, 4> color_mask { true, true, true, true };
+    std::optional<std::array<std::uint32_t, 2>> blend_alpha;
+    float polygon_factor { };
+    float polygon_units { };
     std::uint32_t blend_source { };
     std::uint32_t blend_destination { };
     std::uint32_t blend_equation_rgb { gles_abi::func_add };

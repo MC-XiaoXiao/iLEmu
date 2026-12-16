@@ -40,7 +40,7 @@ public:
         std::shared_ptr<PresentationTracker> presentations = { });
 
     void reset();
-    [[nodiscard]] bool has_graphics_work() const noexcept
+    [[nodiscard]] bool needs_completion_poll() const noexcept
     {
         return sync_lease_ != nullptr;
     }

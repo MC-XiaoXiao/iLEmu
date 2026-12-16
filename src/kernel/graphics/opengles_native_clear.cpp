@@ -19,7 +19,9 @@ struct OpenGlesHle::NativeClear {
     struct Work {
         std::shared_ptr<void> credit, lifetime;
         std::shared_ptr<GlesRenderer> renderer;
-        std::shared_ptr<HostSurface> target;
+        std::shared_ptr<HostSurface> target, source;
+        std::shared_ptr<void> source_lifetime;
+        bool flip { };
         HostRectangle rectangle;
         DisplayFrame frame;
         GlesRenderTargetKey key;
@@ -47,6 +49,22 @@ struct OpenGlesHle::NativeClear {
                 return true;
             }
             const auto encoder = renderer->create_command_encoder();
+            if (source) {
+                // Linear filtering at the center of each 2x2 sample block
+                // averages all four channels without fragment blending.
+                auto input = rectangle;
+                if (flip)
+                    input.y = static_cast<std::int32_t>(
+                        target->descriptor().height - rectangle.height) - input.y;
+                input.x *= 2;
+                input.y *= 2;
+                input.width *= 2;
+                input.height *= 2;
+                filled = encoder && encoder->copy(source, target, input,
+                    rectangle, HostCompositeMode::Copy, 0xff, HostFilter::Linear,
+                    flip ? HostRotation::FlipVertical : HostRotation::Identity);
+                return filled;
+            }
             filled = encoder && encoder->fill(target, rectangle, color);
             if (!filled) {
                 // Preserve the existing CPU fallback without a driver call
@@ -137,9 +155,9 @@ try {
     set_gl_error(call, gles_abi::invalid_operation);
 }
 
-void OpenGlesHle::clear_native_async(UserlandHleCall& call,
+void OpenGlesHle::write_native_async(UserlandHleCall& call,
     const RenderTargetBinding& binding, HostRectangle rectangle,
-    std::uint32_t color)
+    std::uint32_t color, const RenderTargetBinding* source)
 try {
     auto pending = std::make_shared<NativeClear>();
     pending->work = std::make_shared<NativeClear::Work>();
@@ -150,6 +168,13 @@ try {
     work->target = binding.host_surface;
     work->rectangle = rectangle;
     work->color = color;
+    if (source) {
+        work->source = source->host_surface;
+        work->source_lifetime = retain_native_target(*source);
+        if (!work->source_lifetime)
+            return set_gl_error(call, gles_abi::invalid_operation);
+        work->flip = source->inverted_vertical != binding.inverted_vertical;
+    }
     if (binding.backing_identifier) {
         work->lifetime = surface_store_->acquire_transport_lease(
             *binding.backing_identifier);
@@ -173,6 +198,7 @@ try {
                 binding.framebuffer_texture, 0U);
         // Do not make the next private writable lookup COW solely because
         // this completed call still holds its temporary native owner.
+        work->source_lifetime.reset();
         work->lifetime.reset();
     };
     pending->lease = program_wait(call);
@@ -206,7 +232,7 @@ try {
                 return;
             }
         }
-        const auto source = work->frame.host_surface;
+        const auto source = work->source ? work->source : work->frame.host_surface;
         auto execute = [work](DisplayFrame& output) {
             return work->execute(output);
         };

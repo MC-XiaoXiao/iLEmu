@@ -354,8 +354,16 @@ void GuestExecutionCoordinator::execute(GuestExecutionRequest& request) noexcept
             request.result = request.cpu->step(request.execution_slot);
             return;
         }
-        auto deadline = std::min(request.host_deadline,
-            std::chrono::steady_clock::now() + request.host_slice_budget);
+        const auto entered = std::chrono::steady_clock::now();
+        auto deadline = std::min(request.host_deadline, entered + request.host_slice_budget);
+        if (request.new_host_turn)
+            request.host_deadline = deadline;
+        // A recovery step has no cooperative timer. Admit one instruction
+        // only if the external deadlines still allow execution at entry.
+        if (request.progress_step && deadline > entered) {
+            request.result = request.cpu->step(request.execution_slot);
+            return;
+        }
         for (;;) {
             const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 deadline - std::chrono::steady_clock::now());

@@ -4,7 +4,10 @@
 
 #include "app/android_touch_timing.hpp"
 
+#include <jni.h>
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -23,7 +26,10 @@ struct ClockAnchor {
     {
         if (source_ns <= 0 || source_ns > host_ns)
             return std::nullopt;
-        const auto age_ms = static_cast<Uint64>((host_ns - source_ns) / 1'000'000);
+        // SDL2 exposes only Uint32 milliseconds. Round once at the queue
+        // boundary, retaining the Android uptime nanoseconds until then.
+        const auto age_ms = static_cast<Uint64>(std::chrono::round<std::chrono::milliseconds>(
+            std::chrono::nanoseconds { host_ns - source_ns }).count());
         if (age_ms > sdl_ticks ||
             age_ms > static_cast<Uint64>(std::numeric_limits<Sint32>::max()))
             return std::nullopt;
@@ -35,7 +41,7 @@ struct AndroidSample {
     SDL_TouchID device;
     SDL_FingerID finger;
     Uint32 expected_type;
-    std::optional<Uint32> timestamp;
+    std::int64_t source_ns;
     float x;
     float y;
 };
@@ -60,8 +66,8 @@ int SDLCALL watch(void*, SDL_Event* event)
         event->tfinger.fingerId == sample->finger &&
         (event->type == SDL_FINGERUP ||
             (event->tfinger.x == sample->x && event->tfinger.y == sample->y))) {
-        if (sample->timestamp)
-            event->tfinger.timestamp = *sample->timestamp;
+        if (const auto ticks = anchor->timestamp_at(sample->source_ns))
+            event->tfinger.timestamp = *ticks;
         // A cancellation keeps SDL's last coordinates for the contact.
         if (event->type == SDL_FINGERUP && event->tfinger.pressure != cancelled_pressure) {
             event->tfinger.x = sample->x;
@@ -102,12 +108,13 @@ bool begin_live_batch()
     const auto before = Clock::now();
     const auto sdl_ticks = SDL_GetTicks64();
     const auto after = Clock::now();
-    if (after - before > std::chrono::milliseconds { 1 })
-        return false;
+
     const auto host_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         (before + (after - before) / 2).time_since_epoch()).count();
     sample.reset();
-    anchor = ClockAnchor { host_ns, sdl_ticks };
+    // A preempted clock read must not suppress cancellation or the batch wake.
+    anchor = ClockAnchor { after - before > std::chrono::milliseconds { 1 } ? 0 : host_ns,
+        sdl_ticks };
     return true;
 }
 
@@ -118,9 +125,8 @@ void annotate(SDL_TouchID device, SDL_FingerID finger, Uint32 type,
     if (!anchor || device == SDL_MOUSE_TOUCHID ||
         (type != SDL_FINGERDOWN && type != SDL_FINGERMOTION && type != SDL_FINGERUP))
         return;
-    const auto timestamp = anchor->timestamp_at(source_ns);
-    if ((timestamp || type == SDL_FINGERUP) && std::isfinite(x) && std::isfinite(y))
-        sample = AndroidSample { device, finger, type, timestamp, x, y };
+    if (std::isfinite(x) && std::isfinite(y))
+        sample = AndroidSample { device, finger, type, source_ns, x, y };
 }
 
 EventWatch::~EventWatch()
@@ -147,3 +153,52 @@ void EventWatch::stop()
 }
 
 } // namespace ilemu::android_touch_timing
+
+// Pinned SDL2 exports the same function it registers for SDLActivity.onNativeTouch.
+// Call it directly to retain SDL's window locking, device setup and event filtering.
+extern "C" JNIEXPORT void JNICALL Java_org_libsdl_app_SDLActivity_onNativeTouch(
+    JNIEnv*, jclass, jint, jint, jint, jfloat, jfloat, jfloat);
+
+extern "C" JNIEXPORT void JNICALL Java_com_xxiao_ilemu_NativeBridge_submitAndroidTouchBatch(
+    JNIEnv* env, jobject, jclass activity, jintArray samples, jlongArray times, jint count)
+{
+    namespace timing = ilemu::android_touch_timing;
+    constexpr jint stride = 6; // device, finger, action, raw float bits for x/y/pressure
+    constexpr jint chunk = 32;
+    if (!activity || !samples || !times || count <= 0 ||
+        count > env->GetArrayLength(samples) / stride || count > env->GetArrayLength(times))
+        return;
+
+    // Never pin the Java heap across SDL's mutex or event watches.
+    jint words[chunk * stride];
+    jlong ns[chunk];
+    const bool timed = timing::begin_live_batch();
+    for (jint offset = 0; offset < count;) {
+        const auto size = std::min(chunk, count - offset);
+        env->GetIntArrayRegion(samples, offset * stride, size * stride, words);
+        if (env->ExceptionCheck())
+            break;
+        if (timed) {
+            env->GetLongArrayRegion(times, offset, size, ns);
+            if (env->ExceptionCheck())
+                break;
+        }
+        for (jint i = 0; i < size; ++i) {
+            const auto* row = words + i * stride;
+            const auto action = row[2];
+            if (action < 0 || action > 2)
+                continue;
+            const auto x = std::bit_cast<jfloat>(row[3]);
+            const auto y = std::bit_cast<jfloat>(row[4]);
+            if (timed) {
+                constexpr Uint32 types[] = { SDL_FINGERDOWN, SDL_FINGERUP, SDL_FINGERMOTION };
+                timing::annotate(row[0], row[1], types[action], ns[i], x, y);
+            }
+            Java_org_libsdl_app_SDLActivity_onNativeTouch(env, activity,
+                row[0], row[1], action, x, y, std::bit_cast<jfloat>(row[5]));
+        }
+        offset += size;
+    }
+    if (timed)
+        timing::finish();
+}

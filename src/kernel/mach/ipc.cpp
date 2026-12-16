@@ -284,11 +284,21 @@ std::optional<std::size_t> CompatibilityKernel::pending_mach_receiver_processor(
 std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(
     KernelSharedState& state, std::uint32_t sender)
 {
-    std::vector<std::uint32_t> dependencies;
+    std::vector<std::uint32_t> result;
+    mach_ipc_dependency_providers_locked(state, sender, result);
+    return result;
+}
+
+void mach_ipc_dependency_providers_locked(KernelSharedState& state,
+    std::uint32_t sender, std::vector<std::uint32_t>& dependencies)
+{
+    dependencies.clear();
+    if (!state.queued_mach_dependencies.has_sender(sender))
+        return;
     const auto client = state.processes.find(sender);
     if (client == state.processes.end() || client->second.exited) {
         state.queued_mach_dependencies.erase_sender(sender);
-        return dependencies;
+        return;
     }
     const auto background = [](const ProcessExecutionPolicy& policy) {
         const auto qos = policy.qos_policy();
@@ -297,38 +307,49 @@ std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(
     };
     if (client->second.pid_suspended || client->second.signal_stopped ||
         background(*client->second.execution_policy))
-        return dependencies;
+        return;
 
-    const auto provider = [&](std::uint32_t object) -> std::optional<std::uint32_t> {
+    const auto client_importance = client->second.execution_policy->importance();
+    const auto provider = [&](std::uint32_t object,
+                              const xnu::ipc::PortObject& initial_port)
+        -> std::pair<std::uint32_t, decltype(state.processes)::const_iterator> {
         std::array<std::uint32_t, 32> visited { };
         std::size_t count = 0;
+        const xnu::ipc::PortObject* port_ptr = &initial_port;
+        std::optional<xnu::ipc::PortObject> hop_port;
         while (object != 0U && count < visited.size()) {
             const auto prefix = std::span { visited }.first(count);
             if (std::find(prefix.begin(), prefix.end(), object) != prefix.end())
-                return std::nullopt;
+                return { 0U, state.processes.end() };
             visited[count++] = object;
-            const auto port = state.mach_port_objects.lookup(object);
-            if (!port)
-                return std::nullopt;
-            if (port->transit_destination != 0U) {
-                object = port->transit_destination;
+            if (!port_ptr) {
+                hop_port = state.mach_port_objects.lookup(object);
+                if (!hop_port)
+                    return { 0U, state.processes.end() };
+                port_ptr = &*hop_port;
+            }
+            if (port_ptr->transit_destination != 0U) {
+                object = port_ptr->transit_destination;
+                port_ptr = nullptr;
                 continue;
             }
-            auto receiver = port->receive_owner;
-            if (port->temporary_owner) {
+            auto receiver = port_ptr->receive_owner;
+            if (port_ptr->temporary_owner) {
                 const auto binding = state.mach_importance_watch_tasks.find(object);
                 if (binding == state.mach_importance_watch_tasks.end())
-                    return std::nullopt;
+                    return { 0U, state.processes.end() };
                 receiver = binding->second;
             }
+            if (receiver == 0U)
+                return { 0U, state.processes.end() };
             const auto task = state.processes.find(receiver);
-            if (receiver == 0U || task == state.processes.end() ||
+            if (task == state.processes.end() ||
                 task->second.execution_policy->importance() !=
-                    port->importance->receiver_task())
-                return std::nullopt;
-            return receiver;
+                    port_ptr->importance->receiver_task())
+                return { 0U, state.processes.end() };
+            return { receiver, task };
         }
-        return std::nullopt;
+        return { 0U, state.processes.end() };
     };
     try {
         state.queued_mach_dependencies.visit(sender,
@@ -336,37 +357,45 @@ std::vector<std::uint32_t> mach_ipc_dependency_providers_locked(
                 const auto destination = state.mach_port_objects.lookup(entry.destination);
                 const auto reply = entry.reply != 0U
                     ? state.mach_port_objects.lookup(entry.reply) : std::nullopt;
-                if (entry.sender_task.lock() != client->second.execution_policy->importance() ||
+                if (entry.sender_task.lock() != client_importance ||
                     !destination || importance.target() != destination->importance ||
                     (entry.reply != 0U &&
                         (!reply || entry.reply_port.lock() != reply->importance)))
                     return false;
                 if (!importance.donating() || (reply && reply->receive_owner != sender))
                     return true;
-                const auto target = provider(entry.destination);
-                if (!target)
-                    return true;
-                const auto server = state.processes.find(*target);
-                if (server == state.processes.end() || server->second.exited ||
-                    server->second.pid_suspended || server->second.signal_stopped ||
+                const auto [target, server] = provider(entry.destination, *destination);
+                if (target == 0U || server == state.processes.end() ||
+                    server->second.exited || server->second.pid_suspended ||
+                    server->second.signal_stopped ||
                     background(*server->second.execution_policy))
                     return true;
-                if (std::find(dependencies.begin(), dependencies.end(), *target) ==
+                if (std::find(dependencies.begin(), dependencies.end(), target) ==
                     dependencies.end())
-                    dependencies.push_back(*target);
+                    dependencies.push_back(target);
                 return true;
             });
     } catch (const std::bad_alloc&) {
         dependencies.clear();
     }
-    return dependencies;
 }
 
 std::vector<std::uint32_t> CompatibilityKernel::queued_mach_dependency_providers()
 {
-    std::lock_guard kernel_lock { mutex_ };
+    std::vector<std::uint32_t> result;
+    queued_mach_dependency_providers(result);
+    return result;
+}
+
+void CompatibilityKernel::queued_mach_dependency_providers(
+    std::vector<std::uint32_t>& providers)
+{
+    if (!shared_state_->queued_mach_dependencies.may_have_sender(process_.pid)) {
+        providers.clear();
+        return;
+    }
     std::lock_guard mach_lock { shared_state_->mach_mutex };
-    return mach_ipc_dependency_providers_locked(*shared_state_, process_.pid);
+    mach_ipc_dependency_providers_locked(*shared_state_, process_.pid, providers);
 }
 
 bool CompatibilityKernel::mach_receive_poll_required_locked(
@@ -399,6 +428,35 @@ bool CompatibilityKernel::deliver_pending_mach_if_ready_locked(
     return deliver_pending_mach_locked(cpu, waking_blocked_receiver);
 }
 
+void CompatibilityKernel::PendingMachReceives::insert_or_assign(
+    const PendingMachReceive& receive)
+{
+    const auto slot = receive.processor;
+    const auto object = receive.receive_object.value();
+    const auto [it, inserted] = receives_.try_emplace(slot, receive);
+    try {
+        by_object_.emplace(object, slot);
+    } catch (...) {
+        if (inserted)
+            receives_.erase(it);
+        throw;
+    }
+    if (!inserted) {
+        const auto previous = *it->second.receive_object;
+        if (previous != object)
+            by_object_.erase({ previous, slot });
+        it->second = receive;
+    }
+}
+
+void CompatibilityKernel::PendingMachReceives::erase(Receives::iterator it)
+{
+    if (it == receives_.end())
+        return;
+    by_object_.erase({ *it->second.receive_object, it->first });
+    receives_.erase(it);
+}
+
 std::optional<std::size_t>
 CompatibilityKernel::preferred_pending_mach_receiver_locked(
     std::uint32_t queued_port, bool include_completed)
@@ -424,47 +482,27 @@ CompatibilityKernel::preferred_pending_mach_receiver_locked(
     // the port walks those elements recursively and wakes the first receiver.
     // Reconstruct that choice here so host CPU polling order cannot redirect a
     // shared-port message to a later port set.
-    const auto eligible = [&](const PendingMachReceive& pending) {
-        if (include_completed)
-            return true;
-        const auto* ticket = shared_state_->mach_receive_waiters.find(pending.wait_queue_sequence);
-        return !ticket ||
-               ticket->state == KernelSharedState::MachReceiveWaiters::State::Waiting;
+    const auto visit = [&](std::uint32_t object, bool is_set, std::uint64_t link_sequence) {
+        pending_mach_receives_.visit(object, [&](const PendingMachReceive& pending) {
+            if (pending.receive_is_port_set != is_set)
+                return;
+            if (!include_completed) {
+                const auto* ticket = shared_state_->mach_receive_waiters.find(
+                    pending.wait_queue_sequence);
+                if (ticket && ticket->state != KernelSharedState::MachReceiveWaiters::State::Waiting)
+                    return;
+            }
+            if (pending_mach_receive_is_usable_locked(*shared_state_, process_.pid, pending))
+                consider({ is_set ? link_sequence : pending.wait_queue_sequence,
+                    pending.wait_queue_sequence, pending.processor });
+        });
     };
-    for (auto& [processor, pending] : pending_mach_receives_) {
-        if (!pending.receive_is_port_set && pending.receive_object == queued_port &&
-            eligible(pending) &&
-            pending_mach_receive_is_usable_locked(
-                *shared_state_, process_.pid, pending)) {
-            consider(Candidate { pending.wait_queue_sequence,
-                pending.wait_queue_sequence, processor });
-        }
-    }
-
-    if (const auto links =
-            shared_state_->mach_port_set_links_by_member.find(queued_port);
+    visit(queued_port, false, 0);
+    if (const auto links = shared_state_->mach_port_set_links_by_member.find(queued_port);
         links != shared_state_->mach_port_set_links_by_member.end()) {
         for (const auto& link : links->second) {
-            std::optional<Candidate> set_receiver;
-            for (const auto& [processor, pending] : pending_mach_receives_) {
-                if (!pending.receive_is_port_set || pending.receive_object != link.set_object ||
-                    !eligible(pending)) {
-                    continue;
-                }
-                if (!pending_mach_receive_is_usable_locked(
-                        *shared_state_, process_.pid, pending)) {
-                    continue;
-                }
-                const Candidate candidate { link.wait_queue_sequence,
-                    pending.wait_queue_sequence, processor };
-                if (!set_receiver || candidate.receiver_sequence <
-                                         set_receiver->receiver_sequence) {
-                    set_receiver = candidate;
-                }
-            }
-            if (set_receiver) {
-                consider(*set_receiver);
-            }
+            if (!selected || link.wait_queue_sequence <= selected->port_queue_sequence)
+                visit(link.set_object, true, link.wait_queue_sequence);
         }
     }
     if (!selected)

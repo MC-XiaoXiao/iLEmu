@@ -62,10 +62,8 @@ namespace {
         texture_anisotropy_limit,
     };
 
-    // The 7A341 SGX535 driver exposes both ES 1.1 and ES 2.0 strings. The HLE
-    // implements the fixed-function ES 1.1 ABI today, so keep the ES 2.0 shader
-    // capability private until that ABI is implemented instead of advertising a
-    // path that would fail after context creation.
+    // The profile supplies the ES 1 version. ES 2 contexts select their
+    // programmable version and extensions at query time.
     constexpr OpenGlesGuestCapabilities sgx535 {
         "sgx535-fixed-function",
         common_vendor,
@@ -73,7 +71,8 @@ namespace {
         sgx535_version,
         "GL_EXT_texture_filter_anisotropic GL_EXT_texture_lod_bias "
         "GL_IMG_read_format GL_IMG_texture_compression_pvrtc "
-        "GL_IMG_texture_format_BGRA8888 GL_OES_blend_subtract "
+        "GL_APPLE_texture_format_BGRA8888 GL_IMG_texture_format_BGRA8888 "
+        "GL_OES_blend_subtract "
         "GL_OES_compressed_paletted_texture GL_OES_depth24 "
         "GL_OES_draw_texture GL_OES_framebuffer_object GL_OES_mapbuffer "
         "GL_OES_matrix_palette GL_OES_point_size_array GL_OES_point_sprite "
@@ -167,6 +166,10 @@ std::string open_gles_extensions(
     OpenGlesGuestCapabilitySet kind, std::uint32_t client_api)
 {
     std::string result { open_gles_guest_capabilities(kind).extensions };
+    if (kind == OpenGlesGuestCapabilitySet::Sgx535 ||
+        kind == OpenGlesGuestCapabilitySet::Sgx535FramebufferObjects ||
+        kind == OpenGlesGuestCapabilitySet::Sgx543)
+        result += " GL_APPLE_framebuffer_multisample";
     if (kind == OpenGlesGuestCapabilitySet::Sgx543)
         result += " GL_OES_vertex_array_object";
     if (client_api >= 2U)

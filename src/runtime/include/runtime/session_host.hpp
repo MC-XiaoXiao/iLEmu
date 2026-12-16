@@ -49,8 +49,10 @@ public:
     memory_budget_snapshot() const = 0;
     [[nodiscard]] virtual std::uint64_t thread_cpu_time_nanoseconds() const = 0;
     // A frontend may retain its event owner while one stable Guest owner runs
-    // this loop. True permits singleton execution on that independent owner.
-    virtual void run_guest_control(const std::function<void(bool)>& control)
+    // this loop. A true callback argument permits singleton execution there.
+    // Only JIT sessions use live commands to interrupt running Guest slices.
+    virtual void run_guest_control(bool /* jit_control_input */,
+        const std::function<void(bool)>& control)
     { control(false); }
 };
 

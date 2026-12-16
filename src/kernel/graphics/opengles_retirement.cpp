@@ -16,6 +16,8 @@ void OpenGlesHle::commit_texture_deletion(std::span<const std::uint32_t> names)
         for (auto& [context_name, context] : contexts_) {
             static_cast<void>(context_name);
             for (auto& unit : context.texture_units) {
+                if (unit.bound_texture_cube == name)
+                    unit.bound_texture_cube = 0;
                 if (unit.bound_texture_2d == name)
                     unit.bound_texture_2d = 0;
                 if (unit.bound_texture_rectangle == name)
@@ -94,7 +96,12 @@ void OpenGlesHle::delete_names(UserlandHleCall& call)
             set_gl_error(call, gles_abi::invalid_value);
             break;
         }
-        commit_texture_deletion(std::span { &*name, std::size_t { 1 } });
+        if (const auto found = texture_names_.find(*name);
+            found != texture_names_.end()) {
+            commit_texture_deletion(
+                std::span { &found->second, std::size_t { 1 } });
+            texture_names_.erase(found);
+        }
     }
 }
 

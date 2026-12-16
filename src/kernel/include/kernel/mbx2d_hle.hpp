@@ -47,7 +47,7 @@ public:
 
     void reset();
     void inherit_state(const Mbx2dHle& parent, AddressSpace& memory);
-    [[nodiscard]] bool has_graphics_work() const noexcept
+    [[nodiscard]] bool needs_completion_poll() const noexcept
     {
         return sync_lease_ != nullptr;
     }

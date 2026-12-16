@@ -222,7 +222,7 @@ void CompatibilityKernel::dispatch_bsd_filesystem_rename(Cpu& cpu)
         operation->source_info = fsevent_file_info(source);
         operation->destination_info = fsevent_file_info(destination);
     }
-    // Publish readiness through the same I/O generation as file sync. The
+    // Publish readiness through the same completion wake as file sync. The
     // namespace lock can still be busy, so the host probe remains a fallback.
     auto request = renamer->rename(
         source, destination, shared_state_->file_io.completion_wake());

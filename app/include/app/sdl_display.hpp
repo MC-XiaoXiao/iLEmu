@@ -34,7 +34,9 @@ public:
     vulkan_presenter_configuration() const override;
     void set_host_graphics(
         std::shared_ptr<HostGraphicsDevice> graphics) override;
+    void set_measured_display_period(std::chrono::nanoseconds period) override;
     void present(DisplayFrame frame) override;
+    [[nodiscard]] bool needs_event_pump_after_present() const override;
     void flush_presentation() override;
     // A Guest submission can arrive just before the scheduler enters its
     // interactive idle wait.  The scheduler must poll again before sleeping

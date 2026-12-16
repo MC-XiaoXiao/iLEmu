@@ -26,6 +26,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -152,14 +153,42 @@ struct GuestFileMutationEvent {
     bool dirty_subtree { };
 };
 
+// Socket and vnode subscriptions share one ID space. Zero means untracked.
+inline std::uint32_t allocate_io_object_id() noexcept
+{
+    static std::atomic_uint32_t next { 1 };
+    auto id = next.fetch_add(1, std::memory_order_relaxed);
+    while (!id)
+        id = next.fetch_add(1, std::memory_order_relaxed);
+    return id;
+}
+
+struct VnodeWatchHandle {
+    const std::uint32_t io_object_id { allocate_io_object_id() };
+    // Zero explicitly invalidates a snapshot until the next stat.
+    std::atomic_uint64_t revision { };
+    // Written under the registry lock. Each observer compares its own revision.
+    struct Changes {
+        std::uint64_t write { }, extend { }, attrib { }, removed { }, renamed { };
+    } changes;
+};
+
 // One emulator-wide view of pathname generations. A pathname is only a lookup
 // key: mappings retain their own GuestFileBacking and therefore keep an old
 // vnode/generation alive after replacement or unlink. Mutations advance the
 // revision even when coarse host timestamps do not change.
 class GuestFileGenerationRegistry {
 public:
+    void set_watch_notifier(std::function<void(std::uint32_t)> notify);
+    [[nodiscard]] std::shared_ptr<const VnodeWatchHandle> acquire_watch(
+        const std::string& normalized_path, GuestFileGenerationSnapshot& initial);
+    [[nodiscard]] static std::string normalize_watch_path(
+        const std::filesystem::path& path);
     [[nodiscard]] GuestFileGenerationSnapshot observe(
         const std::filesystem::path& path);
+    [[nodiscard]] GuestFileGenerationSnapshot observe_watch(
+        const std::string& normalized_path, const std::filesystem::path& path,
+        const VnodeWatchHandle* handle, VnodeWatchHandle::Changes& changes);
     [[nodiscard]] GuestFileGenerationSnapshot publish(
         const std::filesystem::path& path, GuestFileMutationKind mutation);
     [[nodiscard]] GuestFileGenerationSnapshot publish_descriptor(
@@ -179,6 +208,10 @@ public:
     [[nodiscard]] std::vector<GuestFileMutationEvent> take_mutations(
         std::size_t maximum_events);
     [[nodiscard]] std::size_t pending_mutation_count() const;
+    [[nodiscard]] bool mutations_pending() const noexcept
+    {
+        return mutations_pending_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::optional<GuestFileGenerationSnapshot> current(
         const std::filesystem::path& path) const;
     [[nodiscard]] std::size_t tracked_path_count() const;
@@ -195,8 +228,10 @@ private:
     struct Entry {
         GuestFileGenerationSnapshot snapshot;
         std::list<std::string>::iterator lru_position;
+        bool needs_reobserve { };
+        std::weak_ptr<VnodeWatchHandle> watch;
     };
-    using EntryMap = std::map<std::string, Entry>;
+    using EntryMap = std::map<std::string, Entry, std::less<>>;
     using VnodeIdentity = std::pair<std::uint64_t, std::uint64_t>;
     struct EntryPathLess {
         bool operator()(EntryMap::iterator left, EntryMap::iterator right) const
@@ -214,19 +249,28 @@ private:
         std::optional<GuestFileGeneration> generation,
         GuestFileMutationKind mutation, bool force_revision,
         std::optional<ContentIdentity> content_identity = std::nullopt);
+    [[nodiscard]] GuestFileGenerationSnapshot record_normalized(
+        const std::string& normalized_path,
+        std::optional<GuestFileGeneration> generation,
+        GuestFileMutationKind mutation, bool force_revision,
+        std::optional<ContentIdentity> content_identity = std::nullopt);
     [[nodiscard]] GuestFileGenerationSnapshot observe_normalized(
         std::string normalized_path, const GuestFileGeneration& generation);
     [[nodiscard]] GuestFileGenerationSnapshot record_descriptor(
         const std::filesystem::path& path,
         const GuestFileGeneration& generation, GuestFileMutationKind mutation,
         std::optional<ContentIdentity> content_identity = std::nullopt);
-    [[nodiscard]] std::map<std::string, Entry>::iterator ensure_entry_locked(
+    [[nodiscard]] EntryMap::iterator ensure_entry_locked(
         const std::string& normalized_path);
-    void touch_entry_locked(std::map<std::string, Entry>::iterator iterator);
-    void erase_entry_locked(std::map<std::string, Entry>::iterator iterator);
+    void touch_entry_locked(EntryMap::iterator iterator);
+    void erase_entry_locked(EntryMap::iterator iterator);
     void set_snapshot_locked(EntryMap::iterator iterator,
         GuestFileGenerationSnapshot snapshot);
-    void erase_subtree_entries_locked(const std::string& normalized_path);
+    void invalidate_watch_locked(Entry& entry);
+    void erase_subtree_entries_locked(const std::string& normalized_path,
+        GuestFileMutationKind mutation);
+    std::function<void(std::uint32_t)> notify_watch_;
+    std::atomic_bool mutations_pending_ { };
     void evict_entries_locked();
     void enqueue_mutation_locked(
         const std::string& normalized_path, GuestFileMutationKind mutation);

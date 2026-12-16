@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "foundation/darwin_version.hpp"
 #include "foundation/display_geometry.hpp"
 #include "kernel/hid_event_queue.hpp"
 
@@ -18,10 +19,18 @@ namespace ilemu {
 
 class UserlandHleRegistry;
 class UserlandHleCall;
-class DarwinVersion;
 
 class HidEventTransaction {
 public:
+    // Legacy GraphicsServices uses reusable path slots. On iOS 6,
+    // lifetime IDs 128..255 break gestures. Keep the lifetime in the
+    // queue and expose the stable, unique active slot through iOS 6.
+    static constexpr std::uint32_t finger_identity(
+        DarwinVersion version, const HidEventQueue::Contact& finger)
+    {
+        return version <= DarwinGeneration::Ios6 ? finger.index : finger.identity;
+    }
+
     struct HandMotion {
         struct Polar {
             std::array<float, 2> position;

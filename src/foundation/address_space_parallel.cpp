@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "foundation/address_space.hpp"
+#include "foundation/file_page_fault.hpp"
 
 namespace ilemu {
 
@@ -88,15 +89,26 @@ AddressSpace::ParallelAccess::~ParallelAccess()
     parallel_scope_ = previous_;
 }
 
-void AddressSpace::suspend_parallel_access()
+AddressSpace::ExecutionMemoryContext::ExecutionMemoryContext(AddressSpace& memory) noexcept
+    : actor_ { memory.task_vm_events() }
+    , lease_ { memory.mutex_.current_lease() }
+    , parallel_ { memory.parallel_scope() }
+    , exclusive_ { memory.owns_exclusive_access() }
+    , file_faults_ { FilePageFaultScope::enabled() }
 {
-    if (auto* scope = parallel_scope(); scope && scope->enabled_ && scope->lease_)
+}
+
+void AddressSpace::suspend_parallel_access(const ExecutionMemoryContext* context)
+{
+    if (auto* scope = context ? context->parallel_ : parallel_scope();
+        scope && scope->enabled_ && scope->lease_)
         scope->lease_->suspend();
 }
 
-void AddressSpace::resume_parallel_access()
+void AddressSpace::resume_parallel_access(const ExecutionMemoryContext* context)
 {
-    if (auto* scope = parallel_scope(); scope && scope->enabled_ && scope->lease_)
+    if (auto* scope = context ? context->parallel_ : parallel_scope();
+        scope && scope->enabled_ && scope->lease_)
         scope->lease_->resume();
 }
 
@@ -111,9 +123,8 @@ void AddressSpace::leave_parallel_access()
     scope->enabled_ = false;
 }
 
-std::uint8_t** AddressSpace::parallel_table_locked(bool writing)
+std::uint8_t** AddressSpace::parallel_table_locked(const ParallelAccess* scope, bool writing)
 {
-    const auto* scope = parallel_scope();
     if (!scope || !scope->enabled_)
         return nullptr;
     auto& view = *scope->view_;
@@ -121,9 +132,10 @@ std::uint8_t** AddressSpace::parallel_table_locked(bool writing)
 }
 
 AddressSpace::WriteLock AddressSpace::scalar_access_lock(
-    std::uint32_t address, std::size_t size, bool writing) const
+    std::uint32_t address, std::size_t size, bool writing,
+    const ExecutionMemoryContext* context) const
 {
-    auto lock = metadata_lock();
+    auto lock = metadata_lock(context);
     if (!lock.owns_lock())
         return lock;
     const auto* page = find_page_locked(address);
@@ -150,9 +162,10 @@ AddressSpace::WriteLock AddressSpace::scalar_access_lock(
     return lock;
 }
 
-void AddressSpace::grant_parallel_page_locked(std::uint32_t address, bool writing)
+void AddressSpace::grant_parallel_page_locked(std::uint32_t address, bool writing,
+    const ExecutionMemoryContext* context)
 {
-    const auto* scope = parallel_scope();
+    const auto* scope = context ? context->parallel_ : parallel_scope();
     if (!scope || !scope->enabled_ || !jit_page_table_enabled_ ||
         exclusive_write_observer_)
         return;
@@ -193,10 +206,13 @@ void AddressSpace::invalidate_parallel_page_locked(std::uint32_t address)
     const auto index = base / page_size;
     for (auto& [slot, entry] : parallel_state_->views) {
         static_cast<void>(slot);
-        if (entry->touched.erase(base)) {
-            entry->reads.set_entry(index, nullptr);
-            entry->writes.set_entry(index, nullptr);
-        }
+        // A grant inserts touched before installing its non-null read entry.
+        // Only this path and ParallelView::clear remove that entry.
+        if (!entry->reads.entries()[index] && !entry->writes.entries()[index])
+            continue;
+        entry->touched.erase(base);
+        entry->reads.set_entry(index, nullptr);
+        entry->writes.set_entry(index, nullptr);
     }
 }
 

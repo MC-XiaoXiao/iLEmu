@@ -854,14 +854,19 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
             call.set_return(0);
         });
 
+    const bool accelerated = registry.routine_policy() ==
+        UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration;
+    const bool force_offline = accelerated && offline_transport;
     registry.register_function(std::string { core_telephony_image },
-        "_CTRegistrationGetStatus", [](UserlandHleCall& call) {
-            return_firmware_object(call, "_kCTRegistrationStatusNotRegistered");
+        "_CTRegistrationGetStatus", [force_offline](UserlandHleCall& call) {
+            return_firmware_object(
+                call, "_kCTRegistrationStatusNotRegistered", force_offline);
         });
     registry.register_function(std::string { core_telephony_image },
-        "_CTRegistrationGetNetworkSelectionMode", [](UserlandHleCall& call) {
-            return_firmware_object(
-                call, "_kCTRegistrationNetworkSelectionModeDisabled");
+        "_CTRegistrationGetNetworkSelectionMode",
+        [force_offline](UserlandHleCall& call) {
+            return_firmware_object(call,
+                "_kCTRegistrationNetworkSelectionModeDisabled", force_offline);
         });
     registry.register_function(std::string { core_telephony_image },
         "_CTRegistrationNetworkNeedReselect",
@@ -941,6 +946,104 @@ void register_core_telephony_hle(UserlandHleRegistry& registry,
                 static_cast<void>(call.memory().write8(call.argument(2), 0));
             return_server_success(call, call.argument(0));
         });
+    if (force_offline) {
+        // 10A405 returns CTError indirectly in r0. Validate every required
+        // argument and commit both error words before writing any outputs.
+        const auto server_query = [&](const char* symbol, std::size_t last_argument,
+            auto write_outputs, std::uint32_t error = 0U,
+            UserlandHleRegistry::SymbolLookup lookup =
+                UserlandHleRegistry::SymbolLookup::Image) {
+            registry.register_function(std::string { core_telephony_image }, symbol,
+                [last_argument, write_outputs, error](UserlandHleCall& call) {
+                    const auto result = call.argument(0);
+                    if (!result ||
+                        !call.memory().accessible(result, 8U, MemoryPermission::Write)) {
+                        call.set_return(0);
+                        return;
+                    }
+                    // Arguments beyond r3 live on the guest stack, which
+                    // may alias the result or another output.
+                    std::array<std::uint32_t, 6> args { result };
+                    bool valid = true;
+                    for (std::size_t i = 1; valid && i <= last_argument; ++i) {
+                        args[i] = call.argument(i);
+                        valid = args[i] != 0;
+                    }
+                    const auto code = valid ? error : 22U;
+                    if (!call.write32(result, code ? 1U : 0U) ||
+                        !call.write32(result + 4U, code) ||
+                        (valid && !write_outputs(call, args))) {
+                        call.set_return(0);
+                        return;
+                    }
+                    call.set_return(result);
+                },
+                lookup);
+        };
+        for (const auto symbol : {
+                 "__CTServerConnectionNetworkSelectionMenuAvailable",
+                 "__CTServerConnectionIsUserIdentityModuleRequired",
+                 "__CTServerConnectionGetCellularDataIsEnabled",
+                 "__CTServerConnectionGetResetCellularAccountSettingsIsAllowed",
+                 "__CTServerConnectionGetEnableOnlyHomeNetwork",
+             }) {
+            server_query(symbol, 2U, [](UserlandHleCall& call, const auto& args) {
+                return call.memory().write8(args[2], 0);
+            });
+        }
+        server_query("__CTServerConnectionGetVoiceMailAvailable", 5U,
+            [](UserlandHleCall& call, const auto& args) {
+                const auto available = args[2];
+                const auto has_count = args[3];
+                const auto count = args[4];
+                const auto status = args[5];
+                auto& memory = call.memory();
+                return memory.accessible(available, 1U, MemoryPermission::Write) &&
+                    memory.accessible(has_count, 1U, MemoryPermission::Write) &&
+                    memory.accessible(count, 4U, MemoryPermission::Write) &&
+                    memory.accessible(status, 4U, MemoryPermission::Write) &&
+                    memory.write8(available, 0) && memory.write8(has_count, 0) &&
+                    call.write32(count, 0) && call.write32(status, 0);
+            },
+            0U, UserlandHleRegistry::SymbolLookup::ImageAndCacheLocals);
+        server_query("__CTServerConnectionGetRegistrationStatus", 2U,
+            [](UserlandHleCall& call, const auto& args) {
+                return call.write32(args[2],
+                    exported_object(call, "_kCTRegistrationStatusNotRegistered"));
+            });
+        for (const auto symbol : {
+                 "__CTServerConnectionCopyCellBroadcastAlertTypes",
+                 "__CTServerConnectionCopyCallManagementState",
+             }) {
+            server_query(symbol, 2U, [](UserlandHleCall& call, const auto& args) {
+                return call.write32(args[2], 0);
+            });
+        }
+        server_query("__CTServerConnectionGetRegistrationCauseCode", 2U,
+            [](UserlandHleCall& call, const auto& args) {
+                return call.write32(args[2], 0xffffffffU);
+            });
+        server_query("__CTServerConnectionRegisterCallService", 4U,
+            [](UserlandHleCall& call, const auto& args) {
+                return call.write32(args[4], 0);
+            },
+            equipment_info_unavailable_error);
+        server_query("__CTServerConnectionUnregisterCallService", 2U,
+            [](UserlandHleCall&, const auto&) { return true; });
+        for (const auto symbol : {
+                 "_CTCopyCallManagementState",
+                 "_CTRegistrationCopyLocalizedOperatorName",
+                 "_CTRegistrationCopySupportedDataRates",
+                 "_CTCellularDataPlanGetIsEnabled",
+                 "_CTRegistrationGetCellularDataIsEnabled",
+                 "_CTRegistrationGetInternationalDataAccessStatus",
+                 "_CTRegistrationGetCDMAInternationalRoaming",
+                 "_CTRegistrationIsCDMAInternationalRoamingSettingAllowed",
+             }) {
+            registry.register_function(std::string { core_telephony_image }, symbol,
+                [](UserlandHleCall& call) { call.set_return(0); });
+        }
+    }
     registry.register_function(std::string { core_telephony_image },
         "__CTServerConnectionCopySystemCapabilities",
         [offline_transport](UserlandHleCall& call) {

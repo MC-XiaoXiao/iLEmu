@@ -7,10 +7,10 @@ import android.net.Uri
 import java.io.File
 import com.xxiao.ilemu.firmware.DeviceOption
 
-internal class ContainerLogo(private val home: File) {
+internal class ContainerLogo(private val home: File, private val firmwareArchive: File? = null) {
     val firmware = File(home, "firmware-logo.png")
     val custom = File(home, "custom-logo.png")
-    val canRecover get() = !firmware.isFile && File(home, "firmware.ipsw").isFile
+    val canRecover get() = !firmware.isFile && firmwareArchive?.isFile == true
     val active get() = custom.takeIf { it.isFile } ?: firmware.takeIf { it.isFile }
 
     fun thumbnail(model: DeviceOption, size: Int): Bitmap {

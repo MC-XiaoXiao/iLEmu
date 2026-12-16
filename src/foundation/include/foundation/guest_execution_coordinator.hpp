@@ -49,6 +49,10 @@ struct GuestExecutionRequest {
     GuestExecutionContinuation* continuation { };
     std::chrono::steady_clock::time_point host_deadline {
         std::chrono::steady_clock::time_point::max() };
+    // Fresh JIT turns supply only external limits. The execution owner
+    // publishes the effective deadline after acquiring the memory lease.
+    bool new_host_turn { };
+    bool progress_step { };
     // CPU time on the execution owner; host waits and descheduling are excluded.
     std::uint64_t cpu_time_ns { };
     // A serial scanout can span several short host tickets. Only a real

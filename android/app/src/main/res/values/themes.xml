@@ -32,10 +32,30 @@
         <item name="colorOutline">@color/outline</item>
         <item name="colorOutlineVariant">@color/outline_variant</item>
 
-        <item name="materialCardViewStyle">@style/Widget.Material3.CardView.Filled</item>
+        <item name="materialCardViewStyle">@style/Widget.ILEmu.ContainerCard</item>
         <item name="textInputStyle">@style/Widget.Material3.TextInputLayout.OutlinedBox</item>
         <item name="ilemuDropdownStyle">@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu</item>
         <item name="ilemuIconButtonStyle">@style/Widget.Material3.Button.IconButton</item>
+        <item name="ilemuFilledIconButtonStyle">@style/Widget.ILEmu.FilledIconButton</item>
+        <item name="ilemuTonalIconButtonStyle">@style/Widget.Material3.Button.IconButton.Filled.Tonal</item>
+        <item name="ilemuTonalButtonStyle">@style/Widget.Material3.Button.TonalButton</item>
+    </style>
+
+    <style name="Widget.ILEmu.FilledIconButton" parent="Widget.Material3.Button.IconButton.Filled">
+        <item name="android:insetLeft">0dp</item>
+        <item name="android:insetRight">0dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:paddingLeft">0dp</item>
+        <item name="android:paddingRight">0dp</item>
+        <item name="android:paddingTop">0dp</item>
+        <item name="android:paddingBottom">0dp</item>
+        <item name="iconPadding">0dp</item>
+    </style>
+
+    <style name="Widget.ILEmu.ContainerCard" parent="Widget.Material3.CardView.Filled">
+        <item name="cardBackgroundColor">?attr/colorSurfaceContainer</item>
+        <item name="shapeAppearance">?attr/shapeAppearanceCornerExtraLarge</item>
     </style>
 
     <style name="TextAppearance.ILEmu.Preference" parent="TextAppearance.Material3.BodyLarge">

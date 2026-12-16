@@ -158,6 +158,7 @@ struct Runtime {
     bool image_activation_pending { };
     std::optional<std::chrono::steady_clock::time_point>
         activation_release_deadline;
+    std::optional<std::chrono::steady_clock::time_point> spawn_boost_until;
     bool jit_memory_accounted { };
     std::uint64_t translation_profile_mapping_generation { };
     std::uint64_t timer_deadline_generation { };

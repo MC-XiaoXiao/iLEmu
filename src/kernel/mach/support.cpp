@@ -896,6 +896,7 @@ namespace mach_support {
             release_kernel_send_right_locked(state, object);
         state.task_thread_port_objects.erase_task(pid);
         state.queued_mach_dependencies.erase_sender(pid);
+        state.erase_foreground_ipc_boost_locked(pid);
         std::erase_if(state.mach_importance_watch_tasks,
             [pid](const auto& entry) { return entry.second == pid; });
         std::erase_if(state.task_port_pids,

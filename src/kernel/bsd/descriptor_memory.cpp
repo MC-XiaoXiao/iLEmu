@@ -630,7 +630,7 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
             auto& destination = queue->bytes;
             destination.insert(destination.end(), bytes->begin(), bytes->end());
             endpoint->second.note_sender(process_.pid);
-            shared_state_->note_io_event_transition();
+            shared_state_->note_io_object_transition(endpoint->second.io_object_id());
             bsd_success(cpu, static_cast<std::uint32_t>(bytes->size()));
             return;
         }
@@ -904,7 +904,8 @@ void CompatibilityKernel::dispatch_bsd_descriptor_memory(
         file_status_flags_[*write_fd] = darwin::open_flag::write_only;
         descriptor_flags_[*write_fd] = 0;
         const auto pair = shared_state_->next_socket_pair++;
-        auto endpoints = make_socket_pair_endpoints(pair);
+        auto endpoints = make_socket_pair_endpoints(pair, darwin::socket::stream,
+            shared_state_->io_object_generation);
         socket_pair_endpoints_[*read_fd] = std::move(endpoints.first);
         socket_pair_endpoints_[*write_fd] = std::move(endpoints.second);
         output_.write("[network] pipe pid=" + std::to_string(process_.pid) +

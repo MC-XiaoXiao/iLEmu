@@ -1,4 +1,7 @@
 <resources>
     <attr name="ilemuDropdownStyle" format="reference" />
     <attr name="ilemuIconButtonStyle" format="reference" />
+    <attr name="ilemuFilledIconButtonStyle" format="reference" />
+    <attr name="ilemuTonalIconButtonStyle" format="reference" />
+    <attr name="ilemuTonalButtonStyle" format="reference" />
 </resources>

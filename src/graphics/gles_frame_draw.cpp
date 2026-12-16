@@ -9,6 +9,7 @@
 #include "graphics/gles_resources.hpp"
 #include "graphics/surface_store.hpp"
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <utility>
@@ -83,14 +84,16 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
     add(sizeof(std::uint32_t), pixels);
     add(sizeof(GlesRasterVertex), vertices.capacity());
     const auto names = textures(raster);
+    const bool has_textures = raster.resources &&
+        std::ranges::any_of(names, [](auto name) { return name != 0; });
     // Input image ownership and reader ordering are independent of whether
     // the destination is a native surface or an owned CPU result frame.
     constexpr auto content = GlesResourceStore::TextureSnapshot::NativeImages;
     std::size_t transports = 0;
-    if (raster.resources)
+    if (has_textures)
         add(1, raster.resources->texture_snapshot_bytes(
                    names, payload_limit, content));
-    if (raster.resources)
+    if (has_textures)
         for (const auto name : names) {
             const auto* texture = raster.resources->texture(name);
             if (!texture)
@@ -121,7 +124,7 @@ std::optional<GlesFrameDraw> GlesFrameDraw::prepare(const DisplayFrame& frame,
     }
     state->target = target;
     state->vertices = std::move(vertices);
-    if (raster.resources) {
+    if (has_textures) {
         state->textures = raster.resources->snapshot_textures(names, content);
         for (const auto name : names) {
             const auto* texture = state->textures.texture(name);
@@ -221,6 +224,17 @@ std::shared_ptr<GlesWorkResult> GlesFrameDraw::enqueue(
         }
     }
     return result_;
+}
+
+void GlesFrameDraw::recycle_vertices(
+    std::vector<GlesRasterVertex>& scratch, std::size_t limit)
+{
+    // The FIFO publishes ready after its final access to the input span.
+    if (result_ && result_->ready() && state_->vertices.capacity() <= limit &&
+        state_->vertices.capacity() > scratch.capacity()) {
+        state_->vertices.clear();
+        scratch.swap(state_->vertices);
+    }
 }
 
 bool GlesFrameDraw::complete()

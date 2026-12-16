@@ -11,6 +11,7 @@
 #include "kernel/kernel.hpp"
 
 #include "kernel/darwin_abi.hpp"
+#include "kernel/darwin_kqueue_abi.hpp"
 #include "kernel/darwin_signal_context.hpp"
 #include "kernel/task_syscall_counters.hpp"
 #include "../../mach/support.hpp"
@@ -154,6 +155,25 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
     if (process_.exited)
         return 0;
 
+    // Signal knotes count posts independently of the thread mask and
+    // disposition. The serial kernel owns both the post and copyout.
+    if (poll_gate_.attached()) {
+        bool posted = false;
+        for (auto& [fd, registrations] : kqueues_) {
+            for (auto& event : registrations) {
+                if (event.filter != darwin::kqueue::filter_signal || event.ident != signal)
+                    continue;
+                if (event.data < UINT32_MAX)
+                    ++event.data;
+                event.clear_delivered = false;
+                posted = true;
+                if (fd == darwin::kqueue::workqueue_descriptor)
+                    note_workqueue_kevent_transition();
+            }
+        }
+        if (posted)
+            note_local_io_event_transition_locked();
+    }
     const auto handler = signal_actions_[signal][0];
     if (signal != darwin::signal::resume &&
         (handler == darwin::signal::ignore_action ||
@@ -187,6 +207,7 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
     // XNU psignal selects one uthread, coalesces duplicates, and cancels
     // opposing stop/continue bits on that uthread, even when held.
     signal_state_.queue(*processor, bit);
+    invalidate_event_poll();
     // kern_sig.c keeps ordinary sender information on the process, not in
     // a fabricated per-signal FIFO. Held signals do not overwrite it.
     if (handler > darwin::signal::ignore_action &&
@@ -199,6 +220,12 @@ std::uint32_t CompatibilityKernel::deliver_signal_to_thread(
 
 bool CompatibilityKernel::process_pending_signals(std::size_t processor)
 {
+    const auto notify = [this] {
+        if (poll_gate_.attached())
+            note_local_io_event_transition_locked();
+        else
+            shared_state_->note_io_event_transition();
+    };
     auto ready = signal_state_.ready(processor);
     while (ready && !process_.exited) {
         const auto signal = static_cast<std::uint32_t>(std::countr_zero(ready)) + 1U;
@@ -209,7 +236,7 @@ bool CompatibilityKernel::process_pending_signals(std::size_t processor)
             (signal_state_.waiting_for(processor) & bit)) {
             waiting->second.selected = signal;
             signal_state_.accept_wait_signal(processor, bit);
-            shared_state_->note_io_event_transition();
+            notify();
             continue;
         }
         const auto handler = signal_actions_[signal][0];
@@ -217,20 +244,20 @@ bool CompatibilityKernel::process_pending_signals(std::size_t processor)
             handler != darwin::signal::ignore_action) {
             // Publish an AST-style event; only a safe user-return boundary
             // may consume this bit and install the ARM frame.
-            shared_state_->note_io_event_transition();
+            notify();
             refresh_pending_event_processor_locked(processor);
             if (const auto suspended = pending_signal_suspends_.find(processor);
                 suspended != pending_signal_suspends_.end() &&
                 !suspended->second.interrupted) {
                 suspended->second.interrupted = true;
-                shared_state_->note_io_event_transition();
+                notify();
             }
             if (waiting != pending_signal_waits_.end() &&
                 !waiting->second.interruption_result) {
                 waiting->second.interruption_result =
                     (signal_actions_[signal][3] & darwin::signal::restart_action_flag)
                         ? 0U : darwin::error::interrupted;
-                shared_state_->note_io_event_transition();
+                notify();
             }
             continue;
         }

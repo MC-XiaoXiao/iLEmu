@@ -23,6 +23,12 @@
 
 namespace ilemu {
 namespace {
+    constexpr std::string_view h264_h2 {
+        "/VideoDecoders/H264H2.videodecoder"
+    };
+    constexpr std::string_view vxd375_image {
+        "/AppleVXD375Framework.framework/AppleVXD375Framework"
+    };
     constexpr std::string_view h264_plugin {
         "/VideoDecoders/H264H4.videodecoder"
     };
@@ -80,6 +86,9 @@ namespace {
         return output;
     }
 
+    constexpr auto format_key = "_kCVPixelBufferPixelFormatTypeKey";
+    constexpr auto width_key = "_kCVPixelBufferWidthKey";
+
     struct DecoderSession {
         void report(UserlandHleCall& call, std::string_view stage) const
         {
@@ -107,6 +116,7 @@ namespace {
         std::uint32_t width { };
         std::uint32_t height { };
         std::uint32_t length_size { };
+        bool legacy { };
         std::uint32_t callback { };
         std::uint32_t callback_context { };
         std::uint32_t pool { };
@@ -320,7 +330,7 @@ namespace {
             registry.register_guest_function("/libsystem_c.dylib", "_free");
             registry.register_function(std::string { h264_plugin },
                 pixel_attributes, [self](UserlandHleCall& call) {
-                    if (self->h264_enabled_) {
+                    if (self->vxd390_enabled_) {
                         // The plug-in passes its requested pixel format by
                         // address. Keep the rest of its IOSurface attributes.
                         const auto format = call.argument(4);
@@ -332,8 +342,36 @@ namespace {
                     }
                     call.resume_original_persistently();
                 });
-            registry.register_function(std::string { h264_plugin },
-                "_H264H4Register", [self](UserlandHleCall& call) {
+
+            for (const auto* name : { width_key, format_key })
+                registry.register_guest_data_symbol(
+                    "/CoreVideo.framework/CoreVideo", name);
+            for (const auto* name :
+                { "_CFNumberCreate", "_CFDictionarySetValue",
+                    "_CFAllocatorReallocate", "_CFAllocatorDeallocate" })
+                registry.register_guest_function(
+                    "/CoreFoundation.framework/CoreFoundation", name);
+            registry.register_function(std::string { h264_h2 },
+                "_addNumberToDictionary", [self](UserlandHleCall& call) {
+                    self->legacy_attributes(call);
+                });
+            install_decoder(registry, false);
+            install_decoder(registry, true);
+            registry.register_function(std::string { video_toolbox_image },
+                "_VTDecompressionSessionFinishDelayedFrames",
+                [self](UserlandHleCall& call) { self->finish_delayed(call); });
+        }
+
+    private:
+        void install_decoder(UserlandHleRegistry& registry, bool legacy)
+        {
+            auto self = shared_from_this();
+            const auto plugin = legacy ? h264_h2 : h264_plugin;
+            const auto image = legacy ? vxd375_image : vxd_image;
+            const std::string prefix = legacy ? "_AppleVXD375" : "_AppleVXD390";
+            registry.register_function(std::string { plugin },
+                legacy ? "_H264H2Register" : "_H264H4Register",
+                [self](UserlandHleCall& call) {
                     if (!h264_decoder_factory()) {
                         call.resume_original_persistently();
                         return;
@@ -345,26 +383,40 @@ namespace {
                             self->registering_.erase(processor);
                         });
                 });
-            registry.register_function(std::string { vxd_image },
-                "_AppleVXD390CheckPlatform", [self](UserlandHleCall& call) {
+            registry.register_function(std::string { image },
+                prefix + "CheckPlatform",
+                [self, legacy](UserlandHleCall& call) {
                     if (!self->registering_.contains(
                             call.cpu().processor_id()) ||
                         !std::ranges::all_of(core_video_functions,
                             [&](const auto* name) {
                                 return call.symbol_address(name).has_value();
                             }) ||
-                        !call.symbol_address(pixel_attributes) ||
+                        (!legacy && !call.symbol_address(pixel_attributes)) ||
+                        (legacy &&
+                            (!call.symbol_address(width_key) ||
+                                !call.symbol_address(format_key) ||
+                                !call.symbol_address(
+                                    "_addNumberToDictionary") ||
+                                !call.symbol_address("_CFNumberCreate") ||
+                                !call.symbol_address(
+                                    "_CFDictionarySetValue"))) ||
                         !call.symbol_address("_CFRelease") ||
-                        !call.symbol_address("_realloc") ||
-                        !call.symbol_address("_free")) {
+                        !call.symbol_address(
+                            legacy ? "_CFAllocatorReallocate" : "_realloc") ||
+                        !call.symbol_address(
+                            legacy ? "_CFAllocatorDeallocate" : "_free")) {
                         call.resume_original_persistently();
                         return;
                     }
-                    self->h264_enabled_ = true;
+                    if (legacy)
+                        self->vxd375_enabled_ = true;
+                    else
+                        self->vxd390_enabled_ = true;
                     call.set_return(1U);
                 });
             const auto add = [&](const char* name, auto method) {
-                registry.register_function(std::string { vxd_image }, name,
+                registry.register_function(std::string { image }, prefix + name,
                     [self, method](UserlandHleCall& call) {
                         const auto found =
                             self->sessions_.find(call.argument(0));
@@ -375,24 +427,61 @@ namespace {
                         ((*self).*method)(call, found->second);
                     });
             };
-            registry.register_function(std::string { vxd_image },
-                "_AppleVXD390OpenConnection",
-                [self](UserlandHleCall& call) { self->open(call); });
-            add("_AppleVXD390InitializeDecoder", &Vxd390VideoHle::initialize);
-            add("_AppleVXD390GetParameter", &Vxd390VideoHle::get_parameter);
-            add("_AppleVXD390SetParameter", &Vxd390VideoHle::set_parameter);
-            add("_AppleVXD390DecodeFrame", &Vxd390VideoHle::decode);
-            add("_AppleVXD390TerminateDecoder", &Vxd390VideoHle::terminate);
-            add("_AppleVXD390CloseConnection", &Vxd390VideoHle::close);
-            registry.register_function(std::string { video_toolbox_image },
-                "_VTDecompressionSessionFinishDelayedFrames",
-                [self](UserlandHleCall& call) { self->finish_delayed(call); });
+            registry.register_function(std::string { image },
+                prefix + "OpenConnection",
+                [self, legacy](
+                    UserlandHleCall& call) { self->open(call, legacy); });
+            add("InitializeDecoder", &Vxd390VideoHle::initialize);
+            add("GetParameter", &Vxd390VideoHle::get_parameter);
+            add("SetParameter", &Vxd390VideoHle::set_parameter);
+            add("DecodeFrame", &Vxd390VideoHle::decode);
+            add("TerminateDecoder", &Vxd390VideoHle::terminate);
+            add("CloseConnection", &Vxd390VideoHle::close);
         }
 
-    private:
-        void open(UserlandHleCall& call)
+        // H264H2 constructs its pool attributes inline. Once it adds the
+        // width, replace its hardware-only YUV format list with the host
+        // decoder's BGRA format, preserving the guest's IOSurface metadata.
+        void legacy_attributes(UserlandHleCall& call)
         {
-            if (!h264_enabled_) {
+            const auto key = [&](const char* name) {
+                const auto address = call.symbol_address(name);
+                return address ? call.memory().read32(*address).value_or(0U)
+                               : 0U;
+            };
+            const auto dictionary = call.argument(0);
+            const auto format = key(format_key);
+            if (!vxd375_enabled_ || !format || !dictionary ||
+                call.argument(1) != key(width_key)) {
+                call.resume_original_persistently();
+                return;
+            }
+            call.resume_original_persistently([dictionary, format](
+                                                  UserlandHleCall& ready) {
+                const auto value = ready.allocate_data(4U, 4U);
+                if (!value || !ready.memory().write32(value, pixel_format_bgra))
+                    return;
+                arguments(ready, { 0U, 3U, value });
+                (void)ready.call_guest_function("_CFNumberCreate",
+                    [dictionary, format](UserlandHleCall& created) {
+                        const auto number = created.argument(0);
+                        if (!number)
+                            return;
+                        arguments(created, { dictionary, format, number });
+                        (void)created.call_guest_function(
+                            "_CFDictionarySetValue",
+                            [number](UserlandHleCall& updated) {
+                                arguments(updated, { number });
+                                (void)updated.call_guest_function(
+                                    "_CFRelease", [](UserlandHleCall&) { });
+                            });
+                    });
+            });
+        }
+
+        void open(UserlandHleCall& call, bool legacy)
+        {
+            if (!(legacy ? vxd375_enabled_ : vxd390_enabled_)) {
                 call.resume_original_persistently();
                 return;
             }
@@ -404,6 +493,7 @@ namespace {
                 return;
             }
             auto session = std::make_shared<DecoderSession>();
+            session->legacy = legacy;
             session->scratch = call.allocate_data(
                 sizeof(std::uint32_t), alignof(std::uint32_t));
             if (!session->scratch) {
@@ -539,8 +629,14 @@ namespace {
             }
             const auto capacity =
                 std::max(64U * 1024U, (requested + 4095U) & ~4095U);
-            arguments(call, { session->bitstream, capacity });
-            if (!call.call_guest_function("_realloc",
+            // On the older monolithic libSystem firmware dyld also defines
+            // private bootstrap malloc symbols. Use the public CF allocator.
+            if (session->legacy)
+                arguments(call, { 0U, session->bitstream, capacity, 0U });
+            else
+                arguments(call, { session->bitstream, capacity });
+            if (!call.call_guest_function(
+                    session->legacy ? "_CFAllocatorReallocate" : "_realloc",
                     [session, capacity, output](UserlandHleCall& ready) {
                         const auto pointer = ready.argument(0);
                         if (!pointer) {
@@ -591,7 +687,9 @@ namespace {
                 call.set_return(bad_argument);
                 return;
             }
-            if (!call.memory().write32(descriptor + 20U, 0U)) {
+            // VXD375 ends its stack descriptor after the frame identifier.
+            // Only VXD390 has an output status word at offset 20.
+            if (!session->legacy && !call.memory().write32(descriptor + 20U, 0U)) {
                 session->record_failure(
                     call, "could not write the decode result");
                 call.set_return(bad_argument);
@@ -664,9 +762,13 @@ namespace {
         {
             sessions_.erase(call.argument(0));
             if (session->bitstream) {
-                arguments(call, { session->bitstream });
+                if (session->legacy)
+                    arguments(call, { 0U, session->bitstream });
+                else
+                    arguments(call, { session->bitstream });
                 if (call.call_guest_function(
-                        "_free", [](UserlandHleCall& returned) {
+                        session->legacy ? "_CFAllocatorDeallocate" : "_free",
+                        [](UserlandHleCall& returned) {
                             returned.set_return(0U);
                         }))
                     return;
@@ -677,7 +779,8 @@ namespace {
         std::map<std::uint32_t, std::shared_ptr<DecoderSession>> sessions_;
         std::set<std::size_t> registering_;
         std::uint32_t next_handle_ { 0x70000000U };
-        bool h264_enabled_ { };
+        bool vxd390_enabled_ { };
+        bool vxd375_enabled_ { };
     };
 } // namespace
 

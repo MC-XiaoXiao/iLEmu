@@ -155,6 +155,67 @@ namespace {
         };
     }
 
+    constexpr auto video_range_420 = surface_fourcc('4', '2', '0', 'v');
+
+    // NV12 plane offsets include any CoreVideo header and row padding.
+    bool valid_video_planes(const SurfaceStore::Backing& backing)
+    {
+        if (backing.planes.size() != 2 || !backing.width || !backing.height ||
+            (backing.width & 1U) || (backing.height & 1U))
+            return false;
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& plane = backing.planes[i];
+            if (!plane.fits(backing.allocation_size) ||
+                plane.width < (backing.width >> i) ||
+                plane.height < (backing.height >> i) ||
+                plane.bytes_per_element != (1U << i) ||
+                plane.element_width != 1 || plane.element_height != 1 ||
+                plane.bytes_per_row < backing.width)
+                return false;
+        }
+        return true;
+    }
+
+    bool write_video_planes(AddressSpace& memory,
+        const SurfaceStore::Backing& backing,
+        std::span<const std::uint32_t> pixels)
+    {
+        if (!valid_video_planes(backing))
+            return false;
+        const auto& luma = backing.planes[0];
+        const auto& chroma = backing.planes[1];
+        const auto width = backing.width;
+        std::vector<std::byte> top_y(width), bottom_y(width), uv_row(width);
+        for (std::uint32_t y = 0; y < backing.height; y += 2) {
+            const auto top = pixels.subspan(std::size_t(y) * width, width);
+            const auto bottom =
+                pixels.subspan(std::size_t(y + 1) * width, width);
+            for (std::uint32_t x = 0; x < width; x += 2) {
+                const auto a = encode_yuv(top[x]);
+                const auto b = encode_yuv(top[x + 1]);
+                const auto c = encode_yuv(bottom[x]);
+                const auto d = encode_yuv(bottom[x + 1]);
+                top_y[x] = std::byte { a.y };
+                top_y[x + 1] = std::byte { b.y };
+                bottom_y[x] = std::byte { c.y };
+                bottom_y[x + 1] = std::byte { d.y };
+                uv_row[x] =
+                    static_cast<std::byte>((a.u + b.u + c.u + d.u + 2) / 4);
+                uv_row[x + 1] =
+                    static_cast<std::byte>((a.v + b.v + c.v + d.v + 2) / 4);
+            }
+            const auto row =
+                backing.base + luma.offset + y * luma.bytes_per_row;
+            const auto uv =
+                backing.base + chroma.offset + y / 2 * chroma.bytes_per_row;
+            if (!memory.copy_to_user(row, top_y) ||
+                !memory.copy_to_user(row + luma.bytes_per_row, bottom_y) ||
+                !memory.copy_to_user(uv, uv_row))
+                return false;
+        }
+        return true;
+    }
+
     void encode_yuv_row(std::span<const std::uint32_t> source,
         std::span<std::byte> row, bool uyvy)
     {
@@ -621,7 +682,8 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
     const auto backing = find(id);
     if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
                         !surface_is_32bit(backing->pixel_format) &&
-                        !surface_is_yuv422(backing->pixel_format)))
+                        !surface_is_yuv422(backing->pixel_format) &&
+                        backing->pixel_format != video_range_420))
         return { };
     const auto sync = shared_sync_state(id);
     if (!sync)
@@ -658,11 +720,18 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         if (!guest_changed) {
             std::copy(mapping->frame().pixels.begin(),
                 mapping->frame().pixels.end(), pixels->begin());
+        } else if (jit_imports_ && sync->matching_cpu_generation &&
+            mapping->generation() == sync->matching_cpu_generation) {
+            std::copy(pixels->begin(), pixels->end(), mapping->frame().pixels.begin());
+            baseline = *pixels;
+            sync->matching_cpu_generation = mapping->commit_write();
         } else if (baseline.size() == pixels->size()) {
             // A different host reader may already have materialized GPU data.
             // Preserve those pixels unless the guest changed them since its
             // last import; the guest baseline records guest bytes, not the
             // merged host image.
+            if (jit_imports_)
+                sync->matching_cpu_generation = 0;
             auto& current = mapping->frame().pixels;
             for (std::size_t index = 0; index < pixels->size(); ++index) {
                 const auto guest = (*pixels)[index];
@@ -676,9 +745,11 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
             std::copy(pixels->begin(), pixels->end(),
                 mapping->frame().pixels.begin());
             baseline = *pixels;
+            if (jit_imports_)
+                sync->matching_cpu_generation = mapping->commit_write();
         }
         // GPU writes are excluded by this mapping's lock until it is released.
-        // The CPU-write generation changes on destruction, the GPU one does not.
+        // Committing a CPU write does not advance the GPU generation.
         gpu_generation = mapping->gpu_generation();
     } else {
         sync->guest_pixel_snapshot = *pixels;
@@ -800,6 +871,30 @@ std::optional<std::vector<std::uint32_t>> SurfaceStore::read_guest_argb(
     if (surface_is_twiddled_1555(backing))
         return read_twiddled_1555(
             memory, backing, { 0, 0, backing.width, backing.height });
+    if (backing.pixel_format == video_range_420) {
+        if (!valid_video_planes(backing))
+            return std::nullopt;
+        const auto source =
+            memory.read_bytes(backing.base, backing.allocation_size);
+        if (!source)
+            return std::nullopt;
+        const auto& luma = backing.planes[0];
+        const auto& chroma = backing.planes[1];
+        std::vector<std::uint32_t> result(
+            std::size_t(backing.width) * backing.height);
+        for (std::uint32_t y = 0; y < backing.height; ++y) {
+            const auto* row =
+                source->data() + luma.offset + y * luma.bytes_per_row;
+            const auto* uv =
+                source->data() + chroma.offset + y / 2 * chroma.bytes_per_row;
+            for (std::uint32_t x = 0; x < backing.width; ++x)
+                result[std::size_t(y) * backing.width + x] =
+                    decode_yuv(std::to_integer<std::uint8_t>(row[x]),
+                        std::to_integer<std::uint8_t>(uv[x & ~1U]),
+                        std::to_integer<std::uint8_t>(uv[x | 1U]));
+        }
+        return result;
+    }
     const auto yuv = surface_is_yuv422(backing.pixel_format);
     const auto packed_555 = surface_is_packed_555(backing.pixel_format);
     if (!surface_is_32bit(backing.pixel_format) && !packed_555 && !yuv)
@@ -1099,6 +1194,8 @@ bool SurfaceStore::complete_cpu_readback(AddressSpace& memory,
             sync_state->shared_page_generations = generation->page_generations;
     }
     sync_state->guest_gpu_generation = captured.gpu_generation;
+    if (jit_imports_)
+        sync_state->matching_cpu_generation = 0;
     // Never replace newer host CPU/GPU contents; a failed cache commit leaves
     // native damage intact for the next reader. Guest pixels still describe
     // this call's captured boundary.
@@ -1172,7 +1269,11 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         // actual packed pixels against the last guest image in place. The
         // GPU may have newer contents which must remain untouched.
         const auto snapshot = std::as_bytes(std::span { sync_state->guest_pixel_snapshot });
-        if (backing->pixel_format == surface_pixel_format_bgra &&
+        // Raw JIT publication marks every page, even on an unchanged unlock.
+        // Keep the packed no-op shortcut for guest-owned frames so these
+        // unlocks do not cause full uploads or advance the CPU generation.
+        if ((!jit_imports_ || sync_state->matching_cpu_generation) &&
+            backing->pixel_format == surface_pixel_format_bgra &&
             backing->bytes_per_row == visible_row_bytes &&
             visible_row_bytes * backing->height == snapshot.size() &&
             written_ranges.size() == 1 && written_ranges.front().address == backing->base &&
@@ -1258,8 +1359,73 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
                 return CpuImportResult::PendingGpu;
             std::copy(pixels->begin(), pixels->end(),
                 mapping->frame().pixels.begin());
+            if (jit_imports_)
+                sync_state->matching_cpu_generation = mapping->commit_write();
         }
         sync_state->guest_pixel_snapshot = *pixels;
+        sync_state->shared_page_generations = shared_changes->page_generations;
+        return CpuImportResult::Completed;
+    }
+    if (jit_imports_) {
+        const auto surface = host_surface(id);
+        if (!surface)
+            return CpuImportResult::Failed;
+        auto mapping = surface->try_map_current_cpu(true, PerfCpuMapReason::CoreSurface);
+        // Matching generations alone do not imply ownership: a host-only
+        // readback also equalizes CPU/GPU generations. Require the exact
+        // generation of a known guest image under the surface lock. Uploads
+        // leave that generation intact, software draws and readbacks do not.
+        const bool direct = mapping && sync_state->matching_cpu_generation != 0 &&
+            mapping->generation() == sync_state->matching_cpu_generation;
+        auto& baseline = sync_state->guest_pixel_snapshot;
+        auto left = backing->width, top = backing->height;
+        std::uint32_t right = 0, bottom = 0;
+        for (const auto& region : guest_regions) {
+            const auto x = static_cast<std::uint32_t>(region.rectangle.x);
+            const auto width = region.rectangle.width;
+            for (std::uint32_t row = 0; row < region.rectangle.height; ++row) {
+                const auto y = static_cast<std::uint32_t>(region.rectangle.y) + row;
+                const auto offset = static_cast<std::size_t>(y) * backing->width + x;
+                const auto* source = region.pixels.data() + static_cast<std::size_t>(row) * width;
+                auto* previous = baseline.data() + offset;
+                if (direct) {
+                    if (std::memcmp(source, previous, width * sizeof(*source)) == 0)
+                        continue;
+                    std::copy_n(source, width, mapping->frame().pixels.data() + offset);
+                    std::copy_n(source, width, previous);
+                    left = std::min(left, x);
+                    right = std::max(right, x + width);
+                } else {
+                    // Apply differences in place, with no run list even for a
+                    // checkerboard. A pending GPU map can acknowledge unchanged
+                    // bytes, but must leave both baselines intact on a retry.
+                    std::uint32_t first = width, end = 0;
+                    for (std::uint32_t i = 0; i < width; ++i) {
+                        if (source[i] == previous[i])
+                            continue;
+                        if (!mapping)
+                            return CpuImportResult::PendingGpu;
+                        previous[i] = mapping->frame().pixels[offset + i] = source[i];
+                        first = std::min(first, i);
+                        end = i + 1;
+                    }
+                    if (!end)
+                        continue;
+                    left = std::min(left, x + first);
+                    right = std::max(right, x + end);
+                }
+                top = std::min(top, y);
+                bottom = std::max(bottom, y + 1);
+            }
+        }
+        if (right > left) {
+            mapping->set_damage({ static_cast<std::int32_t>(left),
+                static_cast<std::int32_t>(top), right - left, bottom - top });
+            const auto generation = mapping->commit_write();
+            sync_state->matching_cpu_generation = direct ? generation : 0;
+        } else if (mapping) {
+            mapping->cancel_unmodified_write();
+        }
         sync_state->shared_page_generations = shared_changes->page_generations;
         return CpuImportResult::Completed;
     }
@@ -1509,7 +1675,8 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
     const auto backing = find(id);
     if (!backing || (!surface_is_packed_555(backing->pixel_format) &&
                         !surface_is_32bit(backing->pixel_format) &&
-                        !surface_is_yuv422(backing->pixel_format))) {
+                        !surface_is_yuv422(backing->pixel_format) &&
+                        backing->pixel_format != video_range_420)) {
         return false;
     }
     const auto pixel_count =
@@ -1517,7 +1684,10 @@ bool SurfaceStore::write_argb(AddressSpace& memory, std::uint32_t id,
     if (pixel_count != pixels.size()) {
         return false;
     }
-    if (surface_is_yuv422(backing->pixel_format)) {
+    if (backing->pixel_format == video_range_420) {
+        if (!write_video_planes(memory, *backing, pixels))
+            return false;
+    } else if (surface_is_yuv422(backing->pixel_format)) {
         packed_pixels.resize(pixels.size());
         if (!pack_yuv422(
                 memory, &*backing, packed_pixels, [&](unsigned x, unsigned y) {
@@ -1654,6 +1824,8 @@ bool SurfaceStore::update_guest_snapshot(const Backing& backing,
     if (!sync_state)
         return false;
     std::lock_guard sync_lock { sync_state->mutex };
+    if (jit_imports_)
+        sync_state->matching_cpu_generation = 0;
     auto& snapshot = sync_state->guest_pixel_snapshot;
     const bool packed =
         encode_pixels && surface_is_packed_555(backing.pixel_format);

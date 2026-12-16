@@ -42,6 +42,7 @@ public:
     // Core-only completion releases the temporary native owner reference
     // before a later writable-target lookup decides whether fork needs COW.
     [[nodiscard]] bool complete();
+    void recycle_vertices(std::vector<GlesRasterVertex>& scratch, std::size_t limit);
 
 private:
     struct State;

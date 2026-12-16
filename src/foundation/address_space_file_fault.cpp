@@ -5,14 +5,15 @@
 
 namespace ilemu {
 bool AddressSpace::prepare_file_access(std::uint32_t address,
-    std::size_t size, MemoryPermission access)
+    std::size_t size, MemoryPermission access, const ExecutionMemoryContext* context)
 {
-    if (!file_pager_ || !FilePageFaultScope::enabled() || size == 0 ||
+    if (!file_pager_ || !(context ? context->file_faults_ : FilePageFaultScope::enabled()) ||
+        size == 0 ||
         size > (std::uint64_t { 1 } << 32U) - address)
         return true;
     // Preparation observes mapping metadata only. The checked access drains
     // conflicting native leases before reading or writing guest bytes.
-    auto lock = metadata_lock();
+    auto lock = metadata_lock(context);
     constexpr std::uint64_t batch_bytes =
         guest_file_read_batch_pages * page_size;
     const auto end = std::uint64_t { address } + size;

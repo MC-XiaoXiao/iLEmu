@@ -34,6 +34,11 @@
 #endif
 #include "foundation/performance.hpp"
 #include "sdl_input.hpp"
+#include "../../src/host/graphics/panel_presenter.hpp"
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <pthread.h>
+#endif
 
 #if defined(ILEMU_HAS_SDL2)
 #include <SDL.h>
@@ -91,15 +96,42 @@ namespace {
     constexpr auto sdl_presenter_surface_owner =
         std::numeric_limits<std::uint64_t>::max();
     std::atomic<std::uint64_t> next_sdl_presenter_surface { 1 };
+    // Only an active frame and the repaint cache need private staging.
+    constexpr std::size_t presentation_surface_capacity = 3;
+    // One shared budget across admission, in-flight work and fallback.
     constexpr std::size_t presentation_queue_capacity = 8;
-    constexpr std::size_t presentation_queue_lease_capacity =
-        presentation_queue_capacity + 1;
-    // Keep one extra surface slot for the repaint copy retained by
-    // last_presented_frame. Frame admission has the eight-slot ordered queue
-    // plus one bounded latest-only overflow slot below; it never grows with a
-    // burst.
-    constexpr std::size_t presentation_surface_capacity =
-        presentation_queue_lease_capacity;
+
+    struct QueuedFrame : DisplayFrame {
+        explicit QueuedFrame(DisplayFrame frame)
+            : DisplayFrame(std::move(frame))
+        {
+        }
+        bool ordering_barrier { };
+        bool black_panel { };
+    };
+
+    [[maybe_unused]] bool supersedes(
+        const QueuedFrame& next, const QueuedFrame& previous)
+    {
+        if (previous.ordering_barrier || next.ordering_barrier ||
+            next.owner_process_id != previous.owner_process_id ||
+            next.orientation != previous.orientation)
+            return false;
+        // A refresh changes only brightness on the same scanout. Never
+        // merge it with the guest frame whose sequence it reuses.
+        if (next.panel_refresh || previous.panel_refresh)
+            return next.panel_refresh && previous.panel_refresh &&
+                   next.sequence == previous.sequence &&
+                   next.host_surface == previous.host_surface;
+        if (previous.sequence == 0 || next.sequence <= previous.sequence)
+            return false;
+        if (next.black_panel && previous.black_panel)
+            return true;
+        return next.nominal_period.count() > 0 &&
+               next.nominal_period == previous.nominal_period &&
+               next.backlight_level == previous.backlight_level;
+    }
+
     constexpr auto presentation_flush_timeout = std::chrono::seconds { 5 };
 
 } // namespace
@@ -113,7 +145,7 @@ struct SdlDisplay::Impl {
     };
 
     struct CpuPresentationFrame {
-        DisplayFrame frame;
+        QueuedFrame frame;
         bool queued { };
         bool native_failed { };
         bool repainting { };
@@ -321,21 +353,11 @@ struct SdlDisplay::Impl {
     std::condition_variable presentation_idle;
     std::condition_variable cpu_presentation_available;
     std::condition_variable cpu_presentation_idle;
-    // Preserve ordered submissions until the SDL thread presents them while
-    // the queue has room. If a producer burst outruns event-loop pumping, the
-    // bounded admission policy below replaces the oldest pending frame and
-    // records that loss as display-mailbox coalescing.
-    std::deque<DisplayFrame> pending_frames;
-    // Admission must not park the guest execution thread behind a slow window
-    // compositor. When all regular queue slots are occupied, retain one latest
-    // frame behind the ordered queue. Replacing this slot is an explicit,
-    // counted coalescing event; normal 60 Hz operation never uses it.
-    std::optional<DisplayFrame> overflow_frame;
-    // Keep native submissions ordered as well. Frames are staged on this
-    // worker before acquire/present; a skipped/failed native attempt moves to
-    // the software fallback queue instead of disappearing.
-    std::deque<DisplayFrame> pending_native_frames;
-    std::deque<DisplayFrame> native_fallback_frames;
+    // Preserve ordering barriers until the shared budget is exhausted.
+    DisplayOrientation admitted_orientation { DisplayOrientation::Portrait };
+    std::deque<QueuedFrame> pending_frames;
+    std::deque<QueuedFrame> pending_native_frames;
+    std::deque<QueuedFrame> native_fallback_frames;
     bool native_fallback_active { };
     std::deque<CpuPresentationFrame> pending_cpu_frames;
     // SDL windows can lose their compositor back buffer while hidden or
@@ -351,8 +373,10 @@ struct SdlDisplay::Impl {
     std::thread presentation_thread;
     std::thread cpu_presentation_thread;
     std::atomic<std::uint64_t> presented_frames { };
+    std::atomic<std::int64_t> measured_period_ns { };
     std::size_t queued_frame_count { };
     bool presentation_stopping { };
+    bool presentation_draining { };
     bool presentation_failed { };
     bool presentation_active { };
 #if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
@@ -370,10 +394,14 @@ struct SdlDisplay::Impl {
 #if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
     // Called under frame_mutex. Check SDL's queue without pumping it so input
     // and lifecycle events already waiting still go through the host thread.
-    [[nodiscard]] bool can_admit_native_directly(const DisplayFrame& frame) const
+    [[nodiscard]] bool can_admit_native_directly(const QueuedFrame& frame) const
     {
         if (!direct_native_admission_open || !native_presenter_warmed ||
-            queued_frame_count != 0 || presentation_active ||
+            !pending_frames.empty() || !native_fallback_frames.empty() ||
+            (pending_native_frames.empty() &&
+                queued_frame_count >= presentation_queue_capacity) ||
+            (!pending_native_frames.empty() &&
+                !supersedes(frame, pending_native_frames.back())) ||
             cpu_presentation_active || native_fallback_active ||
             !pending_cpu_frames.empty() ||
             frame.panel_refresh || !frame.host_surface || !frame.presentation_lease ||
@@ -453,6 +481,32 @@ struct SdlDisplay::Impl {
         set_frame_surface_in_use_locked(frame, false);
     }
 
+    // Reuse a queued lease credit without disturbing an active worker,
+    // the frame crossing poll_events(), or an ordered native failure recovery.
+    bool evict_pending_frame_locked()
+    {
+        if (!pending_frames.empty()) {
+            pending_frames.pop_front();
+            return true;
+        }
+        if (!pending_native_frames.empty()) {
+            release_frame_surface_in_use_locked(pending_native_frames.front());
+            pending_native_frames.pop_front();
+            presentation_idle.notify_all();
+            return true;
+        }
+        const auto cpu = std::find_if(pending_cpu_frames.begin(),
+            pending_cpu_frames.end(), [](const CpuPresentationFrame& entry) {
+                return entry.queued && !entry.native_failed;
+            });
+        if (cpu == pending_cpu_frames.end())
+            return false;
+        release_frame_surface_in_use_locked(cpu->frame);
+        pending_cpu_frames.erase(cpu);
+        cpu_presentation_idle.notify_all();
+        return true;
+    }
+
     void reset_presentation_surface_pool_locked()
     {
         for (auto& slot : cpu_present_surfaces) {
@@ -492,12 +546,15 @@ struct SdlDisplay::Impl {
         running = false;
         presentation_available.notify_all();
         cpu_presentation_available.notify_all();
+        presentation_idle.notify_all();
+        cpu_presentation_idle.notify_all();
+        presentation_space_available.notify_all();
     }
 
     void abandon_queued_frames_locked()
     {
+        admitted_orientation = orientation;
         pending_frames.clear();
-        overflow_frame.reset();
         pending_native_frames.clear();
         native_fallback_frames.clear();
         native_fallback_active = false;
@@ -782,6 +839,9 @@ struct SdlDisplay::Impl {
     // pump on the Guest scheduler thread.
     bool prepare_native_frame(DisplayFrame& frame)
     {
+        if (auto* panel = dynamic_cast<PanelPresenter*>(host_graphics.get());
+            panel && panel->supports_panel_draw())
+            return stage_cpu_frame_for_native_present(frame);
         const auto requested_orientation = frame.orientation;
         if (frame.host_surface &&
             (requested_orientation != DisplayOrientation::Portrait ||
@@ -855,7 +915,7 @@ struct SdlDisplay::Impl {
     }
 
     bool queue_cpu_frame(
-        DisplayFrame frame, bool queued, bool native_failed, bool repainting)
+        QueuedFrame frame, bool queued, bool native_failed, bool repainting)
     {
         {
             std::lock_guard lock { frame_mutex };
@@ -879,6 +939,19 @@ struct SdlDisplay::Impl {
                     }
                 }
             }
+            if (queued && !native_failed && !pending_cpu_frames.empty()) {
+                auto& tail = pending_cpu_frames.back();
+                if (tail.queued && !tail.native_failed &&
+                    supersedes(frame, tail.frame)) {
+                    release_frame_surface_in_use_locked(tail.frame);
+                    tail.frame = std::move(frame);
+                    --queued_frame_count;
+                    performance_counters().record_display_queue_depth(
+                        queued_frame_count);
+                    performance_counters().record_display_mailbox_coalesced();
+                    return true;
+                }
+            }
             pending_cpu_frames.push_back(CpuPresentationFrame {
                 std::move(frame), queued, native_failed, repainting });
         }
@@ -888,12 +961,18 @@ struct SdlDisplay::Impl {
 
     void start_cpu_presenter()
     {
-        if (cpu_presentation_thread.joinable() || presentation_failed ||
-            !running)
-            return;
-        cpu_presentation_stopping = false;
-        cpu_presentation_error = { };
+        {
+            std::lock_guard lock { frame_mutex };
+            if (cpu_presentation_thread.joinable() || presentation_failed ||
+                !running)
+                return;
+            cpu_presentation_stopping = false;
+            cpu_presentation_error = { };
+        }
         cpu_presentation_thread = std::thread([this] {
+#if defined(__linux__) || defined(__ANDROID__)
+            pthread_setname_np(pthread_self(), "ilemu-sdl-cpu");
+#endif
             std::unique_lock lock { frame_mutex };
             while (true) {
                 cpu_presentation_available.wait(lock, [this] {
@@ -964,8 +1043,9 @@ struct SdlDisplay::Impl {
         if (cpu_presentation_idle.wait_until(lock,
                 std::chrono::steady_clock::now() + presentation_flush_timeout,
                 [this] {
-                    return pending_cpu_frames.empty() &&
-                           !cpu_presentation_active;
+                    return presentation_failed ||
+                           (pending_cpu_frames.empty() &&
+                               !cpu_presentation_active);
                 })) {
             return !cpu_presentation_error && !presentation_failed;
         }
@@ -993,39 +1073,84 @@ struct SdlDisplay::Impl {
 
     HostGraphicsDevice::PresentResult present_native_frame(
         const std::shared_ptr<HostGraphicsDevice>& graphics,
-        const DisplayFrame& frame)
+        const QueuedFrame& frame,
+        std::chrono::steady_clock::time_point* submitted_at)
     {
         const auto deadline =
             std::chrono::steady_clock::now() + presentation_flush_timeout;
         auto& performance = performance_counters();
         while (true) {
             performance.record_native_present_attempt();
+            const auto started = std::chrono::steady_clock::now();
+            auto* panel = dynamic_cast<PanelPresenter*>(graphics.get());
             const auto result =
-                graphics->present(frame.host_surface, frame.nominal_period);
+                panel ? panel->present_panel(frame.host_surface,
+                            frame.nominal_period, frame.orientation,
+                            frame.backlight_level, submitted_at)
+                      : graphics->present(
+                            frame.host_surface, frame.nominal_period);
             if (result != HostGraphicsDevice::PresentResult::Skipped)
                 return result;
             performance.record_native_present_skipped();
-            // A busy swapchain retains this frame and its surface lease.
-            // Retry on the presenter worker without blocking input or letting
-            // a later frame overtake it.
             std::unique_lock lock { frame_mutex };
-            if (presentation_available.wait_for(lock,
-                    std::chrono::milliseconds { 1 }, [this] {
-                        return presentation_stopping || !running ||
-                               presentation_failed;
-                    }) ||
-                std::chrono::steady_clock::now() >= deadline) {
+            // A timeout has not acquired an image. Retire this lease if the
+            // next live frame can replace it, otherwise pace immediate skips.
+            const auto stale = [&] {
+                return !pending_native_frames.empty() &&
+                       supersedes(pending_native_frames.front(), frame);
+            };
+            presentation_available.wait_until(
+                lock, started + std::chrono::milliseconds { 4 }, [&] {
+                    return presentation_stopping || !running ||
+                           presentation_failed || stale();
+                });
+            if (stale())
+                return HostGraphicsDevice::PresentResult::Skipped;
+            if (presentation_stopping || !running || presentation_failed ||
+                std::chrono::steady_clock::now() >= deadline)
                 return HostGraphicsDevice::PresentResult::Failed;
-            }
         }
     }
 
     void start_native_presenter()
     {
-        if (presentation_thread.joinable() || presentation_failed || !running)
-            return;
-        presentation_stopping = false;
-        presentation_thread = std::thread([this] {
+        std::chrono::nanoseconds display_period { };
+#if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+        // Sample on the SDL owner at surface startup. The guest cadence
+        // can be faster than the panel, especially during catch-up.
+        {
+            std::lock_guard lock { sdl_mutex };
+            SDL_DisplayMode mode { };
+            const int display = window ? SDL_GetWindowDisplayIndex(window) : -1;
+            if (display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0 &&
+                mode.refresh_rate >= 30) {
+                display_period = std::chrono::nanoseconds(1'000'000'000) /
+                                 mode.refresh_rate;
+            }
+        }
+#endif
+        {
+            std::lock_guard lock { frame_mutex };
+            if (presentation_thread.joinable() || presentation_failed || !running)
+                return;
+            presentation_stopping = false;
+        }
+        presentation_thread = std::thread([this, display_period] {
+#if defined(__linux__) || defined(__ANDROID__)
+            pthread_setname_np(pthread_self(), "ilemu-present");
+#endif
+#if defined(__ANDROID__)
+            using Clock = std::chrono::steady_clock;
+            Clock::time_point next_dequeue { };
+            std::chrono::nanoseconds paced_period { }, paced_nominal { };
+            const auto panel_interval = [&](std::chrono::nanoseconds nominal) {
+                const auto measured = measured_period_ns.load(std::memory_order_acquire);
+                return measured > 0 ? std::chrono::nanoseconds { measured } :
+                    display_period.count() ? display_period : nominal;
+            };
+#else
+            static_cast<void>(display_period);
+#endif
             std::unique_lock lock { frame_mutex };
             while (true) {
                 presentation_available.wait(lock, [this] {
@@ -1036,6 +1161,44 @@ struct SdlDisplay::Impl {
                 });
                 if (presentation_stopping)
                     return;
+#if defined(__ANDROID__)
+                // Keep the guest's nominal stream identity separate from the
+                // live panel interval. Retarget an armed slot on clock changes.
+                if (paced_period.count() > 0) {
+                    const auto interval = panel_interval(paced_nominal);
+                    if (interval != paced_period) {
+                        next_dequeue += (interval - interval / 6) -
+                            (paced_period - paced_period / 6);
+                        paced_period = interval;
+                    }
+                }
+                // Only a lone live tail can still be superseded. wait_until
+                // releases frame_mutex and admission may even remove the tail
+                // for event processing. Never retain a reference across it.
+                const auto pace_live_tail = [&] {
+                    if (pending_native_frames.size() != 1 ||
+                        queued_frame_count != 1 || presentation_stopping ||
+                        presentation_draining ||
+                        native_fallback_active || !native_fallback_frames.empty())
+                        return false;
+                    const auto& tail = pending_native_frames.front();
+                    return !tail.ordering_barrier && !tail.panel_refresh &&
+                           !tail.black_panel && tail.backlight_level != 0 &&
+                           tail.sequence != 0 &&
+                           tail.nominal_period == paced_nominal &&
+                           panel_interval(paced_nominal) == paced_period;
+                };
+                if (paced_period.count() > 0 && pace_live_tail() &&
+                    Clock::now() < next_dequeue) {
+                    presentation_available.wait_until(lock, next_dequeue,
+                        [&] { return !pace_live_tail(); });
+                    continue;
+                }
+                Clock::time_point submitted_at { };
+                auto* submission_time = &submitted_at;
+#else
+                std::chrono::steady_clock::time_point* submission_time = nullptr;
+#endif
                 auto frame = std::move(pending_native_frames.front());
                 pending_native_frames.pop_front();
                 presentation_active = true;
@@ -1072,25 +1235,54 @@ struct SdlDisplay::Impl {
                 }
                 const auto result =
                     prepared && graphics && frame.host_surface
-                        ? present_native_frame(graphics, frame)
+                        ? present_native_frame(graphics, frame, submission_time)
                         : HostGraphicsDevice::PresentResult::Failed;
                 if (result == HostGraphicsDevice::PresentResult::Queued) {
                     presented_frames.fetch_add(1, std::memory_order_release);
                     performance.record_native_present(
                         (frame.panel_refresh ? 0U : frame.sequence), frame.submitted_at);
                 } else {
-                    performance.record_native_present_failure();
+                    if (result == HostGraphicsDevice::PresentResult::Skipped)
+                        performance.record_native_present_mailbox_coalesced();
+                    else
+                        performance.record_native_present_failure();
                 }
                 std::uint64_t released_depth { };
                 lock.lock();
                 presentation_active = false;
 #if defined(__ANDROID__) && defined(ILEMU_HAS_SDL2)
+                const auto period = frame.nominal_period;
+                if (result == HostGraphicsDevice::PresentResult::Queued &&
+                    submitted_at != Clock::time_point { } &&
+                    period.count() > 0 &&
+                    period <= std::chrono::milliseconds(34) &&
+                    !frame.panel_refresh && !frame.black_panel &&
+                    frame.backlight_level != 0 && frame.sequence != 0) {
+                    const auto interval = panel_interval(period);
+                    // Advance an absolute cadence, never sleep a full period
+                    // after present returns. Start 1/6 refresh early for
+                    // wakeup, acquire and recording. Rebase on an unpaced
+                    // transition or a stall instead of banking future slots
+                    // or spending missed slots on a catch-up burst.
+                    if (paced_nominal == period && paced_period.count() > 0 &&
+                        submitted_at >= next_dequeue &&
+                        submitted_at - next_dequeue <= interval / 2) {
+                        next_dequeue += interval;
+                    } else {
+                        next_dequeue = submitted_at + interval - interval / 6;
+                    }
+                    paced_period = interval;
+                    paced_nominal = period;
+                } else if (result != HostGraphicsDevice::PresentResult::Skipped) {
+                    paced_period = { };
+                }
                 native_presenter_warmed =
-                    result == HostGraphicsDevice::PresentResult::Queued;
+                    result != HostGraphicsDevice::PresentResult::Failed;
 #endif
-                if (result == HostGraphicsDevice::PresentResult::Queued) {
+                if (result != HostGraphicsDevice::PresentResult::Failed) {
                     release_frame_surface_in_use_locked(frame);
-                    set_last_presented_frame_locked(std::move(frame));
+                    if (result == HostGraphicsDevice::PresentResult::Queued)
+                        set_last_presented_frame_locked(std::move(frame));
                     if (queued_frame_count != 0) {
                         --queued_frame_count;
                         released_depth = queued_frame_count;
@@ -1150,14 +1342,17 @@ struct SdlDisplay::Impl {
         std::unique_lock lock { frame_mutex };
         if (!presentation_thread.joinable())
             return true;
-        if (presentation_idle.wait_until(lock,
-                std::chrono::steady_clock::now() + presentation_flush_timeout,
-                [this] {
-                    return pending_native_frames.empty() &&
-                           !presentation_active;
-                })) {
-            return true;
-        }
+        presentation_draining = true;
+        presentation_available.notify_one();
+        const bool drained = presentation_idle.wait_until(lock,
+            std::chrono::steady_clock::now() + presentation_flush_timeout,
+            [this] {
+                return presentation_failed ||
+                       (pending_native_frames.empty() && !presentation_active);
+            });
+        presentation_draining = false;
+        if (drained)
+            return !presentation_failed;
         fail_presentation_locked();
         presentation_available.notify_all();
         return false;
@@ -1317,6 +1512,17 @@ SdlDisplay::vulkan_presenter_configuration() const
 #endif
 }
 
+void SdlDisplay::set_measured_display_period(std::chrono::nanoseconds period)
+{
+    // Pair the update with the wait predicate so a shorter interval cannot
+    // leave a live frame sleeping on the old deadline.
+    {
+        std::lock_guard lock { impl_->frame_mutex };
+        impl_->measured_period_ns.store(period.count(), std::memory_order_release);
+    }
+    impl_->presentation_available.notify_one();
+}
+
 void SdlDisplay::set_host_graphics(std::shared_ptr<HostGraphicsDevice> graphics)
 {
     flush_presentation();
@@ -1356,14 +1562,21 @@ void SdlDisplay::set_host_graphics(std::shared_ptr<HostGraphicsDevice> graphics)
 #endif
 }
 
-void SdlDisplay::present(DisplayFrame frame)
+void SdlDisplay::present(DisplayFrame submitted)
 {
 #if defined(ILEMU_HAS_SDL2)
+    QueuedFrame frame { std::move(submitted) };
     if (frame.width != impl_->guest_geometry.width ||
         frame.height != impl_->guest_geometry.height ||
         (frame.pixels.empty() && !frame.read_pixels)) {
         return;
     }
+    // DisplayState emits powered-off submissions as explicit opaque black
+    // CPU pixels with no cadence. Check outside frame_mutex, never read back.
+    frame.black_panel = !frame.host_surface && !frame.read_pixels &&
+        frame.nominal_period.count() == 0 && !frame.pixels.empty() &&
+        std::ranges::all_of(frame.pixels,
+            [](std::uint32_t pixel) { return pixel == 0xff000000U; });
     std::uint64_t depth { };
     bool coalesced { };
 #if defined(__ANDROID__)
@@ -1371,6 +1584,9 @@ void SdlDisplay::present(DisplayFrame frame)
 #endif
     {
         std::lock_guard lock { impl_->frame_mutex };
+        frame.ordering_barrier =
+            frame.orientation != impl_->admitted_orientation;
+        impl_->admitted_orientation = frame.orientation;
         if (impl_->presentation_stopping || impl_->presentation_failed ||
             !impl_->running) {
             coalesced = true;
@@ -1380,55 +1596,66 @@ void SdlDisplay::present(DisplayFrame frame)
             if (performance.enabled()) {
                 const auto admitted_at = std::chrono::steady_clock::now();
                 frame.native_queued_at = admitted_at;
-                performance.record_diagnostic_display_dequeue(frame.sequence, admitted_at);
-                performance.record_diagnostic_native_queue(frame.sequence, admitted_at);
-                if (frame.submitted_at != std::chrono::steady_clock::time_point { }) {
-                    const auto residence = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        admitted_at - frame.submitted_at);
+                performance.record_diagnostic_display_dequeue(
+                    frame.sequence, admitted_at);
+                performance.record_diagnostic_native_queue(
+                    frame.sequence, admitted_at);
+                if (frame.submitted_at !=
+                    std::chrono::steady_clock::time_point { }) {
+                    const auto residence =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            admitted_at - frame.submitted_at);
                     performance.record_latency(PerfLatencyKind::DisplayMailbox,
                         static_cast<std::uint64_t>(residence.count()));
                 }
             }
-            impl_->pending_native_frames.push_back(std::move(frame));
-            ++impl_->queued_frame_count;
+            auto& pending = impl_->pending_native_frames;
+            if (pending.empty()) {
+                pending.push_back(std::move(frame));
+                ++impl_->queued_frame_count;
+            } else {
+                impl_->release_frame_surface_in_use_locked(pending.back());
+                pending.back() = std::move(frame);
+                performance.record_native_present_mailbox_coalesced();
+            }
             performance.record_display_queue_depth(impl_->queued_frame_count);
             queued_directly = true;
 #endif
-        } else if (impl_->queued_frame_count < presentation_queue_capacity) {
-            impl_->pending_frames.push_back(std::move(frame));
-            ++impl_->queued_frame_count;
-            depth = impl_->queued_frame_count;
-        } else if (!impl_->pending_frames.empty()) {
-            // Keep the queue ordered but discard the oldest frame that has not
-            // yet crossed into the native presenter. The queue remains bounded
-            // and the newest state wins under an artificial or real producer
-            // burst.
-            impl_->pending_frames.pop_front();
-            impl_->pending_frames.push_back(std::move(frame));
+        } else if (!impl_->pending_frames.empty() &&
+                   supersedes(frame, impl_->pending_frames.back())) {
+            impl_->pending_frames.back() = std::move(frame);
             coalesced = true;
-            depth = impl_->queued_frame_count;
-        } else if (impl_->overflow_frame) {
-            // Native work may own every regular slot. Keep only one additional
-            // latest frame until the native sequence reaches it.
-            *impl_->overflow_frame = std::move(frame);
-            coalesced = true;
-            depth = impl_->queued_frame_count;
-        } else if (impl_->queued_frame_count <
-                   presentation_queue_lease_capacity) {
-            impl_->overflow_frame = std::move(frame);
-            ++impl_->queued_frame_count;
             depth = impl_->queued_frame_count;
         } else {
-            // Every regular and overflow lease is already owned by
-            // native/fallback work. Drop this newest submission explicitly
-            // rather than extending the queue past its bounded budget or making
-            // the Guest wait.
-            coalesced = true;
+            // A frame that needs the SDL event pump can still invalidate a
+            // stale native tail. Account for every lease first so we never
+            // cross a frame currently being processed by poll_events().
+            auto& native = impl_->pending_native_frames;
+            if (!native.empty() && impl_->pending_frames.empty() &&
+                impl_->queued_frame_count == native.size() +
+                    static_cast<std::size_t>(impl_->presentation_active) &&
+                supersedes(frame, native.back())) {
+                impl_->release_frame_surface_in_use_locked(native.back());
+                native.pop_back();
+                --impl_->queued_frame_count;
+                performance_counters().record_native_present_mailbox_coalesced();
+                impl_->presentation_idle.notify_all();
+            }
+            if (impl_->queued_frame_count < presentation_queue_capacity) {
+                impl_->pending_frames.push_back(std::move(frame));
+                ++impl_->queued_frame_count;
+            } else {
+                // Reuse one credit, or reject the incoming frame if every
+                // credit belongs to in-flight work or failure recovery.
+                if (impl_->evict_pending_frame_locked())
+                    impl_->pending_frames.push_back(std::move(frame));
+                coalesced = true;
+            }
             depth = impl_->queued_frame_count;
         }
     }
 #if defined(__ANDROID__)
-    if (queued_directly)
+    if (queued_directly || depth != 0)
         impl_->presentation_available.notify_one();
 #endif
     if (coalesced)
@@ -1436,8 +1663,14 @@ void SdlDisplay::present(DisplayFrame frame)
     if (depth != 0)
         performance_counters().record_display_queue_depth(depth);
 #else
-    static_cast<void>(frame);
+    static_cast<void>(submitted);
 #endif
+}
+
+bool SdlDisplay::needs_event_pump_after_present() const
+{
+    std::lock_guard lock { impl_->frame_mutex };
+    return !impl_->pending_frames.empty();
 }
 
 bool SdlDisplay::has_pending_presentation()
@@ -1445,7 +1678,6 @@ bool SdlDisplay::has_pending_presentation()
 #if defined(ILEMU_HAS_SDL2)
     std::lock_guard lock { impl_->frame_mutex };
     return !impl_->pending_frames.empty() ||
-           impl_->overflow_frame.has_value() ||
            !impl_->native_fallback_frames.empty();
 #else
     return false;
@@ -1548,7 +1780,7 @@ bool SdlDisplay::poll_events()
         static_cast<void>(impl_->host_graphics->refresh_presentation_surface());
         impl_->start_native_presenter();
     }
-    std::optional<DisplayFrame> frame;
+    std::optional<QueuedFrame> frame;
     bool native_failed { };
     bool repainting { };
     bool queued_frame { };
@@ -1565,16 +1797,13 @@ bool SdlDisplay::poll_events()
             frame = std::move(impl_->pending_frames.front());
             impl_->pending_frames.pop_front();
             queued_frame = true;
-        } else if (impl_->overflow_frame) {
-            frame = std::move(*impl_->overflow_frame);
-            impl_->overflow_frame.reset();
-            queued_frame = true;
         }
         // An admitted frame already supplies the redraw. Do not replay the
         // previous cache entry behind an in-flight presentation or fallback.
         if (!frame && redraw_requested && impl_->last_presented_frame &&
             impl_->queued_frame_count == 0) {
-            frame = *impl_->last_presented_frame;
+            frame.emplace(*impl_->last_presented_frame);
+            frame->ordering_barrier = true;
             repainting = true;
         }
     }
@@ -1627,18 +1856,7 @@ bool SdlDisplay::poll_events()
             bool native_coalesced { };
             {
                 std::lock_guard lock { impl_->frame_mutex };
-                // A redraw-only frame was not admitted through present(), so
-                // account for it before handing it to the native worker.
-                // Otherwise a failed native attempt would later decrement the
-                // count for an uncounted frame when it enters the fallback
-                // path. Repaint requests are not Guest submissions and may
-                // arrive as an expose/focus storm. Share the eight-slot queue
-                // plus one overflow lease with regular frames; when that
-                // bounded budget is occupied, the next repaint is redundant and
-                // is safely coalesced instead of growing the native worker
-                // queue.
-                if (!queued_frame && impl_->queued_frame_count >=
-                                         presentation_queue_lease_capacity) {
+                if (!queued_frame && impl_->queued_frame_count != 0) {
                     native_coalesced = true;
                 } else {
                     if (!queued_frame)
@@ -1652,8 +1870,19 @@ bool SdlDisplay::poll_events()
                         impl_->native_fallback_frames.push_back(
                             std::move(*frame));
                     } else {
-                        impl_->pending_native_frames.push_back(
-                            std::move(*frame));
+                        auto& pending = impl_->pending_native_frames;
+                        if (!pending.empty() &&
+                            supersedes(*frame, pending.back())) {
+                            impl_->release_frame_surface_in_use_locked(
+                                pending.back());
+                            pending.back() = std::move(*frame);
+                            --impl_->queued_frame_count;
+                            performance.record_display_queue_depth(
+                                impl_->queued_frame_count);
+                            native_coalesced = true;
+                        } else {
+                            pending.push_back(std::move(*frame));
+                        }
                         queued_native = true;
                     }
                 }
@@ -1718,6 +1947,7 @@ bool SdlDisplay::poll_events()
     }
 #endif
 #endif
+    std::lock_guard lock { impl_->frame_mutex };
     return impl_->running;
 }
 
@@ -1758,6 +1988,7 @@ bool SdlDisplay::wait_for_event(std::chrono::nanoseconds timeout)
 #else
     static_cast<void>(timeout);
 #endif
+    std::lock_guard lock { impl_->frame_mutex };
     return impl_->running;
 }
 

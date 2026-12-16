@@ -45,6 +45,7 @@ class Block;
 namespace ilemu {
 
 class JitNativeCache;
+struct SharedImmutableCodeCache;
 
 enum class JitHostIsa : std::uint8_t {
     Unknown,
@@ -53,6 +54,7 @@ enum class JitHostIsa : std::uint8_t {
 };
 
 enum class JitArtifactRetention : std::uint8_t {
+    Background,
     Normal,
     BootWorkingSet,
 };
@@ -189,6 +191,9 @@ struct JitArtifactLimits {
     // Retain evicted Android native templates for other VMs in this boot
     // and later sessions in the same process. A zero host budget disables it.
     std::size_t native_session_bytes { };
+
+    // Apply after opening the pack so disk and group budgets stay independent.
+    void bound_native_residency(std::size_t indexed_records) noexcept;
 };
 
 struct JitArtifactStoreStats {
@@ -352,6 +357,8 @@ struct JitArtifactLookup {
     };
     std::shared_ptr<JitArtifactLookupToken> token;
     bool transient_failure { };
+    // Successful pack lookup deliberately left out of the resident LRU.
+    bool transient_native_pack { };
 
     [[nodiscard]] explicit operator bool() const noexcept
     {
@@ -430,7 +437,8 @@ public:
     // completed. Independent lookups retain their own accounting state.
     [[nodiscard]] JitArtifactLookup lookup(const JitArtifactKey& key,
         JitArtifactRetention retention, bool allow_disk_payload,
-        const std::shared_ptr<JitArtifactLookupToken>& receipt) const;
+        const std::shared_ptr<JitArtifactLookupToken>& receipt,
+        bool admit_native_pack_to_resident = true) const;
     // Guest execution only submits and polls this bounded queue. The existing
     // low-priority persistence worker performs payload I/O and IR
     // deserialization, then publishes a one-shot prepared block for a later
@@ -450,7 +458,7 @@ public:
     // A successful native-template lookup is paired with completion even when
     // import fails. Account for validation and its outcome under one lock.
     void record_native_template_completed(const JitArtifactLookup& lookup,
-        bool imported, bool newly_emitted) const noexcept;
+        bool imported, bool newly_emitted, bool immutable_resident = false) const noexcept;
     void record_already_present(const JitArtifactLookup& lookup) const noexcept;
     void record_demand_native_emitted() const noexcept;
     void record_demand_emit_failed() const noexcept;
@@ -494,7 +502,19 @@ public:
     // Pressure reclamation removes only non-boot artifacts that have no
     // external users. It never changes artifact validity or Guest execution;
     // later runtime lookup simply falls back to the disk record or demand JIT.
-    std::size_t trim_resident_bytes(std::size_t target_bytes) noexcept;
+    struct PressureTrim {
+        std::optional<std::size_t> target;
+        std::size_t probes_left { };
+        std::size_t reclaimed { };
+    };
+    // One bounded slice. Return true once the target or one LRU pass is complete.
+    // The yield predicate runs under the store lock and must not reenter it.
+    bool trim_resident_bytes(PressureTrim& trim, const CancellationCheck& yield);
+    // Let queued writes drain. Cancellation and I/O errors remain terminal.
+    void set_writeback_pressure(bool pressured) noexcept
+    {
+        writeback_pressure_.store(pressured, std::memory_order_relaxed);
+    }
     // Stops optional background persistence and releases queued artifacts.
     // Guest execution and resident-cache lookups remain available.
     void cancel_writeback() noexcept;
@@ -665,6 +685,8 @@ private:
     };
 
     void touch_locked(ArtifactMap::iterator iterator) const;
+    void erase_resident_locked(ArtifactMap::iterator iterator) const;
+    void admit_transient_native_locked(const JitArtifactLookup& lookup) const noexcept;
     [[nodiscard]] std::uint64_t next_disk_generation_locked() const noexcept;
     [[nodiscard]] std::uint64_t next_benefit_generation_locked() const noexcept;
     void note_artifact_consumed_locked(
@@ -761,6 +783,7 @@ private:
     mutable std::mutex persistence_mutex_;
     mutable std::condition_variable writeback_condition_;
     mutable bool writeback_stopping_ { };
+    std::atomic<bool> writeback_pressure_ { };
     mutable bool writeback_disabled_ { };
     mutable bool background_worker_started_ { };
     mutable std::atomic<bool> writeback_cancel_requested_ { };
@@ -782,6 +805,7 @@ private:
 // supplies context identity and writable link cells for immutable artifacts.
 class ExecutionContext {
 public:
+    std::shared_ptr<SharedImmutableCodeCache> immutable_code_cache;
     ExecutionContext();
     explicit ExecutionContext(std::uint32_t process_id);
     ~ExecutionContext();

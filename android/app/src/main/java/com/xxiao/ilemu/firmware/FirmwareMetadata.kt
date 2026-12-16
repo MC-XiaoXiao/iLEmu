@@ -6,7 +6,7 @@ import java.io.File
 import java.io.InputStream
 
 internal data class DeviceOption(val identifier: String, val name: String, val board: String, val width: Int, val height: Int) {
-    override fun toString() = "$name · $identifier"
+    override fun toString() = "$name ($identifier)"
 }
 internal data class FirmwareIdentity(val version: String, val build: String, val devices: List<String>) {
     fun accepts(device: String) = devices.isEmpty() || device in devices

@@ -78,6 +78,11 @@ public:
     };
 
     void set_traits(Traits traits, bool live_donor_active = false);
+    void set_boost_dirty_flag(const std::shared_ptr<std::atomic_bool>& flag)
+    {
+        std::lock_guard lock { mutex_ };
+        boost_dirty_ = flag;
+    }
     void set_donor(bool donor);
     void set_live_donor_active(bool active);
     void inherit_traits_from(const TaskImportance& parent);
@@ -104,6 +109,7 @@ private:
     std::uint64_t assertions_ { };
     std::uint32_t legacy_assertions_ { };
     std::atomic_bool boosted_ { };
+    std::shared_ptr<std::atomic_bool> boost_dirty_;
     std::map<std::pair<ImportanceElement*, std::uint32_t>,
         std::weak_ptr<ImportanceAssertion>> inheritances_;
 };

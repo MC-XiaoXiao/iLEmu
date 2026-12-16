@@ -123,9 +123,9 @@ void CompatibilityKernel::begin_mach_receive(
                 cpu.clear_halt();
                 return;
             }
-            pending_mach_receives_.emplace(cpu.processor_id(), receive);
+            pending_mach_receives_.insert_or_assign(receive);
         } else {
-            pending_mach_receives_[cpu.processor_id()] = receive;
+            pending_mach_receives_.insert_or_assign(receive);
             if (deliver_pending_mach_locked(cpu, false))
                 return;
         }
@@ -380,9 +380,29 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
         wake_receiver = shared_state_->enqueue_mach_message_locked(
             remote_object, std::move(queued));
     }
-    remote_owner = shared_state_->mach_port_objects.lookup(remote_object)
-                       .value_or(xnu::ipc::PortObject { })
-                       .receive_owner;
+    if (const auto port = shared_state_->mach_port_objects.lookup(remote_object))
+        remote_owner = port->receive_owner;
+    if (!kernel_service_handled && remote_owner != 0U &&
+        remote_owner != process_.pid && reply_object.has_value() &&
+        userland_hle_.routine_policy() ==
+            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration) {
+        const bool foreground = system_ui_process() ||
+            shared_state_->foreground_application_attempt_process_id == process_.pid ||
+            process_.execution_policy->role() == DarwinProcessRole::FocalUi ||
+            process_.execution_policy->visible().value_or(false) ||
+            (shared_state_->active_application_scene &&
+                shared_state_->active_application_scene->process_id == process_.pid);
+        if (foreground ||
+            shared_state_->foreground_ipc_boosts_active.load(std::memory_order_relaxed)) {
+            const auto now = std::chrono::steady_clock::now();
+            // Allow one further server lookup after the direct request.
+            const auto hops = foreground ? 2U :
+                shared_state_->foreground_ipc_boost_hops_locked(process_.pid, now);
+            if (hops > 0U)
+                shared_state_->note_foreground_ipc_boost_locked(remote_owner, hops == 2U,
+                    now + std::chrono::milliseconds { 250 }, now);
+        }
+    }
     const bool trace_enqueue = !kernel_service_handled && output_.enabled("[mach]");
     if (trace_enqueue) {
         const auto queue = shared_state_->mach_queues.find(remote_object);
@@ -433,7 +453,9 @@ void CompatibilityKernel::post_mach_send(Cpu& cpu,
                          " path=" + path->string());
         }
     }
-    if (property) {
+    // A forwarded current-player rate change belongs to the guest. Retrying
+    // the fallback here could start a second player after a failed host start.
+    if (property && (property->source || property->property != "rate")) {
         if (audio_service_->observe_service_source_property(
                 property->source, property->property, property->value)) {
             output_.line(

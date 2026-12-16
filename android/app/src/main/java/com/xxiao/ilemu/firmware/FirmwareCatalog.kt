@@ -9,7 +9,7 @@ import java.net.URL
 
 internal data class FirmwareRelease(val device: String, val version: String, val build: String,
     val url: String, val size: Long, val algorithm: String, val digest: String) {
-    override fun toString() = "iOS $version ($build) · ${size / (1024 * 1024)} MB"
+    override fun toString() = "iOS $version ($build)，${size / (1024 * 1024)} MB"
     fun json() = JSONObject().put("device", device).put("version", version).put("build", build)
         .put("url", url).put("size", size).put("algorithm", algorithm).put("digest", digest)
 

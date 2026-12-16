@@ -2,14 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// Adapt guest AudioToolbox system-sound calls to emulator audio
-// services.
+// Adapt guest AudioToolbox services to the emulated audio hardware.
 
 #include "media/audio_toolbox_hle.hpp"
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
+#include "foundation/address_space.hpp"
 #include "foundation/output.hpp"
 #include "foundation/userland_hle.hpp"
 
@@ -20,10 +21,30 @@ namespace {
         "/AudioToolbox.framework/AudioToolbox"
     };
 
+    void register_audio_component(UserlandHleCall& call)
+    {
+        // AudioCodecs registers both software and hardware implementations.
+        // Without IOAudio2Transformer, advertising the hardware codec makes
+        // AudioQueue select a decoder that cannot be opened during Prime.
+        constexpr std::uint32_t decoder = 0x61646563; // 'adec'
+        constexpr std::uint32_t encoder = 0x61656e63; // 'aenc'
+        constexpr std::uint32_t apple_hardware = 0x61706877; // 'aphw'
+        const auto description = call.argument(0);
+        const auto type = call.memory().read32(description);
+        if ((type == decoder || type == encoder) &&
+            call.memory().read32(description + 8U) == apple_hardware) {
+            call.set_return(0);
+            return;
+        }
+        call.resume_original_persistently();
+    }
+
 } // namespace
 
 AudioToolboxHle::AudioToolboxHle(UserlandHleRegistry& registry)
 {
+    registry.register_function(std::string { audio_toolbox_image },
+        "_AudioComponentRegister", register_audio_component);
     const auto register_play = [&](std::string symbol) {
         registry.register_function(std::string { audio_toolbox_image },
             std::move(symbol),

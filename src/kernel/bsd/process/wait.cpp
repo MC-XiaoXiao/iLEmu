@@ -158,6 +158,7 @@ void CompatibilityKernel::dispatch_wait(Cpu& cpu, bool information)
     if (try_wait(cpu, request))
         return;
     pending_waits_.insert_or_assign(cpu.processor_id(), request);
+    poll_gate_.note_wait();
     process_.waiting_for_events = true;
     bsd_success(cpu, 0);
     cpu.halt(Dynarmic::HaltReason::UserDefined5);

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -266,13 +267,32 @@ std::optional<std::string> decode_source_create_path(
         return std::nullopt;
     std::string_view path { reinterpret_cast<const char*>(path_bytes.data()),
         path_bytes.size() };
-    if (profile->file_url_path) {
-        constexpr std::string_view local_file_url = "file://localhost";
-        constexpr std::string_view file_url = "file://";
-        if (path.starts_with(local_file_url))
-            path.remove_prefix(local_file_url.size());
-        else if (path.starts_with(file_url))
-            path.remove_prefix(file_url.size());
+    if (profile->file_url_path && path.starts_with("file://")) {
+        path.remove_prefix(std::string_view { "file://" }.size());
+        if (path.starts_with("localhost/"))
+            path.remove_prefix(std::string_view { "localhost" }.size());
+        if (!path.starts_with('/'))
+            return std::nullopt;
+        path = path.substr(0, path.find_first_of("?#"));
+        std::string decoded;
+        decoded.reserve(path.size());
+        while (!path.empty()) {
+            if (path.front() != '%') {
+                decoded.push_back(path.front());
+                path.remove_prefix(1);
+                continue;
+            }
+            if (path.size() < 3)
+                return std::nullopt;
+            unsigned char byte = 0;
+            const auto end = path.data() + 3;
+            const auto result = std::from_chars(path.data() + 1, end, byte, 16);
+            if (result.ec != std::errc {} || result.ptr != end || byte == 0)
+                return std::nullopt;
+            decoded.push_back(static_cast<char>(byte));
+            path.remove_prefix(3);
+        }
+        return decoded;
     }
     if (path.empty() || path.front() != '/')
         return std::nullopt;

@@ -20,6 +20,9 @@ internal class AppSettings(context: Context) {
     var haptics: Boolean
         get() = preferences.getBoolean("haptics", true)
         set(value) { preferences.edit().putBoolean("haptics", value).apply() }
+    var bindVolumeKeys: Boolean
+        get() = preferences.getBoolean("bindVolumeKeys", false)
+        set(value) { preferences.edit().putBoolean("bindVolumeKeys", value).apply() }
     var sessionExecutor: SessionExecutor
         get() {
             val selected = preferences.getString("sessionExecutor", null)
@@ -35,5 +38,20 @@ internal class AppSettings(context: Context) {
     var downloadThreads: Int
         get() = preferences.getInt("downloadThreads", 4).coerceIn(1, 8)
         set(value) { preferences.edit().putInt("downloadThreads", value.coerceIn(1, 8)).apply() }
+    var containerSortOrder: Int
+        get() = preferences.getInt("containerSortOrder", 0).coerceIn(0, 2)
+        set(value) { preferences.edit().putInt("containerSortOrder", value.coerceIn(0, 2)).apply() }
+    var emulatorBorderless: Boolean
+        get() = preferences.getBoolean("emulatorBorderless", false)
+        set(value) { preferences.edit().putBoolean("emulatorBorderless", value).apply() }
+    var logTailKiB: Int
+        get() = preferences.getInt("logTailKiB", 64).takeIf { it in LOG_TAIL_OPTIONS_KIB } ?: 64
+        set(value) { preferences.edit().putInt("logTailKiB", value).apply() }
+    val logTailBytes: Int get() = logTailKiB * 1024
     fun applyAppearance() { if (AppCompatDelegate.getDefaultNightMode() != appearance) AppCompatDelegate.setDefaultNightMode(appearance) }
+
+    companion object {
+        val LOG_TAIL_OPTIONS_KIB = listOf(32, 64, 128, 256, 512, 1024)
+        fun formatLogTail(kib: Int): String = if (kib >= 1024 && kib % 1024 == 0) "${kib / 1024} MiB" else "$kib KiB"
+    }
 }

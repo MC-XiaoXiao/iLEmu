@@ -13,8 +13,11 @@ namespace ilemu {
 // entirely guest-local. Callers hold KernelSharedState::socket_mutex.
 class UnixSocketNode {
 public:
-    UnixSocketNode(std::uint32_t owner, std::uint32_t group, std::uint32_t mode)
-        : owner_ { owner }, group_ { group }, mode_ { mode & 07777U } { }
+    UnixSocketNode(std::uint32_t owner, std::uint32_t group, std::uint32_t mode,
+        std::uint32_t object = 0)
+        : io_object_id { object }, owner_ { owner }, group_ { group }, mode_ { mode & 07777U } { }
+
+    const std::uint32_t io_object_id;
 
     std::uint32_t change_owner(std::uint32_t caller_uid, std::uint32_t caller_gid,
         std::uint32_t owner, std::uint32_t group)

@@ -38,6 +38,7 @@ public:
 
     using CallbackThreadLayoutQuery =
         std::function<std::optional<CallbackThreadLayout>()>;
+    using ScheduleChangeHandler = std::function<void()>;
 
     struct ScheduledIoProc {
         std::uint32_t process_id { };
@@ -56,6 +57,7 @@ public:
 
     void set_service(std::shared_ptr<AudioService> service);
     void set_output_gain(std::shared_ptr<AudioOutputGain> output_gain);
+    void set_schedule_change_handler(ScheduleChangeHandler handler);
     void reset();
     [[nodiscard]] std::optional<std::uint64_t> next_io_proc_deadline() const;
     [[nodiscard]] std::optional<ScheduledIoProc> take_due_io_proc(
@@ -74,6 +76,7 @@ private:
     [[nodiscard]] IoProcRegistration* find_io_proc(
         std::uint32_t process_id, bool native, std::uint32_t io_proc_id);
     void retire_io_proc_thread(IoProcRegistration& registration);
+    void note_schedule_change() const;
     void stop_io_proc(UserlandHleCall& call, IoProcRegistration& registration,
         IoProcContinuation completion);
     void dispose_native_io_proc(
@@ -152,7 +155,10 @@ private:
     UserlandHleRegistry& registry_;
     std::shared_ptr<AudioService> service_;
     CallbackThreadLayoutQuery callback_thread_layout_;
+    ScheduleChangeHandler schedule_change_handler_;
     std::shared_ptr<AudioOutputGain> output_gain_;
+    std::uint32_t codec_device_ { };
+    std::uint32_t fallback_output_device_ { };
     std::uint32_t buffer_frame_size_ { 1024 };
     struct StreamFormatState {
         double sample_rate { };

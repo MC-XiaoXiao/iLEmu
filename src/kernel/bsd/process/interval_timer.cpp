@@ -191,6 +191,7 @@ bool dispatch(Cpu& cpu, AddressSpace& memory, Output& output,
         timer.interval = requested->interval;
         timer.deadline = deadline_after(now, requested->value);
     }
+    state.note_local_device_timer_transition();
     output.write("[interval-timer] set pid=" + std::to_string(process.pid) +
                  " value-ns=" + std::to_string(requested->value) +
                  " interval-ns=" + std::to_string(requested->interval) + "\n");
@@ -221,6 +222,7 @@ bool service_due(KernelSharedState& state, std::uint32_t process_id,
 
     if (timer->second.interval == 0U) {
         timer->second.deadline.reset();
+        state.note_local_device_timer_transition();
         return true;
     }
 
@@ -233,13 +235,15 @@ bool service_due(KernelSharedState& state, std::uint32_t process_id,
     } else {
         timer->second.deadline = current + periods * timer->second.interval;
     }
+    state.note_local_device_timer_transition();
     return true;
 }
 
 void retire_process(KernelSharedState& state, std::uint32_t process_id)
 {
     std::lock_guard lock { state.mach_mutex };
-    state.process_interval_timers.erase(process_id);
+    if (state.process_interval_timers.erase(process_id) != 0U)
+        state.note_local_device_timer_transition();
 }
 
 } // namespace ilemu::kernel_bsd::interval_timer

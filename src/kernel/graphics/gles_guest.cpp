@@ -226,8 +226,10 @@ void OpenGlesHle::GuestFrontend::disarm(AddressSpace& memory)
 {
     owner_retired = true;
     const std::array<std::uint32_t, 3> disarmed { };
+    // Drop the queue observation only after the ARM producer is disabled.
+    // A failed write must keep register batching excluded.
     if (mapping.valid() &&
-        !memory.copy_to_user(data, std::as_bytes(std::span { disarmed })))
+        memory.copy_to_user(data, std::as_bytes(std::span { disarmed })))
         mapping = { };
 }
 } // namespace ilemu

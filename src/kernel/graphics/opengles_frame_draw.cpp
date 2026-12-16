@@ -31,6 +31,15 @@ struct OpenGlesHle::FrameDraw {
     bool indexed { };
 };
 
+void OpenGlesHle::recycle_vertices(FrameDraw& draw)
+{
+    if (!jit_draws_)
+        return;
+    auto& a = vertex_scratch_.front();
+    auto& b = vertex_scratch_.back();
+    draw.host->recycle_vertices(a.capacity() <= b.capacity() ? a : b, scratch_limit);
+}
+
 void OpenGlesHle::service_frame_draw(bool process_live)
 {
     while (!pending_frame_draws_.empty() &&
@@ -38,6 +47,7 @@ void OpenGlesHle::service_frame_draw(bool process_live)
         const auto pending = std::move(pending_frame_draws_.front());
         pending_frame_draws_.pop_front();
         const auto succeeded = pending->host->complete();
+        recycle_vertices(*pending);
         if (!process_live || pending->owner != renderer_owner_)
             continue;
         if (succeeded && pending->binding.framebuffer_texture != 0U &&
@@ -157,7 +167,7 @@ OpenGlesHle::frame_draw_predecessor(UserlandHleCall& call)
         (reader && !reader->ready()))
         return std::nullopt;
     for (const auto& unit : context->texture_units) {
-        for (const auto name : { unit.bound_texture_2d, unit.bound_texture_rectangle }) {
+        for (const auto name : { context->texture_2d(unit), unit.bound_texture_rectangle }) {
             if (!name)
                 continue;
             if (const auto* texture = resources_.texture(name)) {
@@ -290,6 +300,7 @@ try {
     pending->lease->result = pending->result;
     const auto result = pending->result;
     auto complete = [this, pending](UserlandHleCall& resumed) {
+        recycle_vertices(*pending);
         try {
             if (pending->owner != renderer_owner_ ||
                 !binding_live(pending->binding) ||

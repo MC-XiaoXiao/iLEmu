@@ -26,11 +26,12 @@ struct OpenGlesHle::TextureTargetInput {
 };
 
 bool OpenGlesHle::prepare_texture_target(
-    UserlandHleCall& call, const UserlandHleRegistry::Handler& handler)
+    UserlandHleCall& call, const GraphicsHandler& handler)
 {
     const auto symbol = call.symbol();
     if (symbol != "_glClear" && symbol != "_glDrawArrays" &&
-        symbol != "_glDrawElements")
+        symbol != "_glDrawElements" &&
+        symbol != "_glResolveMultisampleFramebufferAPPLE")
         return false;
     if (symbol == "_glDrawArrays" || symbol == "_glDrawElements") {
         const auto count = static_cast<std::int32_t>(
@@ -64,7 +65,7 @@ bool OpenGlesHle::prepare_texture_target(
             return false;
         const auto lease = program_wait(call);
         call.suspend_for_host([dependency] { return dependency->ready(); },
-            [this, lease, handler](UserlandHleCall& resumed) {
+            [this, lease, handler = handler.retain()](UserlandHleCall& resumed) {
                 lease->consume();
                 await_graphics_call(resumed, handler);
             }, dependency->sequence());
@@ -123,7 +124,7 @@ bool OpenGlesHle::prepare_texture_target(
             const auto lease = program_wait(call);
             call.suspend_for_host(
                 [bytes] { return gles_host_preparation_capacity(bytes); },
-                [this, lease, handler](UserlandHleCall& resumed) {
+                [this, lease, handler = handler.retain()](UserlandHleCall& resumed) {
                     lease->consume();
                     await_graphics_call(resumed, handler);
                 });
@@ -139,7 +140,7 @@ bool OpenGlesHle::prepare_texture_target(
         pending->credit = std::move(credit);
         pending->pixels = std::make_shared<GlesPreparedTextures>(
             resources_, names, *surface_store_);
-        await_texture_target(call, std::move(pending), handler);
+        await_texture_target(call, std::move(pending), handler.retain());
     } catch (const std::bad_alloc&) {
         fail(gles_abi::out_of_memory);
     } catch (const std::length_error&) {

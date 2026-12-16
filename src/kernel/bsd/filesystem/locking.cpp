@@ -15,6 +15,7 @@
 #include "kernel/kernel.hpp"
 #include "fsevent_info.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <array>
 #include <memory>
@@ -113,6 +114,26 @@ bool AdvisoryFileLockRegistry::try_acquire(
     file_lock.shared_owners.erase(owner);
     file_lock.exclusive_owner = owner;
     return true;
+}
+
+bool AdvisoryFileLockRegistry::has_locks_for_close(
+    const RegularFileOpenDescription& description,
+    std::optional<std::uint32_t> closing_pid) const
+{
+    std::lock_guard lock { mutex_ };
+    const auto file = description.permanent_file_id();
+    const auto owner = description.identifier();
+    if (const auto flock = locks_.find(file); flock != locks_.end() &&
+        (flock->second.exclusive_owner == owner ||
+            flock->second.shared_owners.contains(owner)))
+        return true;
+    const auto records = record_locks_.find(file);
+    return records != record_locks_.end() &&
+        std::any_of(records->second.begin(), records->second.end(),
+            [&](const auto& record) {
+                return record.owner == RecordLockOwner::open_description(owner) ||
+                    (closing_pid && record.owner == RecordLockOwner::process(*closing_pid));
+            });
 }
 
 void AdvisoryFileLockRegistry::release(

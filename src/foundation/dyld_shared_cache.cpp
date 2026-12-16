@@ -1839,6 +1839,22 @@ DyldSharedCache::ParseStats DyldSharedCache::parse_stats() noexcept
         file_view_hits, image_builds, image_hits };
 }
 
+std::shared_ptr<const DyldSharedCache>
+DyldSharedCache::generation_for_view(const ImmutableFileView& view)
+{
+    std::lock_guard lock { generation_cache_mutex };
+    for (const auto& [key, entry] : generation_cache) {
+        auto cache = entry.generation.lock();
+        if (!cache || !cache->file_view_store_)
+            continue;
+        std::lock_guard views { cache->file_view_store_->mutex };
+        for (const auto& [index, member] : cache->file_view_store_->views)
+            if (member.get() == &view)
+                return cache;
+    }
+    return {};
+}
+
 std::shared_ptr<const ImmutableFileView>
 DyldSharedCache::immutable_file_view_at(std::size_t index) const
 {

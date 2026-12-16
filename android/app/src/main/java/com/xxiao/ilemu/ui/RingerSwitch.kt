@@ -11,7 +11,9 @@ import android.view.HapticFeedbackConstants
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import androidx.appcompat.widget.AppCompatButton
+import androidx.core.content.ContextCompat
 import com.xxiao.ilemu.AppSettings
+import com.xxiao.ilemu.R
 import com.xxiao.ilemu.SessionControls
 
 /** Standard Button handles click cancellation and accessibility; artwork stays physical-size. */
@@ -50,7 +52,7 @@ internal class RingerSwitch(context: Context, controls: SessionControls, private
         // Half is hidden beneath the enclosure. Color the left half of the exposed part.
         clip.reset(); clip.addRoundRect(outline, w / 2, w / 2, Path.Direction.CW)
         canvas.save(); canvas.clipPath(clip)
-        paint.color = if (silent) 0xffe56a6a.toInt() else 0xff65bc82.toInt()
+        paint.color = ContextCompat.getColor(context, if (silent) R.color.ringer_silent else R.color.ringer_ring)
         val exposedLeft = if (rightSide) x else x - w / 2
         canvas.drawRect(exposedLeft, y - h / 2, exposedLeft + w / 4, y + h / 2, paint)
         canvas.restore()

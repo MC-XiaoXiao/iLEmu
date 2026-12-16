@@ -4,7 +4,6 @@
 #include "android_host.hpp"
 #include "android_camera.hpp"
 #include "android_sensors.hpp"
-#include "app/android_touch_timing.hpp"
 #include "app/command_line.hpp"
 #include "foundation/jit_artifact.hpp"
 #include "foundation/jit_native_cache.hpp"
@@ -21,6 +20,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <jni.h>
+#include <pthread.h>
 #include <string>
 #include <system_error>
 #include <unistd.h>
@@ -210,49 +210,19 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_xxiao_ilemu_NativeBridge_command(
         return JNI_FALSE;
     const char* text = env->GetStringUTFChars(command, nullptr);
     const bool sent = text && send_command(file, text);
+    if (sent && !stop)
+        ilemu::notify_android_control_input();
     if (text)
         env->ReleaseStringUTFChars(command, text);
     env->ReleaseStringUTFChars(path, file);
     return sent ? JNI_TRUE : JNI_FALSE;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_xxiao_ilemu_NativeBridge_beginAndroidTouchBatch(JNIEnv*, jobject)
-{
-    return ilemu::android_touch_timing::begin_live_batch() ? JNI_TRUE : JNI_FALSE;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_xxiao_ilemu_NativeBridge_annotateAndroidTouchSample(
-    JNIEnv*, jobject, jint device, jint finger, jint action, jlong when_ns,
-    jfloat x, jfloat y)
-{
-    // Android MotionEvent constants for the three actions accepted by Java.
-    Uint32 type = 0;
-    switch (action) {
-    case 0:
-        type = SDL_FINGERDOWN;
-        break;
-    case 1:
-        type = SDL_FINGERUP;
-        break;
-    case 2:
-        type = SDL_FINGERMOTION;
-        break;
-    }
-    ilemu::android_touch_timing::annotate(device, finger, type, when_ns, x, y);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_xxiao_ilemu_NativeBridge_endAndroidTouchBatch(JNIEnv*, jobject)
-{
-    ilemu::android_touch_timing::finish();
-}
-
 extern "C" int SDL_main(int argc, char** argv)
 {
     if (running.exchange(true))
         return 1;
+    pthread_setname_np(pthread_self(), "ilemu-sdl");
     struct RunningGuard {
         ~RunningGuard()
         {

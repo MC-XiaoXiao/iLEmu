@@ -157,8 +157,18 @@ namespace {
                    message.display_vsync_registration_generation ==
                        registration_generation;
         });
-        if (messages.size() != old_size)
+        if (messages.size() == old_size)
+            return;
+        if (!state.io_object_generation) {
             state.note_mach_queue_topology_change_locked();
+            return;
+        }
+        state.note_mach_queue_topology_change_locked(notification_port);
+        if (const auto links = state.mach_port_set_links_by_member.find(notification_port);
+            links != state.mach_port_set_links_by_member.end()) {
+            for (const auto& link : links->second)
+                state.note_mach_queue_topology_change_locked(link.set_object);
+        }
     }
 
     KernelSharedState::MachMessage make_vsync_message(
@@ -624,6 +634,18 @@ void deliver_due_vsync_locked(KernelSharedState& state, std::uint64_t deadline)
             performance_counters().record_display_vsync_coalesced();
         }
         registration.next_deadline = frame_time + period;
+        if (state.jit_panel_phase) {
+            // Keep the delivered edge immutable. Slew the following interval
+            // toward the nearest observed edge within the accepted panel
+            // range. Identical frame times always produce identical deadlines.
+            const auto forward = (*state.jit_panel_phase + period - frame_time % period) % period;
+            const auto interval = forward <= period / 2
+                ? std::min<std::uint64_t>(17'200'000, period + forward)
+                : std::max<std::uint64_t>(16'000'000, forward);
+            if (frame_time + interval > deadline)
+                registration.next_deadline = frame_time + interval;
+            state.display_anchor_ns = *registration.next_deadline;
+        }
         index_vsync_deadline_locked(state, connection_object);
     }
     state.note_kernel_event_transition();

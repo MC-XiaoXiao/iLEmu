@@ -30,6 +30,7 @@ inline constexpr std::int16_t filter_read = -1;
 inline constexpr std::int16_t filter_write = -2;
 inline constexpr std::int16_t filter_vnode = -4;
 inline constexpr std::int16_t filter_process = -5;
+inline constexpr std::int16_t filter_signal = -6;
 inline constexpr std::int16_t filter_timer = -7;
 inline constexpr std::int16_t filter_mach_port = -8;
 inline constexpr std::int16_t filter_user = -10;

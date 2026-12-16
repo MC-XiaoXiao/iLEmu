@@ -50,11 +50,30 @@ GuestDispatchDecision GuestDispatchPolicy::decide(
     auto result = decide_hint(scheduler, observation);
     const auto guest_control = result.reason == GuestDispatchReason::Debugger ||
                                result.reason == GuestDispatchReason::ExplicitHandoff;
-    if (host_continuation && !guest_control) {
+    if (host_continuation && !guest_control &&
+        !(observation.boost_ui && result.preferred_thread &&
+            (result.reason == GuestDispatchReason::InputTarget ||
+                result.reason == GuestDispatchReason::QueuedInput ||
+                result.reason == GuestDispatchReason::RealtimeReceiver ||
+                result.reason == GuestDispatchReason::RealtimeCallback ||
+                result.reason == GuestDispatchReason::FrameDependency ||
+                result.reason == GuestDispatchReason::IpcDependency))) {
         result.preferred_thread = host_continuation;
         result.reason = GuestDispatchReason::HostContinuation;
     }
+    // A high-priority ordinary head can itself be a UI thread. Reserve an
+    // age-based opportunity as well, subject to the same per-head debt below.
+    // Retry a denied grant rather than synchronizing with every fourth turn.
+    constexpr std::size_t age_interval = 12;
+    const bool age_turn = observation.boost_ui && !guest_control &&
+        ++ui_dispatches_ >= age_interval;
+    if (age_turn) {
+        result.preferred_thread = scheduler.oldest_runnable_thread_except();
+        result.reason = GuestDispatchReason::Ordinary;
+    }
     const auto finish = [&] {
+        if (age_turn && result.preferred_thread)
+            ui_dispatches_ = 0;
         if (result.reason == GuestDispatchReason::ForegroundProcess &&
             result.preferred_thread)
             last_foreground_preference_ = result.preferred_thread->process;
@@ -187,7 +206,7 @@ void GuestDispatchPolicy::observe_execution(std::size_t /*processor*/,
 
 GuestDispatchDecision GuestDispatchPolicy::decide_interactive_process(
     const XnuScheduler& scheduler, std::uint32_t process,
-    GuestDispatchReason reason)
+    GuestDispatchReason reason, bool boost_ui)
 {
     const auto candidate =
         scheduler.highest_priority_runnable_thread(process);
@@ -196,9 +215,8 @@ GuestDispatchDecision GuestDispatchPolicy::decide_interactive_process(
         preferred_process_burst_ = 0U;
         return { };
     }
-    // Task roles already feed XNU QoS. A locality hint must not undo
-    // the resulting priority order or spend a turn it cannot receive.
-    if (reason == GuestDispatchReason::ForegroundProcess &&
+    // Outside a bounded UI window, role hints respect native priority.
+    if (!boost_ui && reason == GuestDispatchReason::ForegroundProcess &&
         outranked_by_run_queue(scheduler, *candidate))
         return { };
     if (preferred_process_ != process) {
@@ -489,7 +507,7 @@ GuestDispatchDecision GuestDispatchPolicy::decide_hint(
         if (!scheduler.highest_priority_runnable_thread(process))
             continue;
         auto decision = decide_interactive_process(scheduler,
-            process, GuestDispatchReason::ForegroundProcess);
+            process, GuestDispatchReason::ForegroundProcess, observation.boost_ui);
         decision.explicit_handoff_stale = result.explicit_handoff_stale;
         return decision;
     }
