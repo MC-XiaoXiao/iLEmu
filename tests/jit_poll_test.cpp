@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "foundation/cpu.hpp"
+#include "foundation/guest_execution_coordinator.hpp"
 #include "foundation/output.hpp"
 #include "jit_event_poll.hpp"
 #include "kernel/darwin_abi.hpp"
@@ -35,8 +36,80 @@ static void dispatch_priority()
            GuestDispatchReason::Debugger);
 }
 
+static void exclusive_migration()
+{
+    auto memory = std::make_unique<AddressSpace>();
+    auto other = std::make_unique<AddressSpace>();
+    constexpr std::uint32_t code = 0x1000, data = 0x2000;
+    for (auto* vm : { memory.get(), other.get() }) {
+        vm->map(code, AddressSpace::page_size, MemoryPermission::Read |
+            MemoryPermission::Write | MemoryPermission::Execute);
+        vm->map(data, AddressSpace::page_size, MemoryPermission::Read | MemoryPermission::Write);
+        assert(vm->write32(code, 0xe1901f9f));     // LDREX r1, [r0]
+        assert(vm->write32(code + 4, 0xe1802f93)); // STREX r2, r3, [r0]
+        assert(vm->write32(code + 8, 0xe1a00000)); // MOV r0, r0
+    }
+    CpuCluster first(2, *memory), second(1, *other);
+    GuestExecutionCoordinator coordinator(2);
+    auto& a = first.cpu(0);
+    auto& b = second.cpu(0);
+    const auto step = [&](Cpu& cpu, unsigned pc, unsigned processor,
+                          unsigned slot = 0, unsigned channel = 0) {
+        cpu.set_cpsr(0x10);
+        cpu.registers()[0] = data;
+        cpu.registers()[3] = 42;
+        cpu.registers()[15] = pc;
+        GuestExecutionRequest request { };
+        request.cpu = &cpu;
+        request.execution_slot = slot;
+        request.host_channel = channel;
+        request.scheduled_processor = processor;
+        request.single_step = true;
+        std::array batch { &request };
+        coordinator.run(batch);
+        assert(!request.error && !request.result.fault && cpu.registers()[15] == pc + 4);
+    };
+    step(a, code, 0);
+    step(a, code + 4, 0, 0, 1); // Carrier alone can change.
+    assert(a.registers()[2] == 0 && memory->read32(data) == 42);
+    step(a, code, 0);
+    step(b, code + 8, 0);
+    step(a, code + 4, 0);
+    assert(a.registers()[2] == 1);
+    step(a, code, 0);
+    step(a, code + 4, 1);
+    assert(a.registers()[2] == 1);
+    step(a, code, 1);
+    step(a, code + 8, 1, 1);
+    step(a, code + 4, 1);
+    assert(a.registers()[2] == 1);
+    step(a, code, 1);
+    step(first.cpu(1), code + 8, 0);
+    step(a, code + 4, 1);
+    assert(a.registers()[2] == 1);
+    step(a, code, 0);
+    a.reset();
+    step(a, code + 4, 0);
+    assert(a.registers()[2] == 1);
+
+    GuestExecutionRequest left { }, right { };
+    left.cpu = &a;
+    right.cpu = &first.cpu(1);
+    left.host_channel = 0;
+    right.host_channel = 1;
+    std::array batch { &left, &right };
+    try {
+        coordinator.run(batch);
+        assert(false);
+    } catch (const std::invalid_argument&) { }
+    step(a, code, 0); // Failed validation published neither lane.
+    step(a, code + 4, 0);
+    assert(a.registers()[2] == 0);
+}
+
 int main()
 {
+    exclusive_migration();
     dispatch_priority();
     Output output(std::cout);
     auto memory = std::make_unique<AddressSpace>();

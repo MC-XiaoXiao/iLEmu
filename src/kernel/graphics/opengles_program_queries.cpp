@@ -116,7 +116,7 @@ void OpenGlesHle::register_program_queries(UserlandHleRegistry& registry)
         case gles_abi::active_uniforms:
             value = static_cast<std::uint32_t>(
                 program->native_execution ? program->active_uniforms.size()
-                                          : program->uniforms.size());
+                                          : program->uniforms->size());
             break;
         case gles_abi::active_uniform_max_length:
             for (const auto& variable : program->active_uniforms)

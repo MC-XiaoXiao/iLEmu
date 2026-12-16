@@ -1118,6 +1118,39 @@ bool GlesResourceStore::needs_texture_render_target(std::uint32_t name,
            (writable && image.native_lifetime.use_count() > 1);
 }
 
+std::optional<GlesResourceStore::TextureLevel>
+GlesResourceStore::allocate_texture_target(const TextureLevel& source,
+    const std::shared_ptr<GlesRenderer>& renderer,
+    std::shared_ptr<GlesRendererOwner> lifetime, std::uint64_t owner,
+    std::uint64_t target_namespace, bool gpu_clone)
+{
+    if (!renderer || !lifetime || !source.width || !source.height || source.surface_id ||
+        source.pixels().size() != static_cast<std::size_t>(source.width) * source.height)
+        return std::nullopt;
+    // A GL name can outlive several physical images (fork, COW, queued work).
+    const auto identity = allocate_texture_revision();
+    if (identity >= target_namespace)
+        return std::nullopt;
+    const HostSurfaceKey key { owner, target_namespace | identity };
+    auto native = std::make_shared<GlesTextureTarget>(renderer, std::move(lifetime), key);
+    if (!native->activate())
+        return std::nullopt;
+    const HostSurfaceDescriptor descriptor { source.width, source.height,
+        source.width * 4U, surface_pixel_format_bgra, PerfSurfaceKind::GlesRenderTarget };
+    auto surface = renderer->create_surface(key, descriptor,
+        gpu_clone ? std::span<const std::uint32_t> { } : source.pixels());
+    if (!surface)
+        return std::nullopt;
+    auto candidate = source; // Keep the shared CPU image and its completeness.
+    candidate.host_surface = std::move(surface);
+    candidate.native_lifetime = std::move(native);
+    candidate.host_generation = candidate.host_surface->cpu_generation();
+    candidate.argb_generation = gpu_clone ? 0 : candidate.host_generation;
+    if (gpu_clone)
+        candidate.revision = identity;
+    return candidate;
+}
+
 std::shared_ptr<HostSurface> GlesResourceStore::ensure_texture_render_target(
     std::uint32_t name, std::uint32_t level_index,
     std::shared_ptr<GlesRenderer> renderer,
@@ -1135,34 +1168,17 @@ std::shared_ptr<HostSurface> GlesResourceStore::ensure_texture_render_target(
                 level->second.height) {
         return nullptr;
     }
-    const auto descriptor = HostSurfaceDescriptor { level->second.width,
-        level->second.height, level->second.width * 4U,
-        surface_pixel_format_bgra, PerfSurfaceKind::GlesRenderTarget };
     if (needs_texture_render_target(name, level_index, writable)) {
         if (level->second.host_surface &&
             level->second.argb_generation !=
                 std::max(level->second.host_surface->cpu_generation(),
                     level->second.host_surface->gpu_generation()))
             return nullptr; // The guest preparation boundary must capture first.
-        // Names may be reused while another fork or host packet still owns
-        // the old image. Reserve a new identity from the existing revision
-        // sequence rather than deriving physical identity from the GL name.
-        const auto identity = allocate_texture_revision();
-        if (identity >= target_namespace)
+        auto candidate = allocate_texture_target(level->second, renderer,
+            std::move(lifetime), owner, target_namespace, false);
+        if (!candidate)
             return nullptr;
-        const auto key = HostSurfaceKey { owner, target_namespace | identity };
-        auto native = std::make_shared<GlesTextureTarget>(
-            renderer, std::move(lifetime), key);
-        if (!native->activate())
-            return nullptr;
-        auto surface = renderer->create_surface(key, descriptor, level->second.pixels());
-        if (!surface)
-            return nullptr;
-        level->second.host_surface = std::move(surface);
-        level->second.native_lifetime = std::move(native);
-        level->second.host_generation =
-            level->second.host_surface->cpu_generation();
-        level->second.argb_generation = level->second.host_generation;
+        level->second = std::move(*candidate);
     }
     // A texture's first row is its GL lower edge. Native host targets use a
     // top-left row origin, so ordinary framebuffer rendering reverses Y.

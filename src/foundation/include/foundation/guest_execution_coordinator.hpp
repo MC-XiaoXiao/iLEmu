@@ -59,8 +59,9 @@ struct GuestExecutionRequest {
     // continuation may use the longer absolute deadline.
     bool continue_until_host_deadline { };
     // Native carriers can outnumber the configured guest processors.
-    // Ordinary execution binds its channel to execution_slot.
+    // A JIT carrier and its process-local execution slot are independent.
     std::optional<std::size_t> host_channel { };
+    std::optional<std::size_t> scheduled_processor { };
     execution::NativeDispatch* native_dispatch { };
 
     [[nodiscard]] std::size_t channel() const noexcept
@@ -117,6 +118,7 @@ public:
     [[nodiscard]] static bool in_execution_channel() noexcept;
 
 private:
+    void bind_processor_locked(GuestExecutionRequest& request);
     void publish_locked(GuestExecutionRequest& request,
         execution::GuestCooperationSignal* commit_signal = nullptr,
         std::uint64_t commit_generation = 0, bool control_owner = false);

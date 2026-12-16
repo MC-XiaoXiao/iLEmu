@@ -458,9 +458,7 @@ void EmulatorSession::run()
     }
     if (explicit_processor_count) {
         const auto monitor_warning = native_a32 ? "" :
-            " warning=\"--cores overrides the device topology; execution-slot "
-            "LDREX state follows the host slot and process-local "
-            "ExclusiveMonitor does not model cross-process shared-page atomics\"";
+            " warning=\"--cores overrides the device topology\"";
         output.line(
             "[cpu] mode=stress/dev cores=" +
             std::to_string(guest_processor_count) +
@@ -2012,27 +2010,27 @@ void EmulatorSession::run()
         runtime.kernel->set_thread_state_query(
             [&runtime_index](std::uint32_t pid, std::uint32_t slot,
                 std::uint32_t flavor, std::span<std::uint32_t> state) {
-                const auto* runtime = runtime_index.find(pid);
-                if (runtime == nullptr || slot >= runtime->cpus->size() ||
-                    slot >= runtime->allocated.size() || !runtime->allocated[slot])
+                const auto* target = runtime_index.find(pid);
+                if (target == nullptr || slot >= target->cpus->size() ||
+                    slot >= target->allocated.size() || !target->allocated[slot])
                     return false;
                 return darwin::arm_thread::read_state(
-                    runtime->cpus->cpu(slot), flavor, state);
+                    target->cpus->cpu(slot), flavor, state);
             });
         runtime.kernel->set_thread_state_update_handler(
             [&runtime_index, &scheduler, &pending_kernel_entries, native_a32](
                 std::uint32_t pid, std::uint32_t slot,
                 std::uint32_t flavor, std::span<const std::uint32_t> state) {
-                const auto* runtime = runtime_index.find(pid);
-                if (runtime == nullptr || slot >= runtime->cpus->size() ||
-                    slot >= runtime->allocated.size() || !runtime->allocated[slot])
+                const auto* target = runtime_index.find(pid);
+                if (target == nullptr || slot >= target->cpus->size() ||
+                    slot >= target->allocated.size() || !target->allocated[slot])
                     return false;
                 if (!darwin::arm_thread::write_state(
-                        runtime->cpus->cpu(slot), flavor, state))
+                        target->cpus->cpu(slot), flavor, state))
                     return false;
                 if (native_a32 && flavor == darwin::arm_thread::general_state_flavor) {
                     for (auto& entry : pending_kernel_entries) {
-                        if (entry.runtime != runtime || entry.thread_index != slot ||
+                        if (entry.runtime != target || entry.thread_index != slot ||
                             !scheduler.native_slice_pending(entry.scheduled))
                             continue;
                         auto& result = entry.execution.result;
@@ -2052,13 +2050,13 @@ void EmulatorSession::run()
         runtime.kernel->set_thread_pointer_update_handler(
             [&runtime_index](std::uint32_t pid, std::uint32_t slot,
                 std::optional<std::uint32_t> cthread_self) {
-                const auto* runtime = runtime_index.find(pid);
-                if (runtime == nullptr || slot >= runtime->cpus->size() ||
-                    slot >= runtime->allocated.size() ||
-                    !runtime->allocated[slot]) {
+                const auto* target = runtime_index.find(pid);
+                if (target == nullptr || slot >= target->cpus->size() ||
+                    slot >= target->allocated.size() ||
+                    !target->allocated[slot]) {
                     return false;
                 }
-                runtime->cpus->cpu(slot).set_cthread_self(cthread_self);
+                target->cpus->cpu(slot).set_cthread_self(cthread_self);
                 return true;
             });
         runtime.kernel->set_thread_abort_handler(
@@ -2304,11 +2302,11 @@ void EmulatorSession::run()
                     PerformanceLatencyScope latency {
                         PerfLatencyKind::SpawnImageLoad
                     };
-                    ProcessLoader loader { rootfs, *child_runtime->memory,
+                    ProcessLoader child_loader { rootfs, *child_runtime->memory,
                         guest_architecture, session_catalog.index(),
                         darwin_version };
                     loaded =
-                        loader.load(std::move(image), environment);
+                        child_loader.load(std::move(image), environment);
                 }
                 if (native_a32)
                     child_runtime->memory->set_native_image_probe_address(loaded.main_header);
@@ -2463,19 +2461,19 @@ void EmulatorSession::run()
         runtime.kernel->set_task_memory_region_query(
             [&runtime_index](std::uint32_t pid, std::uint32_t address)
                 -> std::optional<AddressSpace::MappingRegion> {
-                const auto* runtime = runtime_index.find(pid);
-                if (runtime == nullptr)
+                const auto* target = runtime_index.find(pid);
+                if (target == nullptr)
                     return std::nullopt;
-                return runtime->memory->mapping_region_at_or_after(address);
+                return target->memory->mapping_region_at_or_after(address);
             });
         runtime.kernel->set_task_memory_share_query(
             [&runtime_index](
                 std::uint32_t pid, std::uint32_t address, std::uint32_t size)
                 -> std::optional<CompatibilityKernel::SharedTaskMemoryRange> {
-                const auto* runtime = runtime_index.find(pid);
-                if (runtime == nullptr)
+                const auto* target = runtime_index.find(pid);
+                if (target == nullptr)
                     return std::nullopt;
-                return runtime->memory->share_mapping(address, size);
+                return target->memory->share_mapping(address, size);
             });
         runtime.kernel->set_scheduler_preemption_query(
             [runtime_ptr, &scheduler, disable_scheduler_preemption](
@@ -2533,15 +2531,15 @@ void EmulatorSession::run()
             [runtime_ptr, &scheduler](std::size_t processor,
                 CompatibilityKernel::LegacyDaemonThreadAction action,
                 std::int32_t importance) {
-                const auto& process = runtime_ptr->kernel->process();
-                if (process.execution_policy->type() != DarwinProcessType::LegacyAppleDaemon)
+                const auto& task = runtime_ptr->kernel->process();
+                if (task.execution_policy->type() != DarwinProcessType::LegacyAppleDaemon)
                     return false;
-                const XnuThreadId thread { process.pid,
+                const XnuThreadId thread { task.pid,
                     static_cast<std::uint32_t>(processor) };
                 if (action == CompatibilityKernel::LegacyDaemonThreadAction::SaveImportance)
                     return scheduler.save_legacy_daemon_importance(thread, importance);
                 return scheduler.set_legacy_daemon_background(thread,
-                    process.thread_base_priority,
+                    task.thread_base_priority,
                     action == CompatibilityKernel::LegacyDaemonThreadAction::Background);
             });
         runtime.kernel->set_thread_policy_handler(
@@ -2995,11 +2993,11 @@ void EmulatorSession::run()
         return std::to_string(timestamp->device_monotonic_time) + "/" +
                std::to_string(timestamp->host_steady_nanoseconds);
     };
-    const auto transition_process = [](const auto& process) {
-        if (!process)
+    const auto format_transition_process = [](const auto& identity) {
+        if (!identity)
             return std::string { "none" };
-        return std::to_string(process->process_id) + "/" +
-               std::to_string(process->incarnation);
+        return std::to_string(identity->process_id) + "/" +
+               std::to_string(identity->incarnation);
     };
     const auto transition_terminal = [](const auto terminal) {
         using Terminal = KernelSharedState::ForegroundTransitionTerminalState;
@@ -3029,8 +3027,8 @@ void EmulatorSession::run()
                 " generation=" + std::to_string(snapshot->generation) +
                 " token=" + std::to_string(snapshot->launch_token) +
                 " input-sequence=" + std::to_string(snapshot->input_sequence) +
-                " source=" + transition_process(snapshot->source) +
-                " destination=" + transition_process(snapshot->destination) +
+                " source=" + format_transition_process(snapshot->source) +
+                " destination=" + format_transition_process(snapshot->destination) +
                 " input-complete=" +
                 transition_timestamp(snapshot->input_completed) + " spawned=" +
                 transition_timestamp(snapshot->spawned) + " event-port-ready=" +
@@ -4602,19 +4600,19 @@ void EmulatorSession::run()
         std::optional<XnuThreadId> frame_dependency_thread;
         const auto prefer_display_dependency = [&](Runtime& runtime,
                                                     bool follow_inflight) {
-            const auto process = runtime.kernel->process().pid;
-            if (display_lease_expired && display_urgent_process == process)
+            const auto pid = runtime.kernel->process().pid;
+            if (display_lease_expired && display_urgent_process == pid)
                 return;
             const auto prefer_runnable = [&](std::optional<std::size_t> processor) {
                 if (!processor)
                     return;
-                const XnuThreadId thread { process,
+                const XnuThreadId thread { pid,
                     static_cast<std::uint32_t>(*processor) };
                 const auto info = scheduler.info(thread);
                 if (info && info->state == XnuThreadState::Runnable)
                     frame_dependency_thread = thread;
             };
-            const auto display = display_urgent_process == process
+            const auto display = display_urgent_process == pid
                 ? display_dispatch_snapshot
                 : runtime.kernel->display_vsync_scheduling_snapshot();
             if (native_a32)
@@ -5233,6 +5231,22 @@ void EmulatorSession::run()
             }
         }
         for (auto& prepared : prepared_slices) {
+            if (!native_a32 && !options.executor_factory && !tiered_execution) {
+                auto& execution = prepared.execution;
+                execution.host_channel = prepared.scheduled.processor;
+                execution.scheduled_processor = prepared.scheduled.processor;
+                // Each runtime owns a single CpuCluster. Serial windows reuse
+                // slot zero even when a recovery step split a selected batch.
+                execution.execution_slot = 0;
+                if (parallel_guest_batch) {
+                    for (const auto& prior : prepared_slices) {
+                        if (&prior == &prepared)
+                            break;
+                        if (prior.runtime->cpus == prepared.runtime->cpus)
+                            ++execution.execution_slot;
+                    }
+                }
+            }
             // Concurrent workers publish execution state and dirty memory.
             // The control owner enters a singleton's syscalls directly.
             prepared.deferred_svc = parallel_guest_batch;
@@ -5319,7 +5333,8 @@ void EmulatorSession::run()
             }
         }
 
-        if (!native_a32 && guest_processor_count == 1 && !prepared_slices.empty() &&
+        if (!native_a32 && (options.executor_factory || tiered_execution) &&
+            guest_processor_count == 1 && !prepared_slices.empty() &&
             last_serial_thread !=
                 std::optional<XnuThreadId> {
                     prepared_slices.front().scheduled.thread }) {
@@ -6037,15 +6052,15 @@ void EmulatorSession::run()
                             quota_now, runtime->task_suspended);
                     if (!over_budget && !cold_suspended)
                         continue;
-                    const auto& process = runtime->kernel->process();
+                    const auto& candidate_process = runtime->kernel->process();
                     if (!runtime->jit_cache_reservation ||
                         !runtime->cpus->has_execution_resources() ||
-                        process.exited || runtime->pending_exec ||
+                        candidate_process.exited || runtime->pending_exec ||
                         (runtime->execution_prepare_task &&
                             !runtime->execution_prepare_task->finished()) ||
                         runtime->jit_cache_activity.idle_for(quota_now) <
                             jit_quota_refresh_period ||
-                        scheduler.process_runnable_count(process.pid) != 0U) {
+                        scheduler.process_runnable_count(candidate_process.pid) != 0U) {
                         continue;
                     }
                     const auto bytes = cold_suspended

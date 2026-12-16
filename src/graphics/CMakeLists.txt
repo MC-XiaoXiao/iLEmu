@@ -41,6 +41,7 @@ configure_file(assets/boot_placeholder.hpp.in boot_placeholder.hpp @ONLY)
 target_include_directories(ilemu_graphics PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_library(iLEmu::graphics ALIAS ilemu_graphics)
 ilemu_configure_module(ilemu_graphics)
+target_include_directories(ilemu_graphics SYSTEM PUBLIC "${ILEMU_BOOST_DIR}")
 target_link_libraries(ilemu_graphics
     PUBLIC iLEmu::foundation
     PRIVATE PNG::PNG Threads::Threads)

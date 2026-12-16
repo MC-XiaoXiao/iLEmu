@@ -9,10 +9,46 @@
 #include "graphics/gles_abi.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <utility>
 
 namespace ilemu {
+
+void GlesProgramState::Program::refresh_samplers()
+{
+    constexpr std::uint32_t sampler_2d = 0x8b5e, sampler_cube = 0x8b60;
+    constexpr auto units = gles_abi::programmable_texture_unit_count;
+    samplers.reset();
+    for (const auto& active : active_uniforms) {
+        // GLES2 scalar, vector and matrix types cannot sample a texture.
+        if (active.type == gles_abi::float_type || active.type == 0x1404 ||
+            (active.type >= 0x8b50 && active.type <= 0x8b5c))
+            continue;
+        if ((active.type != sampler_2d && active.type != sampler_cube) ||
+            active.size != 1 || active.name.empty() ||
+            active.name.find('[') != std::string::npos) {
+            samplers.set();
+            return;
+        }
+        std::int32_t unit = 0; // GL initializes sampler uniforms to zero.
+        if (const auto location = uniform_locations.find(active.name);
+            location != uniform_locations.end()) {
+            const auto& value = uniforms->at(location->second);
+            if (!value.integer && value.value_count) {
+                samplers.set();
+                return;
+            }
+            unit = value.integer.value_or(0);
+        }
+        if (unit < 0 || static_cast<std::size_t>(unit) >= units) {
+            samplers.set();
+            return;
+        }
+        samplers.set(static_cast<std::size_t>(unit) +
+            (active.type == sampler_cube ? units : 0U));
+    }
+}
 
 void GlesProgramState::reset()
 {
@@ -198,7 +234,7 @@ std::int32_t GlesProgramState::uniform_location(
     program_value->uniform_locations.emplace(owned_name, location);
     Uniform uniform;
     uniform.name = std::move(owned_name);
-    program_value->uniforms.emplace(location, std::move(uniform));
+    program_value->writable_uniforms().emplace(location, std::move(uniform));
     return location;
 }
 
@@ -208,17 +244,29 @@ bool GlesProgramState::set_uniform(std::uint32_t program_name,
     auto* program_value = program(program_name);
     if (program_value == nullptr || !program_value->linked)
         return false;
-    const auto found = program_value->uniforms.find(location);
-    if (found == program_value->uniforms.end() ||
+    const auto found = program_value->uniforms->find(location);
+    if (found == program_value->uniforms->end() ||
         values.size() > maximum_uniform_components) {
         return false;
     }
+    const auto& previous = found->second;
+    if (!previous.integer && previous.value_count == previous.values.size() &&
+        previous.values.size() >= values.size() &&
+        (values.empty() || std::memcmp(previous.values.data(), values.data(),
+            values.size_bytes()) == 0))
+        return true;
+    // Float updates cannot select a sampler. Revisit reflection only if
+    // this replaces an integer (which could have selected a texture unit).
+    const bool replaced_integer = previous.integer.has_value();
     // A partial upload preserves the remaining array elements.
-    if (found->second.values.size() < values.size())
-        found->second.values.resize(values.size());
-    std::copy(values.begin(), values.end(), found->second.values.begin());
-    found->second.value_count = found->second.values.size();
-    found->second.integer.reset();
+    auto& target = program_value->writable_uniforms().at(location);
+    if (target.values.size() < values.size())
+        target.values.resize(values.size());
+    std::copy(values.begin(), values.end(), target.values.begin());
+    target.value_count = target.values.size();
+    target.integer.reset();
+    if (replaced_integer && program_value->native_execution)
+        program_value->refresh_samplers();
     return true;
 }
 
@@ -228,11 +276,16 @@ bool GlesProgramState::set_uniform(
     auto* program_value = program(program_name);
     if (program_value == nullptr || !program_value->linked)
         return false;
-    const auto found = program_value->uniforms.find(location);
-    if (found == program_value->uniforms.end())
+    const auto found = program_value->uniforms->find(location);
+    if (found == program_value->uniforms->end())
         return false;
-    found->second.integer = value;
-    found->second.value_count = 0U;
+    if (found->second.integer == value)
+        return true;
+    auto& target = program_value->writable_uniforms().at(location);
+    target.integer = value;
+    target.value_count = 0U;
+    if (program_value->native_execution)
+        program_value->refresh_samplers();
     return true;
 }
 
@@ -247,8 +300,8 @@ const GlesProgramState::Uniform* GlesProgramState::uniform(
     const auto location = program_value->uniform_locations.find(name);
     if (location == program_value->uniform_locations.end())
         return nullptr;
-    const auto value = program_value->uniforms.find(location->second);
-    return value == program_value->uniforms.end() ? nullptr : &value->second;
+    const auto value = program_value->uniforms->find(location->second);
+    return value == program_value->uniforms->end() ? nullptr : &value->second;
 }
 
 std::string_view GlesProgramState::shader_source(

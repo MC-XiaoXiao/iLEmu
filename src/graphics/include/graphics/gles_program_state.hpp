@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <bitset>
 #include <optional>
 #include <span>
 #include <string>
@@ -66,7 +68,17 @@ public:
         // linked program while retaining the map for arbitrary API queries.
         DrawAttributes draw_attributes;
         std::map<std::string, std::int32_t, std::less<>> uniform_locations;
-        std::map<std::int32_t, Uniform> uniforms;
+        using Uniforms = std::map<std::int32_t, Uniform>;
+        std::shared_ptr<Uniforms> uniforms = std::make_shared<Uniforms>();
+        Uniforms& writable_uniforms()
+        {
+            if (uniforms.use_count() != 1)
+                uniforms = std::make_shared<Uniforms>(*uniforms);
+            return *uniforms;
+        }
+        using Samplers = std::bitset<2 * gles_abi::programmable_texture_unit_count>;
+        Samplers samplers = Samplers().set();
+        void refresh_samplers();
         GlesProgramInterfaceProfile interface_profile;
         std::vector<ActiveVariable> active_attributes;
         std::vector<ActiveVariable> active_uniforms;

@@ -455,7 +455,7 @@ namespace {
             if (!binding)
                 return false;
             const auto program = programs_.find(draw.program);
-            if (program == programs_.end() || !draw.state ||
+            if (program == programs_.end() || !draw.frozen_uniforms ||
                 (!frame.pixels.empty() &&
                     frame.pixels.size() !=
                         static_cast<std::size_t>(frame.width) * frame.height))
@@ -614,7 +614,7 @@ namespace {
                 glDepthMask(draw.depth_write);
                 target.depth_generation = draw.depth_generation;
             }
-            for (const auto& [location, uniform] : draw.state->uniforms) {
+            for (const auto& [location, uniform] : *draw.frozen_uniforms) {
                 static_cast<void>(location);
                 const auto active = program->second.uniforms.find(uniform.name);
                 if (active == program->second.uniforms.end())
@@ -624,6 +624,8 @@ namespace {
             for (std::size_t unit = 0; unit < draw.textures.size(); ++unit) {
                 constexpr auto units =
                     gles_abi::programmable_texture_unit_count;
+                if (!draw.samplers.test(unit))
+                    continue;
                 const bool cube = unit >= units;
                 const GLenum texture_target =
                     cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
@@ -678,6 +680,13 @@ namespace {
                 }
             }
             attributes_.clear();
+            std::size_t packed_size = 0;
+            for (const auto& attribute : draw.attributes) {
+                const auto size = attribute.buffer.empty()
+                    ? attribute.client.size() : attribute.buffer.size();
+                packed_size += (size + 3U) & ~std::size_t { 3U };
+            }
+            attributes_.reserve(packed_size);
             for (const auto& attribute : draw.attributes) {
                 const auto bytes =
                     attribute.buffer.empty()
@@ -721,7 +730,8 @@ namespace {
                 glUniform2f(program->second.fetch_inverse_size,
                     1.0F / static_cast<float>(frame.width),
                     1.0F / static_cast<float>(frame.height));
-                if (!target.fetch.draw(mode, draw.vertex_count, draw.indices,
+                if (!target.fetch.draw(mode, draw.vertex_count,
+                        { draw.indices.data(), draw.indices.size() },
                         index_buffer_, static_cast<GLuint>(fetch_texture_unit_),
                         frame.width, frame.height, state.scissor_enabled,
                         state.scissor_box, uint_indices_))

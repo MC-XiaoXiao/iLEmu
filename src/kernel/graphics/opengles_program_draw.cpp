@@ -21,18 +21,26 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
     GlesProgramDraw& draw) const
 {
     auto vertex_count = draw.vertex_count;
-    std::vector<bool> referenced;
+    // The largest possible range is 65536 (unsigned short indices).
+    boost::container::small_vector<std::uint64_t, 2> referenced;
     if (!draw.indices.empty()) {
-        const auto [minimum, maximum] =
-            std::minmax_element(draw.indices.begin(), draw.indices.end());
-        first = *minimum;
-        vertex_count = static_cast<std::uint32_t>(*maximum) - first + 1U;
-        referenced.resize(vertex_count);
+        if (draw.maximum_index < draw.minimum_index)
+            return false;
+        first = draw.minimum_index;
+        vertex_count = static_cast<std::uint32_t>(draw.maximum_index) - first + 1U;
+        referenced.resize((vertex_count + 63U) / 64U, 0);
         for (auto& index : draw.indices) {
+            if (index < first || index > draw.maximum_index)
+                return false;
             index = static_cast<std::uint16_t>(index - first);
-            referenced[index] = true;
+            referenced[index / 64U] |= std::uint64_t { 1 } << (index % 64U);
         }
     }
+    const auto used = [&](std::uint32_t index) {
+        return referenced.empty() ||
+            (referenced[index / 64U] & (std::uint64_t { 1 } << (index % 64U)));
+    };
+    draw.attributes.reserve(draw.state->attributes.size());
     const auto& arrays = context.vertex_arrays().generic_arrays;
     for (const auto& [name, location] : draw.state->attributes) {
         static_cast<void>(name);
@@ -85,15 +93,20 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
                 static_cast<std::size_t>(vertex_count) * element_size);
             // Read only referenced vertices. Sparse client arrays can cross
             // unmapped gaps, and padding need not be readable guest memory.
-            for (std::uint32_t index = 0; index < vertex_count; ++index) {
-                if (!referenced.empty() && !referenced[index])
+            for (std::uint32_t next = 0; next < vertex_count;) {
+                const auto index = next++;
+                if (!used(index))
                     continue;
+                if (stride == element_size) {
+                    while (next < vertex_count && used(next))
+                        ++next;
+                }
                 if (!call.memory().copy_out(
                         static_cast<std::uint32_t>(
                             start + static_cast<std::uint64_t>(index) * stride),
                         std::span { attribute.client }.subspan(
                             static_cast<std::size_t>(index) * element_size,
-                            element_size)))
+                            static_cast<std::size_t>(next - index) * element_size)))
                     return false;
             }
         }
@@ -155,7 +168,7 @@ bool OpenGlesHle::program_draw_needs_flush(const RenderTargetBinding& binding,
 
 void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     const RenderTargetBinding& binding, DisplayFrame frame,
-    const GlesProgramDraw& draw, std::uint32_t mode,
+    GlesProgramDraw&& draw, std::uint32_t mode,
     const GlesRasterState& state, bool indexed)
 {
     if (pending_program_target_) {
@@ -165,7 +178,7 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared;
     std::size_t bytes = 0;
     try {
-        prepared = program_renderer_->prepare_draw(frame, binding.key, draw,
+        prepared = program_renderer_->prepare_draw(frame, binding.key, std::move(draw),
             mode, state, call.cpu().processor_id(), bytes,
             !pending_program_target_, binding.host_surface != nullptr,
             *surface_store_);

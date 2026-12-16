@@ -628,7 +628,6 @@ namespace {
         std::shared_ptr<HostSurfacePresentationLease> frame_lease;
         GlesRenderTargetKey target;
         GlesProgramDraw draw;
-        GlesProgramState::Program program;
         GlesRasterState raster;
         GlesPreparedTextures textures;
         SurfaceCpuReadback target_capture;
@@ -664,17 +663,19 @@ namespace {
         } else {
             add(sizeof(std::uint32_t), frame.pixels.size());
         }
-        add(sizeof(std::uint16_t), draw.indices.size());
+        add(sizeof(std::uint16_t), draw.indices.capacity());
+        add(sizeof(GlesProgramDraw::Attribute), draw.attributes.capacity());
         for (const auto& attribute : draw.attributes) {
-            add(sizeof(attribute));
-            add(1, attribute.buffer.empty() ? attribute.client.size()
+            add(1, attribute.buffer.empty() ? attribute.client.capacity()
                                             : attribute.buffer.size());
         }
-        for (const auto& [location, uniform] : draw.state->uniforms) {
+        // Charge the full retained snapshot even if several packets share it.
+        add(sizeof(GlesProgramState::Program::Uniforms) + 4U * sizeof(void*));
+        for (const auto& [location, uniform] : *draw.state->uniforms) {
             static_cast<void>(location);
             add(sizeof(uniform) + 4 * sizeof(void*));
-            add(1, uniform.name.size());
-            add(sizeof(float), uniform.values.size());
+            add(1, uniform.name.capacity());
+            add(sizeof(float), uniform.values.capacity());
         }
         if (raster.resources)
             add(1, GlesPreparedTextures::payload_bytes(
@@ -683,7 +684,7 @@ namespace {
     }
 
     std::shared_ptr<DrawPacket> snapshot(const DisplayFrame& frame,
-        GlesRenderTargetKey target, const GlesProgramDraw& draw,
+        GlesRenderTargetKey target, GlesProgramDraw&& draw,
         std::uint32_t mode, const GlesRasterState& raster,
         std::shared_ptr<PayloadCredit> credit, const SurfaceStore& surfaces,
         bool native_display_input)
@@ -703,7 +704,7 @@ namespace {
         packet->frame.pixels = frame.pixels;
         packet->target = target;
         packet->mode = mode;
-        packet->draw = draw;
+        packet->draw = std::move(draw);
         for (auto& attribute : packet->draw.attributes) {
             if (!attribute.buffer.empty()) {
                 attribute.client.assign(
@@ -715,12 +716,12 @@ namespace {
         }
         // Preparation has consumed attributes/link metadata. Execution uses
         // only uniform values; never copy declarations or guest object stores.
-        packet->program.uniforms = draw.state->uniforms;
-        packet->draw.state = &packet->program;
+        packet->draw.frozen_uniforms = packet->draw.state->uniforms;
+        packet->draw.state = nullptr;
         packet->raster = raster;
         if (raster.resources)
             packet->textures = GlesPreparedTextures { *raster.resources,
-                draw.textures, surfaces };
+                packet->draw.textures, surfaces };
         packet->raster.resources = &packet->textures.resources();
         return packet;
     }
@@ -1020,7 +1021,7 @@ std::unique_ptr<GlesProgramWorker> GlesProgramWorker::begin_create(
             if (info.name.size() > initialization_bytes - sizeof(info) ||
                 info.error.size() >
                     initialization_bytes - sizeof(info) - info.name.size()) {
-                info = { { }, "GLES initialization metadata exceeds budget" };
+                info = { { }, "GLES initialization metadata exceeds budget", { } };
                 return false;
             }
             return backend->renderer != nullptr;
@@ -1142,7 +1143,7 @@ bool GlesProgramWorker::contains(std::uint32_t program) const
 }
 std::shared_ptr<GlesProgramWorker::PreparedDraw>
 GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
-    GlesRenderTargetKey target, const GlesProgramDraw& draw, std::uint32_t mode,
+    GlesRenderTargetKey target, GlesProgramDraw&& draw, std::uint32_t mode,
     const GlesRasterState& raster, std::size_t issuer, std::size_t& bytes,
     bool read_target, bool native_target, const SurfaceStore& surfaces)
 {
@@ -1159,7 +1160,7 @@ GlesProgramWorker::prepare_draw(const DisplayFrame& frame,
     prepared->bytes = bytes;
     prepared->read_target = read_target;
     prepared->packet = snapshot(
-        frame, target, draw, mode, raster, std::move(credit), surfaces,
+        frame, target, std::move(draw), mode, raster, std::move(credit), surfaces,
         read_target && !native_target && frame.host_surface);
     prepared->inputs_ready =
         !read_target && !prepared->packet->textures.needs_capture();

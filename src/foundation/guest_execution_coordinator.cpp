@@ -34,6 +34,8 @@ struct GuestExecutionCoordinator::Impl {
     struct Channel {
         std::condition_variable work_available;
         std::thread worker;
+        // Indexed by scheduled processor, independent of the worker carrying it.
+        std::uint64_t last_owner { };
         GuestExecutionRequest* request { };
         State state { State::Idle };
     };
@@ -121,15 +123,35 @@ void GuestExecutionCoordinator::submit(GuestExecutionRequest& request)
     if (channel.state != Impl::State::Idle)
         throw std::logic_error { "guest execution channel is occupied" };
     for (const auto& other : impl_->channels)
-        if (other.request && other.request->cpu == request.cpu)
+        if (other.request && (other.request->cpu == request.cpu ||
+                (other.request->cpu->execution_pool_ == request.cpu->execution_pool_ &&
+                    other.request->execution_slot == request.execution_slot) ||
+                (request.scheduled_processor &&
+                    request.scheduled_processor == other.request->scheduled_processor)))
             throw std::logic_error { "guest CPU already has an outstanding request" };
     publish_locked(request);
+}
+
+void GuestExecutionCoordinator::bind_processor_locked(GuestExecutionRequest& request)
+{
+    if (!request.scheduled_processor)
+        return;
+    auto& cpu = *request.cpu;
+    auto& owner = impl_->channels.at(*request.scheduled_processor).last_owner;
+    // Invalidate the saved binding even on A -> B -> A across pools. The
+    // executor clears both monitors in load_state before guest entry.
+    if (cpu.last_scheduled_processor_ != request.scheduled_processor ||
+        owner != cpu.execution_incarnation_)
+        cpu.last_native_execution_slot_.reset();
+    cpu.last_scheduled_processor_ = request.scheduled_processor;
+    owner = cpu.execution_incarnation_;
 }
 
 void GuestExecutionCoordinator::publish_locked(GuestExecutionRequest& request,
     execution::GuestCooperationSignal* commit_signal,
     std::uint64_t commit_generation, bool control_owner)
 {
+    bind_processor_locked(request);
     auto& channel = impl_->channels[request.channel()];
     request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
     request.completion_generation = polled_completion_generation_;
@@ -207,12 +229,17 @@ void GuestExecutionCoordinator::run_window(
         if (!requests[i] || !requests[i]->cpu)
             throw std::invalid_argument { "invalid guest execution request" };
         const auto channel = requests[i]->channel();
-        if (channel >= impl_->channels.size())
+        if (channel >= impl_->channels.size() ||
+            requests[i]->scheduled_processor.value_or(0) >= impl_->channels.size())
             throw std::invalid_argument { "invalid guest execution channel" };
         for (std::size_t j = 0; j < i; ++j)
             if (requests[i]->cpu == requests[j]->cpu ||
-                channel == requests[j]->channel())
-                throw std::invalid_argument { "duplicate guest execution channel or CPU" };
+                channel == requests[j]->channel() ||
+                (requests[i]->scheduled_processor &&
+                    requests[i]->scheduled_processor == requests[j]->scheduled_processor) ||
+                (requests[i]->cpu->execution_pool_ == requests[j]->cpu->execution_pool_ &&
+                    requests[i]->execution_slot == requests[j]->execution_slot))
+                throw std::invalid_argument { "duplicate guest execution channel, processor, CPU or pool slot" };
     }
     if (requests.empty())
         return;
@@ -293,6 +320,7 @@ void GuestExecutionCoordinator::run_on_control_owner(GuestExecutionRequest& requ
         auto& channel = impl_->channels[request.channel()];
         if (channel.state != Impl::State::Idle)
             throw std::logic_error { "control-owner execution channel is occupied" };
+        bind_processor_locked(request);
         request.cooperation_signal = host_completion_pending_ ? &host_completions_ : nullptr;
         request.completion_generation = polled_completion_generation_;
         request.commit_signal = nullptr;

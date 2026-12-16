@@ -222,7 +222,8 @@ void OpenGlesHle::enqueue_program_link(UserlandHleCall& call,
                     std::move(linked.active_attributes);
                 program->active_uniforms = std::move(linked.active_uniforms);
                 program->uniform_locations.clear();
-                program->uniforms.clear();
+                program->uniforms = std::make_shared<GlesProgramState::Program::Uniforms>();
+                program->refresh_samplers();
                 programs_.refresh_draw_attributes(name);
             }
         } catch (...) {

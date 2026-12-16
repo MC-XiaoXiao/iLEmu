@@ -87,8 +87,8 @@ private:
     struct ResourceLifetime { };
     using ResourceIdentity = std::shared_ptr<const ResourceLifetime>;
     struct DepthBufferState {
-        DepthBufferState(std::uint32_t width, std::uint32_t height)
-            : width { width }, height { height }
+        DepthBufferState(std::uint32_t w, std::uint32_t h)
+            : width { w }, height { h }
         {
         }
 
@@ -566,8 +566,9 @@ private:
         std::uint32_t surface);
     [[nodiscard]] bool should_wait_for_target_allocation(UserlandHleCall& call);
     struct TextureTargetInput;
+    static constexpr std::uint64_t texture_render_target_namespace = 1ULL << 63U;
     [[nodiscard]] bool prepare_texture_target(UserlandHleCall& call,
-        const GraphicsHandler& handler);
+        const GraphicsHandler& handler, bool allow_clone = true);
     void await_texture_target(UserlandHleCall& call,
         std::shared_ptr<TextureTargetInput> pending,
         UserlandHleRegistry::Handler handler);
@@ -638,7 +639,7 @@ private:
         GlesProgramDraw& draw) const;
     void execute_program_draw(UserlandHleCall& call,
         const RenderTargetBinding& binding, DisplayFrame frame,
-        const GlesProgramDraw& draw, std::uint32_t mode,
+        GlesProgramDraw&& draw, std::uint32_t mode,
         const GlesRasterState& state, bool indexed);
     void prepare_program_inputs(UserlandHleCall& call,
         const RenderTargetBinding& binding, DisplayGeometry dimensions,

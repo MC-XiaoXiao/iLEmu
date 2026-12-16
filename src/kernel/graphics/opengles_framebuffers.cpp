@@ -132,10 +132,10 @@ const GlesResourceStore::TextureLevel* OpenGlesHle::framebuffer_level(
     if (level == texture->levels.end() || level->second.width == 0U ||
         level->second.height == 0U)
         return nullptr;
-    const auto complete = [&](std::uint32_t name, bool depth) {
-        if (name == 0U)
+    const auto complete = [&](std::uint32_t attachment, bool depth) {
+        if (attachment == 0U)
             return true;
-        const auto buffer = context.sharegroup->renderbuffers.find(name);
+        const auto buffer = context.sharegroup->renderbuffers.find(attachment);
         if (buffer == context.sharegroup->renderbuffers.end() ||
             buffer->second.width * (buffer->second.samples ? 2U : 1U) != level->second.width ||
             buffer->second.height * (buffer->second.samples ? 2U : 1U) != level->second.height)
@@ -570,6 +570,10 @@ void OpenGlesHle::register_framebuffers(UserlandHleRegistry& registry)
             return;
         }
         const auto name = call.argument(1);
+        const auto target = call.argument(0);
+        if ((target == gles_abi::read_framebuffer_apple || context->bound_framebuffer == name) &&
+            (target == gles_abi::draw_framebuffer_apple || context->read_framebuffer == name))
+            return;
         if (name != 0U)
             context->framebuffers.try_emplace(name);
         if (call.argument(0) != gles_abi::read_framebuffer_apple)

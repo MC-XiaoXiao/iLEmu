@@ -538,6 +538,8 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         } else if (name != 0U && (program == nullptr || !program->linked)) {
             set_gl_error(call, gles_abi::invalid_operation);
         } else {
+            if (context->current_program == name)
+                return;
             context->current_program = name;
         }
     });
@@ -749,9 +751,13 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             set_gl_error(call, gles_abi::invalid_value);
             return;
         }
-        const auto values = read_floats(call, call.argument(3), components);
-        if (!values || !programs_.set_uniform(
-                           context->current_program, location, *values)) {
+        const auto address = call.argument(3);
+        std::array<float, 16> storage;
+        const auto values = std::span { storage }.first(components);
+        static_assert(std::endian::native == std::endian::little);
+        if (!address || components > (std::numeric_limits<std::uint32_t>::max() - address) / 4U ||
+            !call.memory().copy_out(address, std::as_writable_bytes(values)) ||
+            !programs_.set_uniform(context->current_program, location, values)) {
             set_gl_error(call, gles_abi::invalid_operation);
         }
     };

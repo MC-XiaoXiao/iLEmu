@@ -5293,7 +5293,26 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             static_cast<std::uint32_t>(scissor_bottom - scissor_top) };
 
         auto source_preparation = capture_surface_preparation(source);
-        auto destination_preparation = capture_surface_preparation(destination);
+        // Both rectangles are in bounds, so a full extent implies zero origin.
+        const bool same_size = source_rectangle.width == destination_rectangle.width &&
+                               source_rectangle.height == destination_rectangle.height;
+        const bool whole_resource_copy = same_size &&
+            source_rectangle.width == source_descriptor.width &&
+            source_rectangle.height == source_descriptor.height &&
+            destination_rectangle.width == destination_descriptor.width &&
+            destination_rectangle.height == destination_descriptor.height;
+        // A fresh private target will be completely overwritten. Preparing
+        // its implicit zero image would allocate and upload a redundant frame.
+        const bool discard_destination = whole_resource_copy && !clip &&
+            rotation == HostRotation::Identity && mode == HostCompositeMode::Copy &&
+            global_alpha == 0xff && filter == HostFilter::Nearest &&
+            destination_descriptor.kind == PerfSurfaceKind::GlesRenderTarget &&
+            destination.gpu_generation() == 0 && destination.cpu_generation() == 1;
+        SurfacePreparation destination_preparation;
+        if (discard_destination)
+            destination_preparation.cpu_generation = destination.cpu_generation();
+        else
+            destination_preparation = capture_surface_preparation(destination);
 
         try {
             {
@@ -5303,21 +5322,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         source_preparation.cpu_generation,
                         source_preparation.gpu_generation,
                         std::move(source_preparation.cpu_damage));
-                auto& destination_target = prepare_host_surface(destination,
-                    destination_preparation.cpu_frame,
-                    destination_preparation.cpu_generation,
-                    destination_preparation.gpu_generation,
-                    std::move(destination_preparation.cpu_damage));
-                if (!source_target.valid || !destination_target.valid)
+                if (!source_target.valid)
                     return false;
-                // Both rectangles are in bounds, so a full extent implies zero origin.
-                const bool same_size = source_rectangle.width == destination_rectangle.width &&
-                                       source_rectangle.height == destination_rectangle.height;
-                const bool whole_resource_copy = same_size &&
-                    source_rectangle.width == source_descriptor.width &&
-                    source_rectangle.height == source_descriptor.height &&
-                    destination_rectangle.width == destination_descriptor.width &&
-                    destination_rectangle.height == destination_descriptor.height;
+                auto& destination_target = discard_destination
+                    ? ensure_target(destination.key(), destination_descriptor.width,
+                          destination_descriptor.height)
+                    : prepare_host_surface(destination, destination_preparation.cpu_frame,
+                          destination_preparation.cpu_generation,
+                          destination_preparation.gpu_generation,
+                          std::move(destination_preparation.cpu_damage));
+                if (!discard_destination && !destination_target.valid)
+                    return false;
                 // A 1:1 nearest copy samples exact texel centers. Keep partial
                 // copies in the color pass without switching to transfer layouts.
                 const bool draw_partial_copy =
@@ -5403,6 +5418,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     begin_commands();
                     snapshot_guest_target(destination_target);
                     end_render_pass();
+                    if (discard_destination) {
+                        destination_target.kind = destination_descriptor.kind;
+                        destination_target.cpu_generation = destination_preparation.cpu_generation;
+                        destination_target.direct_read_since_cache = false;
+                    }
                     if (source_target.layout !=
                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
                         snapshot_guest_target(source_target);
@@ -5434,7 +5454,15 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         source_target.layout =
                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
                     }
-                    if (destination_target.layout !=
+                    if (discard_destination) {
+                        // A pooled allocation can still have an earlier layout.
+                        transition_image(command_slot().command, destination_target.image.image,
+                            destination_target.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                            VK_ACCESS_TRANSFER_WRITE_BIT);
+                        destination_target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    } else if (destination_target.layout !=
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
                         VkPipelineStageFlags source_stage =
                             VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -5485,6 +5513,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             destination_target.image.image,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                        destination_target.valid = true;
                     } else {
                         VkImageBlit blit { };
                         blit.srcSubresource.aspectMask =
@@ -6481,7 +6510,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 const auto snapshot_source_access =
                     gpu_target.render_target_snapshot_layout ==
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                        ? VK_ACCESS_SHADER_READ_BIT
+                        ? VkAccessFlags { VK_ACCESS_SHADER_READ_BIT }
                         : VkAccessFlags { };
                 transition_image(commands.command,
                     gpu_target.render_target_snapshot.image,

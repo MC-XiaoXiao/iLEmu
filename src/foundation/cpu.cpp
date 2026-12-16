@@ -4017,10 +4017,10 @@ private:
             recorded_dispatch_counters_ = current;
             return;
         }
-        const auto delta = [](std::uint64_t current, std::uint64_t& recorded) {
+        const auto delta = [](std::uint64_t value, std::uint64_t& recorded) {
             const auto result =
-                current >= recorded ? current - recorded : current;
-            recorded = current;
+                value >= recorded ? value - recorded : value;
+            recorded = value;
             return result;
         };
         performance_counters().record_jit_dispatch(
@@ -6246,6 +6246,13 @@ private:
     mutable AtomicJitPrecompileMemorySnapshot memory_snapshot_ { };
 };
 
+// A CPU object can be reset for a new thread or recycled at the same address.
+static std::uint64_t next_execution_incarnation()
+{
+    static std::atomic<std::uint64_t> next { 1 };
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 Cpu::Cpu(std::size_t processor_id, AddressSpace& memory,
     Dynarmic::ExclusiveMonitor& monitor)
     : Cpu { processor_id, std::make_shared<CpuExecutionPool>(memory, monitor, 1,
@@ -6257,6 +6264,7 @@ Cpu::Cpu(
     std::size_t processor_id, std::shared_ptr<CpuExecutionPool> execution_pool)
     : processor_id_ { processor_id }
     , execution_pool_ { std::move(execution_pool) }
+    , execution_incarnation_ { next_execution_incarnation() }
 {
 }
 
@@ -6328,6 +6336,8 @@ void Cpu::reset()
     state_ = { };
     independent_thread_incarnation_ = 0;
     last_native_execution_slot_.reset();
+    last_scheduled_processor_.reset();
+    execution_incarnation_ = next_execution_incarnation();
     if (active_executor_) {
         active_executor_->reset_live_state();
     }
@@ -6538,9 +6548,7 @@ void Cpu::clear_exclusive_state(std::size_t execution_slot)
     if (!execution_pool_) {
         return;
     }
-    // The local state gates STREX. The next LDREX overwrites this serialized
-    // processor's single global slot, so clearing the local state is enough
-    // and avoids taking the global monitor lock on every context switch.
+    // The pool clears the local state and its corresponding monitor entry.
     execution_pool_->clear_exclusive_state(execution_slot);
 }
 

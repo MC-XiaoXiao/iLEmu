@@ -627,15 +627,12 @@ HostSurface::HostSurface(HostSurfaceKey key, HostSurfaceDescriptor descriptor,
     std::span<const std::uint32_t> initial_pixels)
     : key_ { key }
     , descriptor_ { descriptor }
-    , cpu_frame_ { descriptor.width, descriptor.height, 0,
-        std::vector<std::uint32_t>(
-            static_cast<std::size_t>(descriptor.width) * descriptor.height, 0) }
+    , cpu_frame_ { descriptor.width, descriptor.height, 0, { } }
     , cpu_damage_ { HostRectangle {
           0, 0, descriptor.width, descriptor.height } }
 {
-    if (initial_pixels.size() == cpu_frame_.pixels.size())
-        std::copy(initial_pixels.begin(), initial_pixels.end(),
-            cpu_frame_.pixels.begin());
+    if (initial_pixels.size() == pixel_count())
+        cpu_frame_.pixels.assign(initial_pixels.begin(), initial_pixels.end());
     record_damage_locked(cpu_generation_, cpu_damage_);
 }
 
@@ -728,11 +725,20 @@ std::uint64_t HostSurface::scanout_presentation_sequence() const
     return scanout_presentation_sequence_;
 }
 
+void HostSurface::ensure_cpu_pixels_locked()
+{
+    if (cpu_frame_.pixels.empty())
+        cpu_frame_.pixels.resize(pixel_count());
+}
+
 HostSurface::CpuMapping HostSurface::map_cpu(
     bool write, PerfCpuMapReason reason)
 {
     performance_counters().record_cpu_map(write, reason);
-    return CpuMapping { *this, write };
+    CpuMapping mapping { *this, false };
+    ensure_cpu_pixels_locked();
+    mapping.write_ = write;
+    return mapping;
 }
 
 std::optional<HostSurface::CpuMapping> HostSurface::try_map_current_cpu(
@@ -743,6 +749,7 @@ std::optional<HostSurface::CpuMapping> HostSurface::try_map_current_cpu(
         (writer_ && !writer_->succeeded()) ||
         gpu_generation_ > cpu_generation_)
         return std::nullopt;
+    ensure_cpu_pixels_locked();
     performance_counters().record_cpu_map(write, reason);
     mapping.write_ = write;
     return mapping;
@@ -753,7 +760,9 @@ HostSurface::CpuSnapshot HostSurface::snapshot_cpu(PerfCpuMapReason reason) cons
     performance_counters().record_cpu_map(false, reason);
     std::lock_guard lock { mutex_ };
     return { DisplayFrame { cpu_frame_.width, cpu_frame_.height,
-                 cpu_frame_.sequence, cpu_frame_.pixels },
+                 cpu_frame_.sequence, cpu_frame_.pixels.empty()
+                     ? std::vector<std::uint32_t>(pixel_count())
+                     : cpu_frame_.pixels },
         cpu_generation_, gpu_generation_ };
 }
 
@@ -765,10 +774,9 @@ bool HostSurface::commit_cpu_readback(const CpuSnapshot& snapshot)
         gpu_generation_ != snapshot.gpu_generation ||
         snapshot.frame.width != descriptor_.width ||
         snapshot.frame.height != descriptor_.height ||
-        snapshot.frame.pixels.size() != cpu_frame_.pixels.size())
+        snapshot.frame.pixels.size() != pixel_count())
         return false;
-    std::copy(snapshot.frame.pixels.begin(), snapshot.frame.pixels.end(),
-        cpu_frame_.pixels.begin());
+    cpu_frame_.pixels = snapshot.frame.pixels;
     cpu_generation_ = std::max(cpu_generation_, gpu_generation_);
     next_generation_ = std::max(next_generation_, cpu_generation_);
     if (snapshot.gpu_generation >= snapshot.cpu_generation)
@@ -779,9 +787,9 @@ bool HostSurface::commit_cpu_readback(const CpuSnapshot& snapshot)
 void HostSurface::replace_cpu(std::span<const std::uint32_t> pixels)
 {
     std::lock_guard lock { mutex_ };
-    if (pixels.size() != cpu_frame_.pixels.size())
+    if (pixels.size() != pixel_count())
         return;
-    std::copy(pixels.begin(), pixels.end(), cpu_frame_.pixels.begin());
+    cpu_frame_.pixels.assign(pixels.begin(), pixels.end());
     mark_cpu_write_locked();
 }
 
@@ -800,6 +808,7 @@ void HostSurface::replace_cpu_region(
             static_cast<std::size_t>(rectangle.width) * rectangle.height) {
         return;
     }
+    ensure_cpu_pixels_locked();
     for (std::uint32_t row = 0; row < rectangle.height; ++row) {
         std::copy_n(
             pixels.begin() + static_cast<std::size_t>(row) * rectangle.width,

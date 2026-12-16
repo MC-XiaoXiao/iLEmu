@@ -10,6 +10,7 @@
 #include "graphics/gles_renderer.hpp"
 
 #include <array>
+#include <boost/container/small_vector.hpp>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -41,7 +42,10 @@ struct GlesProgramDraw {
     std::array<std::uint32_t, 2 * gles_abi::programmable_texture_unit_count>
         textures { };
     std::vector<Attribute> attributes;
-    std::vector<std::uint16_t> indices;
+    boost::container::small_vector<std::uint16_t, 32> indices;
+    std::uint16_t minimum_index { }, maximum_index { };
+    GlesProgramState::Program::Samplers samplers;
+    std::shared_ptr<const GlesProgramState::Program::Uniforms> frozen_uniforms;
     const GlesProgramState::Program* state { };
     bool stencil_attachment { };
     std::uint32_t stencil_clear { };
@@ -269,7 +273,7 @@ public:
     // retained; the backend control block and issuer epoch identify admission.
     [[nodiscard]] std::shared_ptr<PreparedDraw> prepare_draw(
         const DisplayFrame& frame, GlesRenderTargetKey target,
-        const GlesProgramDraw& program, std::uint32_t mode,
+        GlesProgramDraw&& program, std::uint32_t mode,
         const GlesRasterState& state, std::size_t issuer,
         std::size_t& payload_bytes, bool read_target, bool native_target,
         const SurfaceStore& surfaces);
