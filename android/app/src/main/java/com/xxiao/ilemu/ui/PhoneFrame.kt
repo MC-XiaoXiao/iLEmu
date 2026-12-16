@@ -43,7 +43,7 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
         }
 
     init {
-        setWillNotDraw(false); clipChildren = false
+        setWillNotDraw(false)
         addView(surface); buttons.forEach(::addView); addView(ringer)
         updateChromeVisibility()
         controls.onRingerChanged = ringer::update
@@ -127,7 +127,7 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
     override fun dispatchDraw(canvas: Canvas) {
         val time = drawingTime
         if (borderless) {
-            drawChild(canvas, surface, time)
+            drawSurface(canvas, time)
             borderPaint.strokeWidth = density
             canvas.drawRect(screen, borderPaint)
             return
@@ -135,8 +135,17 @@ internal class PhoneFrame(context: Context, private val surface: View, private v
         // The enclosure masks the inner halves, giving side/top keys a straight root.
         listOf(lock, up, down, ringer).forEach { if (it.visibility == VISIBLE) drawChild(canvas, it, time) }
         renderer.draw(canvas, shell, screen)
-        drawChild(canvas, surface, time)
+        drawSurface(canvas, time)
         drawChild(canvas, home, time)
+    }
+
+    private fun drawSurface(canvas: Canvas, time: Long) {
+        // On Android 9-10 (API 28-29), SurfaceView punches its window hole via an unbounded
+        // PorterDuff.Mode.CLEAR, so keep its draw strictly clipped to its own bounds.
+        val saved = canvas.save()
+        canvas.clipRect(surface.left, surface.top, surface.right, surface.bottom)
+        drawChild(canvas, surface, time)
+        canvas.restoreToCount(saved)
     }
 
     fun releaseButtons() { buttons.forEach { it.release() } }

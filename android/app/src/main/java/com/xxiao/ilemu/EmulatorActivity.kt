@@ -57,6 +57,7 @@ class EmulatorActivity : SDLActivity() {
     private var borderlessRingerBtn: MaterialButton? = null
     private val borderlessKeyReleasers = mutableListOf<() -> Unit>()
     private val heldVolumeKeys = mutableSetOf<String>()
+    private var edgeToEdgeConfigured = false
     private val containerId get() = intent.getStringExtra("containerId")
     private val density get() = resources.displayMetrics.density
     private val stageColor = 0xff12151a.toInt()
@@ -94,16 +95,8 @@ class EmulatorActivity : SDLActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (mBrokenLibraries) return
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        @Suppress("DEPRECATION")
-        run {
-            window.statusBarColor = stageColor
-            window.navigationBarColor = stageColor
-        }
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
-        }
+        edgeToEdgeConfigured = true
+        applyEdgeToEdge()
         val settings = AppSettings(this)
         val booting = intent.getStringArrayExtra("arguments")?.firstOrNull() == "boot"
         if (booting && settings.useHostCamera) {
@@ -508,6 +501,50 @@ class EmulatorActivity : SDLActivity() {
         if (observedMode != null) NativeBridge.observePanel(false)
         observedMode = mode
         if (mode != null) NativeBridge.observePanel(true)
+    }
+
+    private fun applyEdgeToEdge() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = stageColor
+            window.navigationBarColor = stageColor
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun restoreEdgeToEdgeIfNeeded() {
+        if (!edgeToEdgeConfigured || Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return
+        val currentWindow = window ?: return
+        if ((currentWindow.attributes.flags and WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0) return
+        val decor = currentWindow.decorView
+        val required = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        if ((decor.systemUiVisibility and required) != required) {
+            // SDLActivity.COMMAND_CHANGE_WINDOW_STYLE resets systemUiVisibility on API 28-29,
+            // undoing WindowCompat.setDecorFitsSystemWindows(window, false) and causing double insets.
+            WindowCompat.setDecorFitsSystemWindows(currentWindow, false)
+            WindowCompat.getInsetsController(currentWindow, decor).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+            decor.requestApplyInsets()
+        }
+    }
+
+    override fun onWindowAttributesChanged(params: WindowManager.LayoutParams) {
+        super.onWindowAttributesChanged(params)
+        restoreEdgeToEdgeIfNeeded()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) restoreEdgeToEdgeIfNeeded()
     }
 
     override fun onResume() {
