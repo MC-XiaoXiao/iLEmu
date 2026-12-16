@@ -2732,14 +2732,34 @@ void EmulatorSession::run()
         // Graphics completion separately interrupts the native idle wait;
         // neither path advances guest clocks or wakes unrelated guest tasks.
         const auto now = std::chrono::steady_clock::now();
-        if (idle_batch && jit_cache_pressure) {
+        if (idle_batch && !native_a32) {
             const auto quota_deadline =
                 last_jit_quota_refresh + jit_quota_refresh_period;
-            if (quota_deadline <= now)
+            const auto limit_wait = [&](auto deadline) {
+                delay = std::min(delay,
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now));
+            };
+            if (jit_cache_pressure)
+                limit_wait(quota_deadline);
+            if (pressure_trim)
+                limit_wait(next_pressure_trim);
+#if defined(__ANDROID__)
+            for (const auto& runtime : runtimes) {
+                if (!runtime->task_suspended ||
+                    runtime->jit_cache_class != JitCodeCacheClass::Background ||
+                    !runtime->jit_cache_reservation || runtime->kernel->process().exited ||
+                    runtime->pending_exec || !runtime->cpus->has_execution_resources())
+                    continue;
+                if (const auto deadline = runtime->jit_cache_activity
+                        .suspended_retirement_deadline(runtime->task_suspended)) {
+                    // Retirement runs at quota checks. A deferred victim must
+                    // not spin the idle loop on an already expired deadline.
+                    limit_wait(std::max(*deadline, quota_deadline));
+                }
+            }
+#endif
+            if (delay <= std::chrono::nanoseconds::zero())
                 return;
-            delay = std::min(delay,
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    quota_deadline - now));
         }
         for (const auto& runtime : runtimes) {
             if (runtime->kernel->process().exited)
@@ -6060,11 +6080,12 @@ void EmulatorSession::run()
                 }
             }
         }
-        if (pressure_trim && quota_now >= next_pressure_trim &&
-            !hid_queue.has_pending_events() && live_touch_scheduler.empty() &&
-            live_button_scheduler.empty()) {
+        if (pressure_trim && quota_now >= next_pressure_trim) {
+            // Re-arm even when input defers this slice.
             next_pressure_trim = quota_now + std::chrono::milliseconds { 4 };
-            if (jit_artifacts->trim_resident_bytes(*pressure_trim, [&] {
+            if (!hid_queue.has_pending_events() && live_touch_scheduler.empty() &&
+                live_button_scheduler.empty() &&
+                jit_artifacts->trim_resident_bytes(*pressure_trim, [&] {
                     return physical_input &&
                         physical_input->generation.generation() != input_observed;
                 })) {

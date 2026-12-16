@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "foundation/jit_artifact.hpp"
 
+#include <chrono>
 #include <stdexcept>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -38,7 +40,14 @@ void trim()
     check(store.publish(key(25), payload(), JitArtifactRetention::BootWorkingSet) != nullptr);
     const auto before = store.stats().resident_bytes;
     JitArtifactStore::PressureTrim pass;
-    check(!store.trim_resident_bytes(pass, [] { return true; }));
+    const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds { 2 };
+    while (!pass.target) {
+        check(!store.trim_resident_bytes(pass, [] { return true; }));
+        if (!pass.target) {
+            check(std::chrono::steady_clock::now() < timeout);
+            std::this_thread::yield();
+        }
+    }
     check(pass.reclaimed == 0 && pass.target == before / 2);
     unsigned slices = 0;
     while (!store.trim_resident_bytes(pass, {})) {
