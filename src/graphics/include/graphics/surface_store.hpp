@@ -137,6 +137,8 @@ public:
     };
 
     ~SurfaceStore();
+    // Configured once before the first guest image is installed.
+    void enable_jit_imports() noexcept { jit_imports_ = true; }
 
     struct Provenance {
         // The task that first published the backing. Importers retain this
@@ -242,11 +244,14 @@ public:
 
 private:
     friend class SurfaceTransportLease;
+    bool jit_imports_ { };
     struct SyncState {
         std::mutex mutex;
         std::vector<std::uint64_t> shared_page_generations;
         std::vector<std::uint32_t> guest_pixel_snapshot;
         std::uint64_t guest_gpu_generation { };
+        // Nonzero only when the entire host CPU image matched the guest.
+        std::uint64_t matching_cpu_generation { };
     };
     struct SharedObject {
         Backing metadata;

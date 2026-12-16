@@ -216,3 +216,11 @@ target_link_libraries(ilemu_core INTERFACE
 
 add_subdirectory(src/runtime)
 add_subdirectory(app)
+
+if(NOT ANDROID AND PROJECT_IS_TOP_LEVEL)
+    option(ILEMU_BUILD_TESTS "Build iLEmu unit tests" ON)
+    if(ILEMU_BUILD_TESTS)
+        enable_testing()
+        add_subdirectory(tests)
+    endif()
+endif()

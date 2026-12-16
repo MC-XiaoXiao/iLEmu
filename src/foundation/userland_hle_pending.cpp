@@ -154,7 +154,7 @@ bool UserlandHleRegistry::complete_pending_call(
 }
 
 void UserlandHleRegistry::register_call_gate(
-    std::string suffix, std::function<void(UserlandHleCall&, Handler)> gate)
+    std::string suffix, std::function<void(UserlandHleCall&, const Handler&)> gate)
 {
     call_gates_.insert_or_assign(std::move(suffix), std::move(gate));
 }

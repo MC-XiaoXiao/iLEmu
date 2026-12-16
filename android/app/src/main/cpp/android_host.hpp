@@ -6,10 +6,14 @@
 #include "runtime/session_host.hpp"
 #include <atomic>
 #include <filesystem>
+#include <functional>
 
 namespace ilemu {
 
 class HostEventOwner;
+
+void set_android_control_wake(std::function<void()> wake);
+void notify_android_control_input();
 
 class AndroidHost final : public SessionHost {
 public:
@@ -30,7 +34,8 @@ public:
     HostMemorySnapshot memory_snapshot() const override;
     HostMemoryBudgetSnapshot memory_budget_snapshot() const override;
     std::uint64_t thread_cpu_time_nanoseconds() const override;
-    void run_guest_control(const std::function<void(bool)>& control) override;
+    void run_guest_control(bool jit_control_input,
+        const std::function<void(bool)>& control) override;
 
 private:
     std::filesystem::path control_path_;

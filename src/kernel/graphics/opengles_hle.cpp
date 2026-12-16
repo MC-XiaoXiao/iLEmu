@@ -384,18 +384,15 @@ OpenGlesHle::OpenGlesHle(UserlandHleRegistry& registry,
         std::make_shared<GlesRendererOwner>(renderer_, renderer_owner_) }
     , command_encoder_ { renderer_->create_command_encoder() }
 {
-    registry.register_call_gate(std::string { opengles_image },
-        [this](UserlandHleCall& call, UserlandHleRegistry::Handler handler) {
-            enter_graphics_call(call, std::move(handler));
-        });
-    registry.register_call_gate("/GLEngine.bundle/GLEngine",
-        [this](UserlandHleCall& call, UserlandHleRegistry::Handler handler) {
-            enter_graphics_call(call, std::move(handler));
-        });
-    registry.register_call_gate("/OpenGLES.framework/libGFXShared.dylib",
-        [this](UserlandHleCall& call, UserlandHleRegistry::Handler handler) {
-            enter_graphics_call(call, std::move(handler));
-        });
+    const auto gate = [this](UserlandHleCall& call, const UserlandHleRegistry::Handler& handler) {
+        if (jit_draws_)
+            enter_graphics_call(call, handler);
+        else
+            enter_graphics_call(call, UserlandHleRegistry::Handler { handler });
+    };
+    registry.register_call_gate(std::string { opengles_image }, gate);
+    registry.register_call_gate("/GLEngine.bundle/GLEngine", gate);
+    registry.register_call_gate("/OpenGLES.framework/libGFXShared.dylib", gate);
     register_eagl(registry);
     register_egl(registry);
     register_gles(registry);
@@ -1416,6 +1413,11 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         set_gl_error(call, gles_abi::out_of_memory);
         return;
     }
+    const auto enabled = [&](std::uint32_t capability) {
+        const auto flag = ContextState::draw_flag(capability);
+        return jit_draws_ && flag != 0 ? (context->draw_flags & flag) != 0
+                                       : context->enabled_capabilities.contains(capability);
+    };
     const auto* program = programs_.program(context->current_program);
     std::optional<GlesProgramDraw> program_draw;
     if (program && program->linked && program->native_execution &&
@@ -1443,7 +1445,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
         program_draw->stencil_clear = context->stencil_clear;
         program_draw->stencil_mask = context->stencil_mask;
         program_draw->depth_test =
-            context->enabled_capabilities.contains(gl_depth_test);
+            enabled(gl_depth_test);
         program_draw->depth_write = context->depth_mask;
         program_draw->depth_function = context->depth_function;
         program_draw->depth_clear = context->depth_clear;
@@ -1473,7 +1475,13 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
             }, completion->sequence());
         return;
     }
-    std::vector<GlesRasterVertex> vertices;
+    std::vector<GlesRasterVertex> transient;
+    const bool small = jit_draws_ && !program_draw &&
+        static_cast<std::size_t>(count) <= scratch_limit;
+    auto& vertices = small ? vertex_scratch_.front() : transient;
+    if (small && !vertices.capacity())
+        vertices.swap(vertex_scratch_.back());
+    vertices.clear();
     if (!program_draw)
         vertices.reserve(static_cast<std::size_t>(count));
     const auto index_type = indexed ? call.argument(2) : 0;
@@ -1615,14 +1623,14 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     state.viewport_height = viewport_height;
     state.resources = &resources_;
     if (!programmable && !program_draw && context->client_api == 1U &&
-        context->enabled_capabilities.contains(gles_abi::alpha_test))
+        enabled(gles_abi::alpha_test))
         state.alpha_test = context->alpha_test;
     state.blend_enabled =
-        context->enabled_capabilities.contains(gles_abi::blend);
+        enabled(gles_abi::blend);
     state.cull_enabled =
-        context->enabled_capabilities.contains(gles_abi::cull_face);
+        enabled(gles_abi::cull_face);
     state.scissor_enabled =
-        context->enabled_capabilities.contains(gles_abi::scissor_test);
+        enabled(gles_abi::scissor_test);
     state.scissor_box = context->raster_box(context->scissor_box);
     state.color_mask = context->color_mask;
     state.blend_alpha = context->blend_alpha;
@@ -1645,7 +1653,7 @@ void OpenGlesHle::draw(UserlandHleCall& call, bool indexed,
     if (const auto* depth = current_depth_buffer(call, *context)) {
         state.depth.attachment = depth->identity;
         state.depth.clears = depth->clears;
-        state.depth.test = context->enabled_capabilities.contains(gl_depth_test);
+        state.depth.test = enabled(gl_depth_test);
         state.depth.write = context->depth_mask;
         state.depth.function = context->depth_function;
     }
@@ -3835,6 +3843,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             unit.texture_rectangle_enabled = true;
         } else {
             context->enabled_capabilities.insert(call.argument(0));
+            context->draw_flags |= ContextState::draw_flag(call.argument(0));
         }
     });
     state("_glDisable", [this](UserlandHleCall& call) {
@@ -3850,6 +3859,7 @@ void OpenGlesHle::register_gles(UserlandHleRegistry& registry)
             unit.texture_rectangle_enabled = false;
         } else {
             context->enabled_capabilities.erase(call.argument(0));
+            context->draw_flags &= ~ContextState::draw_flag(call.argument(0));
         }
     });
     add("_glIsEnabled", [this, client_array](UserlandHleCall& call) {

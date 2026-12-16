@@ -9,10 +9,17 @@
 
 namespace ilemu {
 
-bool GuestHostContinuation::eligible() const
+namespace {
+    bool input_pending()
+    {
+        return Cpu::serial_input && Cpu::serial_input->signal->generation() !=
+            Cpu::serial_input->observed;
+    }
+}
+
+bool GuestHostContinuation::eligible(bool resume_guest)
 {
-    if (Cpu::serial_input && Cpu::serial_input->signal->generation() !=
-            Cpu::serial_input->observed)
+    if (input_pending())
         return false;
     const auto info = scheduler_.info(thread_);
     if (!info || info->state != XnuThreadState::Running || !info->last_processor)
@@ -26,8 +33,20 @@ bool GuestHostContinuation::eligible() const
     // Keep the native turn across ordinary competition but honor urgent
     // work at each ticket, including the one that finishes the frame.
     const auto preemption = scheduler_.preemption_for(thread_, *info->last_processor);
-    return preemption == XnuPreemption::None ||
-           (serial_scanout_ && preemption == XnuPreemption::Preempt);
+    if (!jit_peer_runnable)
+        return preemption == XnuPreemption::None ||
+            (serial_scanout_ && preemption == XnuPreemption::Preempt);
+    // Ordinary competition may allow the host ticket to finish, but the
+    // scheduler must arbitrate before another instruction executes.
+    if (preemption == XnuPreemption::Urgent ||
+        (resume_guest && preemption == XnuPreemption::Preempt))
+        return false;
+    if (!jit_peer_runnable())
+        return preemption == XnuPreemption::None;
+    const auto now = std::chrono::steady_clock::now();
+    if (!peer_deadline_)
+        peer_deadline_ = now + peer_grace;
+    return now < *peer_deadline_;
 }
 
 bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
@@ -41,13 +60,17 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
         // The coordinator admits file completion only with exclusive memory
         // ownership. Input stays detached until this serial CPU turn commits
         // it; an unfinished ticket retains the ordinary kernel wait path.
-        const auto checkpoint = Cpu::serial_input
+        auto checkpoint = Cpu::serial_input
             ? std::min(deadline, std::chrono::steady_clock::now() +
                   std::chrono::microseconds { 500 })
             : deadline;
-        if (result.file_page_fault &&
-            !result.file_page_fault->read->wait_until(checkpoint))
-            return false;
+        if (result.file_page_fault) {
+            const auto& read = result.file_page_fault->read;
+            if (jit_peer_runnable && !read->ready() && jit_peer_runnable())
+                return false;
+            if (!read->wait_until(checkpoint))
+                return false;
+        }
         const auto started = std::chrono::steady_clock::now();
         bool completed;
         if (result.file_page_fault) {
@@ -58,6 +81,7 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
             if (GlesCopyAssist::pending())
                 GlesCopyAssist::run(kernel_.host_wait_sequence(thread_.thread));
             completed = kernel_.deliver_pending_event(cpu);
+            kernel_.invalidate_event_poll();
         }
         result.host_execution_ns += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -70,23 +94,25 @@ bool GuestHostContinuation::resume(Cpu& cpu, CpuRunResult& result,
             result.reason = cpu.consume_requested_halt_reason();
             if (result.reason != Dynarmic::HaltReason {})
                 return false;
-            if (eligible() && std::chrono::steady_clock::now() < deadline)
+            if (eligible(/* resume_guest */ true) && std::chrono::steady_clock::now() < deadline)
                 return true;
             result.reason = Dynarmic::HaltReason::UserDefined2;
             result.host_yielded = std::chrono::steady_clock::now() >= deadline ||
-                (Cpu::serial_input && Cpu::serial_input->signal->generation() !=
-                    Cpu::serial_input->observed);
+                input_pending();
             return false;
         }
         if (!kernel_.thread_awaits_host(thread_.thread) || !eligible())
             break;
+        if (peer_deadline_ && jit_peer_runnable())
+            checkpoint = std::min(checkpoint, *peer_deadline_);
         // Completing an import can park again on the subsequent copy.
         if (GlesCopyAssist::pending())
             continue;
         const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
             checkpoint - std::chrono::steady_clock::now());
         if (remaining > std::chrono::nanoseconds::zero())
-            wait_gles_host_activity(observed, remaining);
+            wait_gles_host_activity(observed, remaining,
+                Cpu::serial_input ? input_pending : nullptr);
     }
     return false;
 }

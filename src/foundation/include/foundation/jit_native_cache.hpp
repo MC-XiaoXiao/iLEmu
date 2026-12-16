@@ -28,12 +28,17 @@ public:
         const std::filesystem::path& namespace_hint, std::size_t quota_bytes,
         std::size_t resident_budget_bytes = 0);
     ~JitNativeCache();
+    // Immutable startup index only. Uncommitted additions are not readable.
+    [[nodiscard]] std::size_t indexed_records() const noexcept;
     // A cold group uses pread and SHA-256 over a private snapshot. Lookups
     // never call the platform signing service.
     [[nodiscard]] std::shared_ptr<const BlockArtifact> lookup(
         const JitArtifactKey& key) noexcept;
     // Only compiler-produced native artifacts may enter the signing queue.
-    void offer(std::shared_ptr<const BlockArtifact> artifact) noexcept;
+    // Low-priority (background daemon) offers yield the top 24 MiB of a
+    // >=64 MiB pack quota so BootCritical and Foreground UI blocks persist.
+    void offer(std::shared_ptr<const BlockArtifact> artifact,
+        bool high_priority = true) noexcept;
     void cancel_writeback() noexcept;
     // Persistence-worker operations: retire optional native files before a
     // portable payload takes the shared disk budget. Cached groups remain

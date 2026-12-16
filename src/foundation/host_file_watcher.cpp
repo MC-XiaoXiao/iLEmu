@@ -233,7 +233,7 @@ std::size_t HostFileWatcher::watch_count() const noexcept
 
 bool HostFileWatcher::registration_pending() const noexcept
 {
-    return rebuilding_watches_ || pending_overflow_reconcile_ ||
+    return rebuilding_watches_ || pending_overflow_reconcile_ || deferred_reconcile_ ||
            active_registration_ || !registration_queue_.empty();
 }
 
@@ -258,8 +258,22 @@ void HostFileWatcher::queue_watch_tree(const std::filesystem::path& directory)
 #endif
 }
 
-void HostFileWatcher::advance_registration(
-    std::size_t maximum_entries, std::chrono::steady_clock::duration budget)
+void HostFileWatcher::advance_active_registration(std::chrono::steady_clock::time_point now)
+{
+    using namespace std::chrono_literals;
+    if (!registration_pending())
+        return;
+    const bool recovery = rebuilding_watches_ || pending_overflow_reconcile_;
+    deferred_reconcile_ = true;
+    if (last_active_registration_ &&
+        now - *last_active_registration_ < (recovery ? 100ms : 250ms))
+        return;
+    last_active_registration_ = now;
+    advance_registration(recovery ? 32 : 16, recovery ? 80us : 60us, recovery ? 4 : 2);
+}
+
+void HostFileWatcher::advance_registration(std::size_t maximum_entries,
+    std::chrono::steady_clock::duration budget, std::size_t maximum_directories)
 {
 #if defined(__linux__)
     if (notification_descriptor_ < 0 || maximum_entries == 0U ||
@@ -268,11 +282,14 @@ void HostFileWatcher::advance_registration(
     }
     const auto deadline = std::chrono::steady_clock::now() + budget;
     std::size_t inspected { };
+    std::size_t directories { };
     while (inspected < maximum_entries &&
            std::chrono::steady_clock::now() < deadline) {
         // Drain stale state under the same entry/time budget as enumeration.
         // Lost move/delete events mean even completed paths may now be aliases.
         if (rebuilding_watches_) {
+            if (directories++ >= maximum_directories)
+                return;
             ++inspected;
             if (!watches_.empty()) {
                 remove_watch(watches_.begin()->first);
@@ -290,7 +307,7 @@ void HostFileWatcher::advance_registration(
         }
         if (!active_registration_) {
             while (!registration_queue_.empty() && !active_registration_) {
-                if (inspected >= maximum_entries ||
+                if (inspected >= maximum_entries || directories++ >= maximum_directories ||
                     std::chrono::steady_clock::now() >= deadline)
                     return;
                 auto directory = std::move(registration_queue_.front());
@@ -360,12 +377,23 @@ void HostFileWatcher::advance_registration(
             queue_watch_tree(registration.directory / entry->d_name);
     }
     // The initial rescan may have missed changes in unwatched descendants.
-    if (pending_overflow_reconcile_ && !rebuilding_watches_ &&
-        !active_registration_ && registration_queue_.empty()) {
-        queue_dirty_subtree(root_);
-        pending_overflow_reconcile_ = false;
+    if (!rebuilding_watches_ && !active_registration_ && registration_queue_.empty()) {
+        if (pending_overflow_reconcile_) {
+            queue_dirty_subtree(root_);
+            pending_overflow_reconcile_ = false;
+        } else if (deferred_reconcile_) {
+            // Descendant edits before watch installation produce no inotify
+            // record. Reconcile only the recursively watched application roots.
+            for (const auto prefix : application_path_prefixes) {
+                const auto path = root_ / prefix.substr(1, prefix.size() - 2);
+                if (watched_directories_.contains(path))
+                    queue_dirty_subtree(path);
+            }
+        }
+        deferred_reconcile_ = false;
     }
 #else
+    static_cast<void>(maximum_directories);
     static_cast<void>(maximum_entries);
     static_cast<void>(budget);
 #endif

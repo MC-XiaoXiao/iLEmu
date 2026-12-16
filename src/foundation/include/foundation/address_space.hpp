@@ -86,6 +86,7 @@ struct FileMappingBatchContext {
 class AddressSpace {
     struct ParallelView;
 public:
+    class ExecutionMemoryContext;
     using MappingRegion = VmMap::MappingRegion;
     static constexpr std::uint32_t page_size = guest_memory_page_size;
     static constexpr std::size_t page_count =
@@ -133,7 +134,8 @@ public:
     // Checked CPU callbacks call this before touching bytes. A false result
     // records a host page-in wait in the current FilePageFaultScope.
     [[nodiscard]] bool prepare_file_access(std::uint32_t address,
-        std::size_t size, MemoryPermission access);
+        std::size_t size, MemoryPermission access,
+        const ExecutionMemoryContext* context = nullptr);
 
     // Selects the synchronization policy before guest execution starts. The
     // physical single-core device runs all memory access on the scheduler
@@ -180,8 +182,23 @@ public:
         std::optional<GuestMemoryGate::Lease> lease_;
         bool enabled_ { true };
     };
-    void suspend_parallel_access();
-    void resume_parallel_access();
+    // Borrowed only for the current JIT run, inside its access scopes. A
+    // null context on ordinary accesses always selects the live TLS scopes.
+    class ExecutionMemoryContext {
+    public:
+        explicit ExecutionMemoryContext(AddressSpace& memory) noexcept;
+        ExecutionMemoryContext(const ExecutionMemoryContext&) = delete;
+        ExecutionMemoryContext& operator=(const ExecutionMemoryContext&) = delete;
+    private:
+        friend class AddressSpace;
+        TaskVmEvents* actor_;
+        GuestMemoryGate::Lease* lease_;
+        ParallelAccess* parallel_;
+        bool exclusive_;
+        bool file_faults_;
+    };
+    void suspend_parallel_access(const ExecutionMemoryContext* context = nullptr);
+    void resume_parallel_access(const ExecutionMemoryContext* context = nullptr);
     void leave_parallel_access();
 
     // Resolve a mapped byte to its stable page owner and byte offset. Lazy
@@ -237,6 +254,11 @@ public:
     pin_immutable_executable_page(std::uint32_t address) const;
     [[nodiscard]] std::uint8_t** jit_read_page_table();
     [[nodiscard]] std::uint8_t** jit_write_page_table();
+    // Returns a demand-paged 1-bit-per-page bitmap of private direct-writable
+    // pages when this thread holds exclusive ownership of the address space.
+    // Returns nullptr whenever parallel lanes, observers, or disabled tables
+    // require checked exclusive memory callbacks.
+    [[nodiscard]] const std::uint8_t* jit_private_exclusive_bitmap();
     // Debug watchpoints can require every access to pass through callbacks.
     // Existing JITs retain a valid all-null table after this call.
     void disable_jit_page_table();
@@ -248,7 +270,8 @@ public:
     // Keep the touched pages on the checked-write path from that point onward;
     // otherwise a later ordinary store could bypass reservation invalidation
     // through an already compiled direct-write block.
-    void track_exclusive_access(std::uint32_t address, std::size_t size);
+    void track_exclusive_access(std::uint32_t address, std::size_t size,
+        const ExecutionMemoryContext* context = nullptr);
     // A serialized processor loses its local reservation at a real Guest
     // thread switch. Restore direct writes for pages that no longer need the
     // checked exclusive-monitor path; every other write restriction remains.
@@ -443,18 +466,26 @@ public:
         std::uint32_t address, std::size_t maximum_size = 4096) const;
 
     [[nodiscard]] std::optional<std::uint8_t> read8(std::uint32_t address,
-        MemoryPermission access = MemoryPermission::Read) const;
+        MemoryPermission access = MemoryPermission::Read,
+        const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] std::optional<std::uint16_t> read16(std::uint32_t address,
-        MemoryPermission access = MemoryPermission::Read) const;
+        MemoryPermission access = MemoryPermission::Read,
+        const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] std::optional<std::uint32_t> read32(std::uint32_t address,
-        MemoryPermission access = MemoryPermission::Read) const;
+        MemoryPermission access = MemoryPermission::Read,
+        const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] std::optional<std::uint64_t> read64(std::uint32_t address,
-        MemoryPermission access = MemoryPermission::Read) const;
+        MemoryPermission access = MemoryPermission::Read,
+        const ExecutionMemoryContext* context = nullptr) const;
 
-    bool write8(std::uint32_t address, std::uint8_t value);
-    bool write16(std::uint32_t address, std::uint16_t value);
-    bool write32(std::uint32_t address, std::uint32_t value);
-    bool write64(std::uint32_t address, std::uint64_t value);
+    bool write8(std::uint32_t address, std::uint8_t value,
+        const ExecutionMemoryContext* context = nullptr);
+    bool write16(std::uint32_t address, std::uint16_t value,
+        const ExecutionMemoryContext* context = nullptr);
+    bool write32(std::uint32_t address, std::uint32_t value,
+        const ExecutionMemoryContext* context = nullptr);
+    bool write64(std::uint32_t address, std::uint64_t value,
+        const ExecutionMemoryContext* context = nullptr);
 
     [[nodiscard]] bool accessible(
         std::uint32_t address, std::size_t size, MemoryPermission access) const;
@@ -521,17 +552,23 @@ public:
         const execution::ExclusiveReservation& reservation);
 
     bool compare_exchange8(
-        std::uint32_t address, std::uint8_t expected, std::uint8_t value);
+        std::uint32_t address, std::uint8_t expected, std::uint8_t value,
+        const ExecutionMemoryContext* context = nullptr);
     bool compare_exchange16(
-        std::uint32_t address, std::uint16_t expected, std::uint16_t value);
+        std::uint32_t address, std::uint16_t expected, std::uint16_t value,
+        const ExecutionMemoryContext* context = nullptr);
     bool compare_exchange32(
-        std::uint32_t address, std::uint32_t expected, std::uint32_t value);
+        std::uint32_t address, std::uint32_t expected, std::uint32_t value,
+        const ExecutionMemoryContext* context = nullptr);
     bool compare_exchange64(
-        std::uint32_t address, std::uint64_t expected, std::uint64_t value);
+        std::uint32_t address, std::uint64_t expected, std::uint64_t value,
+        const ExecutionMemoryContext* context = nullptr);
     [[nodiscard]] std::optional<std::uint8_t> exchange8(
-        std::uint32_t address, std::uint8_t value);
+        std::uint32_t address, std::uint8_t value,
+        const ExecutionMemoryContext* context = nullptr);
     [[nodiscard]] std::optional<std::uint32_t> exchange32(
-        std::uint32_t address, std::uint32_t value);
+        std::uint32_t address, std::uint32_t value,
+        const ExecutionMemoryContext* context = nullptr);
 
     [[nodiscard]] bool mapped(
         std::uint32_t address, std::size_t size = 1) const;
@@ -616,7 +653,8 @@ private:
     std::unique_ptr<ParallelState> parallel_state_;
     static thread_local ParallelAccess* parallel_scope_;
     [[nodiscard]] ParallelAccess* parallel_scope() const noexcept;
-    void grant_parallel_page_locked(std::uint32_t address, bool writing);
+    void grant_parallel_page_locked(std::uint32_t address, bool writing,
+        const ExecutionMemoryContext* context);
     void invalidate_parallel_page_locked(std::uint32_t address);
     void clear_parallel_views_locked();
     [[nodiscard]] std::uint8_t** parallel_table_locked(const ParallelAccess* scope, bool writing);
@@ -682,18 +720,20 @@ private:
 
     template <typename T>
     [[nodiscard]] std::optional<T> read_integer(
-        std::uint32_t address, MemoryPermission access) const;
-    template <typename T> bool write_integer(std::uint32_t address, T value);
+        std::uint32_t address, MemoryPermission access,
+        const ExecutionMemoryContext* context) const;
+    template <typename T> bool write_integer(std::uint32_t address, T value,
+        const ExecutionMemoryContext* context);
     struct ExclusiveAttempt {
         std::uint64_t key;
         bool accessible = false;
     };
     template <typename T, bool Reserved = false>
     bool compare_exchange_integer(std::uint32_t address, T expected, T value,
-        ExclusiveAttempt* attempt = nullptr);
+        ExclusiveAttempt* attempt = nullptr, const ExecutionMemoryContext* context = nullptr);
     template <typename T>
     [[nodiscard]] std::optional<T> exchange_integer(
-        std::uint32_t address, T value);
+        std::uint32_t address, T value, const ExecutionMemoryContext* context);
 
     [[nodiscard]] bool private_data_range_locked(std::uint32_t address,
         std::size_t size, MemoryPermission access) const;
@@ -757,7 +797,7 @@ private:
         const Page* page, std::uint32_t offset);
     [[nodiscard]] GuestPageBacking& writable_backing_locked(
         Page& page, bool* jit_eligibility_changed = nullptr,
-        bool guest_write = false);
+        bool guest_write = false, const ExecutionMemoryContext* context = nullptr);
     [[nodiscard]] bool reservation_invalidation_required_locked(
         const Page& page) const noexcept;
     void track_exclusive_backing_locked(const GuestPageBacking* backing);
@@ -802,9 +842,10 @@ private:
     [[nodiscard]] ReadLock read_lock() const;
     [[nodiscard]] WriteLock write_lock();
     // Does not grant access to backing bytes or permission to revoke pointers.
-    [[nodiscard]] WriteLock metadata_lock() const;
+    [[nodiscard]] WriteLock metadata_lock(const ExecutionMemoryContext* context = nullptr) const;
     [[nodiscard]] WriteLock scalar_access_lock(
-        std::uint32_t address, std::size_t size, bool writing) const;
+        std::uint32_t address, std::size_t size, bool writing,
+        const ExecutionMemoryContext* context) const;
     static thread_local const ExclusiveAccess* exclusive_access_;
 
     // Checked accesses and mapping changes take exclusive ownership. Native
@@ -817,8 +858,15 @@ private:
     // COW replacement does not change residency. Never update per load/store.
     ResidentPageStatistics resident_pages_;
     void record_resident_page_locked();
+    [[nodiscard]] static TaskVmEvents* access_actor(const ExecutionMemoryContext* context) noexcept
+    {
+        return context ? context->actor_ : TaskVmEvents::current();
+    }
     void account_vm_access_locked(std::uint32_t address, std::size_t size,
-        MemoryPermission access, bool execution = false);
+        MemoryPermission access, bool execution = false,
+        TaskVmEvents* actor = TaskVmEvents::current(), bool failed_exclusive = false);
+    void account_scalar_access_locked(std::uint32_t address, std::size_t size,
+        MemoryPermission access, TaskVmEvents* actor);
     std::shared_ptr<TaskVmEvents> task_vm_events_;
     // The emulated pmap is local to this address space. Fork shares VM
     // permission chunks and physical bytes, never installed translations.
@@ -847,6 +895,7 @@ private:
     std::unique_ptr<JitPageTableStorage> jit_instruction_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_read_page_table_;
     std::unique_ptr<JitPageTableStorage> jit_write_page_table_;
+    std::unique_ptr<JitPageBitmapStorage> jit_private_exclusive_bitmap_;
     // Only pages with a live direct-write entry can need invalidation when a
     // physical backing becomes write-tracked in another address space.  Keep a
     // sparse index instead of rescanning every resident guest page at each

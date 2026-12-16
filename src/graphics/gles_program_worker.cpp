@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <iterator>
@@ -16,9 +18,22 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 
 namespace ilemu {
+struct GlesWorkResult::Credits {
+    explicit Credits(bool jit) : suppress_unblocked_notify { jit } { }
+    const bool suppress_unblocked_notify;
+    std::mutex mutex;
+    std::size_t count { }, bytes { }, results { }, result_bytes { };
+    std::size_t preparations { }, preparation_bytes { };
+    bool result_capacity_blocked { }, preparation_capacity_blocked { };
+};
+
 namespace {
+    using Credits = GlesWorkResult::Credits;
     constexpr std::size_t command_limit = 64;
     constexpr std::size_t payload_limit = 64U * 1024U * 1024U;
 
@@ -27,6 +42,7 @@ namespace {
     thread_local std::weak_ptr<const GlesRenderer> submitted_compositor;
     std::mutex wake_mutex;
     std::condition_variable host_activity;
+    std::size_t host_activity_waiters { };
     std::function<void()> completion_wake;
     void notify_completion()
     {
@@ -34,16 +50,12 @@ namespace {
         // atomic unlock-and-wait. No queue or backend lock is held here.
         std::lock_guard lock { wake_mutex };
         completion_generation.fetch_add(1, std::memory_order_release);
-        host_activity.notify_all();
+        if (host_activity_waiters)
+            host_activity.notify_all();
         // Only host wake primitives are allowed here, never kernel callbacks.
         if (completion_wake)
             completion_wake();
     }
-    struct Credits {
-        std::mutex mutex;
-        std::size_t count { }, bytes { }, results { }, result_bytes { };
-        std::size_t preparations { }, preparation_bytes { };
-    };
 
     struct PayloadCredit {
         std::shared_ptr<Credits> credits;
@@ -58,6 +70,9 @@ namespace {
                 std::lock_guard lock { credits->mutex };
                 --credits->preparations;
                 credits->preparation_bytes -= bytes;
+                if (credits->suppress_unblocked_notify &&
+                    !std::exchange(credits->preparation_capacity_blocked, false))
+                    return;
             }
             notify_completion();
         }
@@ -88,8 +103,10 @@ namespace {
     class ProgramExecutor {
     public:
         using Scheduling = CommandScheduling;
-        ProgramExecutor()
-            : thread_ { [this] { run(); } }
+        explicit ProgramExecutor(bool jit)
+            : credits_ { std::make_shared<Credits>(jit) }
+            , spin_ { jit && std::thread::hardware_concurrency() >= 4 }
+            , thread_ { [this] { run(); } }
         {
         }
         ~ProgramExecutor()
@@ -97,6 +114,7 @@ namespace {
             {
                 std::lock_guard lock { credits_->mutex };
                 stopping_ = true;
+                signal_activity_locked();
             }
             available_.notify_all();
             thread_.join();
@@ -115,16 +133,12 @@ namespace {
         bool capacity(std::size_t bytes, std::size_t command_bytes = 0)
         {
             std::lock_guard lock { credits_->mutex };
-            return !stopping_ && credits_->count < command_limit &&
-                   bytes <= payload_limit - credits_->result_bytes &&
-                   command_bytes <= payload_limit - credits_->bytes &&
-                   credits_->results < command_limit;
+            return capacity_locked(bytes, command_bytes);
         }
         bool preparation_capacity(std::size_t bytes)
         {
             std::lock_guard lock { credits_->mutex };
-            return !stopping_ && credits_->preparations < command_limit &&
-                   bytes <= payload_limit - credits_->preparation_bytes;
+            return preparation_capacity_locked(bytes);
         }
         std::shared_ptr<PayloadCredit> reserve_preparation(std::size_t bytes)
         {
@@ -132,8 +146,7 @@ namespace {
                 throw std::length_error { "GLES preparation exceeds 64 MiB" };
             auto credit = std::make_shared<PayloadCredit>(credits_, bytes);
             std::lock_guard lock { credits_->mutex };
-            if (stopping_ || credits_->preparations >= command_limit ||
-                bytes > payload_limit - credits_->preparation_bytes)
+            if (!preparation_capacity_locked(bytes))
                 return { };
             ++credits_->preparations;
             credits_->preparation_bytes += bytes;
@@ -151,17 +164,6 @@ namespace {
             if (bytes > payload_limit || command_bytes > payload_limit)
                 throw std::length_error { "GLES result exceeds 64 MiB" };
             auto result = std::make_shared<GlesWorkResult>();
-            auto armed = std::make_shared<bool>(false);
-            result->release_credit = [credits = credits_, bytes, armed] {
-                if (!*armed)
-                    return;
-                {
-                    std::lock_guard credit_lock { credits->mutex };
-                    --credits->results;
-                    credits->result_bytes -= bytes;
-                }
-                notify_completion();
-            };
             Command command { 0, command_bytes,
                 [result, bytes, write_target, predecessor,
                     execute = std::move(execute)] {
@@ -180,10 +182,7 @@ namespace {
                     result->publish(success);
                 }, std::move(scheduling) };
             std::unique_lock lock { credits_->mutex };
-            if (stopping_ || credits_->count >= command_limit ||
-                credits_->results >= command_limit ||
-                command_bytes > payload_limit - credits_->bytes ||
-                bytes > payload_limit - credits_->result_bytes)
+            if (!capacity_locked(bytes, command_bytes))
                 return { };
             if (next_sequence_ == 0)
                 throw std::overflow_error { "GLES sequence space exhausted" };
@@ -208,7 +207,14 @@ namespace {
             credits_->bytes += command_bytes;
             ++credits_->results;
             credits_->result_bytes += bytes;
-            *armed = true;
+            result->arm_credit(credits_, bytes);
+            if (spin_) {
+                const auto now = std::chrono::steady_clock::now();
+                burst_ = commands_.size() > 1 || (last_arrival_ &&
+                    now - *last_arrival_ <= std::chrono::microseconds { 500 });
+                last_arrival_ = now;
+            }
+            signal_activity_locked();
             // The command stays visible in the FIFO. Another producer, a
             // spurious wake or shutdown can still let the worker win.
             if (defer_wake && waiting_ && !assisting_ && !maintenance_ &&
@@ -216,8 +222,7 @@ namespace {
                 *defer_wake = true;
                 return result;
             }
-            lock.unlock();
-            available_.notify_one();
+            wake_worker_locked(lock);
             return result;
         }
 
@@ -229,7 +234,11 @@ namespace {
                    last_compositor_.lock().get() == &renderer;
         }
 
-        void wake_worker() { available_.notify_one(); }
+        void wake_worker()
+        {
+            std::unique_lock lock { credits_->mutex };
+            wake_worker_locked(lock);
+        }
 
         bool assist_copy(std::uint64_t sequence,
             const std::function<bool()>& prepare)
@@ -253,9 +262,10 @@ namespace {
                 // A failed probe leaves the full job for the worker.
             }
             {
-                std::lock_guard lock { credits_->mutex };
+                std::unique_lock lock { credits_->mutex };
                 if (!ready) {
                     assisting_ = false;
+                    wake_worker_locked(lock);
                     return false;
                 }
                 command = std::move(commands_.front());
@@ -288,18 +298,17 @@ namespace {
         void request_owner_retirement(
             std::shared_ptr<RendererOwnerRecord> owner)
         {
-            {
-                std::lock_guard lock { credits_->mutex };
-                // completed_sequence_ is a continuous host
-                // execution prefix. Native release separately waits its actual
-                // GPU submission fence; host execution is not GPU completion.
-                owner->through = next_sequence_ - 1U;
-                owner->retiring = true;
-                ++owners_retiring_;
-                owner.reset();
-                maintenance_ = true;
-            }
-            available_.notify_one();
+            std::unique_lock lock { credits_->mutex };
+            // completed_sequence_ is a continuous host
+            // execution prefix. Native release separately waits its actual
+            // GPU submission fence; host execution is not GPU completion.
+            owner->through = next_sequence_ - 1U;
+            owner->retiring = true;
+            ++owners_retiring_;
+            owner.reset();
+            maintenance_ = true;
+            signal_activity_locked();
+            wake_worker_locked(lock);
         }
 
         // Only called on the render thread. Retention guarantees that even
@@ -311,19 +320,83 @@ namespace {
         }
         void request_retirement(std::shared_ptr<Backend> backend)
         {
-            {
-                std::lock_guard lock { credits_->mutex };
-                backend->retiring.store(true, std::memory_order_release);
-                // Drop the publisher's final reference before making the
-                // maintenance predicate visible. Otherwise a wake could see
-                // use_count==2 and miss the final drop with an empty FIFO.
-                backend.reset();
-                maintenance_ = true;
-            }
-            available_.notify_one();
+            std::unique_lock lock { credits_->mutex };
+            backend->retiring.store(true, std::memory_order_release);
+            // Drop the publisher's final reference before making the
+            // maintenance predicate visible. Otherwise a wake could see
+            // use_count==2 and miss the final drop with an empty FIFO.
+            backend.reset();
+            maintenance_ = true;
+            signal_activity_locked();
+            wake_worker_locked(lock);
         }
 
     private:
+        bool capacity_locked(std::size_t bytes, std::size_t command_bytes)
+        {
+            if (stopping_)
+                return false;
+            if (credits_->count < command_limit && credits_->results < command_limit &&
+                bytes <= payload_limit - credits_->result_bytes &&
+                command_bytes <= payload_limit - credits_->bytes)
+                return true;
+            credits_->result_capacity_blocked = true;
+            return false;
+        }
+        bool preparation_capacity_locked(std::size_t bytes)
+        {
+            if (stopping_)
+                return false;
+            if (credits_->preparations < command_limit &&
+                bytes <= payload_limit - credits_->preparation_bytes)
+                return true;
+            credits_->preparation_capacity_blocked = true;
+            return false;
+        }
+        void signal_activity_locked()
+        {
+            // All writers hold the queue mutex, so no atomic RMW is needed.
+            if (spin_)
+                activity_counter_.store(activity_counter_.load(std::memory_order_relaxed) + 1,
+                    std::memory_order_release);
+        }
+        void spin_for_activity(std::uint64_t observed) const
+        {
+            const auto changed = [&] {
+                return activity_counter_.load(std::memory_order_acquire) != observed;
+            };
+            if (changed())
+                return;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds { 120 };
+#if defined(__aarch64__)
+            constexpr unsigned stride = 512;
+#else
+            constexpr unsigned stride = 64;
+#endif
+            do {
+                for (unsigned i = 0; i < stride; ++i) {
+#if defined(__aarch64__)
+                    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+                    _mm_pause();
+#else
+                    std::this_thread::yield();
+#endif
+                    if (changed())
+                        return;
+                }
+            } while (std::chrono::steady_clock::now() < deadline);
+        }
+        void wake_worker_locked(std::unique_lock<std::mutex>& lock)
+        {
+            if (!waiting_ || assisting_ || wake_sent_ ||
+                (!stopping_ && !maintenance_ && commands_.empty()))
+                return;
+            wake_sent_ = true;
+            lock.unlock();
+            available_.notify_one();
+        }
+
         struct Command {
             std::uint64_t sequence;
             std::size_t bytes;
@@ -338,14 +411,17 @@ namespace {
             startup_renderer_ = create_gles_program_renderer(nullptr);
             for (;;) {
                 Command command;
+                std::optional<std::uint64_t> activity;
                 {
                     std::unique_lock lock { credits_->mutex };
-                    waiting_ = true;
-                    available_.wait(lock, [&] {
-                        return !assisting_ &&
-                               (stopping_ || maintenance_ || !commands_.empty());
-                    });
-                    waiting_ = false;
+                    while (assisting_ || (!stopping_ && !maintenance_ && commands_.empty())) {
+                        waiting_ = true;
+                        available_.wait(lock);
+                        // A wake during assistance may have to sleep again.
+                        // Rearm on every return, including spurious wakes.
+                        wake_sent_ = false;
+                        waiting_ = false;
+                    }
                     maintenance_ = false;
                     if (commands_.empty()) {
                         const auto stop = stopping_;
@@ -374,12 +450,18 @@ namespace {
                     }
                     command = std::move(*selected);
                     commands_.erase(selected);
+                    if (burst_ && commands_.empty() && !stopping_)
+                        activity = activity_counter_.load(std::memory_order_relaxed);
                 }
                 execute_command(command, false);
                 // Wake completed command observers before native retirement
                 // can wait for unrelated GPU submissions.
                 retire_ready_backends();
                 retire_ready_owners();
+                // Bridge short gaps only after a burst. The next
+                // locked queue check closes the race between timeout and park.
+                if (activity)
+                    spin_for_activity(*activity);
             }
             backends_.clear();
             owners_.fill(nullptr);
@@ -394,9 +476,8 @@ namespace {
             executing_work_sequence = 0;
             command.execute = { };
             command.scheduling.domain.reset();
-            bool wake = false;
             {
-                std::lock_guard lock { credits_->mutex };
+                std::unique_lock lock { credits_->mutex };
                 // Replace the record even for unrelated commands. Only the
                 // last executed job can vouch for an empty Guest stream.
                 last_compositor_ = std::move(submitted_compositor);
@@ -409,11 +490,9 @@ namespace {
                 credits_->bytes -= command.bytes;
                 if (assisted) {
                     assisting_ = false;
-                    wake = stopping_ || maintenance_ || !commands_.empty();
+                    wake_worker_locked(lock);
                 }
             }
-            if (wake)
-                available_.notify_one();
             notify_completion();
         }
 
@@ -472,13 +551,17 @@ namespace {
         std::unique_ptr<GlesProgramRenderer> startup_renderer_;
         std::array<std::shared_ptr<RendererOwnerRecord>, owner_limit> owners_;
         std::size_t owners_used_ { }, owners_retiring_ { };
-        std::shared_ptr<Credits> credits_ { std::make_shared<Credits>() };
+        std::shared_ptr<Credits> credits_;
         std::condition_variable available_;
         std::deque<Command> commands_;
         std::weak_ptr<const GlesRenderer> last_compositor_;
         std::uint64_t next_sequence_ { 1 }, completed_sequence_ { };
         bool stopping_ { }, maintenance_ { };
-        bool waiting_ { }, assisting_ { };
+        bool waiting_ { }, assisting_ { }, wake_sent_ { };
+        const bool spin_;
+        bool burst_ { };
+        std::optional<std::chrono::steady_clock::time_point> last_arrival_;
+        std::atomic_uint64_t activity_counter_ { 0 };
         std::vector<std::shared_ptr<Backend>> backends_;
         std::thread thread_;
     };
@@ -492,11 +575,12 @@ namespace {
     thread_local bool assist_enabled {};
     thread_local PendingCopy pending_copy;
     std::shared_ptr<ProgramExecutor> executor_instance;
+    bool jit_worker_enabled { };
     std::shared_ptr<ProgramExecutor> shared_executor()
     {
         std::lock_guard lock { executor_mutex };
         if (!executor_instance)
-            executor_instance = std::make_shared<ProgramExecutor>();
+            executor_instance = std::make_shared<ProgramExecutor>(jit_worker_enabled);
         return executor_instance;
     }
 
@@ -643,6 +727,21 @@ namespace {
     }
 } // namespace
 
+GlesWorkResult::~GlesWorkResult()
+{
+    if (!credits_)
+        return;
+    {
+        std::lock_guard lock { credits_->mutex };
+        --credits_->results;
+        credits_->result_bytes -= credit_bytes_;
+        if (credits_->suppress_unblocked_notify &&
+            !std::exchange(credits_->result_capacity_blocked, false))
+            return;
+    }
+    notify_completion();
+}
+
 struct GlesRendererOwner::State {
     std::shared_ptr<RendererOwnerRecord> record;
     std::shared_ptr<ProgramExecutor> executor;
@@ -703,23 +802,39 @@ void set_gles_completion_wake(std::function<void()> wake)
     std::lock_guard lock { wake_mutex };
     completion_wake = std::move(wake);
 }
-void wait_gles_host_activity(
-    std::uint64_t observed, std::chrono::nanoseconds timeout)
+void interrupt_gles_host_wait()
+{
+    std::lock_guard lock { wake_mutex };
+    if (host_activity_waiters)
+        host_activity.notify_all();
+}
+void wait_gles_host_activity(std::uint64_t observed,
+    std::chrono::nanoseconds timeout, bool (*interrupted)())
 {
     std::unique_lock lock { wake_mutex };
-    const auto changed = [observed] {
-        return gles_completion_generation() != observed;
+    struct Waiter {
+        Waiter() { ++host_activity_waiters; }
+        ~Waiter() { --host_activity_waiters; }
+    } waiter;
+    const auto changed = [observed, interrupted] {
+        return gles_completion_generation() != observed || (interrupted && interrupted());
     };
     if (timeout == std::chrono::nanoseconds::max())
         host_activity.wait(lock, changed);
     else
         host_activity.wait_for(lock, timeout, changed);
 }
+void enable_jit_gles_worker()
+{
+    std::lock_guard lock { executor_mutex };
+    jit_worker_enabled = true;
+}
 void shutdown_gles_program_worker()
 {
     std::shared_ptr<ProgramExecutor> retiring;
     {
         std::lock_guard lock { executor_mutex };
+        jit_worker_enabled = false;
         retiring = std::move(executor_instance);
     }
     retiring.reset();
@@ -1207,6 +1322,10 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
         state_->pending.pop_back();
         throw;
     }
+}
+bool GlesProgramWorker::has_pending_work() const noexcept
+{
+    return state_ && (!state_->pending.empty() || !state_->errors.empty());
 }
 std::vector<std::size_t> GlesProgramWorker::collect_errors()
 {

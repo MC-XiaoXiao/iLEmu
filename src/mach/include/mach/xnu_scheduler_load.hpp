@@ -59,7 +59,7 @@ public:
         if (threads <= processors)
             return std::nullopt;
         const auto load = std::min(threads / processors, std::size_t { 127 });
-        const auto shift = static_cast<std::uint32_t>(std::bit_width(load) - 1U);
+        const auto shift = static_cast<std::uint32_t>(std::bit_width(load)) - 1U;
         return fixed_shift > shift ? fixed_shift - shift : 0U;
     }
 

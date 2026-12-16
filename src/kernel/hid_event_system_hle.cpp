@@ -324,6 +324,8 @@ void HidEventSystemHle::reset(std::uint32_t process)
     verified_ambient_lux_.reset();
     consumer_process_ = 0U;
     delivering_processors_.clear();
+    if (interactive_counter_ && !interactive_processors_.empty())
+        interactive_counter_->fetch_sub(interactive_processors_.size(), std::memory_order_release);
     interactive_processors_.clear();
     previous_contacts_.clear();
     accelerometer_.stop();
@@ -391,6 +393,18 @@ bool HidEventSystemHle::pending_event_ready(
            consumer->processor == processor;
 }
 
+void HidEventSystemHle::begin_interactive(std::size_t processor)
+{
+    if (interactive_processors_.insert(processor).second && interactive_counter_)
+        interactive_counter_->fetch_add(1, std::memory_order_release);
+}
+
+void HidEventSystemHle::finish_interactive(std::size_t processor)
+{
+    if (interactive_processors_.erase(processor) && interactive_counter_)
+        interactive_counter_->fetch_sub(1, std::memory_order_release);
+}
+
 void HidEventSystemHle::visit_interactive_processors(std::uint32_t process,
     const std::function<void(std::size_t)>& visitor) const
 {
@@ -440,7 +454,7 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
     if (auto observed =
             state_->hid_event_queue.take_observer(process, processor)) {
         delivering_processors_.insert(processor);
-        interactive_processors_.insert(processor);
+        begin_interactive(processor);
         const auto sender = sender_for(observed->event);
         const auto queued =
             HidEventTransaction::enqueue(registry_, observed->observer,
@@ -448,7 +462,7 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
                 state_->darwin_version, sender,
                 [this, process, processor](bool, HidEventQueue::Event&) {
                     delivering_processors_.erase(processor);
-                    interactive_processors_.erase(processor);
+                    finish_interactive(processor);
                     if (state_) {
                         state_->note_kernel_event_transition();
                         state_->hid_event_queue.redrive_pending(process, processor);
@@ -456,7 +470,7 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
                 });
         if (!queued) {
             delivering_processors_.erase(processor);
-            interactive_processors_.erase(processor);
+            finish_interactive(processor);
         }
         return queued;
     }
@@ -502,7 +516,9 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
                 orientation = state_->system_interface_orientation.value_or(
                     DisplayOrientation::Portrait);
             }
-            event = accelerometer_.sample(now, state_->sensors.get(), orientation);
+            event = accelerometer_.sample(now, state_->sensors.get(), orientation,
+                registry_.routine_policy() ==
+                    UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration);
         }
         // An available sensor can lack a fresh reading. Its next deadline
         // still advances and the scheduler must retire the old wakeup.
@@ -521,7 +537,7 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
         std::holds_alternative<HidEventQueue::AmbientLight>(event->input);
     if (!std::holds_alternative<HidEventQueue::Acceleration>(event->input) &&
         !ambient)
-        interactive_processors_.insert(processor);
+        begin_interactive(processor);
     HidEventTransaction::ReportDelivery deliver_report;
     if (ambient) {
         deliver_report =
@@ -546,7 +562,7 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
         [this, processor, process, track_touch_handoff](
             bool delivered, HidEventQueue::Event& completed) {
             delivering_processors_.erase(processor);
-            interactive_processors_.erase(processor);
+            finish_interactive(processor);
             if (state_) {
                 if (track_touch_handoff) {
                     state_->hid_event_queue.note_native_touch_handoff(
@@ -566,7 +582,7 @@ bool HidEventSystemHle::prepare_pending_event(AddressSpace& memory,
                 process, processor, *event, false);
         }
         delivering_processors_.erase(processor);
-        interactive_processors_.erase(processor);
+        finish_interactive(processor);
     }
     return queued;
 }

@@ -52,12 +52,14 @@ public:
         std::shared_ptr<DisplayState> display,
         std::shared_ptr<SurfaceStore> surfaces = { });
     ~OpenGlesHle();
+    void enable_jit_draws() noexcept { jit_draws_ = true; }
 
     void reset();
     void retire_thread(std::size_t processor);
     [[nodiscard]] bool needs_completion_poll() const noexcept
     {
-        return program_renderer_ || pending_frame_draws_.front() || sync_lease_ != nullptr;
+        return (program_renderer_ && program_renderer_->has_pending_work()) ||
+               pending_frame_draws_.front() || sync_lease_ != nullptr;
     }
     void service_graphics_completions(bool process_live = true);
     void cancel_pending_work(std::optional<std::size_t> processor = std::nullopt);
@@ -268,6 +270,18 @@ private:
         std::array<std::uint32_t, 4> clear_color { };
         std::uint32_t clear_argb { 0xff000000U };
         std::set<std::uint32_t> enabled_capabilities;
+        std::uint32_t draw_flags { };
+        static constexpr std::uint32_t draw_flag(std::uint32_t capability)
+        {
+            switch (capability) {
+            case gles_abi::alpha_test: return 1U;
+            case gles_abi::blend: return 2U;
+            case gles_abi::cull_face: return 4U;
+            case gles_abi::scissor_test: return 8U;
+            case 0x0b71U: return 16U; // GL_DEPTH_TEST
+            default: return 0U;
+            }
+        }
         std::optional<std::array<std::uint32_t, 2>> blend_alpha;
         float polygon_factor { };
         float polygon_units { };
@@ -432,8 +446,23 @@ private:
     [[nodiscard]] std::optional<std::uint32_t> core_surface_identifier(
         UserlandHleCall& call, std::uint32_t surface) const;
     [[nodiscard]] SurfaceState* current_pixmap_surface(UserlandHleCall& call);
+    // A synchronous gate borrows the caller's closure. Only a suspended
+    // operation may retain it, by making its own owning copy.
+    class GraphicsHandler {
+    public:
+        template<class F>
+        explicit GraphicsHandler(const F& fn)
+            : target_ { &fn }, copy_ { [](const void* target) -> UserlandHleRegistry::Handler {
+                return *static_cast<const F*>(target);
+            } } { }
+        GraphicsHandler(const GraphicsHandler&) = delete;
+        [[nodiscard]] UserlandHleRegistry::Handler retain() const { return copy_(target_); }
+    private:
+        const void* target_;
+        UserlandHleRegistry::Handler (*copy_)(const void*);
+    };
     [[nodiscard]] bool prepare_pixmap_surface(UserlandHleCall& call,
-        const UserlandHleRegistry::Handler& handler);
+        const GraphicsHandler& handler);
     [[nodiscard]] const GlesResourceStore::TextureLevel*
     current_framebuffer_level(const ContextState& context) const
     {
@@ -455,7 +484,7 @@ private:
     [[nodiscard]] bool should_wait_for_target_allocation(UserlandHleCall& call);
     struct TextureTargetInput;
     [[nodiscard]] bool prepare_texture_target(UserlandHleCall& call,
-        const UserlandHleRegistry::Handler& handler);
+        const GraphicsHandler& handler);
     void await_texture_target(UserlandHleCall& call,
         std::shared_ptr<TextureTargetInput> pending,
         UserlandHleRegistry::Handler handler);
@@ -509,6 +538,11 @@ private:
         std::shared_ptr<const GlesWorkCompletion> predecessor);
     struct FrameDraw;
     std::array<std::shared_ptr<FrameDraw>, 2> pending_frame_draws_;
+    bool jit_draws_ { };
+    // At most two draws can be in flight. Large meshes remain one-shot.
+    static constexpr std::size_t scratch_limit = 16;
+    std::array<std::vector<GlesRasterVertex>, 2> vertex_scratch_;
+    void recycle_vertices(FrameDraw& draw);
     void service_frame_draw(bool process_live);
     void cancel_frame_draw(std::optional<std::size_t> processor);
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion>
@@ -529,9 +563,15 @@ private:
         const RenderTargetBinding& binding, DisplayGeometry dimensions,
         std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared);
     void enter_graphics_call(
-        UserlandHleCall& call, UserlandHleRegistry::Handler handler);
-    void await_graphics_call(
-        UserlandHleCall& call, UserlandHleRegistry::Handler handler);
+        UserlandHleCall& call, const UserlandHleRegistry::Handler& handler);
+    template<class F>
+    void await_graphics_call(UserlandHleCall& call, const F& handler)
+    {
+        if (graphics_call_ready(call, GraphicsHandler { handler }))
+            handler(call);
+    }
+    [[nodiscard]] bool graphics_call_ready(UserlandHleCall& call,
+        const GraphicsHandler& handler);
     void await_program_flush(
         UserlandHleCall& call, UserlandHleRegistry::Handler handler);
     void fail_program_flush(UserlandHleCall& call,

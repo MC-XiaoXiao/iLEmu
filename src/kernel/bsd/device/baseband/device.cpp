@@ -93,7 +93,8 @@ std::size_t OpenDescription::pending_receive_bytes() const
                : 0U;
 }
 
-std::chrono::steady_clock::time_point OpenDescription::next_receive_deadline() const
+std::chrono::steady_clock::time_point OpenDescription::next_receive_deadline(
+    bool respect_minimum) const
 {
     constexpr auto never = std::chrono::steady_clock::time_point::max();
     auto* state = lifetime_ ? lifetime_->state : nullptr;
@@ -109,8 +110,15 @@ std::chrono::steady_clock::time_point OpenDescription::next_receive_deadline() c
     if (state->receive_eof_ || (!receive.receive_queue.empty() &&
             receive.receive_queue.size() >= receive.minimum_receive_bytes))
         return std::chrono::steady_clock::time_point::min();
-    return receive.scheduled_receive_queue.empty()
-        ? never : receive.scheduled_receive_queue.front().ready_at;
+    // Scheduled replies are ordered. Include matured but unpromoted bytes
+    // without repeatedly waking for a prefix shorter than VMIN.
+    auto available = receive.receive_queue.size();
+    for (const auto& reply : receive.scheduled_receive_queue) {
+        available += reply.bytes.size();
+        if (!respect_minimum || available >= receive.minimum_receive_bytes)
+            return reply.ready_at;
+    }
+    return never;
 }
 
 bool OpenDescription::receive_eof() const
@@ -587,7 +595,7 @@ std::size_t State::write_channel(
         return bytes.size();
     if (transmit_sink_) {
         if (!transmit_sink_(bytes)) {
-            transmit_sink_failed_ = true;
+            set_sink_error_locked(true);
             return 0;
         }
         return bytes.size();
@@ -678,12 +686,24 @@ std::vector<std::byte> State::take_transmitted()
     return bytes;
 }
 
+void State::set_sink_error_notifier(std::function<void()> notify)
+{
+    const std::lock_guard lock { mutex_ };
+    notify_sink_error_ = std::move(notify);
+}
+
+void State::set_sink_error_locked(bool failed)
+{
+    if (std::exchange(transmit_sink_failed_, failed) != failed && notify_sink_error_)
+        notify_sink_error_();
+}
+
 void State::set_transmit_capture_enabled(bool enabled)
 {
     const std::lock_guard lock { mutex_ };
     transmit_capture_enabled_ = enabled;
     transmit_sink_ = { };
-    transmit_sink_failed_ = false;
+    set_sink_error_locked(false);
     if (!enabled)
         transmitted_.clear();
 }
@@ -693,7 +713,7 @@ void State::set_transmit_sink(TransmitSink sink)
     const std::lock_guard lock { mutex_ };
     transmit_sink_ = std::move(sink);
     transmit_capture_enabled_ = false;
-    transmit_sink_failed_ = false;
+    set_sink_error_locked(false);
     transmitted_.clear();
 }
 

@@ -129,6 +129,19 @@ public:
 
     private:
         friend class HostSurface;
+        friend class SurfaceStore;
+        // Publish while the mapping still excludes other writers. A caller
+        // recording a matching guest image must use this exact generation.
+        [[nodiscard]] std::uint64_t commit_write()
+        {
+            if (write_) {
+                write_ = false;
+                surface_->mark_cpu_write_locked(damage_);
+            }
+            return generation();
+        }
+        void cancel_unmodified_write() { write_ = false; }
+
         CpuMapping(HostSurface& surface, bool write);
 
         HostSurface* surface_ { };

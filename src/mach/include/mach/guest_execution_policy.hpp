@@ -24,6 +24,7 @@ struct GuestExecutionBudgetRequest {
     bool latency_sensitive { };
     std::chrono::steady_clock::time_point now { std::chrono::steady_clock::now() };
     bool interacting { };
+    bool background_throttled { false };
 };
 
 // Core host-execution policy for an XNU-selected guest thread. It chooses only
@@ -37,9 +38,9 @@ public:
         const GuestExecutionBudgetRequest& request);
     [[nodiscard]] bool has_active_turn(XnuThreadId thread,
         std::chrono::steady_clock::time_point now) const;
-    bool publish_unstarted_turn(XnuThreadId thread,
-        std::chrono::steady_clock::time_point now,
-        std::chrono::steady_clock::time_point deadline);
+    // After consecutive empty returns, run one instruction on the next
+    // eligible turn. A missed external deadline leaves recovery pending.
+    [[nodiscard]] bool needs_progress_step(XnuThreadId thread) const;
     void host_completed(XnuThreadId thread);
     [[nodiscard]] std::chrono::steady_clock::time_point deadline(XnuThreadId thread) const
     {
@@ -57,19 +58,23 @@ public:
     // cooperation budget, without changing XNU time or priority accounting.
     XnuSliceCompletion observe(XnuThreadId thread, XnuSliceCompletion completion,
         bool translated_code = false, std::uint64_t host_execution_ns = 0,
-        std::chrono::nanoseconds host_slice_budget = {});
+        std::chrono::nanoseconds host_slice_budget = {},
+        std::uint64_t ticks_consumed = 0,
+        std::chrono::steady_clock::time_point execution_deadline = {});
     void forget(XnuThreadId thread);
     void forget_process(std::uint32_t process_id);
 
 private:
     struct ThreadHistory {
         std::uint8_t saturation_level { };
+        std::uint8_t empty_cooperations { };
         bool translation_active { };
         std::uint64_t continuation_host_ns { };
         std::uint64_t continuation_budget_ns { };
         std::chrono::steady_clock::time_point deadline { };
     };
 
+    static constexpr std::uint8_t maximum_empty_cooperations = 3;
     static constexpr std::uint8_t maximum_saturation_level = 2;
 
     std::chrono::nanoseconds response_period_;

@@ -88,6 +88,8 @@ void append_u64(Bytes& bytes, std::uint64_t value, unsigned count = 8) {
 struct Reader {
     std::span<const std::byte> bytes;
     bool take(std::span<std::byte> destination) {
+        // Implicit-page native records have empty dependency vectors.
+        if (destination.empty()) return true;
         if (destination.size() > bytes.size()) return false;
         std::memcpy(destination.data(), bytes.data(), destination.size());
         bytes = bytes.subspan(destination.size());
@@ -233,12 +235,13 @@ struct JitNativeCache::Impl {
         return a.record.offset > b.record.offset;
     }
     struct CachedGroup { std::shared_ptr<const Bytes> bytes; std::list<std::size_t>::iterator position; };
-    struct Pending { std::shared_ptr<const BlockArtifact> artifact; std::size_t charge; };
+    struct Pending { std::shared_ptr<const BlockArtifact> artifact; std::size_t charge; bool high_priority; };
     Fd directory, ownership, reservation, pack;
     std::string pack_name, commit_name, index_name, index_temp_name;
     ContentIdentity namespace_id;
     Authenticate authenticate;
     std::size_t quota, group_budget, logical_limit, written{}, committed{}, record_count{}, queue_bytes{}, logical_bytes{};
+    std::size_t low_priority_quota{}, low_priority_records{}, low_priority_logical{};
     std::size_t disk_limit{};
     std::optional<Tag> unseeded_digest;
     // Writer-only additions. Readers never see uncommitted data or moving vectors.
@@ -270,7 +273,7 @@ struct JitNativeCache::Impl {
     std::unordered_set<JitArtifactKey, JitArtifactKeyHash> pending_keys;
     std::unordered_set<JitArtifactKey, JitArtifactKeyHash> unsupported_keys;
     std::deque<Pending> queue;
-    bool stopping{}, writable{true};
+    bool stopping{}, writable{true}, low_priority_writable{true};
     bool persistence_discarded{};
     std::thread worker;
     std::uint64_t hits{}, decodes{}, decode_failures{}, saved{}, skipped{}, authentication_failures{}, incompatible_packs{}, commits{}, bytes_written{}, group_inflations{};
@@ -289,6 +292,18 @@ struct JitNativeCache::Impl {
             quota + maximum_index_bytes);
         if (limit) disk_limit = std::min(disk_limit, limit);
         logical_limit = std::min(maximum_logical_bytes, quota * 4U);
+        constexpr std::size_t high_priority_reserve = 4U * 1024U * 1024U;
+        if (quota >= 64U * 1024U * 1024U) {
+            low_priority_quota = quota - high_priority_reserve;
+            low_priority_records = maximum_records -
+                (maximum_records * high_priority_reserve) / quota;
+            low_priority_logical = logical_limit -
+                (logical_limit * high_priority_reserve) / quota;
+        } else {
+            low_priority_quota = quota;
+            low_priority_records = maximum_records;
+            low_priority_logical = logical_limit;
+        }
         if (!digest || quota < maximum_record_bytes || header().empty()) throw std::runtime_error{"native cache quota or backend"};
         // The platform supplies an existing private parent. Android's cache
         // parent can carry setgid/group permissions; do not inherit them into
@@ -333,6 +348,8 @@ struct JitNativeCache::Impl {
         committed = written;
         if (written + sizeof(JitArtifactKey) + 32U >= quota || record_count >= maximum_records || logical_bytes >= logical_limit)
             writable = false;
+        if (!writable || written >= low_priority_quota || record_count >= low_priority_records || logical_bytes >= low_priority_logical)
+            low_priority_writable = false;
         // Only a verified commit can authorize retaining an existing prefix.
         if (::ftruncate(pack.value, static_cast<off_t>(written)) != 0)
             throw std::runtime_error{"native cache truncate"};
@@ -761,9 +778,23 @@ struct JitNativeCache::Impl {
                 std::vector<std::size_t> unsupported;
                 Bytes bytes;
                 bool full = false;
+                bool low_priority_full = false;
                 for (std::size_t item = 0; item < batch.size(); ++item) {
+                    if (!batch[item].high_priority &&
+                        (low_priority_full || written >= low_priority_quota ||
+                         record_count + encoded.size() >= low_priority_records ||
+                         logical_bytes + bytes.size() >= low_priority_logical)) {
+                        low_priority_full = true;
+                        continue;
+                    }
                     const auto record = encode_record(*batch[item].artifact);
                     if (record.empty()) { ++skipped; unsupported.push_back(item); continue; }
+                    if (!batch[item].high_priority &&
+                        (record_count + encoded.size() >= low_priority_records ||
+                         record.size() + 4U > low_priority_logical - logical_bytes - bytes.size())) {
+                        low_priority_full = true;
+                        continue;
+                    }
                     if (record_count + encoded.size() >= maximum_records || record.size() + 4U > logical_limit - logical_bytes - bytes.size()) {
                         full = true; break;
                     }
@@ -825,7 +856,11 @@ struct JitNativeCache::Impl {
                         if (unsupported_keys.size() < 16384U) unsupported_keys.insert(batch[item].artifact->key);
                     }
                     if (full) {
-                        writable = false; queue.clear(); pending_keys.clear(); queue_bytes = 0;
+                        writable = false; low_priority_writable = false;
+                        queue.clear(); pending_keys.clear(); queue_bytes = 0;
+                    } else if (low_priority_full || written >= low_priority_quota ||
+                               record_count >= low_priority_records || logical_bytes >= low_priority_logical) {
+                        low_priority_writable = false;
                     }
                 }
                 if (written != committed && (written - committed >= commit_interval_bytes ||
@@ -875,6 +910,7 @@ std::shared_ptr<JitNativeCache> JitNativeCache::open(const std::filesystem::path
 }
 JitNativeCache::JitNativeCache(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
 JitNativeCache::~JitNativeCache() = default;
+std::size_t JitNativeCache::indexed_records() const noexcept { return impl_->records.size(); }
 std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey& key) noexcept {
     try {
         const auto hash = JitArtifactKeyHash{}(key);
@@ -912,7 +948,7 @@ std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey
         return {};
     } catch (...) { return {}; }
 }
-void JitNativeCache::offer(std::shared_ptr<const BlockArtifact> artifact) noexcept {
+void JitNativeCache::offer(std::shared_ptr<const BlockArtifact> artifact, bool high_priority) noexcept {
     if (!artifact || !artifact->data.native_only()) return;
     try {
         const auto native_bytes = artifact->data.native_template->MemoryFootprint();
@@ -923,12 +959,13 @@ void JitNativeCache::offer(std::shared_ptr<const BlockArtifact> artifact) noexce
             artifact->data.constant_dependencies.size() * sizeof(JitConstantDependency);
         std::unique_lock lock{impl_->mutex, std::try_to_lock};
         if (!lock.owns_lock()) { ++impl_->dropped; return; }
-        if (!impl_->writable || impl_->stopping || impl_->pending_keys.contains(artifact->key) ||
+        if (!impl_->writable || (!high_priority && !impl_->low_priority_writable) ||
+            impl_->stopping || impl_->pending_keys.contains(artifact->key) ||
             impl_->unsupported_keys.contains(artifact->key)) return;
         if (impl_->produced_keys.contains(artifact->key)) return;
         if (charge > maximum_queue_bytes || impl_->queue_bytes > maximum_queue_bytes - charge) { ++impl_->dropped; return; }
         impl_->pending_keys.insert(artifact->key);
-        try { impl_->queue.push_back({artifact, charge}); }
+        try { impl_->queue.push_back({artifact, charge, high_priority}); }
         catch (...) { impl_->pending_keys.erase(artifact->key); throw; }
         impl_->queue_bytes += charge;
         lock.unlock(); impl_->condition.notify_one();
@@ -1014,9 +1051,10 @@ void configure_jit_native_cache(std::filesystem::path,
 std::shared_ptr<JitNativeCache> JitNativeCache::open(const std::filesystem::path&,
     std::size_t, std::size_t) { return {}; }
 JitNativeCache::JitNativeCache(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
+std::size_t JitNativeCache::indexed_records() const noexcept { return 0; }
 JitNativeCache::~JitNativeCache() = default;
 std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey&) noexcept { return {}; }
-void JitNativeCache::offer(std::shared_ptr<const BlockArtifact>) noexcept {}
+void JitNativeCache::offer(std::shared_ptr<const BlockArtifact>, bool) noexcept {}
 void JitNativeCache::cancel_writeback() noexcept {}
 bool JitNativeCache::discard_persistence() noexcept { return true; }
 std::optional<std::shared_ptr<void>> JitNativeCache::reserve_portable_namespace(const std::filesystem::path&) noexcept {

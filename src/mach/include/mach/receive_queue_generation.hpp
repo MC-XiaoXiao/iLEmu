@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bitset>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,30 +23,100 @@ namespace ilemu::xnu::ipc {
 class ReceiveQueueGeneration {
 public:
     static constexpr std::size_t bucket_count = 1024;
-    using DependencyMask = std::bitset<bucket_count>;
-    // A task can receive through multiple names and port sets. Subscribe
-    // its negative readiness snapshot to the actual observed IPC objects.
-    // Only the IPC writer lock modifies the reverse index. The task can
-    // retire its subscription independently, even during process teardown.
+    struct DependencyMask {
+        std::array<std::uint64_t, bucket_count / 64> words { };
+
+        void merge(const DependencyMask& other) noexcept
+        {
+            for (std::size_t i = 0; i < words.size(); ++i)
+                words[i] |= other.words[i];
+        }
+        void reset() noexcept { words.fill(0); }
+        void set(std::size_t index) noexcept
+        {
+            words[index / 64] |= std::uint64_t { 1 } << (index % 64);
+        }
+        [[nodiscard]] bool test(std::size_t index) const noexcept
+        {
+            return (words[index / 64] & (std::uint64_t { 1 } << (index % 64))) != 0;
+        }
+        [[nodiscard]] bool none() const noexcept
+        {
+            return std::all_of(words.begin(), words.end(), [](auto word) { return word == 0; });
+        }
+        bool operator==(const DependencyMask&) const = default;
+    };
+
+    // Called under the IPC writer lock. Implementations only signal atomics
+    // and must not refer back to the subscribing kernel or take locks.
+    struct Notifier {
+        virtual ~Notifier() = default;
+        virtual void notify() noexcept = 0;
+    };
+    struct DirtyStamp {
+        std::atomic_uint64_t generation { };
+        std::shared_ptr<Notifier> notifier;
+    };
     struct Subscription {
         DependencyMask mask;
-        std::shared_ptr<std::atomic_uint64_t> dirty;
+        std::shared_ptr<DirtyStamp> dirty;
         const ReceiveQueueGeneration* source { };
+
+        Subscription() = default;
+        Subscription(const Subscription&) = delete;
+        Subscription& operator=(const Subscription&) = delete;
+        Subscription(Subscription&&) noexcept = default;
+        Subscription& operator=(Subscription&&) noexcept = default;
+
+        void set_notifier(const std::shared_ptr<Notifier>& notifier)
+        {
+            if (!dirty)
+                dirty = std::make_shared<DirtyStamp>();
+            dirty->notifier = notifier;
+        }
     };
+
+    void update_subscription(Subscription& task, const DependencyMask& mask)
+    {
+        // Changing IPC spaces retires the old weak identity. A notifier can
+        // also be installed before the first observation is published.
+        if (task.source != this || !task.dirty) {
+            if (!task.dirty || task.source) {
+                auto fresh = std::make_shared<DirtyStamp>();
+                if (task.dirty)
+                    fresh->notifier = task.dirty->notifier;
+                task.dirty = std::move(fresh);
+            }
+            task.mask.reset();
+            task.source = this;
+        }
+        // Cover any enqueue between the earlier probe and registration.
+        task.dirty->generation.store(snapshot(), std::memory_order_release);
+        for (std::size_t w = 0; w < mask.words.size(); ++w) {
+            auto& old = task.mask.words[w];
+            for (auto delta = old ^ mask.words[w]; delta; delta &= delta - 1U) {
+                const auto bit = static_cast<std::size_t>(std::countr_zero(delta));
+                const auto flag = std::uint64_t { 1 } << bit;
+                auto& listeners = subscribers_[64 * w + bit];
+                std::erase_if(listeners, [&](const auto& item) {
+                    return item.expired() || (!item.owner_before(task.dirty) &&
+                        !task.dirty.owner_before(item));
+                });
+                if (mask.words[w] & flag)
+                    listeners.emplace_back(task.dirty);
+                old ^= flag;
+            }
+        }
+    }
 
     void subscribe(Subscription& task, const DependencyMask& mask)
     {
-        // Seed at publication time: any enqueue between the caller's earlier
-        // observation and registration forces validation on the next pass.
-        auto dirty = std::make_shared<std::atomic_uint64_t>(snapshot());
-        for (std::size_t index = 0; index < bucket_count; ++index) {
-            if (!mask.test(index))
-                continue;
-            auto& listeners = subscribers_[index];
-            std::erase_if(listeners, [](const auto& item) { return item.expired(); });
-            listeners.emplace_back(dirty);
-        }
-        task = { mask, std::move(dirty), this };
+        update_subscription(task, mask);
+    }
+
+    [[nodiscard]] bool topology_changed_since(std::uint64_t observed) const noexcept
+    {
+        return topology_.load(std::memory_order_acquire) > observed;
     }
 
     [[nodiscard]] bool dirty_since(const Subscription& task,
@@ -54,7 +124,7 @@ public:
     {
         return task.source != this || !task.dirty ||
             topology_.load(std::memory_order_acquire) > observed ||
-            task.dirty->load(std::memory_order_acquire) > observed;
+            task.dirty->generation.load(std::memory_order_acquire) > observed;
     }
 
     void note_enqueue(std::uint32_t object)
@@ -66,12 +136,22 @@ public:
         changes_[next % journal_size].store(
             (next << bucket_bits) | changed_bucket, std::memory_order_release);
         objects_[changed_bucket].store(next, std::memory_order_release);
-        for (auto& listener : subscribers_[changed_bucket]) {
-            if (auto dirty = listener.lock())
-                dirty->store(next, std::memory_order_release);
-        }
-        // Publish the scoped change before waking outer scheduler caches.
+        // Inner caches must see the stamp before acknowledging the global
+        // generation. A scheduler consuming a dirty bit must see both.
+        auto& listeners = subscribers_[changed_bucket];
+        std::erase_if(listeners, [next](const auto& listener) {
+            const auto dirty = listener.lock();
+            if (!dirty)
+                return true;
+            dirty->generation.store(next, std::memory_order_release);
+            return false;
+        });
         global_.store(next, std::memory_order_release);
+        for (const auto& listener : listeners) {
+            if (const auto dirty = listener.lock(); dirty && dirty->notifier)
+                dirty->notifier->notify();
+        }
+        completed_global_.store(next, std::memory_order_release);
     }
 
     void note_topology_change()
@@ -79,6 +159,14 @@ public:
         const auto next = global_.load(std::memory_order_relaxed) + 1U;
         topology_.store(next, std::memory_order_release);
         global_.store(next, std::memory_order_release);
+        completed_global_.store(next, std::memory_order_release);
+    }
+
+    // Writers serialize under the IPC lock. Acquire before draining dirty
+    // words so the sampled generation covers every subscriber notification.
+    [[nodiscard]] bool notification_complete_for(std::uint64_t sampled) const noexcept
+    {
+        return completed_global_.load(std::memory_order_acquire) >= sampled;
     }
 
     [[nodiscard]] std::uint64_t snapshot() const
@@ -90,6 +178,18 @@ public:
     {
         return std::max(topology_.load(std::memory_order_acquire),
             objects_[bucket(object)].load(std::memory_order_acquire));
+    }
+
+    [[nodiscard]] std::uint64_t latest(const DependencyMask& mask) const noexcept
+    {
+        auto latest = topology_.load(std::memory_order_acquire);
+        for (std::size_t w = 0; w < mask.words.size(); ++w) {
+            for (auto bits = mask.words[w]; bits; bits &= bits - 1U) {
+                const auto i = w * 64 + static_cast<std::size_t>(std::countr_zero(bits));
+                latest = std::max(latest, objects_[i].load(std::memory_order_acquire));
+            }
+        }
+        return latest;
     }
 
     static void add_dependency(DependencyMask& mask, std::uint32_t object)
@@ -138,9 +238,10 @@ private:
         return (object ^ (object >> 8U) ^ (object >> 18U)) & (bucket_count - 1U);
     }
 
-    std::array<std::vector<std::weak_ptr<std::atomic_uint64_t>>, bucket_count>
+    std::array<std::vector<std::weak_ptr<DirtyStamp>>, bucket_count>
         subscribers_;
     std::atomic_uint64_t global_ { 1 };
+    std::atomic_uint64_t completed_global_ { 1 };
     std::atomic_uint64_t topology_ { 1 };
     std::array<std::atomic_uint64_t, bucket_count> objects_ { };
     std::array<std::atomic_uint64_t, journal_size> changes_ { };

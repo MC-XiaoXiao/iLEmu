@@ -690,11 +690,18 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
         if (!guest_changed) {
             std::copy(mapping->frame().pixels.begin(),
                 mapping->frame().pixels.end(), pixels->begin());
+        } else if (jit_imports_ && sync->matching_cpu_generation &&
+            mapping->generation() == sync->matching_cpu_generation) {
+            std::copy(pixels->begin(), pixels->end(), mapping->frame().pixels.begin());
+            baseline = *pixels;
+            sync->matching_cpu_generation = mapping->commit_write();
         } else if (baseline.size() == pixels->size()) {
             // A different host reader may already have materialized GPU data.
             // Preserve those pixels unless the guest changed them since its
             // last import; the guest baseline records guest bytes, not the
             // merged host image.
+            if (jit_imports_)
+                sync->matching_cpu_generation = 0;
             auto& current = mapping->frame().pixels;
             for (std::size_t index = 0; index < pixels->size(); ++index) {
                 const auto guest = (*pixels)[index];
@@ -708,9 +715,11 @@ SurfaceStore::CpuReadResult SurfaceStore::try_read_argb(
             std::copy(pixels->begin(), pixels->end(),
                 mapping->frame().pixels.begin());
             baseline = *pixels;
+            if (jit_imports_)
+                sync->matching_cpu_generation = mapping->commit_write();
         }
         // GPU writes are excluded by this mapping's lock until it is released.
-        // The CPU-write generation changes on destruction, the GPU one does not.
+        // Committing a CPU write does not advance the GPU generation.
         gpu_generation = mapping->gpu_generation();
     } else {
         sync->guest_pixel_snapshot = *pixels;
@@ -1045,6 +1054,8 @@ bool SurfaceStore::complete_cpu_readback(AddressSpace& memory,
             sync_state->shared_page_generations = generation->page_generations;
     }
     sync_state->guest_gpu_generation = captured.gpu_generation;
+    if (jit_imports_)
+        sync_state->matching_cpu_generation = 0;
     // Never replace newer host CPU/GPU contents; a failed cache commit leaves
     // native damage intact for the next reader. Guest pixels still describe
     // this call's captured boundary.
@@ -1118,7 +1129,11 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
         // actual packed pixels against the last guest image in place. The
         // GPU may have newer contents which must remain untouched.
         const auto snapshot = std::as_bytes(std::span { sync_state->guest_pixel_snapshot });
-        if (backing->pixel_format == surface_pixel_format_bgra &&
+        // Raw JIT publication marks every page, even on an unchanged unlock.
+        // Keep the packed no-op shortcut for guest-owned frames so these
+        // unlocks do not cause full uploads or advance the CPU generation.
+        if ((!jit_imports_ || sync_state->matching_cpu_generation) &&
+            backing->pixel_format == surface_pixel_format_bgra &&
             backing->bytes_per_row == visible_row_bytes &&
             visible_row_bytes * backing->height == snapshot.size() &&
             written_ranges.size() == 1 && written_ranges.front().address == backing->base &&
@@ -1198,8 +1213,73 @@ SurfaceStore::CpuImportResult SurfaceStore::try_synchronize_from_guest(
                 return CpuImportResult::PendingGpu;
             std::copy(pixels->begin(), pixels->end(),
                 mapping->frame().pixels.begin());
+            if (jit_imports_)
+                sync_state->matching_cpu_generation = mapping->commit_write();
         }
         sync_state->guest_pixel_snapshot = *pixels;
+        sync_state->shared_page_generations = shared_changes->page_generations;
+        return CpuImportResult::Completed;
+    }
+    if (jit_imports_) {
+        const auto surface = host_surface(id);
+        if (!surface)
+            return CpuImportResult::Failed;
+        auto mapping = surface->try_map_current_cpu(true, PerfCpuMapReason::CoreSurface);
+        // Matching generations alone do not imply ownership: a host-only
+        // readback also equalizes CPU/GPU generations. Require the exact
+        // generation of a known guest image under the surface lock. Uploads
+        // leave that generation intact, software draws and readbacks do not.
+        const bool direct = mapping && sync_state->matching_cpu_generation != 0 &&
+            mapping->generation() == sync_state->matching_cpu_generation;
+        auto& baseline = sync_state->guest_pixel_snapshot;
+        auto left = backing->width, top = backing->height;
+        std::uint32_t right = 0, bottom = 0;
+        for (const auto& region : guest_regions) {
+            const auto x = static_cast<std::uint32_t>(region.rectangle.x);
+            const auto width = region.rectangle.width;
+            for (std::uint32_t row = 0; row < region.rectangle.height; ++row) {
+                const auto y = static_cast<std::uint32_t>(region.rectangle.y) + row;
+                const auto offset = static_cast<std::size_t>(y) * backing->width + x;
+                const auto* source = region.pixels.data() + static_cast<std::size_t>(row) * width;
+                auto* previous = baseline.data() + offset;
+                if (direct) {
+                    if (std::memcmp(source, previous, width * sizeof(*source)) == 0)
+                        continue;
+                    std::copy_n(source, width, mapping->frame().pixels.data() + offset);
+                    std::copy_n(source, width, previous);
+                    left = std::min(left, x);
+                    right = std::max(right, x + width);
+                } else {
+                    // Apply differences in place, with no run list even for a
+                    // checkerboard. A pending GPU map can acknowledge unchanged
+                    // bytes, but must leave both baselines intact on a retry.
+                    std::uint32_t first = width, end = 0;
+                    for (std::uint32_t i = 0; i < width; ++i) {
+                        if (source[i] == previous[i])
+                            continue;
+                        if (!mapping)
+                            return CpuImportResult::PendingGpu;
+                        previous[i] = mapping->frame().pixels[offset + i] = source[i];
+                        first = std::min(first, i);
+                        end = i + 1;
+                    }
+                    if (!end)
+                        continue;
+                    left = std::min(left, x + first);
+                    right = std::max(right, x + end);
+                }
+                top = std::min(top, y);
+                bottom = std::max(bottom, y + 1);
+            }
+        }
+        if (right > left) {
+            mapping->set_damage({ static_cast<std::int32_t>(left),
+                static_cast<std::int32_t>(top), right - left, bottom - top });
+            const auto generation = mapping->commit_write();
+            sync_state->matching_cpu_generation = direct ? generation : 0;
+        } else if (mapping) {
+            mapping->cancel_unmodified_write();
+        }
         sync_state->shared_page_generations = shared_changes->page_generations;
         return CpuImportResult::Completed;
     }
@@ -1598,6 +1678,8 @@ bool SurfaceStore::update_guest_snapshot(const Backing& backing,
     if (!sync_state)
         return false;
     std::lock_guard sync_lock { sync_state->mutex };
+    if (jit_imports_)
+        sync_state->matching_cpu_generation = 0;
     auto& snapshot = sync_state->guest_pixel_snapshot;
     const bool packed =
         encode_pixels && surface_is_packed_555(backing.pixel_format);

@@ -16,22 +16,46 @@ namespace ilemu {
 VnodeWatch::VnodeWatch(
     std::filesystem::path path, GuestFileGenerationRegistry& files)
     : path_ { std::move(path) }
+    , normalized_path_ { GuestFileGenerationRegistry::normalize_watch_path(path_) }
 {
     mutation_generation_ = files.mutation_generation();
     observed_ = files.observe(path_);
+    handle_ = files.acquire_watch(normalized_path_, observed_);
 }
 
 std::uint32_t VnodeWatch::pending(GuestFileGenerationRegistry& files) const
 {
-    const auto generation = files.mutation_generation();
-    if (detached_ || generation == mutation_generation_)
+    if (detached_)
         return pending_;
-    mutation_generation_ = generation;
-    const auto current = files.observe(path_);
+    if (handle_) {
+        if (handle_->revision.load(std::memory_order_acquire) == observed_.revision)
+            return pending_;
+    } else {
+        const auto generation = files.mutation_generation();
+        if (generation == mutation_generation_)
+            return pending_;
+        mutation_generation_ = generation;
+    }
+    VnodeWatchHandle::Changes changes;
+    const auto current = files.observe_watch(normalized_path_, path_, handle_.get(), changes);
     const auto& before = observed_.generation;
     const auto& after = current.generation;
     using namespace darwin::kqueue;
-    if (before && (!after || before->device != after->device ||
+    if (handle_ && before) {
+        const auto since = observed_.revision;
+        if (changes.write > since)
+            pending_ |= vnode_note_write;
+        if (changes.extend > since)
+            pending_ |= vnode_note_extend;
+        if (changes.attrib > since)
+            pending_ |= vnode_note_attrib;
+        if (changes.renamed > since || changes.removed > since) {
+            pending_ |= changes.renamed > since &&
+                    (changes.removed <= since || changes.renamed < changes.removed)
+                ? vnode_note_rename : vnode_note_delete;
+            detached_ = true;
+        }
+    } else if (before && (!after || before->device != after->device ||
                              before->inode != after->inode)) {
         pending_ |= current.last_mutation == GuestFileMutationKind::Rename
                         ? vnode_note_rename

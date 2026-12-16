@@ -8,6 +8,7 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
@@ -22,6 +23,24 @@
 #include "host/resource_usage.hpp"
 
 namespace ilemu {
+namespace {
+    std::mutex control_wake_mutex;
+    std::function<void()> control_wake;
+} // namespace
+
+void set_android_control_wake(std::function<void()> wake)
+{
+    std::lock_guard lock { control_wake_mutex };
+    control_wake = std::move(wake);
+}
+
+void notify_android_control_input()
+{
+    // Clearing the callback must wait for the last access to the event owner.
+    std::lock_guard lock { control_wake_mutex };
+    if (control_wake)
+        control_wake();
+}
 
 AndroidHost::AndroidHost(
     std::filesystem::path control_path, const std::atomic<bool>& stop)
@@ -53,14 +72,22 @@ AndroidHost::~AndroidHost()
 bool AndroidHost::stop_requested() const
 { return stop_.load() || event_owner_->stop_requested(); }
 
-void AndroidHost::run_guest_control(const std::function<void(bool)>& control)
+void AndroidHost::run_guest_control(bool jit_control_input,
+    const std::function<void(bool)>& control)
 {
+    struct ResetWake {
+        ~ResetWake()
+        {
+            set_android_control_wake({ });
+            android_touch_timing::set_batch_wake({ });
+        }
+    } reset;
     android_touch_timing::set_batch_wake(
         [this] { event_owner_->notify_display_input(); });
-    struct ResetWake {
-        ~ResetWake() { android_touch_timing::set_batch_wake({ }); }
-    } reset;
-    event_owner_->run_guest_control(control, [this] { return stop_.load(); });
+    if (jit_control_input)
+        set_android_control_wake([this] { event_owner_->notify_control_input(); });
+    event_owner_->run_guest_control(control, [this] { return stop_.load(); },
+        jit_control_input);
 }
 
 std::shared_ptr<CameraInput> AndroidHost::camera() { return android_camera(); }

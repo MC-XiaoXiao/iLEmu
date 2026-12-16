@@ -32,6 +32,13 @@ struct PhysicalInput {
     void publish()
     {
         generation.notify();
+        interrupt_wait();
+    }
+
+    // A mailbox may publish the generation under its lock, then interrupt
+    // the graphics wait after releasing it.
+    void interrupt_wait()
+    {
         std::lock_guard lock { mutex };
         if (interrupt)
             interrupt();

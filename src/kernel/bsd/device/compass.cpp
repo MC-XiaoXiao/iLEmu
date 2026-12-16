@@ -44,6 +44,25 @@ bool CompassDevice::configure(const Parameters& parameters)
     return true;
 }
 
+std::optional<std::uint64_t> CompassDevice::next_sample_delay_ns(
+    std::uint64_t now, const SensorInput* input) const
+{
+    const std::lock_guard lock { mutex_ };
+    if (!interval_ns_)
+        return std::nullopt;
+    if (position_ < packet_.size())
+        return 0;
+    if (now < next_sample_)
+        return next_sample_ - now;
+    if (input) {
+        // The period elapsed, but only a new timestamp can produce a packet.
+        const auto field = input->motion(MotionSensor::MagneticField);
+        if (!field || field->timestamp_ns == source_timestamp_)
+            return std::min<std::uint64_t>(interval_ns_, 16'000'000);
+    }
+    return 0;
+}
+
 void CompassDevice::sample(const SensorInput& input, std::uint64_t now)
 {
     if (interval_ns_ == 0 || position_ < packet_.size() || now < next_sample_)

@@ -214,7 +214,17 @@ void CompatibilityKernel::dispatch_bsd_aio(Cpu& cpu, std::uint32_t number)
         else
             bsd_success(cpu, running ? darwin::aio::not_canceled
                 : cancelled ? darwin::aio::canceled : darwin::aio::all_done);
-        shared_state_->note_io_event_transition();
+        // Cancellation can release FIFO capacity or start another owner's
+        // head inline. The matched open description is retained above.
+        if (userland_hle_.routine_policy() ==
+            UserlandHleRegistry::RoutinePolicy::AllowHostAcceleration) {
+            if (cancelled) {
+                note_local_io_event_transition_locked();
+                shared_state_->note_file_event_transition();
+            }
+        } else {
+            shared_state_->note_io_event_transition();
+        }
         for (const auto signal : notifications)
             static_cast<void>(deliver_signal(signal));
         if (process_.exited)

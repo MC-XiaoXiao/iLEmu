@@ -20,6 +20,7 @@ void CompatibilityKernel::dispatch_bsd_nosys(Cpu& cpu, bool send_sigsys)
 
 void CompatibilityKernel::dispatch_bsd(Cpu& cpu, std::uint32_t number)
 {
+    ++host_poll_descriptor_generation_;
     service_file_io();
     if ((number == 59U || number == 244U) &&
         shared_state_->shared_file_writer->pending()) {

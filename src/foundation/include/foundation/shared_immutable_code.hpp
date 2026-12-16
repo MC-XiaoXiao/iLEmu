@@ -58,6 +58,7 @@ struct SharedImmutableCodeDomain {
 struct SharedImmutableCodeCache {
     static constexpr std::size_t capacity = 128U * 1024U * 1024U;
     std::shared_ptr<Dynarmic::A32::NativeCodeSlab> slab;
+    [[nodiscard]] bool contains_block(std::uint64_t descriptor) const noexcept;
     std::shared_ptr<JitCodeCacheReservation> reservation;
     // The guest chooses its cache at shared-region map time. Publish once,
     // retaining the parsed generation so future processes reuse its views.
