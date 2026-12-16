@@ -101,7 +101,7 @@ JitCodeCacheGovernor::JitCodeCacheGovernor(std::size_t runtime_cap,
 }
 
 std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve(
-    std::size_t processor_count, JitCodeCacheClass cache_class)
+    std::size_t processor_count, JitCodeCacheClass cache_class, JitSlabSize size)
 {
     if (processor_count == 0U)
         return { };
@@ -111,7 +111,7 @@ std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve(
     const auto mapping_count = layout_.mapping_count(processor_count);
     const auto emitter_bytes = mapping_count == 0 ? 0U
         : std::max(shared_slab_cap_ / mapping_count, layout_.minimum_bytes);
-    const auto capacity = shared_capacity(cache_class).value_or(emitter_bytes);
+    const auto capacity = shared_capacity(size).value_or(emitter_bytes);
     const auto mapped_bytes = saturating_multiply(capacity, mapping_count);
     auto reservation = std::shared_ptr<JitCodeCacheReservation> {
         new JitCodeCacheReservation { *this, capacity, mapped_bytes, cache_class }
@@ -132,13 +132,13 @@ std::shared_ptr<JitCodeCacheReservation> JitCodeCacheGovernor::reserve_immutable
 }
 
 std::optional<std::size_t> JitCodeCacheGovernor::shared_capacity(
-    JitCodeCacheClass cache_class) const noexcept
+    JitSlabSize size) const noexcept
 {
     if (layout_.storage != execution::NativeCacheLayout::Storage::Shared)
         return std::nullopt;
     if (sizing_ == Sizing::Uniform)
         return shared_slab_cap_;
-    if (cache_class == JitCodeCacheClass::Background)
+    if (size == JitSlabSize::Standard)
         return std::min(shared_slab_cap_, std::max(layout_.minimum_bytes,
             32U * bytes_per_mebibyte));
     return std::max(shared_slab_cap_, minimum_demand_working_set_bytes);
@@ -146,11 +146,11 @@ std::optional<std::size_t> JitCodeCacheGovernor::shared_capacity(
 
 std::optional<std::size_t> JitCodeCacheGovernor::reclassify(
     JitCodeCacheReservation& reservation, JitCodeCacheClass cache_class,
-    bool slab_can_resize) noexcept
+    std::optional<JitSlabSize> resize) noexcept
 {
     std::lock_guard lock { mutex_ };
     reservation.cache_class_ = cache_class;
-    if (const auto capacity = shared_capacity(cache_class); slab_can_resize && capacity) {
+    if (const auto capacity = resize ? shared_capacity(*resize) : std::nullopt) {
         mapped_bytes_total_ = saturating_add(mapped_bytes_total_ - reservation.mapped_bytes_,
             *capacity);
         reservation.mapped_bytes_ = reservation.shared_slab_bytes_ = *capacity;

@@ -41,6 +41,13 @@ public:
     enum class Admission { Accepted, Busy, Rejected };
     Admission offer(std::shared_ptr<const BlockArtifact> artifact,
         bool high_priority = true) noexcept;
+    struct WriterStats {
+        bool saturated;
+        std::size_t queued_bytes;
+        std::size_t pending_keys;
+        std::uint64_t dropped_saturated, dropped_busy, dropped_queue, dropped_oversize;
+    };
+    [[nodiscard]] WriterStats writer_stats(bool high_priority = true) const;
     void cancel_writeback() noexcept;
     // Persistence-worker operations: retire optional native files before a
     // portable payload takes the shared disk budget. Cached groups remain

@@ -1446,7 +1446,7 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
             std::optional<std::uint64_t> image_header_offset,
             std::optional<ContentIdentity> source_identity,
             std::shared_ptr<const MachOImage> parsed_image = { }) {
-            const auto path = std::string { logical_image_path };
+            const auto path = logical_image_path;
             if (path.ends_with(legacy_system_image) &&
                 architecture == ArmArchitectureVersion::Armv6K &&
                 userland_hle_.routine_policy() ==
@@ -1537,7 +1537,10 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
             }
         };
     std::size_t installed = 0;
-    const auto* cache = dyld_shared_cache_for(image_path, descriptor);
+    // A shared-region transaction already validated and pinned this entire
+    // generation, including split members. Ordinary mmap still revalidates.
+    const auto* cache = shared_cache_mapping ? dyld_shared_cache_.get()
+                                             : dyld_shared_cache_for(image_path, descriptor);
     if (cache != nullptr) {
         if (mapping_size == 0U ||
             file_offset >
@@ -1555,37 +1558,24 @@ std::size_t CompatibilityKernel::install_mapped_user_image(Cpu& cpu,
         static_cast<void>(
             userland_hle_.resolve_mapped_shared_cache_data_symbols(
                 image_path, mapping_address, mapping_size, file_offset));
-        const auto image_indices = cache->images_intersecting_file_range(
+        const auto images = cache->installation_images(
             source_file_index, file_offset, mapping_size);
-        for (const auto image_index : image_indices) {
-            if (image_index >= cache->images().size())
-                continue;
-            const auto& image = cache->images()[image_index];
-            const auto header = std::find_if(image.executable_ranges.begin(),
-                image.executable_ranges.end(),
-                [&](const DyldCacheRange& range) {
-                    return range.address == image.unslid_load_address &&
-                           range.file_index == source_file_index;
-                });
-            if (header == image.executable_ranges.end())
-                continue;
-            const auto& source = *source_file;
+        const auto source = *source_file;
+        for (const auto& image : *images) {
             const auto profile_relevant =
                 image.path.ends_with(graphics_services_image) ||
                 image.path.ends_with(quartz_core_image) ||
                 image.path.ends_with(ioaccelerator_image);
             std::shared_ptr<const MachOImage> parsed_image;
-            if (profile_relevant) {
+            if (profile_relevant)
                 parsed_image = cache->parse_image(image.index, architecture);
-
-            }
             installed += userland_hle_.install_mapped_shared_cache_image(cpu,
-                process_.pid, image.path, std::filesystem::path { source.path },
-                header->file_offset, mapping_address, mapping_size, file_offset,
+                process_.pid, image.path, image_path,
+                image.header_offset, mapping_address, mapping_size, file_offset,
                 source.content_identity, architecture, parsed_image,
                 source_file_index, image.index);
             apply_image_abi(image.path,
-                std::filesystem::path { source.path }, header->file_offset,
+                image_path, image.header_offset,
                 source.content_identity, std::move(parsed_image));
         }
     } else if (!shared_cache_mapping) {

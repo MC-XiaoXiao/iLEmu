@@ -35,6 +35,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     target_link_libraries(gles_profile_test PRIVATE iLEmu::graphics)
     add_test(NAME gles.profile COMMAND gles_profile_test)
 
+    add_executable(shared_cache_plan_test shared_cache_plan_test.cpp)
+    ilemu_configure_target(shared_cache_plan_test)
+    target_compile_options(shared_cache_plan_test PRIVATE -UNDEBUG -fno-access-control)
+    target_link_libraries(shared_cache_plan_test PRIVATE iLEmu::core iLEmu::media iLEmu::arm)
+    add_test(NAME hle.shared_cache_plan COMMAND shared_cache_plan_test)
+
     add_executable(jit_poll_test jit_poll_test.cpp)
     target_compile_options(jit_poll_test PRIVATE -UNDEBUG -fno-access-control)
     target_include_directories(jit_poll_test PRIVATE ../src/kernel ../src/runtime)

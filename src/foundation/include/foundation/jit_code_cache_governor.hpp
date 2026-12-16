@@ -25,6 +25,8 @@ enum class JitCodeCacheClass : std::uint8_t {
     Background,
 };
 
+enum class JitSlabSize { Standard, Large };
+
 class JitCodeCacheGovernor;
 
 class JitCodeCacheReservation {
@@ -86,14 +88,15 @@ public:
 
     [[nodiscard]] std::shared_ptr<JitCodeCacheReservation> reserve(
         std::size_t processor_count,
-        JitCodeCacheClass cache_class = JitCodeCacheClass::Background);
+        JitCodeCacheClass cache_class = JitCodeCacheClass::Background,
+        JitSlabSize size = JitSlabSize::Standard);
     [[nodiscard]] std::shared_ptr<JitCodeCacheReservation> reserve_immutable(
         std::size_t capacity);
     // Empty for local or absent native caches. Safe to query before retirement.
-    [[nodiscard]] std::optional<std::size_t> shared_capacity(JitCodeCacheClass) const noexcept;
+    [[nodiscard]] std::optional<std::size_t> shared_capacity(JitSlabSize) const noexcept;
     [[nodiscard]] std::optional<std::size_t> reclassify(
         JitCodeCacheReservation& reservation, JitCodeCacheClass cache_class,
-        bool slab_can_resize) noexcept;
+        std::optional<JitSlabSize> resize) noexcept;
     void refresh_actual(JitCodeCacheReservation& reservation,
         std::uint64_t actual_bytes) noexcept;
 

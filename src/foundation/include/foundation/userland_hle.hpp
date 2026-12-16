@@ -609,8 +609,9 @@ private:
         std::string symbol;
     };
 
-    void prepare_shared_cache_data_symbols(
-        const DyldSharedCache& cache, ArmArchitectureVersion architecture);
+    struct PreparedSharedCache;
+    [[nodiscard]] std::vector<SharedCacheDataSymbol> prepare_shared_cache_data_symbols(
+        const DyldSharedCache& cache, ArmArchitectureVersion architecture, bool& complete);
 
     AddressSpace& memory_;
     Output& output_;
@@ -618,13 +619,10 @@ private:
     std::vector<Registration> registrations_;
     std::vector<std::pair<std::string, std::string>> guest_functions_;
     std::vector<std::pair<std::string, std::string>> guest_data_symbols_;
-    std::vector<SharedCacheDataSymbol> shared_cache_data_symbols_;
+    std::shared_ptr<const PreparedSharedCache> prepared_cache_;
     std::uint64_t registration_generation_ { };
     std::map<std::string, ParsedImageCacheEntry, std::less<>>
         parsed_image_cache_;
-    std::shared_ptr<const SharedHlePlan> shared_hle_plan_;
-    ContentIdentity shared_hle_plan_generation_identity_;
-    ArmArchitectureVersion shared_hle_plan_architecture_ { };
     std::uint64_t shared_hle_plan_registration_generation_ { };
     execution::RegisterCallBatch register_calls_;
     std::string register_calls_image_;

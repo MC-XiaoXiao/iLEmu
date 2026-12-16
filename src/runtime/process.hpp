@@ -138,6 +138,8 @@ struct Runtime {
     std::shared_ptr<JitCodeCacheReservation> jit_cache_reservation;
     JitCodeCacheClass jit_cache_class { JitCodeCacheClass::Background };
     JitCacheActivity jit_cache_activity;
+    std::optional<std::chrono::steady_clock::time_point> large_slab_eligible_since;
+    std::uint64_t last_recycled_code_bytes { };
     bool task_suspended { };
     std::unique_ptr<AddressSpace> memory;
     std::unique_ptr<CpuCluster> cpus;

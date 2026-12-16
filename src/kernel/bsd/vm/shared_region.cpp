@@ -693,8 +693,11 @@ const DyldSharedCache* CompatibilityKernel::dyld_shared_cache_for(
         }
         userland_hle_.prepare_shared_cache_plan(*dyld_shared_cache_,
             arm_architecture_for_model(device_model_.processor.model));
+    } else {
+        // A failed revalidation must never install the previous generation.
+        dyld_shared_cache_.reset();
     }
-    return dyld_shared_cache_ ? dyld_shared_cache_.get() : nullptr;
+    return dyld_shared_cache_.get();
 }
 
 bool CompatibilityKernel::dispatch_bsd_shared_region(
@@ -923,6 +926,9 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     std::chrono::nanoseconds source_resolution_time { };
     std::chrono::nanoseconds map_time { };
     std::chrono::nanoseconds install_time { };
+    // Preserve the exact member views used for mapping through ordered install.
+    std::vector<std::optional<MappingSource>> sources;
+    sources.reserve(mappings->size());
     for (const auto& mapping : *mappings) {
         const auto address = mapping.address + *address_slide;
         const auto zero_fill =
@@ -932,8 +938,8 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
         const auto source_started =
             diagnostics.enabled() ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point { };
-        const auto source = zero_fill ? std::optional<MappingSource> { }
-                                      : mapping_source(mapping);
+        const auto& source = sources.emplace_back(
+            zero_fill ? std::optional<MappingSource> { } : mapping_source(mapping));
         if (diagnostics.enabled()) {
             source_resolution_time +=
                 std::chrono::steady_clock::now() - source_started;
@@ -1025,22 +1031,15 @@ bool CompatibilityKernel::dispatch_bsd_shared_region(
     // bookkeeping committed. Report it after completing image installation.
     const auto slide_copyout_failed =
         slide_address != 0 && !memory_.write32(slide_address, *address_slide);
-    for (const auto& mapping : *mappings) {
-        if ((mapping.initial_protection & vm_protection_zero_fill) != 0)
+    for (std::size_t i = 0; i < mappings->size(); ++i) {
+        const auto& mapping = (*mappings)[i];
+        const auto& source = sources[i];
+        if (!source)
             continue;
         const auto executable = has_permission(
             permissions(mapping.initial_protection), MemoryPermission::Execute);
-        const auto source_started =
-            diagnostics.enabled() ? std::chrono::steady_clock::now()
-                                  : std::chrono::steady_clock::time_point { };
-        const auto source = mapping_source(mapping);
-        if (diagnostics.enabled()) {
-            source_resolution_time +=
-                std::chrono::steady_clock::now() - source_started;
-        }
-        if (!source)
-            continue;
-        if (shared_cache != nullptr) {
+        // Executable ranges resolve their data exports inside image installation.
+        if (shared_cache && !executable) {
             static_cast<void>(
                 userland_hle_.resolve_mapped_shared_cache_data_symbols(
                     source->path, mapping.address + *address_slide,

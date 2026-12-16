@@ -402,6 +402,7 @@ public:
     void set_jit_work_signal(
         std::shared_ptr<JitWorkObservationSignal> signal);
     [[nodiscard]] std::uint64_t jit_code_cache_bytes();
+    [[nodiscard]] std::uint64_t jit_recycled_code_bytes() const;
     // Diagnostic copy only; does not construct an executor or a JIT.
     [[nodiscard]] CpuNativeCodeSnapshot native_code_ranges(
         std::size_t maximum_ranges) const;

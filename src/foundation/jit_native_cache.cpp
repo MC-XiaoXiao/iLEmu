@@ -274,11 +274,12 @@ struct JitNativeCache::Impl {
     std::unordered_set<JitArtifactKey, JitArtifactKeyHash> pending_keys;
     std::unordered_set<JitArtifactKey, JitArtifactKeyHash> unsupported_keys;
     std::deque<Pending> queue;
-    bool stopping{}, writable{true};
+    bool stopping{}, saturated{};
+    std::atomic<bool> writable{true};
     bool persistence_discarded{};
     std::thread worker;
     std::uint64_t hits{}, decodes{}, decode_failures{}, saved{}, skipped{}, authentication_failures{}, incompatible_packs{}, commits{}, bytes_written{}, group_inflations{};
-    std::atomic<std::uint64_t> dropped{};
+    std::atomic<std::uint64_t> dropped_saturated{}, dropped_busy{}, dropped_queue{}, dropped_oversize{};
     std::chrono::steady_clock::time_point last_commit{std::chrono::steady_clock::now()};
 
     struct Budget {
@@ -345,15 +346,11 @@ struct JitNativeCache::Impl {
         quota = budget.data;
         disk_limit = budget.disk;
         logical_limit = std::min(maximum_logical_bytes, quota * 4U);
-        const auto index_size = index_bytes(groups.size(), record_count);
-        if (written > quota || record_count > record_limit || logical_bytes > logical_limit ||
-            index_size > index_limit || written + index_size > disk_limit ||
-            (!groups.empty() && (written >= quota - quota / 32U ||
-                written + index_size >= disk_limit - disk_limit / 32U ||
-                index_size >= index_limit - index_limit / 32U ||
-                logical_bytes >= logical_limit - logical_limit / 32U ||
-                record_count >= record_limit - record_limit / 32U)))
+        if (const auto* reason = limit_exceeded(written, groups.size(), record_count, logical_bytes)) {
+            std::fprintf(stderr, "[jit-native-cache] pack=%s rotation=%s authenticated-bytes=%zu\n",
+                interactive ? "interactive" : "background", reason, written);
             rotate_prefix();
+        }
         if (!index_space_available(written, 0) && !remove_private_file(directory.value, index_name))
             throw std::runtime_error{"native cache stale index"};
         // Only a verified commit can authorize retaining an existing prefix.
@@ -365,6 +362,9 @@ struct JitNativeCache::Impl {
             Tag hash{};
             if (finish_digest(digest.get(), hash)) save_index(hash);
         }
+        saturated = !can_admit();
+        if (saturated)
+            writable = false;
         struct statvfs space{};
         if (::fstatvfs(pack.value, &space) != 0 ||
             static_cast<std::uint64_t>(space.f_bavail) * space.f_frsize < 128ULL * 1024ULL * 1024ULL)
@@ -373,16 +373,21 @@ struct JitNativeCache::Impl {
             interactive ? "interactive" : "background", records.size(), written, logical_bytes, quota, group_budget,
             static_cast<unsigned long long>(authentication_failures), static_cast<unsigned long long>(incompatible_packs),
             records.capacity() * sizeof(IndexedRecord) + sizeof(bucket_offsets), writable ? 1U : 0U);
-        worker = std::thread{[this] { run(); }};
+        if (writable)
+            worker = std::thread{[this] { run(); }};
     }
     ~Impl() {
         { const std::lock_guard lock{mutex}; stopping = true; }
         condition.notify_one();
         if (worker.joinable()) worker.join();
-        std::fprintf(stderr, "[jit-native-cache] pack=%s hits=%llu decoded=%llu saved=%llu codec-skipped=%llu decode-failed=%llu dropped=%llu commits=%llu written-bytes=%llu committed-bytes=%zu logical-bytes=%zu group-inflations=%llu group-peak-bytes=%zu queue-bytes=%zu\n",
+        const auto dropped = dropped_saturated.load() + dropped_busy.load() +
+            dropped_queue.load() + dropped_oversize.load();
+        std::fprintf(stderr, "[jit-native-cache] pack=%s hits=%llu decoded=%llu saved=%llu codec-skipped=%llu decode-failed=%llu dropped=%llu dropped-saturated=%llu dropped-busy=%llu dropped-queue=%llu dropped-oversize=%llu commits=%llu written-bytes=%llu committed-bytes=%zu logical-bytes=%zu group-inflations=%llu group-peak-bytes=%zu queue-bytes=%zu\n",
             interactive ? "interactive" : "background", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(decodes), static_cast<unsigned long long>(saved),
             static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(decode_failures),
-            static_cast<unsigned long long>(dropped.load()), static_cast<unsigned long long>(commits),
+            static_cast<unsigned long long>(dropped), static_cast<unsigned long long>(dropped_saturated.load()),
+            static_cast<unsigned long long>(dropped_busy.load()), static_cast<unsigned long long>(dropped_queue.load()),
+            static_cast<unsigned long long>(dropped_oversize.load()), static_cast<unsigned long long>(commits),
             static_cast<unsigned long long>(bytes_written), committed, logical_bytes, static_cast<unsigned long long>(group_inflations), group_peak_bytes, queue_bytes);
     }
     Bytes message(std::size_t length, const Tag& hash) const {
@@ -522,6 +527,33 @@ struct JitNativeCache::Impl {
     }
     static std::size_t index_bytes(std::size_t count, std::size_t entries) {
         return 40U + count * sizeof(Group) + entries * sizeof(IndexEntry);
+    }
+    // All serialized groups contain at least one record. Check record bounds
+    // before multiplying, and pack bounds before subtracting from disk_limit.
+    const char* limit_exceeded(std::size_t bytes, std::size_t group_count,
+        std::size_t entries, std::size_t logical) const {
+        if (bytes > quota) return "quota";
+        if (bytes > disk_limit) return "disk";
+        if (entries > record_limit || group_count > entries) return "records";
+        if (logical > logical_limit) return "logical";
+        const auto index = index_bytes(group_count, entries);
+        if (index > index_limit) return "index";
+        if (index > disk_limit - bytes) return "pack+index";
+        return nullptr;
+    }
+    bool fits_append(std::size_t stored, std::size_t entries, std::size_t expanded) const {
+        // Current values are bounded at open and after every append. Each
+        // increment is bounded by the codec's group and record limits.
+        return !limit_exceeded(written + 8U + stored, groups.size() + additions.size() + 1U,
+            record_count + entries, logical_bytes + expanded);
+    }
+    bool can_admit() const {
+        // Leave at most a small compressed tail instead of retrying every
+        // future offer for the last few bytes. The logical record includes
+        // its length, key, flags, time, three counts and a nonempty payload.
+        constexpr std::size_t tail = 128U;
+        constexpr std::size_t minimum_logical = sizeof(JitArtifactKey) + 4U + 24U + 1U;
+        return fits_append(tail, 1U, minimum_logical) && index_space_available(written + 8U + tail, 0);
     }
     void save_index(const Tag& hash) {
         const auto count = groups.size() + additions.size();
@@ -738,7 +770,7 @@ struct JitNativeCache::Impl {
         group_bytes += bytes->size(); group_peak_bytes = std::max(group_peak_bytes, group_bytes);
         return bytes;
     }
-    // At exclusive startup only, rotate a legacy or saturated generation at
+    // At exclusive startup only, rotate an oversized generation at
     // a complete group boundary. Authenticate every retained byte against
     // the verified index. Publish the shorter commit BEFORE dropping its tail:
     // either commit remains recoverable across a crash, without a second pack.
@@ -810,6 +842,7 @@ struct JitNativeCache::Impl {
         return true;
     }
     void run() noexcept {
+        unsigned consecutive_misses{};
 #if defined(__linux__)
         static_cast<void>(::setpriority(PRIO_PROCESS, 0, 10));
 #endif
@@ -845,6 +878,7 @@ struct JitNativeCache::Impl {
                     encoded.push_back({item, offset, record.size()});
                 }
                 std::vector<std::size_t> accepted;
+                bool full = false;
                 for (std::size_t first = 0; first < encoded.size();) {
                     const auto begin = encoded[first].offset - 4U;
                     auto last = first + 1U;
@@ -857,17 +891,14 @@ struct JitNativeCache::Impl {
                         const auto count = encoded[last - 1].offset + encoded[last - 1].bytes - begin;
                         if (count > maximum_group_bytes) throw std::runtime_error{"native cache group bound"};
                         const auto entries = last - first;
-                        const auto next_index = index_bytes(groups.size() + additions.size() + 1,
-                            record_count + entries);
-                        if (entries <= record_limit - record_count && count <= logical_limit - logical_bytes &&
-                            next_index <= index_limit && next_index <= disk_limit - written) {
+                        if (fits_append(1U, entries, count)) {
                             Bytes output(static_cast<std::size_t>(LZ4_compressBound(static_cast<int>(count))));
                             const auto size = LZ4_compress_default(reinterpret_cast<const char*>(bytes.data() + begin),
                                 reinterpret_cast<char*>(output.data()), static_cast<int>(count), static_cast<int>(output.size()));
                             if (size <= 0) throw std::runtime_error{"native cache compression"};
                             const auto stored = static_cast<std::size_t>(size);
                             const auto next = written + 8U + stored;
-                            if (next <= quota && next_index <= disk_limit - next &&
+                            if (fits_append(stored, entries, count) &&
                                 index_space_available(next, 0)) {
                                 const auto payload = std::span{output}.first(stored);
                                 Bytes chunk;
@@ -892,13 +923,43 @@ struct JitNativeCache::Impl {
                                 bytes_written += chunk.size();
                                 record_count += entries;
                                 saved += entries;
+                                consecutive_misses = 0;
+                                full = !can_admit();
                                 break;
                             }
                         }
-                        if (entries == 1) { ++dropped; break; }
+                        if (entries == 1) {
+                            // Preserve the small-record opportunity after an
+                            // outlier. Bound futile work near a residual tail.
+                            ++dropped_oversize;
+                            full = !can_admit() ||
+                                (++consecutive_misses >= 32U &&
+                                    (!fits_append(4096U, 1U, 4096U) ||
+                                        !index_space_available(written + 8U + 4096U, 0)));
+                            break;
+                        }
                         last = first + entries / 2U;
                     }
+                    if (full) {
+                        dropped_saturated += encoded.size() - last;
+                        break;
+                    }
                     first = last;
+                }
+                if (full) {
+                    // Publish closure before signing. Readers retain their
+                    // immutable startup index throughout the final commit.
+                    {
+                        const std::lock_guard lock{mutex};
+                        writable = false;
+                        saturated = true;
+                        dropped_saturated += queue.size();
+                        queue.clear();
+                        pending_keys.clear();
+                        queue_bytes = 0;
+                    }
+                    if (!commit()) throw std::runtime_error{"native cache final commit"};
+                    return;
                 }
                 if (!batch.empty()) {
                     const std::lock_guard lock{mutex};
@@ -906,12 +967,6 @@ struct JitNativeCache::Impl {
                     for (const auto item : accepted) produced_keys.insert(batch[item].artifact->key);
                     for (const auto item : unsupported) {
                         if (unsupported_keys.size() < 16384U) unsupported_keys.insert(batch[item].artifact->key);
-                    }
-                    if (record_count >= record_limit || written + 8U >= quota ||
-                        logical_bytes + sizeof(JitArtifactKey) >= logical_limit ||
-                        index_bytes(groups.size() + additions.size() + 1, record_count + 1) > index_limit) {
-                        writable = false;
-                        queue.clear(); pending_keys.clear(); queue_bytes = 0;
                     }
                 }
                 if (written != committed && (written - committed >= commit_interval_bytes ||
@@ -1018,32 +1073,43 @@ std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey
         return {};
     } catch (...) { return {}; }
 }
+JitNativeCache::WriterStats JitNativeCache::writer_stats(bool high_priority) const {
+    if (interactive_ && high_priority)
+        return interactive_->writer_stats();
+    const std::lock_guard lock{impl_->mutex};
+    return {impl_->saturated, impl_->queue_bytes, impl_->pending_keys.size(),
+        impl_->dropped_saturated.load(), impl_->dropped_busy.load(), impl_->dropped_queue.load(),
+        impl_->dropped_oversize.load()};
+}
 JitNativeCache::Admission JitNativeCache::offer(std::shared_ptr<const BlockArtifact> artifact, bool high_priority) noexcept {
     if (interactive_ && high_priority) {
         return interactive_->offer(std::move(artifact));
     }
-    if (!artifact || !artifact->data.native_only()) return Admission::Rejected;
+    // Closed partitions are read-only. Refused offers never reach the
+    // codec, contend with lookup, or inflate the discarded-work counters.
+    if (!impl_->writable.load(std::memory_order_acquire) || !artifact ||
+        !artifact->data.native_only()) return Admission::Rejected;
     try {
         const auto native_bytes = artifact->data.native_template->MemoryFootprint();
         if (native_bytes > maximum_queue_bytes || artifact->data.code_dependencies.size() > 64 ||
-            artifact->data.constant_dependencies.size() > 1024) { ++impl_->dropped; return Admission::Rejected; }
+            artifact->data.constant_dependencies.size() > 1024) { ++impl_->dropped_oversize; return Admission::Rejected; }
         const auto charge = native_bytes + sizeof(BlockArtifact) +
             artifact->data.code_dependencies.size() * sizeof(JitCodeDependency) +
             artifact->data.constant_dependencies.size() * sizeof(JitConstantDependency);
         std::unique_lock lock{impl_->mutex, std::try_to_lock};
-        if (!lock.owns_lock()) { ++impl_->dropped; return Admission::Busy; }
+        if (!lock.owns_lock()) { ++impl_->dropped_busy; return Admission::Busy; }
         if (!impl_->writable ||
             impl_->stopping || impl_->pending_keys.contains(artifact->key) ||
             impl_->unsupported_keys.contains(artifact->key)) return Admission::Rejected;
         if (impl_->produced_keys.contains(artifact->key)) return Admission::Rejected;
-        if (charge > impl_->queue_limit || impl_->queue_bytes > impl_->queue_limit - charge) { ++impl_->dropped; return Admission::Rejected; }
+        if (charge > impl_->queue_limit || impl_->queue_bytes > impl_->queue_limit - charge) { ++impl_->dropped_queue; return Admission::Rejected; }
         impl_->pending_keys.insert(artifact->key);
         try { impl_->queue.push_back({artifact, charge}); }
         catch (...) { impl_->pending_keys.erase(artifact->key); throw; }
         impl_->queue_bytes += charge;
         lock.unlock(); impl_->condition.notify_one();
         return Admission::Accepted;
-    } catch (...) { ++impl_->dropped; return Admission::Rejected; }
+    } catch (...) { ++impl_->dropped_queue; return Admission::Rejected; }
 }
 void JitNativeCache::cancel_writeback() noexcept {
     if (interactive_) interactive_->cancel_writeback();
@@ -1129,6 +1195,7 @@ JitNativeCache::JitNativeCache(std::unique_ptr<Impl> impl) : impl_{std::move(imp
 std::size_t JitNativeCache::indexed_records() const noexcept { return 0; }
 JitNativeCache::~JitNativeCache() = default;
 std::shared_ptr<const BlockArtifact> JitNativeCache::lookup(const JitArtifactKey&) noexcept { return {}; }
+JitNativeCache::WriterStats JitNativeCache::writer_stats(bool) const { return {}; }
 JitNativeCache::Admission JitNativeCache::offer(std::shared_ptr<const BlockArtifact>, bool) noexcept {
     return Admission::Rejected;
 }

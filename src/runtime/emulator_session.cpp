@@ -1753,18 +1753,33 @@ void EmulatorSession::run()
     initial->allocated.assign(initial_guest_thread_slots, false);
     Runtime* initial_runtime = initial.get();
     Runtime* display_scanout_owner = nullptr;
+    std::optional<std::uint32_t> system_input_owner, digitizer_owner;
+    const auto sample_input_owners = [&] {
+        system_input_owner = initial_runtime->kernel->graphics_input_receiver_process_id();
+        const auto consumer = initial_runtime->kernel->hid_event_queue().consumer();
+        digitizer_owner = consumer && consumer->digitizer_events
+            ? std::optional { consumer->process } : std::nullopt;
+    };
+    const auto owns_input = [&](std::uint32_t process_id) {
+        return system_input_owner == process_id || digitizer_owner == process_id;
+    };
     const auto apply_jit_runtime_class = [&](Runtime& runtime,
-        JitClassTransition transition, bool activating) {
+        JitClassTransition transition, bool activating,
+        std::chrono::steady_clock::time_point now, bool eviction = false) {
         if (native_a32) {
             if (transition != JitClassTransition::Live)
                 runtime.cpus->clear_cache();
             return;
         }
-        const bool critical = &runtime == initial_runtime || &runtime == display_scanout_owner;
-        const auto desired = classify_jit_image(*runtime.kernel->process().execution_policy,
-            critical, activating || runtime.image_activation_pending);
+        if (transition != JitClassTransition::Live)
+            sample_input_owners();
+        const auto& task = runtime.kernel->process();
+        const auto desired = classify_jit_image(*task.execution_policy,
+            { .boot = &runtime == initial_runtime,
+                .scanout = &runtime == display_scanout_owner && runtime.kernel->owns_display_scanout(),
+                .foreground = activating, .input = owns_input(task.pid) });
         const bool resized = apply_jit_class(runtime, desired, transition,
-            jit_code_cache_governor, runtime_reaper, host_resources);
+            jit_code_cache_governor, runtime_reaper, host_resources, now, eviction);
         if (resized && transition == JitClassTransition::Live) {
             std::erase(precompiling_runtimes, &runtime);
             runtime.cpus->set_translation_profile(runtime.jit_translation_profile,
@@ -2277,9 +2292,9 @@ void EmulatorSession::run()
             if (child_runtime == nullptr)
                 return false;
 
-            const auto foreground_process =
-                initial_runtime->kernel->foreground_application_process_id();
-            const auto transition_destination = foreground_process == child_pid;
+            const auto foreground = initial_runtime->kernel->foreground_activity();
+            const bool transition_destination =
+                foreground.transitioning && foreground.process == child_pid;
             const auto interactive_activation =
                 transition_destination || start_suspended;
 
@@ -2342,8 +2357,9 @@ void EmulatorSession::run()
                     // old native cache has been cleared. Otherwise the clear
                     // immediately restarts the same complete plan.
                     apply_jit_runtime_class(*child_runtime, JitClassTransition::FreshImage,
-                        interactive_activation ||
-                            initial_runtime->kernel->active_client_process_id() == child_pid);
+                        transition_destination ||
+                            initial_runtime->kernel->active_client_process_id() == child_pid,
+                        std::chrono::steady_clock::now());
                     assign_jit_process_profile(*child_runtime, loaded,
                         precompile_phase_for_lifecycle(interactive_activation));
                     child_runtime->kernel->install_loaded_image_hle(
@@ -2928,13 +2944,15 @@ void EmulatorSession::run()
             foreground_transition_throttle_started.reset();
         foreground_transition_throttle_identity = identity;
     };
-    const auto refresh_jit_runtime_classes = [&]() {
+    const auto refresh_jit_runtime_classes = [&](bool quota_sample = false,
+        std::size_t growth_budget = 0) {
         const auto active_process =
             initial_runtime->kernel->active_client_process_id();
         // Display stability is observational; live launch ownership controls
         // retention until native role/visibility policy takes over.
         const auto foreground = initial_runtime->kernel->foreground_activity();
-        const auto transition_destination = foreground.process;
+        const auto transition_destination = foreground.transitioning
+            ? foreground.process : std::nullopt;
         if (!native_a32) {
             // Only arm a newly observed transition here. Dispatch owns the
             // time limit even if the launch remains pending indefinitely.
@@ -2946,11 +2964,14 @@ void EmulatorSession::run()
                 runtimes.size() };
             const bool policy_changed = poll_dirty->policy_changed.exchange(
                 false, std::memory_order_acq_rel);
-            if (!jit_classes_dirty && !policy_changed && last_classes == current)
+            if (!quota_sample && !jit_classes_dirty && !policy_changed && last_classes == current)
                 return;
             jit_classes_dirty = false;
             last_classes = current;
+            sample_input_owners();
         }
+        const auto now = std::chrono::steady_clock::now();
+        const auto large = jit_code_cache_governor.shared_capacity(JitSlabSize::Large);
         foreground_processes.clear();
         visible_processes.clear();
         for (auto& runtime : runtimes) {
@@ -2963,15 +2984,24 @@ void EmulatorSession::run()
                 scheduler.set_task_qos_policy(process_id, policy.qos_policy());
             if (policy.role() == DarwinProcessRole::FocalUi)
                 foreground_processes.push_back(process_id);
-            const auto interactive =
-                runtime->image_activation_pending ||
-                policy.visible().value_or(false) ||
-                (active_process && *active_process == process_id) ||
-                (transition_destination && *transition_destination == process_id);
-            const bool visible = !native_a32 && (interactive || runtime->kernel->system_ui_process());
-            if (visible)
+            const bool interactive = active_process == process_id ||
+                transition_destination == process_id;
+            if (!native_a32 && (interactive || runtime->image_activation_pending ||
+                    policy.visible().value_or(false) || owns_input(process_id)))
                 visible_processes.push_back(process_id);
-            apply_jit_runtime_class(*runtime, JitClassTransition::Live, visible);
+            bool eviction = false;
+            if (quota_sample && large && runtime->jit_cache_reservation &&
+                runtime->jit_cache_reservation->shared_slab_bytes() < *large &&
+                runtime->cpus->has_execution_resources()) {
+                const auto growth = *large - runtime->jit_cache_reservation->shared_slab_bytes();
+                eviction = observe_jit_eviction(*runtime, runtime->cpus->jit_recycled_code_bytes(),
+                    !runtime->task_suspended &&
+                    runtime->jit_cache_activity.idle_for(now) < jit_quota_refresh_period) &&
+                    growth <= growth_budget;
+                if (eviction)
+                    growth_budget -= growth;
+            }
+            apply_jit_runtime_class(*runtime, JitClassTransition::Live, interactive, now, eviction);
         }
     };
     observed_display_submissions = initial_runtime->kernel->display_submitted_frames();
@@ -4793,7 +4823,7 @@ void EmulatorSession::run()
                     ipc_boosted_pids.end() ||
                 (preferred_thread && preferred_thread->process == pid) ||
                 std::find(providers.begin(), providers.end(), pid) != providers.end() ||
-                policy.importance()->boosted() || runtime.kernel->system_ui_process() ||
+                policy.importance()->boosted() || owns_input(pid) ||
                 runtime.jit_cache_class == JitCodeCacheClass::BootCritical;
         };
         const bool debugger_only =
@@ -5643,15 +5673,15 @@ void EmulatorSession::run()
                     exec_cpu.registers()[15] = loaded.entry_point;
                     exec_cpu.set_cpsr(0x10);
                     const auto process_id = runtime.kernel->process().pid;
-                    const auto foreground_process =
-                        initial_runtime->kernel->foreground_application_process_id();
-                    const auto transition_destination = foreground_process == process_id;
+                    const auto exec_foreground = initial_runtime->kernel->foreground_activity();
+                    const bool transition_destination =
+                        exec_foreground.transitioning && exec_foreground.process == process_id;
                     const auto exec_active_process =
                         initial_runtime->kernel->active_client_process_id();
                     const auto interactive_activation =
                         transition_destination || exec_active_process == process_id;
                     apply_jit_runtime_class(runtime, JitClassTransition::ReplacedImage,
-                        interactive_activation);
+                        interactive_activation, std::chrono::steady_clock::now());
                     assign_jit_process_profile(runtime, loaded,
                         precompile_phase_for_lifecycle(interactive_activation));
                     runtime.kernel->install_loaded_image_hle(
@@ -5987,6 +6017,10 @@ void EmulatorSession::run()
                 shared_bytes > available - std::min(available, pending_bytes);
             if (shared_cache)
                 shared_cache->set_pressure_limited(jit_cache_pressure);
+            // Resample endpoint ownership and sustained eligibility even when
+            // neither the foreground identity nor the runtime list changed.
+            refresh_jit_runtime_classes(true, jit_cache_pressure ? 0U
+                : available - pending_bytes - shared_bytes);
 
             jit_artifacts->set_writeback_pressure(memory_pressured);
             if (memory_pressured && !ran_thread &&
@@ -6091,6 +6125,7 @@ void EmulatorSession::run()
                                 std::move(retired), victim_bytes);
                         }
                     }
+                    victim->last_recycled_code_bytes = victim->cpus->jit_recycled_code_bytes();
                     jit_code_cache_governor.refresh_actual(
                         *victim->jit_cache_reservation,
                         victim->cpus->jit_code_cache_bytes());

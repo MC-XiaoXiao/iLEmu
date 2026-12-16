@@ -4627,6 +4627,17 @@ public:
             execution_context_->process_id(), std::move(ranges) };
     }
 
+    [[nodiscard]] std::uint64_t recycled_code_bytes() const
+    {
+        if constexpr (JitBackendCapabilities::shared_native_cache) {
+            if (independent_executors_.empty()) {
+                if (const auto* slab = execution_context_->native_code_slab())
+                    return slab->GetCacheStats().recycled_code_bytes;
+            }
+        }
+        return 0;
+    }
+
     [[nodiscard]] std::uint64_t code_cache_used()
     {
         if (!independent_executors_.empty()) {
@@ -6729,6 +6740,11 @@ void CpuCluster::set_jit_work_signal(
 std::uint64_t CpuCluster::jit_code_cache_bytes()
 {
     return execution_pool_ ? execution_pool_->code_cache_used() : 0U;
+}
+
+std::uint64_t CpuCluster::jit_recycled_code_bytes() const
+{
+    return execution_pool_ ? execution_pool_->recycled_code_bytes() : 0U;
 }
 
 CpuNativeCodeSnapshot CpuCluster::native_code_ranges(

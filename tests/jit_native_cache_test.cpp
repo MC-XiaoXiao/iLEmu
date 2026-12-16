@@ -4,6 +4,8 @@
 #include "dynarmic/interface/A32/native_code_template.h"
 #include <openssl/hmac.h>
 #include <cassert>
+#include <atomic>
+#include <semaphore>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -12,19 +14,26 @@
 #include <unistd.h>
 
 namespace Dynarmic::A32 {
+std::atomic<unsigned> footprint_calls{};
+std::atomic<bool> pause_codec{};
+std::binary_semaphore encoding{0}, resume_encoding{0};
 struct TestTemplate final : NativeCodeTemplate {
     std::uint64_t location;
     std::size_t bytes;
     TestTemplate(std::uint64_t address, std::size_t size) : location(address), bytes(size) {}
     std::uint64_t LocationDescriptor() const noexcept override { return location; }
     std::size_t CodeSize() const noexcept override { return bytes; }
-    std::size_t MemoryFootprint() const noexcept override { return bytes; }
+    std::size_t MemoryFootprint() const noexcept override { ++footprint_calls; return bytes; }
 };
 
 std::vector<std::uint8_t> NativeCodeTemplateCacheIdentity() noexcept { return {1}; }
 
 std::vector<std::uint8_t> SerializeNativeCodeTemplate(const NativeCodeTemplate& source) noexcept
 {
+    if (pause_codec.exchange(false)) {
+        encoding.release();
+        resume_encoding.acquire();
+    }
     std::vector<std::uint8_t> bytes(source.CodeSize());
     const auto location = source.LocationDescriptor();
     std::mt19937 random(static_cast<unsigned>(location));
@@ -102,6 +111,13 @@ int main()
             std::this_thread::yield();
         }
     };
+    const auto wait_for_saturation = [](const auto& cache) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (!cache->writer_stats().saturated) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+    };
     const auto check_size = [&] {
         std::uintmax_t size = 0;
         for (const auto& entry : fs::directory_iterator(path))
@@ -175,6 +191,87 @@ int main()
     }
     for (const auto& entry : fs::directory_iterator(path))
         assert(entry.path().extension() == ".lock");
+    // Calibrate with the actual codec, independent of LZ4 version and ABI.
+    const auto ui_size = [&]() -> std::size_t {
+        for (const auto& entry : fs::directory_iterator(path))
+            if (entry.path().string().ends_with(".ui.pack"))
+                return entry.file_size();
+        throw std::runtime_error{"missing interactive pack"};
+    };
+    const auto seed = artifact(200, 220000);
+    {
+        auto cache = open();
+        assert(admit(cache, seed));
+    }
+    const auto pack = ui_size();
+    constexpr std::size_t single_index = 40 + 44 + 20;
+    const auto exact = 3 * (pack + single_index) + 4 * JitNativeCache::commit_metadata_bytes;
+    assert(pack * 100 > (pack + single_index) * 99);
+    {
+        auto cache = open();
+        assert(cache->lookup(key(200)));
+        assert(cache->discard_persistence());
+    }
+    {
+        // Pause one in-flight record to guarantee there is queued work at
+        // saturation, without relying on scheduling or a codec speed race.
+        auto cache = JitNativeCache::open("fixture", exact);
+        assert(cache && !cache->writer_stats().saturated);
+        Dynarmic::A32::pause_codec = true;
+        assert(admit(cache, seed));
+        assert(Dynarmic::A32::encoding.try_acquire_for(std::chrono::seconds{5}));
+        assert(admit(cache, artifact(201, 2048)));
+        assert(cache->writer_stats().queued_bytes > 0);
+        Dynarmic::A32::resume_encoding.release();
+        wait_for_saturation(cache);
+        const auto stats = cache->writer_stats();
+        assert(!stats.queued_bytes && !stats.pending_keys && stats.dropped_saturated == 1);
+        assert(!cache->writer_stats(false).saturated);
+        const auto calls = Dynarmic::A32::footprint_calls.load();
+        for (unsigned i = 0; i < 1000; ++i)
+            assert(cache->offer(seed) == JitNativeCache::Admission::Rejected);
+        assert(Dynarmic::A32::footprint_calls == calls);
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        auto cache = JitNativeCache::open("fixture", exact);
+        assert(cache && cache->indexed_records() == 1 && ui_size() == pack);
+        assert(cache->writer_stats().saturated && cache->lookup(key(200)));
+        assert(!cache->lookup(key(201)) && !admit(cache, artifact(202, 1024)));
+    }
+    {
+        // Close a residual tail while an authenticated startup index is live.
+        auto cache = JitNativeCache::open("fixture", exact + 3 * 2048);
+        assert(cache && !cache->writer_stats().saturated);
+        for (unsigned i = 0; i < 32; ++i)
+            assert(admit(cache, artifact(300 + i, 4096)));
+        wait_for_saturation(cache);
+        assert(cache->writer_stats().dropped_oversize == 32);
+        assert(cache->lookup(key(200)) && !cache->lookup(key(300)));
+    }
+    {
+        // With space for a small record, the first oversized singleton in a
+        // split group must not veto its smaller sibling or the existing hit.
+        auto cache = JitNativeCache::open("fixture", exact + 3 * 50000);
+        assert(cache && !cache->writer_stats().saturated);
+        // Block the writer on a separate outlier so both siblings are in
+        // the same follow-up batch, even on a heavily loaded test host.
+        Dynarmic::A32::pause_codec = true;
+        assert(admit(cache, artifact(205, 60000)));
+        assert(Dynarmic::A32::encoding.try_acquire_for(std::chrono::seconds{5}));
+        assert(admit(cache, artifact(203, 85000)));
+        assert(admit(cache, artifact(204, 20000)));
+        Dynarmic::A32::resume_encoding.release();
+        assert(cache->lookup(key(200)));
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto current = ui_size();
+        const auto tight = 3 * (current + 40 + 2 * (44 + 20)) +
+            4 * JitNativeCache::commit_metadata_bytes;
+        auto cache = JitNativeCache::open("fixture", tight);
+        assert(cache && cache->indexed_records() == 2 && ui_size() == current);
+        assert(cache->writer_stats().saturated && !cache->lookup(key(203)));
+        assert(cache->lookup(key(200)) && cache->lookup(key(204)));
+    }
     configure_jit_native_cache({}, nullptr);
     fs::remove_all(path);
 }
