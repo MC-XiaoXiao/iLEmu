@@ -41,7 +41,7 @@ void OpenGlesHle::prepare_fork(UserlandHleCall& call,
             await_program_flush(
                 call, [this, completion](UserlandHleCall& resumed) {
                     prepare_fork(resumed, completion);
-                });
+                }, FlushScope::Process);
             return;
         } else
             prepared = true;

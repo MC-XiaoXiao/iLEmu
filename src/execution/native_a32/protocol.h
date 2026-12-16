@@ -35,11 +35,34 @@
 #define ILEMU_A32_MAX_TIMEOUT_MS UINT32_C(1000)
 #define ILEMU_A32_MAX_DIRTY_PAGES UINT32_C(256)
 #define ILEMU_A32_MAX_REGISTER_CALLS UINT32_C(16)
+#define ILEMU_A32_REGISTER_REQUIRE_R0 UINT32_C(1)
 #define ILEMU_A32_MAX_SVC_COMPLETIONS UINT32_C(32)
 #define ILEMU_A32_MAX_COPYOUT_COMPLETIONS UINT32_C(256)
 #define ILEMU_A32_MAX_SVC_RESULTS UINT32_C(5)
 #define ILEMU_A32_MAX_INLINE_PAGES UINT32_C(8)
 #define ILEMU_A32_MAX_INLINE_PAGES_V2 UINT32_C(32)
+
+/* Keep the fixed request size. The last pair carries the run-scoped guard. */
+static inline void ilemu_a32_require_r0(uint32_t *words, uint32_t r0)
+{
+    const unsigned guard = 2 * (ILEMU_A32_MAX_REGISTER_CALLS - 1);
+    for (unsigned i = 0; i < guard; i += 2)
+        if (words[i])
+            words[i] |= ILEMU_A32_REGISTER_REQUIRE_R0;
+    words[guard] = 0;
+    words[guard + 1] = r0;
+}
+
+static inline int ilemu_a32_register_match(const uint32_t *words, unsigned index,
+    uint32_t pc, uint32_t instruction, uint32_t r0)
+{
+    const unsigned guard = 2 * (ILEMU_A32_MAX_REGISTER_CALLS - 1);
+    const uint32_t address = words[2 * index];
+    return (address & ~ILEMU_A32_REGISTER_REQUIRE_R0) == pc &&
+           words[2 * index + 1] == instruction &&
+           (!(address & ILEMU_A32_REGISTER_REQUIRE_R0) ||
+               (!words[guard] && words[guard + 1] == r0));
+}
 
 enum {
     ILEMU_A32_HELLO = 1,
@@ -329,7 +352,9 @@ typedef struct {
  * PROTECT or UNMAP. The payload size determines the number of addresses.
  *
  * RUN_REGISTER_CALLS appends MAX_REGISTER_CALLS ARM entry/instruction
- * pairs. A matching register-only call returns through lr. Append each
+ * pairs. Bit 0 tags an ARM entry requiring r0 to equal the final pair's
+ * second word (its address must be zero). Old helpers cannot match tagged
+ * addresses. A matching register-only call returns through lr. Append each
  * completed slot index and r0..r3 to the RUN_GUARDED dirty page list,
  * then a uint32_t number of calls. Empty entries are zero. All entries
  * expire at the next stop, including faults and timeouts.

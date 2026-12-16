@@ -437,6 +437,22 @@ namespace {
         {
             return { native_program_target_, program_device_ };
         }
+        bool reuse_shared_target(const GlesRenderer& renderer,
+            const std::shared_ptr<HostSurface>& surface, bool inverted_vertical,
+            bool stencil) override
+        {
+            std::lock_guard lock { mutex_ };
+            const auto found = targets_.find(surface->key());
+            if (found == targets_.end())
+                return false;
+            const auto& target = found->second;
+            // Replacing a depth/stencil attachment also recreates the color
+            // attachment. A flipped image requires a fresh transfer.
+            return target.shared_target && target.stencil == stencil &&
+                   target.inverted_vertical == inverted_vertical &&
+                   target.shared_target->input().reusable_by(
+                       renderer, *surface, gles_executing_work_sequence());
+        }
         bool draw_shared_target(const DisplayFrame& frame,
             GlesRenderTargetKey key, const GlesProgramDraw& draw,
             std::uint32_t mode, const GlesRasterState& state,
@@ -464,12 +480,20 @@ namespace {
             if (frame.pixels.empty() && !input && !targets_.contains(key))
                 return false;
             auto& target = targets_[key];
-            target.inverted_vertical = state.render_target_inverted_vertical;
-            target.last_used = ++use_sequence_;
             const bool replaced = target.width != frame.width ||
                                   target.height != frame.height ||
                                   target.stencil != draw.stencil_attachment;
             const bool captured = static_cast<bool>(input);
+            // An empty continuation relies on the existing color storage.
+            if (replaced && !captured && frame.pixels.empty())
+                return false;
+            if (target.shared_target) {
+                target.shared_target->input().invalidate_publication();
+                if (!input && frame.pixels.empty())
+                    target.shared_target->acquire();
+            }
+            target.inverted_vertical = state.render_target_inverted_vertical;
+            target.last_used = ++use_sequence_;
             if (replaced) {
                 destroy(target);
                 target = { };
@@ -522,6 +546,9 @@ namespace {
                     GL_TEXTURE_2D, target.color, 0);
             };
             if (input) {
+                // Construction may throw. Never leave the previous import
+                // installed as the result of this capture.
+                target.shared_target.reset();
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, target.color);
 #if defined(__ANDROID__)
@@ -531,7 +558,6 @@ namespace {
 #elif defined(__linux__)
                 // EXT_memory_object textures have immutable storage. A new
                 // owned allocation requires a new texture, even at equal size.
-                target.shared_target.reset();
                 replace_color();
                 target.shared_target = std::make_unique<EglFdProgramTarget>(
                     target.color, std::move(input));
@@ -759,6 +785,24 @@ namespace {
             trim_caches();
             return true;
         }
+        void discard_target(GlesRenderTargetKey key) override
+        {
+            std::lock_guard lock { mutex_ };
+            const auto found = targets_.find(key);
+            if (found == targets_.end())
+                return;
+            auto& target = found->second;
+            // Even when EGL cannot be bound, forbid reuse and force a
+            // complete rebuild when this context becomes available again.
+            if (target.shared_target)
+                target.shared_target->input().invalidate_publication();
+            target.width = target.height = 0;
+            Binding binding { *this };
+            if (binding) {
+                destroy(target);
+                targets_.erase(found);
+            }
+        }
         bool readback(DisplayFrame& frame, GlesRenderTargetKey key) override
         {
             std::lock_guard lock { mutex_ };
@@ -766,14 +810,18 @@ namespace {
             if (!binding)
                 return false;
             const auto found = targets_.find(key);
-            if (found == targets_.end())
+            if (found == targets_.end() || !found->second.width)
                 return false;
             draws_since_flush_ = 0;
             const auto& target = found->second;
             frame.width = target.width;
             frame.height = target.height;
-            if (target.shared_target)
-                return target.shared_target->publish(frame);
+            if (target.shared_target) {
+                if (!target.shared_target->publish(frame))
+                    return false;
+                target.shared_target->input().published();
+                return true;
+            }
             frame.pixels.resize(
                 static_cast<std::size_t>(frame.width) * frame.height);
             glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);

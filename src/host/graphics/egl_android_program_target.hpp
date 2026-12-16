@@ -19,6 +19,8 @@ public:
         std::shared_ptr<void> display_owner,
         std::shared_ptr<GlesProgramTarget> input);
     ~EglAndroidProgramTarget() override;
+    GlesProgramTarget& input() const override { return *input_; }
+    void acquire() override;
     EglAndroidProgramTarget(const EglAndroidProgramTarget&) = delete;
     EglAndroidProgramTarget& operator=(const EglAndroidProgramTarget&) = delete;
     [[nodiscard]] bool publish(DisplayFrame& frame) override;
@@ -28,5 +30,6 @@ private:
     class Image;
     std::shared_ptr<Image> image_;
     std::shared_ptr<GlesProgramTarget> input_;
+    bool acquire_failed_ { };
 };
 }

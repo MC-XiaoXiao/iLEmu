@@ -9,7 +9,8 @@ inline void encode_program_transfer(VkCommandBuffer command, VkImage canonical,
     std::uint32_t external_family, bool imported_allocation,
     bool inverted_vertical, bool publishing)
 {
-    VkImageMemoryBarrier barrier { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    VkImageMemoryBarrier barrier { };
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrier.oldLayout =
         publishing ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = publishing ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL

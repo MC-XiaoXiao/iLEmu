@@ -106,6 +106,73 @@ struct Client {
     }
 };
 
+void check_argument_guard(Output& output, bool thumb)
+{
+    Client client(output);
+    auto& registry = client.registry;
+    auto& memory = *client.memory;
+    auto& cpu = client.cpus.cpu(0);
+    const auto foreign = registry.persistent_trampoline_cursor_;
+    const std::vector<std::byte> sentinel(page, std::byte { 0xa5 });
+    assert(memory.map(foreign, page, MemoryPermission::Read));
+    assert(memory.copy_in(foreign, sentinel));
+    // Synthetic push/frame/scratch prologues supported by the ARM and
+    // Thumb guard encoders. The Thumb conditional branch is relocated.
+    constexpr std::array<std::uint32_t, 3> arm { 0xe92d4080, 0xe1a0700d, 0xe1a0c000 };
+    constexpr std::array<std::uint16_t, 5> thumb_code {
+        0xb580, 0x466f, 0x1a43, 0xd046, 0x4684 };
+    const std::span<const std::byte> code = thumb
+        ? std::as_bytes(std::span { thumb_code }).first(10)
+        : std::as_bytes(std::span { arm }).first(12);
+    assert(memory.map(preferred, page, MemoryPermission::Read | MemoryPermission::Execute));
+    assert(memory.copy_in(preferred, code));
+    FirmwareRoutine routine { code.size(), {} };
+    const auto digest = sha256(code);
+    std::memcpy(routine.digest.data(), digest.digest.data(), routine.digest.size());
+    registry.register_function("/fixture", "_guard", [&](UserlandHleCall& call) {
+        assert(call.guard_unsigned_argument(2, 4, 64, routine));
+        call.resume_original_persistently();
+    }, UserlandHleRegistry::SymbolLookup::Image,
+        UserlandHleRegistry::EntryPatch::InstructionFetch);
+    const auto id = registry.registrations_.back().id;
+    const auto width = thumb ? 2U : 4U;
+    registry.installed_calls_.emplace(preferred, UserlandHleRegistry::InstalledCall {
+        id, "_guard", thumb, { code.begin(), code.begin() + width } });
+    const auto svc = thumb ? userland_hle_thumb_svc : userland_hle_svc_namespace | id;
+    const auto base = foreign + page;
+    for (const auto pc : { preferred, base + 16U }) {
+        cpu.registers()[15] = pc + width;
+        assert(registry.dispatch(cpu, 1, svc));
+        const auto resumed = registry.persistent_trampolines_.at(preferred);
+        assert(cpu.registers()[15] == resumed && resumed == base + 20U);
+        assert(bool(cpu.cpsr() & (1U << 5U)) == thumb);
+        assert(registry.owns_trampoline(resumed));
+        assert(!memory.accessible(resumed, width, MemoryPermission::Write));
+        assert(registry.installed_calls_.at(pc).original.size() == code.size());
+        assert(routine.matches(memory, preferred));
+        // Decode the entry overlay's MOVW/MOVT pair. The actual jump
+        // must skip the foreign page too, including Thumb's state bit.
+        const auto immediate = [&](std::uint32_t offset) {
+            const auto op = memory.read32(preferred + offset, MemoryPermission::Execute).value();
+            if (thumb)
+                return ((op & 15U) << 12) | ((op & 0x400U) << 1) |
+                       ((op >> 20) & 0x700U) | ((op >> 16) & 0xffU);
+            return ((op >> 4) & 0xf000U) | (op & 0xfffU);
+        };
+        assert((immediate(0) | (immediate(4) << 16)) == (base | unsigned(thumb)));
+        if (thumb) {
+            assert(memory.read32(resumed) == 0x466fb580U);
+            assert(memory.read16(resumed + 6) == 0xd005U);
+            assert(memory.read32(resumed + 16) == (preferred + 10U + 1U));
+        } else {
+            assert(routine.matches(memory, resumed));
+            assert(memory.read32(resumed + 16) == preferred + 12U);
+        }
+    }
+    assert(memory.read_bytes(foreign, page) == sentinel);
+    assert(!memory.accessible(foreign, page, MemoryPermission::Execute));
+}
+
 void check_fork_ordinals(Output& output, std::uint32_t entry)
 {
     auto cache = fixture(entry);
@@ -228,6 +295,8 @@ int main()
     std::ostringstream trace;
     Output output(trace);
     constexpr auto entry = page / 4;
+    check_argument_guard(output, false);
+    check_argument_guard(output, true);
     check_fork_ordinals(output, entry);
     check_remap(output, entry);
     check_parse_retry(output, entry);

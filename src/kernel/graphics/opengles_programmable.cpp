@@ -405,6 +405,13 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
             std::move(symbol), std::move(handler));
     };
 
+    const auto context_state = [&registry](std::string symbol,
+                                   UserlandHleRegistry::Handler handler) {
+        registry.register_state_function(std::string { opengles_image },
+            std::move(symbol), std::move(handler),
+            UserlandHleRegistry::StateAbi::ContextFirst);
+    };
+
     add("_glCreateShader", [this](UserlandHleCall& call) {
         const auto type = call.argument(0);
         if (type != gles_abi::vertex_shader &&
@@ -476,7 +483,7 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         shader->source = std::move(source);
         shader->compiled = false;
     });
-    add("_glDepthFunc", [this](UserlandHleCall& call) {
+    context_state("_glDepthFunc", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         const auto function = call.argument(0);
         if (!context)
@@ -486,7 +493,7 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         else
             context->depth_function = function;
     });
-    add("_glClearDepthf", [this](UserlandHleCall& call) {
+    context_state("_glClearDepthf", [this](UserlandHleCall& call) {
         auto* context = current_context(call);
         if (!context)
             set_gl_error(call, gles_abi::invalid_operation);
@@ -635,10 +642,10 @@ void OpenGlesHle::register_programmable_gles(UserlandHleRegistry& registry)
         }
         context->current_generic_attributes[index] = value;
     };
-    add("_glVertexAttrib1f", [set_current_attribute](UserlandHleCall& call) {
+    context_state("_glVertexAttrib1f", [set_current_attribute](UserlandHleCall& call) {
         set_current_attribute(call, 1U, false);
     });
-    add("_glVertexAttrib2f", [set_current_attribute](UserlandHleCall& call) {
+    context_state("_glVertexAttrib2f", [set_current_attribute](UserlandHleCall& call) {
         set_current_attribute(call, 2U, false);
     });
     add("_glVertexAttrib3f", [set_current_attribute](UserlandHleCall& call) {

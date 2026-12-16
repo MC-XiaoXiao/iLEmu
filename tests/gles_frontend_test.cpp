@@ -6,10 +6,16 @@
 #include "graphics/gles_renderer_owner.hpp"
 #include "graphics/surface_store.hpp"
 
+#include "../src/execution/native_a32/protocol.h"
+#include "../src/kernel/graphics/opengles_dispatch_hle.hpp"
+
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cassert>
+#include <cstring>
 #include <iostream>
+#include <thread>
 
 using namespace ilemu;
 
@@ -47,7 +53,7 @@ static void check_lazy_surface()
     assert(zeros.map_cpu(false).frame().pixels == initial.frame.pixels);
 }
 
-struct PacketRenderer final : GlesProgramRenderer {
+struct PacketRenderer : GlesProgramRenderer {
     std::optional<Limits> limits() override { return {}; }
     LinkResult link(std::uint32_t, std::string_view, std::string_view,
         const std::map<std::string, std::uint32_t, std::less<>>&) override { return {}; }
@@ -56,6 +62,7 @@ struct PacketRenderer final : GlesProgramRenderer {
     std::optional<std::array<std::int32_t, 3>> precision(
         std::uint32_t, std::uint32_t) override { return {}; }
     bool readback(DisplayFrame&, GlesRenderTargetKey) override { return false; }
+    void discard_target(GlesRenderTargetKey) override { }
     std::string_view name() const override { return "packet test"; }
     bool draw(const DisplayFrame&, GlesRenderTargetKey, const GlesProgramDraw& draw,
         std::uint32_t, const GlesRasterState&) override
@@ -71,25 +78,27 @@ struct PacketRenderer final : GlesProgramRenderer {
     static inline const std::byte* client;
 };
 
+static void wait_for_work(const std::shared_ptr<GlesWorkResult>& ticket)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    assert(ticket);
+    while (!ticket->ready()) {
+        const auto generation = gles_completion_generation();
+        assert(std::chrono::steady_clock::now() < deadline);
+        if (!ticket->ready())
+            wait_gles_host_activity(generation, std::chrono::milliseconds(10));
+    }
+    assert(ticket->succeeded());
+}
+
 static void check_packet()
 {
     configure_gles_program_renderer_factory([](std::string*) -> std::unique_ptr<GlesProgramRenderer> {
         return std::make_unique<PacketRenderer>();
     });
-    const auto wait = [](const std::shared_ptr<GlesWorkResult>& ticket) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        assert(ticket);
-        while (!ticket->ready()) {
-            const auto generation = gles_completion_generation();
-            assert(std::chrono::steady_clock::now() < deadline);
-            if (!ticket->ready())
-                wait_gles_host_activity(generation, std::chrono::milliseconds(10));
-        }
-        assert(ticket->succeeded());
-    };
     std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> init;
     auto worker = GlesProgramWorker::begin_create(init);
-    wait(init->completion);
+    wait_for_work(init->completion);
     worker->complete_initialization(std::move(init->value));
     GlesProgramState programs;
     const auto name = programs.create_program();
@@ -125,7 +134,7 @@ static void check_packet()
     assert(programs.set_uniform(name, 0, 3) && original == program.uniforms);
     assert(programs.set_uniform(name, 0, 4) && original != program.uniforms);
     assert(program.samplers[4] && !program.samplers[3]);
-    wait(worker->enqueue_draw(packet));
+    wait_for_work(worker->enqueue_draw(packet));
     program.active_uniforms = { { "array[0]", 0x8b5e, 2 } };
     program.refresh_samplers();
     assert(program.samplers.all());
@@ -138,15 +147,40 @@ static void check_packet()
     configure_gles_program_renderer_factory(nullptr);
 }
 
+struct Imported final : GlesProgramTarget {
+    Imported(std::shared_ptr<GlesRenderer> renderer, std::shared_ptr<HostSurface> surface)
+        : GlesProgramTarget(std::move(renderer), std::move(surface)) { }
+    Api api() const override { return Api::ExternalMemoryFd; }
+};
+
 // Exercise the actual HLE suspension and commit protocol without requiring a GPU.
 struct CopyRenderer final : GlesRenderer {
-    unsigned copies {}, readbacks {};
+    unsigned copies {}, readbacks {}, flushes {}, finishes {}, exports {};
+    std::map<HostSurfaceKey, std::vector<std::uint32_t>> colors;
+    GlesProgramTarget::Api program_target_api() const override
+    {
+        return GlesProgramTarget::Api::ExternalMemoryFd;
+    }
+    std::shared_ptr<GlesProgramTarget> capture_program_target(
+        std::shared_ptr<HostSurface> surface, bool) override
+    {
+        ++exports;
+        return std::make_shared<Imported>(shared_from_this(), std::move(surface));
+    }
+    FlushStatus status { FlushStatus::Unknown };
+    mutable std::map<HostSurfaceKey, HostNativeImage> images;
     bool fail {};
     struct Encoder final : CommandEncoder {
         CopyRenderer& renderer;
         explicit Encoder(CopyRenderer& owner) : renderer(owner) { }
-        bool fill(const std::shared_ptr<HostSurface>&, HostRectangle,
-            std::uint32_t, HostCompositeMode, std::uint8_t) override { return false; }
+        bool fill(const std::shared_ptr<HostSurface>& target, HostRectangle area,
+            std::uint32_t color, HostCompositeMode, std::uint8_t) override
+        {
+            assert(area == (HostRectangle { 0, 0, 2, 2 }));
+            renderer.colors[target->key()].assign(4, color);
+            (void)target->mark_gpu_write();
+            return true;
+        }
         bool copy(const std::shared_ptr<HostSurface>& from,
             const std::shared_ptr<HostSurface>& to, HostRectangle src, HostRectangle dst,
             HostCompositeMode mode, std::uint8_t alpha, HostFilter filter,
@@ -167,7 +201,9 @@ struct CopyRenderer final : GlesRenderer {
     };
     HostNativeImage native_image(const HostSurface& source) const override
     {
-        HostNativeImage image {};
+        auto& image = images[source.key()];
+        if (!image.incarnation)
+            image.incarnation = image.revision = image.submitted = 1;
         image.api = HostNativeImage::Api::Vulkan;
         image.generation = source.gpu_generation();
         return image;
@@ -178,15 +214,24 @@ struct CopyRenderer final : GlesRenderer {
     }
     bool draw(DisplayFrame&, GlesRenderTargetKey, std::span<const GlesRasterVertex>,
         std::uint32_t, const GlesRasterState&) override { return false; }
-    bool flush(GlesRenderTargetKey) override { return true; }
-    bool finish(GlesRenderTargetKey) override { return true; }
-    bool synchronize(DisplayFrame& frame, GlesRenderTargetKey,
+    FlushStatus try_flush_status() const override { return status; }
+    bool flush(GlesRenderTargetKey) override
+    {
+        ++flushes;
+        status = FlushStatus::Clean;
+        return true;
+    }
+    bool finish(GlesRenderTargetKey) override { ++finishes; return true; }
+    bool synchronize(DisplayFrame& frame, GlesRenderTargetKey key,
         std::optional<HostRectangle>*, ReadbackStamp* stamp) override
     {
         ++readbacks;
-        assert(stamp);
-        *stamp = { 1, 1, 1 };
-        frame.pixels.assign(4, 42);
+        if (stamp)
+            *stamp = { 1, 1, 1 };
+        if (const auto found = colors.find(key); found != colors.end())
+            frame.pixels = found->second;
+        else
+            frame.pixels.assign(4, 42);
         return true;
     }
     void invalidate(GlesRenderTargetKey) override { }
@@ -263,7 +308,7 @@ static void check_target_clone(OpenGlesHle& hle, UserlandHleRegistry& registry,
             }
         });
         assert(renderer->copies == copies + 1);
-        const auto error = std::exchange(hle.threads_[0].gl_error, gles_abi::no_error);
+        const auto error = std::exchange(context.gl_error, gles_abi::no_error);
         if (attempt == Case::GpuWrite || attempt == Case::CpuWrite) {
             assert(!resumed && image.host_surface == source && image.revision == before);
             assert(error == gles_abi::invalid_operation);
@@ -290,7 +335,7 @@ static void check_target_clone(OpenGlesHle& hle, UserlandHleRegistry& registry,
                 registry.invoke(mip, *entry);
                 assert(mip.has_pending_completion() == (symbol == "_glGenerateMipmap"));
                 drain(mip, [] {});
-                assert(hle.threads_[0].gl_error == gles_abi::no_error);
+                assert(context.gl_error == gles_abi::no_error);
                 assert(renderer->readbacks == readbacks + 1);
                 assert(image.host_generation == image.argb_generation && image.pixels()[0] == 42);
                 const auto& level = hle.resources_.texture(name)->levels.at(1);
@@ -299,6 +344,645 @@ static void check_target_clone(OpenGlesHle& hle, UserlandHleRegistry& registry,
             context.bound_framebuffer = 7;
         }
     }
+}
+
+static void check_residency()
+{
+    const auto renderer = std::make_shared<CopyRenderer>();
+    const HostSurfaceDescriptor descriptor { 2, 2, 8, surface_pixel_format_bgra };
+    auto a = renderer->create_surface({ 1, 1 }, descriptor);
+    auto b = renderer->create_surface({ 1, 2 }, descriptor);
+    Imported first(renderer, a), second(renderer, b);
+    const auto reusable = [&](const Imported& image) {
+        return image.reusable_by(*renderer, *image.surface(), 0);
+    };
+    assert(!reusable(first));
+    (void)a->mark_gpu_write();
+    first.published();
+    (void)b->mark_gpu_write();
+    second.published();
+    assert(reusable(first) && reusable(second));
+    assert(!first.reusable_by(*renderer, *b, 0));
+    assert(!first.reusable_by(CopyRenderer {}, *a, 0));
+    assert(!first.reusable_by(*renderer, *renderer->create_surface(a->key(), descriptor), 0));
+
+    // Sampling in the FIFO does not dirty the image. Recording another
+    // native write invalidates it even before publication to HostSurface.
+    GlesWorkResult read;
+    read.assign_sequence(1);
+    a->record_read(read.completion());
+    read.publish(true);
+    assert(reusable(first));
+    auto& native = renderer->images[a->key()];
+    ++native.revision;
+    assert(!reusable(first) && reusable(second));
+    first.published();
+    assert(!reusable(first));
+    native.submitted = native.revision;
+    (void)a->mark_gpu_write();
+    first.published();
+    assert(reusable(first));
+    ++native.incarnation;
+    assert(!reusable(first));
+    first.published();
+    assert(reusable(first));
+    first.invalidate_publication();
+    assert(!reusable(first));
+
+    // A host readback commits CPU visibility only to its captured generation.
+    DisplayFrame frame;
+    assert(renderer->read_surface(*b, frame) && frame.pixels[0] == 42);
+    assert(!reusable(second));
+    (void)b->mark_gpu_write();
+    second.published();
+    assert(reusable(second));
+    b->replace_cpu(std::array { 1U, 2U, 3U, 4U });
+    assert(!reusable(second));
+    (void)b->mark_gpu_write();
+    second.published();
+    GlesWorkResult pending;
+    pending.assign_sequence(3);
+    std::shared_ptr<const GlesWorkCompletion> previous;
+    assert(b->begin_write(pending.completion(), previous));
+    assert(!reusable(second) && second.reusable_by(*renderer, *b, 2));
+    pending.publish(false);
+    assert(!reusable(second));
+}
+
+// Exercise capture, draw and publication through the real worker FIFO.
+static void check_shared_draws()
+{
+    struct SharedRenderer final : PacketRenderer {
+        std::map<HostSurfaceKey, std::shared_ptr<GlesProgramTarget>> images;
+        std::map<HostSurfaceKey, bool> stencils;
+        GlesProgramTarget::Api program_target_api() const override
+        {
+            return GlesProgramTarget::Api::ExternalMemoryFd;
+        }
+        bool reuse_shared_target(const GlesRenderer& renderer,
+            const std::shared_ptr<HostSurface>& surface, bool, bool stencil) override
+        {
+            const auto found = images.find(surface->key());
+            return found != images.end() && stencils.at(surface->key()) == stencil &&
+                   found->second->reusable_by(
+                renderer, *surface, gles_executing_work_sequence());
+        }
+        bool draw_shared_target(const DisplayFrame&, HostSurfaceKey key,
+            const GlesProgramDraw& draw, std::uint32_t, const GlesRasterState&,
+            std::shared_ptr<GlesProgramTarget> input) override
+        {
+            stencils[key] = draw.stencil_attachment;
+            images[key] = std::move(input);
+            return true;
+        }
+        bool draw(const DisplayFrame& frame, HostSurfaceKey key,
+            const GlesProgramDraw& draw, std::uint32_t, const GlesRasterState&) override
+        {
+            assert(stencils.at(key) == draw.stencil_attachment);
+            assert(frame.pixels.empty());
+            images.at(key)->invalidate_publication();
+            return true;
+        }
+        bool readback(DisplayFrame& frame, HostSurfaceKey key) override
+        {
+            auto& input = *images.at(key);
+            frame.host_surface = input.surface();
+            (void)frame.host_surface->mark_gpu_write();
+            input.published();
+            return true;
+        }
+    };
+    configure_gles_program_renderer_factory([](std::string*) -> std::unique_ptr<GlesProgramRenderer> {
+        return std::make_unique<SharedRenderer>();
+    });
+    auto renderer = std::make_shared<CopyRenderer>();
+    std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> init;
+    auto worker = GlesProgramWorker::begin_create(init);
+    wait_for_work(init->completion);
+    worker->complete_initialization(std::move(init->value));
+    assert(worker->shares_target_with(*renderer));
+    GlesProgramState::Program program;
+    GlesResourceStore resources;
+    SurfaceStore surfaces;
+    const auto run = [&](const std::shared_ptr<HostSurface>& surface, bool stencil = false) {
+        std::size_t bytes {};
+        GlesProgramDraw draw;
+        draw.stencil_attachment = stencil;
+        draw.state = &program;
+        const auto key = surface->key();
+        DisplayFrame frame;
+        frame.width = frame.height = 2;
+        auto packet = worker->prepare_draw(frame, key, std::move(draw), 0,
+            {}, 0, bytes, true, true, surfaces);
+        assert(packet && !worker->inputs_ready(packet));
+        wait_for_work(worker->enqueue_input_readback(packet, renderer, surface));
+        worker->complete_inputs(packet, resources);
+        wait_for_work(worker->enqueue_draw(packet));
+        wait_for_work(worker->enqueue_readback(key, 0, renderer, surface, {}));
+    };
+    const HostSurfaceDescriptor descriptor { 2, 2, 8, surface_pixel_format_bgra };
+    auto a = renderer->create_surface({ 1, 1 }, descriptor);
+    auto b = renderer->create_surface({ 1, 2 }, descriptor);
+    run(a);
+    run(b);
+    run(a);
+    run(b);
+    assert(renderer->exports == 2 && !renderer->readbacks);
+    DisplayFrame frame;
+    assert(renderer->read_surface(*a, frame));
+    run(a);
+    run(b);
+    assert(renderer->exports == 3 && renderer->readbacks == 1);
+    b->replace_cpu(std::array { 1U, 2U, 3U, 4U });
+    run(b);
+    assert(renderer->exports == 4);
+    run(b, true);
+    run(b, true);
+    assert(renderer->exports == 5);
+    run(b, false);
+    assert(renderer->exports == 6);
+    worker.reset();
+    shutdown_gles_program_worker();
+    configure_gles_program_renderer_factory(nullptr);
+}
+
+static void check_context_dispatch(OpenGlesHle& hle, UserlandHleRegistry& registry,
+    Cpu& cpu, AddressSpace& memory, Output& output, std::uint32_t scratch)
+{
+    namespace gl = gles_abi;
+    using Batch = execution::RegisterCallBatch;
+    using Status = GlesRenderer::FlushStatus;
+    const auto renderer = std::static_pointer_cast<CopyRenderer>(hle.renderer_);
+    auto& dispatch = *hle.dispatch_hle_;
+    dispatch.profile_ = EaglContextFirstArm32Profile { 256 };
+    dispatch.dispatch_.push_back(1);
+    constexpr auto a = 0x1000U, b = 0x2000U;
+    dispatch.contexts_[a].host_context = 1;
+    dispatch.contexts_[b].host_context = 2;
+    auto& first = hle.contexts_.at(1);
+    auto& second = hle.contexts_.at(2);
+    first.read_framebuffer = first.bound_framebuffer;
+    second.bound_framebuffer = second.read_framebuffer = 0;
+    hle.threads_[0].context = 2; // Deliberately different from the first alias.
+    UserlandHleCall setup(registry, cpu, memory, output, 1, "setup");
+    // Neither an existing read-only mapping nor a replacement of a
+    // partially used RX page belongs to the trampoline allocator.
+    constexpr auto page = AddressSpace::page_size;
+    constexpr auto sentinel = 0xaabbccddU;
+    const auto foreign = [&](std::uint32_t address) {
+        assert(memory.map_anonymous(address, page,
+            MemoryPermission::Read | MemoryPermission::Write,
+            AddressSpace::AnonymousMappingMode::Exclusive));
+        assert(memory.write32(address, sentinel) && memory.write32(address + 4, sentinel));
+        assert(memory.protect(address, page, MemoryPermission::Read));
+    };
+    const auto start = registry.persistent_trampoline_cursor_;
+    foreign(start);
+    auto observer = memory.observe_mapping(start, page);
+    const std::array code { std::byte { 0 } };
+    assert(observer.valid() && !memory.write_code_page(start, code, observer));
+    const auto original = setup.callable_handler("/OpenGLES.framework/OpenGLES", "_glEnable", 1);
+    assert(original && *original == start + page && memory.read32(start) == sentinel);
+    assert(memory.unmap(*original, page));
+    foreign(*original);
+    std::map<std::string_view, std::uint32_t> aliases;
+    for (const auto* name : { "_glEnable", "_glDisable", "_glFrontFace", "_glDepthMask",
+             "_glTranslatef", "_glLoadIdentity", "_glLineWidth", "_glGetError", "_glIsEnabled",
+             "_glVertexAttrib2f", "_glDepthFunc",
+             "_glClearColor", "_glClear", "_glDrawArrays", "_glDeleteTextures", "_glBindTexture",
+             "_glTexParameteri", "_glFlush", "_glFinish", "_glReadPixels" }) {
+        const auto address = setup.callable_handler("/OpenGLES.framework/OpenGLES", name, 1);
+        assert(address && memory.accessible(*address, 4, MemoryPermission::Execute));
+        assert(!memory.accessible(*address, 4, MemoryPermission::Write));
+        aliases.emplace(name, *address);
+    }
+    assert(aliases.at("_glEnable") == start + 2 * page);
+    assert(memory.read32(*original) == sentinel && memory.read32(*original + 4) == sentinel);
+    assert(!memory.accessible(start, 4, MemoryPermission::Execute));
+    Batch* batch = nullptr;
+    const auto trap = [&](std::string_view name, unsigned handle,
+                          std::array<unsigned, 3> arguments = {}) {
+        const auto address = aliases.at(name);
+        cpu.registers()[0] = handle;
+        std::copy(arguments.begin(), arguments.end(), cpu.registers().begin() + 1);
+        cpu.registers()[13] = scratch;
+        cpu.registers()[14] = scratch + 128;
+        cpu.registers()[15] = address + 4;
+        const auto opcode = memory.read32(address, MemoryPermission::Execute);
+        assert(opcode && registry.dispatch(cpu, 1, *opcode & 0xffffffU, &batch));
+        return cpu.registers()[0];
+    };
+    const auto resume = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (registry.pending_call(0)) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            if (registry.pending_call_ready(0))
+                (void)registry.complete_pending_call(cpu, 1);
+            else
+                wait_gles_host_activity(gles_completion_generation(), std::chrono::milliseconds(2));
+        }
+    };
+    // A still-observed legacy queue excludes even validated GLI entries.
+    auto& guest = *hle.guest_;
+    guest.mapping = memory.observe_mapping(guest.data, AddressSpace::page_size);
+    trap("_glEnable", a, { gl::blend });
+    assert(!batch);
+    guest.disarm(memory);
+    assert(!guest.mapping.valid());
+    trap("_glEnable", a, { gl::blend });
+    trap("_glDisable", a, { gl::blend });
+    trap("_glDepthMask", a, { 1 });
+    trap("_glLoadIdentity", a);
+    trap("_glTranslatef", a);
+    trap("_glFrontFace", a, { gl::clockwise });
+    trap("_glLineWidth", a, { std::bit_cast<unsigned>(1.0F) });
+    assert(batch && batch->required_r0 == a);
+    unsigned count = 0;
+    const auto record = [&](std::string_view name, unsigned handle,
+                            std::array<unsigned, 3> arguments = {}) {
+        std::array<std::uint32_t, 2 * Batch::capacity> wire {};
+        static_assert(sizeof(wire) == sizeof(batch->entries));
+        std::memcpy(wire.data(), batch->entries.data(), sizeof(wire));
+        ilemu_a32_require_r0(wire.data(), *batch->required_r0);
+        const auto pc = aliases.at(name);
+        const auto opcode = *memory.read32(pc, MemoryPermission::Execute);
+        for (unsigned i = 0; i < Batch::capacity; ++i) {
+            if (!ilemu_a32_register_match(wire.data(), i, pc, opcode, handle))
+                continue;
+            assert(wire[2 * i] != pc); // Old helpers cannot bypass the guard.
+            assert(!ilemu_a32_register_match(wire.data(), i, pc, opcode ^ 1U, handle));
+            batch->calls[count++] = { i, { handle, arguments[0], arguments[1], arguments[2] } };
+            return true;
+        }
+        return false;
+    };
+    const auto drain = [&] {
+        const auto registers = cpu.registers();
+        registry.replay_register_calls(cpu, 1, std::exchange(count, 0U));
+        assert(cpu.registers() == registers);
+    };
+    assert(record("_glEnable", a, { gl::blend }));
+    assert(record("_glDisable", a, { gl::blend }));
+    assert(record("_glEnable", a, { gl::blend }));
+    assert(record("_glTranslatef", a, { std::bit_cast<unsigned>(1.0F),
+        std::bit_cast<unsigned>(2.0F), std::bit_cast<unsigned>(3.0F) }));
+    assert(!record("_glEnable", b, { gl::blend }));
+    drain();
+    assert(first.modelview_matrix.values()[14] == 3.0F);
+    assert(first.enabled_capabilities.contains(gl::blend));
+    trap("_glDisable", b, { gl::blend });
+    trap("_glVertexAttrib2f", b);
+    trap("_glDepthFunc", b, { 0x0201U });
+    assert(batch && batch->required_r0 == b);
+    assert(record("_glEnable", b, { gl::blend }));
+    assert(record("_glVertexAttrib2f", b, { 1, std::bit_cast<unsigned>(2.0F),
+        std::bit_cast<unsigned>(3.0F) }));
+    assert(record("_glDepthFunc", b, { 0x0203U }));
+    assert(!record("_glDisable", a, { gl::blend }));
+    drain();
+    assert(second.current_generic_attributes[1][1] == 3.0F);
+    assert(second.depth_function == 0x0203U);
+    assert(trap("_glIsEnabled", b, { gl::blend }) == 1);
+    trap("_glDisable", a, { gl::blend });
+    assert(second.enabled_capabilities.contains(gl::blend));
+    assert(!first.enabled_capabilities.contains(gl::blend));
+
+    // Four-argument setters need the caller's stack. Resource mutation,
+    // queries, draws, readback and explicit synchronization always trap.
+    for (const auto* name : { "_glClearColor", "_glBindTexture", "_glTexParameteri",
+             "_glDeleteTextures", "_glDrawArrays", "_glReadPixels", "_glFinish",
+             "_glFlush", "_glGetError", "_glIsEnabled" }) {
+        assert(record("_glDepthMask", a, { 0 }));
+        assert(!record(name, a));
+        drain();
+        assert(!first.depth_mask);
+        if (std::string_view(name) == "_glDrawArrays")
+            trap(name, a, { gl::triangles, 0, 0 });
+        else if (std::string_view(name) == "_glDeleteTextures")
+            trap(name, a);
+        else if (std::string_view(name) == "_glClearColor") {
+            assert(memory.write32(scratch, std::bit_cast<unsigned>(1.0F)));
+            trap(name, a);
+        } else if (std::string_view(name) == "_glBindTexture")
+            trap(name, a, { gl::texture_2d, 0 });
+        else if (std::string_view(name) == "_glTexParameteri")
+            trap(name, a, { gl::texture_2d, gl::texture_min_filter, gl::nearest });
+        assert(!record(name, a));
+        first.depth_mask = true;
+    }
+    assert(trap("_glGetError", a) == gl::no_error);
+    assert(record("_glFrontFace", a, { 0 }));
+    assert(record("_glLineWidth", a, { 0 })); // Preserve the first pending error.
+    assert(record("_glDepthMask", a, { 0 }));
+    drain();
+    assert(trap("_glGetError", b) == gl::no_error);
+    trap("_glLineWidth", b, { 0 });
+    assert(trap("_glGetError", a) == gl::invalid_enum);
+    assert(trap("_glGetError", b) == gl::invalid_value);
+    trap("_glFrontFace", 0, { 0 });
+    assert(trap("_glGetError", b) == gl::no_error);
+    assert(trap("_glGetError", 0) == gl::invalid_operation);
+    assert(trap("_glGetError", a) == gl::no_error && !first.depth_mask);
+    assert(trap("_glGetError", 0) == gl::no_error && !batch);
+
+    performance_counters().reset(true);
+    renderer->status = Status::Unknown;
+    trap("_glFlush", a);
+    assert(registry.pending_call(0));
+    resume();
+    assert(renderer->flushes == 1);
+    const auto wait_idle = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!GlesCopyAssist::flush_redundant(*renderer)) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+    };
+    wait_idle();
+    trap("_glFlush", a);
+    assert(!registry.pending_call(0) && renderer->flushes == 1);
+    renderer->status = Status::Covered;
+    trap("_glFlush", a);
+    assert(!registry.pending_call(0) && renderer->flushes == 1);
+    trap("_glFinish", a);
+    assert(registry.pending_call(0));
+    resume();
+    assert(renderer->finishes == 1);
+    const auto before = renderer->readbacks;
+    const std::array extra { 1U, gl::bgra_apple, gl::unsigned_byte, scratch + 256 };
+    assert(memory.copy_in(scratch, std::as_bytes(std::span { extra })));
+    trap("_glReadPixels", a, { 0, 0, 1 });
+    assert(registry.pending_call(0));
+    resume();
+    assert(renderer->readbacks == before + 1 && memory.read32(scratch + 256) == 42);
+    assert(trap("_glGetError", a) == gl::no_error);
+    const auto stats = performance_counters().snapshot();
+    assert(stats.gles_sync[static_cast<unsigned>(PerfGlesSync::CoveredElided)] == 1);
+    assert(stats.gles_sync[static_cast<unsigned>(PerfGlesSync::CleanElided)] >= 1);
+    performance_counters().reset(false);
+
+    // Queued work invalidates any earlier proof, even if a different FBO
+    // is current and the backend still reports a covered stream.
+    std::atomic_bool release {};
+    const auto work = enqueue_gles_host_work(0, [&](DisplayFrame&) {
+        release.wait(false);
+        return true;
+    });
+    assert(work);
+    trap("_glFlush", b);
+    assert(registry.pending_call(0));
+    release.store(true);
+    release.notify_all();
+    resume();
+    assert(work->succeeded() && renderer->flushes == 2);
+
+    auto binding = OpenGlesHle::RenderTargetBinding {};
+    binding.key = { 1, 2 };
+    binding.framebuffer_texture = first.framebuffers.at(first.bound_framebuffer).color_texture;
+    binding.backing_identifier = 17;
+    hle.pending_program_target_ = OpenGlesHle::PendingProgramTarget { binding, {} };
+    assert(!hle.program_draw_needs_flush(binding, {}));
+    binding.stencil_attachment = true;
+    assert(hle.program_draw_needs_flush(binding, {}));
+    hle.pending_program_target_->binding = binding;
+    assert(!hle.program_draw_needs_flush(binding, {}));
+    binding.stencil_attachment = false;
+    assert(hle.program_draw_needs_flush(binding, {}));
+    hle.pending_program_target_->binding = binding;
+    assert(hle.program_draw_needs_flush(binding, std::array { binding.framebuffer_texture }));
+    const auto alias = hle.resources_.generate_texture();
+    hle.resources_.ensure_texture(alias);
+    hle.resources_.texture(alias)->levels[0].surface_id = binding.backing_identifier;
+    assert(hle.program_draw_needs_flush(binding, std::array { alias }));
+    ++binding.key.surface;
+    assert(hle.program_draw_needs_flush(binding, {}));
+    hle.pending_program_target_.reset();
+
+    // Hold the worker until a later setter has reported its error. A query
+    // on the other context must neither wait nor consume either error.
+    enum class Fault { None, Draw, Import, Publish, ReturnFence };
+    static Fault fault;
+    static std::atomic_bool proceed;
+    static unsigned publications, discards;
+    struct TestRenderer final : PacketRenderer {
+        std::shared_ptr<GlesProgramTarget> attachment;
+        std::vector<std::uint32_t> pixels;
+        GlesProgramTarget::Api program_target_api() const override
+        {
+            return GlesProgramTarget::Api::ExternalMemoryFd;
+        }
+        bool draw(const DisplayFrame&, HostSurfaceKey, const GlesProgramDraw&,
+            std::uint32_t, const GlesRasterState&) override
+        {
+            proceed.wait(false);
+            assert(attachment);
+            if (fault == Fault::Draw)
+                return false;
+            pixels.assign(4, 0xff123456U);
+            return true;
+        }
+        bool draw_shared_target(const DisplayFrame&, HostSurfaceKey,
+            const GlesProgramDraw&, std::uint32_t, const GlesRasterState&,
+            std::shared_ptr<GlesProgramTarget> input) override
+        {
+            proceed.wait(false);
+            if (fault == Fault::Import) {
+                assert(attachment); // A previous publication is still cached.
+                throw std::runtime_error { "failed replacement" };
+            }
+            attachment = std::move(input);
+            pixels = { 11, 22, 33, 44 };
+            return true;
+        }
+        bool readback(DisplayFrame& frame, HostSurfaceKey) override
+        {
+            ++publications;
+            assert(attachment);
+            if (fault == Fault::Publish)
+                return false;
+            frame.host_surface = attachment->surface();
+            static_cast<CopyRenderer&>(*attachment->owner_).colors[frame.host_surface->key()] = pixels;
+            (void)frame.host_surface->mark_gpu_write();
+            if (fault == Fault::ReturnFence)
+                throw std::runtime_error { "lost return fence after queue acceptance" };
+            attachment->published();
+            return true;
+        }
+        void discard_target(HostSurfaceKey) override
+        {
+            ++discards;
+            attachment.reset();
+            pixels.clear();
+        }
+    };
+    configure_gles_program_renderer_factory([](std::string*) -> std::unique_ptr<GlesProgramRenderer> {
+        return std::make_unique<TestRenderer>();
+    });
+    std::shared_ptr<GlesValueResult<GlesProgramWorker::Initialization>> init;
+    hle.program_renderer_ = GlesProgramWorker::begin_create(init);
+    wait_for_work(init->completion);
+    hle.program_renderer_->complete_initialization(std::move(init->value));
+    GlesProgramState::Program program;
+    const auto issue = [&](Fault failure) {
+        fault = failure;
+        proceed.store(false);
+        cpu.registers()[0] = a;
+        UserlandHleCall issuing(registry, cpu, memory, output, 1, "_glDrawArrays", 1);
+        GlesProgramDraw draw;
+        draw.state = &program;
+        hle.execute_program_draw(issuing, binding, DisplayFrame { 2, 2, 0, {} },
+            std::move(draw), gl::triangles, {}, false);
+        if (issuing.has_pending_completion()) {
+            registry.park_call(issuing);
+            resume();
+        }
+        assert(hle.pending_program_target_);
+    };
+    const auto unblock = [&] {
+        proceed.store(true);
+        proceed.notify_all();
+        resume();
+    };
+    binding = {};
+    binding.kind = OpenGlesHle::RenderTargetKind::Framebuffer;
+    binding.framebuffer_texture = first.framebuffers.at(first.bound_framebuffer).color_texture;
+    binding.host_surface = hle.resources_.texture(binding.framebuffer_texture)->levels.at(0).host_surface;
+    binding.key = binding.host_surface->key();
+    assert(hle.native_target_live(binding));
+    for (const auto failure : { Fault::None, Fault::Draw }) {
+        issue(failure);
+        trap("_glDepthMask", a, { 1 });
+        assert(record("_glFrontFace", a, { 0 }));
+        assert(record("_glLineWidth", a, { 0 }));
+        drain();
+        assert(first.gl_error == gl::no_error);
+        assert(trap("_glGetError", b) == gl::no_error && !registry.pending_call(0));
+        trap("_glGetError", a);
+        assert(registry.pending_call(0));
+        unblock();
+        assert(cpu.registers()[0] ==
+            (failure == Fault::Draw ? gl::invalid_operation : gl::invalid_enum));
+        assert(trap("_glGetError", b) == gl::no_error);
+        assert(trap("_glGetError", a) == gl::no_error);
+        assert(hle.pending_program_target_ && !discards && !publications);
+    }
+    // Draw 2 failed before modifying the attachment. Draw 1's color is
+    // still pending, even after the guest has consumed draw 2's error.
+    trap("_glFlush", a);
+    resume();
+    assert(!hle.pending_program_target_ && !discards && publications == 1);
+    DisplayFrame published;
+    assert(renderer->read_surface(*binding.host_surface, published));
+    assert((published.pixels == std::vector<std::uint32_t> { 11, 22, 33, 44 }));
+    assert(trap("_glGetError", a) == gl::no_error);
+
+    // Queue publication before the import finishes, so checking only the
+    // core's last observed result cannot prevent a stale readback.
+    const auto initial_exports = renderer->exports;
+    constexpr std::array attempts { Fault::None, Fault::Import, Fault::None,
+        Fault::Publish, Fault::None, Fault::ReturnFence, Fault::None };
+    for (const auto failure : attempts) {
+        const auto prior = binding.host_surface->writer();
+        const auto generation = binding.host_surface->gpu_generation();
+        const auto before_publication = publications;
+        const auto before_discard = discards;
+        issue(failure);
+        trap("_glFlush", a);
+        assert(registry.pending_call(0));
+        unblock();
+        assert(!hle.pending_program_target_);
+        assert(binding.host_surface->work_succeeded());
+        const bool failed = failure != Fault::None;
+        assert(trap("_glGetError", a) == (failed ? gl::invalid_operation : gl::no_error));
+        assert(trap("_glGetError", a) == gl::no_error);
+        assert(publications == before_publication + (failure != Fault::Import));
+        assert(discards == before_discard + failed);
+        if (failed)
+            assert(binding.host_surface->writer() == prior);
+        if (failed && failure != Fault::ReturnFence)
+            assert(binding.host_surface->gpu_generation() == generation);
+        else
+            assert(binding.host_surface->gpu_generation() > generation);
+    }
+    assert(renderer->exports == initial_exports + attempts.size());
+
+    // An unrelated flush must also drain B's own outstanding commands.
+    const auto flushes = renderer->flushes;
+    renderer->status = Status::Unknown;
+    issue(Fault::Publish);
+    trap("_glFlush", b);
+    assert(registry.pending_call(0));
+    unblock();
+    assert(!hle.pending_program_target_ && renderer->flushes == flushes + 1);
+    assert(trap("_glGetError", b) == gl::no_error);
+    assert(trap("_glGetError", a) == gl::invalid_operation);
+    assert(trap("_glGetError", a) == gl::no_error);
+
+    // Swap uses the thread's EGL context. Present uses the receiver, which
+    // can differ from TLS, and selects the bound renderbuffer's framebuffer.
+    hle.display_ = std::make_shared<DisplayState>(DisplayGeometry { 2, 2 });
+    constexpr auto swap = "_eglSwapBuffers";
+    constexpr auto present = "-[EAGLContext presentRenderbuffer:]";
+    for (const auto* symbol : { swap, present }) {
+        const auto entry = std::ranges::find(registry.registrations_, symbol,
+            &UserlandHleRegistry::Registration::symbol);
+        assert(entry != registry.registrations_.end());
+        aliases.emplace(symbol, setup.callable_entry(entry->id, symbol, 0).value());
+    }
+    hle.surfaces_[9].resize(2, 2);
+    const auto frames = hle.frame_count_;
+    for (const unsigned caller : { 1U, 2U }) {
+        hle.threads_[0].context = caller;
+        issue(Fault::Publish);
+        trap(swap, 1, { 9 });
+        assert(registry.pending_call(0));
+        unblock();
+        assert(cpu.registers()[0] == (caller == 2));
+        assert(hle.frame_count_ == frames + (caller == 2));
+        assert(trap("_glGetError", b) == gl::no_error);
+        assert(trap("_glGetError", a) == gl::invalid_operation);
+    }
+
+    hle.eagl_contexts_[{ 1, b }] = 2;
+    hle.threads_[0].context = 1;
+    const auto other = hle.resources_.generate_texture();
+    hle.resources_.ensure_texture(other);
+    hle.resources_.texture(other)->levels[0] =
+        { 2, 2, gl::rgba, std::vector<std::uint32_t>(4), {}, 1 };
+    second.bound_renderbuffer = 17;
+    auto& buffer = second.sharegroup->renderbuffers[17];
+    buffer.width = buffer.height = 2;
+    second.framebuffers[10].color_renderbuffer = 17;
+    for (const auto texture : { binding.framebuffer_texture, other }) {
+        buffer.color_texture = second.framebuffers[10].color_texture = texture;
+        issue(Fault::Publish);
+        trap(present, b, { 0, gl::renderbuffer });
+        assert(registry.pending_call(0));
+        unblock();
+        assert(cpu.registers()[0] == (texture == other));
+        assert(trap("_glGetError", b) == gl::no_error);
+        assert(trap("_glGetError", a) == gl::invalid_operation);
+    }
+    hle.threads_[0].context = 2;
+
+    // B supplies the publication boundary for A. Its own clear must still
+    // run and validate the shared backing once A's writer is rolled back.
+    second.bound_framebuffer = second.read_framebuffer = 8;
+    second.framebuffers[8].color_texture = binding.framebuffer_texture;
+    second.clear_argb = 0xff13579bU;
+    issue(Fault::Publish);
+    trap("_glClear", b, { gl::color_buffer_bit });
+    assert(registry.pending_call(0));
+    unblock();
+    assert(!hle.pending_program_target_);
+    assert(trap("_glGetError", b) == gl::no_error);
+    assert(trap("_glGetError", a) == gl::invalid_operation);
+    assert(trap("_glGetError", a) == gl::no_error);
+    const auto cleared = hle.resources_.texture(binding.framebuffer_texture)->levels.at(0).host_surface;
+    assert(renderer->read_surface(*cleared, published));
+    assert(published.pixels == std::vector<std::uint32_t>(4, second.clear_argb));
+    hle.program_renderer_.reset();
+    configure_gles_program_renderer_factory(nullptr);
 }
 
 static void check_worker_credits()
@@ -335,7 +1019,9 @@ static void check_worker_credits()
 int main()
 {
     check_lazy_surface();
+    check_residency();
     check_packet();
+    check_shared_draws();
     check_worker_credits();
     enable_jit_gles_worker();
     check_worker_credits();
@@ -388,7 +1074,9 @@ int main()
         assert(!call.has_pending_completion());
         assert(call.allow_register_calls_ == expect_batching);
         assert(guest.host_read_offset == cursor);
-        assert(std::exchange(hle.threads_[0].gl_error, gl::no_error) == error);
+        auto* context = hle.current_context(call);
+        auto& pending = context ? context->gl_error : hle.threads_[0].gl_error;
+        assert(std::exchange(pending, gl::no_error) == error);
         return cpu.registers()[0];
     };
     queue("_glTexParameteri", { gl::texture_2d, gl::texture_min_filter, gl::nearest });
@@ -530,4 +1218,5 @@ int main()
     invoke("_glEnable", { gl::blend }, true);
     assert(first.draw_flags & first.draw_flag(gl::blend));
     check_target_clone(hle, registry, cpu, *memory, output);
+    check_context_dispatch(hle, registry, cpu, *memory, output, base + 512);
 }

@@ -3,22 +3,17 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "egl_android_program_target.hpp"
 #include "graphics/display.hpp"
+#include "program_target_fence.hpp"
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 
 namespace ilemu {
 namespace {
     template <typename Function> Function proc(const char* name)
     {
         return reinterpret_cast<Function>(eglGetProcAddress(name));
-    }
-    void check(EGLBoolean succeeded, const char* operation)
-    {
-        if (!succeeded)
-            throw std::runtime_error { operation };
     }
 }
 
@@ -75,24 +70,7 @@ EglAndroidProgramTarget::EglAndroidProgramTarget(EGLDisplay display,
     auto& native = static_cast<AndroidProgramTarget&>(*input_);
     image_ = std::make_shared<Image>(
         display_, std::move(display_owner), native.buffer());
-    const auto fd = native.take_ready_fd();
-    if (fd >= 0) {
-        const EGLint sync_attributes[] { EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
-            fd, EGL_NONE };
-        const auto create_sync =
-            proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
-        const auto sync = create_sync(
-            display_, EGL_SYNC_NATIVE_FENCE_ANDROID, sync_attributes);
-        if (sync == EGL_NO_SYNC_KHR) {
-            close(fd);
-            throw std::runtime_error { "import shader input fence" };
-        }
-        const auto wait_sync =
-            proc<PFNEGLWAITSYNCKHRPROC>("eglWaitSyncKHR");
-        const auto waited = wait_sync(display_, sync, 0);
-        proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR")(display_, sync);
-        check(waited, "queue shader input GPU wait");
-    }
+    acquire();
     proc<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
         "glEGLImageTargetTexture2DOES")(GL_TEXTURE_2D, image_->get());
     if (glGetError() != GL_NO_ERROR)
@@ -100,10 +78,41 @@ EglAndroidProgramTarget::EglAndroidProgramTarget(EGLDisplay display,
     native.retain_import(image_);
 }
 
+void EglAndroidProgramTarget::acquire()
+{
+    // A consumed fd cannot be retried. Keep a failed import unusable until
+    // the next full capture replaces this attachment.
+    if (acquire_failed_)
+        throw std::runtime_error { "shader input fence unavailable" };
+    ProgramTargetFence fence { static_cast<AndroidProgramTarget&>(*input_).take_ready_fd() };
+    if (fence.get() >= 0) {
+        acquire_failed_ = true;
+        const auto create_sync =
+            proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
+        if (!create_sync)
+            throw std::runtime_error { "missing EGL fence import" };
+        // Ownership transfers at invocation, including a failed import.
+        const EGLint sync_attributes[] { EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+            fence.take(), EGL_NONE };
+        const auto sync = create_sync(
+            display_, EGL_SYNC_NATIVE_FENCE_ANDROID, sync_attributes);
+        if (sync == EGL_NO_SYNC_KHR)
+            throw std::runtime_error { "import shader input fence" };
+        const auto wait_sync =
+            proc<PFNEGLWAITSYNCKHRPROC>("eglWaitSyncKHR");
+        const auto waited = wait_sync(display_, sync, 0);
+        proc<PFNEGLDESTROYSYNCKHRPROC>("eglDestroySyncKHR")(display_, sync);
+        if (waited != EGL_TRUE)
+            throw std::runtime_error { "queue shader input GPU wait" };
+        acquire_failed_ = false;
+    }
+}
+
 EglAndroidProgramTarget::~EglAndroidProgramTarget() = default;
 
 bool EglAndroidProgramTarget::publish(DisplayFrame& frame)
 {
+    acquire();
     const auto create_sync = proc<PFNEGLCREATESYNCKHRPROC>("eglCreateSyncKHR");
     const auto sync =
         create_sync(display_, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);

@@ -445,7 +445,10 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::shared_ptr<GlesProgramTarget> capture_program_target(
             std::shared_ptr<HostSurface> surface,
             bool inverted_vertical) override;
-        bool publish_program_target(HostSurface& surface,
+        void prepare_program_transfer();
+        int submit_program_transfer(VkSemaphore wait, PerfGlesSync reason,
+            HostSurface* published = nullptr);
+        int publish_program_target(HostSurface& surface,
             std::shared_ptr<VulkanProgramTargetAllocation> allocation,
             int ready_fd, bool inverted_vertical);
 #elif defined(__linux__)
@@ -474,6 +477,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         bool draw(DisplayFrame& frame, GlesRenderTargetKey target,
             std::span<const GlesRasterVertex> vertices, std::uint32_t mode,
             const GlesRasterState& state) override;
+        FlushStatus try_flush_status() const override;
         bool flush(GlesRenderTargetKey target) override;
         bool finish(GlesRenderTargetKey target) override;
         bool synchronize(DisplayFrame& frame, GlesRenderTargetKey target,
@@ -537,7 +541,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         bool retire_resources(std::uint64_t owner,
             std::span<const GlesRenderTargetKey> selected);
         bool finish_commands(PerfSubmitReason reason,
-            std::optional<GlesRenderTargetKey> target = std::nullopt);
+            std::optional<GlesRenderTargetKey> target = {});
         void acknowledge_target_readback(GlesRenderTargetKey target,
             const ReadbackStamp& stamp, bool cache_committed);
         bool synchronize_impl(DisplayFrame& frame, GlesRenderTargetKey target,
@@ -639,6 +643,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             }
         };
 
+        enum class PendingWrite { None, Publication, Advertised };
         struct Target {
             Image image;
             Image render_target_snapshot;
@@ -651,10 +656,16 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 VK_IMAGE_LAYOUT_UNDEFINED
             };
             std::uint64_t incarnation { };
+            // revision includes pending writes. Only queue acceptance and a
+            // signalled fence advance the two visibility boundaries below.
+            GlesRenderTargetKey key { };
             std::uint64_t revision { 1 };
+            std::uint64_t submitted_revision { }, completed_revision { };
             std::uint64_t cpu_generation { };
             PerfSurfaceKind kind { PerfSurfaceKind::GlesRenderTarget };
             bool valid { };
+            PendingWrite pending_write { };
+            bool failed_write { };
             bool direct_read_since_cache { };
             std::optional<HostRectangle> dirty;
         };
@@ -671,6 +682,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             bool valid { };
             bool direct_read_since_cache { };
             std::optional<HostRectangle> dirty { };
+            std::weak_ptr<HostSurface> upload_source { };
+            std::uint64_t upload_generation { };
 
             static TargetSnapshot capture(Target& target) noexcept
             {
@@ -715,7 +728,36 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         static void record_damage(Target& target, HostRectangle rectangle)
         {
             advance_revision(target);
+            target.pending_write = PendingWrite::Advertised;
             add_damage(target.dirty, rectangle);
+        }
+
+        static void record_publication(Target& target, const HostSurface& surface)
+        {
+            // External color replaces the whole image, but HostSurface only
+            // advertises it after queue acceptance. An earlier ordinary
+            // write in this same batch still requires quarantine on failure.
+            advance_revision(target);
+            if (target.pending_write == PendingWrite::None)
+                target.pending_write = PendingWrite::Publication;
+            target.valid = true;
+            target.cpu_generation = surface.cpu_generation();
+            const auto descriptor = surface.descriptor();
+            target.dirty = HostRectangle { 0, 0, descriptor.width, descriptor.height };
+        }
+
+        void clear_failed_write(Target& target) noexcept
+        {
+            if (std::exchange(target.failed_write, false))
+                --failed_targets_;
+        }
+
+        bool failed_write(GlesRenderTargetKey key) const
+        {
+            if (!failed_targets_.load(std::memory_order_relaxed))
+                return false;
+            const auto found = targets_.find(key);
+            return found != targets_.end() && found->second.failed_write;
         }
 
         struct PooledTarget {
@@ -767,12 +809,21 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
 
         struct CommandSlot {
+            struct Write {
+                GlesRenderTargetKey key;
+                std::uint64_t incarnation, revision;
+            };
+            // No target pointers survive a submit. A name can be retired or
+            // its physical storage recycled before this slot is observed.
+            std::vector<Write> writes;
+            std::uint64_t submission { };
             VkCommandBuffer command { };
             std::shared_ptr<VulkanSubmissionFence> fence;
             VkSemaphore image_available { };
 #if defined(__ANDROID__)
             VkSemaphore program_target_ready { };
             VkSemaphore program_target_written { };
+            bool export_failed { };
 #endif
 #if defined(__ANDROID__) || defined(__linux__)
             std::vector<std::shared_ptr<void>> program_targets;
@@ -826,6 +877,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             VkSemaphore wait_semaphore = VK_NULL_HANDLE,
             VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT,
             VkSemaphore signal_semaphore = VK_NULL_HANDLE);
+        void complete_through(std::uint64_t submission);
         void wait_for_slot(CommandSlot& slot);
         [[nodiscard]] bool try_wait_for_slot(CommandSlot& slot);
         void wait_for_all_slots();
@@ -838,7 +890,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         [[nodiscard]] bool encode_fill(HostSurface& destination,
             HostRectangle rectangle, std::uint32_t argb, HostCompositeMode mode,
             std::uint8_t global_alpha);
-        [[nodiscard]] bool encode_copy(HostSurface& source,
+        [[nodiscard]] bool encode_copy(const std::shared_ptr<HostSurface>& source,
             HostSurface& destination, HostRectangle source_rectangle,
             HostRectangle destination_rectangle, HostCompositeMode mode,
             std::uint8_t global_alpha, HostFilter filter, HostRotation rotation,
@@ -847,7 +899,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::span<const HostPoint> positions, HostRectangle scissor,
             std::uint32_t argb, HostCompositeMode mode,
             std::uint8_t global_alpha);
-        [[nodiscard]] bool encode_copy_triangles(HostSurface& source,
+        [[nodiscard]] bool encode_copy_triangles(const std::shared_ptr<HostSurface>& source,
             HostSurface& destination,
             std::span<const HostTexturedVertex> vertices, HostRectangle scissor,
             HostCompositeMode mode, std::uint8_t global_alpha,
@@ -856,7 +908,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::span<const HostPoint> positions, HostRectangle scissor,
             std::uint32_t argb, HostCompositeMode mode,
             std::uint8_t global_alpha);
-        [[nodiscard]] bool encode_copy_quad(HostSurface& source,
+        [[nodiscard]] bool encode_copy_quad(const std::shared_ptr<HostSurface>& source,
             HostSurface& destination,
             std::span<const HostTexturedVertex> vertices,
             HostRectangle source_rectangle, HostRectangle scissor,
@@ -875,6 +927,28 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::uint64_t gpu_generation,
             std::vector<HostRectangle> cpu_damage,
             TargetSnapshot* snapshot = nullptr);
+        Target& prepare_copy_source(const std::shared_ptr<HostSurface>& source,
+            SurfacePreparation& preparation)
+        {
+            auto& target = prepare_host_surface(*source, preparation.cpu_frame,
+                preparation.cpu_generation, preparation.gpu_generation,
+                std::move(preparation.cpu_damage));
+            if (!target.valid || preparation.cpu_generation <= preparation.gpu_generation)
+                return target;
+
+            // A copy source has no new GPU write to supersede its CPU upload.
+            // Commit only the captured generation on queue acceptance. Discarding
+            // the recording then leaves both residency and CPU damage intact.
+            const auto pending = std::ranges::find(
+                guest_snapshots_, &target, &TargetSnapshot::target);
+            if (pending != guest_snapshots_.end() && pending->revision != target.revision) {
+                pending->upload_source = source;
+                pending->upload_generation = preparation.cpu_generation;
+            } else {
+                source->mark_gpu_synchronized(preparation.cpu_generation);
+            }
+            return target;
+        }
         [[nodiscard]] SurfacePreparation capture_surface_preparation(
             HostSurface& surface,
             PerfCpuMapReason reason = PerfCpuMapReason::HostUpload);
@@ -997,8 +1071,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::size_t present_slot_index_ { guest_slot_count };
         bool recording_present_ { };
         std::shared_ptr<VulkanSubmissionFence> last_submission_;
+        std::uint64_t submitted_batch_ { }, completed_batch_ { };
+        PerfSubmitReason last_submit_reason_ { PerfSubmitReason::Other };
         bool command_recording_ { };
         std::vector<TargetSnapshot> guest_snapshots_;
+        std::atomic<std::size_t> failed_targets_ { };
         bool render_pass_open_ { };
         VkFramebuffer render_pass_framebuffer_ { };
         std::optional<GlesRenderTargetKey> render_pass_target_;
@@ -1201,7 +1278,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         {
             const auto encoded =
                 source != nullptr && destination != nullptr &&
-                renderer_.encode_copy(*source, *destination, source_rectangle,
+                renderer_.encode_copy(source, *destination, source_rectangle,
                     destination_rectangle, mode, global_alpha, filter, rotation,
                     clip);
             if (encoded)
@@ -1232,7 +1309,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         {
             const auto encoded =
                 source != nullptr && destination != nullptr &&
-                renderer_.encode_copy_quad(*source, *destination, vertices,
+                renderer_.encode_copy_quad(source, *destination, vertices,
                     source_rectangle, scissor, mode, global_alpha, filter);
             if (encoded)
                 performance_counters().record_host_copy();
@@ -1261,7 +1338,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         {
             const auto encoded =
                 source != nullptr && destination != nullptr &&
-                renderer_.encode_copy_triangles(*source, *destination, vertices,
+                renderer_.encode_copy_triangles(source, *destination, vertices,
                     scissor, mode, global_alpha, filter);
             if (encoded)
                 performance_counters().record_host_copy();
@@ -1282,10 +1359,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             std::lock_guard lock { renderer_.mutex_ };
             try {
                 renderer_.submit_commands(false, reason);
-                // The presentation shortcut above does not certify that
-                // the command stream has already been submitted.
-                if (reason == PerfSubmitReason::Compositor)
-                    GlesCopyAssist::compositor_submitted(renderer_);
                 return true;
             } catch (...) {
                 renderer_.last_failure_reason_.store(
@@ -1305,13 +1378,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         bool try_finish() override
         {
             std::unique_lock lock { renderer_.mutex_, std::try_to_lock };
-            if (!lock || renderer_.command_recording_ ||
+            if (!lock || renderer_.command_recording_ || renderer_.failed_targets_ ||
                 !renderer_.retired_resources_.empty())
                 return false;
             // The mutex keeps the exact queue boundary stable for this poll.
             const auto& fence = renderer_.last_submission_;
             if (fence && fence->wait(0) != VK_SUCCESS)
                 return false;
+            renderer_.complete_through(renderer_.submitted_batch_);
             renderer_.last_failure_reason_.store(
                 PerfFallbackReason::None, std::memory_order_relaxed);
             return true;
@@ -2549,15 +2623,18 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 retired->completion = last_submission_;
                 retired->bytes = target_allocation_size(found->second);
                 retired_resources_.push_back(retired);
+                clear_failed_write(found->second);
                 retired->targets.insert(targets_.extract(found));
                 retired->detached = true;
             } else {
                 wait_for_all_slots();
+                clear_failed_write(found->second);
                 auto retired = std::move(found->second);
                 targets_.erase(found);
                 pool_target(std::move(retired));
             }
         } else if (found != targets_.end()) {
+            clear_failed_write(found->second);
             targets_.erase(found);
         }
 
@@ -2570,7 +2647,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         collect_retired_resources();
         if (auto pooled = take_pooled_target(width, height)) {
             pooled->incarnation = incarnation;
+            pooled->key = key;
             pooled->revision = 1;
+            pooled->submitted_revision = pooled->completed_revision = 0;
             pooled->cpu_generation = 0;
             pooled->kind = PerfSurfaceKind::GlesRenderTarget;
             pooled->valid = false;
@@ -2584,6 +2663,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
         Target target;
         target.incarnation = incarnation;
+        target.key = key;
         target.image = create_image(width, height,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -2943,12 +3023,32 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         render_pass_open_ = false;
     }
 
+    void VulkanGlesRenderer::complete_through(std::uint64_t submission)
+    {
+        if (submission <= completed_batch_)
+            return;
+        completed_batch_ = submission;
+        for (auto& slot : command_slots_) {
+            if (slot.submission > submission)
+                continue;
+            for (const auto& write : slot.writes) {
+                const auto found = targets_.find(write.key);
+                if (found != targets_.end() &&
+                    found->second.incarnation == write.incarnation)
+                    found->second.completed_revision = std::max(
+                        found->second.completed_revision, write.revision);
+            }
+            slot.writes.clear();
+        }
+    }
+
     void VulkanGlesRenderer::wait_for_slot(CommandSlot& slot)
     {
         if (!slot.in_flight)
             return;
         const auto wait_result = slot.fence->wait(fence_timeout_nanoseconds);
         require_success(wait_result, "vkWaitForFences");
+        complete_through(slot.submission);
         slot.in_flight = false;
 #if defined(__ANDROID__) || defined(__linux__)
         slot.program_targets.clear();
@@ -2964,6 +3064,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         if (wait_result == VK_TIMEOUT || wait_result == VK_NOT_READY)
             return false;
         require_success(wait_result, "vkWaitForFences");
+        complete_through(slot.submission);
         slot.in_flight = false;
 #if defined(__ANDROID__) || defined(__linux__)
         slot.program_targets.clear();
@@ -2999,6 +3100,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
         auto& submitted = command_slot();
         try {
+            // Reserve before the irreversible submit. Layout-only transitions
+            // and reads do not advance a backing's write generation.
+            for (const auto& snapshot : guest_snapshots_) {
+                const auto& target = *snapshot.target;
+                if (target.revision != snapshot.revision)
+                    submitted.writes.push_back(
+                        { target.key, target.incarnation, target.revision });
+            }
             end_render_pass();
             require_success(
                 vkEndCommandBuffer(submitted.command), "vkEndCommandBuffer");
@@ -3023,13 +3132,27 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     "vkQueueSubmit");
             }
         } catch (...) {
+            submitted.writes.clear();
             // PresentationRecording owns rollback for the reserved slot.
             if (!recording_present_)
                 discard_recording();
             throw;
         }
+        for (const auto& snapshot : guest_snapshots_) {
+            auto& target = *snapshot.target;
+            if (target.revision != snapshot.revision) {
+                target.submitted_revision = target.revision;
+                if (snapshot.upload_generation)
+                    if (auto source = snapshot.upload_source.lock())
+                        source->mark_gpu_synchronized(snapshot.upload_generation);
+                target.pending_write = PendingWrite::None;
+                clear_failed_write(target);
+            }
+        }
         guest_snapshots_.clear();
         command_recording_ = false;
+        submitted.submission = ++submitted_batch_;
+        last_submit_reason_ = reason;
         submitted.in_flight = true;
         last_submission_ = submitted.fence;
         submitted.draw_count = 0;
@@ -3053,7 +3176,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
     {
         for (auto& slot : command_slots_) {
             if (slot.in_flight) {
-                static_cast<void>(slot.fence->wait(fence_timeout_nanoseconds));
+                if (slot.fence->wait(fence_timeout_nanoseconds) == VK_SUCCESS)
+                    complete_through(slot.submission);
+                slot.writes.clear();
                 slot.in_flight = false;
             }
         }
@@ -3062,8 +3187,26 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
 
     void VulkanGlesRenderer::discard_recording() noexcept
     {
-        for (const auto& snapshot : guest_snapshots_)
+        for (const auto& snapshot : guest_snapshots_) {
+            auto& target = *snapshot.target;
+            const auto revision = target.revision;
             snapshot.restore();
+            const auto write = std::exchange(target.pending_write, PendingWrite::None);
+            // A rejected unadvertised transfer (CPU upload or external
+            // publication) never executed. The previous canonical image,
+            // layout, damage and generation are still authoritative.
+            if (revision == snapshot.revision || write != PendingWrite::Advertised)
+                continue;
+            // Layout rolls back, but the HostSurface already advertised this
+            // generation. Never expose older pixels or reuse its stamp.
+            target.revision = revision;
+            target.valid = false;
+            target.dirty.reset();
+            if (!target.failed_write) {
+                target.failed_write = true;
+                ++failed_targets_;
+            }
+        }
         guest_snapshots_.clear();
         auto& slot = command_slot();
         for (auto& [key, texture] : texture_cache_) {
@@ -3553,11 +3696,19 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     found->second.direct_read_since_cache));
         // A completed CPU write supersedes the older native image, even if
         // that image still has unacknowledged damage awaiting a later upload.
-        if ((snapshot && snapshot->cpu_generation > snapshot->gpu_generation) ||
-            found == targets_.end() || !found->second.valid ||
-            (!found->second.dirty && !stale_cpu_cache)) {
+        if (snapshot && snapshot->cpu_generation > snapshot->gpu_generation)
+            return true;
+        if (found == targets_.end() || !found->second.valid) {
+            if ((snapshot && snapshot->cpu_generation < snapshot->gpu_generation) ||
+                (found != targets_.end() && found->second.failed_write)) {
+                last_failure_reason_.store(
+                    PerfFallbackReason::InvalidTarget, std::memory_order_relaxed);
+                return false;
+            }
             return true;
         }
+        if (!found->second.dirty && !stale_cpu_cache)
+            return true;
         auto& surface = found->second;
         if (frame.width != surface.image.width ||
             frame.height != surface.image.height ||
@@ -3670,9 +3821,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             const auto kind = surface.kind;
             submit_commands(false, PerfSubmitReason::CpuReadback);
             transfer->completion = last_submission_;
+            const auto submission = submitted_batch_;
             lock.unlock();
             require_success(transfer->completion->wait(fence_timeout_nanoseconds),
                 "vkWaitForFences(readback)");
+            if (lock.try_lock()) {
+                complete_through(submission);
+                lock.unlock();
+            }
             if (damage.x == 0 && damage.width == frame.width) {
                 // Full rows have the same packed layout in the download
                 // buffer and CPU frame; no intermediate pixel copy is needed.
@@ -3755,16 +3911,37 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
     }
 
-    bool VulkanGlesRenderer::flush(GlesRenderTargetKey target)
+    GlesRenderer::FlushStatus VulkanGlesRenderer::try_flush_status() const
+    {
+        // present_target sets this only after draining the guest batch,
+        // while holding mutex_ through the reserved presentation submit.
+        if (presentation_submissions_pending_.load(std::memory_order_acquire))
+            return failed_targets_ ? FlushStatus::Unknown : FlushStatus::Covered;
+        std::unique_lock lock { mutex_, std::try_to_lock };
+        if (!lock || command_recording_ || recording_present_ || failed_targets_)
+            return FlushStatus::Unknown;
+        return last_submit_reason_ == PerfSubmitReason::Compositor ||
+                       last_submit_reason_ == PerfSubmitReason::Presentation
+                   ? FlushStatus::Covered : FlushStatus::Clean;
+    }
+
+    bool VulkanGlesRenderer::flush(GlesRenderTargetKey key)
     {
         std::lock_guard lock { mutex_ };
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
-        if (!targets_.contains(target))
-            return true;
         try {
-            submit_commands(false, PerfSubmitReason::GlesSync);
-            return true;
+            if (command_recording_) {
+                submit_commands(false, PerfSubmitReason::GlesSync);
+                performance_counters().record_gles_sync(PerfGlesSync::Flush);
+            } else if (!failed_targets_) {
+                performance_counters().record_gles_sync(PerfGlesSync::CleanElided);
+            }
+            if (!failed_write(key))
+                return true;
+            last_failure_reason_.store(
+                PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
+            return false;
         } catch (...) {
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
@@ -3774,9 +3951,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
     }
 
-    bool VulkanGlesRenderer::finish(GlesRenderTargetKey target)
+    bool VulkanGlesRenderer::finish(GlesRenderTargetKey key)
     {
-        return finish_commands(PerfSubmitReason::GlesSync, target);
+        return finish_commands(PerfSubmitReason::GlesSync, key);
     }
 
     bool VulkanGlesRenderer::finish_commands(PerfSubmitReason reason,
@@ -3785,20 +3962,28 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         std::unique_lock lock { mutex_ };
         last_failure_reason_.store(
             PerfFallbackReason::None, std::memory_order_relaxed);
-        if (target && !targets_.contains(*target))
-            return true;
         try {
+            const bool recording = command_recording_;
             submit_commands(false, reason);
+            if (recording && reason == PerfSubmitReason::GlesSync)
+                performance_counters().record_gles_sync(PerfGlesSync::Finish);
             // All submissions use one serialized queue. Its last fence covers
             // commands earlier in submission order, not an arbitrary observed
             // completion maximum. The shared owner prevents slot reuse from
             // resetting this exact boundary while the worker waits unlocked.
+            const bool failed = target ? failed_write(*target) : failed_targets_ != 0;
             const auto completion = last_submission_;
+            const auto submission = submitted_batch_;
             lock.unlock();
             if (completion)
                 require_success(completion->wait(fence_timeout_nanoseconds),
                     "vkWaitForFences");
-            return true;
+            if (lock.try_lock())
+                complete_through(submission);
+            if (failed)
+                last_failure_reason_.store(
+                    PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
+            return !failed;
         } catch (...) {
             last_failure_reason_.store(
                 PerfFallbackReason::BackendFailure, std::memory_order_relaxed);
@@ -3819,7 +4004,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         const auto found = targets_.find(target);
         if (found == targets_.end())
             return;
-        if (command_recording_)
+        // Only pending access to this binding needs a boundary. Earlier
+        // submitted writes retain their storage and the next upload uses
+        // the tracked layout and barriers on the same queue.
+        if (command_recording_ && std::ranges::find(guest_snapshots_,
+                &found->second, &TargetSnapshot::target) != guest_snapshots_.end())
             submit_commands(false, PerfSubmitReason::ResourceLifetime);
         // Invalidation retires no allocation or command-slot storage. The next
         // CPU upload uses the tracked image layout and queue-ordered barriers;
@@ -3827,6 +4016,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         // invalid. Slot reuse and actual resource retirement wait separately.
         found->second.valid = false;
         found->second.dirty.reset();
+        // invalidate declares an independent writer authoritative. An old
+        // HostSurface with a GPU-newer shadow still fails capture_readback.
+        clear_failed_write(found->second);
     }
 
     bool VulkanGlesRenderer::release(
@@ -3890,6 +4082,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             };
             const auto detach_target = [&](auto entry) {
                 add_bytes(target_allocation_size(entry->second));
+                clear_failed_write(entry->second);
                 retired->targets.insert(targets_.extract(entry));
             };
             if (owner != 0) {
@@ -4157,6 +4350,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     if (!renderer.recording_present_)
                         return;
                     snapshot.restore();
+                    slot.writes.clear();
                     static_cast<void>(vkResetCommandBuffer(slot.command, 0));
                     slot.draw_count = 0;
                     slot.staging_bytes_used = 0;
@@ -4195,12 +4389,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                     record_panel_draw(target, image_index, orientation, backlight);
                 else
                     record_panel_blit(target, image_index);
+                if (target.revision != recording.snapshot.revision)
+                    reserved.writes.push_back(
+                        { target.key, target.incarnation, target.revision });
                 // Reuse the acquire semaphore only after this slot retires.
                 submit_commands(false, PerfSubmitReason::Presentation,
                     acquire_semaphore_,
                     panel_pass_ ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
                                 : VK_PIPELINE_STAGE_TRANSFER_BIT,
                     presentation_render_finished_[image_index]);
+                target.submitted_revision = target.revision;
+                clear_failed_write(target);
                 presentation_layouts_[image_index] =
                     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
                 std::swap(reserved.image_available, acquire_semaphore_);
@@ -4453,7 +4652,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         const auto descriptor = surface->descriptor();
         auto allocation = std::make_shared<VulkanProgramTargetAllocation>(
             physical_device_, device_, descriptor.width, descriptor.height);
-        std::function<bool(int)> publish =
+        std::function<int(int)> publish =
             [this, surface, allocation, inverted_vertical](int ready_fd) {
                 return publish_program_target(
                     *surface, allocation, ready_fd, inverted_vertical);
@@ -4469,7 +4668,33 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             };
         begin_commands();
         snapshot_guest_target(target);
+        prepare_program_transfer();
         auto& slot = command_slot();
+        slot.program_targets.push_back(allocation);
+        end_render_pass();
+        transition_image(slot.command, target.image.image, target.layout,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        allocation->encode(
+            slot.command, target.image.image, queue_family_, inverted_vertical);
+        const auto fd = submit_program_transfer(
+            VK_NULL_HANDLE, PerfGlesSync::TargetExport);
+        return make_android_program_target(shared_from_this(),
+            std::move(surface), std::move(allocation), fd, std::move(publish));
+    }
+
+    void VulkanGlesRenderer::prepare_program_transfer()
+    {
+        auto& slot = command_slot();
+        // A failed sync_fd export leaves the binary semaphore signalled.
+        // This slot has now retired, so it is safe to replace the semaphore.
+        if (slot.export_failed) {
+            vkDestroySemaphore(device_, slot.program_target_ready, nullptr);
+            slot.program_target_ready = VK_NULL_HANDLE;
+            slot.export_failed = false;
+        }
         if (slot.program_target_ready == VK_NULL_HANDLE) {
             auto exported = make_vulkan_structure<VkExportSemaphoreCreateInfo>(
                 VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO);
@@ -4482,18 +4707,22 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                                 &slot.program_target_ready),
                 "create shader input fence");
         }
-        slot.program_targets.push_back(allocation);
-        end_render_pass();
-        transition_image(slot.command, target.image.image, target.layout,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        allocation->encode(
-            slot.command, target.image.image, queue_family_, inverted_vertical);
+    }
+
+    int VulkanGlesRenderer::submit_program_transfer(
+        VkSemaphore wait, PerfGlesSync reason, HostSurface* published)
+    {
+        auto& slot = command_slot();
         const auto ready = slot.program_target_ready;
-        submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, ready);
+        // The external ownership acquire precedes the transfer itself.
+        submit_commands(false, PerfSubmitReason::GlesSync, wait,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ready);
+        performance_counters().record_gles_sync(reason);
+        // Queue acceptance commits the canonical image even if exporting
+        // the separate dependency for future EGL reuse fails.
+        slot.export_failed = true;
+        if (published)
+            static_cast<void>(published->mark_gpu_write());
         auto info = make_vulkan_structure<VkSemaphoreGetFdInfoKHR>(
             VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR);
         info.semaphore = ready;
@@ -4501,13 +4730,17 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         int fd { -1 };
         const auto get_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
             vkGetDeviceProcAddr(device_, "vkGetSemaphoreFdKHR"));
-        require_success(
-            get_fd(device_, &info, &fd), "export shader input fence");
-        return make_android_program_target(shared_from_this(),
-            std::move(surface), std::move(allocation), fd, std::move(publish));
+        if (get_fd(device_, &info, &fd) != VK_SUCCESS) {
+            // The transfer already happened. Complete it synchronously on
+            // this exceptional path rather than hand EGL an unfenced image.
+            wait_for_slot(slot);
+            return -1;
+        }
+        slot.export_failed = false;
+        return fd;
     }
 
-    bool VulkanGlesRenderer::publish_program_target(HostSurface& surface,
+    int VulkanGlesRenderer::publish_program_target(HostSurface& surface,
         std::shared_ptr<VulkanProgramTargetAllocation> allocation, int ready_fd,
         bool inverted_vertical)
     {
@@ -4518,6 +4751,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 surface.key(), descriptor.width, descriptor.height);
             begin_commands();
             snapshot_guest_target(target);
+            prepare_program_transfer();
             auto& slot = command_slot();
             if (slot.program_target_written == VK_NULL_HANDLE) {
                 auto semaphore = make_vulkan_structure<VkSemaphoreCreateInfo>(
@@ -4548,17 +4782,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             allocation->encode_publish(slot.command, target.image.image,
                 queue_family_, inverted_vertical);
-            submit_commands(
-                false, PerfSubmitReason::GlesSync, slot.program_target_written);
-            target.valid = true;
-            // Publication replaces the entire image. A later partial CPU
-            // upload must preserve its GPU pixels outside that new damage.
-            target.cpu_generation = surface.cpu_generation();
-            const HostRectangle damage { 0, 0, descriptor.width,
-                descriptor.height };
-            record_damage(target, damage);
-            static_cast<void>(surface.mark_gpu_write(damage));
-            return true;
+            record_publication(target, surface);
+            return submit_program_transfer(
+                slot.program_target_written, PerfGlesSync::TargetImport, &surface);
         } catch (...) {
             if (ready_fd >= 0)
                 close(ready_fd);
@@ -4598,6 +4824,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             inverted_vertical, false);
         submit_commands(false, PerfSubmitReason::GlesSync, VK_NULL_HANDLE,
             VK_PIPELINE_STAGE_TRANSFER_BIT, ready->handle());
+        performance_counters().record_gles_sync(PerfGlesSync::TargetExport);
         return make_fd_program_target(shared_from_this(), surface,
             program_device_, allocation, std::move(ready),
             [this, surface, allocation, inverted_vertical](auto written) {
@@ -4630,14 +4857,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         target.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         allocation->encode(slot.command, target.image.image, queue_family_,
             inverted_vertical, true);
+        record_publication(target, surface);
         submit_commands(false, PerfSubmitReason::GlesSync, written->handle(),
-            VK_PIPELINE_STAGE_TRANSFER_BIT, ready->handle());
-        target.valid = true;
-        target.cpu_generation = surface.cpu_generation();
-        const HostRectangle damage { 0, 0, descriptor.width,
-            descriptor.height };
-        record_damage(target, damage);
-        static_cast<void>(surface.mark_gpu_write(damage));
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ready->handle());
+        performance_counters().record_gles_sync(PerfGlesSync::TargetImport);
+        static_cast<void>(surface.mark_gpu_write());
         return ready;
     }
 #endif
@@ -4903,11 +5127,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         try {
             {
                 std::lock_guard lock { mutex_ };
-                auto& white_target = prepare_host_surface(*quad_white_surface_,
-                    white_preparation.cpu_frame,
-                    white_preparation.cpu_generation,
-                    white_preparation.gpu_generation,
-                    std::move(white_preparation.cpu_damage));
+                auto& white_target =
+                    prepare_copy_source(quad_white_surface_, white_preparation);
                 auto& destination_target = prepare_host_surface(destination,
                     destination_preparation.cpu_frame,
                     destination_preparation.cpu_generation,
@@ -4922,8 +5143,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 }
                 record_damage(destination_target, scissor);
             }
-            quad_white_surface_->mark_gpu_synchronized(
-                white_preparation.cpu_generation);
             destination.mark_gpu_synchronized(
                 destination_preparation.cpu_generation);
             static_cast<void>(destination.mark_gpu_write(scissor));
@@ -4938,12 +5157,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
     }
 
-    bool VulkanGlesRenderer::encode_copy_quad(HostSurface& source,
+    bool VulkanGlesRenderer::encode_copy_quad(
+        const std::shared_ptr<HostSurface>& source_owner,
         HostSurface& destination,
         std::span<const HostTexturedVertex> host_vertices,
         HostRectangle source_rectangle, HostRectangle scissor,
         HostCompositeMode mode, std::uint8_t global_alpha, HostFilter filter)
     {
+        auto& source = *source_owner;
         if (source.key() == destination.key() ||
             filter != HostFilter::Nearest || host_vertices.size() != 4) {
             return false;
@@ -5043,10 +5264,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             {
                 std::lock_guard lock { mutex_ };
                 auto& source_target =
-                    prepare_host_surface(source, source_preparation.cpu_frame,
-                        source_preparation.cpu_generation,
-                        source_preparation.gpu_generation,
-                        std::move(source_preparation.cpu_damage));
+                    prepare_copy_source(source_owner, source_preparation);
                 auto& destination_target = prepare_host_surface(destination,
                     destination_preparation.cpu_frame,
                     destination_preparation.cpu_generation,
@@ -5064,7 +5282,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 }
                 record_damage(destination_target, scissor);
             }
-            source.mark_gpu_synchronized(source_preparation.cpu_generation);
             destination.mark_gpu_synchronized(
                 destination_preparation.cpu_generation);
             static_cast<void>(destination.mark_gpu_write(scissor));
@@ -5237,12 +5454,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         return true;
     }
 
-    bool VulkanGlesRenderer::encode_copy(HostSurface& source,
+    bool VulkanGlesRenderer::encode_copy(
+        const std::shared_ptr<HostSurface>& source_owner,
         HostSurface& destination, HostRectangle source_rectangle,
         HostRectangle destination_rectangle, HostCompositeMode mode,
         std::uint8_t global_alpha, HostFilter filter, HostRotation rotation,
         std::optional<HostRectangle> clip)
     {
+        auto& source = *source_owner;
         const bool flip = rotation == HostRotation::FlipVertical;
         if (source.key() == destination.key() ||
             (flip && (mode != HostCompositeMode::Copy || clip ||
@@ -5318,10 +5537,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             {
                 std::lock_guard lock { mutex_ };
                 auto& source_target =
-                    prepare_host_surface(source, source_preparation.cpu_frame,
-                        source_preparation.cpu_generation,
-                        source_preparation.gpu_generation,
-                        std::move(source_preparation.cpu_damage));
+                    prepare_copy_source(source_owner, source_preparation);
                 if (!source_target.valid)
                     return false;
                 auto& destination_target = discard_destination
@@ -5554,7 +5770,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 }
                 record_damage(destination_target, scissor_rectangle);
             }
-            source.mark_gpu_synchronized(source_preparation.cpu_generation);
             destination.mark_gpu_synchronized(
                 destination_preparation.cpu_generation);
             static_cast<void>(destination.mark_gpu_write(scissor_rectangle));
@@ -5569,12 +5784,14 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
         }
     }
 
-    bool VulkanGlesRenderer::encode_copy_triangles(HostSurface& source,
+    bool VulkanGlesRenderer::encode_copy_triangles(
+        const std::shared_ptr<HostSurface>& source_owner,
         HostSurface& destination,
         std::span<const HostTexturedVertex> host_vertices,
         HostRectangle scissor, HostCompositeMode mode,
         std::uint8_t global_alpha, HostFilter filter)
     {
+        auto& source = *source_owner;
         if (source.key() == destination.key() ||
             filter != HostFilter::Nearest) {
             return false;
@@ -5641,10 +5858,7 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             {
                 std::lock_guard lock { mutex_ };
                 auto& source_target =
-                    prepare_host_surface(source, source_preparation.cpu_frame,
-                        source_preparation.cpu_generation,
-                        source_preparation.gpu_generation,
-                        std::move(source_preparation.cpu_damage));
+                    prepare_copy_source(source_owner, source_preparation);
                 auto& destination_target = prepare_host_surface(destination,
                     destination_preparation.cpu_frame,
                     destination_preparation.cpu_generation,
@@ -5660,7 +5874,6 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                 }
                 record_damage(destination_target, scissor);
             }
-            source.mark_gpu_synchronized(source_preparation.cpu_generation);
             destination.mark_gpu_synchronized(
                 destination_preparation.cpu_generation);
             static_cast<void>(destination.mark_gpu_write(scissor));
@@ -5687,7 +5900,9 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
             reinterpret_cast<std::uintptr_t>(device_),
             reinterpret_cast<std::uintptr_t>(found->second.image.image),
             static_cast<std::uint32_t>(found->second.layout),
-            surface.descriptor(), gpu_generation };
+            surface.descriptor(), gpu_generation, found->second.incarnation,
+            found->second.revision, found->second.submitted_revision,
+            found->second.completed_revision };
     }
 
     std::unique_ptr<CommandEncoder> VulkanGlesRenderer::create_command_encoder()
@@ -6007,7 +6222,8 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                           target_surface_preparation->gpu_generation,
                           std::move(target_surface_preparation->cpu_damage))
                     : ensure_target(target, frame.width, frame.height);
-            if (target_surface_preparation && !gpu_target.valid) {
+            if (!gpu_target.valid &&
+                (target_surface_preparation || gpu_target.failed_write)) {
                 last_failure_reason_.store(PerfFallbackReason::InvalidTarget,
                     std::memory_order_relaxed);
                 return false;
@@ -6101,6 +6317,11 @@ std::vector<std::uint32_t> compile_shader(std::string_view source,
                         texture_revisions[index] = level->host_generation;
                         continue;
                     }
+                    // This input explicitly depends on a newer native image.
+                    // Its saved CPU texels may predate a discarded recording.
+                    last_failure_reason_.store(PerfFallbackReason::InvalidTarget,
+                        std::memory_order_relaxed);
+                    return false;
                 }
                 if (level && level->pixels().size() !=
                                  static_cast<std::size_t>(width) * height) {

@@ -27,6 +27,30 @@
 #include "graphics/display.hpp"
 
 namespace ilemu {
+
+void GlesProgramTarget::published()
+{
+    const auto image = owner_->native_image(*surface_);
+    incarnation_ = image.incarnation;
+    revision_ = image.revision;
+    published_generation_ = incarnation_ && revision_ && image.submitted == revision_
+                                ? image.generation : 0;
+}
+
+bool GlesProgramTarget::reusable_by(const GlesRenderer& renderer,
+    const HostSurface& surface, std::uint64_t through) const
+{
+    if (owner_.get() != &renderer || surface_.get() != &surface ||
+        !published_generation_ ||
+        !surface.current_gpu_write(published_generation_, through))
+        return false;
+    // The external return fence orders an in-flight publication. A newer
+    // recorded write, even before submission, invalidates the saved pixels.
+    const auto image = renderer.native_image(surface);
+    return image.incarnation == incarnation_ && image.revision == revision_ &&
+           image.submitted == revision_ && image.generation == published_generation_;
+}
+
 namespace {
 
     struct ReferenceDepthBuffer {

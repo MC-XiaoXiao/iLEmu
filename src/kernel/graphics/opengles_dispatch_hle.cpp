@@ -316,7 +316,14 @@ bool OpenGlesDispatchHle::prepare_dispatch(UserlandHleCall& call)
     // TLS setters while their original context is still identifiable.
     owner_.drain_guest_frontend(call);
     dispatch_ = std::move(table);
-    owner_.sync_guest_frontend(call.memory());
+    // Only the producer itself can prove it did not stop partway through
+    // publishing. Keep observing the queue on other threads or if disabling
+    // the header fails, so the two independent journals cannot mix.
+    if (owner_.guest_ && owner_.guest_->mapping.valid() &&
+        owner_.guest_->owner_processor == call.cpu().processor_id())
+        owner_.guest_->disarm(call.memory());
+    else
+        owner_.sync_guest_frontend(call.memory());
     return true;
 }
 

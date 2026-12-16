@@ -6,11 +6,35 @@
 
 #include <algorithm>
 #include <cctype>
+#include <limits>
 #include <regex>
 #include <vector>
 
 namespace ilemu {
 namespace {
+
+    // Indexed draws already carry 16-bit values. For arrays, only vertices
+    // belonging to a complete primitive will be converted to indices.
+    constexpr bool representable(GLenum mode, std::uint32_t count,
+        std::size_t index_count, bool uint_indices)
+    {
+        if (index_count)
+            return index_count <= std::numeric_limits<GLsizei>::max();
+        if (count > std::numeric_limits<GLsizei>::max())
+            return false;
+        if (mode == GL_TRIANGLES)
+            count -= count % 3U;
+        else if (mode == GL_LINES)
+            count -= count % 2U;
+        return uint_indices || count <= 65536U;
+    }
+
+    static_assert(representable(GL_TRIANGLE_STRIP, 65536, 0, false));
+    static_assert(!representable(GL_TRIANGLE_STRIP, 65537, 0, false));
+    static_assert(representable(GL_TRIANGLES, 65537, 0, false));
+    static_assert(!representable(GL_TRIANGLES, 65538, 0, false));
+    static_assert(representable(GL_TRIANGLES, 65538, 65538, false));
+    static_assert(representable(GL_TRIANGLES, 65538, 0, true));
 
     // Preserve offsets/newlines while excluding comments from source matching.
     std::string mask_comments(std::string_view source)
@@ -70,7 +94,8 @@ EglFramebufferFetchSource EglFramebufferFetchSource::prepare(
              std::sregex_iterator(masked.begin(), masked.end(), extension);
         it != std::sregex_iterator(); ++it) {
         const auto offset = static_cast<std::size_t>(it->position());
-        result.fragment.replace(offset, it->length(), it->length(), ' ');
+        const auto length = static_cast<std::size_t>(it->length());
+        result.fragment.replace(offset, length, length, ' ');
     }
     static const std::regex identifier(R"(\bgl_LastFragData\b)");
     static const std::regex access(R"(gl_LastFragData\s*\[\s*0\s*\])");
@@ -80,7 +105,7 @@ EglFramebufferFetchSource EglFramebufferFetchSource::prepare(
         it != std::sregex_iterator(); ++it) {
         const auto offset = static_cast<std::size_t>(it->position());
         std::smatch match;
-        if (!std::regex_search(masked.cbegin() + offset, masked.cend(), match,
+        if (!std::regex_search((*it)[0].first, masked.cend(), match,
                 access, std::regex_constants::match_continuous)) {
             result.error =
                 "host framebuffer fetch requires color attachment zero";
@@ -121,6 +146,9 @@ bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
     bool scissor_enabled, const std::array<std::int32_t, 4>& scissor,
     bool uint_indices)
 {
+    // Reject the entire draw before any primitive can change the target.
+    if (!representable(mode, count, indices.size(), uint_indices))
+        return false;
     glActiveTexture(GL_TEXTURE0 + texture_unit);
     if (!texture_)
         glGenTextures(1, &texture_);
@@ -170,8 +198,6 @@ bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
             narrow[index++] = static_cast<std::uint16_t>(value);
             needs_wide |= value > 65535U;
         }
-        if (needs_wide && !uint_indices)
-            return false;
         glCopyTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(left),
             static_cast<GLint>(bottom), static_cast<GLint>(left),
             static_cast<GLint>(bottom), static_cast<GLsizei>(right - left),
@@ -183,29 +209,24 @@ bool EglFramebufferFetch::draw(GLenum mode, std::uint32_t count,
             GL_STREAM_DRAW);
         glDrawElements(topology, static_cast<GLsizei>(index),
             needs_wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, nullptr);
-        return true;
     };
     if (mode == GL_TRIANGLES) {
         for (std::uint32_t i = 0; i + 2U < count; i += 3U)
-            if (!primitive(GL_TRIANGLES, { i, i + 1U, i + 2U }))
-                return false;
+            primitive(GL_TRIANGLES, { i, i + 1U, i + 2U });
     } else if (mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) {
         for (std::uint32_t i = 2; i < count; ++i) {
             const auto a = mode == GL_TRIANGLE_FAN ? 0U : i - 2U;
             const auto b = i - 1U;
             const auto odd = mode == GL_TRIANGLE_STRIP && (i & 1U);
-            if (!primitive(GL_TRIANGLES, { odd ? b : a, odd ? a : b, i }))
-                return false;
+            primitive(GL_TRIANGLES, { odd ? b : a, odd ? a : b, i });
         }
     } else if (mode == GL_LINES || mode == GL_LINE_STRIP ||
                mode == GL_LINE_LOOP) {
         for (std::uint32_t i = 0; i + 1U < count;
             i += mode == GL_LINES ? 2U : 1U)
-            if (!primitive(GL_LINES, { i, i + 1U }))
-                return false;
-        if (mode == GL_LINE_LOOP && count > 1U &&
-            !primitive(GL_LINES, { count - 1U, 0U }))
-            return false;
+            primitive(GL_LINES, { i, i + 1U });
+        if (mode == GL_LINE_LOOP && count > 1U)
+            primitive(GL_LINES, { count - 1U, 0U });
     } else {
         return false;
     }

@@ -12,6 +12,7 @@ public:
     EglFdProgramTarget(
         GLuint texture, std::shared_ptr<GlesProgramTarget> input);
     ~EglFdProgramTarget() override;
+    GlesProgramTarget& input() const override { return *input_; }
     bool publish(DisplayFrame& frame) override;
     bool immutable_storage() const override { return true; }
 

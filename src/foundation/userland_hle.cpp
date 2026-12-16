@@ -769,6 +769,36 @@ std::optional<std::uint32_t> UserlandHleCall::callable_handler(
     return callable_entry(registration->id, symbol, prefix_arguments);
 }
 
+bool UserlandHleRegistry::owns_trampoline(std::uint32_t address) const
+{
+    const auto page = address & ~(AddressSpace::page_size - 1U);
+    const auto found = trampoline_pages_.find(page);
+    return found != trampoline_pages_.end() && found->second.valid();
+}
+
+std::optional<std::uint32_t> UserlandHleRegistry::allocate_trampoline(Cpu& cpu,
+    std::uint32_t& cursor, std::uint32_t limit, std::span<const std::byte> code)
+{
+    constexpr auto size = AddressSpace::page_size;
+    while (cursor < limit) {
+        const auto page = cursor & ~(size - 1U);
+        if (code.size() <= page + size - cursor) {
+            auto& owner = trampoline_pages_[page];
+            if (memory_.write_code_page(cursor, code, owner)) {
+                const auto address = cursor;
+                cursor += static_cast<std::uint32_t>(code.size());
+                cpu.invalidate_cache_range(address, code.size());
+                return address;
+            }
+            if (owner.valid())
+                return std::nullopt;
+            trampoline_pages_.erase(page);
+        }
+        cursor = page + size;
+    }
+    return std::nullopt;
+}
+
 std::optional<std::uint32_t> UserlandHleCall::callable_entry(
     std::uint16_t id, std::string_view symbol, std::uint8_t prefix_arguments)
 {
@@ -776,27 +806,23 @@ std::optional<std::uint32_t> UserlandHleCall::callable_entry(
         return std::nullopt;
     const auto key = std::tuple { id, std::string { symbol }, prefix_arguments };
     if (const auto alias = registry_.callable_aliases_.find(key);
-        alias != registry_.callable_aliases_.end())
-        return alias->second;
-    const auto address = registry_.persistent_trampoline_cursor_;
-    if (address >= 0x61000000U)
+        alias != registry_.callable_aliases_.end()) {
+        if (registry_.owns_trampoline(alias->second))
+            return alias->second;
+        registry_.installed_calls_.erase(alias->second);
+        registry_.callable_aliases_.erase(alias);
+    }
+    const auto instruction = little_endian_word(
+        arm_svc_opcode | userland_hle_svc_namespace | id);
+    const auto address = registry_.allocate_trampoline(cpu_,
+        registry_.persistent_trampoline_cursor_, 0x61000000U, instruction);
+    if (!address)
         return std::nullopt;
-    const auto page = address & ~(AddressSpace::page_size - 1U);
-    if (!memory_.mapped(page, AddressSpace::page_size) &&
-        !memory_.map(page, AddressSpace::page_size,
-            MemoryPermission::Read | MemoryPermission::Write |
-                MemoryPermission::Execute))
-        return std::nullopt;
-    const auto opcode = arm_svc_opcode | userland_hle_svc_namespace | id;
-    if (!memory_.write32(address, opcode))
-        return std::nullopt;
-    cpu_.invalidate_cache_range(address, sizeof(opcode));
     registry_.register_calls_image_.clear();
-    registry_.installed_calls_.emplace(address,
+    registry_.installed_calls_.emplace(*address,
         UserlandHleRegistry::InstalledCall { id,
             std::string { symbol }, false, { }, prefix_arguments });
-    registry_.persistent_trampoline_cursor_ += sizeof(opcode);
-    registry_.callable_aliases_.emplace(key, address);
+    registry_.callable_aliases_.emplace(key, *address);
     return address;
 }
 
@@ -1005,10 +1031,10 @@ void UserlandHleRegistry::register_function(std::string image_suffix,
 }
 
 void UserlandHleRegistry::register_state_function(std::string image_suffix,
-    std::string symbol, Handler handler)
+    std::string symbol, Handler handler, StateAbi abi)
 {
     register_function(std::move(image_suffix), std::move(symbol), std::move(handler));
-    registrations_.back().register_only = true;
+    registrations_.back().state_abi = abi;
 }
 
 void UserlandHleRegistry::register_thumb_instructions(std::string image_suffix,
@@ -1649,13 +1675,13 @@ struct UserlandHleRegistry::PreparedSharedCache {
         EntryPatch patch;
         RoutineKind kind;
         bool predicate;
-        bool register_only;
+        StateAbi state_abi;
         std::vector<FirmwareRoutine> sites;
 
         static Rule from(const UserlandHleRegistry& registry, const Registration& r)
         {
             return { r.id, registry.rule_key(r), r.lookup, r.patch, r.kind,
-                bool(r.matches_image), r.register_only, r.thumb_instructions };
+                bool(r.matches_image), r.state_abi, r.thumb_instructions };
         }
 
         bool matches(const Registration& r) const
@@ -1666,7 +1692,7 @@ struct UserlandHleRegistry::PreparedSharedCache {
                 key.objc_method == r.objc_instance_method &&
                 key.objc_class_method == r.objc_class_method && lookup == r.lookup &&
                 patch == r.patch && kind == r.kind && predicate == bool(r.matches_image) &&
-                register_only == r.register_only &&
+                state_abi == r.state_abi &&
                 std::ranges::equal(sites, r.thumb_instructions, [](const auto& a, const auto& b) {
                     return a.size == b.size && a.digest == b.digest;
                 });
@@ -2845,13 +2871,13 @@ bool UserlandHleRegistry::dispatch(Cpu& cpu, std::uint32_t process_id,
     call.entry_address_ = entry;
     call.registration_id_ = id;
     const bool eligible = calls && routine_policy_ == RoutinePolicy::PreferFirmware &&
-        !call.prefix_argument_count_ && installed != installed_calls_.end() &&
+        call.prefix_argument_count_ <= 1 && installed != installed_calls_.end() &&
         installed->second.id == id;
     invoke(call, *registration);
     if (eligible && call.allow_register_calls_ && !call.pending_ready_ &&
         !call.tail_call_address_ && !call.resume_original_ &&
         !call.resume_original_persistently_ && deferred_guest_calls_.empty())
-        *calls = register_calls(*registration, entry);
+        *calls = register_calls(*registration, entry, call.prefix_argument(0));
     return finish_call(call);
 }
 
@@ -2886,34 +2912,43 @@ void UserlandHleRegistry::invoke(UserlandHleCall& call,
 }
 
 execution::RegisterCallBatch* UserlandHleRegistry::register_calls(
-    const Registration& registration, std::uint32_t entry)
+    const Registration& registration, std::uint32_t entry,
+    std::optional<std::uint32_t> required_r0)
 {
-    auto& entries = register_calls_.entries;
-    if (register_calls_image_ != registration.image_suffix) {
+    auto& batch = register_calls_;
+    // A dispatch table is common to all its contexts. Keep its learned
+    // entries on a switch, but never mix ordinary and prefixed ABIs.
+    if (register_calls_image_ != registration.image_suffix ||
+        batch.required_r0.has_value() != required_r0.has_value()) {
         register_calls_image_ = registration.image_suffix;
-        entries = {};
+        batch.entries = {};
     }
-    // The fixed wire table can be smaller than the set of installed
-    // setters. Learn exact ARM entries from ordinary calls, so unused
-    // exports cannot permanently displace a setter on the hot path.
-    if (entry && registration.register_only && !registration.prefix &&
+    batch.required_r0 = required_r0;
+    auto entries = std::span { batch.entries }.first(
+        batch.entries.size() - (required_r0 ? 1U : 0U));
+    // Learn exact ARM entries from ordinary calls. The bounded wire table
+    // should reflect the hot setters, not the order of the installed exports.
+    const auto allowed = required_r0 ? registration.state_abi == StateAbi::ContextFirst
+                                     : registration.state_abi != StateAbi::None;
+    if (entry && allowed && !registration.prefix &&
         registration.kind == RoutineKind::Bridge && registration.patch == EntryPatch::Memory &&
         std::none_of(entries.begin(), entries.end(),
             [entry](const auto& item) { return item.address == entry; })) {
         const auto found = installed_calls_.find(entry);
         if (found != installed_calls_.end()) {
             const auto& installed = found->second;
-            if (installed.id == registration.id && installed.symbol == registration.symbol &&
-                !installed.thumb && !installed.prefix_arguments &&
-                installed.original.size() == sizeof(std::uint32_t) &&
-                !installed.original_entry && !installed.argument_guard_patch) {
+            const bool exact = required_r0
+                ? installed.prefix_arguments == 1 && installed.original.empty()
+                : !installed.prefix_arguments && installed.original.size() == sizeof(std::uint32_t);
+            if (exact && installed.id == registration.id && installed.symbol == registration.symbol &&
+                !installed.thumb && !installed.original_entry && !installed.argument_guard_patch) {
                 std::move_backward(entries.begin(), entries.end() - 1, entries.end());
                 entries.front() = { entry,
                     arm_svc_opcode | userland_hle_svc_namespace | registration.id };
             }
         }
     }
-    return entries.front().address ? &register_calls_ : nullptr;
+    return entries.front().address ? &batch : nullptr;
 }
 
 void UserlandHleRegistry::replay_register_calls(Cpu& cpu,
@@ -2923,17 +2958,25 @@ void UserlandHleRegistry::replay_register_calls(Cpu& cpu,
     // handlers without modifying the CPU state at the subsequent stop.
     if (count > register_calls_.calls.size())
         throw std::logic_error { "invalid register-only call count" };
+    const auto prefix = register_calls_.required_r0;
     for (const auto& logged : std::span { register_calls_.calls }.first(count)) {
         const auto& entry = register_calls_.entries.at(logged.index);
         const auto* target = find_registration(
             static_cast<std::uint16_t>(entry.instruction & userland_hle_call_mask));
-        if (!target || !target->register_only ||
+        if (!entry.address || !target || target->state_abi == StateAbi::None ||
+            (prefix && (target->state_abi != StateAbi::ContextFirst ||
+                           logged.arguments[0] != *prefix)) ||
             target->image_suffix != register_calls_image_)
             throw std::logic_error { "invalid register-only HLE" };
         UserlandHleCall call { *this, cpu, memory_, output_, process_id, target->symbol };
         call.entry_address_ = entry.address;
         call.registration_id_ = target->id;
-        std::copy_n(logged.arguments, 4U, call.saved_arguments_.emplace().begin());
+        if (prefix) {
+            call.prefix_argument_count_ = 1;
+            call.prefix_arguments_[0] = logged.arguments[0];
+        }
+        std::copy_n(logged.arguments + call.prefix_argument_count_,
+            4U - call.prefix_argument_count_, call.saved_arguments_.emplace().begin());
         invoke(call, *target);
         if (call.pending_ready_ || call.tail_call_address_ || call.resume_original_ ||
             call.resume_original_persistently_)
@@ -2983,14 +3026,14 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
             return false;
         }
         auto trampoline = persistent_trampolines_.find(original_entry);
-        if (trampoline == persistent_trampolines_.end()) {
+        if (trampoline == persistent_trampolines_.end() ||
+            !owns_trampoline(trampoline->second)) {
             const auto original_size = installed->second.original.size();
             if (original_size != sizeof(std::uint32_t) &&
                 !(installed->second.thumb &&
                     original_size == sizeof(std::uint16_t))) {
                 return false;
             }
-            const auto address = persistent_trampoline_cursor_;
             const auto code =
                 installed->second.thumb
                     ? make_persistent_thumb_trampoline(
@@ -3000,28 +3043,12 @@ bool UserlandHleRegistry::finish_call(UserlandHleCall& call)
                           original_entry)
                     : make_persistent_arm_trampoline(
                           installed->second.original, original_entry);
-            const auto first_page = address & ~(AddressSpace::page_size - 1U);
-            const auto last_page =
-                (address + static_cast<std::uint32_t>(code.size()) - 1U) &
-                ~(AddressSpace::page_size - 1U);
-            for (auto page = first_page;; page += AddressSpace::page_size) {
-                if (!memory_.mapped(page, AddressSpace::page_size) &&
-                    !memory_.map(page, AddressSpace::page_size,
-                        MemoryPermission::Read | MemoryPermission::Write |
-                            MemoryPermission::Execute)) {
-                    return false;
-                }
-                if (page == last_page)
-                    break;
-            }
-            if (!memory_.copy_in(address, code)) {
+            const auto address = allocate_trampoline(
+                cpu, persistent_trampoline_cursor_, 0x61000000U, code);
+            if (!address)
                 return false;
-            }
-            cpu.invalidate_cache_range(address, code.size());
-            trampoline =
-                persistent_trampolines_.emplace(original_entry, address).first;
-            persistent_trampoline_cursor_ +=
-                static_cast<std::uint32_t>(code.size());
+            trampoline = persistent_trampolines_.insert_or_assign(
+                original_entry, *address).first;
         }
         registers[15] = trampoline->second;
         if (call.original_continuation_) {
@@ -3095,27 +3122,22 @@ std::optional<std::uint32_t> UserlandHleRegistry::install_continuation(Cpu& cpu,
     if (!continuation)
         return std::nullopt;
     std::uint32_t address { };
-    if (!available_continuation_trampolines_.empty()) {
-        address = available_continuation_trampolines_.back();
+    while (!available_continuation_trampolines_.empty()) {
+        const auto candidate = available_continuation_trampolines_.back();
         available_continuation_trampolines_.pop_back();
-    } else {
-        address = continuation_trampoline_cursor_;
-        continuation_trampoline_cursor_ += sizeof(std::uint32_t);
+        if (owns_trampoline(candidate)) {
+            address = candidate;
+            break;
+        }
     }
-    const auto page = address & ~(AddressSpace::page_size - 1U);
-    if (!memory_.mapped(page, AddressSpace::page_size) &&
-        !memory_.map(page, AddressSpace::page_size,
-            MemoryPermission::Read | MemoryPermission::Write |
-                MemoryPermission::Execute)) {
-        return std::nullopt;
-    }
-    const auto opcode =
-        arm_svc_opcode | userland_hle_svc_namespace | continuation_hle_call;
-    if (memory_.read32(address) != opcode) {
-        const auto instruction = little_endian_word(opcode);
-        if (!memory_.copy_in(address, instruction))
+    if (!address) {
+        const auto instruction = little_endian_word(
+            arm_svc_opcode | userland_hle_svc_namespace | continuation_hle_call);
+        const auto entry = allocate_trampoline(
+            cpu, continuation_trampoline_cursor_, 0x62000000U, instruction);
+        if (!entry)
             return std::nullopt;
-        cpu.invalidate_cache_range(address, instruction.size());
+        address = *entry;
     }
     pending_continuations_.emplace(address,
         PendingContinuation { return_address, std::move(continuation) });
@@ -3238,24 +3260,14 @@ bool UserlandHleRegistry::deliver_deferred_guest_function(
 std::optional<std::uint32_t>
 UserlandHleRegistry::prepare_thread_callback_return(Cpu& cpu)
 {
-    if (thread_callback_return_address_ != 0)
+    if (owns_trampoline(thread_callback_return_address_))
         return thread_callback_return_address_;
-
-    constexpr std::uint32_t address = 0x62000000U;
-    const auto page = address & ~(AddressSpace::page_size - 1U);
-    if (!memory_.mapped(page, AddressSpace::page_size) &&
-        !memory_.map(page, AddressSpace::page_size,
-            MemoryPermission::Read | MemoryPermission::Write |
-                MemoryPermission::Execute)) {
-        return std::nullopt;
-    }
+    std::uint32_t cursor = 0x62000000U;
     const auto instruction =
         little_endian_word(arm_svc_opcode | userland_hle_svc_namespace |
                            thread_callback_return_hle_call);
-    if (!memory_.copy_in(address, instruction))
-        return std::nullopt;
-    cpu.invalidate_cache_range(address, instruction.size());
-    thread_callback_return_address_ = address;
+    const auto address = allocate_trampoline(cpu, cursor, 0x63000000U, instruction);
+    thread_callback_return_address_ = address.value_or(0U);
     return address;
 }
 
@@ -3441,6 +3453,7 @@ void UserlandHleRegistry::reset_mappings()
     string_cursor_ = 0;
     data_pages_.clear();
     data_cursor_ = 0;
+    trampoline_pages_.clear();
     persistent_trampolines_.clear();
     persistent_trampoline_cursor_ = 0x60000000U;
     pending_continuations_.clear();
@@ -3490,13 +3503,24 @@ void UserlandHleRegistry::inherit_mappings(const UserlandHleRegistry& parent)
     string_cursor_ = parent.string_cursor_;
     data_pages_ = parent.data_pages_;
     data_cursor_ = parent.data_cursor_;
+    // Inherited entries remain callable. Allocate new code on private pages
+    // instead of extending an inherited (possibly shared) mapping.
+    trampoline_pages_.clear();
+    for (const auto& [page, owner] : parent.trampoline_pages_)
+        if (owner.valid())
+            trampoline_pages_.emplace(page,
+                memory_.observe_mapping(page, AddressSpace::page_size));
+    const auto next_page = [](std::uint32_t cursor) {
+        constexpr auto mask = AddressSpace::page_size - 1U;
+        return (cursor + mask) & ~mask;
+    };
     persistent_trampolines_ = parent.persistent_trampolines_;
-    persistent_trampoline_cursor_ = parent.persistent_trampoline_cursor_;
+    persistent_trampoline_cursor_ = next_page(parent.persistent_trampoline_cursor_);
     pending_continuations_.clear();
     deferred_guest_calls_.clear();
     available_continuation_trampolines_ =
         parent.available_continuation_trampolines_;
-    continuation_trampoline_cursor_ = parent.continuation_trampoline_cursor_;
+    continuation_trampoline_cursor_ = next_page(parent.continuation_trampoline_cursor_);
     thread_callback_return_address_ = parent.thread_callback_return_address_;
     pending_thread_callbacks_.clear();
 }

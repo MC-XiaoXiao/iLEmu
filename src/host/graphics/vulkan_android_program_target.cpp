@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "vulkan_android_program_target.hpp"
 #include "graphics/gles_renderer.hpp"
+#include "program_target_fence.hpp"
 #include "vulkan_program_transfer.hpp"
 #include <algorithm>
 #include <cstring>
@@ -22,33 +23,33 @@ namespace {
         SharedTarget(std::shared_ptr<GlesRenderer> owner,
             std::shared_ptr<HostSurface> surface,
             std::shared_ptr<VulkanProgramTargetAllocation> allocation, int fd,
-            std::function<bool(int)> publish)
+            std::function<int(int)> publish)
             : AndroidProgramTarget { std::move(owner), std::move(surface) }
             , allocation_ { std::move(allocation) }
-            , fd_ { fd }
+            , ready_ { fd }
             , publish_ { std::move(publish) }
         {
-        }
-        ~SharedTarget() override
-        {
-            if (fd_ >= 0)
-                close(fd_);
         }
         AHardwareBuffer* buffer() const override
         {
             return allocation_->buffer();
         }
-        int take_ready_fd() override { return std::exchange(fd_, -1); }
+        int take_ready_fd() override { return ready_.take(); }
         void retain_import(std::shared_ptr<void> image) override
         {
             allocation_->retain_import(std::move(image));
         }
-        bool publish(int fd) override { return publish_(fd); }
+        bool publish(int fd) override
+        {
+            invalidate_publication();
+            ready_.publish(fd, publish_);
+            return true;
+        }
 
     private:
         std::shared_ptr<VulkanProgramTargetAllocation> allocation_;
-        int fd_;
-        std::function<bool(int)> publish_;
+        ProgramTargetFence ready_;
+        std::function<int(int)> publish_;
     };
 }
 
@@ -77,13 +78,11 @@ bool configure_android_program_target(VkPhysicalDevice physical,
                 return std::strcmp(name, extension.extensionName) == 0;
             }))
             return false;
-    VkPhysicalDeviceExternalSemaphoreInfo info {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO
-    };
+    VkPhysicalDeviceExternalSemaphoreInfo info { };
+    info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
     info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-    VkExternalSemaphoreProperties semaphore {
-        VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES
-    };
+    VkExternalSemaphoreProperties semaphore { };
+    semaphore.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
     vkGetPhysicalDeviceExternalSemaphoreProperties(physical, &info, &semaphore);
     constexpr auto required_features =
         VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
@@ -123,12 +122,12 @@ VulkanProgramTargetAllocation::VulkanProgramTargetAllocation(
                             AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
         if (AHardwareBuffer_allocate(&description, &buffer_) != 0)
             throw std::runtime_error { "allocate shader input buffer" };
-        VkExternalMemoryImageCreateInfo external {
-            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO
-        };
+        VkExternalMemoryImageCreateInfo external { };
+        external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
         external.handleTypes =
             VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-        VkImageCreateInfo image { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        VkImageCreateInfo image { };
+        image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         image.pNext = &external;
         image.imageType = VK_IMAGE_TYPE_2D;
         image.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -146,12 +145,10 @@ VulkanProgramTargetAllocation::VulkanProgramTargetAllocation(
             reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
                 vkGetDeviceProcAddr(
                     device_, "vkGetAndroidHardwareBufferPropertiesANDROID"));
-        VkAndroidHardwareBufferFormatPropertiesANDROID format {
-            VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID
-        };
-        VkAndroidHardwareBufferPropertiesANDROID properties {
-            VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID
-        };
+        VkAndroidHardwareBufferFormatPropertiesANDROID format { };
+        format.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
+        VkAndroidHardwareBufferPropertiesANDROID properties { };
+        properties.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
         properties.pNext = &format;
         check(get_properties(device_, buffer_, &properties),
             "query shader input buffer");
@@ -168,18 +165,15 @@ VulkanProgramTargetAllocation::VulkanProgramTargetAllocation(
         while (type < types.memoryTypeCount &&
                !(properties.memoryTypeBits & (1U << type)))
             ++type;
-        VkImportAndroidHardwareBufferInfoANDROID imported {
-            VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID
-        };
+        VkImportAndroidHardwareBufferInfoANDROID imported { };
+        imported.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
         imported.buffer = buffer_;
-        VkMemoryDedicatedAllocateInfo dedicated {
-            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO
-        };
+        VkMemoryDedicatedAllocateInfo dedicated { };
+        dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
         dedicated.pNext = &imported;
         dedicated.image = image_;
-        VkMemoryAllocateInfo allocation {
-            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
-        };
+        VkMemoryAllocateInfo allocation { };
+        allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         allocation.pNext = &dedicated;
         allocation.allocationSize = properties.allocationSize;
         allocation.memoryTypeIndex = type;
@@ -229,7 +223,7 @@ void VulkanProgramTargetAllocation::transfer(VkCommandBuffer command,
 std::shared_ptr<GlesProgramTarget> make_android_program_target(
     std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface,
     std::shared_ptr<VulkanProgramTargetAllocation> allocation, int ready_fd,
-    std::function<bool(int)> publish)
+    std::function<int(int)> publish)
 {
     try {
         return std::make_shared<SharedTarget>(std::move(owner),

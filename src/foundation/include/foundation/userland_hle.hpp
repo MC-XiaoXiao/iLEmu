@@ -26,13 +26,13 @@
 #include <vector>
 
 #include "execution/run.hpp"
+#include "foundation/address_space.hpp"
 #include "foundation/arm_cpu_model.hpp"
 #include "foundation/content_identity.hpp"
 #include "foundation/firmware_routine.hpp"
 
 namespace ilemu {
 
-class AddressSpace;
 class Cpu;
 class DyldSharedCache;
 class ImmutableArtifactView;
@@ -241,8 +241,11 @@ public:
         RoutineKind kind = RoutineKind::Bridge);
     // Synchronous void bridge. Only r0..r3 are inputs. No access to
     // guest memory, registers, callbacks, scheduling or other threads.
+    // ContextFirst also permits one leading context word. The remaining
+    // inputs must fit r1..r3 and touch only CPU context state.
+    enum class StateAbi { None, Direct, ContextFirst };
     void register_state_function(std::string image_suffix, std::string symbol,
-        Handler handler);
+        Handler handler, StateAbi abi = StateAbi::Direct);
     // Sites in one routine share a handler and a stable symbol-based rule key.
     // Locate each implementation within the symbol's Thumb instructions, then
     // verify it again before installing its instruction-fetch overlay.
@@ -403,7 +406,7 @@ private:
         RoutineKind kind { RoutineKind::Bridge };
         std::vector<FirmwareRoutine> thumb_instructions { };
         std::function<bool(const MachOImage&)> matches_image { };
-        bool register_only { };
+        StateAbi state_abi { StateAbi::None };
     };
     [[nodiscard]] static constexpr bool uses_instruction_overlay(EntryPatch patch)
     {
@@ -588,7 +591,8 @@ private:
     void park_call(UserlandHleCall& call);
     void invoke(UserlandHleCall& call, const Registration& registration);
     execution::RegisterCallBatch* register_calls(
-        const Registration& registration, std::uint32_t entry);
+        const Registration& registration, std::uint32_t entry,
+        std::optional<std::uint32_t> required_r0);
     bool finish_call(UserlandHleCall& call);
     std::map<std::string, std::function<void(UserlandHleCall&, const Handler&)>>
         call_gates_;
@@ -654,6 +658,10 @@ private:
     std::uint32_t string_cursor_ { };
     std::set<std::uint32_t> data_pages_;
     std::uint32_t data_cursor_ { };
+    [[nodiscard]] bool owns_trampoline(std::uint32_t address) const;
+    [[nodiscard]] std::optional<std::uint32_t> allocate_trampoline(Cpu& cpu,
+        std::uint32_t& cursor, std::uint32_t limit, std::span<const std::byte> code);
+    std::map<std::uint32_t, AddressSpace::MappingObservation> trampoline_pages_;
     std::map<std::uint32_t, std::uint32_t> persistent_trampolines_;
     std::uint32_t persistent_trampoline_cursor_ { 0x60000000U };
     std::map<std::uint32_t, PendingContinuation> pending_continuations_;

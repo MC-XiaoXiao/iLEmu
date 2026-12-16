@@ -49,5 +49,5 @@ private:
 [[nodiscard]] std::shared_ptr<GlesProgramTarget> make_android_program_target(
     std::shared_ptr<GlesRenderer> owner, std::shared_ptr<HostSurface> surface,
     std::shared_ptr<VulkanProgramTargetAllocation> allocation, int ready_fd,
-    std::function<bool(int)> publish);
+    std::function<int(int)> publish);
 }

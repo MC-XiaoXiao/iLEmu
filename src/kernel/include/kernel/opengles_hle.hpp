@@ -146,6 +146,7 @@ private:
     };
     struct ContextState {
         ResourceIdentity identity { std::make_shared<ResourceLifetime>() };
+        std::uint32_t gl_error { };
         std::uint32_t client_api { 1U };
         std::uint32_t gpu_priority { 1U };
         bool background_rendering { };
@@ -243,6 +244,7 @@ private:
         }
         [[nodiscard]] std::uint32_t framebuffer_samples(std::uint32_t name) const;
         [[nodiscard]] bool matching_samples(std::uint32_t name) const;
+        [[nodiscard]] std::uint32_t presentation_framebuffer() const;
         [[nodiscard]] std::array<std::int32_t, 4> raster_box(
             std::array<std::int32_t, 4> box) const;
         std::uint32_t bound_renderbuffer { };
@@ -377,11 +379,17 @@ private:
         bool premultiplied { };
         SurfaceState* display_surface { };
         ResourceIdentity surface_identity { };
+        bool stencil_attachment { };
     };
 
+    struct ProgramIssuer {
+        std::uint32_t handle { };
+        ResourceIdentity identity;
+    };
     struct PendingProgramTarget {
         RenderTargetBinding binding;
         DisplayFrame frame;
+        ProgramIssuer issuer { };
     };
     [[nodiscard]] bool program_draw_needs_flush(
         const RenderTargetBinding& binding,
@@ -400,6 +408,7 @@ private:
     void collect_program_draw_errors();
 
     [[nodiscard]] ThreadState& thread(UserlandHleCall& call);
+    [[nodiscard]] std::uint32_t context_handle(UserlandHleCall& call);
     [[nodiscard]] ContextState* current_context(UserlandHleCall& call);
     [[nodiscard]] ContextState* eagl_context(UserlandHleCall& call);
     [[nodiscard]] ContextState default_context_state(
@@ -439,7 +448,7 @@ private:
     void drain_guest_records(AddressSpace& memory, UserlandHleCall* call);
     void inherit_guest_frontend(const OpenGlesHle& parent,
         std::size_t parent_processor, AddressSpace& memory);
-    void set_gl_error(std::size_t processor, std::uint32_t error);
+    void set_gl_error(const StateCall& call, std::uint32_t error);
     void alpha_function(const StateCall& call, float reference);
     void matrix_data(const StateCall& call);
     void transform(const StateCall& call);
@@ -603,7 +612,7 @@ private:
     [[nodiscard]] std::optional<FrameDrawPredecessor> frame_draw_predecessor(
         UserlandHleCall& call);
     [[nodiscard]] bool defer_frame_draw_error(
-        std::size_t processor, std::uint32_t error);
+        const ResourceIdentity& context, std::uint32_t error);
     void clear_frame_async(UserlandHleCall& call,
         const RenderTargetBinding& binding, std::uint32_t color,
         std::array<bool, 4> color_mask,
@@ -631,7 +640,7 @@ private:
     void service_frame_draw(bool process_live);
     void cancel_frame_draw(std::optional<std::size_t> processor);
     [[nodiscard]] std::shared_ptr<const GlesWorkCompletion>
-    frame_draw_dependency(std::optional<std::size_t> processor = {}) const;
+    frame_draw_dependency(std::optional<std::uint32_t> context = {}) const;
     void await_frame_draw(
         UserlandHleCall& call, std::shared_ptr<FrameDraw> pending);
     [[nodiscard]] bool prepare_program_attributes(UserlandHleCall& call,
@@ -657,10 +666,18 @@ private:
     }
     [[nodiscard]] bool graphics_call_ready(UserlandHleCall& call,
         const GraphicsHandler& handler);
-    void await_program_flush(
-        UserlandHleCall& call, UserlandHleRegistry::Handler handler);
+    enum class FlushScope { Context, Process };
+    struct ProgramFlush {
+        ProgramIssuer issuer;
+        GlesRenderTargetKey key;
+        FlushScope scope;
+    };
+    void await_program_flush(UserlandHleCall& call,
+        UserlandHleRegistry::Handler handler, FlushScope scope = FlushScope::Context);
+    void record_program_error(const ProgramIssuer& issuer, std::uint32_t error);
     void fail_program_flush(UserlandHleCall& call,
-        const UserlandHleRegistry::Handler& handler, std::uint32_t error);
+        const UserlandHleRegistry::Handler& handler, const ProgramFlush& flush,
+        std::uint32_t error);
     bool program_flush_failed_ { };
     void finish_async(UserlandHleCall& call, bool finish);
     using HostCompletion = std::function<void(UserlandHleCall&,

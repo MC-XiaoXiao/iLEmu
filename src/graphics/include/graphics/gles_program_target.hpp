@@ -34,6 +34,13 @@ public:
         return surface_;
     }
 
+    // Worker-only. Publication copies the entire image and returns ownership
+    // to the shader API. A later draw consumes this exact snapshot once.
+    void published();
+    [[nodiscard]] bool reusable_by(const GlesRenderer& renderer,
+        const HostSurface& surface, std::uint64_t through) const;
+    void invalidate_publication() { published_generation_ = 0; }
+
 protected:
     GlesProgramTarget(std::shared_ptr<GlesRenderer> owner,
         std::shared_ptr<HostSurface> surface, DeviceIdentity device = { })
@@ -46,5 +53,8 @@ protected:
     std::shared_ptr<GlesRenderer> owner_;
     std::shared_ptr<HostSurface> surface_;
     DeviceIdentity device_;
+
+private:
+    std::uint64_t published_generation_ { }, incarnation_ { }, revision_ { };
 };
 }

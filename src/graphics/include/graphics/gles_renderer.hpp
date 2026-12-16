@@ -96,6 +96,13 @@ public:
     [[nodiscard]] virtual bool draw(DisplayFrame& frame,
         GlesRenderTargetKey target, std::span<const GlesRasterVertex> vertices,
         std::uint32_t mode, const GlesRasterState& state) = 0;
+    // Nonblocking proof about the entire stream, including previously bound
+    // targets. Only meaningful at an idle host FIFO boundary.
+    enum class FlushStatus { Unknown, Clean, Covered };
+    [[nodiscard]] virtual FlushStatus try_flush_status() const
+    {
+        return FlushStatus::Unknown;
+    }
     // Makes recorded work visible to the host queue without waiting for it.
     [[nodiscard]] virtual bool flush(GlesRenderTargetKey target) = 0;
     // Waits for recorded work without materializing the target on the CPU.

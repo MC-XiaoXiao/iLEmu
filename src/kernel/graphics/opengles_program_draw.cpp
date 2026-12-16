@@ -28,12 +28,10 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
             return false;
         first = draw.minimum_index;
         vertex_count = static_cast<std::uint32_t>(draw.maximum_index) - first + 1U;
-        referenced.resize((vertex_count + 63U) / 64U, 0);
         for (auto& index : draw.indices) {
             if (index < first || index > draw.maximum_index)
                 return false;
             index = static_cast<std::uint16_t>(index - first);
-            referenced[index / 64U] |= std::uint64_t { 1 } << (index % 64U);
         }
     }
     const auto used = [&](std::uint32_t index) {
@@ -91,6 +89,18 @@ bool OpenGlesHle::prepare_program_attributes(UserlandHleCall& call,
                 return false;
             attribute.client.resize(
                 static_cast<std::size_t>(vertex_count) * element_size);
+            if (draw.indices.empty() && stride == element_size) {
+                if (!call.memory().copy_out(static_cast<std::uint32_t>(start),
+                        attribute.client))
+                    return false;
+                continue;
+            }
+            // VBO-only draws never need the sparse client-memory bitmap.
+            if (!draw.indices.empty() && referenced.empty()) {
+                referenced.resize((vertex_count + 63U) / 64U, 0);
+                for (const auto index : draw.indices)
+                    referenced[index / 64U] |= std::uint64_t { 1 } << (index % 64U);
+            }
             // Read only referenced vertices. Sparse client arrays can cross
             // unmapped gaps, and padding need not be readable guest memory.
             for (std::uint32_t next = 0; next < vertex_count;) {
@@ -126,8 +136,6 @@ void OpenGlesHle::retire_thread(std::size_t processor, AddressSpace& memory)
     // host resource references through execution; late results have no copyout.
     if (sync_lease_ && sync_lease_->owner == processor)
         sync_lease_->cancelled = true;
-    if (program_renderer_)
-        program_renderer_->retire_issuer(processor);
     threads_.erase(processor);
 }
 
@@ -135,11 +143,17 @@ void OpenGlesHle::collect_program_draw_errors()
 {
     if (!program_renderer_)
         return;
-    for (const auto issuer : program_renderer_->collect_errors()) {
-        auto& error = threads_[issuer].gl_error;
+    for (const auto& [issuer, code] : program_renderer_->collect_errors()) {
+        const auto context = contexts_.find(static_cast<std::uint32_t>(issuer));
+        if (context == contexts_.end())
+            continue;
+        auto& error = context->second.gl_error;
         if (error == gles_abi::no_error)
-            error = gles_abi::invalid_operation;
+            error = code;
     }
+    if (pending_program_target_ &&
+        program_renderer_->target_failed(pending_program_target_->binding.key))
+        pending_program_target_.reset();
 }
 
 bool OpenGlesHle::program_draw_needs_flush(const RenderTargetBinding& binding,
@@ -148,15 +162,18 @@ bool OpenGlesHle::program_draw_needs_flush(const RenderTargetBinding& binding,
     if (!pending_program_target_)
         return false;
     const auto& pending = pending_program_target_->binding;
-    if (pending.key != binding.key)
+    if (pending.key != binding.key || pending.host_surface != binding.host_surface ||
+        pending.inverted_vertical != binding.inverted_vertical ||
+        pending.stencil_attachment != binding.stencil_attachment)
         return true;
     for (const auto name : textures) {
         if (name == 0U)
             continue;
         if (name == pending.framebuffer_texture)
             return true;
-        const auto* texture = resources_.texture(name);
-        if (texture && pending.backing_identifier)
+        if (!pending.backing_identifier)
+            continue;
+        if (const auto* texture = resources_.texture(name))
             for (const auto& [level, image] : texture->levels) {
                 static_cast<void>(level);
                 if (image.surface_id == pending.backing_identifier)
@@ -171,15 +188,14 @@ void OpenGlesHle::execute_program_draw(UserlandHleCall& call,
     GlesProgramDraw&& draw, std::uint32_t mode,
     const GlesRasterState& state, bool indexed)
 {
-    if (pending_program_target_) {
-        frame.pixels.clear();
-    }
     collect_program_draw_errors();
+    if (pending_program_target_)
+        frame.pixels.clear();
     std::shared_ptr<GlesProgramWorker::PreparedDraw> prepared;
     std::size_t bytes = 0;
     try {
         prepared = program_renderer_->prepare_draw(frame, binding.key, std::move(draw),
-            mode, state, call.cpu().processor_id(), bytes,
+            mode, state, context_handle(call), bytes,
             !pending_program_target_, binding.host_surface != nullptr,
             *surface_store_);
     } catch (const std::bad_alloc&) {
@@ -313,9 +329,12 @@ void OpenGlesHle::submit_program_draw(UserlandHleCall& call,
         return;
     }
     performance_counters().record_draw();
-    if (!pending_program_target_)
+    if (!pending_program_target_) {
+        const auto handle = context_handle(call);
         pending_program_target_ = PendingProgramTarget { binding,
-            DisplayFrame { dimensions.width, dimensions.height, 0, { } } };
+            DisplayFrame { dimensions.width, dimensions.height, 0, { } },
+            { handle, contexts_.at(handle).identity } };
+    }
     release_admission();
 }
 

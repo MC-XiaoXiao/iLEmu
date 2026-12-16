@@ -39,7 +39,6 @@ namespace {
 
     std::atomic_uint64_t completion_generation { 1 };
     thread_local std::uint64_t executing_work_sequence { };
-    thread_local std::weak_ptr<const GlesRenderer> submitted_compositor;
     std::mutex wake_mutex;
     std::condition_variable host_activity;
     std::size_t host_activity_waiters { };
@@ -88,6 +87,20 @@ namespace {
     struct Backend {
         std::atomic_bool retiring { false };
         std::unique_ptr<GlesProgramRenderer> renderer;
+
+        // A failed initial draw or publication cannot be continued or read
+        // back. Cleanup runs on the same worker, including on exceptions.
+        template<class Operation>
+        bool update_target(GlesRenderTargetKey key, Operation&& operation)
+        {
+            try {
+                if (operation())
+                    return true;
+            } catch (...) {
+            }
+            renderer->discard_target(key);
+            return false;
+        }
     };
 
     struct CommandScheduling {
@@ -152,21 +165,22 @@ namespace {
             credit->armed = true;
             return credit;
         }
+        enum class WriteFailure { Quarantine, RestoreWriter };
         std::shared_ptr<GlesWorkResult> submit_host(std::size_t bytes,
             std::function<bool(DisplayFrame&)> execute,
             std::size_t command_bytes = 0,
             std::shared_ptr<HostSurface> write_target = { },
             Scheduling scheduling = { },
             std::shared_ptr<const GlesWorkCompletion> predecessor = { },
-            bool* defer_wake = nullptr)
+            bool* defer_wake = nullptr,
+            WriteFailure failure = WriteFailure::Quarantine)
         {
             if (bytes > payload_limit || command_bytes > payload_limit)
                 throw std::length_error { "GLES result exceeds 64 MiB" };
             auto result = std::make_shared<GlesWorkResult>();
             Command command { 0, command_bytes,
-                [result, bytes, write_target, predecessor,
-                    execute = std::move(execute)] {
-                    static_cast<void>(write_target);
+                [result, bytes, write_target, predecessor, failure,
+                    execute = std::move(execute)](auto previous) {
                     bool success = false;
                     try {
                         success = (!predecessor || predecessor->succeeded()) &&
@@ -178,8 +192,13 @@ namespace {
                         std::vector<std::uint32_t>().swap(result->frame.pixels);
                         success = false;
                     }
+                    // A failed external publication discards the shader
+                    // attachment. The canonical renderer independently
+                    // validates its image and any accepted GPU generation.
+                    if (!success && write_target && failure == WriteFailure::RestoreWriter)
+                        write_target->abandon_write(result->completion(), std::move(previous));
                     result->publish(success);
-                }, std::move(scheduling) };
+                }, std::move(scheduling), {} };
             std::unique_lock lock { credits_->mutex };
             if (!capacity_locked(bytes, command_bytes))
                 return { };
@@ -193,6 +212,8 @@ namespace {
                     result->completion(), previous, predecessor))
                 return { };
             command.sequence = sequence;
+            if (failure == WriteFailure::RestoreWriter)
+                command.previous_writer = previous;
             try {
                 commands_.push_back(std::move(command));
             } catch (...) {
@@ -225,12 +246,15 @@ namespace {
             return result;
         }
 
-        bool compositor_covers_flush(const GlesRenderer& renderer)
+        GlesRenderer::FlushStatus flush_status(const GlesRenderer& renderer)
         {
+            // Exclude admission through the backend's nonblocking probe. A
+            // spinning idle worker is just as safe as one already asleep.
             std::unique_lock lock { credits_->mutex, std::try_to_lock };
-            return lock && waiting_ && !assisting_ && !maintenance_ && !stopping_ &&
-                   owners_retiring_ == 0 && credits_->count == 0 &&
-                   last_compositor_.lock().get() == &renderer;
+            if (!lock || assisting_ || maintenance_ || stopping_ ||
+                owners_retiring_ || credits_->count)
+                return GlesRenderer::FlushStatus::Unknown;
+            return renderer.try_flush_status();
         }
 
         void wake_worker()
@@ -399,8 +423,9 @@ namespace {
         struct Command {
             std::uint64_t sequence;
             std::size_t bytes;
-            std::function<void()> execute;
+            std::function<void(std::shared_ptr<const GlesWorkCompletion>)> execute;
             Scheduling scheduling;
+            std::shared_ptr<const GlesWorkCompletion> previous_writer;
         };
         void run()
         {
@@ -471,15 +496,12 @@ namespace {
         {
             // No queue lock spans driver work or owned payload destruction.
             executing_work_sequence = command.sequence;
-            command.execute();
+            command.execute(std::move(command.previous_writer));
             executing_work_sequence = 0;
             command.execute = { };
             command.scheduling.domain.reset();
             {
                 std::unique_lock lock { credits_->mutex };
-                // Replace the record even for unrelated commands. Only the
-                // last executed job can vouch for an empty Guest stream.
-                last_compositor_ = std::move(submitted_compositor);
                 completed_sequence_ = commands_.empty() ? next_sequence_ - 1U
                     : std::min_element(commands_.begin(), commands_.end(),
                           [](const auto& left, const auto& right) {
@@ -553,7 +575,6 @@ namespace {
         std::shared_ptr<Credits> credits_;
         std::condition_variable available_;
         std::deque<Command> commands_;
-        std::weak_ptr<const GlesRenderer> last_compositor_;
         std::uint64_t next_sequence_ { 1 }, completed_sequence_ { };
         bool stopping_ { }, maintenance_ { };
         bool waiting_ { }, assisting_ { }, wake_sent_ { };
@@ -882,15 +903,23 @@ bool GlesCopyAssist::available()
     return assist_enabled && !pending_copy.executor;
 }
 
-void GlesCopyAssist::compositor_submitted(const GlesRenderer& renderer)
-{
-    if (executing_work_sequence)
-        submitted_compositor = renderer.weak_from_this();
-}
-
 bool GlesCopyAssist::compositor_covers_flush(const GlesRenderer& renderer)
 {
-    return available() && shared_executor()->compositor_covers_flush(renderer);
+    return available() &&
+           shared_executor()->flush_status(renderer) == GlesRenderer::FlushStatus::Covered;
+}
+
+bool GlesCopyAssist::flush_redundant(const GlesRenderer& renderer)
+{
+    if (pending())
+        return false;
+    const auto status = shared_executor()->flush_status(renderer);
+    if (status == GlesRenderer::FlushStatus::Unknown)
+        return false;
+    performance_counters().record_gles_sync(
+        status == GlesRenderer::FlushStatus::Covered
+            ? PerfGlesSync::CoveredElided : PerfGlesSync::CleanElided);
+    return true;
 }
 
 bool GlesCopyAssist::pending()
@@ -977,9 +1006,15 @@ struct GlesProgramWorker::State {
         std::size_t issuer;
         std::uint64_t epoch;
         std::shared_ptr<GlesWorkResult> result;
+        std::uint32_t following_error { };
     };
     std::deque<Pending> pending;
-    std::set<std::size_t> errors;
+    std::map<std::size_t, std::uint32_t> errors;
+    // The initial draw establishes an unpublished attachment. Later
+    // draws run in FIFO order, but a rejected continuation does not undo
+    // that capture. Keep its completion independent of draw result credits.
+    GlesRenderTargetKey capture_target { };
+    std::shared_ptr<const GlesWorkCompletion> capture_draw;
     std::map<std::size_t, std::uint64_t> epochs;
 
     void reap()
@@ -988,9 +1023,10 @@ struct GlesProgramWorker::State {
             auto& entry = pending.front();
             if (!entry.result->ready())
                 break;
-            const auto success = entry.result->succeeded();
-            if (!success && entry.epoch == epochs.at(entry.issuer))
-                errors.insert(entry.issuer);
+            const auto error = entry.result->succeeded()
+                ? entry.following_error : gles_abi::invalid_operation;
+            if (error && entry.epoch == epochs.at(entry.issuer))
+                errors.try_emplace(entry.issuer, error);
             pending.pop_front();
         }
     }
@@ -1198,6 +1234,12 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_input_readback(
                 if (api != GlesProgramTarget::Api::None &&
                     renderer->program_target_identity() ==
                         backend->renderer->program_target_identity()) {
+                    if (backend->renderer->reuse_shared_target(*renderer, surface,
+                            packet->raster.render_target_inverted_vertical,
+                            packet->draw.stencil_attachment)) {
+                        performance_counters().record_gles_sync(PerfGlesSync::TargetReused);
+                        return true;
+                    }
                     packet->shared_target =
                         renderer->capture_program_target(surface,
                             packet->raster.render_target_inverted_vertical);
@@ -1296,25 +1338,38 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_draw(
     state_->reap();
     // Allocate observer storage before publication, including the null-capacity
     // case. Nothing after successful admission allocates or can lose the job.
+    const auto capture = !draw->read_target && state_->capture_target == draw->packet->target
+        ? state_->capture_draw : nullptr;
     state_->pending.emplace_back();
     try {
         auto result = state_->executor->submit_host(
             0,
-            [backend = state_->backend, packet = draw->packet](DisplayFrame&) {
-                if (packet->shared_target)
-                    return backend->renderer->draw_shared_target(packet->frame,
-                        packet->target, packet->draw, packet->mode,
-                        packet->raster, packet->shared_target);
-                return backend->renderer->draw(packet->frame, packet->target,
-                    packet->draw, packet->mode, packet->raster);
+            [backend = state_->backend, packet = draw->packet,
+                continuing = bool(capture)](DisplayFrame&) {
+                const auto render = [&] {
+                    if (packet->shared_target)
+                        return backend->renderer->draw_shared_target(packet->frame,
+                            packet->target, packet->draw, packet->mode,
+                            packet->raster, packet->shared_target);
+                    return backend->renderer->draw(packet->frame, packet->target,
+                        packet->draw, packet->mode, packet->raster);
+                };
+                // A continuation never replaces color storage. Preserve it
+                // on validation/setup failure. A failed publication still
+                // discards an attachment that cannot be read back.
+                return continuing ? render() : backend->update_target(packet->target, render);
             },
-            draw->bytes);
+            draw->bytes, {}, {}, capture);
         if (!result) {
             state_->pending.pop_back();
             return { };
         }
         state_->pending.back() = { result->sequence(), draw->issuer, draw->epoch,
             result };
+        if (!capture) {
+            state_->capture_target = draw->packet->target;
+            state_->capture_draw = result->completion();
+        }
         draw->accepted = result;
         return result;
     } catch (...) {
@@ -1326,13 +1381,30 @@ bool GlesProgramWorker::has_pending_work() const noexcept
 {
     return state_ && (!state_->pending.empty() || !state_->errors.empty());
 }
-std::vector<std::size_t> GlesProgramWorker::collect_errors()
+bool GlesProgramWorker::target_failed(GlesRenderTargetKey target) const
+{
+    const auto& last = state_->capture_draw;
+    return state_->capture_target == target && last && last->ready() && !last->succeeded();
+}
+bool GlesProgramWorker::defer_error(std::size_t issuer, std::uint32_t error)
+{
+    if (state_->errors.contains(issuer))
+        return true;
+    for (auto it = state_->pending.rbegin(); it != state_->pending.rend(); ++it) {
+        if (it->issuer != issuer || it->epoch != state_->epochs.at(issuer))
+            continue;
+        // Preserve FIFO order even if the worker has just finished and the
+        // core has not consumed the corresponding result yet.
+        if (!it->following_error)
+            it->following_error = error;
+        return true;
+    }
+    return false;
+}
+std::map<std::size_t, std::uint32_t> GlesProgramWorker::collect_errors()
 {
     state_->reap();
-    std::vector<std::size_t> errors(
-        state_->errors.begin(), state_->errors.end());
-    state_->errors.clear();
-    return errors;
+    return std::exchange(state_->errors, {});
 }
 void GlesProgramWorker::retire_issuer(std::size_t issuer)
 {
@@ -1366,19 +1438,27 @@ std::shared_ptr<GlesWorkResult> GlesProgramWorker::enqueue_readback(
                         shares_target_with(*invalidate_renderer);
     return state_->executor->submit_host(
         bytes,
-        [backend = state_->backend, target, surface,
+        [backend = state_->backend, target, surface, shared,
+            draw = state_->capture_target == target ? state_->capture_draw : nullptr,
             target_lifetime = std::move(target_lifetime),
             renderer = std::move(invalidate_renderer)](DisplayFrame& frame) {
             // Retain the core transport/native owner through GPU publication.
             static_cast<void>(target_lifetime);
-            if (!backend->renderer->readback(frame, target))
+            // Admission can precede an import failure. Never publish a
+            // previous attachment in place of that failed draw.
+            if (!draw || !draw->succeeded())
                 return false;
-            if (frame.host_surface)
-                return frame.host_surface == surface;
-            if (renderer)
-                renderer->invalidate(target);
-            return true;
+            return backend->update_target(target, [&] {
+                if (!backend->renderer->readback(frame, target))
+                    return false;
+                if (shared || frame.host_surface)
+                    return shared && frame.host_surface == surface && frame.pixels.empty();
+                if (renderer)
+                    renderer->invalidate(target);
+                return true;
+            });
         },
-        0, shared ? surface : nullptr);
+        0, shared ? surface : nullptr, {}, {}, nullptr,
+        ProgramExecutor::WriteFailure::RestoreWriter);
 }
 } // namespace ilemu

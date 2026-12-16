@@ -176,6 +176,10 @@ public:
     // A queued reader ignores writers admitted after its own FIFO position.
     // Outside that FIFO, zero means all currently accepted writers matter.
     [[nodiscard]] bool work_succeeded(std::uint64_t through = 0) const;
+    // A cached external GPU image may only replace capture while the same
+    // native write is authoritative and no earlier producer failed.
+    [[nodiscard]] bool current_gpu_write(
+        std::uint64_t generation, std::uint64_t through) const;
     [[nodiscard]] std::uint64_t cpu_generation() const;
     [[nodiscard]] std::uint64_t gpu_generation() const;
     [[nodiscard]] bool presentation_leased() const;
@@ -333,6 +337,9 @@ struct HostNativeImage {
     std::uint32_t layout { };
     HostSurfaceDescriptor descriptor;
     std::uint64_t generation { };
+    // Backend-local revisions. An image handle can be recycled after
+    // retirement, so a cached import must match the incarnation as well.
+    std::uint64_t incarnation { }, revision { }, submitted { }, completed { };
 };
 
 class HostGraphicsDevice {

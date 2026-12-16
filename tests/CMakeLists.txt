@@ -35,6 +35,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
     target_link_libraries(gles_profile_test PRIVATE iLEmu::graphics)
     add_test(NAME gles.profile COMMAND gles_profile_test)
 
+    if(TARGET ilemu_vulkan_shaders)
+        add_executable(gles_vulkan_test gles_vulkan_test.cpp)
+        ilemu_configure_target(gles_vulkan_test)
+        target_compile_options(gles_vulkan_test PRIVATE -UNDEBUG)
+        target_include_directories(gles_vulkan_test PRIVATE ../src/host/graphics)
+        target_link_libraries(gles_vulkan_test PRIVATE iLEmu::host_graphics Vulkan::Vulkan)
+        target_link_options(gles_vulkan_test PRIVATE -Wl,--wrap=vkQueueSubmit)
+        add_test(NAME gles.vulkan COMMAND gles_vulkan_test)
+        set_tests_properties(gles.vulkan PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
     add_executable(shared_cache_plan_test shared_cache_plan_test.cpp)
     ilemu_configure_target(shared_cache_plan_test)
     target_compile_options(shared_cache_plan_test PRIVATE -UNDEBUG -fno-access-control)

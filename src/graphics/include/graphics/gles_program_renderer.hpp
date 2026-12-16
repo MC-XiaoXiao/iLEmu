@@ -85,6 +85,14 @@ public:
     {
         return { program_target_api(), { } };
     }
+    // Called at the ordered input capture boundary. On success the next
+    // empty-frame draw continues this exact previously published image.
+    [[nodiscard]] virtual bool reuse_shared_target(const GlesRenderer&,
+        const std::shared_ptr<HostSurface>&, bool /* inverted_vertical */,
+        bool /* stencil */)
+    {
+        return false;
+    }
     [[nodiscard]] virtual bool draw_shared_target(const DisplayFrame&,
         GlesRenderTargetKey, const GlesProgramDraw&, std::uint32_t,
         const GlesRasterState&, std::shared_ptr<GlesProgramTarget>)
@@ -107,6 +115,9 @@ public:
     // Shared targets return their HostSurface; other targets return CPU pixels.
     [[nodiscard]] virtual bool readback(
         DisplayFrame& frame, GlesRenderTargetKey target) = 0;
+    // Worker-only. Drop a failed capture or publication before any later
+    // continuation can read or reuse its color attachment.
+    virtual void discard_target(GlesRenderTargetKey) = 0;
     [[nodiscard]] virtual std::string_view name() const = 0;
     // The render FIFO owns all subsequent calls and destruction on this
     // thread. Backends may retain thread-bound state between those calls.
@@ -198,11 +209,11 @@ public:
     GlesCopyAssist& operator=(const GlesCopyAssist&) = delete;
     static bool available();
     static bool pending();
-    // The compositor ends its FIFO job by submitting the entire Vulkan
-    // stream. A serial owner can reuse that submission for an empty flush.
-    static void compositor_submitted(const GlesRenderer& renderer);
+    // Validate FIFO idleness and the renderer's actual submission state
+    // together, including presentation work outside the FIFO.
     [[nodiscard]] static bool compositor_covers_flush(
         const GlesRenderer& renderer);
+    [[nodiscard]] static bool flush_redundant(const GlesRenderer& renderer);
     static void run(std::uint64_t sequence);
 private:
     bool enabled_;
@@ -298,8 +309,10 @@ public:
     // Consume ready execution errors only. Guest-facing dependencies use the
     // retained readiness level and the kernel continuation, never future wait.
     [[nodiscard]] bool has_pending_work() const noexcept;
-    [[nodiscard]] std::vector<std::size_t> collect_errors();
-    // Guest thread-slot reuse must not inherit a retired issuer's errors.
+    [[nodiscard]] bool target_failed(GlesRenderTargetKey target) const;
+    [[nodiscard]] bool defer_error(std::size_t issuer, std::uint32_t error);
+    [[nodiscard]] std::map<std::size_t, std::uint32_t> collect_errors();
+    // Context reuse must not inherit a retired issuer's errors.
     // Accepted commands still execute; only their now-absent observer retires.
     void retire_issuer(std::size_t issuer);
     [[nodiscard]] std::uint64_t issuer_boundary(std::size_t issuer) const;

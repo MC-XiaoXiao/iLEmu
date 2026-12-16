@@ -458,9 +458,14 @@ public:
     private:
         friend class AddressSpace;
         std::shared_ptr<std::atomic_bool> live_;
+        std::uint64_t token_ { };
     };
     [[nodiscard]] MappingObservation observe_mapping(
         std::uint32_t address, std::size_t size);
+    // Claim a free RX page or append to the same observed mapping. The
+    // ownership check and privileged write share the address-space lock.
+    bool write_code_page(std::uint32_t address, std::span<const std::byte> code,
+        MappingObservation& owner);
     [[nodiscard]] std::optional<std::vector<std::byte>> read_bytes(
         std::uint32_t address, std::size_t size) const;
     [[nodiscard]] std::optional<std::string> read_c_string(
@@ -765,6 +770,8 @@ private:
         MemoryPermission permissions, VmMappingAttributes attributes);
     void unmap_range_locked(std::uint32_t address, std::uint64_t end,
         bool flush_shared_files = true);
+    [[nodiscard]] MappingObservation observe_mapping_locked(
+        std::uint32_t address, std::size_t size);
     void invalidate_mapping_leases_locked(
         std::uint32_t address, std::uint64_t end);
     [[nodiscard]] std::uint64_t create_mapping_lease_locked(

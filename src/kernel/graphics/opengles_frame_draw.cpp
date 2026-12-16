@@ -24,6 +24,7 @@ struct OpenGlesHle::FrameDraw {
     std::shared_ptr<const GlesWorkCompletion> predecessor;
     ResourceIdentity context;
     std::size_t issuer { };
+    std::uint32_t context_handle { };
     std::uint32_t framebuffer { }, color_renderbuffer { };
     std::uint32_t draw_surface { };
     std::uint32_t following_error { };
@@ -55,8 +56,11 @@ void OpenGlesHle::service_frame_draw(bool process_live)
             resources_.update_texture_render_target_generation(
                 pending->binding.framebuffer_texture, 0U);
         }
-        if (!pending->cancelled) {
-            auto& error = threads_.at(pending->issuer).gl_error;
+        if (!pending->cancelled && (!succeeded || pending->following_error)) {
+            const auto context = contexts_.find(pending->context_handle);
+            if (context == contexts_.end() || context->second.identity != pending->context)
+                continue;
+            auto& error = context->second.gl_error;
             if (error == gles_abi::no_error)
                 error = succeeded ? pending->following_error
                                   : gles_abi::invalid_operation;
@@ -72,22 +76,22 @@ void OpenGlesHle::cancel_frame_draw(std::optional<std::size_t> processor)
 }
 
 std::shared_ptr<const GlesWorkCompletion> OpenGlesHle::frame_draw_dependency(
-    std::optional<std::size_t> processor) const
+    std::optional<std::uint32_t> context) const
 {
     for (auto it = pending_frame_draws_.rbegin();
         it != pending_frame_draws_.rend(); ++it) {
-        if (!processor || (*it)->issuer == *processor)
+        if (!context || (*it)->context_handle == *context)
             return (*it)->result->completion();
     }
     return { };
 }
 
 bool OpenGlesHle::defer_frame_draw_error(
-    std::size_t processor, std::uint32_t error)
+    const ResourceIdentity& context, std::uint32_t error)
 {
     const auto found = std::find_if(pending_frame_draws_.rbegin(),
-        pending_frame_draws_.rend(), [processor](const auto& draw) {
-            return draw->issuer == processor && !draw->cancelled;
+        pending_frame_draws_.rend(), [&context](const auto& draw) {
+            return draw->context == context && !draw->cancelled;
         });
     if (found == pending_frame_draws_.rend())
         return false;
@@ -217,6 +221,7 @@ try {
     pending->owner = renderer_owner_;
     pending->issuer = call.cpu().processor_id();
     pending->context = context.identity;
+    pending->context_handle = context_handle(call);
     pending->framebuffer = context.bound_framebuffer;
     pending->draw_surface = thread(call).draw_surface;
     if (const auto found = context.framebuffers.find(pending->framebuffer);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "gles_shader_scan.hpp"
+#include "foundation/performance.hpp"
 
 #include <array>
 #include <cassert>
@@ -130,9 +131,41 @@ static void cache()
         assert(result == results.front());
 }
 
+static void sync_reasons()
+{
+    auto& counters = performance_counters();
+    counters.reset(true);
+    counters.record_gles_sync(PerfGlesSync::CleanElided);
+    assert(counters.begin_display_window());
+    for (const auto reason : { PerfGlesSync::Flush, PerfGlesSync::Finish,
+             PerfGlesSync::TargetExport, PerfGlesSync::TargetImport }) {
+        counters.record_submit(PerfSubmitReason::GlesSync);
+        counters.record_gles_sync(reason);
+    }
+    counters.record_submit(PerfSubmitReason::CpuReadback);
+    counters.record_submit(PerfSubmitReason::TextureHazard);
+    counters.record_gles_sync(PerfGlesSync::CoveredElided);
+    counters.record_gles_sync(PerfGlesSync::TargetReused);
+    const auto window = counters.end_display_window();
+    assert(window && window->submits == 6);
+    assert(window->submit_reasons[static_cast<size_t>(PerfSubmitReason::GlesSync)] == 4);
+    constexpr std::string_view labels =
+        "gles-sync[flush/finish/target-export/target-import/"
+        "clean-elided/covered-elided/target-reused]:";
+    assert(format_display_performance_summary(*window, "test").find(
+               std::string { labels } + "1/1/1/1/0/1/1") != std::string::npos);
+    assert(format_performance_summary(counters.snapshot()).find(
+               std::string { labels } + "1/1/1/1/1/1/1") != std::string::npos);
+    counters.reset(false);
+    counters.record_gles_sync(PerfGlesSync::Flush);
+    for (auto count : counters.snapshot().gles_sync)
+        assert(count == 0);
+}
+
 int main()
 {
     interfaces();
     filters();
     cache();
+    sync_reasons();
 }
